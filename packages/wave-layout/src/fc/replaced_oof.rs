@@ -110,7 +110,14 @@ fn resolve_replaced_size_inner(
     }
     // The ratio only carries a constraint across when neither axis has a size of its own.
     let (content_w, content_h) = if spec_w.is_none() && spec_h.is_none() {
-        apply_replaced_constraints(w, h, min_w, max_w, min_h, max_h, ratio)
+        let ratio = ratio.or_else(|| (w > 0.0 && h > 0.0).then(|| w / h));
+        apply_replaced_constraints(
+            (w, h),
+            (min_w, max_w),
+            (min_h, max_h),
+            |h| ratio.map(|r| ratio_content_w_from_h(r, h, extra_w, extra_h, border_box)),
+            |w| ratio.map(|r| ratio_content_h_from_w(r, w, extra_w, extra_h, border_box)),
+        )
     } else {
         (clamp(w, min_w, max_w), clamp(h, min_h, max_h))
     };
@@ -1407,7 +1414,7 @@ fn natural_replaced_size(
     let w = width.filter(|v| v.is_finite() && *v >= 0.0);
     let h = height.filter(|v| v.is_finite() && *v >= 0.0);
     let (w, h) = match (w, h) {
-        (Some(w), Some(h)) if h == 0.0 && w > 0.0 => match ratio {
+        (Some(w), Some(h)) if w > 0.0 => match ratio {
             Some(r) => (w, w / r),
             None => (w, h),
         },
@@ -1426,50 +1433,42 @@ fn natural_replaced_size(
     }
 }
 
+/// Fit an automatic size into its limits and keep its ratio where the limits allow it. When both
+/// axes break a limit in the same direction, the axis that needs the larger change decides.
 fn apply_replaced_constraints(
-    w: f32,
-    h: f32,
-    min_w: Option<f32>,
-    max_w: Option<f32>,
-    min_h: Option<f32>,
-    max_h: Option<f32>,
-    ratio: Option<f32>,
+    (w, h): (f32, f32),
+    (min_w, max_w): (Option<f32>, Option<f32>),
+    (min_h, max_h): (Option<f32>, Option<f32>),
+    width_for: impl Fn(f32) -> Option<f32>,
+    height_for: impl Fn(f32) -> Option<f32>,
 ) -> (f32, f32) {
-    let (over_w, under_w) = (max_w.is_some_and(|m| w > m), min_w.is_some_and(|m| w < m));
-    let (over_h, under_h) = (max_h.is_some_and(|m| h > m), min_h.is_some_and(|m| h < m));
-    if !(over_w || under_w || over_h || under_h) {
-        return (w, h);
-    }
-    let clamp = |v: f32, lo: Option<f32>, hi: Option<f32>| {
-        lo.map_or(v, |m| v.max(m)).min(hi.unwrap_or(f32::INFINITY))
-    };
-    let (cw, ch) = (clamp(w, min_w, max_w), clamp(h, min_h, max_h));
-    if (over_w || under_w) && (over_h || under_h) {
-        return (cw, ch);
-    }
-    let ratio = if w > 0.0 && h > 0.0 {
-        Some(w / h)
-    } else {
-        ratio
-    };
-    if over_w || under_w {
-        let nh = ratio.map_or(h, |r| {
-            if under_w {
-                (cw / r).min(max_h.unwrap_or(f32::INFINITY))
+    const SLACK: f32 = 1.0e-3;
+    let min_w = min_w.unwrap_or(0.0);
+    let min_h = min_h.unwrap_or(0.0);
+    let max_w = max_w.unwrap_or(f32::INFINITY).max(min_w);
+    let max_h = max_h.unwrap_or(f32::INFINITY).max(min_h);
+    let clamped = (w.max(min_w).min(max_w), h.max(min_h).min(max_h));
+    let from_width = |w: f32| (w, height_for(w).unwrap_or(h).max(min_h).min(max_h));
+    let from_height = |h: f32| (width_for(h).unwrap_or(w).max(min_w).min(max_w), h);
+    let fits = |w: f32, max: bool| {
+        height_for(w).is_some_and(|h| {
+            if max {
+                h <= max_h + SLACK
             } else {
-                (cw / r).max(min_h.unwrap_or(0.0))
+                h >= min_h - SLACK
             }
-        });
-        (cw, nh)
-    } else {
-        let nw = ratio.map_or(w, |r| {
-            if under_h {
-                (ch * r).min(max_w.unwrap_or(f32::INFINITY))
-            } else {
-                (ch * r).max(min_w.unwrap_or(0.0))
-            }
-        });
-        (nw, ch)
+        })
+    };
+    match (w > max_w, w < min_w, h > max_h, h < min_h) {
+        (true, _, true, _) if fits(max_w, true) => from_width(max_w),
+        (true, _, true, _) => from_height(max_h),
+        (_, true, _, true) if fits(min_w, false) => from_width(min_w),
+        (_, true, _, true) => from_height(min_h),
+        (true, _, false, false) => from_width(max_w),
+        (_, true, false, false) => from_width(min_w),
+        (false, false, true, _) => from_height(max_h),
+        (false, false, _, true) => from_height(min_h),
+        _ => clamped,
     }
 }
 

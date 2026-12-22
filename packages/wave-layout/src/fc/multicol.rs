@@ -13,7 +13,8 @@ use crate::FragmentId;
 
 mod slice;
 use slice::{
-    choose_cut, collect_breaks, columns_needed, count_splits, sort_breaks, split_fragment, Breaks,
+    choose_cut, collect_breaks, columns_needed_strict, count_splits, sort_breaks, split_fragment,
+    Breaks,
 };
 
 const MAX_COLUMNS: usize = 1024;
@@ -99,39 +100,26 @@ fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
         return 0.0;
     }
     let upper = upper.max(0.0);
-    if columns_needed(breaks, upper) > count {
+    let ideal = (breaks.end / count as f32).clamp(0.0, upper);
+    if columns_needed_strict(breaks, ideal) <= count {
+        return ideal;
+    }
+    if columns_needed_strict(breaks, upper) > count {
         return upper;
     }
-    let mut candidates: Vec<f32> = breaks
-        .cuts
-        .iter()
-        .copied()
-        .filter(|&y| y > EPS && y <= upper + EPS)
-        .collect();
-    for spans in [&breaks.avoid, &breaks.monolithic] {
-        for &(a, b) in spans {
-            let height = b - a;
-            if height > EPS && height <= upper + EPS {
-                candidates.push(height);
-            }
-        }
-    }
-    candidates.push(upper);
-    candidates.sort_by(f32::total_cmp);
-    candidates.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    let mut lo = 0usize;
-    let mut hi = candidates.len().saturating_sub(1);
+    let mut lo = ideal;
+    let mut hi = upper;
     let mut steps = 0u32;
-    while lo < hi && steps < MAX_BALANCE_STEPS {
-        let mid = lo + (hi - lo) / 2;
-        if columns_needed(breaks, candidates[mid]) <= count {
+    while hi - lo > 1.0 / 64.0 && steps < MAX_BALANCE_STEPS {
+        let mid = 0.5 * (lo + hi);
+        if columns_needed_strict(breaks, mid) <= count {
             hi = mid;
         } else {
-            lo = mid + 1;
+            lo = mid;
         }
         steps += 1;
     }
-    candidates.get(lo).copied().unwrap_or(upper)
+    hi
 }
 
 #[allow(clippy::too_many_arguments)]

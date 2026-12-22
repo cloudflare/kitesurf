@@ -507,3 +507,79 @@ fn split_box_hit_test_in_each_column() {
         "outside the container does not hit the split block"
     );
 }
+
+#[test]
+fn column_height_uses_the_column_bottom_not_the_nearest_cut() {
+    let t1 = "<div id=case style='width:200px;column-count:2;height:100px;column-gap:0'>\
+        <div id=Ta style='height:20px'></div><div id=Tb style='height:60px'></div></div>";
+    assert_rects(
+        &client_rects(t1, "#Tb"),
+        &[(0.0, 20.0, 100.0, 20.0), (100.0, 0.0, 100.0, 40.0)],
+        &["T1 Tb first column", "T1 Tb second column"],
+    );
+
+    let t2 = "<div id=case style='width:200px;column-count:2;height:100px;column-gap:0'>\
+        <div id=Ta style='height:20px'></div>\
+        <div id=Tb style='height:60px;break-inside:avoid'></div></div>";
+    assert_rects(
+        &client_rects(t2, "#Tb"),
+        &[(100.0, 0.0, 100.0, 60.0)],
+        &["T2 Tb"],
+    );
+
+    let t3 = "<div id=case style='width:300px;column-count:3;height:100px;column-gap:0'>\
+        <div id=Ta style='height:200px'></div></div>";
+    assert_rects(
+        &client_rects(t3, "#Ta"),
+        &[
+            (0.0, 0.0, 100.0, 66.67),
+            (100.0, 0.0, 100.0, 66.67),
+            (200.0, 0.0, 100.0, 66.66),
+        ],
+        &["T3 Ta first", "T3 Ta second", "T3 Ta third"],
+    );
+}
+
+#[test]
+fn column_balance_splits_only_when_an_avoid_box_starts_the_column() {
+    let t4 = "<div id=case style='width:500px;column-count:3;height:30px;column-gap:10px'>\
+        <div id=Ta style='break-inside:avoid;min-height:40px'></div>\
+        <div id=Tb style='break-inside:avoid;min-height:40px'></div></div>";
+    assert_rects(
+        &client_rects(t4, "#Ta"),
+        &[(0.0, 0.0, 160.0, 30.0), (170.0, 0.0, 160.0, 10.0)],
+        &["T4 Ta first", "T4 Ta second"],
+    );
+    assert_rects(
+        &client_rects(t4, "#Tb"),
+        &[(340.0, 0.0, 160.0, 30.0), (510.0, 0.0, 160.0, 10.0)],
+        &["T4 Tb first", "T4 Tb second"],
+    );
+
+    let t7 = "<div id=case style='width:500px;column-count:3;height:100px;column-gap:10px'>\
+        <div id=Ta style='height:50px'></div><div id=Tb style='height:50px'></div>\
+        <div id=Tc style='height:50px'></div><div id=Td style='height:50px'></div></div>";
+    assert_rects(
+        &client_rects(t7, "#Tb"),
+        &[(0.0, 50.0, 160.0, 16.67), (170.0, 0.0, 160.0, 33.33)],
+        &["T7 Tb first", "T7 Tb second"],
+    );
+    assert_rects(
+        &client_rects(t7, "#Tc"),
+        &[(170.0, 33.33, 160.0, 33.34), (340.0, 0.0, 160.0, 16.66)],
+        &["T7 Tc first", "T7 Tc second"],
+    );
+    assert_rects(
+        &client_rects(t7, "#Td"),
+        &[(340.0, 16.66, 160.0, 50.0)],
+        &["T7 Td"],
+    );
+
+    let t10 = "<div id=case style='width:500px;column-count:3;height:50px;column-gap:10px'>\
+        <div id=Ta style='break-inside:avoid;min-height:40px'></div></div>";
+    assert_rects(
+        &client_rects(t10, "#Ta"),
+        &[(0.0, 0.0, 160.0, 40.0)],
+        &["T10 Ta"],
+    );
+}

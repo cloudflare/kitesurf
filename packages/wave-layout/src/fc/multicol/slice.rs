@@ -114,79 +114,68 @@ fn visit_breaks(
     }
 }
 
-fn inside_span(spans: &[(f32, f32)], y: f32) -> bool {
-    spans.iter().any(|&(a, b)| y > a + EPS && y < b - EPS)
-}
-
-fn is_legal_cut(breaks: &Breaks, y: f32) -> bool {
-    !inside_span(&breaks.avoid, y) && !inside_span(&breaks.monolithic, y)
-}
-
-/// Largest legal break in `(start, start + height]`, or an overflow cut when none exists.
+/// Break position for a column of `height`: the column bottom, moved before any
+/// break-inside:avoid box that straddles it, or split when the box starts the column.
 pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
     let end = breaks.end;
     if start >= end - EPS {
         return end;
     }
-    let target = if height <= EPS {
-        end
-    } else {
-        (start + height).min(end)
-    };
-    if height > EPS {
-        if let Some(forced) = breaks
-            .forced
-            .iter()
-            .copied()
-            .filter(|&y| y > start + EPS && y <= target + EPS)
-            .min_by(f32::total_cmp)
-        {
-            return forced.min(end);
-        }
+    let bottom = start + height;
+    if let Some(forced) = breaks
+        .forced
+        .iter()
+        .copied()
+        .filter(|&y| y > start + EPS && y <= bottom + EPS)
+        .min_by(f32::total_cmp)
+    {
+        return forced.min(end);
     }
-    if target >= end - EPS {
+    if bottom >= end - EPS {
         return end;
-    }
-    if is_legal_cut(breaks, target) {
-        return target;
-    }
-    let mut best: Option<f32> = None;
-    let mut consider = |y: f32| {
-        if y <= start + EPS || y > target + EPS || !is_legal_cut(breaks, y) {
-            return;
-        }
-        best = Some(best.map_or(y, |current| current.max(y)));
-    };
-    for &y in &breaks.cuts {
-        consider(y);
-    }
-    for &(a, _) in breaks.avoid.iter().chain(breaks.monolithic.iter()) {
-        consider(a);
-    }
-    if let Some(y) = best {
-        return y.min(end);
     }
     if let Some(&(_, b)) = breaks
         .monolithic
         .iter()
-        .find(|&&(a, b)| a <= start + EPS && b > target + EPS)
+        .find(|&&(a, b)| a <= start + EPS && b > bottom + EPS)
     {
         return b.min(end);
     }
-    target
+    let mut before = bottom;
+    for &(a, b) in breaks.avoid.iter().chain(breaks.monolithic.iter()) {
+        if a < before - EPS && b > before + EPS && a > start + EPS {
+            before = before.min(a);
+        }
+    }
+    before.min(end)
 }
 
-pub(super) fn columns_needed(breaks: &Breaks, height: f32) -> usize {
+/// Columns a column height needs when no break-inside:avoid box is split.
+pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
     if breaks.end <= EPS {
         return 0;
     }
     let mut start = 0.0f32;
     let mut count = 0usize;
     while start < breaks.end - EPS && count < MAX_COLUMNS {
-        let cut = choose_cut(breaks, start, height)
-            .max(start + EPS)
-            .min(breaks.end);
-        start = cut;
+        let bottom = start + height;
+        let cut = if bottom >= breaks.end - EPS {
+            breaks.end
+        } else if let Some(&(a, _)) = breaks
+            .avoid
+            .iter()
+            .chain(breaks.monolithic.iter())
+            .filter(|&&(a, b)| a < bottom - EPS && b > bottom + EPS)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+        {
+            if a <= start + EPS {
+                return MAX_COLUMNS + 1;
+            }
+            a
+        } else {
+            bottom
+        };
+        start = cut.max(start + EPS).min(breaks.end);
         count += 1;
     }
     count
