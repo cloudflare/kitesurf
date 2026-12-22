@@ -5,6 +5,7 @@
 //! Deep-input compiler tests: long jumps, long chains, large scopes, and deep nesting.
 
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::atom::Atom;
 use crate::atom::AtomTable;
@@ -176,6 +177,76 @@ fn jumps_within_range_do_not_expand() {
         assert_eq!(f.code.len(), 3);
         assert_eq!(f.code[0], encode_abx(Opcode::JmpIfFalse, 3, 1));
     });
+}
+
+fn many_locals_source(count: usize, captured: bool) -> String {
+    let mut source = String::from("function f(){");
+    for i in 0..count {
+        source.push_str(&format!("let a{i}={i};"));
+    }
+    if captured {
+        source.push_str("return ()=>[");
+        for i in 0..count {
+            if i > 0 {
+                source.push(',');
+            }
+            source.push_str(&format!("a{i}"));
+        }
+        source.push_str(&format!("];}}f()()[{}]", count - 1));
+    } else {
+        source.push_str(&format!("return a{};}}f()", count - 1));
+    }
+    source
+}
+
+#[test]
+fn ten_thousand_locals_and_captured_variables_compile_and_run() {
+    for captured in [false, true] {
+        let source = many_locals_source(10_000, captured);
+        assert_eq!(run_deep_source(source), "9999", "captured={captured}");
+    }
+}
+
+#[test]
+fn seventy_thousand_locals_still_rejects_as_internal_error() {
+    for captured in [false, true] {
+        let source = many_locals_source(70_000, captured);
+        let start = Instant::now();
+        let error = compile_deep(source).expect_err("local limit");
+        let elapsed = start.elapsed();
+        assert_eq!(error, "InternalError: too many local variables in function");
+        let limit = if cfg!(debug_assertions) { 5 } else { 1 };
+        assert!(
+            elapsed < Duration::from_secs(limit),
+            "too slow: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_names_and_annex_b_behavior_are_unchanged() {
+    let error = crate::eval_fresh("let a=1; let a=2;").expect_err("duplicate lexical");
+    assert_eq!(error.kind, ErrorKind::SyntaxError);
+    assert_eq!(error.message, "Identifier has already been declared");
+    assert_eq!(
+        crate::eval_fresh("function f(){return 1} function f(){return 2} f()").expect("sloppy"),
+        "2"
+    );
+    assert_eq!(
+        crate::eval_fresh("function h(){ { function g(){} } return typeof g; } h()")
+            .expect("annex b"),
+        "function"
+    );
+    assert_eq!(
+        crate::eval_fresh("function k(){ { function g(){return 7} } return g(); } k()")
+            .expect("annex b call"),
+        "7"
+    );
+    assert_eq!(
+        crate::eval_fresh("function t(){ try { x; } catch (e) { return e.name; } let x=1; } t()")
+            .expect("tdz"),
+        "ReferenceError"
+    );
 }
 
 #[test]

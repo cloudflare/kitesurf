@@ -429,6 +429,31 @@ impl AnnexBWalker<'_> {
         ancestors: &mut SmallVec<[Atom; 8]>,
         blockers: &[(Atom, StmtId)],
     ) {
+        match &self.arena.stmt(stmt_id).kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => {
+                self.push_var_names(*decls);
+                return;
+            }
+            StmtKind::Block { .. }
+            | StmtKind::If { .. }
+            | StmtKind::For { .. }
+            | StmtKind::ForIn { .. }
+            | StmtKind::ForOf { .. }
+            | StmtKind::While { .. }
+            | StmtKind::DoWhile { .. }
+            | StmtKind::With { .. }
+            | StmtKind::Labeled { .. }
+            | StmtKind::Switch { .. }
+            | StmtKind::Try { .. } => {}
+            _ => return,
+        }
+        if blockers.is_empty() {
+            self.walk_stmt(stmt_id, ancestors);
+            return;
+        }
         let base = ancestors.len();
         for &(atom, _) in blockers {
             ancestors.push(atom);

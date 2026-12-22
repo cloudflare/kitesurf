@@ -4,7 +4,7 @@
 
 //! Single-pass lexical reference scan for TDZ flags.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{BindingKind, LexDecl};
@@ -19,19 +19,12 @@ enum RefTracker {
 
 impl RefTracker {
     fn new(atoms: impl Iterator<Item = Atom>) -> Self {
-        let mut small: SmallVec<[(Atom, u32); 16]> = SmallVec::new();
+        let mut map: FxHashMap<Atom, u32> = FxHashMap::default();
         for atom in atoms {
-            if !small.iter().any(|&(existing, _)| existing == atom) {
-                small.push((atom, u32::MAX));
-            }
+            map.entry(atom).or_insert(u32::MAX);
         }
-        if small.len() <= 16 {
-            return Self::Small(small);
-        }
-        let mut map = FxHashMap::default();
-        map.reserve(small.len());
-        for (atom, min) in small {
-            map.insert(atom, min);
+        if map.len() <= 16 {
+            return Self::Small(map.into_iter().collect());
         }
         Self::Large(map)
     }
@@ -438,13 +431,14 @@ pub(crate) fn analyze_lexicals(
     eval_atom: Atom,
 ) {
     let mut atoms: SmallVec<[Atom; 8]> = SmallVec::new();
+    let mut seen: FxHashSet<Atom> = FxHashSet::default();
     let mut max_init = 0u32;
     for decl in decls.iter() {
         if decl.kind.is_lexical() && decl.kind != BindingKind::Function {
             if decl.init_pos > max_init {
                 max_init = decl.init_pos;
             }
-            if !atoms.contains(&decl.atom) {
+            if seen.insert(decl.atom) {
                 atoms.push(decl.atom);
             }
         }

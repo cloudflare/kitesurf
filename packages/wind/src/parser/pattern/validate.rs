@@ -4,6 +4,7 @@
 
 //! Post-parse early errors: cover initializers, private names, declarations.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::super::ast::{
@@ -260,21 +261,25 @@ fn check_scope_list(
     if lexical.is_empty() {
         return Ok(());
     }
-    for (index, entry) in lexical.iter().enumerate() {
-        let duplicate = lexical[..index]
-            .iter()
-            .any(|other| other.atom == entry.atom);
-        let duplicate_allowed = !strict
-            && entry.duplicate_ok
-            && lexical[..index]
-                .iter()
-                .filter(|other| other.atom == entry.atom)
-                .all(|other| other.duplicate_ok);
-        if params.contains(&entry.atom) || (duplicate && !duplicate_allowed) {
+    let mut seen: FxHashMap<Atom, bool> = FxHashMap::default();
+    for entry in &lexical {
+        if params.contains(&entry.atom) {
             return Err(JsError::syntax(
                 "Identifier has already been declared",
                 entry.span,
             ));
+        }
+        if let Some(previous_all_duplicate_ok) = seen.get_mut(&entry.atom) {
+            let duplicate_allowed = !strict && entry.duplicate_ok && *previous_all_duplicate_ok;
+            if !duplicate_allowed {
+                return Err(JsError::syntax(
+                    "Identifier has already been declared",
+                    entry.span,
+                ));
+            }
+            *previous_all_duplicate_ok = true;
+        } else {
+            seen.insert(entry.atom, entry.duplicate_ok);
         }
     }
     let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
@@ -289,8 +294,9 @@ fn check_scope_list(
         }
         collect_var_stmt(arena, stmt, &mut vars);
     }
+    let var_set: FxHashSet<Atom> = vars.iter().copied().collect();
     for entry in &lexical {
-        if vars.contains(&entry.atom) {
+        if var_set.contains(&entry.atom) {
             return Err(JsError::syntax(
                 "Identifier has already been declared",
                 entry.span,
