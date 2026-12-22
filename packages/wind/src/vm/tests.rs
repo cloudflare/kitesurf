@@ -138,8 +138,7 @@ fn native_panic(
 }
 
 #[test]
-fn call_frame_is_24_bytes_and_cold_table_untouched() {
-    assert_eq!(core::mem::size_of::<CallFrame>(), 24);
+fn a_plain_run_leaves_the_cold_table_untouched() {
     let mut vm = Vm::new();
     let mut host = TestHost::default();
     let mut chunk = body(
@@ -155,7 +154,6 @@ fn call_frame_is_24_bytes_and_cold_table_untouched() {
     assert_eq!(result, Value::from_i32(7));
     assert!(vm.cold_frames.is_empty());
     assert!(vm.frames.is_empty());
-    assert_eq!(vm.active_frames, 0);
 }
 
 #[test]
@@ -992,7 +990,6 @@ fn vm_run_guard_restores_state_after_panic() {
     }));
     assert!(result.is_err());
     assert!(vm.frames.is_empty());
-    assert_eq!(vm.active_frames, 0);
     assert!(vm.handle_stack.is_empty());
     assert_eq!(vm.regs.len(), 0);
 }

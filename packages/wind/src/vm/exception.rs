@@ -116,7 +116,7 @@ fn completion_value(vm: &mut Vm, completion: &PendingCompletion) -> Value {
     }
 }
 
-fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
+pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let frame = vm.frames[frame_index];
     if frame.has_cold() {
         return frame.cold_idx;

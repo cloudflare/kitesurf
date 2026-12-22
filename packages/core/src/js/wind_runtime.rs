@@ -262,7 +262,8 @@ impl WindRuntime {
 
     pub fn evict_page_chunk(&mut self, id: ChunkId) -> Result<bool, JsError> {
         let store = &self.code_store;
-        evict_chunk(&mut self.page.vm_mut().chunks, id, store)
+        let vm = self.page.vm_mut();
+        evict_chunk(&mut vm.chunks, &vm.frames, id, store)
     }
 
     pub fn restore_page_chunk(&mut self, id: ChunkId) -> Result<(), JsError> {

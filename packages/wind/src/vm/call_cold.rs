@@ -11,12 +11,12 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::call::{
-    ERR_MAX_STACK, body_of, caller_top, chunk_is_derived_ctor, closure_flags, fast_prototype,
-    is_default_derived_ctor, is_host_callable, pin_chunk, pop_frame_cleanup, restore_regs,
+    ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
+    is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
 };
 use super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_STRICT, FRAME_IS_SUPER, MAX_CALL_DEPTH, PendingCompletion,
+    CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
+    FRAME_IS_SUPER, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
 use super::property::{Entry, MISSING, find_private, own_private};
@@ -27,7 +27,7 @@ const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
 const PROTOTYPE_GETTER_ATOM: &str = "\0ks_new_target_getter";
 pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
-pub(crate) const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type R<T> = Result<T, JsError>;
@@ -193,7 +193,6 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     pop_frame_cleanup(vm, frame);
     let boundary = frame.is_entry() || frame.is_invoke();
     if let Some(caller) = vm.frames.last().copied() {
-        restore_regs(vm, caller_top(vm, caller));
         if boundary {
             vm.pending_error = Some(error);
             return ReturnOutcome::Finished(Value::UNDEFINED);
@@ -203,27 +202,20 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
         }
     } else {
         let _ = exception::raise_error(vm, 0, error);
-        vm.regs.clear();
     }
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
 fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value) -> ReturnOutcome {
     if !frame.is_entry() && !frame.is_invoke() {
         let caller = vm.frames[frame_index.saturating_sub(1)];
-        let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
-        if dest < vm.regs.len() {
-            vm.regs[dest] = value;
+        if frame.ret_dst != NO_RESULT {
+            vm.regs[caller.reg_base as usize + usize::from(frame.ret_dst)] = value;
         }
         if frame.has_flag(FRAME_IS_SUPER) {
             vm.regs[caller.reg_base as usize] = value;
         }
     }
     pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        restore_regs(vm, caller_top(vm, caller));
-    } else {
-        vm.regs.clear();
-    }
     if frame.is_entry() {
         ReturnOutcome::Finished(value)
     } else if frame.is_invoke() {
@@ -268,7 +260,9 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
             }
             value = instance;
         }
-        super::call::instance::learn(vm, instance);
+        if frame.has_flag(FRAME_IS_SAMPLED) {
+            instance::learn(vm, instance);
+        }
     }
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)
@@ -720,18 +714,11 @@ fn construct_closure(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, strict, derived) = {
-        let body = body_of(vm, chunk)?;
-        (
-            usize::from(body.max_regs).max(1),
-            body.flags.has(ChunkFlags::STRICT),
-            body.flags.has(ChunkFlags::DERIVED_CTOR),
-        )
-    };
-    let instance = if derived {
-        existing.unwrap_or(Value::EMPTY)
+    let derived = body_of(vm, chunk)?.flags.has(ChunkFlags::DERIVED_CTOR);
+    let (this, sampled) = if derived {
+        (existing.unwrap_or(Value::EMPTY), FRAME_IS_SAMPLED)
     } else if let Some(existing) = existing {
-        existing
+        (existing, FRAME_IS_SAMPLED)
     } else {
         let proto_atom = vm.atom_prototype;
         let resolved = if !dynamic_ctor && new_target.is_object() {
@@ -744,42 +731,14 @@ fn construct_closure(
             None
         };
         let proto = resolved.or_else(|| iterator_proto(vm, callee).or(vm.intrinsics.object_proto));
-        let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-        instance_header.shape = ShapeId::EMPTY;
-        instance_header.proto = proto;
-        let class = super::call::instance::class_for(vm, proto);
-        let instance_id = vm.rooted_alloc_object(class, instance_header);
-        Value::from_object(instance_id)
+        instance::create(vm, proto)
     };
-    let base = vm.regs.len();
-    vm.regs
-        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
-    vm.regs[base] = instance;
-    for (index, &arg) in args.iter().enumerate() {
-        if base + 1 + index < vm.regs.len() {
-            vm.regs[base + 1 + index] = arg;
-        }
+    let flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_IS_GUARDED | sampled;
+    push_from_rust(vm, chunk, callee, flags, this, args)?;
+    if new_target.as_object() != Some(callee) {
+        let index = exception::ensure_cold_frame(vm, vm.frames.len() - 1);
+        vm.cold_frames[usize::from(index)].new_target = new_target;
     }
-    let mut flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_GUARDED;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = new_target;
-    vm.cold_frames.push(cold);
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
     vm.run_to_completion(host)
 }
 /// Pops the top frame after unwinding without delivering a value.
@@ -791,12 +750,6 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
     pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        let top = caller_top(vm, caller);
-        restore_regs(vm, top);
-    } else {
-        vm.regs.clear();
-    }
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.
 pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {

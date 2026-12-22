@@ -6,26 +6,29 @@ mod accessor;
 mod callback;
 mod enter;
 mod forward;
+mod leave;
+mod start;
 pub(crate) mod instance;
 mod super_call;
-mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Opcode, decode_op};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Entry, Opcode, decode_op};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH,
+    CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
+    FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
 };
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
+use start::{find, push};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
+const ERR_NO_END: &str = "instruction pointer out of bounds";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
         .get(chunk)
@@ -82,14 +85,6 @@ pub(super) fn is_default_derived_ctor(vm: &Vm, callee: ObjectId, chunk: ChunkId)
                 && body.child_chunks.is_empty()
         })
 }
-pub(super) fn pin_chunk(vm: &mut Vm, chunk: ChunkId) {
-    if let Some(entry) = vm.chunks.get_mut(chunk) {
-        entry.active_frames = entry.active_frames.saturating_add(1);
-        if let Some(body) = entry.as_resident_mut() {
-            body.flags.0 |= ChunkFlags::HAS_RUN;
-        }
-    }
-}
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
     let header = vm.heap.header(closure);
     vm.heap
@@ -97,10 +92,9 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, bool, bool), JsError> {
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(bool, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
-        usize::from(body.max_regs).max(1),
         body.flags.has(ChunkFlags::STRICT),
         body.flags.has(ChunkFlags::ARROW),
         body.flags.has(ChunkFlags::GENERATOR),
@@ -126,50 +120,17 @@ fn coerce_sloppy_this(
     let boxed = crate::builtins::number::box_primitive(vm, host, this)?;
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
-fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
-    if let Some(entry) = vm.chunks.get_mut(chunk) {
-        entry.active_frames = entry.active_frames.saturating_sub(1);
-    }
-}
-fn ensure_regs(vm: &mut Vm, length: usize) {
-    if vm.regs.len() < length {
-        vm.regs.resize(length, Value::UNDEFINED);
-    }
-}
-/// Grows the register window and clears callee temporaries to `undefined`.
-#[inline]
-fn reserve_frame_regs(vm: &mut Vm, new_base: usize, max_regs: usize, first_free: usize) {
-    let end = new_base + max_regs;
-    let old_len = vm.regs.len();
-    if end > old_len {
-        vm.regs.resize(end, Value::UNDEFINED);
-    }
-    if first_free < end && first_free < old_len {
-        vm.regs[first_free..end.min(old_len)].fill(Value::UNDEFINED);
-    }
-}
-pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
-    if vm.regs.len() < top {
-        vm.regs.resize(top, Value::UNDEFINED);
-    } else {
-        vm.regs.truncate(top);
-    }
-}
-pub(crate) use accessor::{enter_getter, enter_setter};
+pub(crate) use accessor::{enter_field_init, enter_getter, enter_setter};
 pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::apply_arguments;
+pub(crate) use leave::fast_return;
+pub(crate) use start::{Place, closure_payload, push_frame, restart_frame};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };
-#[inline]
-pub(crate) fn caller_top(vm: &Vm, frame: CallFrame) -> usize {
-    let max_regs = body_of(vm, frame.chunk).map_or(1, |body| usize::from(body.max_regs));
-    (frame.reg_base as usize).saturating_add(max_regs)
-}
 pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
-    unpin_chunk(vm, frame.chunk);
     exception::pop_cold_frame(
         vm,
         vm.frames.len().saturating_sub(1),
@@ -177,7 +138,30 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         frame.cold_idx,
     );
     vm.frames.pop();
-    vm.active_frames = vm.active_frames.saturating_sub(1);
+}
+/// Pushes a frame for a call from Rust, above all registers that are in use.
+pub(super) fn push_from_rust(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    closure: ObjectId,
+    flags: u16,
+    this: Value,
+    args: &[Value],
+) -> Result<(), JsError> {
+    let index = vm.heap.header(closure).payload as u32;
+    let Some(target) = find(vm, closure, index, chunk, Entry::RUNS) else {
+        body_of(vm, chunk)?;
+        return Err(JsError::new(ErrorKind::InternalError, ERR_NO_END));
+    };
+    let base = vm.register_top();
+    let place = Place {
+        flags,
+        ..Place::new(base, args.len())
+    };
+    push(vm, &target, place);
+    vm.regs[base] = this;
+    vm.regs[base + 1..=base + args.len()].copy_from_slice(args);
+    Ok(())
 }
 pub(crate) fn push_entry_frame(
     vm: &mut Vm,
@@ -191,46 +175,8 @@ pub(crate) fn push_entry_frame(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, param_count, strict) = {
-        let body = body_of(vm, chunk)?;
-        (
-            usize::from(body.max_regs).max(1),
-            usize::from(body.param_count),
-            body.flags
-                .has(crate::compiler::bytecode::ChunkFlags::STRICT),
-        )
-    };
     let closure = super::make_closure_value(vm, chunk);
-    let nested = !vm.frames.is_empty();
-    if !nested {
-        vm.regs.clear();
-    }
-    let base = vm.regs.len();
-    let size = max_regs.max(args.len() + 1);
-    ensure_regs(vm, base + size);
-    vm.regs[base] = this;
-    vm.regs[base + 1..base + 1 + args.len()].copy_from_slice(args);
-    let required = 1 + param_count;
-    for slot in base + 1 + args.len()..base + required.min(size) {
-        vm.regs[slot] = Value::UNDEFINED;
-    }
-    let mut flags = FRAME_IS_ENTRY;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Ok(())
+    push_from_rust(vm, chunk, closure, FRAME_IS_ENTRY, this, args)
 }
 pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
@@ -265,7 +211,7 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
+    let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
@@ -337,62 +283,42 @@ fn push_js_frame(
             Err(error) => return fail_call(vm, instr_pc, error),
         }
     }
-    let window_base = caller_base + usize::from(a) + usize::from(!construct);
-    let new_base = wide::place_call_window(vm, caller_base, window_base, argc, max_regs);
-    let mut cold_idx = u16::MAX;
-    let mut flags = 0u16;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    if !construct {
-        let raw = vm.regs[new_base];
-        let bound = match coerce_sloppy_this(vm, host, raw, strict, arrow) {
-            Ok(value) => value,
+    let window = caller_base + usize::from(a) + usize::from(!construct);
+    let (this, flags) = if !construct {
+        let receiver = vm.regs[window];
+        match coerce_sloppy_this(vm, host, receiver, strict, arrow) {
+            Ok(this) => (this, 0),
             Err(error) => return fail_call(vm, instr_pc, error),
-        };
-        vm.regs[new_base] = bound;
-    }
-    if construct {
-        flags |= FRAME_IS_CONSTRUCT;
-        let needs_super = derived;
-        if needs_super {
-            vm.regs[new_base] = Value::EMPTY;
-        } else {
-            let proto_atom = vm.atom_prototype;
-            let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
-                .ok()
-                .and_then(|value| value.as_object())
-                .or(vm.intrinsics.object_proto);
-            let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-            instance_header.shape = ShapeId::EMPTY;
-            instance_header.proto = proto;
-            let class = instance::class_for(vm, proto);
-            let instance_id = vm.rooted_alloc_object(class, instance_header);
-            vm.regs[new_base] = Value::from_object(instance_id);
         }
-        cold_idx = vm.cold_frames.len() as u16;
-        let mut cold = CallFrameCold::new();
-        cold.new_target = Value::from_object(callee);
-        vm.cold_frames.push(cold);
-        flags |= FRAME_HAS_COLD;
-    }
-    let first_free = new_base + 1 + usize::from(argc);
-    let end = new_base + max_regs;
-    if first_free < end {
-        vm.regs[first_free..end].fill(Value::UNDEFINED);
-    }
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: new_base as u32,
+    } else if derived {
+        (Value::EMPTY, FRAME_IS_CONSTRUCT | FRAME_IS_SAMPLED)
+    } else {
+        let proto_atom = vm.atom_prototype;
+        let proto = property::get_property(vm, host, Value::from_object(callee), proto_atom)
+            .ok()
+            .and_then(|value| value.as_object())
+            .or(vm.intrinsics.object_proto);
+        let (instance, sampled) = instance::create(vm, proto);
+        (instance, FRAME_IS_CONSTRUCT | sampled)
+    };
+    // The callee must not overwrite locals above the call window. Its arguments move only now,
+    // since nothing keeps them alive between leaving that window and belonging to its frame.
+    let wide = vm
+        .frames
+        .last()
+        .is_some_and(|caller| caller.call_depth() == 0);
+    let base = if wide { vm.register_top() } else { window };
+    let place = Place {
         ret_dst: u16::from(a),
-        argc: u16::from(argc),
         flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
+        ..Place::new(base, usize::from(argc))
+    };
+    push_frame(vm, chunk, callee, place);
+    if wide {
+        vm.regs
+            .copy_within(window + 1..=window + usize::from(argc), base + 1);
+    }
+    vm.regs[base] = this;
     CallOutcome::Pushed
 }
 fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
@@ -440,7 +366,6 @@ fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     }
     args
 }
-#[inline(always)]
 fn dispatch_window_call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -450,7 +375,11 @@ fn dispatch_window_call(
     let Some(callee_id) = callee.as_object() else {
         return fail_kind(vm, site.instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
     };
-    let (callee_id, site) = forward::resolve(vm, callee_id, site);
+    let (callee_id, site) = if forward::may_forward(vm, callee_id) {
+        forward::resolve(vm, callee_id, site)
+    } else {
+        (callee_id, site)
+    };
     let CallSite {
         caller_base,
         a,
@@ -464,6 +393,12 @@ fn dispatch_window_call(
     let word3 = cell[1];
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
     if kind == ObjectKind::Closure {
+        // The target of `call`, `apply` or `bind` has not been tried yet, nor has a method that
+        // the inline cache did not know.
+        let depth = vm.frames.last().map_or(0, CallFrame::call_depth);
+        if enter::push_call(vm, depth, callee_id, site).is_some() {
+            return CallOutcome::Pushed;
+        }
         return push_js_frame(vm, host, callee_id, site, false);
     }
     let payload = cell[0] as u32;
@@ -494,8 +429,9 @@ fn dispatch_window_call(
     set_reg(vm, caller_base + usize::from(a), value);
     CallOutcome::Value(value)
 }
-/// Dispatches a known callee value through the caller's overlapping window.
-#[inline(always)]
+/// Dispatches a known callee value through the caller's overlapping window. Built-ins are called
+/// from here, whose many cases would crowd the loop if they were part of it.
+#[inline(never)]
 pub(crate) fn call_known(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -511,7 +447,6 @@ pub(crate) fn call_known(
     dispatch_window_call(vm, host, callee, site)
 }
 /// Executes `Call` against the caller's overlapping window.
-#[inline(always)]
 pub(crate) fn call_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -615,6 +550,7 @@ fn host_method_call(
     Some(CallOutcome::Value(value))
 }
 /// Executes `CallMethodIc`, looking up the method through `ic_index`.
+#[inline(never)]
 pub(crate) fn call_method_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -649,37 +585,14 @@ pub(super) fn push_invoke_frame(
     vm: &mut Vm,
     callee: ObjectId,
     chunk: ChunkId,
-    max_regs: usize,
-    strict: bool,
     this: Value,
     args: &[Value],
 ) -> Result<(), JsError> {
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
     }
-    let base = vm.regs.len();
-    vm.regs
-        .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
-    vm.regs[base] = this;
-    vm.regs[base + 1..=base + args.len()].copy_from_slice(args);
-    let flags = if strict {
-        FRAME_IS_INVOKE | FRAME_IS_STRICT | FRAME_IS_GUARDED
-    } else {
-        FRAME_IS_INVOKE | FRAME_IS_GUARDED
-    };
-    pin_chunk(vm, chunk);
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: base as u32,
-        ret_dst: 0,
-        argc: args.len().min(u16::MAX as usize) as u16,
-        flags,
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Ok(())
+    let flags = FRAME_IS_INVOKE | FRAME_IS_GUARDED;
+    push_from_rust(vm, chunk, callee, flags, this, args)
 }
 fn invoke_closure_frame(
     vm: &mut Vm,
@@ -700,7 +613,7 @@ fn invoke_closure_frame(
             "Class constructor cannot be invoked without 'new'",
         ));
     }
-    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
+    let (strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
@@ -709,7 +622,7 @@ fn invoke_closure_frame(
     if is_async {
         return super::iter::call_async_fn(vm, host, callee, this, args);
     }
-    push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
+    push_invoke_frame(vm, callee, chunk, this, args)?;
     vm.run_to_completion(host)
 }
 pub(crate) fn call_value_inner(
