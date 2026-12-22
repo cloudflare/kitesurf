@@ -296,13 +296,18 @@ impl<'a> Compiler<'a> {
         self.emit_load_prim(PrimKind::Undefined, cmp, span);
         self.emit_abc(Opcode::StrictEq, cmp, slot, cmp, span);
         self.emit_jmp_if_false_label(cmp, skip, span);
-        self.compile_expr_to(init, slot)?;
-        self.bind_label(skip);
-        self.free_temps(mark);
         let inner = match self.arena.pat(pat).kind {
             PatKind::Default { pat: inner, .. } => inner,
             _ => pat,
         };
+        self.compile_expr_to(init, slot)?;
+        if let PatKind::Ident(name) = self.arena.pat(inner).kind
+            && self.is_anonymous_function_definition(init)
+        {
+            self.emit_define_function_name(slot, name, span)?;
+        }
+        self.bind_label(skip);
+        self.free_temps(mark);
         if !self.param_uses_slot(inner, moved) && !inner.is_none() {
             self.bind_pattern_from_reg(inner, slot, span)?;
         }

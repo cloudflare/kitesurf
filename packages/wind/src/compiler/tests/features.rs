@@ -933,3 +933,13 @@ fn deep_unary_chain_compiles_and_runs() {
     let multiline = format!("{}0", "!\n".repeat(520));
     assert_eq!(crate::eval_fresh(&multiline).unwrap(), "false");
 }
+
+#[test]
+fn a_parameter_default_names_its_function() {
+    let source = "[(function (p = function () {}) { return p.name; })(), \
+         ((p = () => 1) => p.name)(), ({ m(p = class {}) { return p.name; } }).m(), \
+         (function (p = function own() {}) { return p.name; })(), \
+         (function (p = (0, function () {})) { return p.name; })(), \
+         (function (p = class { static name = 's'; }) { return p.name; })()].join()";
+    assert_eq!(crate::eval_fresh(source).expect("names"), "p,p,p,own,,s");
+}
