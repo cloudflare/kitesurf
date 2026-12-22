@@ -16,10 +16,10 @@ use super::property::{
     own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
-fn is_proxy_object(header: ObjHeader) -> bool {
+pub(super) fn is_proxy_object(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
 }
-fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
+pub(super) fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
     if header.shape != ShapeId::PROXY {
         return header;
     }
@@ -508,80 +508,6 @@ pub(super) fn try_set_own(
     write_own_slot(vm, id, slot.offset, value)?;
     bump_proto_if_needed(vm, id);
     Ok(true)
-}
-#[rustfmt::skip]
-fn set_on_host_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, (id, proto): (ObjectId, ObjectId), recv: Value, atom: Atom, value: Value, strict: bool) -> Result<Option<bool>, JsError> {
-    let (handle, key) = (vm.heap.header(proto).host_handle(), atom_key_value(vm, atom));
-    if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
-        if desc.get.is_some() || desc.set.is_some() {
-            if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) { vm.call_value(setter, recv, &[value], host)?; return Ok(Some(true)); }
-            return if strict { Err(type_error("property has no setter")) } else { Ok(Some(true)) };
-        }
-        if !desc.writable.unwrap_or(true) {
-            return if strict { Err(type_error("inherited property is not writable")) } else { Ok(Some(true)) };
-        }
-        return Ok(Some(false));
-    }
-    if vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto) {
-        let ok = host.host_set_prop(vm, handle, Value::from_object(proto), atom, value)?;
-        return if !ok && strict { Err(type_error("cannot set property on host object")) } else { Ok(Some(true)) };
-    }
-    Ok(None)
-}
-#[rustfmt::skip]
-pub(super) fn set_on_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, recv: Value, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    let mut current = vm.heap.header(id).proto;
-    while let Some(proto) = current {
-        let header = vm.heap.header(proto);
-        if header.kind == ObjectKind::Host {
-            if let Some(handled) = set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)? { return Ok(handled); }
-            current = host.host_get_proto(vm, header.host_handle())?;
-            continue;
-        }
-        if is_proxy_object(header) {
-            normalize_proxy(vm, proto, header);
-            let allowed = proxy::proxy_set(vm, host, proto, atom, value, recv)?;
-            if !allowed && strict { return Err(type_error("proxy set trap returned false")); }
-            return Ok(true);
-        }
-        if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, proto) && let Some(index) = canonical_numeric_index(vm, atom) {
-            return Ok(!typed_numeric_index_valid(vm, proto, index));
-        }
-        if header.shape == ShapeId::DICT {
-            if let Some(dict) = vm.heap.dicts.get_raw(header.aux) && let Some(entry) = dict.get(atom).copied() {
-                return invoke_proto_setter(vm, host, entry, recv, value, strict);
-            }
-        } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-            if !slot.flags.is_writable() && strict { return Err(type_error("inherited property is not writable")); }
-            return Ok(false);
-        }
-        current = header.proto;
-    }
-    Ok(false)
-}
-fn invoke_proto_setter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    entry: crate::shape::DictEntry,
-    recv: Value,
-    value: Value,
-    strict: bool,
-) -> Result<bool, JsError> {
-    if entry.flags.is_accessor() {
-        if is_callable(vm, entry.setter) {
-            vm.call_value(entry.setter, recv, &[value], host)?;
-        } else if strict {
-            return Err(type_error("property has no setter"));
-        }
-        return Ok(true);
-    }
-    if !entry.flags.is_writable() {
-        if strict {
-            return Err(type_error("inherited property is not writable"));
-        }
-        return Ok(false);
-    }
-    Ok(false)
 }
 fn current_frame_strict(vm: &Vm) -> bool {
     vm.frames

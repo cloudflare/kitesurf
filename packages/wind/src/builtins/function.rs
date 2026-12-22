@@ -911,13 +911,13 @@ mod tests {
         );
         assert_eq!(
             eval(
-                "function C() {}; C[Symbol.hasInstance] = function() { return 7; }; C.bind(null)[Symbol.hasInstance]({})"
+                "function C() {}; Object.defineProperty(C, Symbol.hasInstance, { value: function() { return 7 } }); C.bind(null)[Symbol.hasInstance]({})"
             ),
             "true"
         );
         assert_eq!(
             eval(
-                "function C() {}; C[Symbol.hasInstance] = function() { return 0; }; C.bind(null)[Symbol.hasInstance]({})"
+                "function C() {}; Object.defineProperty(C, Symbol.hasInstance, { value: function() { return 0 } }); C.bind(null)[Symbol.hasInstance]({})"
             ),
             "false"
         );

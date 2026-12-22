@@ -18,6 +18,7 @@ mod frame;
 mod host_class;
 mod ic;
 mod ic_cold;
+mod inherited_set;
 mod iter;
 pub(crate) mod ops;
 mod private_ops;

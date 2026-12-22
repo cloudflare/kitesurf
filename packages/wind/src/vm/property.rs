@@ -10,9 +10,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod spread;
-use super::property_cold::{
-    atom_index, get_on_object, get_primitive_property, set_on_proto, try_set_own,
-};
+use super::inherited_set::{Inherited, set_on_proto};
+use super::property_cold::{atom_index, get_on_object, get_primitive_property, try_set_own};
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};
 pub use super::property_cold::{delete_property, get_own_property_desc, own_enumerable_keys};
 pub(crate) fn type_error(message: &str) -> JsError {
@@ -278,8 +277,10 @@ pub fn set_property(
     if try_set_own(vm, host, id, target, atom, value, strict)? {
         return Ok(true);
     }
-    if set_on_proto(vm, host, id, target, atom, value, strict)? {
-        return Ok(true);
+    match set_on_proto(vm, host, id, target, atom, value, strict)? {
+        Inherited::Handled => return Ok(true),
+        Inherited::Refused => return Ok(false),
+        Inherited::Absent => {}
     }
     if header.flags & FLAG_EXTENSIBLE == 0 || !header.is_extensible() {
         if strict {
@@ -704,8 +705,10 @@ fn set_ordinary_index(
     if try_set_own(vm, host, id, recv, atom, value, strict)? {
         return Ok(true);
     }
-    if set_on_proto(vm, host, id, recv, atom, value, strict)? {
-        return Ok(true);
+    match set_on_proto(vm, host, id, recv, atom, value, strict)? {
+        Inherited::Handled => return Ok(true),
+        Inherited::Refused => return Ok(false),
+        Inherited::Absent => {}
     }
     let header = vm.heap.header(id);
     if !header.is_extensible() {
