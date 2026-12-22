@@ -27,6 +27,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
+use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::FuncCtx;
 use crate::compiler::scope::{AtomSet, Binding, BindingKind, Resolved, ScopeFrame, UpvalueCache};
@@ -81,6 +82,7 @@ pub(super) struct SinglePass<'a> {
     peeked: Option<Token>,
     ident_cache: IdentCache,
     scratch_jump: Vec<bool>,
+    buffers: BufferPool,
     pub funcs: Vec<FuncCtx>,
     pub cur_func: usize,
     pub next_binding_id: u32,
@@ -138,6 +140,7 @@ impl<'a> SinglePass<'a> {
             peeked: None,
             ident_cache,
             scratch_jump: Vec::new(),
+            buffers: BufferPool::default(),
             funcs: Vec::new(),
             cur_func: 0,
             next_binding_id: 1,
@@ -297,8 +300,8 @@ impl<'a> SinglePass<'a> {
         FuncCtx {
             parent,
             strict,
-            code: Vec::with_capacity(24),
-            spans: Vec::with_capacity(24),
+            code: Vec::new(),
+            spans: Vec::new(),
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
@@ -347,7 +350,9 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn push_func(&mut self, parent: Option<usize>, strict: bool, name: Atom) {
         let index = self.funcs.len();
-        self.funcs.push(Self::new_frame(parent, strict, name));
+        let mut frame = Self::new_frame(parent, strict, name);
+        self.buffers.lend(&mut frame);
+        self.funcs.push(frame);
         self.unresolved.push(Vec::new());
         self.dst_stack.push(self.pending_dst.take());
         self.fresh_stack.push(self.fresh_dst.take());
@@ -684,21 +689,22 @@ impl<'a> SinglePass<'a> {
                 f.source_span.end = end;
             }
         }
+        let finished = self.buffers.finish(&mut f);
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
             length: f.param_count,
             max_regs,
-            code: f.code,
+            code: finished.code,
             consts: f.consts,
             atoms: f.chunk_atoms,
-            ics: f.ics,
+            ics: finished.ics,
             pics: Vec::new(),
             upvalues: f.upvalues,
             handlers: Vec::new(),
             child_chunks: f.child_chunks,
-            spans: SpanTable::pack(&f.spans),
+            spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
             body_start: 0,
