@@ -5,6 +5,7 @@
 import { cpuMs } from "./cpu.mjs";
 
 const LOAD_MS = 40_000;
+const REPLAY_MS = 12_000;
 const QUIET_MS = 1_500;
 // A recording answers at once, so a pause between two requests is short.
 const REPLAY_QUIET_MS = 400;
@@ -40,19 +41,21 @@ async function settle(recording, pids, deadline) {
  * @returns {Promise<{settled: boolean, ms: number, cpu: number}>} */
 export async function loadPage(client, origin, recording, pids) {
   const start = performance.now();
+  const limit = recording.replaying && pids ? REPLAY_MS : LOAD_MS;
   const cpu = cpuMs(pids);
   const navigated = client.call("Page.navigate", { url: origin }).then(({ errorText }) => {
     if (errorText) throw new Error(errorText);
   });
-  await Promise.race([navigated, sleep(LOAD_MS)]);
-  const done = await settle(recording, pids, start + LOAD_MS);
+  await Promise.race([navigated, sleep(limit)]);
+  const done = await settle(recording, pids, start + limit);
   return { settled: done.settled, ms: done.end - start, cpu: done.cpu - cpu };
 }
 
-/** Ends the page, so that none of its work counts for the load after it. */
+/** Ends the page, so that none of its work counts for the load after it.
+ * @returns {Promise<void>} */
 export async function closePage(client, recording, pids) {
   await client.call("Page.navigate", { url: "about:blank" });
-  await settle(recording, pids, performance.now() + 5_000);
+  await settle(recording, pids, performance.now() + 2_000);
 }
 
 const FACTS = `({

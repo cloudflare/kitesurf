@@ -10,10 +10,10 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const PAGE_TIMEOUT_MS = 400_000;
 const here = import.meta.dirname;
 const built = resolve(here, "../engine/dist");
 const [part, parts, mode] = process.argv.slice(2);
+const PAGE_TIMEOUT_MS = mode === "compare" ? 100_000 : 400_000;
 const command =
   mode === "compare"
     ? [resolve(here, "web-compare.mjs"), resolve(here, "baseline-engine/dist"), built]

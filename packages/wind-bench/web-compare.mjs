@@ -15,7 +15,8 @@ import { closePage, loadPage, pageFacts } from "./web-load.mjs";
 const [baseline, candidate, origin] = process.argv.slice(2);
 const MIN_PAIRS = 2;
 const MAX_PAIRS = 5;
-const BUDGET_MS = Number(process.env.WEB_BUDGET_MS ?? 35_000);
+const WARM_UPS = 2;
+const BUDGET_MS = 30_000;
 const started = performance.now();
 
 const recording = new Recording();
@@ -34,17 +35,22 @@ async function start(dist) {
   return { miniflare, client, pids, cpu: [], wall: [], settled: [] };
 }
 
-const engines = [await start(baseline), await start(candidate)];
+// V8 optimizes the engine during its first loads, so both engines must have the same number of
+// loads behind them. A third one makes the recording.
+const recorder = await start(baseline);
+const engines = [];
 try {
-  const [first] = engines;
-  await loadPage(first.client, origin, recording, first.pids);
-  await closePage(first.client, recording, first.pids);
+  await loadPage(recorder.client, origin, recording, recorder.pids);
+  recorder.client.close();
+  await recorder.miniflare.dispose();
   recording.replaying = true;
-  // The first load of each engine compiles its code, so it does not count.
-  for (const engine of engines) {
-    await loadPage(engine.client, origin, recording, engine.pids);
-    engine.page = await pageFacts(engine.client);
-    await closePage(engine.client, recording, engine.pids);
+  engines.push(await start(baseline), await start(candidate));
+  for (let load = 0; load < WARM_UPS; load++) {
+    for (const engine of engines) {
+      await loadPage(engine.client, origin, recording, engine.pids);
+      engine.page = await pageFacts(engine.client);
+      await closePage(engine.client, recording, engine.pids);
+    }
   }
   for (let pair = 0; pair < MAX_PAIRS; pair++) {
     if (pair >= MIN_PAIRS && performance.now() - started > BUDGET_MS) break;
