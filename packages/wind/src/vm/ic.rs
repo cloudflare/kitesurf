@@ -82,6 +82,9 @@ pub(crate) fn fast_pic_set(
                 unsafe { *view.cells.add(word_index as usize) = value.to_bits() };
                 return true;
             }
+            kind if kind == IcKind::OwnOverflow as u32 && (entry.aux >> 8) & 1 != 0 => {
+                return own_overflow_set(vm, entry.shape, entry.slot_or_target, id, value);
+            }
             kind if kind == IcKind::TransitionInline as u32 => {
                 let offset = entry.aux >> 8;
                 if offset > 0xFF || offset >= inline_cap {
@@ -180,8 +183,29 @@ pub(super) fn fast_set_prop(
         fast_transition_set(vm, pin, cache, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
         fast_pic_set(vm, pin.raw(), cache, id, value, defines)
+    } else if kind == IcKind::OwnOverflow as u32 && cache.aux & (1 << 8) != 0 {
+        own_overflow_set(vm, cache.shape, cache.slot_or_pic, id, value)
     } else {
         false
+    }
+}
+
+/// Writes a property outside the cell of its object, as all after the eighth are. Large objects
+/// keep most of their state there, and the slow path would look the name up every time.
+#[inline(never)]
+fn own_overflow_set(vm: &mut Vm, shape: ShapeId, slot: u32, id: ObjectId, value: Value) -> bool {
+    let header = vm.heap.header(id);
+    if header.shape != shape || header.flags & FLAG_IS_PROTO != 0 {
+        return false;
+    }
+    let index = (slot & 0x7FFF).checked_sub(u32::from(header.inline_cap));
+    let values = vm.heap.overflows.get_raw_mut(header.aux);
+    match index.zip(values) {
+        Some((index, values)) if (index as usize) < values.len() => {
+            values[index as usize] = value;
+            true
+        }
+        _ => false,
     }
 }
 
