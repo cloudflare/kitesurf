@@ -86,7 +86,10 @@ export function plan(root, iterations = 3) {
     const setup = `JetStream.preload = ${JSON.stringify(preload)};\n`;
     const inline = (url, source) => ({ url, source: () => source });
     workloads.set(entry.name, [
-      { url: "prelude.js", source: () => readFileSync(import.meta.dirname + "/prelude.js", "utf8") },
+      {
+        url: "prelude.js",
+        source: () => readFileSync(import.meta.dirname + "/prelude.js", "utf8"),
+      },
       inline("setup.js", setup + (entry.deterministicRandom ? seeded : "")),
       ...entry.files.map((file) => ({
         url: file,
