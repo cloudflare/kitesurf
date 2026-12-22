@@ -114,7 +114,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn chain_needs_optional(&self, expr: ExprId) -> bool {
+    pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;
         loop {
             match &self.arena.expr(id).kind {

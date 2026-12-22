@@ -449,6 +449,67 @@ fn small_template_literal_uses_template_concat() {
     assert_eq!(template_concat, 1);
 }
 
+#[test]
+fn row43_deep_plain_call_chain() {
+    let mut source = String::from("function f(){var calls=0; function g(){calls++; return g;} g()");
+    for _ in 0..299 {
+        source.push_str("()");
+    }
+    source.push_str("; return calls;} f()");
+    assert_eq!(eval(&source), "300");
+}
+
+#[test]
+fn row44_long_method_chain() {
+    let mut source =
+        String::from("(function(){ var o={n:0,m(x){this.n+=x; return this;}}; return o.m(1)");
+    for _ in 0..299 {
+        source.push_str(".m(1)");
+    }
+    source.push_str(".n; })()");
+    assert_eq!(eval(&source), "300");
+}
+
+#[test]
+fn row45_method_chain_argument_order() {
+    let source = "(function(){ var log=[]; var o={a(x){log.push('a:'+x);return this;},b(x){log.push('b:'+x);return this;}}; o.a(log.push('arg-a'),1).b(log.push('arg-b'),2); return log.join(','); })()";
+    assert_eq!(eval(source), "arg-a,a:1,arg-b,b:3");
+}
+
+#[test]
+fn row46_deep_two_argument_call_nesting() {
+    let mut inner = String::from("0");
+    for _ in 0..100 {
+        inner = format!("add({inner},1)");
+    }
+    let source = format!("(function(){{ function add(x,y){{return x+y;}} return {inner}; }})()");
+    assert_eq!(eval(&source), "100");
+}
+
+#[test]
+fn row47_base_object_evaluated_once_in_chain() {
+    let source = "(function(){ var n=0; function get(){n++; return {m(){return this;}};} var a=get().m().m(); return n+':'+(a===a); })()";
+    assert_eq!(eval(source), "1:true");
+}
+
+#[test]
+fn row48_optional_method_call() {
+    let source = "var o={m(){return this;}}; (o?.m())===o";
+    assert_eq!(eval(source), "true");
+}
+
+#[test]
+fn method_chain_uses_fixed_window() {
+    let mut source = String::from("function f(){ var o={m(x){return this;}}; return o.m(1)");
+    for _ in 0..299 {
+        source.push_str(".m(1)");
+    }
+    source.push_str("; }");
+    let (chunks, atoms, _) = compile_source(&source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert!(body.max_regs <= 20, "max_regs {}", body.max_regs);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;
