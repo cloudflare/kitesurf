@@ -17,6 +17,7 @@ interface FakeNode {
   localName: string;
   nodeValue: string;
   attributes: string[];
+  is?: string;
   parent: number;
   children: number[];
 }
@@ -94,10 +95,12 @@ export class FakeDom {
     this.nodes[id].nodeValue = text;
     return true;
   }
+  private attributeIndex(id: number, name: string): number {
+    return this.nodes[id].attributes.findIndex((entry, i) => i % 2 === 0 && entry === name);
+  }
   removeAttribute(id: number, name: string): boolean {
-    const { attributes } = this.nodes[id];
-    const at = attributes.findIndex((entry, i) => i % 2 === 0 && entry === name);
-    if (at >= 0) attributes.splice(at, 2);
+    const at = this.attributeIndex(id, name);
+    if (at >= 0) this.nodes[id].attributes.splice(at, 2);
     return at >= 0;
   }
   textContent(id: number): string {
@@ -128,11 +131,22 @@ export class FakeDom {
     if (shadow !== undefined) below.unshift(shadow);
     return [id, ...below.flatMap((child) => this.withShadowTrees(child))];
   }
-  customElementCandidates(root: number, includeRoot: boolean, name: string): number[] {
+  customElementCandidates(root: number, includeRoot: boolean, name: string, is: string): number[] {
     return this.withShadowTrees(root).filter((id) => {
+      if (!includeRoot && id === root) return false;
       const { localName } = this.nodes[id];
-      return (includeRoot || id !== root) && (name ? localName === name : localName.includes("-"));
+      const value = this.isValue(id);
+      if (name === "") return localName.includes("-") || (is === "*" && value !== undefined);
+      return localName === name && (is === "" || value === is);
     });
+  }
+  setIsValue(id: number, is: string): boolean {
+    this.nodes[id].is = is;
+    return true;
+  }
+  isValue(id: number): string | undefined {
+    const at = this.attributeIndex(id, "is");
+    return this.nodes[id].is ?? (at >= 0 ? this.nodes[id].attributes[at + 1] : undefined);
   }
   attachShadow(host: number): number {
     const root = this.add(DOCUMENT_FRAGMENT_NODE, "#document-fragment");

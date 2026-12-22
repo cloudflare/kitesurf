@@ -47,6 +47,7 @@ import {
   queueAdopted,
   queueDisconnected,
   queueDisconnectedChildren,
+  upgradeCopied,
   withCustomElementReactions,
 } from "./custom-element-reactions.js";
 import {
@@ -1347,6 +1348,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
             clone.setAttribute(attrs[i], attrs[i + 1]);
           } catch {}
         }
+        upgradeCopied(this, clone);
         cloneNode = clone;
       } else {
         const id = dom.deepCloneNode(this._id);

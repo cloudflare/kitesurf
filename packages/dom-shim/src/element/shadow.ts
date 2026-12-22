@@ -77,7 +77,7 @@ function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLSlotElement");
+    checkInternalConstruct(token, "HTMLSlotElement", new.target);
   }
   assignedNodes(options?: Idl.AssignedNodesOptions): Idl.Node[] {
     try {

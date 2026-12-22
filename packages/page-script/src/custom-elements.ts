@@ -35,8 +35,11 @@ interface ElementClass {
   readonly formAssociated?: unknown;
 }
 
+// An element with a name of its own has the same tagName and localName. A customized built-in
+// element has the localName that its class extends, and its tagName in the `is` attribute.
 interface Definition {
   readonly tagName: string;
+  readonly localName: string;
   readonly elementClass: ElementClass;
   readonly prototype: object;
   readonly callbacks: ReadonlyMap<CallbackName, Function>;
@@ -59,21 +62,37 @@ interface PageElement {
   readonly attributes?: ListOf<PageAttribute>;
 }
 
+// What the constructor of a defined class creates.
+// `is` is absent for an element with a name of its own.
+export interface ElementNames {
+  readonly localName: string;
+  readonly is?: string;
+}
+
 export interface CustomElementHost {
-  readonly tagNames: WeakMap<object, string>;
-  readonly candidates: (rootId: number, includeRoot: boolean, tagName: string) => Iterable<number>;
+  readonly names: WeakMap<object, ElementNames>;
+  readonly candidates: (
+    rootId: number,
+    includeRoot: boolean,
+    localName: string,
+    is: string,
+  ) => Iterable<number>;
   readonly elementFor: (nodeId: number) => object | null;
 }
 
 export interface CustomElementRegistry {
-  define(tagName: string, elementClass: ElementClass): void;
+  define(tagName: string, elementClass: ElementClass, options?: { extends?: unknown }): void;
   get(tagName: string): ElementClass | undefined;
   whenDefined(tagName: string): Promise<ElementClass>;
   upgrade(root: unknown): void;
   polyfillWrapFlushCallback(): void;
 }
 
-function readDefinition(tagName: string, elementClass: ElementClass): Definition {
+function readDefinition(
+  tagName: string,
+  localName: string,
+  elementClass: ElementClass,
+): Definition {
   const { prototype } = elementClass;
   const callbacks = new Map<CallbackName, Function>();
   const readCallbacks = (names: readonly CallbackName[]): void => {
@@ -86,10 +105,12 @@ function readDefinition(tagName: string, elementClass: ElementClass): Definition
   const observed = callbacks.has("attributeChangedCallback") ? elementClass.observedAttributes : [];
   const observedAttributes = new Set(Array.from(observed || [], String));
   const disabledFeatures = new Set(Array.from(elementClass.disabledFeatures || [], String));
-  const formAssociated = Boolean(elementClass.formAssociated);
-  if (formAssociated) readCallbacks(FORM_CALLBACK_NAMES);
+  const wantsForm = Boolean(elementClass.formAssociated);
+  if (wantsForm) readCallbacks(FORM_CALLBACK_NAMES);
+  const formAssociated = wantsForm && localName === tagName;
   return {
     tagName,
+    localName,
     elementClass,
     prototype,
     callbacks,
@@ -99,13 +120,17 @@ function readDefinition(tagName: string, elementClass: ElementClass): Definition
   };
 }
 
-function hearsFormState({ callbacks }: Definition): boolean {
+function hearsFormState({ callbacks, formAssociated }: Definition): boolean {
+  if (!formAssociated) return false;
   return callbacks.has("formAssociatedCallback") || callbacks.has("formDisabledCallback");
 }
 
 export function createCustomElementRegistry(host: CustomElementHost): CustomElementRegistry {
   const ksInternals = getInternals();
   const definitions = new Map<string, Definition>();
+  // The definitions of customized built-in elements, by the prototype that an upgrade gives them.
+  // Their names say nothing about them.
+  const customizedBuiltins = new Map<object, Definition>();
   const upgradingElements = new WeakSet<object>();
   const failedElements = new WeakSet<object>();
   // Elements whose last queued callback left them connected. An operation can take an element out
@@ -118,20 +143,29 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const formStates = new WeakMap<object, FormState>();
   let followsFormStates = false;
 
-  const definitionOf = (element: object): Definition | undefined =>
-    definitions.get(String(Reflect.get(element, "localName") || ""));
-
-  const isInstance = (element: object, definition: Definition): boolean =>
-    definition.prototype.isPrototypeOf(element) && !failedElements.has(element);
-
-  const isAutonomousElement = (element: object): boolean => {
-    const definition = definitionOf(element);
-    return !!definition && isInstance(element, definition);
+  const definitionByName = (element: object): Definition | undefined => {
+    const localName = String(Reflect.get(element, "localName") || "");
+    const definition = definitions.get(localName);
+    return definition?.localName === localName ? definition : undefined;
   };
 
-  const isFormAssociated = (element: object): boolean => {
-    const definition = definitionOf(element);
-    return !!definition?.formAssociated && isInstance(element, definition);
+  // The definition that upgrades an element: by its name, or by its `is` attribute.
+  // Reading the attribute is the slow part, so an upgraded element is told by its prototype.
+  const definitionOf = (element: object): Definition | undefined => {
+    const named = definitionByName(element);
+    if (named || customizedBuiltins.size === 0) return named;
+    const is = ksInternals.isValueOf?.(element);
+    const customized = is ? definitions.get(is) : undefined;
+    return customized?.localName === Reflect.get(element, "localName") ? customized : undefined;
+  };
+
+  const expectedDefinitionOf = (element: object): Definition | undefined =>
+    definitionByName(element) ?? customizedBuiltins.get(Object.getPrototypeOf(element));
+
+  const upgradedDefinitionOf = (element: object): Definition | undefined => {
+    const definition = expectedDefinitionOf(element);
+    if (!definition?.prototype.isPrototypeOf(element)) return undefined;
+    return failedElements.has(element) ? undefined : definition;
   };
 
   const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
@@ -254,10 +288,11 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     }
   };
 
-  const observesAttribute = (element: object, name: string): boolean => {
-    const definition = definitionOf(element);
-    return !!definition?.observedAttributes.has(name) && isInstance(element, definition);
-  };
+  const isFormAssociated = (element: object): boolean =>
+    upgradedDefinitionOf(element)?.formAssociated === true;
+
+  const observesAttribute = (element: object, name: string): boolean =>
+    upgradedDefinitionOf(element)?.observedAttributes.has(name) === true;
 
   // Other documents have no registry and a DOMParser one's ids are its handle's. Markup parsed
   // into a created document reads this ownerDocument, so the scriptless check walks ancestors.
@@ -271,10 +306,11 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const candidatesUnder = (
     rootId: number,
     includeRoot: boolean,
-    tagName: string,
+    localName = "",
+    is = customizedBuiltins.size > 0 ? "*" : "",
   ): PageElement[] => {
     const elements: PageElement[] = [];
-    for (const id of host.candidates(rootId, includeRoot, tagName)) {
+    for (const id of host.candidates(rootId, includeRoot, localName, is)) {
       const element = host.elementFor(id);
       if (element) elements.push(element as PageElement);
     }
@@ -284,11 +320,12 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const customElementCandidates = (
     root: object,
     includeRoot: boolean,
-    tagName: string,
+    localName?: string,
+    is?: string,
   ): PageElement[] => {
     const rootId: unknown = Reflect.get(root, "_id");
     if (typeof rootId !== "number" || rootId < 0 || !inPageTree(root as PageElement)) return [];
-    return candidatesUnder(rootId, includeRoot, tagName);
+    return candidatesUnder(rootId, includeRoot, localName, is);
   };
 
   const upgradeIfDefined = (element: PageElement): void => {
@@ -298,7 +335,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
 
   const upgradeParsed = (nodeIds: readonly number[]): void => {
     for (const id of nodeIds) {
-      for (const element of candidatesUnder(id, true, "")) upgradeIfDefined(element);
+      for (const element of candidatesUnder(id, true)) upgradeIfDefined(element);
     }
   };
 
@@ -317,7 +354,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
 
   const queueDisconnected = (elements: readonly object[], leavingId: number): void => {
     for (const element of elements) {
-      const definition = definitionOf(element);
+      const definition = expectedDefinitionOf(element);
       if (!definition || !connectedElements.delete(element)) continue;
       queue(element, callbackReaction(element, definition, "disconnectedCallback"));
       queue(element, formStateReaction(element, definition, leavingId));
@@ -333,25 +370,24 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   };
 
   const queueFormStates = (root: PageElement): void => {
-    for (const element of candidatesUnder(root._id, true, "")) {
-      const definition = definitionOf(element);
-      if (!definition || !isInstance(element, definition)) continue;
-      if (upgradingElements.has(element)) continue;
+    for (const element of candidatesUnder(root._id, true)) {
+      const definition = upgradedDefinitionOf(element);
+      if (!definition || upgradingElements.has(element)) continue;
       queue(element, formStateReaction(element, definition));
     }
   };
 
   const queueAdopted = (elements: readonly object[], from: unknown, to: unknown): void => {
     for (const element of elements) {
-      const definition = definitionOf(element);
-      if (!definition || !isInstance(element, definition)) continue;
-      if (upgradingElements.has(element)) continue;
+      const definition = upgradedDefinitionOf(element);
+      if (!definition || upgradingElements.has(element)) continue;
       queue(element, callbackReaction(element, definition, "adoptedCallback", [from, to]));
     }
   };
 
-  ksInternals.upgradeCustomElement = (element, tagName) => {
-    const definition = definitions.get(tagName);
+  ksInternals.upgradeCustomElement = (element, tagName, mayHaveIs) => {
+    if (!mayHaveIs && !definitions.has(tagName)) return;
+    const definition = definitionOf(element);
     if (definition) upgradeCustomElement(element as PageElement, definition, false);
   };
   const queueAttributeChange = (
@@ -371,31 +407,45 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     observesAttribute(element, name) || changesFormState(element, name);
   ksInternals.notifyCustomElementAttributeChanged = (element, ...change) => {
     const [name] = change;
-    const definition = definitionOf(element);
-    if (definition && observesAttribute(element, name)) {
+    const definition = upgradedDefinitionOf(element);
+    if (definition?.observedAttributes.has(name)) {
       queueAttributeChange(element, definition, change);
     }
     if (changesFormState(element, name)) queueFormStates(element as PageElement);
   };
-  ksInternals.isAutonomousElement = isAutonomousElement;
+  ksInternals.isAutonomousElement = (element) => {
+    const definition = upgradedDefinitionOf(element);
+    return !!definition && definition.localName === definition.tagName;
+  };
   ksInternals.customElementDisables = (element, feature) =>
     definitionOf(element)?.disabledFeatures.has(feature) ?? false;
   ksInternals.queueFormReset = (element) => {
-    const definition = definitionOf(element);
+    const definition = upgradedDefinitionOf(element);
     if (definition) queue(element, callbackReaction(element, definition, "formResetCallback"));
   };
   ksInternals.notifyConnected = (root) => {
     const rootElement = root as PageElement;
     if (definitions.size === 0 || rootElement.nodeType !== 1 || !rootElement.isConnected) return;
     const upgradable = inPageTree(rootElement);
-    for (const element of candidatesUnder(rootElement._id, true, "")) connect(element, upgradable);
+    for (const element of candidatesUnder(rootElement._id, true)) connect(element, upgradable);
   };
 
   return {
-    define(tagName, elementClass) {
+    define(tagName, elementClass, options = {}) {
       if (definitions.has(tagName)) return;
-      const definition = readDefinition(tagName, elementClass);
+      const extended = options?.extends;
+      const is = extended === undefined ? undefined : String(tagName);
+      const localName = String(extended ?? tagName);
+      if (is !== undefined && localName.includes("-")) {
+        throw new DOMException(`define: no built-in element ${localName}`, "NotSupportedError");
+      }
+      const definition = readDefinition(tagName, localName, elementClass);
       definitions.set(tagName, definition);
+      if (is !== undefined) {
+        customizedBuiltins.set(definition.prototype, definition);
+        ksInternals.isCustomizedBuiltin = (candidate) =>
+          host.names.get(candidate)?.is !== undefined;
+      }
       ksInternals.upgradeParsedCustomElements = upgradeParsed;
       if (hearsFormState(definition)) followsFormStates = true;
       if (definition.callbacks.has("disconnectedCallback") || hearsFormState(definition)) {
@@ -404,10 +454,10 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       if (definition.callbacks.has("adoptedCallback")) ksInternals.queueAdopted = queueAdopted;
       if (definition.formAssociated) ksInternals.isFormAssociated = isFormAssociated;
       try {
-        host.tagNames.set(elementClass, String(tagName));
+        host.names.set(elementClass, { localName, is });
       } catch {}
       const pageDocument: object = Reflect.get(globalThis, "document");
-      for (const element of customElementCandidates(pageDocument, false, String(tagName))) {
+      for (const element of customElementCandidates(pageDocument, false, localName, is ?? "")) {
         upgradeCustomElement(element, definition, element.isConnected === true);
       }
       const resolvers = whenDefinedResolvers.get(tagName);
@@ -432,7 +482,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       if (!root || typeof root !== "object" || typeof Reflect.get(root, "nodeType") !== "number") {
         throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
       }
-      for (const element of customElementCandidates(root, true, "")) upgradeIfDefined(element);
+      for (const element of customElementCandidates(root, true)) upgradeIfDefined(element);
     },
     polyfillWrapFlushCallback() {},
   };

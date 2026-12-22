@@ -7,7 +7,7 @@
 import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
-import { createCustomElementRegistry } from "./custom-elements.ts";
+import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
 import {
   ks_bridge_buffer_bytes,
@@ -518,10 +518,9 @@ function installWebAssemblyShim(): void {
 // installGlobals runs again on teardown; Function and eval are patched once.
 let functionPatched = false;
 let evalPatched = false;
-// Reverse registry (ctor to defined tag), filled by customElements.define() and read by the
-// HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
-// but every call re-wraps HTMLElement, so both must see the same map.
-const ctorTagNames = new WeakMap<object, string>();
+// What each defined class constructs, filled by customElements.define() and read by HTMLElement's
+// constructor. Every installGlobals wraps HTMLElement again, but only the first makes a registry.
+const definedNames = new WeakMap<object, ElementNames>();
 
 // Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
 // WPT runner serves every test from http://web-platform.test:8000, including its .https.any
@@ -3011,21 +3010,23 @@ export function installGlobals(
             super(...args);
             return;
           }
+          const names = definedNames.get(new.target);
+          // A class can extend only the interface of the built-in element it was defined for.
+          // The element still has that interface's prototype here.
+          const become = (element: object) => {
+            const { prototype } = new.target;
+            if (names?.is && !Object.getPrototypeOf(element).isPrototypeOf(prototype)) {
+              throw new TypeError("Illegal constructor");
+            }
+            return Object.setPrototypeOf(element, prototype);
+          };
           const frame = upgradeTargets[upgradeTargets.length - 1];
           if (frame && !frame.consumed) {
             frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
+            return become(frame.target);
           }
-          const tag = ctorTagNames.get(new.target);
-          const mint = ksInternals.createElementNoUpgrade;
-          if (tag && typeof mint === "function") {
-            const element = mint(tag);
-            if (element) {
-              Object.setPrototypeOf(element, new.target.prototype);
-              return element;
-            }
-          }
+          const element = names && ksInternals.createElementNoUpgrade?.(names.localName, names.is);
+          if (element) return become(element);
           super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
         }
       };
@@ -3067,7 +3068,7 @@ export function installGlobals(
     }
     if (typeof globalThis.customElements !== "object") {
       globalThis.customElements = createCustomElementRegistry({
-        tagNames: ctorTagNames,
+        names: definedNames,
         candidates: (...args) => state.dom?.customElementCandidates(...args) ?? [],
         elementFor: (id) => state.resolveNodeId(id),
       });

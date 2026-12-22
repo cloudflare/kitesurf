@@ -7,7 +7,7 @@
 
 import { ELEMENT_NODE } from "./constants.js";
 import { ksInternals } from "./internals.js";
-import { liveWrapper } from "./registries.js";
+import { hasParsedHandle, liveWrapper } from "./registries.js";
 import { dom, inScriptlessDocument } from "./state.js";
 
 type Reaction = () => void;
@@ -115,6 +115,37 @@ export function recordParsedChildren(parent: { _id: number }): void {
   parsed.push(Array.from(dom.childIds(parent._id)));
 }
 
+// A created element is constructed at once, so its constructor has run when the page gets it. An
+// error of the page's own code must not reach the caller.
+export function upgradeCreated(element: object, tagName: string, mayHaveIs = false): void {
+  const upgrade = ksInternals.upgradeCustomElement;
+  if (upgrade) attempt(() => runAsOwnOperation(() => upgrade(element, tagName, mayHaveIs)));
+}
+
+// Whether a script created an element with an `is` value, so that only then a copy asks for one.
+// Markup has it as an attribute, which copies have anyway.
+let hasIsValues = false;
+
+export function setIsValue(id: number, is: string): void {
+  hasIsValues = true;
+  dom.setIsValue(id, is);
+}
+
+interface CopiedElement {
+  readonly _id: number;
+  readonly localName: string;
+}
+
+// A copy gets its `is` after its creation, like its attributes. Only that can make a built-in
+// element custom, so other pages skip the upgrade.
+export function upgradeCopied(source: { readonly _id: number }, copy: CopiedElement): void {
+  if (hasIsValues && !hasParsedHandle(source)) {
+    const is = dom.isValue(source._id);
+    if (is !== undefined) dom.setIsValue(copy._id, is);
+  }
+  if (ksInternals.isCustomizedBuiltin) upgradeCreated(copy, copy.localName, true);
+}
+
 interface TreeNode {
   readonly _id: number;
   readonly nodeType: number;
@@ -125,7 +156,8 @@ interface TreeNode {
 // here would keep it for nothing.
 function wrappedCandidates(rootId: number): object[] {
   const elements: object[] = [];
-  for (const id of dom.customElementCandidates(rootId, true, "")) {
+  const is = ksInternals.isCustomizedBuiltin ? "*" : "";
+  for (const id of dom.customElementCandidates(rootId, true, "", is)) {
     const element = liveWrapper(id);
     if (element) elements.push(element);
   }

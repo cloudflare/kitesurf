@@ -91,15 +91,47 @@ fn lists_custom_element_candidates_in_shadow_including_order() {
     let [one, three, four, other] = ["#one", "#three", "#four", "#other"].map(|s| id(&dom, s));
 
     assert_eq!(
-        dom.custom_element_candidates(body, false, "x-a"),
+        dom.custom_element_candidates(body, false, "x-a", ""),
         [one, two, three, four]
     );
     assert_eq!(
-        dom.custom_element_candidates(body, false, ""),
+        dom.custom_element_candidates(body, false, "", ""),
         [one, two, three, four, other]
     );
-    assert_eq!(dom.custom_element_candidates(one, true, ""), [one]);
-    assert!(dom.custom_element_candidates(one, false, "").is_empty());
+    assert_eq!(dom.custom_element_candidates(one, true, "", ""), [one]);
+    assert!(dom.custom_element_candidates(one, false, "", "").is_empty());
+}
+
+#[test]
+fn lists_built_in_elements_by_their_is_value_only_when_asked() {
+    let dom = DomHandle::new(
+        "<body><p id=one is=x-p></p><x-a id=two></x-a><p id=plain></p><p id=three is=x-q></p>\
+         <b id=four is=x-p></b></body>",
+        "https://example.test/",
+    );
+    let body = id(&dom, "body");
+    let [one, two, three, four] = ["#one", "#two", "#three", "#four"].map(|s| id(&dom, s));
+
+    assert_eq!(
+        dom.custom_element_candidates(body, false, "", "*"),
+        [one, two, three, four]
+    );
+    assert_eq!(dom.custom_element_candidates(body, false, "", ""), [two]);
+    assert_eq!(
+        dom.custom_element_candidates(body, false, "p", "x-p"),
+        [one]
+    );
+
+    let created = dom.create_element("p");
+    assert!(dom.set_is_value(created, "x-p"));
+    assert!(dom.append_child_node(body, created));
+    assert_eq!(
+        dom.custom_element_candidates(body, false, "p", "x-p"),
+        [one, created]
+    );
+    assert_eq!(dom.is_value(one).as_deref(), Some("x-p"));
+    assert_eq!(dom.is_value(created).as_deref(), Some("x-p"));
+    assert_eq!(dom.is_value(two), None);
 }
 
 #[test]
@@ -113,7 +145,7 @@ fn lists_custom_element_candidates_deeper_than_the_call_stack() {
         .stack_size(SMALL_STACK_BYTES)
         .spawn(move || {
             let dom = DomHandle::new(&html, "https://example.test/");
-            dom.custom_element_candidates(id(&dom, "body"), false, "")
+            dom.custom_element_candidates(id(&dom, "body"), false, "", "")
                 .len()
         })
         .expect("spawn walker thread")

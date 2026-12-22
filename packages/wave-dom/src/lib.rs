@@ -1500,6 +1500,15 @@ impl Document {
         true
     }
 
+    /// Set the custom element name that a script creates a built-in element with.
+    pub fn set_is_value(&mut self, node: NodeId, value: &str) -> bool {
+        let Some(el) = self.element_mut(node) else {
+            return false;
+        };
+        el.ensure_rare().is_value = Some(value.into());
+        true
+    }
+
     /// Allocate and attach a shadow root to `host`, returning its node id.
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
         let host_links = *self.links(host)?;
@@ -6713,7 +6722,7 @@ impl Document {
     }
 
     fn clone_element_shallow(&mut self, node: NodeId) -> Option<NodeId> {
-        let (local, ns, prefix, custom_ns, attrs, inline_style) = {
+        let (local, ns, prefix, custom_ns, attrs, inline_style, is_value) = {
             let el = self.element(node)?;
             let start = el.attr_start as usize;
             let len = el.attr_len as usize;
@@ -6736,6 +6745,7 @@ impl Document {
                 el.custom_namespace().cloned(),
                 attrs,
                 el.inline_style().cloned(),
+                el.is_value().map(str::to_owned),
             )
         };
         let clone = self.create_element(local, ns, prefix);
@@ -6761,6 +6771,9 @@ impl Document {
         if let Some(el) = self.element_mut(clone) {
             el.set_inline_style(inline_style);
             el.state.remove(ElementState::URLTARGET);
+        }
+        if let Some(is_value) = is_value {
+            self.set_is_value(clone, &is_value);
         }
         Some(clone)
     }

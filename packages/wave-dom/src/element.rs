@@ -385,6 +385,7 @@ pub struct RareElementData {
     pub marker_pseudo: Option<NodeId>,
     pub replaced: Option<Box<ReplacedData>>,
     pub selected_option: Option<NodeId>,
+    pub is_value: Option<Box<str>>,
     pub select_has_selection: bool,
     pub may_have_animations: bool,
     pub selector_flags: usize,
@@ -441,6 +442,12 @@ impl ElementData {
     /// Return the exact custom XML namespace of this element, if any.
     pub fn custom_namespace(&self) -> Option<&Namespace> {
         self.rare.as_deref().and_then(|r| r.custom_ns.as_ref())
+    }
+
+    /// The custom element name that a script created this built-in element with, if any. It is no
+    /// attribute, though markup shows it as one.
+    pub fn is_value(&self) -> Option<&str> {
+        self.rare.as_deref().and_then(|r| r.is_value.as_deref())
     }
 
     /// Return the parsed inline `style=""` declaration block, if any.
