@@ -402,9 +402,7 @@ fn push_js_frame(
                 false,
             )
         } else {
-            super::dispatch_cold::call_async_closure(
-                vm, host, callee, chunk, max_regs, strict, this, &args, false,
-            )
+            super::iter::call_async_fn(vm, host, callee, this, &args)
         };
         let value = match result {
             Ok(value) => value,
@@ -577,7 +575,7 @@ fn dispatch_window_call(
             let Some(native) = vm.natives.get(aux as usize).copied() else {
                 return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
             };
-            native.call(vm, host, this, &args)
+            native.call(vm, host, callee_id, this, &args)
         }
         ObjectKind::Host if word3 & u64::from(FLAG_CALLABLE) != 0 => {
             host.host_call(vm, HostHandle::new(payload), this, &args)
@@ -802,9 +800,7 @@ fn invoke_closure_frame(
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc, true);
     }
     if is_async {
-        return super::dispatch_cold::call_async_closure(
-            vm, host, callee, chunk, max_regs, strict, this, args, true,
-        );
+        return super::iter::call_async_fn(vm, host, callee, this, args);
     }
     push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
     vm.run_to_completion(host)
@@ -831,7 +827,7 @@ pub(crate) fn call_value_inner(
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
             };
-            native.call(vm, host, this, args)
+            native.call(vm, host, id, this, args)
         }
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_call(vm, header.host_handle(), this, args)

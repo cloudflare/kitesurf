@@ -7,7 +7,8 @@
 use super::{collect, take_ephemeron_visits, RootScope};
 use crate::heap::{
     ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
-    PromiseData, PromiseState, SlabClass, UpvalueCell, WeakMapData, WeakRefData, PAGE_GRANULES,
+    PromiseData, PromiseState, Reaction, SlabClass, UpvalueCell, WeakMapData, WeakRefData,
+    PAGE_GRANULES,
 };
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
 use crate::value::{ObjectId, SymbolId, Value};
@@ -393,7 +394,8 @@ fn promise_data_values_are_traced() {
         let raw = scope.heap_mut().promises.alloc_raw(PromiseData {
             state: PromiseState::Fulfilled,
             result: Value::from_string(result),
-            reactions: vec![reaction],
+            reactions: smallvec::smallvec![Reaction::Adopt(reaction)],
+            ..PromiseData::default()
         });
         let mut header = ObjHeader::new(ObjectKind::Promise);
         header.payload = u64::from(raw);

@@ -116,7 +116,7 @@ pub(crate) fn builtin_tag(vm: &mut Vm, value: Value) -> String {
             ObjectKind::Arguments => "Arguments",
             ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
             ObjectKind::RegExp => "RegExp", ObjectKind::Date => "Date", ObjectKind::ArrayBuffer => "ArrayBuffer", ObjectKind::TypedArray => "TypedArray",
-            ObjectKind::Generator => if h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
+            ObjectKind::Generator => if vm.heap.generators.get_raw(h.payload as u32).is_some_and(|g| g.queue.is_none()) && h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
             _ => if arguments { "Arguments" } else if let Some(tag) = crate::builtins::number::boxed_tag_name(vm, target) { tag } else if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else { "Object" } } else { "Object" },
         };
         return tag.to_owned();

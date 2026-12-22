@@ -672,6 +672,9 @@ fn free_owned_resources(heap: &mut Heap, id: ObjectId, header: &ObjHeader) {
         ObjectKind::Promise => {
             heap.promises.free_raw(index);
         }
+        ObjectKind::NativeFn if header.flags & FLAG_EXOTIC != 0 => {
+            heap.native_slots.free_raw(index);
+        }
         ObjectKind::Generator => {
             heap.generators.free_raw(index);
         }

@@ -274,12 +274,9 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     }
     let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
     let _async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
-    let wrap_async_gen = prelude_entry(vm, &mut host, result, 6, "async wrap helper");
-    let try_call = prelude_entry(vm, &mut host, result, 7, "try call helper");
-    let try_get = prelude_entry(vm, &mut host, result, 8, "try get helper");
-    let meta_fn = prelude_entry(vm, &mut host, result, 9, "meta helper");
-    let async_return_sentinel = prelude_entry(vm, &mut host, result, 10, "async return sentinel");
-    let async_from_sync_create = prelude_entry(vm, &mut host, result, 11, "async from sync create");
+    let try_get = prelude_entry(vm, &mut host, result, 6, "try get helper");
+    let meta_fn = prelude_entry(vm, &mut host, result, 7, "meta helper");
+    let async_from_sync_create = prelude_entry(vm, &mut host, result, 8, "async from sync create");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
     let hidden = [
@@ -290,10 +287,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         ("__ks_async_func_proto", async_func_proto),
         ("__ks_async_from_sync_proto", async_from_sync_proto),
         ("\0ks_async_from_sync_create", async_from_sync_create),
-        ("__ks_async_gen_wrap", wrap_async_gen),
-        ("__ks_try_call", try_call),
         ("__ks_try_get", try_get),
-        ("__ks_async_return_sentinel", async_return_sentinel),
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
@@ -303,14 +297,6 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
             vm.declare_global(atom, value, true);
         }
     }
-    let async_fn_run = vm
-        .eval_source(
-            "(function(){var P=Promise;return function(g){return new P(function(res,rej){function s(m,x){var r;try{r=g[m](x);if(r.done){res(r.value);return;}__ks_promise_await_reaction(r.value,function(v){s('next',v);},function(e){s('throw',e);});}catch(e){rej(e);}}s('next',undefined);});};})()",
-            &mut host,
-        )
-        .expect("async fn runner compiles");
-    let async_fn_atom = vm.atoms.intern("__ks_async_fn_run");
-    vm.declare_global(async_fn_atom, async_fn_run, true);
     helpers::install_iterator_natives(vm, &mut host, iterator, proto, meta_fn)
         .expect("iterator native helpers");
     vm.install_generator_methods(&mut host, generator_proto)

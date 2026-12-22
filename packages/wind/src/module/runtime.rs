@@ -7,9 +7,10 @@
 
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
+use crate::builtins::promise::Job;
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 pub use crate::module::graph::ModuleId;
 use crate::module::graph::{
@@ -356,7 +357,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_is_extensible(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         host_is_array(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         random_f64() -> f64;
-        queue_microtask(vm: &mut Vm, job: Value) -> Option<()>;
+        queue_microtask(vm: &mut Vm, job: Job) -> Option<()>;
     }
     fn host_call_method(
         &mut self,
@@ -739,21 +740,17 @@ impl ModuleRuntime {
                     ));
                     continue;
                 }
-                let state_atom = vm.atoms.intern("__ks_state");
-                let value_atom = vm.atoms.intern("__ks_value");
-                let host_ref: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
-                    Some(host) => host,
-                    None => &mut crate::DefaultHost,
-                };
-                let state = get_property(vm, host_ref, promise, state_atom)?.as_i32();
-                match state {
-                    Some(1) => {
+                match vm.promise_state(promise) {
+                    Some((PromiseState::Fulfilled, _)) => {
                         self.pending_async.remove(index);
                         unroot_promise(vm, promise);
                         settled.push((module, Ok(())));
                     }
-                    Some(2) => {
-                        let reason = get_property(vm, host_ref, promise, value_atom)?;
+                    Some((PromiseState::Rejected, reason)) => {
+                        let host_ref: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
+                            Some(host) => host,
+                            None => &mut crate::DefaultHost,
+                        };
                         let failure = rejection_failure(vm, host_ref, reason);
                         self.pending_async.remove(index);
                         unroot_promise(vm, promise);

@@ -6,7 +6,6 @@ use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
     BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode, decode_a, decode_op,
 };
-use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
@@ -18,7 +17,7 @@ use super::frame::{
     FRAME_IS_INVOKE,
 };
 use super::ops::strict_eq_value;
-use super::{exception, ops, property, OpResult, RunStep, Vm};
+use super::{ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
 /// Pinned slices for the active frame, refreshed after any helper that can
@@ -923,103 +922,4 @@ pub(super) fn backward_slow(
     }
     *pc = target;
     BackwardOutcome::Continue
-}
-/// Runs an async function body to completion and settles its returned Promise.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn call_async_closure(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
-    chunk: ChunkId,
-    max_regs: usize,
-    strict: bool,
-    this: Value,
-    args: &[Value],
-    guarded: bool,
-) -> Result<Value, JsError> {
-    if let Some(res) = super::iter::call_async_fn(vm, host, callee, this, args) {
-        return res;
-    }
-    if !guarded {
-        let Some(guard) = super::NativeCallGuard::enter(vm) else {
-            return Err(JsError::new(
-                crate::error::ErrorKind::RangeError,
-                super::call::ERR_MAX_STACK,
-            ));
-        };
-        let vm = &mut *guard.vm;
-        return run_async_closure_body(vm, host, callee, chunk, max_regs, strict, this, args);
-    }
-    run_async_closure_body(vm, host, callee, chunk, max_regs, strict, this, args)
-}
-#[allow(clippy::too_many_arguments)]
-fn run_async_closure_body(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
-    chunk: ChunkId,
-    max_regs: usize,
-    strict: bool,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let frames_len = vm.frames.len();
-    let handles_len = vm.handle_stack.len();
-    super::call::push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        loop {
-            if let RunStep::Return(value) = vm.run_u32(host) {
-                break value;
-            }
-        }
-    }));
-    let value = match run {
-        Ok(value) => value,
-        Err(payload) => {
-            while vm.frames.len() > frames_len {
-                super::call_cold::pop_frame_after_panic(vm);
-            }
-            match vm.frames.last().copied() {
-                Some(caller) => super::call::restore_regs(vm, super::call::caller_top(vm, caller)),
-                None => vm.regs.clear(),
-            }
-            vm.handle_stack.truncate(handles_len);
-            vm.active_frames = vm.frames.len() as u32;
-            vm.clear_pending();
-            std::panic::resume_unwind(payload);
-        }
-    };
-    if let Some(error) = vm.pending_error.take() {
-        vm.pending_throw = None;
-        return Err(error);
-    }
-    if let Some(reason) = vm.pending_throw.take() {
-        return settle_async_promise(vm, host, reason, true);
-    }
-    settle_async_promise(vm, host, value, false)
-}
-fn settle_async_promise(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    rejected: bool,
-) -> Result<Value, JsError> {
-    let promise_atom = vm.atoms.intern("Promise");
-    let Some(binding) = vm.global_binding(promise_atom) else {
-        return if rejected {
-            Err(exception::thrown_to_error(vm, host, value))
-        } else {
-            Ok(value)
-        };
-    };
-    let method_atom = vm.atoms.intern(if rejected { "reject" } else { "resolve" });
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    vm.root_temp(binding.value);
-    let result = property::get_property(vm, host, binding.value, method_atom).and_then(|method| {
-        vm.root_temp(method);
-        vm.call_value(method, binding.value, &[value], host)
-    });
-    vm.exit_roots(base);
-    result
 }

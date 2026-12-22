@@ -288,6 +288,8 @@ pub(crate) fn create_closure(
     frame_index: usize,
     child_index: usize,
 ) -> Result<ObjectId, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::Closure);
     let frame = vm
         .frames
         .get(frame_index)

@@ -912,8 +912,8 @@ mod runtime_tests {
         let promise = rt
             .dynamic_import(&mut r, &mut l, referrer, spec, Value::UNDEFINED)
             .expect("dynamic");
-        assert_eq!(get(&mut r.vm, promise, "__ks_state").as_i32(), Some(1));
-        let result = get(&mut r.vm, promise, "__ks_value");
+        let (state, result) = r.vm.promise_state(promise).expect("promise");
+        assert_eq!(state, crate::heap::PromiseState::Fulfilled);
         assert_eq!(get(&mut r.vm, result, "value").as_i32(), Some(10));
     }
 }

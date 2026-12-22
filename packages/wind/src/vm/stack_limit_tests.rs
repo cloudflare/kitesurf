@@ -84,7 +84,16 @@ const CASES: &[(&str, &str)] = &[
     ("plain", r#"function f() { d++; return f(); } f();"#),
 ];
 
-const ASYNC_CASE: &str = r#"async function f() { d++; return f(); } await f();"#;
+const ASYNC_CASES: &[(&str, &str)] = &[
+    (
+        "async-before-await",
+        r#"async function f() { d++; return f(); } await f();"#,
+    ),
+    (
+        "async-generator-next",
+        r#"async function* g() { d++; yield g().next(); } await g().next();"#,
+    ),
+];
 
 fn eval_string(realm: &mut Realm, host: &mut DefaultHost, source: &str) -> String {
     let value = realm.vm.eval_source(source, host).expect("eval");
@@ -128,29 +137,29 @@ fn run_cases() {
     for &(name, body) in CASES {
         run_case(&mut realm, &mut host, name, body);
     }
+    for &(name, body) in ASYNC_CASES {
+        run_async_case(&mut realm, &mut host, name, body);
+    }
+}
+
+fn run_async_case(realm: &mut Realm, host: &mut DefaultHost, name: &str, body: &str) {
     let before_depth = realm.vm.native_depth;
     let before_weight = realm.vm.stack_weight;
     let before_frames = realm.vm.frames.len();
     let source = String::new()
         + r#"(function(){ let d = 0; globalThis.__result = "pending"; (async function(){ try { "#
-        + ASYNC_CASE
+        + body
         + r#" globalThis.__result = "returned:d=" + d; } catch (e) { globalThis.__result = "caught:" + (e && e.name) + ":d=" + d; } })(); return "started"; })()"#;
-    let started = eval_string(&mut realm, &mut host, &source);
+    let started = eval_string(realm, host, &source);
     assert_eq!(started, "started");
-    let outcome = eval_string(&mut realm, &mut host, "globalThis.__result");
+    let outcome = eval_string(realm, host, "globalThis.__result");
     assert!(
         outcome.starts_with("caught:RangeError:"),
-        "async-before-await: {outcome}"
+        "{name}: {outcome}"
     );
-    check_state(
-        &realm.vm,
-        before_depth,
-        before_weight,
-        before_frames,
-        "async-before-await",
-    );
-    let working = eval_string(&mut realm, &mut host, "[1, 2].map((x) => x * 2).join()");
-    assert_eq!(working, "2,4", "async-before-await: page still works");
+    check_state(&realm.vm, before_depth, before_weight, before_frames, name);
+    let working = eval_string(realm, host, "[1, 2].map((x) => x * 2).join()");
+    assert_eq!(working, "2,4", "{name}: page still works");
 }
 
 #[test]

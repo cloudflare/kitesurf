@@ -490,15 +490,6 @@ fn from_async_is_sloppy(
     Ok(if sloppy { TRUE } else { FALSE })
 }
 
-fn from_async_noop(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    Ok(Value::UNDEFINED)
-}
-
 fn from_async_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -520,40 +511,15 @@ fn from_async_construct(
 
 fn from_async_intrinsic_promise(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let init_atom = vm.atoms.intern("\0ks_promise_ctor_impl");
-    let init = vm
-        .global_binding(init_atom)
-        .filter(|binding| binding.defined)
-        .map_or(Value::UNDEFINED, |binding| binding.value);
-    let noop_atom = vm.atoms.intern("__ks_array_from_async_noop");
-    let noop = vm
-        .global_binding(noop_atom)
-        .map_or(Value::UNDEFINED, |binding| binding.value);
-    if init.as_object().is_none() || noop.as_object().is_none() {
-        return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(init);
-        vm.root_temp(noop);
-        let promise = vm.call_value(init, Value::UNDEFINED, &[noop], host)?;
-        vm.root_temp(promise);
-        let Some(promise_id) = promise.as_object() else {
-            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
-        };
-        let constructor_atom = vm.atoms.intern("constructor");
-        let Some(proto) = vm.heap.header(promise_id).proto else {
-            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
-        };
-        let ctor = get_property(vm, host, Value::from_object(proto), constructor_atom)?;
-        if ctor.as_object().is_none() {
-            return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
-        }
-        Ok(ctor)
-    })
+    vm.intrinsics
+        .promise
+        .ctor
+        .map(Value::from_object)
+        .ok_or_else(|| err(ErrorKind::TypeError, "Promise constructor is missing"))
 }
 
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
@@ -564,9 +530,6 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     let sloppy_atom = vm.atoms.intern("__ks_array_from_async_is_sloppy");
     let sloppy_helper = vm.register_native(sloppy_atom, from_async_is_sloppy);
     vm.declare_global(sloppy_atom, sloppy_helper, true);
-    let noop_atom = vm.atoms.intern("__ks_array_from_async_noop");
-    let noop = vm.register_native(noop_atom, from_async_noop);
-    vm.declare_global(noop_atom, noop, true);
     let construct_atom = vm.atoms.intern("__ks_array_from_async_construct");
     let construct = vm.register_native(construct_atom, from_async_construct);
     vm.declare_global(construct_atom, construct, true);

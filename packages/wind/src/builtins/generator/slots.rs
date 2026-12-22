@@ -13,14 +13,10 @@ use crate::value::{ObjectId, SymbolId, Value};
 use crate::vm::Vm;
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-/// Hidden slot kind marking an iterator result produced by async `yield*`.
-pub(crate) const DELEGATE_YIELD_KIND: i32 = 4;
-const KIND_NAMES: [&str; 6] = [
+const KIND_NAMES: [&str; 4] = [
     "\0ksIterHelperSlot",
     "\0ksIterWrapSlot",
-    "\0ksAsyncGenSlot",
     "\0ksAsyncFromSyncSlot",
-    "\0ksDelegateYieldSlot",
     "\0ksGeneratorIntrinsics",
 ];
 

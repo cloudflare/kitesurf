@@ -1,0 +1,253 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The microtask queue. Promise jobs are records rather than closures, but they wait in the
+//! same queue as `queueMicrotask` callbacks, because their order is visible to the page.
+
+use std::collections::VecDeque;
+
+use crate::builtins::{R, arg, err, with_roots};
+use crate::error::ErrorKind;
+use crate::heap::{FLAG_CALLABLE, ObjectKind, PromiseState, Reaction};
+use crate::host::{HostHooks, RejectionOp};
+use crate::value::{ObjectId, Value};
+use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
+
+use super::{reactions, state};
+
+/// One queued microtask. An embedder that runs its own queue stores jobs without looking
+/// inside, and gives each one back to `run_job` in the order it accepted them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Job(Kind);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Callback(Value),
+    React {
+        reaction: Reaction,
+        state: PromiseState,
+        result: Value,
+    },
+    CallThen {
+        promise: ObjectId,
+        thenable: Value,
+        then: Value,
+    },
+    ReportRejection(ObjectId),
+}
+
+impl Job {
+    pub(super) fn react(reaction: Reaction, state: PromiseState, result: Value) -> Self {
+        Self(Kind::React {
+            reaction,
+            state,
+            result,
+        })
+    }
+
+    pub(super) fn call_then(promise: ObjectId, thenable: Value, then: Value) -> Self {
+        Self(Kind::CallThen {
+            promise,
+            thenable,
+            then,
+        })
+    }
+
+    pub(super) fn report_rejection(promise: ObjectId) -> Self {
+        Self(Kind::ReportRejection(promise))
+    }
+
+    pub(crate) fn visit(self, visit: &mut dyn FnMut(Value)) {
+        match self.0 {
+            Kind::Callback(callback) => visit(callback),
+            Kind::React {
+                reaction, result, ..
+            } => {
+                reaction.visit(visit);
+                visit(result);
+            }
+            Kind::CallThen {
+                promise,
+                thenable,
+                then,
+            } => {
+                visit(Value::from_object(promise));
+                visit(thenable);
+                visit(then);
+            }
+            Kind::ReportRejection(promise) => visit(Value::from_object(promise)),
+        }
+    }
+}
+
+pub(super) fn enqueue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) {
+    if host.queue_microtask(vm, job).is_none() {
+        vm.microtasks.push_back(job);
+    }
+}
+
+fn is_callable(vm: &Vm, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
+        || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
+}
+
+fn run_callback(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callback: Value) -> R<()> {
+    if !is_callable(vm, callback) {
+        return Err(err(ErrorKind::TypeError, "microtask is not callable"));
+    }
+    vm.call_value(callback, Value::UNDEFINED, &[], host)?;
+    Ok(())
+}
+
+/// Runs one job to its end. Promise jobs pay one step of fuel each, or a chain that keeps
+/// extending itself would outlive the budget of the script that started it.
+pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
+    with_roots(vm, |vm| {
+        job.visit(&mut |value| vm.root_temp(value));
+        // Loops check this at their back edge. Code that only chains jobs has no loop, and
+        // would otherwise never collect what the finished jobs left behind.
+        if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
+            vm.collect_garbage(host);
+        }
+        match job.0 {
+            Kind::Callback(callback) => run_callback(vm, host, callback),
+            Kind::React {
+                reaction,
+                state,
+                result,
+            } => {
+                vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                let outcome = match state {
+                    PromiseState::Rejected => Err(result),
+                    _ => Ok(result),
+                };
+                reactions::run(vm, host, reaction, outcome)
+            }
+            Kind::CallThen {
+                promise,
+                thenable,
+                then,
+            } => {
+                vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                reactions::call_then(vm, host, promise, thenable, then)
+            }
+            Kind::ReportRejection(promise) => {
+                if state::note_unhandled(vm, promise) {
+                    host.on_promise_rejection(vm, promise, RejectionOp::Reject);
+                }
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Drains queued promise and `queueMicrotask` jobs in FIFO order. An error ends the drain
+/// and leaves the rest queued, so that the embedder can report it before it goes on.
+pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: usize) -> R<usize> {
+    let mut count = 0usize;
+    while count < max_steps {
+        let Some(job) = vm.microtasks.pop_front() else {
+            break;
+        };
+        run_job(vm, host, job)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub(super) fn queue_microtask(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let callback = arg(args, 0);
+    if !is_callable(vm, callback) {
+        return Err(err(
+            ErrorKind::TypeError,
+            "queueMicrotask callback is not callable",
+        ));
+    }
+    enqueue(vm, host, Job(Kind::Callback(callback)));
+    Ok(Value::UNDEFINED)
+}
+
+impl Vm {
+    /// Queues a microtask that the embedder's own queue accepted. It stays a root until the
+    /// embedder takes it back to run it.
+    pub fn push_host_microtask(&mut self, job: Job) {
+        self.host_microtasks.push_back(job);
+    }
+
+    /// Pops the oldest accepted microtask for the embedder callback to run. A burst of jobs
+    /// should not hold on to its memory once the queue is empty again.
+    pub fn pop_host_microtask(&mut self) -> Option<Job> {
+        let job = self.host_microtasks.pop_front();
+        if self.host_microtasks.is_empty() && self.host_microtasks.capacity() > 1024 {
+            self.host_microtasks.shrink_to_fit();
+        }
+        job
+    }
+
+    /// Drops the newest accepted job when the embedder could not schedule it. Any other job
+    /// at the end of the queue belongs to code that ran in between.
+    pub fn drop_last_host_microtask(&mut self, job: Job) {
+        if self.host_microtasks.back() == Some(&job) {
+            self.host_microtasks.pop_back();
+        }
+    }
+}
+
+/// A separate FIFO queue of callbacks, for standalone scheduling and tests.
+/// Promise jobs never enter it, because their order depends on the queue of the VM.
+#[derive(Default, Debug)]
+pub struct MicrotaskQueue {
+    jobs: VecDeque<Value>,
+}
+
+impl MicrotaskQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&mut self, job: Value) {
+        self.jobs.push_back(job);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Drains up to `max_steps` queued jobs in FIFO order. All of them stay rooted until the
+    /// end, since the collector does not know this queue.
+    pub fn drain_microtasks(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        max_steps: usize,
+    ) -> R<usize> {
+        with_roots(vm, |vm| {
+            for &job in self.jobs.iter() {
+                vm.root_temp(job);
+            }
+            let mut count = 0usize;
+            while count < max_steps {
+                let Some(job) = self.jobs.pop_front() else {
+                    break;
+                };
+                run_callback(vm, host, job)?;
+                count += 1;
+            }
+            Ok(count)
+        })
+    }
+}
