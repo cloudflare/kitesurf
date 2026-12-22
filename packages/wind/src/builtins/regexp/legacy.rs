@@ -178,7 +178,7 @@ fn slice_span(vm: &mut Vm, input: Sid, start: u32, end: u32) -> Sid {
     let len = vm.heap.strings.len(input);
     let start = start.min(len);
     let end = end.min(len).max(start);
-    vm.heap.strings.slice(input, start, end - start)
+    vm.heap.strings.slice_view(input, start, end - start)
 }
 
 pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch) {

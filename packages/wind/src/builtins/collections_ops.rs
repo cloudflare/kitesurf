@@ -113,8 +113,13 @@ fn string_eq(heap: &Heap, left: StringId, right: StringId) -> bool {
         return false;
     };
     match (&left_data.kind, &right_data.kind) {
+        (StringKind::Ascii(a), StringKind::Ascii(b)) => a == b,
+        (StringKind::Ascii(a), StringKind::Latin1(b)) => a.as_bytes() == b.as_ref(),
+        (StringKind::Latin1(a), StringKind::Ascii(b)) => a.as_ref() == b.as_bytes(),
         (StringKind::Latin1(a), StringKind::Latin1(b)) => a == b,
         (StringKind::Utf16(a), StringKind::Utf16(b)) => a == b,
+        (StringKind::Ascii(a), StringKind::Utf16(b)) => latin1_eq_utf16(a.as_bytes(), b),
+        (StringKind::Utf16(a), StringKind::Ascii(b)) => latin1_eq_utf16(b.as_bytes(), a),
         (StringKind::Latin1(a), StringKind::Utf16(b)) => latin1_eq_utf16(a, b),
         (StringKind::Utf16(a), StringKind::Latin1(b)) => latin1_eq_utf16(b, a),
         _ => strings.code_units(left) == strings.code_units(right),

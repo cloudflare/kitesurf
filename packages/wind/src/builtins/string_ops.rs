@@ -195,6 +195,7 @@ fn latin1_ref(arena: &StringArena, id: StringId) -> Option<&[u8]> {
         };
     }
     match arena.get(id).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => Some(text.as_bytes()),
         Some(StringKind::Latin1(bytes)) => Some(bytes),
         _ => None,
     }

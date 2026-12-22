@@ -927,6 +927,25 @@ mod tests {
         assert_eq!(err_kind("'x'.repeat(-1)"), ErrorKind::RangeError);
     }
 
+    #[test]
+    fn slice_views_and_regex_inputs_agree() {
+        let mut env = TestEnv::new();
+        env.cases(&[
+            (
+                "var s='abcdef'; [s.slice(1), s.slice(1).slice(1), s.slice(4,5), s.slice(2,3).slice(0,1)].join('|')",
+                "bcdef|cdef|e|c",
+            ),
+            (
+                "[/b/.exec('xxabcxx'.slice(2,5))[0], /é/.test('aé'.slice(1)), '😀a'.match(/a/)[0]].join(',')",
+                "b,true,a",
+            ),
+            (
+                "var s='a'.repeat(1000); for(var i=0;i<20;i++) s=s.slice(1); s.length",
+                "980",
+            ),
+        ]);
+    }
+
     const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
 
     #[test]

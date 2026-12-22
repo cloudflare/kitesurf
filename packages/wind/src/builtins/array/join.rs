@@ -117,11 +117,15 @@ impl JoinText {
             return;
         }
         match strings.get(id).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => self.push_latin1(text.as_bytes()),
             Some(StringKind::Latin1(bytes)) => self.push_latin1(bytes),
             Some(StringKind::Utf16(units)) => self.push_utf16(units),
             Some(&StringKind::Slice { parent, start, len }) => {
                 let range = start as usize..(start as usize).saturating_add(len as usize);
                 match strings.get(parent).map(|data| &data.kind) {
+                    Some(StringKind::Ascii(text)) => {
+                        self.push_latin1(clamp(text.as_bytes(), range));
+                    }
                     Some(StringKind::Latin1(bytes)) => self.push_latin1(clamp(bytes, range)),
                     Some(StringKind::Utf16(units)) => self.push_utf16(clamp(units, range)),
                     _ => self.push_utf16(clamp(&strings.code_units(parent), range)),

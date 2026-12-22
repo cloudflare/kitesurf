@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+use crate::error::ErrorKind;
+
+#[test]
+fn static_strings_cover_empty_and_single_ascii_bytes() {
+    let mut arena = StringArena::new();
+    assert_eq!(arena.intern_latin1(b""), StringId::EMPTY);
+    assert_eq!(arena.intern_latin1(b"a"), StringId(98));
+    assert_eq!(arena.intern_latin1(&[0x00]), StringId(1));
+    assert_eq!(arena.intern_latin1(&[0x7F]), StringId(128));
+    assert_eq!(arena.intern_utf16(&[u16::from(b'Z')]), StringId(91));
+    assert_eq!(arena.len(StringId::EMPTY), 0);
+    assert_eq!(arena.len(StringId(98)), 1);
+    assert_eq!(arena.as_latin1(StringId(98)), Some(&b"a"[..]));
+    assert_eq!(arena.as_latin1(StringId::EMPTY), Some(&b""[..]));
+    assert_eq!(arena.code_units(StringId(98)), vec![u16::from(b'a')]);
+    assert_eq!(arena.iter_dynamic().count(), 0);
+}
+
+#[test]
+fn latin1_is_preserved_end_to_end() {
+    let mut arena = StringArena::new();
+    let id = arena.intern_str("café");
+    assert!(!arena.is_utf16(id));
+    assert_eq!(arena.as_latin1(id), Some(&[0x63, 0x61, 0x66, 0xE9][..]));
+    assert_eq!(arena.as_latin1(id).map(|bytes| bytes[3]), Some(0xE9));
+    assert!(arena.eq_str(id, "café"));
+    assert_eq!(arena.to_rust_string_lossy(id), "café");
+    let utf16 = arena.intern_utf16(&[0x63, 0x61, 0x66, 0xE9]);
+    assert!(!arena.is_utf16(utf16));
+    assert!(arena.eq_str(utf16, "café"));
+}
+
+#[test]
+fn utf16_strings_preserve_non_bmp_pairs() {
+    let mut arena = StringArena::new();
+    let id = arena.intern_str("a😀b");
+    assert!(arena.is_utf16(id));
+    assert_eq!(arena.len(id), 4);
+    assert_eq!(arena.code_units(id), vec![0x61, 0xD83D, 0xDE00, 0x62]);
+    assert!(arena.eq_str(id, "a😀b"));
+    assert_eq!(arena.as_latin1(id), None);
+    assert_eq!(arena.to_rust_string_lossy(id), "a😀b");
+}
+
+#[test]
+fn lone_surrogates_survive_utf16_slicing_and_ropes() {
+    let mut arena = StringArena::new();
+    let units = [0xD800, 0x0041, 0xDC00];
+    let id = arena.intern_utf16(&units);
+    assert!(arena.is_utf16(id));
+    assert_eq!(arena.code_units(id), units);
+    let high = arena.slice(id, 0, 1);
+    assert_eq!(arena.code_units(high), vec![0xD800]);
+    let low = arena.slice(id, 2, 1);
+    assert_eq!(arena.code_units(low), vec![0xDC00]);
+    assert_eq!(arena.as_latin1(high), None);
+    assert!(!arena.eq_str(high, "\u{FFFD}"));
+    let rope = arena.rope(high, low);
+    assert!(arena.is_utf16(rope));
+    assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
+    arena.flatten(rope);
+    assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
+    assert!(matches!(
+        arena.get(rope).map(|data| &data.kind),
+        Some(StringKind::Utf16(_))
+    ));
+    assert_eq!(arena.to_rust_string_lossy(high), "\u{FFFD}");
+    assert_eq!(arena.to_rust_string_lossy(rope), "\u{10000}");
+}
+
+#[test]
+fn indexed_units_follow_slices_and_both_rope_branches_without_flattening() {
+    let mut arena = StringArena::new();
+    let input = arena.intern_utf16(&[65, 0xd83d, 0xde00, 66]);
+    let slice = arena.slice(input, 1, 2);
+    let prefix = arena.intern_latin1(b"ab");
+    let suffix = arena.intern_latin1(b"z");
+    let head = arena.rope(prefix, slice);
+    let text = arena.rope(head, suffix);
+    let bytes = arena.live_bytes();
+    for (i, unit) in [97, 98, 0xd83d, 0xde00, 122].into_iter().enumerate() {
+        assert_eq!(arena.code_unit_at(text, i as u32), Some(unit));
+    }
+    assert_eq!(arena.code_unit_at(slice, 2), None);
+    assert_eq!(arena.code_unit_at(text, 5), None);
+    assert_eq!(arena.code_unit_at(StringId::EMPTY, 0), None);
+    assert_eq!(arena.live_bytes(), bytes);
+}
+
+#[test]
+fn slices_clamp_and_flatten_to_latin1() {
+    let mut arena = StringArena::new();
+    let base = arena.intern_latin1(b"hello world");
+    let cut = arena.slice(base, 6, 5);
+    assert_eq!(arena.len(cut), 5);
+    assert!(arena.eq_str(cut, "world"));
+    assert_eq!(arena.as_latin1(cut), Some(&b"world"[..]));
+    assert_eq!(arena.slice(base, 0, 11), base);
+    assert_eq!(arena.slice(base, 11, 4), StringId::EMPTY);
+    assert_eq!(arena.slice(base, 3, 0), StringId::EMPTY);
+    let clamped = arena.slice(base, 6, 100);
+    assert_eq!(arena.len(clamped), 5);
+    assert_eq!(arena.as_latin1(clamped), Some(&b"world"[..]));
+}
+
+#[test]
+fn rope_concatenation_flattens_and_keeps_latin1() {
+    let mut arena = StringArena::new();
+    let left = arena.intern_latin1(b"ab");
+    let right_part = arena.intern_latin1(b"cd");
+    let ab = arena.rope(left, right_part);
+    assert_eq!(arena.len(ab), 4);
+    assert!(!arena.is_utf16(ab));
+    let sliced = arena.slice(ab, 1, 2);
+    assert!(arena.eq_str(sliced, "bc"));
+    assert_eq!(arena.as_latin1(ab), Some(&b"abcd"[..]));
+    let with_empty = arena.rope(StringId::EMPTY, ab);
+    assert_eq!(with_empty, ab);
+    let right = arena.rope(ab, StringId::EMPTY);
+    assert_eq!(right, ab);
+    let wide_tail = arena.intern_utf16(&[0x0100]);
+    let wide = arena.rope(ab, wide_tail);
+    assert!(arena.is_utf16(wide));
+    assert_eq!(arena.code_units(wide), vec![0x61, 0x62, 0x63, 0x64, 0x0100]);
+    let prefix = arena.slice(wide, 0, 2);
+    assert_eq!(arena.as_latin1(prefix), Some(&b"ab"[..]));
+}
+
+#[test]
+fn hashes_are_nonzero_cached_and_content_stable() {
+    let mut arena = StringArena::new();
+    let first = arena.intern_latin1(b"abc");
+    let second = arena.intern_utf16(&[0x0100, 0x0101]);
+    let hash = arena.hash_of(first);
+    assert_ne!(hash, 0);
+    assert_eq!(arena.get(first).map(|data| data.hash), Some(hash));
+    assert_eq!(arena.hash_of(first), hash);
+    let second_hash = arena.hash_of(second);
+    assert_ne!(second_hash, 0);
+    assert_ne!(hash, second_hash);
+    let rope = arena.rope(first, second);
+    let rope_hash = arena.hash_of(rope);
+    assert_ne!(rope_hash, 0);
+    assert_eq!(arena.hash_of(rope), rope_hash);
+    arena.flatten(rope);
+    assert_eq!(arena.hash_of(rope), rope_hash);
+    assert_ne!(arena.hash_of(StringId::EMPTY), 0);
+}
+
+#[test]
+fn try_rope_rejects_lengths_past_the_cap() {
+    let mut arena = StringArena::new();
+    let mut id = arena.intern_latin1(b"aa");
+    for _ in 0..27 {
+        id = arena.try_rope(id, id).expect("rope grows");
+    }
+    assert_eq!(arena.len(id), MAX_STRING_UNITS);
+    let error = arena.try_rope(id, id).expect_err("overflow");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+}
+
+#[test]
+fn string_children_report_parent_and_rope_edges() {
+    let mut arena = StringArena::new();
+    let long = vec![b'x'; 200];
+    let base = arena.intern_latin1(&long);
+    let cut = arena.slice(base, 1, 100);
+    assert_eq!(arena.children(cut), [Some(base), None]);
+    let joined = arena.rope(base, cut);
+    assert_eq!(arena.children(joined), [Some(base), Some(cut)]);
+    assert_eq!(arena.children(base), [None, None]);
+    assert_eq!(arena.children(StringId(5)), [None, None]);
+}
+
+#[test]
+fn small_slices_from_large_latin1_strings_do_not_keep_parents_alive() {
+    let mut heap = crate::heap::Heap::new();
+    let mut last = StringId::EMPTY;
+    for _ in 0..1000u32 {
+        let parent = heap.alloc_latin1(&vec![0xE9; 1024 * 1024]);
+        let slice = heap.strings.slice(parent, 100, 10);
+        heap.roots.push(crate::value::Value::from_string(slice));
+        heap.strings.free_dynamic(parent);
+        last = slice;
+    }
+    assert!(heap.live_bytes() < 1024 * 1024);
+    assert_eq!(heap.strings.code_units(last), vec![0xE9u16; 10]);
+}
+
+#[test]
+fn text_built_by_appending_flattens_in_linear_memory() {
+    let mut arena = StringArena::new();
+    let mut text = arena.intern_latin1(b"start");
+    for index in 0..20_000u32 {
+        let piece = StringId(1 + 97 + index % 26);
+        text = arena.rope(text, piece);
+    }
+    let ropes = arena.live_bytes();
+    assert!(ropes >= 20_000 * size_of::<JsStringData>());
+    let units = arena.code_units(text);
+    arena.flatten(text);
+    assert!(arena.live_bytes() <= ropes + 20_005);
+    assert_eq!(arena.code_units(text), units);
+    assert_eq!((units.len(), units[5], units[30]), (20_005, 97, 122));
+    assert_eq!(arena.as_latin1(text).map(<[u8]>::len), Some(20_005));
+}
+
+#[test]
+fn doubled_ropes_keep_their_order() {
+    let mut arena = StringArena::new();
+    let ab = arena.intern_latin1(b"ab");
+    let twice = arena.rope(ab, ab);
+    let tail = arena.rope(twice, StringId(1 + 99));
+    let nested = arena.rope(tail, tail);
+    let whole = arena.rope(twice, nested);
+    let expected = "ababababcababc";
+    assert_eq!(arena.to_rust_string_lossy(whole), expected);
+    arena.flatten(whole);
+    assert_eq!(arena.to_rust_string_lossy(whole), expected);
+    assert_eq!(arena.children(nested), [Some(tail), Some(tail)]);
+}
+
+#[test]
+fn live_bytes_tracks_payloads_through_flatten_and_sweep() {
+    use crate::gc::collect;
+    use crate::heap::Heap;
+    use crate::host::NoopHostHooks;
+    use crate::value::Value;
+
+    let mut heap = Heap::new();
+    let kept = heap.alloc_latin1(b"keep");
+    let big = heap.alloc_latin1(&vec![b'x'; 30_000]);
+    heap.roots.push(Value::from_string(kept));
+    heap.roots.push(Value::from_string(big));
+    let rope = heap.strings.rope(kept, big);
+    heap.strings.flatten(rope);
+    assert_eq!(heap.strings.live_bytes(), 4 + 30_000 + 30_004);
+    assert_eq!(heap.live_bytes(), heap.strings.live_bytes());
+    while heap.roots.pop().is_some() {}
+    let mut hooks = NoopHostHooks;
+    collect(&mut heap, &[], &mut hooks);
+    assert!(heap.strings.get(big).is_none());
+    assert_eq!(heap.strings.live_bytes(), 0);
+    assert_eq!(heap.live_bytes(), 0);
+}

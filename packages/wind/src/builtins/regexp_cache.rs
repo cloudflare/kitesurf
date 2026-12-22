@@ -11,6 +11,7 @@ use std::rc::Rc;
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{Heap, RegExpData};
+use crate::string::StringKind;
 use crate::parser::RegExpFlags;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{StringId, Value};
@@ -106,7 +107,10 @@ impl CompiledRegExp {
 
     /// Matches against a Rust UTF-8 string; offsets are UTF-16 code units.
     pub fn exec_str(&self, text: &str, start: u32) -> Option<RegExpMatch> {
-        let ascii = text.is_ascii();
+        self.exec_str_with_ascii(text, start, text.is_ascii())
+    }
+
+    fn exec_str_with_ascii(&self, text: &str, start: u32, ascii: bool) -> Option<RegExpMatch> {
         let start_byte = utf16_index_to_byte(text, start, ascii)?;
         let raw = self.regex.find_from(text, start_byte).next()?;
         if self.is_sticky() && raw.range.start != start_byte {
@@ -132,18 +136,55 @@ impl CompiledRegExp {
         Some(self.build_from_raw(&raw, |range| range.start as u32..range.end as u32))
     }
 
-    /// Matches a heap string, using Latin-1 UTF-8 input when lossless.
+    /// Matches a heap string without copying flat Latin-1 or UTF-16 input.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        if let Some(bytes) = heap.strings.as_latin1(input) {
-            if bytes.is_ascii() {
-                let text = core::str::from_utf8(bytes).ok()?;
-                return self.exec_str(text, start);
+        if let Some(data) = heap.strings.get(input) {
+            match &data.kind {
+                StringKind::Ascii(text) => {
+                    return self.exec_str_with_ascii(text, start, true);
+                }
+                StringKind::Latin1(bytes) if !data.ascii => {
+                    let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
+                    return self.exec_str_with_ascii(&text, start, false);
+                }
+                _ => {}
             }
-            let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
-            return self.exec_str(&text, start);
         }
-        let units = heap.strings.code_units(input);
-        self.exec_utf16(&units, start)
+        let (root, offset, view_len) = heap.strings.resolve_flat(input);
+        if start > view_len {
+            return None;
+        }
+        if !root.is_gc_managed() {
+            let units = heap.strings.code_units(input);
+            return self.exec_utf16(&units, start);
+        }
+        let ascii = heap.strings.is_ascii(root);
+        let begin = offset as usize;
+        let end = begin.saturating_add(view_len as usize);
+        let data = heap.strings.get(root)?;
+        match &data.kind {
+            StringKind::Ascii(text) => {
+                let sliced = text.get(begin..end)?;
+                self.exec_str_with_ascii(sliced, start, true)
+            }
+            StringKind::Latin1(bytes) => {
+                let sliced = bytes.get(begin..end)?;
+                if ascii {
+                    let text = core::str::from_utf8(sliced).ok()?;
+                    return self.exec_str_with_ascii(text, start, true);
+                }
+                let text: String = sliced.iter().map(|&byte| char::from(byte)).collect();
+                self.exec_str_with_ascii(&text, start, false)
+            }
+            StringKind::Utf16(units) => {
+                let sliced = units.get(begin..end)?;
+                self.exec_utf16(sliced, start)
+            }
+            _ => {
+                let units = heap.strings.code_units(input);
+                self.exec_utf16(&units, start)
+            }
+        }
     }
 
     fn unicode_input(&self) -> bool {

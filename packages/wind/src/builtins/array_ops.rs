@@ -519,6 +519,7 @@ fn string_view(strings: &StringArena, id: StringId) -> StrView<'_> {
         return StrView::Latin1(&STATIC_LATIN1[index..=index]);
     }
     match strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => StrView::Latin1(text.as_bytes()),
         Some(StringKind::Latin1(bytes)) => StrView::Latin1(bytes),
         Some(StringKind::Utf16(units)) => StrView::Utf16(units),
         _ => StrView::Latin1(&[]),

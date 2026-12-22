@@ -304,30 +304,31 @@ pub(crate) fn append_string_utf8(strings: &StringArena, id: StringId, out: &mut 
     }
 }
 
-fn string_code_unit_at(strings: &StringArena, mut id: StringId, mut index: u32) -> Option<u16> {
+fn string_code_unit_at(strings: &StringArena, mut id: StringId, mut idx: u32) -> Option<u16> {
     loop {
         if id.0 == 0 {
             return None;
         }
         if !id.is_gc_managed() {
-            return (index == 0 && id.0 <= 128).then_some((id.0 - 1) as u16);
+            return (idx == 0 && id.0 <= 128).then_some((id.0 - 1) as u16);
         }
         match &strings.get(id)?.kind {
-            StringKind::Latin1(bytes) => return bytes.get(index as usize).map(|&b| u16::from(b)),
-            StringKind::Utf16(units) => return units.get(index as usize).copied(),
+            StringKind::Ascii(text) => return text.as_bytes().get(idx as usize).map(|&b| b as u16),
+            StringKind::Latin1(bytes) => return bytes.get(idx as usize).map(|&b| u16::from(b)),
+            StringKind::Utf16(units) => return units.get(idx as usize).copied(),
             StringKind::Slice { parent, start, len } => {
-                if index >= *len {
+                if idx >= *len {
                     return None;
                 }
-                index += *start;
+                idx += *start;
                 id = *parent;
             }
             StringKind::Rope { left, right, .. } => {
                 let left_len = strings.len(*left);
-                if index < left_len {
+                if idx < left_len {
                     id = *left;
                 } else {
-                    index -= left_len;
+                    idx -= left_len;
                     id = *right;
                 }
             }

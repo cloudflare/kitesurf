@@ -747,6 +747,7 @@ impl Serializer<'_> {
             return;
         }
         match heap.strings.get(id).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => write_latin1_json(&mut self.out, text.as_bytes()),
             Some(StringKind::Latin1(bytes)) => write_latin1_json(&mut self.out, bytes),
             Some(StringKind::Utf16(units)) => write_utf16_json(&mut self.out, units),
             _ => {
