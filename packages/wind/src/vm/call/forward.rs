@@ -9,10 +9,10 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::builtins::function::BOUND_CELLS;
-use crate::builtins::proxy::copy_elements;
+use crate::builtins::proxy::stored_length;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
@@ -67,24 +67,70 @@ fn forwarded_otherwise(
     site: CallSite,
 ) -> Option<(ObjectId, CallSite)> {
     let window = site.window();
-    let given = window + 2;
     if Some(callee) == vm.intrinsics.function_apply {
         let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
         let target = target_of(vm, *vm.regs.get(window + 1)?)?;
-        let items: Args = if list.is_nullish() {
-            Args::new()
+        let count = if list.is_nullish() {
+            0
         } else {
-            copy_elements(vm, list)?
+            spread_list(vm, list, site)?
         };
-        make_room(vm, site, items.len())?;
         vm.regs[window + 1] = this;
-        put(&mut vm.regs[given..], &items);
-        return Some(enter(vm, target, site, items.len()));
+        return Some(enter(vm, target, site, count));
     }
     if vm.heap.kind_of(callee) == ObjectKind::Proxy {
         return through_proxy(vm, callee, site);
     }
     forward_bound(vm, callee, site)
+}
+
+/// Copies the elements of `list` into the registers of the arguments and returns their number.
+/// `None` leaves the registers as they are, because an index could be missing and inherited.
+#[inline(never)]
+fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
+    let id = list.as_object()?;
+    let header = vm.heap.header(id);
+    let length = stored_length(vm, id, header)?;
+    if length == 0 {
+        return Some(0);
+    }
+    make_room(vm, site, length)?;
+    let first = site.window() + 2;
+    let slots = vm.regs.get_mut(first..first + length)?;
+    match vm.heap.elements.get(header.elements?)? {
+        ElementsKind::PackedValues(items) => {
+            let items = items.get(..length)?;
+            // Looking for holes while copying also keeps the compiler from making this a bulk
+            // copy, which costs a call out of the compiled code even for a single value.
+            let given = [slots[0], list];
+            for (at, &item) in items.iter().enumerate() {
+                if item.is_empty() {
+                    slots
+                        .iter_mut()
+                        .zip(given)
+                        .for_each(|(slot, value)| *slot = value);
+                    return None;
+                }
+                slots[at] = item;
+            }
+        }
+        ElementsKind::PackedI32(items) => {
+            let items = items.get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_i32(item));
+        }
+        ElementsKind::PackedF64(items) => {
+            let items = items.get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_f64(item));
+        }
+        ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+    }
+    Some(length)
 }
 
 /// Most bound functions have a receiver and no arguments, so only two registers change.
@@ -118,19 +164,6 @@ fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Opti
         vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
     }
     Some(())
-}
-
-/// Copies the arguments of a call. A bulk copy in Wasm leaves the compiled code, which takes longer
-/// than the few that most calls have, even when there is nothing to copy.
-#[inline]
-fn put(registers: &mut [Value], items: &[Value]) {
-    match *items {
-        [] => {}
-        [only] => registers[0] = only,
-        [first, second] => registers[..2].copy_from_slice(&[first, second]),
-        [first, second, third] => registers[..3].copy_from_slice(&[first, second, third]),
-        _ => registers[..items.len()].copy_from_slice(items),
-    }
 }
 
 /// Undoes a call of a proxy. An `apply` trap gets the arguments in an array, and its result needs
@@ -322,6 +355,8 @@ mod tests {
             ("strict.apply(5, [1, 2, 3])", "5,1,2,3"),
             ("strict.apply(5, [1.5, 2.5])", "5,1.5,2.5,2"),
             ("strict.apply(5, [, 2])", "5,,2,2"),
+            ("strict.apply(5, ['x', , 2])", "5,x,,3"),
+            ("strict.apply(5, ['x', {}, 'z'])", "5,x,[object Object],3"),
             ("strict.apply(5, { length: 2, 0: 'x' })", "5,x,,2"),
             (
                 "(function () { return strict.apply(this, arguments) }).call(5, 1, 2)",
