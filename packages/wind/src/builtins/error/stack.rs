@@ -16,10 +16,12 @@ use crate::heap::{
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
-use crate::value::{ChunkId, ObjectId, Value};
+use crate::value::{ChunkId, ObjectId, StringId, Value};
 use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
 
 mod call_sites;
+#[cfg(test)]
+mod header_tests;
 mod position;
 
 type Frames = SmallVec<[StackFrame; 4]>;
@@ -115,7 +117,7 @@ fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
     }
 }
 
-fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>) {
+fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Option<StringId>) {
     free_existing_trace(vm, id);
     let Some(frames) = frames else {
         return;
@@ -123,7 +125,7 @@ fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>) {
     let slot = vm
         .heap
         .stack_traces
-        .alloc_raw(StackTraceData::Frames(frames));
+        .alloc_raw(StackTraceData::Frames(frames, message));
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
         let mut next = header;
@@ -152,6 +154,17 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let _ = define_accessor(vm, id, atom, get, set, false, true);
 }
 
+/// Keeps the message that the error `id` is constructed with, because its stack shows that one
+/// even after the page has changed the property.
+pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
+    if let Some(slot) = trace_slot(vm, id)
+        && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
+        && let StackTraceData::Frames(_, message) = &mut *trace
+    {
+        *message = Some(text);
+    }
+}
+
 /// Marks `id` as an error and keeps the running frames on it. Chunk ids are never reused and
 /// their names and URLs outlive eviction, so an error nobody inspects costs no text.
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
@@ -162,7 +175,7 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
         StackLimit::Disabled => None,
         StackLimit::Frames(limit) => Some(limited_frames(vm, limit)),
     };
-    store_trace(vm, id, frames);
+    store_trace(vm, id, frames, Some(StringId::EMPTY));
     if !vm.proposals {
         install_error_accessor(vm, id);
     }
@@ -319,7 +332,11 @@ fn capture_stack_trace(
         StackLimit::Disabled => None,
         StackLimit::Frames(limit) => Some(constructor_frames(vm, constructor_opt, limit)),
     };
-    store_trace(vm, id, frames);
+    let message = match trace_of(vm, id) {
+        Some(&StackTraceData::Frames(_, message)) => message,
+        _ => None,
+    };
+    store_trace(vm, id, frames, message);
     Ok(Value::UNDEFINED)
 }
 
@@ -371,13 +388,20 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         None => return Ok(Value::UNDEFINED),
         Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
         Some(&StackTraceData::Override(value)) => return Ok(value),
-        Some(StackTraceData::Frames(_)) => {}
+        Some(StackTraceData::Frames(..)) => {}
     }
     let error = Value::from_object(id);
     let name = header_part(vm, host, error, "name", "Error")?;
-    let message = header_part(vm, host, error, "message", "")?;
+    let constructed = match trace_of(vm, id) {
+        Some(&StackTraceData::Frames(_, message)) => message,
+        _ => None,
+    };
+    let message = match constructed {
+        Some(text) => vm.heap.strings.to_rust_string_lossy(text),
+        None => header_part(vm, host, error, "message", "")?,
+    };
     let frames = match trace_of(vm, id) {
-        Some(StackTraceData::Frames(frames)) => frames.clone(),
+        Some(StackTraceData::Frames(frames, _)) => frames.clone(),
         Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
         Some(&StackTraceData::Override(value)) => return Ok(value),
         None => return Ok(Value::UNDEFINED),
@@ -385,7 +409,9 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     let with_frames = name != "SuppressedError";
     let mut text = name;
     if !message.is_empty() {
-        text.push_str(": ");
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
         text.push_str(&message);
     }
     if with_frames {
@@ -445,14 +471,27 @@ struct FrameInfo {
     offset: u32,
 }
 
+/// The name that a script gives itself with `//# sourceURL=` near its end.
+fn source_url_comment(source: &str) -> Option<&str> {
+    let tail = &source[source.ceil_char_boundary(source.len().saturating_sub(1024))..];
+    let start = ["//# sourceURL=", "//@ sourceURL="]
+        .iter()
+        .filter_map(|mark| tail.rfind(mark).map(|at| at + mark.len()))
+        .max()?;
+    let name = tail[start..].lines().next()?.trim();
+    let valid = !name.is_empty() && !name.contains(['"', '\'', ' ', '\t']);
+    valid.then_some(name)
+}
+
 fn frame_infos<'a>(vm: &'a Vm, frames: &'a [StackFrame]) -> impl Iterator<Item = FrameInfo> + 'a {
     let mut lines = position::Lines::default();
     frames.iter().filter_map(move |frame| {
         let chunk = vm.chunks.get(frame.chunk)?;
         let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
         let named = !matches!(name, "" | "script" | "module");
-        let url = chunk.source_url.clone();
         let source = chunk.text.as_ref().map(|(source, _)| &**source);
+        let own_name = source.and_then(source_url_comment).map(str::to_owned);
+        let url = own_name.or_else(|| chunk.source_url.clone());
         let (line, column) = lines.locate(source.unwrap_or(""), frame.offset);
         Some(FrameInfo {
             name: named.then(|| name.to_owned()),
@@ -653,9 +692,10 @@ mod tests {
             assert_eq!(after(make, hidden), "0|{}|true|string|true", "{make}");
             let replaced = "saved.stack = 'mine'; saved.stack";
             assert_eq!(after(make, replaced), "mine", "{make}");
-            let renamed = "saved.name = 'ConfigError'; saved.message = 'n'; \
-                           saved.stack.split('\\n')[0]";
-            assert_eq!(after(make, renamed), "ConfigError: n", "{make}");
+            let renamed = "var made = saved.message; saved.name = 'ConfigError'; \
+                           saved.message = 'n'; \
+                           saved.stack.split('\\n')[0] === 'ConfigError: ' + made";
+            assert_eq!(after(make, renamed), "true", "{make}");
         }
         let fixed = "var first = saved.stack; saved.message = 'later'; saved.stack === first";
         assert_eq!(after("saved = new Error('m')", fixed), "true");

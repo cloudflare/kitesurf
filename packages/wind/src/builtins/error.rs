@@ -138,6 +138,7 @@ fn make_error(
         vm.root_temp(message_value);
         let message_atom = atom(vm, "message");
         let _ = define_data(vm, id, message_atom, message_value, HIDDEN)?;
+        stack::set_message(vm, id, string_id);
     }
     if options.is_object() {
         let cause_atom = atom(vm, "cause");

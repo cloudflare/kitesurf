@@ -288,8 +288,9 @@ pub struct StackFrame {
 /// Stack of an error object: compact until something reads it, since most are never read.
 #[derive(Clone, Debug)]
 pub enum StackTraceData {
-    /// The frames that were running at construction, innermost first.
-    Frames(SmallVec<[StackFrame; 4]>),
+    /// The frames that were running at construction, innermost first, and the message that an error
+    /// was constructed with. Other objects have none, and show their message of the first read.
+    Frames(SmallVec<[StackFrame; 4]>, Option<StringId>),
     /// Text rendered by the first read.
     Text(StringId),
     /// Value assigned through the stack setter.
@@ -371,7 +372,7 @@ impl super::arena::BufferBytes for ArgumentsData {
 impl super::arena::BufferBytes for StackTraceData {
     fn buffer_bytes(&self) -> usize {
         match self {
-            Self::Frames(frames) => {
+            Self::Frames(frames, _) => {
                 if frames.spilled() {
                     frames.capacity() * core::mem::size_of::<ChunkId>()
                 } else {

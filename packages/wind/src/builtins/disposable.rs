@@ -485,6 +485,9 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
             vm.root_temp(message_value);
             let key = atom(vm, "message");
             let _ = define_data(vm, object, key, message_value, HIDDEN)?;
+            if let Some(text) = message_value.as_string() {
+                crate::builtins::error::stack::set_message(vm, object, text);
+            }
         }
         let key = atom(vm, "error");
         let _ = define_data(vm, object, key, error, HIDDEN)?;

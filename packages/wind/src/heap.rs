@@ -882,9 +882,11 @@ impl Heap {
             && let Some(trace) = self.stack_traces.get_raw(slot)
         {
             match trace {
-                StackTraceData::Text(text) => visit(Value::from_string(*text)),
+                StackTraceData::Text(text) | StackTraceData::Frames(_, Some(text)) => {
+                    visit(Value::from_string(*text))
+                }
                 StackTraceData::Override(value) => visit(*value),
-                StackTraceData::Frames(_) => {}
+                StackTraceData::Frames(_, None) => {}
             }
         }
         let index = header.payload as u32;
@@ -946,9 +948,11 @@ impl Heap {
             ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
                 if let Some(trace) = self.stack_traces.get_raw(index) {
                     match trace {
-                        StackTraceData::Text(text) => visit(Value::from_string(*text)),
+                        StackTraceData::Text(text) | StackTraceData::Frames(_, Some(text)) => {
+                            visit(Value::from_string(*text))
+                        }
                         StackTraceData::Override(value) => visit(*value),
-                        StackTraceData::Frames(_) => {}
+                        StackTraceData::Frames(_, None) => {}
                     }
                 }
             }
