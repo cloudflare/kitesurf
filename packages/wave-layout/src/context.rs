@@ -396,6 +396,15 @@ pub(crate) struct SubgridGaps {
     pub(crate) cols: Vec<(i32, usize, f32)>,
 }
 
+/// Which heights of the boxes around it a box reads. The others can change without a new layout of
+/// the box, as the height of a long page does with every row that a script adds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OuterHeights {
+    None,
+    Percentages, // Only the one that its percentages resolve against.
+    All,
+}
+
 /// Layout constraints, percentage basis, and propagation state for one box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstraintSpace {
@@ -517,11 +526,16 @@ impl ConstraintSpace {
             ..self.without_position()
         }
     }
-    fn write_common_constraints(&self, hasher: &mut Fnv1a) {
+    fn write_common_constraints(&self, hasher: &mut Fnv1a, heights: OuterHeights) {
         hasher.write_f32(self.available.inline);
-        hasher.write_f32(self.available.block);
+        if heights == OuterHeights::All {
+            hasher.write_f32(self.available.block);
+        }
+        if heights != OuterHeights::None {
+            hasher.write_option_f32(self.pct_block);
+            hasher.write_bool(self.quirk_pct_block);
+        }
         hasher.write_option_f32(self.pct_inline);
-        hasher.write_option_f32(self.pct_block);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
         hasher.write_option_f32(self.span_inline);
@@ -531,7 +545,6 @@ impl ConstraintSpace {
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
-        hasher.write_bool(self.quirk_pct_block);
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
@@ -566,7 +579,7 @@ impl ConstraintSpace {
     /// Hash constraints that affect local fragment geometry for incremental reuse.
     pub fn constraint_hash(&self) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
         hasher.write_f32(self.top_strut.negative);
@@ -584,11 +597,11 @@ impl ConstraintSpace {
         hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
         hasher.finish()
     }
-    /// Hash constraints for subtree cache lookup, keeping absolute block offsets
-    /// out of the key when pagination is inactive.
-    pub fn layout_cache_hash(&self) -> u64 {
+    /// Hash constraints for subtree cache lookup. Absolute block offsets only count for pagination,
+    /// and of the heights around the box only `heights` do.
+    pub fn layout_cache_hash(&self, heights: OuterHeights) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, heights);
         let offset = if self.fragmentainer_block_size.is_some() {
             self.fragmentainer_offset
         } else {
@@ -611,7 +624,7 @@ impl ConstraintSpace {
     /// Hash these constraints and an exclusion fingerprint for layout caching.
     pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
@@ -820,7 +833,7 @@ impl Fnv1a {
 mod tests {
     use super::{
         ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut,
-        OofStaticPosition, SubgridTracks,
+        OofStaticPosition, OuterHeights, SubgridTracks,
     };
     use crate::geometry::{
         Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, WritingMode,
@@ -1072,6 +1085,34 @@ mod tests {
         bfc.bfc_inline_offset = 0.0;
         bfc.bfc_container_inline = 320.0;
         assert_ne!(base.constraint_hash(), bfc.constraint_hash());
+    }
+
+    #[test]
+    fn a_layout_key_has_only_the_heights_that_the_box_reads() {
+        const HEIGHTS: [OuterHeights; 3] = [
+            OuterHeights::None,
+            OuterHeights::Percentages,
+            OuterHeights::All,
+        ];
+        let base = viewport(800.0, 600.0);
+        let mut roomier = base.clone();
+        roomier.available.block = 900.0;
+        let mut taller = base.clone();
+        taller.pct_block = Some(900.0);
+        let mut looser = base.clone();
+        looser.quirk_pct_block = true;
+        for (other, same) in [
+            (roomier, [true, true, false]),
+            (taller, [true, false, false]),
+            (looser, [true, false, false]),
+        ] {
+            let is_same =
+                |heights| base.layout_cache_hash(heights) == other.layout_cache_hash(heights);
+            assert_eq!(HEIGHTS.map(is_same), same, "{other:?}");
+        }
+        let wider = viewport(900.0, 600.0);
+        let is_same = |heights| base.layout_cache_hash(heights) == wider.layout_cache_hash(heights);
+        assert_eq!(HEIGHTS.map(is_same), [false; 3]);
     }
 
     #[test]

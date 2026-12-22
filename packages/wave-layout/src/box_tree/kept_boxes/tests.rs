@@ -16,6 +16,7 @@ use wave_text::TextContext;
 mod grown_blocks;
 mod in_place;
 mod left_behind;
+mod shells;
 mod text_edits;
 
 const BASE_CSS: &str =

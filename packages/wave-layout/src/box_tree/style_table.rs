@@ -31,12 +31,14 @@ pub(super) struct StyleTable {
     by_hash: FxHashMap<u64, StyleId>,
     inline_text: FxHashMap<StyleId, StyleId>,
     with_anchors: usize,
+    with_vertical_text: usize,
     counts_boxes: bool,
 }
 
 impl StyleTable {
     pub(super) fn push(&mut self, style: BoxStyle, hash: u64) -> StyleId {
         self.with_anchors += usize::from(style.anchor_rare().is_some());
+        self.with_vertical_text += usize::from(style.writing_mode.is_vertical());
         let entry = Some(Box::new(StyleEntry {
             style,
             hash,
@@ -100,6 +102,11 @@ impl StyleTable {
     #[inline]
     pub(super) fn has_anchors(&self) -> bool {
         self.with_anchors != 0
+    }
+
+    #[inline]
+    pub(super) fn has_vertical_text(&self) -> bool {
+        self.with_vertical_text != 0
     }
 
     #[inline]
@@ -181,6 +188,7 @@ impl StyleTable {
                 self.by_hash.remove(&entry.hash);
             }
             self.with_anchors -= usize::from(entry.style.anchor_rare().is_some());
+            self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
             self.vacant.push(id);
             if let Some(text) = self.inline_text.remove(&id) {
                 self.release(text);

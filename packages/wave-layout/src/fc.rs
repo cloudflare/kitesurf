@@ -26,7 +26,7 @@ use wave_dom::Document;
 use wave_text::TextContext;
 
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
-use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
+use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OuterHeights};
 use crate::fragment::{
     Fragment, FragmentInit, FragmentMark, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
 };
@@ -35,7 +35,7 @@ use crate::geometry::{
 };
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{
-    BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
+    BoxStyle, DisplayMode, FloatSide, LengthPctAuto, ListStyleType, OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
@@ -205,10 +205,28 @@ impl<'a> LayoutCtx<'a> {
         let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
             (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
         });
-        combine_cache_hash(
-            combine_cache_hash(space.layout_cache_hash(), style_hash),
-            first_line_hash,
-        )
+        let space_hash = space.layout_cache_hash(self.outer_heights(box_id, space));
+        combine_cache_hash(combine_cache_hash(space_hash, style_hash), first_line_hash)
+    }
+
+    /// Lines of vertical text are as long as the room below them, and in quirks mode heights go
+    /// through any box. Otherwise a block only passes on a height that it has itself.
+    fn outer_heights(&self, box_id: BoxId, space: &ConstraintSpace) -> OuterHeights {
+        if space.quirks_mode || self.boxes.has_vertical_text() {
+            return OuterHeights::All;
+        }
+        let follows_container =
+            |height: LengthPctAuto| height.has_percentage() || height == LengthPctAuto::Stretch;
+        let is_plain_block = self.boxes.get(box_id).is_some_and(|node| {
+            let style = self.boxes.style_by_id(node.style_id);
+            let mut heights = [style.height, style.min_height, style.max_height].into_iter();
+            node.kind == BoxKind::Block && !heights.any(follows_container)
+        });
+        if is_plain_block && !space.definite_block {
+            OuterHeights::None
+        } else {
+            OuterHeights::Percentages
+        }
     }
 
     /// Compute intrinsic min/max-content inline sizes for `box_id`.

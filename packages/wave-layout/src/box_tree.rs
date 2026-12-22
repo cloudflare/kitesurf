@@ -452,6 +452,13 @@ impl BoxTree {
         self.styles.has_anchors()
     }
 
+    /// Whether any box has a vertical writing mode. Its lines are as long as the room below them,
+    /// which is a height that no other box reads.
+    #[inline]
+    pub(crate) fn has_vertical_text(&self) -> bool {
+        self.styles.has_vertical_text()
+    }
+
     /// Store non-default metadata and return its side-table index.
     #[inline]
     pub fn push_meta(&mut self, meta: BoxMetadata) -> u32 {

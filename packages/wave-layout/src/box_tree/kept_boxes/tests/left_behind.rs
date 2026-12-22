@@ -12,7 +12,7 @@ use crate::geometry::PhysicalPoint;
 use crate::query::absolute_layout_rect;
 use wave_dom::Viewport;
 
-const DOC_CSS: &str = "nav{position:sticky;top:0;width:100px} li{list-style:none}\
+pub(super) const DOC_CSS: &str = "nav{position:sticky;top:0;width:100px} li{list-style:none}\
     ul{padding:0} h3,h4{margin:0 0 4px;font-size:10px} summary{display:block}\
     .toggle{position:absolute;left:2px;width:6px;height:6px} .head{position:sticky;top:0}\
     .anchor{position:absolute;left:4px} details{contain:layout;position:relative}\
@@ -26,7 +26,7 @@ const DOC_SECTION: &str = "<section><h3 class='head'><a class='anchor'>#</a><b c
 
 /// A page like generated documentation: a sidebar with toggles, then `count` sections with
 /// anchors, folded parts, floats and headings that stick to the viewport.
-fn doc_page(count: usize) -> String {
+pub(super) fn doc_page(count: usize) -> String {
     let items = "<li><a class='toggle'></a><b class='t'>item</b></li>".repeat(20);
     let sections = DOC_SECTION.repeat(count);
     format!("<nav><ul>{items}</ul></nav><main>{sections}</main>")
@@ -34,7 +34,7 @@ fn doc_page(count: usize) -> String {
 
 /// No text is out of sight in this viewport, so a page with more sections differs from a shorter
 /// one in nothing else.
-fn show_all(page: &mut Page) {
+pub(super) fn show_all(page: &mut Page) {
     page.doc.set_viewport(Viewport {
         height: 40_000.0,
         ..Viewport::default()
