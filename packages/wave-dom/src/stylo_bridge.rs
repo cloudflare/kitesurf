@@ -3538,6 +3538,59 @@ mod tests {
         assert!(doc.collect_font_face_rules().is_empty());
     }
 
+    #[test]
+    fn a_linked_media_change_keeps_the_parsed_rules_and_the_cascade_order() {
+        let red = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let blue = AbsoluteColor::srgb_legacy(0, 0, 255, 1.0);
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let p = create(&mut doc, "p", &[]);
+        let first = create(&mut doc, "link", &[]);
+        let second = create(&mut doc, "link", &[]);
+        for child in [p, first, second] {
+            doc.append_child(body, child);
+        }
+        doc.add_linked_stylesheet(first, "p { color: red; }", Some("print"));
+        doc.add_linked_stylesheet(second, "p { color: blue; }", Some("print"));
+        doc.resolve_styles();
+        let color = |doc: &mut Document| {
+            doc.resolve_styles();
+            *computed_style(doc, p).expect("p style").get_color()
+        };
+        let rules = |doc: &Document| {
+            let sheet = doc.author_stylesheets().next().expect("first sheet");
+            let guard = doc.shared_lock().read();
+            let rules = sheet.contents.read_with(&guard).rules.clone();
+            rules
+        };
+        let parsed = rules(&doc);
+
+        assert!(doc.set_linked_stylesheet_media(first, Some("all")));
+        assert_eq!(color(&mut doc), red);
+        assert_eq!(doc.author_stylesheet_media(0), Some("all"));
+        assert!(
+            ServoArc::ptr_eq(&parsed, &rules(&doc)),
+            "nothing was parsed again"
+        );
+
+        assert!(doc.set_linked_stylesheet_media(second, None));
+        assert_eq!(color(&mut doc), blue);
+        assert!(doc.set_linked_stylesheet_media(first, None));
+        assert_eq!(
+            color(&mut doc),
+            blue,
+            "the first link stays before the second"
+        );
+        assert!(doc.set_linked_stylesheet_media(second, Some("print")));
+        assert_eq!(color(&mut doc), red);
+
+        assert!(doc.remove_stylesheet_for_node(first));
+        assert!(!doc.set_linked_stylesheet_media(first, None));
+        doc.resolve_styles();
+        assert!(parsed.is_unique(), "a removed link frees its rules");
+    }
+
     fn list_doc(css: &str) -> (Document, NodeId, Vec<NodeId>) {
         let mut doc = Document::new();
         let html = create(&mut doc, "html", &[]);

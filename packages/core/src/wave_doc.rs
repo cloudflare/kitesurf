@@ -236,7 +236,6 @@ pub struct WaveDoc {
     pub declared_font_faces: Vec<PendingFontFace>,
     pub seen_font_faces: FxHashSet<(String, String, u16, u16, u8)>,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
-    pub loaded_stylesheet_css: FxHashMap<NodeId, String>,
     pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
     pub last_font_face_style_epoch: u32,
@@ -358,7 +357,6 @@ impl WaveDoc {
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
             loaded_stylesheets: FxHashMap::default(),
-            loaded_stylesheet_css: FxHashMap::default(),
             loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
             last_font_face_style_epoch: style_epoch,
@@ -1733,7 +1731,6 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
-            self.loaded_stylesheet_css.insert(node, css.to_string());
             self.loaded_stylesheet_media.insert(node, media);
         } else {
             self.dom.add_author_stylesheet(css);
@@ -1957,7 +1954,7 @@ impl WaveDoc {
                     self.pending_critical_resources =
                         self.pending_critical_resources.saturating_sub(1);
                 }
-                let css = String::from_utf8_lossy(&delivery.bytes).into_owned();
+                let css = String::from_utf8_lossy(&delivery.bytes);
                 self.deliver_stylesheet(delivery.node_id, &delivery.url, &css);
             }
             "Image" => {
@@ -2133,7 +2130,6 @@ impl WaveDoc {
 
     fn clear_loaded_link(&mut self, node: NodeId) {
         self.loaded_stylesheets.remove(&node);
-        self.loaded_stylesheet_css.remove(&node);
         self.loaded_stylesheet_media.remove(&node);
         self.dom.remove_stylesheet_for_node(node);
     }
@@ -2305,8 +2301,9 @@ impl WaveDoc {
             .attr(node, &local_name!("media"))
             .map(str::to_string);
         if self.loaded_stylesheets.contains_key(&node) {
-            if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str()) {
-                self.refresh_loaded_link_media(node, media);
+            if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str())
+                && self.refresh_loaded_link_media(node, media)
+            {
                 return;
             }
             self.clear_loaded_link(node);
@@ -2331,17 +2328,17 @@ impl WaveDoc {
         self.request_stylesheet(Some(node), &href);
     }
 
-    fn refresh_loaded_link_media(&mut self, node: NodeId, media: Option<String>) {
+    /// Returns whether the link's sheet has `media` now. The text of a loaded sheet is not kept,
+    /// so when the cascade no longer has the sheet the caller must request it again.
+    fn refresh_loaded_link_media(&mut self, node: NodeId, media: Option<String>) -> bool {
         if self.loaded_stylesheet_media.get(&node) == Some(&media) {
-            return;
+            return true;
         }
-        let Some(css) = self.loaded_stylesheet_css.get(&node).cloned() else {
-            return;
-        };
-        self.dom.add_linked_stylesheet(node, &css, media.as_deref());
-        let index = self.dom.author_stylesheets().count().saturating_sub(1);
-        self.loaded_stylesheets.insert(node, index);
+        if !self.dom.set_linked_stylesheet_media(node, media.as_deref()) {
+            return false;
+        }
         self.loaded_stylesheet_media.insert(node, media);
+        true
     }
 
     /// Request the images that styles name. Returns whether a list marker gained its image: that
