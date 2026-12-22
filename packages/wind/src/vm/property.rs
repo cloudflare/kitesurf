@@ -258,7 +258,11 @@ pub fn set_property(
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)
     {
-        return typed_array_set_numeric(vm, host, id, index, value);
+        let written = typed_array_set_numeric(vm, host, id, index, value)?;
+        if !written && strict {
+            return Err(type_error("Cannot assign to read only property"));
+        }
+        return Ok(written);
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         let wrote = array_set_length::set_array_length(vm, host, id, value)?;
@@ -469,6 +473,11 @@ pub(crate) fn typed_array_set_numeric(
     let Some(kind) = TypedArrayKind::from_code(view.kind) else {
         return Ok(false);
     };
+    if let Some(buffer) = view.buffer
+        && crate::builtins::typed_array::view::buffer_is_immutable(vm, buffer)
+    {
+        return Ok(false);
+    }
     let element = if kind.is_bigint() {
         let big = to_bigint_set(vm, host, value)?;
         let raw = crate::builtins::bigint_ops::as_uint_n(64, &big)
@@ -592,7 +601,11 @@ fn set_index(
         return Ok(allowed);
     }
     if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) {
-        return typed_array_set_numeric(vm, host, id, f64::from(index), value);
+        let written = typed_array_set_numeric(vm, host, id, f64::from(index), value)?;
+        if !written && strict {
+            return Err(type_error("Cannot assign to read only property"));
+        }
+        return Ok(written);
     }
     set_ordinary_index(vm, host, id, target, index, value, strict)
 }

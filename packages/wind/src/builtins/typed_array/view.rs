@@ -94,7 +94,7 @@ pub(super) fn buffer_is_shared(vm: &Vm, id: ObjectId) -> bool {
     vm.heap.header(id).flags & AB_SHARED != 0
 }
 /// Returns true when `id` is an immutable ArrayBuffer object.
-pub(super) fn buffer_is_immutable(vm: &Vm, id: ObjectId) -> bool {
+pub(crate) fn buffer_is_immutable(vm: &Vm, id: ObjectId) -> bool {
     vm.heap.header(id).flags & AB_IMMUTABLE != 0
 }
 /// Borrows the backing data of an ArrayBuffer object.
