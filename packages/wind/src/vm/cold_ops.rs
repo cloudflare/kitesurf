@@ -380,6 +380,13 @@ fn run_ext(
                 );
                 return error_outcome(vm, instr_pc, error);
             }
+            let known = target
+                .as_object()
+                .and_then(|id| super::keyed::has(vm, id, key));
+            if let Some(found) = known {
+                set_dest(vm, base + usize::from(args.reg0()), bool_value(found));
+                return ExtOutcome::Continue;
+            }
             let result = vm.with_root(target, |vm| {
                 let atom = ops::value_to_atom(vm, host, key)?;
                 property_cold::has_property_full(vm, host, target, atom)
@@ -413,7 +420,12 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            match property::delete_property(vm, host, target, atom) {
+            let deleted = if super::keyed::delete_named(vm, target, atom) {
+                Ok(true)
+            } else {
+                property::delete_property(vm, host, target, atom)
+            };
+            match deleted {
                 Ok(result) => {
                     if result && is_global_object(vm, target) {
                         clear_global_identifier(vm, atom);

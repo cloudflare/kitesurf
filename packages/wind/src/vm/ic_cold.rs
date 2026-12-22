@@ -576,9 +576,13 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
-    // The main loop does not try this itself, as even an unused check there slows down code
+    // The main loop does not try either itself, as even an unused check there slows down code
     // that only reads arrays.
-    if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
+    let found = match obj.as_object() {
+        Some(id) => super::keyed::read(vm, id, key),
+        None => super::fast_ops::string_char(vm, obj, key),
+    };
+    if let Some(value) = found {
         return OpResult::Value(value);
     }
     if let Some(slot) = key_slot
@@ -623,6 +627,11 @@ pub(crate) fn set_elem_slow(
             }
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
+    }
+    if let Some(id) = target.as_object()
+        && super::keyed::write(vm, id, key, value)
+    {
+        return OpResult::Value(Value::TRUE);
     }
     match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),

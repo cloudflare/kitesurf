@@ -7,13 +7,13 @@
 
 use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::property_cold::{atom_index, convert_to_dict, private_dict_mut};
 
-use super::{bump_proto_if_needed, write_own_slot};
+use super::{bump_proto_if_needed, read_own_slot, write_own_slot};
 
 /// Gives up the shape of an object that a script seems to use as a map. Every key of a map would
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
@@ -38,16 +38,66 @@ pub(crate) fn add_property(
     flags: PropertyFlags,
     value: Value,
 ) -> Result<(), JsError> {
-    let mut header = vm.heap.header(id);
-    header.shape = vm.heap.shapes.transition(header.shape, atom, flags);
-    if header.shape == ShapeId::DICT {
+    let shape = vm.heap.shape_of(id);
+    let next = vm.heap.shapes.transition(shape, atom, flags);
+    if next == ShapeId::DICT {
         private_dict_mut(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
-    } else {
-        let shape = vm.heap.shapes.shape(header.shape);
-        let offset = shape.map_or(0, |shape| shape.last_slot().offset);
-        vm.heap.set_header(id, &header);
-        write_own_slot(vm, id, offset, value)?;
+        bump_proto_if_needed(vm, id);
+        return Ok(());
     }
+    enter_shape(vm, id, next, value)
+}
+
+/// The same for a key that the program has computed. An object that seems to be a map gives up
+/// its shape here.
+pub(crate) fn add_computed(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+    value: Value,
+) -> Result<(), JsError> {
+    let flags = PropertyFlags::DEFAULT;
+    let next = if header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.transition(header.shape, atom, flags)
+    } else {
+        vm.heap.shapes.transition_computed(header.shape, atom)
+    };
+    if next == ShapeId::DICT {
+        private_dict_mut(vm, id)?.append(atom, flags, value);
+        bump_proto_if_needed(vm, id);
+        return Ok(());
+    }
+    enter_shape(vm, id, next, value)
+}
+
+/// Stores a new property in the slot that `next` has added for it.
+fn enter_shape(vm: &mut Vm, id: ObjectId, next: ShapeId, value: Value) -> Result<(), JsError> {
+    let shape = vm.heap.shapes.shape(next);
+    let offset = shape.map_or(0, |shape| shape.last_slot().offset);
+    vm.heap.set_shape(id, next);
+    write_own_slot(vm, id, offset, value)?;
+    bump_proto_if_needed(vm, id);
+    Ok(())
+}
+
+/// Takes a property out of the slot `offset` of an object that gets the shape `next`. The later
+/// ones move up, and the collector must not find anything in the slot that this leaves empty.
+pub(crate) fn close_gap(
+    vm: &mut Vm,
+    id: ObjectId,
+    offset: u16,
+    next: ShapeId,
+) -> Result<(), JsError> {
+    let header = vm.heap.header(id);
+    let shape = vm.heap.shapes.shape(header.shape);
+    let last = shape.map_or(offset, |shape| shape.last_slot().offset);
+    for slot in offset..last {
+        let value = read_own_slot(vm, id, header, slot + 1);
+        write_own_slot(vm, id, slot, value)?;
+    }
+    write_own_slot(vm, id, last, Value::UNDEFINED)?;
+    vm.heap.set_shape(id, next);
     bump_proto_if_needed(vm, id);
     Ok(())
 }

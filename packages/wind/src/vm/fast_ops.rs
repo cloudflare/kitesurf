@@ -51,6 +51,28 @@ pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Opt
     })
 }
 
+/// Writes an element of an object that has no other properties, as maps with numbers for keys do.
+/// Only a new one asks the prototypes, where a setter or a read-only index can be in the way.
+#[inline(never)]
+pub(super) fn set_lone_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    elements: ElementsId,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary {
+        return None;
+    }
+    let current = vm.heap.elements.get_elem(elements, index);
+    let exists = current.is_some_and(|value| !value.is_empty());
+    if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
+        return None;
+    }
+    Some(vm.heap.elements.set_elem(elements, index, value))
+}
+
 /// Runs `add` on the elements if a value can be added at the end without any other effect, and
 /// returns the new length. A caller that has an index in mind names it as `expected`.
 #[inline(always)]

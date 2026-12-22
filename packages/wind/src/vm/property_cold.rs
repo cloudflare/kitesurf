@@ -56,8 +56,9 @@ fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
-fn shape_chain_props(vm: &Vm, shape: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
-    let mut entries = Vec::new();
+type ShapeProps = smallvec::SmallVec<[(Atom, u16, PropertyFlags); 16]>;
+fn shape_chain_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
+    let mut entries = ShapeProps::new();
     let mut cursor = shape;
     while cursor.is_dynamic() {
         let Some(data) = vm.heap.shapes.shape(cursor) else {
@@ -140,10 +141,12 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         return Ok(());
     }
     let props = shape_chain_props(vm, header.shape);
-    let mut dict = DictObject::with_capacity(props.len() + 1);
+    // An object that starts out as a dictionary would otherwise allocate for its first property
+    // and again for the second.
+    let mut dict = DictObject::with_capacity((props.len() + 1).max(4));
     for (atom, offset, flags) in props {
         let value = read_own_slot(vm, id, header, offset);
-        dict.insert(atom, flags, value, Value::UNDEFINED);
+        dict.append(atom, flags, value);
     }
     if header.aux != 0 && header.shape.is_dynamic() {
         vm.heap.overflows.free_raw(header.aux);
@@ -571,7 +574,7 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
         *slot = Value::EMPTY;
     }
 }
-fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
+pub(super) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
         return Ok(true);
@@ -682,7 +685,7 @@ fn delete_property_raw(
     let Some(id) = value.as_object() else {
         return Ok(true);
     };
-    if let Some(deleted) = super::plain_object::delete(vm, id, atom) {
+    if let Some(deleted) = super::plain_object::delete(vm, id, atom, false) {
         return Ok(deleted);
     }
     let header = vm.heap.header(id);
@@ -717,6 +720,9 @@ pub(crate) fn delete_index(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
+    if super::keyed::delete(vm, target, key) {
+        return Ok(true);
+    }
     let result = delete_index_raw(vm, host, target, key)?;
     throw_if_strict_delete_failed(vm, result)
 }

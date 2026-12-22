@@ -54,6 +54,15 @@ const MAX_NAMED_SHAPE_PROPS: u16 = 512;
 /// Number of properties from which a new computed key suggests a map. Sharing a shape is then
 /// unlikely, and named writes to a few properties still want one.
 const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
+/// How many computed keys may each lead from one shape to a new one. More of them are the keys
+/// of a map, even if it never holds many at once, and their shapes would pile up for ever.
+const MAX_COMPUTED_BRANCHES: u16 = 128;
+/// How many shapes `delete` may create. A page that deletes the same few names needs hardly any,
+/// and one that keeps finding new combinations gets dictionaries from then on.
+const MAX_SHAPES_FOR_DELETES: u16 = 512;
+/// How many properties `delete` moves up at most to close the gap. An object with more of them
+/// becomes a dictionary.
+const MAX_MOVED: usize = 16;
 /// Property count above which a shape lazily caches its lookup map.
 pub const MAX_FAST_LOOKUP_PROPS: u16 = 8;
 /// Property count above which a shape caches a flat lookup slice.
@@ -181,6 +190,7 @@ pub struct Shape {
     atom: Atom,
     slot: PropSlot,
     prop_count: u16,
+    computed_branches: u16,
     transitions: Transitions,
     lookup: Option<Box<ShapeLookup>>,
 }
@@ -195,6 +205,7 @@ impl Shape {
                 flags: PropertyFlags::NONE,
             },
             prop_count: 0,
+            computed_branches: 0,
             transitions: Transitions::None,
             lookup: None,
         }
@@ -232,6 +243,7 @@ pub struct ShapeTable {
     names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    shapes_for_deletes: u16,
 }
 
 impl Default for ShapeTable {
@@ -252,6 +264,7 @@ impl ShapeTable {
             names: Vec::new(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
         }
     }
 
@@ -427,6 +440,71 @@ impl ShapeTable {
                 .is_some()
     }
 
+    /// Like `transition` for a computed key that `parent` does not have. It returns `DICT` for an
+    /// object that seems to be a map, so that not every key of it gets a shape.
+    pub(crate) fn transition_computed(&mut self, parent: ShapeId, atom: Atom) -> ShapeId {
+        let flags = PropertyFlags::DEFAULT;
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
+        }
+        if parent != ShapeId::EMPTY && !parent.is_dynamic() {
+            return ShapeId::DICT;
+        }
+        match self.shapes.get_mut(parent.0 as usize) {
+            Some(shape)
+                if shape.prop_count < MAX_COMPUTED_SHAPE_PROPS
+                    && shape.computed_branches < MAX_COMPUTED_BRANCHES =>
+            {
+                shape.computed_branches += 1;
+                let offset = shape.prop_count;
+                self.add_transition(parent, offset, atom, flags)
+            }
+            _ => ShapeId::DICT,
+        }
+    }
+
+    /// Returns the shape with all names of `shape` except `atom`, where the later ones have moved
+    /// up by one slot. Without one, or if it may not be created, the object needs a dictionary.
+    pub(crate) fn without(
+        &mut self,
+        shape: ShapeId,
+        atom: Atom,
+        may_create: bool,
+    ) -> Option<ShapeId> {
+        let mut later = SmallVec::<[(Atom, PropertyFlags); MAX_MOVED]>::new();
+        let mut cursor = shape;
+        let (parent, removed) = loop {
+            let data = self.shape(cursor)?;
+            let parent = data.parent?;
+            if data.atom == atom {
+                break (parent, data.slot.flags);
+            }
+            if later.len() == MAX_MOVED {
+                return None;
+            }
+            later.push((data.atom, data.slot.flags));
+            cursor = parent;
+        };
+        let mut next = parent;
+        for &(atom, flags) in later.iter().rev() {
+            next = match self.find_transition(next, atom, flags) {
+                Some(known) => known,
+                None if may_create && self.shapes_for_deletes > 0 => {
+                    self.shapes_for_deletes -= 1;
+                    self.transition(next, atom, flags)
+                }
+                None => return None,
+            };
+        }
+        if next == ShapeId::DICT {
+            return None;
+        }
+        if removed.invalidates_prototype_ic() {
+            self.bump_all_proto_epochs();
+        }
+        Some(next)
+    }
+
     fn add_transition(
         &mut self,
         parent: ShapeId,
@@ -447,6 +525,7 @@ impl ShapeTable {
             atom,
             slot,
             prop_count,
+            computed_branches: 0,
             transitions: Transitions::None,
             lookup,
         });
@@ -743,6 +822,13 @@ mod tests {
         assert_eq!(table.delete_property(ab, atom(1)), ShapeId::DICT);
         assert_eq!(table.delete_property(a, atom(1)), ShapeId::EMPTY);
         assert_eq!(table.delete_property(ab, atom(9)), ab);
+        assert_eq!(table.without(ab, atom(9), true), None);
+        assert_eq!(table.without(ab, atom(2), false), Some(a));
+        assert_eq!(table.without(ab, atom(1), false), None);
+        let b = table.without(ab, atom(1), true).expect("a new shape");
+        assert_eq!(table.without(ab, atom(1), false), Some(b));
+        assert_eq!(table.lookup(b, atom(2)).map(|slot| slot.offset), Some(0));
+        assert_eq!(table.lookup(b, atom(1)), None);
         assert_eq!(
             table.delete_property(ShapeId::EMPTY, atom(1)),
             ShapeId::DICT

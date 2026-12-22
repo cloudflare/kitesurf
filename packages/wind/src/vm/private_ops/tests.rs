@@ -143,9 +143,11 @@ fn nothing_lists_private_members() {
             (() => { const names = []; for (const n in o) names.push(n); return names })(),
             (({ ...rest }) => Reflect.ownKeys(rest))(o)].join('|');
         const expected = 'p|p|0|p|{\"p\":2}|p,2|p|p|p|p|p';
-        const dictionary = () => { const o = new A; o.z = 1; delete o.p; o.p = 2; delete o.z; return o };";
+        const shorter = () => { const o = new A; o.z = 1; delete o.p; o.p = 2; delete o.z; return o };
+        const dictionary = () => { const o = new A; o.__defineGetter__('z', () => 1); delete o.z; return o };";
     for (make, own) in [
         ("new A", "o.all() === '1,function,3'"),
+        ("shorter()", "o.all() === '1,function,3'"),
         ("dictionary()", "o.all() === '1,function,3'"),
         ("Object.freeze(new A)", "Object.isFrozen(o)"),
         ("new Proxy(new A, {})", "true"),
@@ -267,6 +269,7 @@ fn any_object_can_get_private_members_once() {
         "new Error('m')",
         "Object.create(null)",
         "(() => { const o = { a: 1, b: 2 }; delete o.a; return o })()",
+        "(() => { const o = { get a() { return 1 }, b: 2 }; delete o.a; return o })()",
         "(() => { const o = {}; for (let i = 0; i < 70; i++) o['k' + i] = i; return o })()",
         "(function () { return arguments })(1, 2)",
     ] {

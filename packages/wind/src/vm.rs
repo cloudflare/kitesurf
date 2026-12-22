@@ -31,6 +31,7 @@ mod ic;
 mod ic_cold;
 mod inherited_set;
 mod iter;
+mod keyed;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::remember_generators;
 pub(crate) use iter::{array_from_values, new_array, object_with};
