@@ -1489,47 +1489,38 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                     let parent = node.parent.and_then(|parent| ctx.boxes.get(parent)).map_or(node.style_id, |parent| parent.style_id);
                     parent_metrics(&ctx.text.fonts, ctx.boxes.style_by_id(parent))
                 });
-                let skip_edges = !node_style.has_inline_edges()
-                    && node.node_id.is_some_and(|nid| {
-                        ctx.doc.is_some_and(|doc| {
-                            doc.element(nid)
-                                .is_some_and(|el| &*el.local_name == "li")
+                let generated_by = node.node_id.is_none().then_some(id);
+                let central = s.central_baseline;
+                let piece_cut_start = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
+                let piece_cut_end = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
+                // An alt-text image is a line box: its height follows line-height.
+                let line_box_height = node.node_id.is_some_and(|nid| {
+                    ctx.doc.is_some_and(|doc| {
+                        doc.element(nid).is_some_and(|el| {
+                            el.ns.is_html() && &*el.local_name == "img"
                         })
-                    });
-                if !skip_edges {
-                    let generated_by = node.node_id.is_none().then_some(id);
-                    let central = s.central_baseline;
-                    let piece_cut_start = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
-                    let piece_cut_end = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
-                    // An alt-text image is a line box: its height follows line-height.
-                    let line_box_height = node.node_id.is_some_and(|nid| {
-                        ctx.doc.is_some_and(|doc| {
-                            doc.element(nid).is_some_and(|el| {
-                                el.ns.is_html() && &*el.local_name == "img"
-                            })
-                        })
-                    });
-                    let (edge_ascent, edge_descent) = if line_box_height {
-                        (extents.over, extents.under)
-                    } else {
-                        (metrics.ascent, metrics.descent)
-                    };
-                    let edge = |start| Edge {
-                        generated_by,
-                        extents,
-                        base,
-                        plain: inline_is_plain(ctx, node.node_id, node_style),
-                        counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| ctx.boxes.get(parent)).map(|parent| ctx.boxes.style_by_id(parent.style_id)), quirks),
-                        cut_start: start && piece_cut_start,
-                        cut_end: !start && piece_cut_end,
-                        ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
-                    };
-                    let (start, end) = (edge(true), edge(false));
-                    let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
-                    s.raw.push(Raw::Edge(start, true));
-                    s.visit_stack.push(Visit::Exit(end, close, node.style_id));
-                    push_bidi_open(s, open, node.style_id);
-                }
+                    })
+                });
+                let (edge_ascent, edge_descent) = if line_box_height {
+                    (extents.over, extents.under)
+                } else {
+                    (metrics.ascent, metrics.descent)
+                };
+                let edge = |start| Edge {
+                    generated_by,
+                    extents,
+                    base,
+                    plain: inline_is_plain(ctx, node.node_id, node_style),
+                    counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| ctx.boxes.get(parent)).map(|parent| ctx.boxes.style_by_id(parent.style_id)), quirks),
+                    cut_start: start && piece_cut_start,
+                    cut_end: !start && piece_cut_end,
+                    ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
+                };
+                let (start, end) = (edge(true), edge(false));
+                let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
+                s.raw.push(Raw::Edge(start, true));
+                s.visit_stack.push(Visit::Exit(end, close, node.style_id));
+                push_bidi_open(s, open, node.style_id);
                 s.child_buf.clear();
                 s.child_buf.extend(ctx.boxes.children(id));
                 for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid, cur_x, cur_y, base)); }

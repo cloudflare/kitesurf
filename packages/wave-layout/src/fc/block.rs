@@ -17,7 +17,7 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
 use wave_dom::{Document, NodeId};
@@ -531,11 +531,7 @@ mod inner {
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline),
             definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
-            multicol_block: if multicol_spec.is_some() && style.column_fill() == ColumnFill::Auto {
-                explicit_content
-            } else {
-                None
-            },
+            multicol_block: multicol_spec.and(explicit_content),
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
@@ -618,7 +614,7 @@ mod inner {
         };
         let fragmentainer = space.fragmentainer_block_size.map(|block| {
             let block = block.max(0.0);
-            (block, (block - space.fragmentainer_offset).max(0.0))
+            (block, space.fragmentainer_offset.rem_euclid(block.max(1.0)))
         });
         let multicol_height = multicol_spec.map(|spec| {
             let (height, _) = crate::fc::multicol::layout_columns(
@@ -1520,6 +1516,7 @@ mod inner {
         cs.ignore_preferred_inline = false;
         cs.subgrid_cols = None;
         cs.subgrid_rows = None;
+        cs.subgrid_gaps = None;
         ctx.probe(box_id, &cs).block_size(style.writing_mode)
     }
 

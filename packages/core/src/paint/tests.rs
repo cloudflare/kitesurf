@@ -13,6 +13,7 @@ mod canvas2d_text_and_metrics;
 mod canvas2d_wpt_pixels;
 mod canvas_draw_sources;
 mod clip_path_shapes;
+mod column_rules;
 mod counter_damage_gate;
 mod css_filters;
 mod damaged_subtree_skip;

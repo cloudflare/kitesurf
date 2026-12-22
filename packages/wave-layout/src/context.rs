@@ -368,6 +368,13 @@ pub struct SubgridTracks {
     pub gutter: f32,
 }
 
+/// Subgrid gap half-differences carried down to a subgrid's own tracks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SubgridGaps {
+    pub(crate) rows: Vec<(i32, usize, f32)>,
+    pub(crate) cols: Vec<(i32, usize, f32)>,
+}
+
 /// Layout constraints, percentage basis, and propagation state for one box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstraintSpace {
@@ -409,6 +416,7 @@ pub struct ConstraintSpace {
     pub annotation_space: f32,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
+    pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
 }
 
 impl ConstraintSpace {
@@ -451,6 +459,7 @@ impl ConstraintSpace {
             annotation_space: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
+            subgrid_gaps: None,
         }
     }
     fn write_common_constraints(&self, hasher: &mut Fnv1a) {
@@ -516,6 +525,7 @@ impl ConstraintSpace {
         self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
         hasher.finish()
     }
     /// Hash constraints for subtree cache lookup, keeping absolute block offsets
@@ -538,6 +548,7 @@ impl ConstraintSpace {
         self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
         hasher.finish()
     }
     /// Hash these constraints and an exclusion fingerprint for layout caching.
@@ -555,6 +566,7 @@ impl ConstraintSpace {
         self.write_border_override(&mut hasher);
         hasher.write_subgrid(self.subgrid_cols.as_ref());
         hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
         hasher.write_u64(exclusion_fingerprint);
         hasher.finish()
     }
@@ -700,6 +712,21 @@ impl Fnv1a {
             self.write_f32(size);
         }
         self.write_f32(tracks.gutter);
+    }
+    fn write_subgrid_gaps(&mut self, gaps: Option<&SubgridGaps>) {
+        let Some(gaps) = gaps else {
+            self.write_byte(0);
+            return;
+        };
+        self.write_byte(1);
+        for list in [&gaps.rows, &gaps.cols] {
+            self.write_len(list.len());
+            for &(start, count, delta) in list {
+                self.write_u64(start as i64 as u64);
+                self.write_len(count);
+                self.write_f32(delta);
+            }
+        }
     }
     fn finish(self) -> u64 {
         self.0

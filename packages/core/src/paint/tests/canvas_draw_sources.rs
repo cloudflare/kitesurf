@@ -50,6 +50,40 @@ fn a_canvas_still_draws_another_canvas() {
 }
 
 #[test]
+fn a_canvas_draws_the_picture_its_source_has_now() {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    let png =
+        |color: [u8; 4]| crate::paint::screenshot::encode_png(&color.repeat(2), 2, 1).expect("png");
+    let dom = DomHandle::new(
+        "<!doctype html><img src='/red.png'><canvas id=a></canvas><canvas id=b></canvas>",
+        "https://page.test/",
+    );
+    dom.resolve_layout();
+    let img = dom.query_selector("img").unwrap() as u32;
+    let a = dom.query_selector("#a").unwrap() as u32;
+    let b = dom.query_selector("#b").unwrap() as u32;
+    assert!(dom.deliver_resource(1, png(RED)));
+    assert_eq!(draw(&dom, a, img), RED);
+    assert!(dom.set_attribute(img, "src", "/blue.png"));
+    assert_eq!(draw(&dom, a, img), [0; 4], "the new image is not there yet");
+    assert!(dom.deliver_resource(2, png(BLUE)));
+    assert_eq!(draw(&dom, a, img), BLUE);
+    assert!(dom.set_attribute(img, "src", "/red.png"));
+    assert_eq!(draw(&dom, a, img), RED);
+
+    let copy = format!(
+        r#"[{{"o":"resize","a":[2,1]}},{{"o":"drawImage","s":"canvas","id":{a},"a":[0,0]}}]"#
+    );
+    dom.canvas_apply_ops(b, &copy);
+    assert_eq!(dom.canvas_get_image_data(b, 0, 0, 1, 1), RED);
+    assert!(dom.set_attribute(img, "src", "/blue.png"));
+    draw(&dom, a, img);
+    dom.canvas_apply_ops(b, &copy);
+    assert_eq!(dom.canvas_get_image_data(b, 0, 0, 1, 1), BLUE);
+}
+
+#[test]
 fn srcdoc_paints_inside_the_content_box_until_a_frame_bitmap_arrives() {
     let dom = DomHandle::new(
         r#"<!doctype html><style>body{margin:0;background:lime}iframe{display:block;border:2px solid black}</style>

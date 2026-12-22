@@ -43,7 +43,13 @@ import {
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
 import { ksSpan } from "../otel.js";
-import { recordParsedChildren, withCustomElementReactions } from "../custom-element-reactions.js";
+import {
+  deferReactions,
+  queueDisconnected,
+  queueDisconnectedChildren,
+  recordParsedChildren,
+  withCustomElementReactions,
+} from "../custom-element-reactions.js";
 import { animateElement, animationsFor, type KsAnimation } from "../animations.js";
 import {
   nodeScrollInfoSafe,
@@ -1904,6 +1910,7 @@ class Element extends NodeBase implements Idl.Element {
     }
     const observed = hasChildListObserver(this._id);
     const transientlyObserved = hasSubtreeObserver(this._id);
+    queueDisconnectedChildren(this);
     const oldChildIds = Array.from(dom.childIds(this._id));
     const oldChildren = observed ? Array.from<NodeBase>(this.childNodes) : null;
     if (transientlyObserved) {
@@ -1987,6 +1994,7 @@ class Element extends NodeBase implements Idl.Element {
       installConnectedNamedGlobals(k._id);
     }
     const removedSelfId = this._id;
+    queueDisconnected(this);
     runIteratorPreRemove(this);
     try {
       dom.removeNode(this._id);
@@ -3245,6 +3253,7 @@ class Element extends NodeBase implements Idl.Element {
   setPointerCapture(_pointerId: number) {}
   releasePointerCapture(_pointerId: number) {}
 }
+deferReactions(Element.prototype, ["innerText"]);
 
 // DOM marks these members [Unscopable], so `with` blocks cannot resolve them.
 // https://webidl.spec.whatwg.org/#Unscopable

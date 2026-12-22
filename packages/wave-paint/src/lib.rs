@@ -680,6 +680,7 @@ impl DisplayListBuilder {
                 entry,
                 bounds,
                 clip,
+                scroll,
                 style.as_deref(),
                 pseudo.as_ref().map(|pseudo| pseudo.origin),
                 propagated_node,
@@ -1132,6 +1133,7 @@ fn paint_fragment_entry<S: PaintSink>(
     entry: &stacking::PaintEntry,
     _bounds: PhysicalRect,
     viewport_clip: PhysicalRect,
+    scroll: &wave_layout::query::ScrollState,
     style: Option<&style::properties::ComputedValues>,
     pseudo_origin: Option<NodeId>,
     propagated_node: Option<NodeId>,
@@ -1487,8 +1489,16 @@ fn paint_fragment_entry<S: PaintSink>(
                     Some(child) => child.content_rect(fragments),
                     None => frag.content_rect(fragments),
                 };
-                let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-                let used = info.used_columns.min(info.count).max(1);
+                let mut content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
+                let scroll_offset =
+                    if frag.clips_overflow() && Some(entry.fragment_id) != fragments.root() {
+                        scroll.get(entry.fragment_id)
+                    } else {
+                        PhysicalPoint::default()
+                    };
+                content_abs.x -= scroll_offset.x;
+                content_abs.y -= scroll_offset.y;
+                let used = info.used_columns.max(1);
                 let box_style = cv.get_inherited_box();
                 let mode = *box_style.get_writing_mode();
                 let direction = *box_style.get_direction();
@@ -1504,11 +1514,38 @@ fn paint_fragment_entry<S: PaintSink>(
                     (_, style::values::computed::DirectionProperty::Rtl) => true,
                     _ => false,
                 };
+                // Column rules are content: they follow the box's scroll offset and clip to its
+                // own overflow like its children.
+                let rule_clip = if frag.clips_overflow() {
+                    let axes = style_extract::overflow_clips_axes(cv);
+                    let padding_local = grid_child.map_or_else(
+                        || frag.padding_rect(fragments),
+                        |child| child.padding_rect(fragments),
+                    );
+                    let mut rect = local_to_abs(padding_local, paint_border_rect, paint_origin);
+                    let reach_x = ((!axes.0) as u8) as f32 * 1.0e6;
+                    let reach_y = ((!axes.1) as u8) as f32 * 1.0e6;
+                    rect.x -= reach_x;
+                    rect.width += reach_x * 2.0;
+                    rect.y -= reach_y;
+                    rect.height += reach_y * 2.0;
+                    let radii = style_extract::padding_clip_elliptical_radii(cv, frag.border_rect);
+                    Some(clip_shape_for_radii(rect, radii))
+                } else {
+                    None
+                };
+                let clipped = rule_clip.is_some();
+                if let Some(clip) = rule_clip {
+                    sink.push_clip(clip);
+                }
                 for i in 1..used {
                     let offset = i as f32 * (info.width + info.gap) - info.gap * 0.5;
                     let rect =
                         column_rule_rect(content_abs, offset, rule_width, vertical, reversed);
                     sink.fill_rect(rect.pixel_snapped(), color);
+                }
+                if clipped {
+                    sink.pop_clip();
                 }
             }
         }

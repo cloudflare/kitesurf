@@ -5,17 +5,16 @@
 //! Applies serialized Canvas 2D operations to per-canvas raster surfaces.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts;
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use kurbo::{
     Affine, Arc as KurboArc, BezPath, Cap, Join, ParamCurveNearest, PathEl, PathSeg, Point, Rect,
     Shape, Stroke, Vec2,
 };
 use peniko::color::{parse_color, AlphaColor, ColorSpaceTag, PremulRgba8, Srgb};
-use peniko::Blob;
 use style::color::{
     AbsoluteColor as StyleAbsoluteColor, ColorFlags as StyleColorFlags,
     ColorSpace as StyleColorSpace,
@@ -75,10 +74,26 @@ const MAX_SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 /// Dashes a stroke hit test may expand before it falls back to a solid pen.
 const MAX_STROKE_DASHES: f64 = 50_000.0;
 
+/// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
+/// by `height`, and the encoded file otherwise.
+#[derive(Clone)]
 pub struct ResolvedImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Blob<u8>,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl ResolvedImage {
+    fn decode(&self) -> Option<Pixmap> {
+        let rgba_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if rgba_len == Some(self.bytes.len()) {
+            return pixmap_from_straight_rgba(self.width, self.height, &self.bytes);
+        }
+        let decoded = image::load_from_memory(&self.bytes).ok()?.into_rgba8();
+        pixmap_from_straight_rgba(decoded.width(), decoded.height(), decoded.as_raw())
+    }
 }
 
 /// `JSON.stringify` serializes `NaN`/`Infinity` arguments as `null`. Deserializing
@@ -1384,21 +1399,58 @@ impl CanvasSurface {
     }
 }
 
-struct ImageCacheEntry {
-    rgba_id: u64,
-    pixmap: Arc<Pixmap>,
-    bytes: usize,
-    last_used: u64,
+/// Room for a viewport-sized background and its sprites, or for one 2048 by 2048 atlas. The
+/// document keeps every source, so a page that needs more pays for decodes and loses no picture.
+const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decoded `<img>`s by the address of their source. The weak source reserves that address, so a new
+/// image is never drawn as an old one; the weak pixmap shares what only a scene still holds.
+#[derive(Default)]
+struct ImageCache {
+    pixmaps: HashMap<usize, (Weak<Vec<u8>>, Weak<Pixmap>)>,
+    recent: VecDeque<Arc<Pixmap>>,
 }
 
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+impl ImageCache {
+    fn pixmap(&mut self, image: &ResolvedImage) -> Option<Arc<Pixmap>> {
+        let source = Arc::as_ptr(&image.bytes) as usize;
+        let known = self
+            .pixmaps
+            .get(&source)
+            .and_then(|(_, pixmap)| pixmap.upgrade());
+        let pixmap = match known {
+            Some(pixmap) => pixmap,
+            None => {
+                let pixmap = Arc::new(image.decode()?);
+                self.pixmaps
+                    .retain(|_, (_, pixmap)| pixmap.strong_count() > 0);
+                let entry = (Arc::downgrade(&image.bytes), Arc::downgrade(&pixmap));
+                self.pixmaps.insert(source, entry);
+                pixmap
+            }
+        };
+        if pixmap.data_as_u8_slice().len() <= MAX_IMAGE_CACHE_BYTES {
+            self.recent.retain(|held| !Arc::ptr_eq(held, &pixmap));
+            self.recent.push_back(pixmap.clone());
+            while self.recent_bytes() > MAX_IMAGE_CACHE_BYTES {
+                self.recent.pop_front();
+            }
+        }
+        Some(pixmap)
+    }
+
+    fn recent_bytes(&self) -> usize {
+        self.recent
+            .iter()
+            .map(|pixmap| pixmap.data_as_u8_slice().len())
+            .sum()
+    }
+}
 
 #[derive(Default)]
 pub struct CanvasRegistry {
     surfaces: HashMap<u32, CanvasSurface>,
-    image_cache: HashMap<u32, ImageCacheEntry>,
-    image_cache_bytes: usize,
-    image_cache_clock: u64,
+    image_cache: ImageCache,
     /// Shared 1×1 transparent backing for context-less canvases. A canvas with
     /// no 2D context is fully transparent, so every such source scales this
     /// instead of allocating a full-size pixmap per `drawImage`.
@@ -2061,8 +2113,8 @@ impl CanvasRegistry {
 
     pub fn release(&mut self, node_id: u32) {
         self.surfaces.remove(&node_id);
-        if let Some(e) = self.image_cache.remove(&node_id) {
-            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(e.bytes);
+        if self.surfaces.is_empty() {
+            self.image_cache = ImageCache::default();
         }
     }
 
@@ -2078,53 +2130,7 @@ impl CanvasRegistry {
         src_id: u32,
         resolve_image: &mut dyn FnMut(u32) -> Option<ResolvedImage>,
     ) -> Option<Arc<Pixmap>> {
-        let resolved = resolve_image(src_id)?;
-        let id = resolved.rgba.id();
-        let tick = {
-            self.image_cache_clock += 1;
-            self.image_cache_clock
-        };
-        if let Some(entry) = self.image_cache.get_mut(&src_id) {
-            if entry.rgba_id == id {
-                entry.last_used = tick;
-                return Some(entry.pixmap.clone());
-            }
-        }
-        let pixmap = Arc::new(pixmap_from_straight_rgba(
-            resolved.width,
-            resolved.height,
-            resolved.rgba.data(),
-        )?);
-        let bytes = pixmap.data().len() * 4;
-        if let Some(prev) = self.image_cache.insert(
-            src_id,
-            ImageCacheEntry {
-                rgba_id: id,
-                pixmap: pixmap.clone(),
-                bytes,
-                last_used: tick,
-            },
-        ) {
-            self.image_cache_bytes = self.image_cache_bytes.saturating_sub(prev.bytes);
-        }
-        self.image_cache_bytes += bytes;
-        self.evict_image_cache(src_id);
-        Some(pixmap)
-    }
-
-    fn evict_image_cache(&mut self, keep: u32) {
-        while self.image_cache_bytes > MAX_IMAGE_CACHE_BYTES {
-            let victim = self
-                .image_cache
-                .iter()
-                .filter(|(k, _)| **k != keep)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k);
-            let Some(v) = victim else { break };
-            if let Some(e) = self.image_cache.remove(&v) {
-                self.image_cache_bytes = self.image_cache_bytes.saturating_sub(e.bytes);
-            }
-        }
+        self.image_cache.pixmap(&resolve_image(src_id)?)
     }
 }
 
@@ -3576,6 +3582,103 @@ mod fused_put_tests {
         assert!(reg.flush(1).is_some());
         assert!(reg.flush(1).is_none());
         assert!(reg.flush(1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use super::*;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    fn raw(width: u32, height: u32, color: [u8; 4]) -> ResolvedImage {
+        ResolvedImage {
+            width,
+            height,
+            bytes: Arc::new(color.repeat((width * height) as usize)),
+        }
+    }
+
+    fn encoded(color: [u8; 4]) -> ResolvedImage {
+        let mut image = raw(8, 8, color);
+        image.bytes = Arc::new(encode_png(&image.bytes, 8, 8).expect("png"));
+        image
+    }
+
+    /// The first pixel after a new frame draws `image`. The resize drops what the previous frame
+    /// held, so only the cache can carry a pixmap from one call to the next.
+    fn draw(reg: &mut CanvasRegistry, image: &ResolvedImage) -> Vec<u8> {
+        let ops = r#"[{"o":"resize","a":[8,8]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[0,0]}]"#;
+        assert_eq!(reg.apply_ops(1, ops, &mut |_| Some(image.clone())), 2);
+        reg.get_image_data(1, 0, 0, 1, 1)
+    }
+
+    /// The pixmap drawn last. While a `Weak` to it exists, no other pixmap can take its address,
+    /// so an equal pointer later proves that nothing was decoded again.
+    fn newest(reg: &CanvasRegistry) -> Weak<Pixmap> {
+        let pixmap = reg.image_cache.recent.back();
+        pixmap.map(Arc::downgrade).expect("a cached pixmap")
+    }
+
+    #[test]
+    fn an_image_drawn_every_frame_is_decoded_once() {
+        let mut reg = CanvasRegistry::default();
+        let image = encoded(RED);
+        assert_eq!(draw(&mut reg, &image), RED);
+        let first = newest(&reg);
+        for _ in 0..3 {
+            assert_eq!(draw(&mut reg, &image), RED);
+            assert!(Weak::ptr_eq(&first, &newest(&reg)), "decoded again");
+        }
+        assert_eq!(reg.image_cache.recent.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_image_is_decoded_again() {
+        let mut reg = CanvasRegistry::default();
+        assert_eq!(draw(&mut reg, &encoded(RED)), RED);
+        let first = newest(&reg);
+        for round in 1..64u8 {
+            // The previous source is free by now. Without the weak reference to it, this one could
+            // take its address and be drawn with its pixels.
+            let channel = |bit: u8| if (round >> bit) & 1 == 1 { 255 } else { 0 };
+            let color = [channel(0), channel(1), channel(2), 255];
+            assert_eq!(draw(&mut reg, &encoded(color)), color, "round {round}");
+        }
+        assert!(!Weak::ptr_eq(&first, &newest(&reg)));
+    }
+
+    #[test]
+    fn the_cache_keeps_the_last_drawn_images_under_its_cap() {
+        let mut reg = CanvasRegistry::default();
+        let images: Vec<_> = (0..6).map(|_| raw(1024, 1024, RED)).collect();
+        for image in &images {
+            draw(&mut reg, image);
+            assert!(reg.image_cache.recent_bytes() <= MAX_IMAGE_CACHE_BYTES);
+        }
+        assert_eq!(reg.image_cache.recent.len(), 4);
+        let sixth = newest(&reg);
+
+        let large = raw(4096, 1025, RED);
+        assert_eq!(draw(&mut reg, &large), RED);
+        assert!(Weak::ptr_eq(&sixth, &newest(&reg)), "cached over the cap");
+        assert_eq!(reg.image_cache.recent.len(), 4, "pushed out what fits");
+
+        let shared = reg.image_cache.pixmap(&large).expect("pixmap");
+        let again = reg.image_cache.pixmap(&large).expect("pixmap");
+        assert!(Arc::ptr_eq(&shared, &again), "a held pixmap is shared");
+    }
+
+    #[test]
+    fn releasing_the_last_canvas_empties_the_cache() {
+        let mut reg = CanvasRegistry::default();
+        draw(&mut reg, &encoded(RED));
+        reg.apply_ops(2, "[]", &mut |_| None);
+        reg.release(1);
+        assert_eq!(reg.image_cache.recent.len(), 1, "a canvas is left");
+        reg.release(2);
+        assert_eq!(reg.image_cache.recent.len(), 0);
     }
 }
 

@@ -143,10 +143,15 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  nodeHandle,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
-import { withCustomElementReactions } from "./custom-element-reactions.js";
+import {
+  deferReactions,
+  runAsOwnOperation,
+  withCustomElementReactions,
+} from "./custom-element-reactions.js";
 
 function ksState() {
   return getInternalState();
@@ -175,7 +180,7 @@ function upgradeIfCustomElement(node: unknown, tag: string): void {
   const hook: unknown = ksInternals.upgradeCustomElement;
   if (typeof hook !== "function") return;
   try {
-    hook(node, tag);
+    runAsOwnOperation(() => hook(node, tag));
   } catch {}
 }
 
@@ -1351,7 +1356,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         while (tmp.firstChild) {
           const child = tmp.firstChild;
           inserted.push(child);
-          target.host.insertBefore(child, target.before);
+          // A written script finds the elements written before it upgraded, as the parser would
+          // have left them.
+          runAsOwnOperation(() => target.host.insertBefore(child, target.before));
         }
         // HTML document.write() parses with declarative shadow roots enabled.
         // Run after insertion so a top-level `<template shadowrootmode>` attaches
@@ -1637,6 +1644,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return elementsFromPointForRoot(x, y, this);
   }
 }
+
+deferReactions(DocumentImpl.prototype, ["adoptNode", "execCommand"]);
 
 // Document's [Unscopable] ParentNode names, plus the ChildNode names it
 // inherits from NodeBase but should not have. Event handler content
@@ -2484,7 +2493,7 @@ class DetachedDocument implements Idl.Document {
     }
     // Wasm-backed descendants reach _hostId through their parent chain.
     const otherId = (other as { _id?: unknown })._id;
-    if (typeof otherId !== "number") return false;
+    if (typeof otherId !== "number" || nodeHandle(other) !== dom) return false;
     try {
       if (otherId === this._hostId) return true;
       let cur = otherId;
@@ -3186,6 +3195,16 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
 for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors(sharedDocumentMembers));
 }
+
+deferReactions(DetachedDocument.prototype, [
+  "appendChild",
+  "insertBefore",
+  "replaceChild",
+  "append",
+  "prepend",
+  "replaceChildren",
+  "adoptNode",
+]);
 
 // Keep XMLDocument's interface identity separate from other Document nodes.
 class XMLDocument extends DetachedDocument implements Idl.XMLDocument {

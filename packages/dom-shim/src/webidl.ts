@@ -52,6 +52,8 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) 
 
 export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
 
+// The wrappers are method shorthand: a function expression would have a prototype property and
+// could be called with new, which tells a page that an operation is not native.
 function brandWrapOp(
   fn: Function,
   required: number | undefined,
@@ -59,24 +61,25 @@ function brandWrapOp(
   promiseReturning?: boolean,
 ): Function {
   if (isBrandWrapped(fn)) return fn;
-  const wrapped = function (this: unknown) {
-    if (!check(this)) {
-      const err = new TypeError("Illegal invocation");
-      if (promiseReturning) return Promise.reject(err);
-      throw err;
-    }
-    if (required !== undefined && arguments.length < required) {
-      const err = new TypeError(
-        `Failed to execute '${fn.name}': ${required} argument` +
-          (required === 1 ? "" : "s") +
-          ` required, but only ${arguments.length} present.`,
-      );
-      if (promiseReturning) return Promise.reject(err);
-      throw err;
-    }
-    // eslint-disable-next-line prefer-rest-params
-    const result: unknown = fn.apply(this, arguments);
-    return result;
+  const { wrapped } = {
+    wrapped(this: unknown): unknown {
+      if (!check(this)) {
+        const err = new TypeError("Illegal invocation");
+        if (promiseReturning) return Promise.reject(err);
+        throw err;
+      }
+      if (required !== undefined && arguments.length < required) {
+        const err = new TypeError(
+          `Failed to execute '${fn.name}': ${required} argument` +
+            (required === 1 ? "" : "s") +
+            ` required, but only ${arguments.length} present.`,
+        );
+        if (promiseReturning) return Promise.reject(err);
+        throw err;
+      }
+      // eslint-disable-next-line prefer-rest-params
+      return fn.apply(this, arguments);
+    },
   };
   Object.defineProperty(wrapped, "name", {
     value: fn.name,
@@ -99,10 +102,11 @@ function brandWrapAccessor(
   name: string,
   check: (v: unknown) => boolean,
 ): (this: unknown, v?: unknown) => unknown {
-  const wrapped = function (this: unknown, v?: unknown) {
-    if (!check(this)) throw new TypeError("Illegal invocation");
-    const result: unknown = fn.call(this, v);
-    return result;
+  const { wrapped } = {
+    wrapped(this: unknown, v?: unknown): unknown {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      return fn.call(this, v);
+    },
   };
   Object.defineProperty(wrapped, "name", {
     value: name,
@@ -425,9 +429,11 @@ export function installAsOwn(
         newDesc.set = desc.set;
       } else if (typeof desc.value === "function" && isBrandWrapped(desc.value)) {
         const sourceFn = desc.value as Function;
-        const forward = function (this: unknown) {
-          // eslint-disable-next-line prefer-rest-params
-          return sourceFn.apply(this, arguments);
+        const { forward } = {
+          forward(this: unknown): unknown {
+            // eslint-disable-next-line prefer-rest-params
+            return sourceFn.apply(this, arguments);
+          },
         };
         Object.defineProperty(forward, "name", {
           value: sourceFn.name,

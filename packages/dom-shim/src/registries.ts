@@ -19,7 +19,7 @@ import type {
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
-import type { ParsedDocument } from "./parser.js";
+import type { ParsedDocument, ParsedElement } from "./parser.js";
 
 export interface InputControlState {
   valueDirty: boolean;
@@ -35,23 +35,42 @@ export const cache = new Map<number, NodeBase>();
 
 export const weakWrappers = new Map<number, WeakRef<NodeBase>>();
 
-export function liveWrapper(nodeId: number): NodeBase | undefined {
-  const strong = cache.get(nodeId);
+// The parser's wrappers of page nodes: adopted ones, and those their members return. nodeFor can
+// replace an adopted one in `cache`, so only this map tells the sweep that a script may hold it.
+export const adoptedWrappers = new Map<number, ParsedElement>();
+
+export const weakAdoptedWrappers = new Map<number, WeakRef<ParsedElement>>();
+
+function heldOrWeak<T extends object>(
+  held: Map<number, T>,
+  weak: Map<number, WeakRef<T>>,
+  nodeId: number,
+): T | undefined {
+  const strong = held.get(nodeId);
   if (strong) return strong;
-  const ref = weakWrappers.get(nodeId);
+  const ref = weak.get(nodeId);
   if (!ref) return undefined;
   const w = ref.deref();
-  if (w === undefined) weakWrappers.delete(nodeId);
+  if (w === undefined) weak.delete(nodeId);
   return w;
 }
 
+export function liveWrapper(nodeId: number): NodeBase | undefined {
+  return heldOrWeak(cache, weakWrappers, nodeId);
+}
+
+export function liveAdoptedWrapper(nodeId: number): ParsedElement | undefined {
+  return heldOrWeak(adoptedWrappers, weakAdoptedWrappers, nodeId);
+}
+
 export function hasLiveWrapper(nodeId: number): boolean {
-  return liveWrapper(nodeId) !== undefined;
+  return liveWrapper(nodeId) !== undefined || liveAdoptedWrapper(nodeId) !== undefined;
 }
 
 export function forgetNodeIds(ids: Iterable<number>): void {
   for (const id of ids) {
     weakWrappers.delete(id);
+    weakAdoptedWrappers.delete(id);
     formState.delete(id);
     inputState.delete(id);
     optionSelected.delete(id);
@@ -73,8 +92,6 @@ export function forgetNodeIds(ids: Iterable<number>): void {
     activationListenerIds.delete(id);
   }
 }
-
-export const adoptedWrapperIds = new Set<number>();
 
 // Nodes that took a listener for an event a click fires; a superset, since removing one does not
 // update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
@@ -294,24 +311,35 @@ export function registerFinalizationHeld(
   if (finalizationRegister) finalizationRegister(registry, target, held);
 }
 
-// A parser wrapper's wasm handle, kept off the page-visible object: page code can
+// A wasm handle and the parser wrappers of its nodes. Only those wrappers and the document's lead
+// here, so it is unreachable, and the handle free to go, once a script holds none of them.
+export interface ParsedSource {
+  readonly handle: DomHandle;
+  readonly wrappers: Map<number, ParsedElement>;
+}
+
+// A parser wrapper's source, kept off the page-visible object: page code can
 // read and replace any property it can see.
-const parsedHandles = new WeakMap<object, DomHandle>();
+const parsedSources = new WeakMap<object, ParsedSource>();
+
+export function parsedSource(node: object): ParsedSource | undefined {
+  return weakMapLookup(parsedSources, node);
+}
 
 export function parsedHandle(node: object): DomHandle | undefined {
-  return weakMapLookup(parsedHandles, node);
+  return parsedSource(node)?.handle;
 }
 
 export function hasParsedHandle(node: object): boolean {
   return parsedHandle(node) !== undefined;
 }
 
-export function registerParsedHandle(node: object, handle: DomHandle): void {
-  weakMapStore(parsedHandles, node, handle);
+export function registerParsedSource(node: object, source: ParsedSource): void {
+  weakMapStore(parsedSources, node, source);
 }
 
-export function unregisterParsedHandle(node: object): void {
-  weakMapRemove(parsedHandles, node);
+export function unregisterParsedSource(node: object): void {
+  weakMapRemove(parsedSources, node);
 }
 
 export const boundFromGlobal = new WeakMap<object, Function>();
@@ -335,7 +363,8 @@ export function setLocalScroll(x: number, y: number): void {
 export function resetRegistries(): void {
   cache.clear();
   weakWrappers.clear();
-  adoptedWrapperIds.clear();
+  adoptedWrappers.clear();
+  weakAdoptedWrappers.clear();
   formState.clear();
   inputState.clear();
   optionSelected.clear();

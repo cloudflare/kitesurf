@@ -245,3 +245,102 @@ fn a_row_goes_on_after_a_spanner() {
         ],
     );
 }
+
+/// Client rects of `#n` and `#i` in a page of 0 margins, for a container `#m` at its start.
+fn assert_cut(html: &str, height: f32, outer: &[[f32; 4]], inner: &[[f32; 4]]) {
+    let page = format!("<!DOCTYPE html><body style=\"margin:0\">{html}");
+    let dom = DomHandle::new(&page, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let rects = |selector: &str| -> Vec<[f32; 4]> {
+        let id = dom.query_selector(selector).expect("query parses");
+        assert!(id > 0, "{selector} must match");
+        let rects = dom.test_client_rects(id as u32);
+        rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect()
+    };
+    assert_eq!(rects("#m")[0][3], height, "height: {html}");
+    assert_eq!(rects("#n"), outer, "#n: {html}");
+    assert_eq!(rects("#i"), inner, "#i: {html}");
+}
+
+#[test]
+fn nested_columns_go_on_in_the_next_outer_column() {
+    let outer = "columns:2;column-fill:auto;column-gap:0;width:100px";
+    let inner = "columns:2;column-fill:auto;column-gap:0";
+    assert_cut(
+        &format!(
+            "<div id=m style=\"{outer};height:100px\"><div style=\"height:50px\"></div>\
+             <div id=n style=\"{inner}\"><div id=i style=\"height:300px\"></div></div></div>"
+        ),
+        100.0,
+        &[[0.0, 50.0, 50.0, 50.0], [50.0, 0.0, 50.0, 100.0]],
+        &[
+            [0.0, 50.0, 25.0, 50.0],
+            [25.0, 50.0, 25.0, 50.0],
+            [50.0, 0.0, 25.0, 100.0],
+            [75.0, 0.0, 25.0, 100.0],
+        ],
+    );
+    assert_cut(
+        &format!(
+            "<div id=m style=\"{outer};height:120px\"><div style=\"height:100px\"></div>\
+             <div id=n style=\"{inner};height:100px\">\
+             <div id=i style=\"height:100px;contain:size\"></div></div></div>"
+        ),
+        120.0,
+        &[[50.0, 0.0, 50.0, 100.0]],
+        &[[50.0, 0.0, 25.0, 100.0]],
+    );
+}
+
+#[test]
+fn a_box_cut_by_a_forced_break_fills_its_column() {
+    let outer = "columns:3;column-fill:auto;column-gap:0;width:150px;height:100px";
+    let page = |style: &str| {
+        format!(
+            "<div id=m style=\"{outer}\"><div id=n style=\"{style}\">\
+             <div id=i style=\"height:20px\"></div>\
+             <div style=\"break-before:column;height:40px\"></div></div></div>"
+        )
+    };
+    let first = [0.0, 0.0, 50.0, 100.0];
+    let inner = [[0.0, 0.0, 50.0, 20.0]];
+    assert_cut(&page(""), 100.0, &[first, [50.0, 0.0, 50.0, 40.0]], &inner);
+    let set = [first, [50.0, 0.0, 50.0, 50.0]];
+    assert_cut(&page("height:150px"), 100.0, &set, &inner);
+}
+
+#[test]
+fn a_forced_break_at_the_end_of_a_box_splits_it() {
+    assert_cut(
+        "<div id=m style=\"columns:2;column-gap:0;width:100px\"><div id=n>\
+         <div style=\"height:100px;contain:size\"></div>\
+         <div id=i style=\"break-before:column\"></div></div></div>",
+        100.0,
+        &[[0.0, 0.0, 50.0, 100.0], [50.0, 0.0, 50.0, 0.0]],
+        &[[50.0, 0.0, 50.0, 0.0]],
+    );
+}
+
+#[test]
+fn the_columns_shorthand_sets_the_row_height() {
+    assert_cut(
+        "<div id=m style=\"columns:2 / 40px;column-gap:0;width:100px\">\
+         <div id=n style=\"height:80px\"><div id=i style=\"height:10px\"></div></div></div>",
+        40.0,
+        &[[0.0, 0.0, 50.0, 40.0], [50.0, 0.0, 50.0, 40.0]],
+        &[[0.0, 0.0, 50.0, 10.0]],
+    );
+}
+
+#[test]
+fn a_spanner_that_ends_in_a_row_gap_uses_up_the_gap() {
+    assert_cut(
+        "<div id=m style=\"columns:2;column-gap:0;column-height:40px;row-gap:20px;width:100px\">\
+         <div id=n style=\"column-span:all;height:50px\"></div>\
+         <div id=i style=\"height:80px\"></div></div>",
+        100.0,
+        &[[0.0, 0.0, 100.0, 50.0]],
+        &[[0.0, 60.0, 50.0, 40.0], [50.0, 60.0, 50.0, 40.0]],
+    );
+}
