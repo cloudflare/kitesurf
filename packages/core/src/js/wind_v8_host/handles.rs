@@ -597,8 +597,11 @@ struct ParkedVm {
     vm: Vm,
 }
 
+const PLACEHOLDER_VM_LIMIT: usize = 4;
+
 thread_local! {
     static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
+    static PLACEHOLDER_VMS: RefCell<Vec<Vm>> = const { RefCell::new(Vec::new()) };
     static CTX_REENTRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_REENTRY_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -714,7 +717,10 @@ pub(crate) struct VmSwap<'a> {
 
 impl<'a> VmSwap<'a> {
     pub(crate) fn enter(vm: &'a mut Vm, shared: SharedRef) -> Self {
-        let real = std::mem::replace(vm, Vm::new());
+        let placeholder = PLACEHOLDER_VMS
+            .with(|slot| slot.borrow_mut().pop())
+            .unwrap_or_default();
+        let real = std::mem::replace(vm, placeholder);
         return_parked_vm(real, &shared);
         Self { vm, shared }
     }
@@ -723,7 +729,16 @@ impl<'a> VmSwap<'a> {
 impl Drop for VmSwap<'_> {
     fn drop(&mut self) {
         if let Some(real) = take_parked_vm(&self.shared) {
-            *self.vm = real;
+            let placeholder = std::mem::replace(self.vm, real);
+            debug_assert!(placeholder.is_empty(), "VmSwap placeholder was mutated");
+            if placeholder.is_empty() {
+                PLACEHOLDER_VMS.with(|slot| {
+                    let mut stack = slot.borrow_mut();
+                    if stack.len() < PLACEHOLDER_VM_LIMIT {
+                        stack.push(placeholder);
+                    }
+                });
+            }
         }
     }
 }

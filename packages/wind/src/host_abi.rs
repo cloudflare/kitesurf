@@ -87,4 +87,19 @@ impl Vm {
     ) -> Result<Value, JsError> {
         crate::vm::construct_value_inner(self, host, callee, args)
     }
+
+    /// Returns whether the VM has no objects, frames, queued jobs or pending error.
+    pub fn is_empty(&self) -> bool {
+        self.heap.alloc_count() == 0
+            && self.heap.live_bytes() == 0
+            && self.frames.is_empty()
+            && self.cold_frames.is_empty()
+            && self.regs.is_empty()
+            && self.handle_stack.is_empty()
+            && self.microtasks.is_empty()
+            && self.pending_error.is_none()
+            && self.pending_throw.is_none()
+            && self.pending_thrown_value.is_none()
+            && self.pending_thrown_error.is_none()
+    }
 }
