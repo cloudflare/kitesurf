@@ -28,6 +28,10 @@ pub const FRAME_IS_GUARDED: u16 = 1 << 6;
 /// callers of a constructor only want it in a register.
 pub const FRAME_IS_SUPER: u16 = 1 << 7;
 
+/// Names no register, as a frame always has fewer. A setter returns to it, because assignments
+/// ignore what the setter returns.
+pub const NO_RESULT: u16 = u16::MAX;
+
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
 pub enum PendingCompletion {

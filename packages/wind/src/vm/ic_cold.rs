@@ -5,14 +5,17 @@
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_c, decode_op};
+use crate::compiler::bytecode::{
+    IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, describe, lookup, may_add};
+use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
+use super::call::{enter_getter, enter_setter};
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -82,6 +85,7 @@ fn entry_kind(entry: &PicEntry) -> IcKind {
         9 => IcKind::Megamorphic,
         10 => IcKind::Dictionary,
         11 => IcKind::StringMember,
+        12 => IcKind::Accessor,
         _ => IcKind::Uninitialized,
     }
 }
@@ -205,9 +209,11 @@ fn describe_get(
         if answered_by_kind(vm, atom) {
             return None;
         }
-        lookup(vm, id, atom)?;
-        let aux = pack_kind(IcKind::Dictionary);
-        return Some(make_entry(ShapeId::DICT, 0, aux));
+        let kind = match find(vm, id, atom)? {
+            Found::Data(_) => IcKind::Dictionary,
+            Found::Accessor(_) => IcKind::Accessor,
+        };
+        return Some(make_entry(ShapeId::DICT, 0, pack_kind(kind)));
     }
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
@@ -215,9 +221,20 @@ fn describe_get(
     if creates_on_first_use(header, atom) {
         return None;
     }
-    let (holder, offset) = describe(vm, header.proto?, atom)?;
-    let aux = pack_kind(IcKind::ProtoConst) | (u32::from(offset) << 8);
+    let (kind, holder, offset) = describe(vm, header.proto?, atom)?;
+    let aux = pack_kind(kind) | (u32::from(offset) << 8);
     Some(make_entry(header.shape, holder.0, aux))
+}
+
+/// Describes the setter that an assignment has just called. Every write to a dictionary gets
+/// here too, so own data is ruled out before anything that takes longer.
+fn describe_setter(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<PicEntry> {
+    let own = property::own_private(vm, id, atom);
+    let stored = own.is_some_and(|(flags, _, _)| !flags.is_accessor());
+    if stored || atom == Atom::LENGTH || vm.global_object == Some(id) {
+        return None;
+    }
+    describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
 }
 
 fn populate_get_ic(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache, id: ObjectId) {
@@ -388,6 +405,11 @@ fn populate_set_ic(
         store_ic(vm, chunk, ic_index, next);
         return next;
     }
+    if let Some(entry) = describe_setter(vm, id, header, atom) {
+        let next = add_pic_entry(vm, chunk, cache, entry);
+        store_ic(vm, chunk, ic_index, next);
+        return next;
+    }
     cache
 }
 
@@ -396,6 +418,25 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
+/// the loop continue there.
+pub(crate) fn read_prop_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    word: u32,
+    obj: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let ic_index = usize::from(decode_c(word));
+    if let Some(cache) = load_ic(vm, chunk, ic_index)
+        && enter_getter(vm, cache, obj, decode_a(word), instr_pc)
+    {
+        return OpResult::Caught;
+    }
+    get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
+}
+
 pub(crate) fn get_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -439,6 +480,15 @@ pub(crate) fn get_prop_ic(
                 store_ic(vm, chunk, ic_index, next);
             }
             return match host.host_get_prop(vm, header.host_handle(), obj, cache.atom) {
+                Ok(value) => OpResult::Value(value),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
+        if let Some(getter) = cached_getter(vm, cache, obj) {
+            if !property::is_callable(vm, getter) {
+                return OpResult::Value(Value::UNDEFINED);
+            }
+            return match vm.call_value(getter, obj, &[], host) {
                 Ok(value) => OpResult::Value(value),
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
@@ -603,8 +653,6 @@ pub(crate) fn set_prop_ic(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
-    #[cfg(test)]
-    crate::counters::count(crate::counters::Event::WriteMiss);
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
@@ -615,6 +663,12 @@ pub(crate) fn set_prop_ic(
     };
     let strict = is_strict_frame(vm);
     let defines = decode_op(word) == Opcode::DefinePropIc;
+    // A definition replaces an accessor, but it can share its cache with an assignment.
+    if !defines && enter_setter(vm, cache, target, value, instr_pc) {
+        return OpResult::Caught;
+    }
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::WriteMiss);
     if defines && !defines_in_place(vm, target, cache.atom) {
         let key = property::atom_key_value(vm, cache.atom);
         let flags = PropertyFlags::DEFAULT.0;
@@ -641,6 +695,15 @@ pub(crate) fn set_prop_ic(
                     JsError::new(ErrorKind::TypeError, "cannot set property on host object"),
                 ),
                 Ok(false) => OpResult::Value(Value::FALSE),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
+        if !defines
+            && let Some(setter) = cached_setter(vm, cache, target)
+            && property::is_callable(vm, setter)
+        {
+            return match vm.call_value(setter, target, &[value], host) {
+                Ok(_) => OpResult::Value(Value::TRUE),
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }

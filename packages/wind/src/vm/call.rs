@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
+mod accessor;
 mod enter;
 mod forward;
 pub(crate) mod instance;
@@ -153,6 +154,7 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
         vm.regs.truncate(top);
     }
 }
+pub(crate) use accessor::{enter_getter, enter_setter};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
