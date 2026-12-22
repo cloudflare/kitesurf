@@ -6,7 +6,7 @@ use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ElementsId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element};
 use super::dispatch::{bool_value, cell_base};
 use super::property::{is_integer_indexed, typed_numeric_index_valid};
@@ -136,25 +136,6 @@ pub(super) enum CompareVerdict {
     Bool(bool),
     Caught,
     Unhandled,
-}
-#[inline(always)]
-pub(super) fn own_inline_get(pin: &Pin, cache: InlineCache, id: ObjectId) -> Option<Value> {
-    let slot = cache.slot_or_pic & 0x7FFF;
-    let base = cell_base(id);
-    let word_index = base + 4 + slot;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
-        let shape_word = *pin.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
-            return None;
-        }
-        let word3 = *pin.cells.add((base + 3) as usize);
-        if slot >= ((word3 >> 24) & 0xFF) as u32 {
-            return None;
-        }
-        Some(Value::from_bits(*pin.cells.add(word_index as usize)))
-    }
 }
 #[inline(always)]
 pub(super) fn fast_get_elem(pin: &Pin, vm: &Vm, obj: Value, key: Value) -> Option<Value> {

@@ -82,12 +82,8 @@ pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u1
     if offset < u16::from(header.inline_cap) {
         return vm.heap.inline_value(id, offset as u8);
     }
-    let overflow = offset - u16::from(header.inline_cap);
-    vm.heap
-        .overflows
-        .get_raw(header.aux)
-        .and_then(|values| values.get(overflow as usize).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
@@ -187,42 +183,31 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
         .lookup(header.shape, atom)
         .is_some_and(|slot| !slot.flags.is_accessor() && !slot.flags.is_writable())
 }
-/// Writes an own data property at `offset`, allocating an overflow buffer if needed.
+/// Writes an own data property at `offset` and makes room for it if there is none yet. That can
+/// move the cells, so whoever points at them has to look again.
 pub(crate) fn write_own_slot(
     vm: &mut Vm,
     id: ObjectId,
     offset: u16,
     value: Value,
 ) -> Result<(), JsError> {
-    let header = vm.heap.header(id);
-    if offset < u16::from(header.inline_cap) {
+    let inline_cap = u16::from(vm.heap.inline_cap(id));
+    let Some(index) = offset.checked_sub(inline_cap) else {
         vm.heap.set_inline_value(id, offset as u8, value);
         return Ok(());
+    };
+    let room = vm.heap.outside_room(id);
+    if usize::from(index) >= room {
+        let expected = match room {
+            0 => super::call::instance::outgrown(vm, id, offset + 1),
+            _ => offset + 1,
+        };
+        let count = usize::from(expected - inline_cap);
+        if vm.heap.reserve_outside(id, count).is_none() {
+            return Err(type_error("invalid property overflow buffer"));
+        }
     }
-    let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
-    let mut header = header;
-    let vec_handle = if header.aux == 0 {
-        let expected = super::call::instance::outgrown(vm, id, offset + 1);
-        let room = expected.saturating_sub(u16::from(header.inline_cap));
-        let mut values = Vec::with_capacity(usize::from(room).max(overflow_index + 1));
-        values.resize(overflow_index + 1, Value::UNDEFINED);
-        let overflow = vm.heap.alloc_overflow(values);
-        header.aux = overflow.raw();
-        vm.heap.set_header(id, &header);
-        Some(overflow.raw())
-    } else {
-        Some(header.aux)
-    };
-    let Some(raw) = vec_handle else {
-        return Err(type_error("invalid property overflow buffer"));
-    };
-    let Some(mut values) = vm.heap.overflows.get_raw_mut(raw) else {
-        return Err(type_error("invalid property overflow buffer"));
-    };
-    if values.len() <= overflow_index {
-        values.resize(overflow_index + 1, Value::UNDEFINED);
-    }
-    values[overflow_index] = value;
+    vm.heap.set_outside_value(id, u32::from(index), value);
     Ok(())
 }
 pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {

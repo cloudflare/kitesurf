@@ -83,12 +83,8 @@ fn read_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
             .get_inline(id, offset as u8)
             .unwrap_or(Value::UNDEFINED);
     }
-    let overflow = offset - u16::from(header.inline_cap);
-    vm.heap
-        .overflows
-        .get_raw(header.aux)
-        .and_then(|values| values.get(overflow as usize).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 pub(crate) fn shape_props(vm: &Vm, mut cursor: ShapeId) -> Vec<(Atom, u16, PropertyFlags)> {
     let mut entries = Vec::new();
@@ -114,8 +110,8 @@ pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> R<u32> {
         let value = read_slot(vm, id, header, offset);
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
-    if header.aux != 0 && header.shape.is_dynamic() {
-        vm.heap.overflows.free_raw(header.aux);
+    if let Some(buffer) = vm.heap.overflow_of(&header) {
+        vm.heap.free_overflow(buffer);
     }
     let raw = vm.heap.alloc_dict(dict);
     let mut next = header;

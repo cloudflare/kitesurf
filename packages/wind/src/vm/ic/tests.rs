@@ -13,6 +13,7 @@ mod invalidation;
 mod missing;
 mod outside;
 mod receivers;
+mod wide;
 
 #[derive(Debug, PartialEq, Eq)]
 struct SlowPaths {
