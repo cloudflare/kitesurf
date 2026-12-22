@@ -22,8 +22,8 @@ test("values keep type and identity between V8 and Wind", async ({ page }) => {
       };
       window.changed = Object.keys(values).filter((k) => !Object.is(echo(values[k]), values[k]));
       window.fromWind = [
-        Object.is(run("-0"), -0), Number.isNaN(run("0/0")), run("2147483649"), run("'a\\ud800b'.length"),
-        run("'\\ud800'").charCodeAt(0), String(run("-(2n ** 70n)")), run("undefined") === undefined,
+        Object.is(run("-0"), -0), Number.isNaN(run("0/0")), run("2147483649"), run("'a\\\\ud800b'.length"),
+        run("'\\\\ud800'").charCodeAt(0), String(run("-(2n ** 70n)")), run("undefined") === undefined,
         run("Symbol.for('k')") === Symbol.for("k"), run("document.body") === document.body,
         run("globalThis.s = Symbol('s')") === run("globalThis.s"),
       ].join();
