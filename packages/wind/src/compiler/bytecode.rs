@@ -14,6 +14,7 @@ use crate::value::{ChunkId, Value};
 mod cache;
 mod constants;
 mod entry;
+pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
 mod operands;
