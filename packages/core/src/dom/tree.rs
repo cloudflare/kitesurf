@@ -383,7 +383,7 @@ pub(crate) fn children_parent(doc: &Document, node: NodeId) -> NodeId {
     doc.template_contents(node)
         .filter(|&id| {
             doc.links(id)
-                .is_some_and(|links| links.first_child.is_some())
+                .is_some_and(|links| links.first_child().is_some())
         })
         .unwrap_or(node)
 }
@@ -431,7 +431,7 @@ fn is_tree_root(doc: &Document, node: NodeId) -> bool {
 fn write_node_outer_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: NodeId, out: &mut S) {
     let mut entered = Vec::new();
     if is_tree_root(cx.doc, node) {
-        let mut cid = cx.doc.links(node).and_then(|links| links.first_child);
+        let mut cid = cx.doc.links(node).and_then(|links| links.first_child());
         while let Some(id) = cid {
             cid = cx.doc.links(id).and_then(|links| links.next_sibling);
             write_outer_html(cx, id, out, &mut entered);
@@ -451,7 +451,7 @@ fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: NodeId, out: &mu
         for part in markup.start_tag() {
             out.push_str(part);
         }
-        let mut cid = cx.doc.links(root).and_then(|links| links.first_child);
+        let mut cid = cx.doc.links(root).and_then(|links| links.first_child());
         while let Some(id) = cid {
             cid = cx.doc.links(id).and_then(|links| links.next_sibling);
             write_outer_html(cx, id, out, &mut entered);
@@ -465,7 +465,7 @@ fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: NodeId, out: &mu
     let mut cid = cx
         .doc
         .links(children_parent)
-        .and_then(|links| links.first_child);
+        .and_then(|links| links.first_child());
     while let Some(id) = cid {
         cid = cx.doc.links(id).and_then(|links| links.next_sibling);
         let is_text = cx
@@ -598,7 +598,7 @@ fn enter_node<S: HtmlSink>(
     contents: &mut Vec<(NodeId, NodeId)>,
 ) -> Option<NodeId> {
     let doc = cx.doc;
-    let first_child = |id: NodeId| doc.links(id).and_then(|links| links.first_child);
+    let first_child = |id: NodeId| doc.links(id).and_then(|links| links.first_child());
     let data = write_node_open(cx, node, out)?;
     let parent = serialized_children(doc, cx.templates, node, entered);
     // A host's declarative template comes before its children, which leave_node then turns to.
@@ -646,7 +646,7 @@ fn leave_node<S: HtmlSink>(
         if let Some(shadow) = doc.shadow_root_data(node) {
             out.push_str("</template>");
             node = shadow.host;
-            let child = doc.links(node)?.first_child;
+            let child = doc.links(node)?.first_child();
             if child.is_some() {
                 return child;
             }
@@ -2684,7 +2684,7 @@ fn synthesize_shadow_template(doc: &mut Document, host: NodeId, root: NodeId) ->
             declare(name, "");
         }
     }
-    if let Some(first) = doc.links(host).and_then(|links| links.first_child) {
+    if let Some(first) = doc.links(host).and_then(|links| links.first_child()) {
         doc.insert_before(first, template);
     } else {
         doc.append_child(host, template);

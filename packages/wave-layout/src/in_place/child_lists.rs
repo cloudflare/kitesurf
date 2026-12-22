@@ -147,7 +147,7 @@ fn is_small(doc: &Document, root: NodeId) -> bool {
         if count + stack.len() > MAX_REBUILT {
             return false;
         }
-        let mut child = doc.links(node).and_then(|links| links.first_child);
+        let mut child = doc.links(node).and_then(|links| links.first_child());
         while let Some(id) = child.filter(|_| stack.len() <= MAX_REBUILT) {
             stack.push(id);
             child = doc.links(id).and_then(|links| links.next_sibling);

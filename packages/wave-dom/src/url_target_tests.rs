@@ -83,7 +83,7 @@ fn reads_per_mutation(fragment: &str, rows: usize) -> [usize; 5] {
     let edited = only(&doc, "p");
     let text = doc
         .links(edited)
-        .and_then(|links| links.first_child)
+        .and_then(|links| links.first_child())
         .expect("text");
     set(&mut doc, edited, "id", "x");
     [

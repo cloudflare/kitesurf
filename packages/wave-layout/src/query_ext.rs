@@ -976,7 +976,7 @@ mod tests {
 
     fn first_text_child(doc: &Document, parent: NodeId) -> NodeId {
         doc.links(parent)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text child")
     }
 

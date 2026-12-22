@@ -56,7 +56,7 @@ fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>) -> Vec<Rec
 }
 
 fn first_child(doc: &Document, node: NodeId) -> Option<NodeId> {
-    doc.links(node)?.first_child
+    doc.links(node)?.first_child()
 }
 
 fn next_after(doc: &Document, node: NodeId) -> Option<NodeId> {

@@ -132,6 +132,7 @@ pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = 1 << 3;
 pub const NODE_STYLE_SUBTREE_DIRTY: u8 = 1 << 4;
 pub const NODE_HAS_SNAPSHOT: u8 = 1 << 5;
 pub const NODE_HANDLED_SNAPSHOT: u8 = 1 << 6;
+const NODE_INLINE_TEXT: u8 = 1 << 7;
 
 const NODE_INDEX_BITS: u32 = 24;
 const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
@@ -199,13 +200,14 @@ pub enum NodeKind {
 
 /// Intrusive tree links, kind tag, and typed payload index (24 B).
 /// The first child's `prev_sibling_raw` stores the last child as a circular back-link.
+/// The 8 data bytes hold first child and payload for containers, or a text span (or up to 7 inline
+/// UTF-8 bytes) for text and comment nodes; accessors check the kind so a span is never a child.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TreeLinks {
     pub parent: Option<NodeId>,
-    pub first_child: Option<NodeId>,
+    data: [u8; 8],
     pub(crate) prev_sibling_raw: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
-    pub payload_idx: u32,
     pub kind: NodeKind,
     pub flags: u8,
     pub generation: u8,
@@ -216,10 +218,9 @@ impl Default for TreeLinks {
     fn default() -> Self {
         Self {
             parent: None,
-            first_child: None,
+            data: [0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF],
             prev_sibling_raw: None,
             next_sibling: None,
-            payload_idx: NO_PAYLOAD,
             kind: NodeKind::Document,
             flags: 0,
             generation: 1,
@@ -229,6 +230,115 @@ impl Default for TreeLinks {
 }
 
 impl TreeLinks {
+    fn data_word(&self, start: usize) -> u32 {
+        u32::from_le_bytes([
+            self.data[start],
+            self.data[start + 1],
+            self.data[start + 2],
+            self.data[start + 3],
+        ])
+    }
+
+    fn set_data_word(&mut self, start: usize, value: u32) {
+        self.data[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// First child of a container node; text and comment nodes have none.
+    pub fn first_child(&self) -> Option<NodeId> {
+        if self.vacant
+            || !matches!(
+                self.kind,
+                NodeKind::Document | NodeKind::Element | NodeKind::ShadowRoot
+            )
+        {
+            return None;
+        }
+        NodeId::from_raw(self.data_word(0))
+    }
+
+    pub(crate) fn set_first_child(&mut self, child: Option<NodeId>) {
+        self.set_data_word(0, child.map_or(0, NodeId::raw));
+    }
+
+    /// Typed payload index for container and document metadata nodes; none for text nodes.
+    pub fn payload_idx(&self) -> u32 {
+        if self.vacant || matches!(self.kind, NodeKind::Text | NodeKind::Comment) {
+            return NO_PAYLOAD;
+        }
+        self.data_word(4)
+    }
+
+    pub(crate) fn set_payload_idx(&mut self, idx: u32) {
+        self.set_data_word(4, idx);
+    }
+
+    pub(crate) fn text_span(&self) -> Option<TextSpan> {
+        if self.is_inline_text() || !matches!(self.kind, NodeKind::Text | NodeKind::Comment) {
+            return None;
+        }
+        let chunk = u16::from_le_bytes([self.data[0], self.data[1]]);
+        let offset = u16::from_le_bytes([self.data[2], self.data[3]]);
+        Some(TextSpan {
+            chunk,
+            offset,
+            len: self.data_word(4),
+        })
+    }
+
+    pub(crate) fn set_text_span(&mut self, span: TextSpan) {
+        self.data[0..2].copy_from_slice(&span.chunk.to_le_bytes());
+        self.data[2..4].copy_from_slice(&span.offset.to_le_bytes());
+        self.data[4..8].copy_from_slice(&span.len.to_le_bytes());
+        self.flags &= !NODE_INLINE_TEXT;
+    }
+
+    pub(crate) fn inline_text(&self) -> Option<&str> {
+        if self.flags & NODE_INLINE_TEXT == 0 {
+            return None;
+        }
+        let len = self.data[7] as usize;
+        if len > 7 {
+            return None;
+        }
+        std::str::from_utf8(&self.data[..len]).ok()
+    }
+
+    pub(crate) fn set_inline_text(&mut self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.len() > 7 {
+            return false;
+        }
+        self.data = [0; 8];
+        self.data[..bytes.len()].copy_from_slice(bytes);
+        self.data[7] = bytes.len() as u8;
+        self.flags |= NODE_INLINE_TEXT;
+        true
+    }
+
+    pub(crate) fn append_inline_text(&mut self, extra: &str) -> bool {
+        if self.flags & NODE_INLINE_TEXT == 0 {
+            return false;
+        }
+        let old_len = self.data[7] as usize;
+        if old_len > 7 {
+            return false;
+        }
+        let bytes = extra.as_bytes();
+        let Some(new_len) = old_len.checked_add(bytes.len()) else {
+            return false;
+        };
+        if new_len > 7 {
+            return false;
+        }
+        self.data[old_len..new_len].copy_from_slice(bytes);
+        self.data[7] = new_len as u8;
+        true
+    }
+
+    pub(crate) fn is_inline_text(&self) -> bool {
+        self.flags & NODE_INLINE_TEXT != 0
+    }
+
     /// Incremental style dirty bit for this node.
     pub const NODE_STYLE_DIRTY: u8 = NODE_STYLE_DIRTY;
     /// Incremental style dirty bit for a descendant of this node.
@@ -557,10 +667,9 @@ pub(crate) struct AuthorSheetEntry {
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
 pub struct Document {
     pub(crate) nodes: NodeArena,
-    // Element, text and shadow slots carry no generation: every access starts from a live node
+    // Element and shadow slots carry no generation: every access starts from a live node
     // whose generation `links()` checks, and iterators skip vacant slots.
     pub(crate) elements: ChunkedArena<ElementData>,
-    pub(crate) text_spans: ChunkedArena<TextSpan>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
     pub(crate) attr_pool: Box<AttrPool>,
     pub(crate) text_buf: TextBuffer,
@@ -650,7 +759,6 @@ impl Document {
         Self {
             nodes,
             elements: ChunkedArena::new(),
-            text_spans: ChunkedArena::new(),
             shadows: ChunkedArena::new(),
             attr_pool: Box::new(AttrPool::new()),
             text_buf: TextBuffer::new(),
@@ -1159,7 +1267,7 @@ impl Document {
             return false;
         }
         if !self.has_base_href_self(root)
-            && self.links(root).is_some_and(|l| l.first_child.is_none())
+            && self.links(root).is_some_and(|l| l.first_child().is_none())
         {
             return false;
         }
@@ -1384,7 +1492,11 @@ impl Document {
 
     /// Allocate a raw detached node with no side payload.
     pub fn create_node(&mut self, kind: NodeKind) -> NodeId {
-        self.alloc_node(TreeLinks::new(kind))
+        let mut links = TreeLinks::new(kind);
+        if matches!(kind, NodeKind::Text | NodeKind::Comment) {
+            links.set_inline_text("");
+        }
+        self.alloc_node(links)
     }
 
     /// Return the document's persistent scratch root for fragment parsing.
@@ -1422,7 +1534,7 @@ impl Document {
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
         let mut links = TreeLinks::new(NodeKind::Element);
-        links.payload_idx = payload_idx;
+        links.set_payload_idx(payload_idx);
         let id = self.alloc_node(links);
         if is_base {
             let rare = self.rare_doc_mut();
@@ -1440,21 +1552,23 @@ impl Document {
         id
     }
 
-    /// Allocate a detached text node storing its bytes in the chunked text buffer.
+    /// Allocate a detached text node storing its bytes in its links or the chunked text buffer.
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        let span = self.text_buf.push(text);
-        let payload_idx = self.text_spans.alloc(span);
         let mut links = TreeLinks::new(NodeKind::Text);
-        links.payload_idx = payload_idx;
+        if !links.set_inline_text(text) {
+            let span = self.text_buf.push(text);
+            links.set_text_span(span);
+        }
         self.alloc_node(links)
     }
 
-    /// Allocate a detached comment node storing its bytes in the chunked text buffer.
+    /// Allocate a detached comment node storing its bytes in its links or the chunked text buffer.
     pub fn create_comment(&mut self, text: &str) -> NodeId {
-        let span = self.text_buf.push(text);
-        let payload_idx = self.text_spans.alloc(span);
         let mut links = TreeLinks::new(NodeKind::Comment);
-        links.payload_idx = payload_idx;
+        if !links.set_inline_text(text) {
+            let span = self.text_buf.push(text);
+            links.set_text_span(span);
+        }
         self.alloc_node(links)
     }
 
@@ -1467,7 +1581,7 @@ impl Document {
     pub fn create_document_type(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
         let id = self.alloc_node(TreeLinks::new(NodeKind::DocumentType));
         if let Some(links) = self.links_mut(id) {
-            links.payload_idx = id.index();
+            links.set_payload_idx(id.index());
         }
         self.rare_doc_mut().doctypes.insert(
             id.index(),
@@ -1484,7 +1598,7 @@ impl Document {
     pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
         let id = self.alloc_node(TreeLinks::new(NodeKind::ProcessingInstruction));
         if let Some(links) = self.links_mut(id) {
-            links.payload_idx = id.index();
+            links.set_payload_idx(id.index());
         }
         self.rare_doc_mut().pis.insert(
             id.index(),
@@ -1498,7 +1612,7 @@ impl Document {
 
     /// Return the first document type node under the document root.
     pub fn doctype_node(&self) -> Option<NodeId> {
-        let mut child = self.links(self.root).and_then(|links| links.first_child);
+        let mut child = self.links(self.root).and_then(|links| links.first_child());
         while let Some(id) = child {
             if self
                 .links(id)
@@ -1514,19 +1628,19 @@ impl Document {
     /// Borrow document type metadata for `node`.
     pub fn doctype_info(&self, node: NodeId) -> Option<&DocTypeData> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::DocumentType || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::DocumentType || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        self.rare_doc.as_deref()?.doctypes.get(&links.payload_idx)
+        self.rare_doc.as_deref()?.doctypes.get(&links.payload_idx())
     }
 
     /// Borrow processing instruction metadata for `node`.
     pub fn pi_info(&self, node: NodeId) -> Option<&PiData> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::ProcessingInstruction || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::ProcessingInstruction || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        self.rare_doc.as_deref()?.pis.get(&links.payload_idx)
+        self.rare_doc.as_deref()?.pis.get(&links.payload_idx())
     }
 
     /// Return the exact namespace atom for an element, including custom XML namespaces.
@@ -1559,7 +1673,7 @@ impl Document {
     /// Allocate and attach a shadow root to `host`, returning its node id.
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
         let host_links = *self.links(host)?;
-        let host_payload = host_links.payload_idx;
+        let host_payload = host_links.payload_idx();
         if host_links.kind != NodeKind::Element || host_payload == NO_PAYLOAD {
             return None;
         }
@@ -1570,7 +1684,7 @@ impl Document {
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
         let mut links = TreeLinks::new(NodeKind::ShadowRoot);
         links.parent = Some(host);
-        links.payload_idx = shadow_idx;
+        links.set_payload_idx(shadow_idx);
         let shadow_id = self.alloc_node(links);
         if let Some(el) = self.elements.get_mut(host_payload) {
             el.ensure_rare().shadow_root = Some(shadow_id);
@@ -1580,12 +1694,6 @@ impl Document {
         self.damage
             .insert(Damage::SLOTS | Damage::CONSTRUCT_BOX | Damage::STYLE);
         Some(shadow_id)
-    }
-
-    /// Return the live node id at arena `index`, including its generation.
-    pub(crate) fn node_id_at(&self, index: u32) -> Option<NodeId> {
-        let links = self.nodes.get(index)?;
-        NodeId::from_parts(index, links.generation)
     }
 
     fn set_node_flags(&mut self, node: NodeId, bits: u8) {
@@ -1855,7 +1963,7 @@ impl Document {
     }
 
     fn push_dirty_children(&self, id: NodeId, bits: u8, stack: &mut Vec<NodeId>) {
-        let mut child = self.links(id).and_then(|links| links.first_child);
+        let mut child = self.links(id).and_then(|links| links.first_child());
         while let Some((child_id, links)) = child.and_then(|id| Some((id, self.links(id)?))) {
             child = links.next_sibling;
             if links.flags & bits != 0 {
@@ -1884,7 +1992,11 @@ impl Document {
     }
 
     fn has_traversal_children(&self, id: NodeId) -> bool {
-        if self.links(id).and_then(|links| links.first_child).is_some() {
+        if self
+            .links(id)
+            .and_then(|links| links.first_child())
+            .is_some()
+        {
             return true;
         }
         if self.element(id).and_then(|el| el.shadow_root()).is_some() {
@@ -1896,7 +2008,7 @@ impl Document {
     }
 
     fn mark_children_subtree_dirty(&mut self, id: NodeId, stack: &mut Vec<NodeId>) {
-        let mut child = self.links(id).and_then(|links| links.first_child);
+        let mut child = self.links(id).and_then(|links| links.first_child());
         while let Some(child_id) = child {
             child = self.links(child_id).and_then(|links| links.next_sibling);
             let kind = self.links(child_id).map(|links| links.kind);
@@ -2086,7 +2198,7 @@ impl Document {
     #[inline]
     pub fn last_child(&self, parent: NodeId) -> Option<NodeId> {
         self.links(parent)?
-            .first_child
+            .first_child()
             .and_then(|fc| self.links(fc)?.prev_sibling_raw)
     }
 
@@ -2095,7 +2207,7 @@ impl Document {
     pub fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
         let links = self.links(node)?;
         let parent = links.parent?;
-        if self.links(parent)?.first_child == Some(node) {
+        if self.links(parent)?.first_child() == Some(node) {
             None
         } else {
             links.prev_sibling_raw
@@ -2106,10 +2218,10 @@ impl Document {
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        self.elements.get(links.payload_idx)
+        self.elements.get(links.payload_idx())
     }
 
     /// Mutably borrow an element's data by `NodeId`.
@@ -2121,10 +2233,10 @@ impl Document {
 
     fn element_payload_idx(&self, node: NodeId) -> Option<u32> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::Element || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        Some(links.payload_idx)
+        Some(links.payload_idx())
     }
 
     pub(crate) fn set_shadow_root_options(&mut self, shadow: NodeId, options: ShadowRootOptions) {
@@ -2134,7 +2246,7 @@ impl Document {
         if links.kind != NodeKind::ShadowRoot {
             return;
         }
-        if let Some(data) = self.shadows.get_mut(links.payload_idx) {
+        if let Some(data) = self.shadows.get_mut(links.payload_idx()) {
             data.options = options;
         }
     }
@@ -2143,18 +2255,18 @@ impl Document {
     #[inline]
     pub fn shadow_root_data(&self, node: NodeId) -> Option<&ShadowRootData> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::ShadowRoot || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::ShadowRoot || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        self.shadows.get(links.payload_idx)
+        self.shadows.get(links.payload_idx())
     }
 
     fn shadow_payload_idx(&self, node: NodeId) -> Option<u32> {
         let links = self.links(node)?;
-        if links.kind != NodeKind::ShadowRoot || links.payload_idx == NO_PAYLOAD {
+        if links.kind != NodeKind::ShadowRoot || links.payload_idx() == NO_PAYLOAD {
             return None;
         }
-        Some(links.payload_idx)
+        Some(links.payload_idx())
     }
 
     /// Whether the document currently has any live shadow roots.
@@ -2396,43 +2508,62 @@ impl Document {
     #[inline]
     pub fn text(&self, node: NodeId) -> Option<&str> {
         let links = self.links(node)?;
-        if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
-            || links.payload_idx == NO_PAYLOAD
-        {
+        if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) {
             return None;
         }
-        let span = *self.text_spans.get(links.payload_idx)?;
+        if let Some(inline) = links.inline_text() {
+            return Some(inline);
+        }
+        let span = links.text_span()?;
         Some(self.text_buf.get(span))
     }
 
-    fn text_payload_idx(&self, node: NodeId, allow_comment: bool) -> Option<u32> {
-        let links = self.links(node)?;
-        let kind_ok = if allow_comment {
-            matches!(links.kind, NodeKind::Text | NodeKind::Comment)
+    fn store_text(&mut self, node: NodeId, text: &str, old_span: Option<TextSpan>) -> bool {
+        let new_span = if text.len() > 7 {
+            Some(match old_span {
+                Some(span) => self.text_buf.replace(span, text),
+                None => self.text_buf.push(text),
+            })
         } else {
-            links.kind == NodeKind::Text
+            None
         };
-        (kind_ok && links.payload_idx != NO_PAYLOAD).then_some(links.payload_idx)
+        let Some(links) = self.links_mut(node) else {
+            return false;
+        };
+        match new_span {
+            Some(span) => links.set_text_span(span),
+            None => {
+                links.set_inline_text(text);
+            }
+        }
+        true
     }
 
     /// Replace the text of a Text or Comment node.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
-        let Some(idx) = self.text_payload_idx(node, true) else {
+        let Some(links) = self.links(node).copied() else {
             return false;
         };
-        let Some(old_span) = self.text_spans.get(idx).copied() else {
+        if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) {
+            return false;
+        }
+        let parent = links.parent;
+        let is_comment = links.kind == NodeKind::Comment;
+        let old_span = links.text_span();
+        let (old_is_empty, keeps_boxes) = if let Some(inline) = links.inline_text() {
+            let keeps_boxes = is_comment || (always_makes_box(inline) && always_makes_box(text));
+            (inline.is_empty(), keeps_boxes)
+        } else if let Some(span) = old_span {
+            let old_text = self.text_buf.get(span);
+            let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
+            (old_text.is_empty(), keeps_boxes)
+        } else {
             return false;
         };
-        let parent = self.links(node).and_then(|links| links.parent);
-        let is_comment = self.text_payload_idx(node, false).is_none();
-        let old_text = self.text_buf.get(old_span);
-        let old_is_empty = old_text.is_empty();
         let new_is_empty = text.is_empty();
-        let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
-        let Some(span) = self.text_spans.get_mut(idx) else {
+        if !self.store_text(node, text, old_span) {
             return false;
-        };
-        *span = self.text_buf.replace(*span, text);
+        }
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
@@ -2464,21 +2595,45 @@ impl Document {
 
     /// Append text to an existing text node in place when it sits at the chunk tail.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
-        let Some(idx) = self.text_payload_idx(node, false) else {
+        let Some(links) = self.links(node).copied() else {
             return false;
         };
-        let Some(old_span) = self.text_spans.get(idx).copied() else {
+        if links.kind != NodeKind::Text {
             return false;
-        };
-        let parent = self.links(node).and_then(|links| links.parent);
-        let old_text = self.text_buf.get(old_span);
-        let old_is_empty = old_text.is_empty();
-        let keeps_boxes = always_makes_box(old_text);
-        let new_span = self.text_buf.append_in_place(old_span, extra);
-        let new_is_empty = self.text_buf.get(new_span).is_empty();
-        if let Some(span) = self.text_spans.get_mut(idx) {
-            *span = new_span;
         }
+        let parent = links.parent;
+        let old_span = links.text_span();
+        let (old_is_empty, keeps_boxes) = if let Some(inline) = links.inline_text() {
+            (inline.is_empty(), always_makes_box(inline))
+        } else if let Some(span) = old_span {
+            let old_text = self.text_buf.get(span);
+            (old_text.is_empty(), always_makes_box(old_text))
+        } else {
+            return false;
+        };
+        let new_is_empty = if let Some(span) = old_span {
+            let new_span = self.text_buf.append_in_place(span, extra);
+            if let Some(links) = self.links_mut(node) {
+                links.set_text_span(new_span);
+            }
+            self.text_buf.get(new_span).is_empty()
+        } else {
+            let old_text = links.inline_text().unwrap_or("");
+            let new_is_empty = old_is_empty && extra.is_empty();
+            let appended_inline = self
+                .links_mut(node)
+                .is_some_and(|links| links.append_inline_text(extra));
+            if !appended_inline {
+                let mut combined = String::with_capacity(old_text.len() + extra.len());
+                combined.push_str(old_text);
+                combined.push_str(extra);
+                let span = self.text_buf.push(&combined);
+                if let Some(links) = self.links_mut(node) {
+                    links.set_text_span(span);
+                }
+            }
+            new_is_empty
+        };
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
@@ -2533,15 +2688,31 @@ impl Document {
     }
 
     pub(crate) fn append_fresh_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
-        let Some(idx) = self.text_payload_idx(node, false) else {
+        let Some(links) = self.links(node).copied() else {
             return false;
         };
-        let Some(span) = self.text_spans.get(idx).copied() else {
+        if links.kind != NodeKind::Text {
             return false;
-        };
-        let new_span = self.text_buf.append_in_place(span, extra);
-        if let Some(slot) = self.text_spans.get_mut(idx) {
-            *slot = new_span;
+        }
+        if let Some(span) = links.text_span() {
+            let new_span = self.text_buf.append_in_place(span, extra);
+            if let Some(links) = self.links_mut(node) {
+                links.set_text_span(new_span);
+            }
+        } else {
+            let old_text = links.inline_text().unwrap_or("");
+            let appended_inline = self
+                .links_mut(node)
+                .is_some_and(|links| links.append_inline_text(extra));
+            if !appended_inline {
+                let mut combined = String::with_capacity(old_text.len() + extra.len());
+                combined.push_str(old_text);
+                combined.push_str(extra);
+                let span = self.text_buf.push(&combined);
+                if let Some(links) = self.links_mut(node) {
+                    links.set_text_span(span);
+                }
+            }
         }
         if let Some(parent) = self.links(node).and_then(|links| links.parent) {
             self.mark_control_dirty_for_parent(parent);
@@ -3908,7 +4079,7 @@ impl Document {
     }
 
     fn push_contenteditable_children(&self, node: NodeId, stack: &mut Vec<NodeId>) {
-        let mut child = self.links(node).and_then(|links| links.first_child);
+        let mut child = self.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.links(id).and_then(|links| links.next_sibling);
             stack.push(id);
@@ -4012,7 +4183,7 @@ impl Document {
 
     fn refresh_descendant_states(&mut self, root: NodeId, include_non_controls: bool) {
         let mut stack = Vec::new();
-        let mut child = self.links(root).and_then(|links| links.first_child);
+        let mut child = self.links(root).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.links(id).and_then(|links| links.next_sibling);
             stack.push(id);
@@ -4025,7 +4196,7 @@ impl Document {
                 if should_refresh {
                     self.refresh_element_state(id);
                 }
-                let mut child = self.links(id).and_then(|links| links.first_child);
+                let mut child = self.links(id).and_then(|links| links.first_child());
                 while let Some(child_id) = child {
                     child = self.links(child_id).and_then(|links| links.next_sibling);
                     stack.push(child_id);
@@ -4058,14 +4229,14 @@ impl Document {
                     count += 1;
                 }
                 if let Some(shadow) = el.shadow_root() {
-                    let mut shadow_child = self.links(shadow).and_then(|links| links.first_child);
+                    let mut shadow_child = self.links(shadow).and_then(|links| links.first_child());
                     while let Some(child_id) = shadow_child {
                         shadow_child = self.links(child_id).and_then(|links| links.next_sibling);
                         stack.push(child_id);
                     }
                 }
             }
-            let mut child = self.links(id).and_then(|links| links.first_child);
+            let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
                 stack.push(child_id);
@@ -4293,7 +4464,7 @@ impl Document {
             return true;
         }
         self.links(child)
-            .is_some_and(|links| links.first_child.is_some())
+            .is_some_and(|links| links.first_child().is_some())
             && crate::parse::subtree_contains_selectedcontent(self, child)
     }
 
@@ -4430,7 +4601,7 @@ impl Document {
         }
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let mut child = self.links(id).and_then(|links| links.first_child);
+            let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
                 if self.is_html_tag(child_id, "option") {
@@ -5118,7 +5289,7 @@ impl Document {
             self.links(id)
                 .is_some_and(|links| links.kind == NodeKind::Text)
         };
-        let first = self.links(node).and_then(|links| links.first_child);
+        let first = self.links(node).and_then(|links| links.first_child());
         if let Some(first) = first {
             let has_next = self
                 .links(first)
@@ -5190,7 +5361,7 @@ impl Document {
         let parent = path_a[common - 1];
         let child_a = path_a[common];
         let child_b = path_b[common];
-        let mut child = self.links(parent).and_then(|links| links.first_child);
+        let mut child = self.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             if id == child_a {
                 return true;
@@ -5296,6 +5467,7 @@ impl Document {
 
     fn parse_owned_sheet(&mut self, node: NodeId) {
         let starts_disabled = self.linked_sheet(node).is_none() && self.starts_disabled(node);
+        self.buffer_style_text(node);
         let source = self.sheet_source(node);
         if let Some(change) = self.rule_change(node, &source) {
             drop(source);
@@ -5362,15 +5534,42 @@ impl Document {
         }
     }
 
+    /// Move short inline text children of a `<style>` into the text buffer before its sheet is
+    /// built, because the rule hash needs their spans.
+    fn buffer_style_text(&mut self, node: NodeId) {
+        let mut child = self.links(node).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            child = self.links(id).and_then(|links| links.next_sibling);
+            let Some(links) = self.links(id).copied() else {
+                continue;
+            };
+            if links.kind != NodeKind::Text || !links.is_inline_text() {
+                continue;
+            }
+            let text = links.inline_text().unwrap_or("").to_owned();
+            let span = self.text_buf.push(&text);
+            if let Some(slot) = self.links_mut(id) {
+                slot.set_text_span(span);
+            }
+        }
+    }
+
     /// Where the text of a `<style>` is, in the pieces that `collect_element_text` joins. A later
     /// change of the sheet needs the old text, and a copy would double what the sheet takes.
     fn style_text_spans(&self, node: NodeId) -> Vec<TextSpan> {
         let mut spans = Vec::new();
-        let mut child = self.links(node).and_then(|links| links.first_child);
+        let mut child = self.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.links(id).and_then(|links| links.next_sibling);
-            let index = self.text_payload_idx(id, false);
-            spans.extend(index.and_then(|index| self.text_spans.get(index)));
+            let Some(links) = self.links(id) else {
+                continue;
+            };
+            if links.kind != NodeKind::Text {
+                continue;
+            }
+            if let Some(span) = links.text_span() {
+                spans.push(span);
+            }
         }
         spans
     }
@@ -5427,7 +5626,7 @@ impl Document {
             if self.owns_stylesheet(id) {
                 self.remove_stylesheet_for_node(id);
             }
-            let mut child = self.links(id).and_then(|links| links.first_child);
+            let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
                 stack.push(child_id);
@@ -5439,7 +5638,7 @@ impl Document {
         if !is_style_element(self, root)
             && self
                 .links(root)
-                .and_then(|links| links.first_child)
+                .and_then(|links| links.first_child())
                 .is_none()
         {
             return;
@@ -5449,7 +5648,7 @@ impl Document {
             if is_style_element(self, id) {
                 self.update_style_element(id);
             }
-            let mut child = self.links(id).and_then(|links| links.first_child);
+            let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
                 stack.push(child_id);
@@ -5561,7 +5760,7 @@ impl Document {
     /// shadow host do not count, because a slot has to take them before they show up.
     fn only_text(&self, parent: NodeId) -> Option<NodeId> {
         let is_host = self.element(parent)?.shadow_root().is_some();
-        let child = self.links(parent)?.first_child?;
+        let child = self.links(parent)?.first_child()?;
         let links = self.links(child)?;
         let is_only_text = links.kind == NodeKind::Text && links.next_sibling.is_none();
         let has_box = self.text(child).is_some_and(always_makes_box);
@@ -5630,7 +5829,7 @@ impl Document {
     }
 
     fn link_child_at_tail(&mut self, parent: NodeId, child: NodeId) {
-        let first = self.links(parent).and_then(|links| links.first_child);
+        let first = self.links(parent).and_then(|links| links.first_child());
         if let Some(first) = first {
             let last = self
                 .links(first)
@@ -5650,7 +5849,7 @@ impl Document {
             return;
         }
         if let Some(parent_links) = self.links_mut(parent) {
-            parent_links.first_child = Some(child);
+            parent_links.set_first_child(Some(child));
         }
         if let Some(child_links) = self.links_mut(child) {
             child_links.parent = Some(parent);
@@ -5767,7 +5966,7 @@ impl Document {
         } else {
             let last = self.last_child(parent);
             if let Some(parent_links) = self.links_mut(parent) {
-                parent_links.first_child = Some(child);
+                parent_links.set_first_child(Some(child));
             }
             last
         };
@@ -5917,7 +6116,7 @@ impl Document {
         if old_parent == Some(self.root)
             && self
                 .links(self.root)
-                .and_then(|links| links.first_child)
+                .and_then(|links| links.first_child())
                 .is_none()
         {
             self.clear_style_snapshots();
@@ -6047,13 +6246,11 @@ impl Document {
             let Some(links) = self.nodes.get(index) else {
                 continue;
             };
-            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
-                || links.payload_idx == NO_PAYLOAD
-            {
+            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) || links.is_inline_text() {
                 continue;
             }
-            if let Some(span) = self.text_spans.get(links.payload_idx) {
-                live = live.saturating_add(self.text_buf.held_bytes(*span));
+            if let Some(span) = links.text_span() {
+                live = live.saturating_add(self.text_buf.held_bytes(span));
             }
         }
         self.text_buf.reserved_bytes().saturating_sub(live) > live
@@ -6062,9 +6259,19 @@ impl Document {
     /// Give back what the parse of a page left unused. All attributes and texts are in use then, so
     /// a copy only pays where texts that came in pieces reserve much more than they need.
     pub fn settle_parsed_pools(&mut self) {
-        let spans = 0..self.text_spans.len() as u32;
-        let spans = spans.filter_map(|index| self.text_spans.get(index));
-        let live: usize = spans.map(|span| span.len as usize).sum();
+        let mut live = 0usize;
+        let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(links) = self.nodes.get(index) else {
+                continue;
+            };
+            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) || links.is_inline_text() {
+                continue;
+            }
+            if let Some(span) = links.text_span() {
+                live = live.saturating_add(span.len as usize);
+            }
+        }
         let unused = self.text_buf.reserved_bytes().saturating_sub(live);
         if unused > (2 * TEXT_CHUNK_BYTES).max(live / 4) {
             self.compact_text_buffer();
@@ -6078,23 +6285,18 @@ impl Document {
         let mut new_text = TextBuffer::new();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
-            let Some(node) = self.node_id_at(index) else {
+            let Some(links) = self.nodes.get(index).copied() else {
                 continue;
             };
-            let Some(links) = self.links(node).copied() else {
-                continue;
-            };
-            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
-                || links.payload_idx == NO_PAYLOAD
-            {
+            if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) || links.is_inline_text() {
                 continue;
             }
-            let Some(span) = self.text_spans.get(links.payload_idx).copied() else {
+            let Some(span) = links.text_span() else {
                 continue;
             };
             let new_span = new_text.push(old_text.get(span));
-            if let Some(slot) = self.text_spans.get_mut(links.payload_idx) {
-                *slot = new_span;
+            if let Some(slot) = self.nodes.get_mut(index) {
+                slot.set_text_span(new_span);
             }
         }
         self.text_buf = new_text;
@@ -6545,7 +6747,7 @@ impl Document {
     /// Return the light-DOM children of `node` in order.
     pub fn children(&self, node: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut child = self.links(node).and_then(|links| links.first_child);
+        let mut child = self.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             out.push(id);
             child = self.links(id).and_then(|links| links.next_sibling);
@@ -6556,7 +6758,7 @@ impl Document {
     /// Return the number of light-DOM children of `node`.
     pub fn child_count(&self, node: NodeId) -> usize {
         let mut count = 0;
-        let mut child = self.links(node).and_then(|links| links.first_child);
+        let mut child = self.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             count += 1;
             child = self.links(id).and_then(|links| links.next_sibling);
@@ -6566,7 +6768,7 @@ impl Document {
 
     /// Return the `index`-th light-DOM child of `node`.
     pub fn child_at(&self, node: NodeId, index: usize) -> Option<NodeId> {
-        let mut child = self.links(node).and_then(|links| links.first_child);
+        let mut child = self.links(node).and_then(|links| links.first_child());
         let mut current = 0;
         while let Some(id) = child {
             if current == index {
@@ -6809,7 +7011,7 @@ impl Document {
                 stack.push((src_contents, dst_contents));
             }
             let mut children = Vec::new();
-            let mut child = self.links(source).and_then(|links| links.first_child);
+            let mut child = self.links(source).and_then(|links| links.first_child());
             while let Some(id) = child {
                 children.push(id);
                 child = self.links(id).and_then(|links| links.next_sibling);
@@ -6840,7 +7042,7 @@ impl Document {
         let Some((context_local, context_ns, target)) = self.inner_html_context(node) else {
             return false;
         };
-        while let Some(child) = self.links(target).and_then(|links| links.first_child) {
+        while let Some(child) = self.links(target).and_then(|links| links.first_child()) {
             self.remove_node(child);
         }
         parse::parse_fragment_into(self, target, html, context_local, context_ns, scripting);
@@ -6956,7 +7158,7 @@ impl Document {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             self.forget_assigned_nodes(id);
-            let mut child = self.links(id).and_then(|links| links.first_child);
+            let mut child = self.links(id).and_then(|links| links.first_child());
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
                 stack.push(child_id);
@@ -7052,10 +7254,10 @@ impl Document {
         if let Some(parent) = links.parent {
             let is_first = self
                 .links(parent)
-                .is_some_and(|parent_links| parent_links.first_child == Some(node));
+                .is_some_and(|parent_links| parent_links.first_child() == Some(node));
             if is_first {
                 if let Some(parent_links) = self.links_mut(parent) {
-                    parent_links.first_child = links.next_sibling;
+                    parent_links.set_first_child(links.next_sibling);
                 }
                 if let Some(next) = links.next_sibling {
                     self.set_prev_sibling_raw(next, links.prev_sibling_raw);
@@ -7069,7 +7271,7 @@ impl Document {
                 } else {
                     let first = self
                         .links(parent)
-                        .and_then(|parent_links| parent_links.first_child);
+                        .and_then(|parent_links| parent_links.first_child());
                     if let Some(first) = first {
                         self.set_prev_sibling_raw(first, Some(prev));
                     }
@@ -7111,7 +7313,7 @@ impl Document {
                     }
                 }
             }
-            let mut child = links.first_child;
+            let mut child = links.first_child();
             while let Some(child_id) = child {
                 let next = self.links(child_id).and_then(|item| item.next_sibling);
                 stack.push(child_id);
@@ -7132,7 +7334,9 @@ impl Document {
     }
 
     fn free_payload(&mut self, node: NodeId, links: TreeLinks, on_drop: &mut dyn FnMut(NodeId)) {
-        if links.payload_idx == NO_PAYLOAD {
+        if links.payload_idx() == NO_PAYLOAD
+            && !matches!(links.kind, NodeKind::Text | NodeKind::Comment)
+        {
             return;
         }
         if let Some(rare) = self.rare_doc.as_mut() {
@@ -7141,7 +7345,7 @@ impl Document {
         }
         match links.kind {
             NodeKind::Element => {
-                if let Some(el) = self.elements.free(links.payload_idx) {
+                if let Some(el) = self.elements.free(links.payload_idx()) {
                     for attr in el.attrs(&self.attr_pool) {
                         self.strings.forget_deferred(attr.value);
                     }
@@ -7222,12 +7426,10 @@ impl Document {
                     }
                 }
             }
-            NodeKind::Text | NodeKind::Comment => {
-                let _ = self.text_spans.free(links.payload_idx);
-            }
+            NodeKind::Text | NodeKind::Comment => {}
             NodeKind::ShadowRoot => {
-                let host = self.shadows.get(links.payload_idx).map(|data| data.host);
-                let _ = self.shadows.free(links.payload_idx);
+                let host = self.shadows.get(links.payload_idx()).map(|data| data.host);
+                let _ = self.shadows.free(links.payload_idx());
                 if let Some(rare) = self.rare_doc.as_mut() {
                     rare.shadow_sheet_features
                         .retain(|&(shadow, _, _, _)| shadow != node);
@@ -7243,12 +7445,12 @@ impl Document {
             }
             NodeKind::DocumentType => {
                 if let Some(rare) = self.rare_doc.as_mut() {
-                    rare.doctypes.remove(&links.payload_idx);
+                    rare.doctypes.remove(&links.payload_idx());
                 }
             }
             NodeKind::ProcessingInstruction => {
                 if let Some(rare) = self.rare_doc.as_mut() {
-                    rare.pis.remove(&links.payload_idx);
+                    rare.pis.remove(&links.payload_idx());
                 }
             }
             NodeKind::Document => {}
@@ -7413,7 +7615,7 @@ fn element_value_is_empty(doc: &Document, node: NodeId, name: &str) -> bool {
         _ => {}
     }
     if name == "textarea" {
-        let mut child = doc.links(node).and_then(|links| links.first_child);
+        let mut child = doc.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             let is_text = doc
                 .links(id)
@@ -7919,7 +8121,7 @@ mod tests {
 
     fn forward_children(doc: &Document, parent: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut cur = doc.links(parent).and_then(|links| links.first_child);
+        let mut cur = doc.links(parent).and_then(|links| links.first_child());
         while let Some(id) = cur {
             out.push(id);
             cur = doc.links(id).and_then(|links| links.next_sibling);
@@ -7948,7 +8150,10 @@ mod tests {
                 expected.last().copied()
             );
         } else {
-            assert_eq!(doc.links(parent).and_then(|links| links.first_child), None);
+            assert_eq!(
+                doc.links(parent).and_then(|links| links.first_child()),
+                None
+            );
         }
         for (index, &child) in expected.iter().enumerate() {
             assert_eq!(
@@ -8307,8 +8512,11 @@ mod tests {
         let row = "<p class='a b' title='a title of more than thirty-two bytes'>text</p>";
         let mut doc = Document::from_html(&row.repeat(3_000));
         let places = |doc: &Document| {
-            let texts = (0..doc.text_spans.len() as u32).filter_map(|i| doc.text_spans.get(i));
-            let texts: Vec<_> = texts.map(|&span| doc.text_buf.get(span).as_ptr()).collect();
+            let texts = doc
+                .iter_nodes()
+                .filter_map(|(_, links)| links.text_span())
+                .map(|span| doc.text_buf.get(span).as_ptr())
+                .collect::<Vec<_>>();
             (texts, doc.attr_pool.attrs.as_ptr())
         };
         let parsed = places(&doc);
@@ -8610,7 +8818,7 @@ mod tests {
         doc.clear_style_dirty();
         let top = doc
             .links(doc.root())
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("top div");
         doc.mark_style_subtree_dirty(top);
         let top_flags = doc.links(top).expect("top").flags;

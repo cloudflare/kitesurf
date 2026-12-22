@@ -926,7 +926,7 @@ fn pseudo_mask(
 }
 
 fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
-    let mut child = doc.links(parent).and_then(|links| links.first_child);
+    let mut child = doc.links(parent).and_then(|links| links.first_child());
     while let Some(id) = child {
         if let Some(el) = doc.element(id) {
             let local: &str = &el.local_name;

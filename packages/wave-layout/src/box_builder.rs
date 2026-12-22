@@ -29,10 +29,10 @@ use crate::box_tree::{
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, AlignValue, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
-    FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
-    TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT,
-    FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
+    extract_box_style, AlignValue, BorderCollapse, BoxStyle, ContentPiece, DisplayMode,
+    FlexDirection, FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType,
+    PositionKind, TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB,
+    FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -3343,7 +3343,7 @@ mod tests {
         let span = find_by_id(&doc, "inline");
         let text_node = doc
             .links(span)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text node");
         assert!(doc.set_attr(
             host,

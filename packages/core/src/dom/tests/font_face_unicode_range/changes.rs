@@ -66,7 +66,7 @@ fn set_class(doc: &mut FontDoc, id: &str, class: &str) {
 
 fn set_text(doc: &mut FontDoc, id: &str, text: &str) {
     let node = find(doc, id);
-    let child = doc.doc.links(node).and_then(|links| links.first_child);
+    let child = doc.doc.links(node).and_then(|links| links.first_child());
     assert!(doc.doc.set_text(child.expect("a text"), text));
 }
 

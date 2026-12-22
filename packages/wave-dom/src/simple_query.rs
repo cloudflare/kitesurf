@@ -133,7 +133,7 @@ fn find_element(
     // Contents fragments sit outside their template's child list, so each template the walk
     // enters is kept with the boundary to restore once its contents end.
     let mut entered: Vec<(NodeId, NodeId)> = Vec::new();
-    let mut next = doc.links(boundary).and_then(|links| links.first_child);
+    let mut next = doc.links(boundary).and_then(|links| links.first_child());
     loop {
         let Some(id) = next else {
             let (template, outer) = entered.pop()?;
@@ -152,10 +152,10 @@ fn find_element(
             Some(contents) => {
                 entered.push((id, boundary));
                 boundary = contents;
-                doc.links(contents).and_then(|links| links.first_child)
+                doc.links(contents).and_then(|links| links.first_child())
             }
             None => links
-                .first_child
+                .first_child()
                 .or_else(|| skip_light_subtree(doc, boundary, links)),
         };
     }

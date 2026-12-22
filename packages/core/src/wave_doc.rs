@@ -1584,7 +1584,7 @@ impl WaveDoc {
         if !is_picture {
             return;
         }
-        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.dom.links(id).and_then(|links| links.next_sibling);
             let is_img = self
@@ -1685,7 +1685,7 @@ impl WaveDoc {
             return None;
         }
         let img_sizes = self.dom.attr(target, &local_name!("sizes"));
-        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             if id == target {
                 break;
@@ -2869,7 +2869,7 @@ impl WaveDoc {
 
     fn child_nodes(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut child = self.dom.links(id).and_then(|links| links.first_child);
+        let mut child = self.dom.links(id).and_then(|links| links.first_child());
         while let Some(cid) = child {
             out.push(cid);
             child = self.dom.links(cid).and_then(|links| links.next_sibling);
@@ -4103,7 +4103,7 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
         // Inherited values reach slotted nodes through their slot, so a restyled subtree takes
         // them from there. Taking them from the host as well would double the walk per host.
         let follow_slots = has_shadow_roots && descend_all;
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(child_id) = child {
             let Some(child_links) = dom.links(child_id) else {
                 break;

@@ -91,7 +91,7 @@ impl Document {
             if self.is_slot(node) {
                 return true;
             }
-            let first = self.links(node).and_then(|links| links.first_child);
+            let first = self.links(node).and_then(|links| links.first_child());
             stack.extend(successors(first, |&id| self.links(id)?.next_sibling));
         }
         false
@@ -179,7 +179,7 @@ impl Document {
         {
             return false;
         }
-        let first = self.links(parent).and_then(|links| links.first_child);
+        let first = self.links(parent).and_then(|links| links.first_child());
         let mut children = successors(first, |&id| self.links(id)?.next_sibling);
         children.all(|id| id == child || self.is_blank(id))
     }

@@ -1504,7 +1504,7 @@ mod tests {
         let leaf = node_id(&doc, "b50");
         let text_node = doc
             .links(leaf)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text child");
         let long = "word ".repeat(40);
         assert!(doc.set_text(text_node, &long));
@@ -1828,7 +1828,7 @@ mod tests {
         html.push_str("</ul></body></html>");
         let (mut doc, mut text, mut engine) = incremental_layout(&html);
         let item = node_id(&doc, "i30");
-        let child = doc.links(item).and_then(|links| links.first_child);
+        let child = doc.links(item).and_then(|links| links.first_child());
         assert!(doc.set_text(child.expect("text child"), "word"));
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
@@ -1854,7 +1854,7 @@ mod tests {
         };
         let item = node_id(&doc, "line");
         close(height(&engine, item), 47.0);
-        let child = doc.links(item).and_then(|links| links.first_child);
+        let child = doc.links(item).and_then(|links| links.first_child());
         assert!(doc.set_text(child.expect("text child"), ""));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
@@ -2282,7 +2282,7 @@ mod tests {
         let item = node_id(&doc, "i50");
         let text_node = doc
             .links(item)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text child");
         assert!(doc.set_text(text_node, &"word ".repeat(40)));
         doc.resolve_styles();

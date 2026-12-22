@@ -193,9 +193,9 @@ pub fn parse_fragment(
             html,
         );
     }
-    let root_html = doc.links(temp_root).and_then(|links| links.first_child);
+    let root_html = doc.links(temp_root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
             doc.append_child(fragment, child);
         }
         doc.remove_node(root_html);
@@ -216,7 +216,7 @@ pub fn parse_fragment_into(
     scripting_enabled: bool,
 ) {
     let root = doc.fragment_scratch_node();
-    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
     let context_handle = WaveHandle {
@@ -240,14 +240,14 @@ pub fn parse_fragment_into(
             html,
         );
     }
-    let root_html = doc.links(root).and_then(|links| links.first_child);
+    let root_html = doc.links(root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
             doc.append_child(target, child);
         }
         doc.remove_node(root_html);
     }
-    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
     doc.flush_dirty_controls();
@@ -814,7 +814,7 @@ fn try_attach_declarative_shadow(doc: &mut Document, node: NodeId, parent: NodeI
     };
     doc.set_shadow_root_options(shadow, options);
     if let Some(contents) = doc.element(node).and_then(|el| el.template_contents()) {
-        while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(contents).and_then(|links| links.first_child()) {
             doc.append_child(shadow, child);
         }
         doc.set_template_contents(node, None);
@@ -838,7 +838,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         {
             templates.push(id);
         }
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             stack.push(child_id);
@@ -860,7 +860,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         };
         doc.set_shadow_root_options(shadow, options);
         if let Some(contents) = doc.element(template).and_then(|el| el.template_contents()) {
-            while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+            while let Some(child) = doc.links(contents).and_then(|links| links.first_child()) {
                 doc.append_child(shadow, child);
             }
             doc.set_template_contents(template, None);
@@ -1144,7 +1144,7 @@ impl TreeSink for WaveTreeSink<'_> {
         }
         let mut guard = self.doc.borrow_mut();
         let doc = &mut **guard;
-        while let Some(child) = doc.links(node.id).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(node.id).and_then(|links| links.first_child()) {
             doc.append_child(new_parent.id, child);
         }
     }
@@ -1266,7 +1266,7 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
     }
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        let mut child = doc.links(id).and_then(|links| links.first_child);
+        let mut child = doc.links(id).and_then(|links| links.first_child());
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             let Some(el) = doc.element(child_id) else {
@@ -1301,12 +1301,12 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
         selected.filter(|&id| doc.links(id).is_some())
     };
     for content in targets {
-        while let Some(child) = doc.links(content).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(content).and_then(|links| links.first_child()) {
             doc.remove_node(child);
         }
         if let Some(option) = option {
             let mut children = Vec::new();
-            let mut child = doc.links(option).and_then(|links| links.first_child);
+            let mut child = doc.links(option).and_then(|links| links.first_child());
             while let Some(id) = child {
                 children.push(id);
                 child = doc.links(id).and_then(|links| links.next_sibling);
@@ -1336,7 +1336,7 @@ fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
     let mut stack = vec![(root, root_clone)];
     while let Some((source, target)) = stack.pop() {
         push_clone_containers(doc, source, target, &mut stack);
-        let mut child = doc.links(source).and_then(|links| links.first_child);
+        let mut child = doc.links(source).and_then(|links| links.first_child());
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             let Some(cloned) = clone_shallow(doc, child_id) else {
@@ -1345,7 +1345,7 @@ fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
             doc.append_fresh_child(target, cloned);
             let has_children = doc
                 .links(child_id)
-                .is_some_and(|links| links.first_child.is_some());
+                .is_some_and(|links| links.first_child().is_some());
             let has_containers = doc
                 .element(child_id)
                 .is_some_and(|el| el.template_contents().is_some() || el.shadow_root().is_some());
@@ -1487,7 +1487,7 @@ mod tests {
             if doc.element(id).is_some_and(|el| &*el.local_name == name) {
                 return Some(id);
             }
-            let mut child = doc.links(id).and_then(|l| l.first_child);
+            let mut child = doc.links(id).and_then(|l| l.first_child());
             while let Some(child_id) = child {
                 stack.push(child_id);
                 child = doc.links(child_id).and_then(|l| l.next_sibling);
@@ -1498,7 +1498,7 @@ mod tests {
 
     fn first_child(doc: &Document, node: NodeId) -> NodeId {
         doc.links(node)
-            .and_then(|l| l.first_child)
+            .and_then(|l| l.first_child())
             .expect("node has a child")
     }
 
@@ -1544,7 +1544,7 @@ mod tests {
         assert!(doc
             .links(contents)
             .is_some_and(|l| l.kind == NodeKind::Document));
-        assert_eq!(doc.links(template).and_then(|l| l.first_child), None);
+        assert_eq!(doc.links(template).and_then(|l| l.first_child()), None);
         assert!(find_element(&doc, "div").is_none());
     }
 
@@ -1659,10 +1659,10 @@ mod tests {
             .and_then(|el| el.shadow_root())
             .expect("shadow root attached");
         assert!(find_element(&doc, "template").is_none());
-        assert_eq!(doc.links(host).and_then(|l| l.first_child), None);
+        assert_eq!(doc.links(host).and_then(|l| l.first_child()), None);
         let inner = doc
             .links(shadow)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("shadow child exists");
         assert_eq!(doc.attr(inner, &local_name!("id")), Some("inner"));
         assert_eq!(doc.links(inner).and_then(|l| l.parent), Some(shadow));
@@ -1865,7 +1865,7 @@ mod tests {
         );
         let inside = doc
             .links(shadow)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("shadow child");
         assert_eq!(doc.attr(inside, &local_name!("id")), Some("inside"));
         assert_eq!(
@@ -2064,7 +2064,7 @@ mod tests {
         let head = find_element(&doc, "head").expect("head");
         let first = doc
             .links(head)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("first base");
         doc.remove_node(first);
         assert_eq!(doc.base_url().as_str(), "https://example.test/b1/");
@@ -2078,7 +2078,7 @@ mod tests {
         );
         let current_first = doc
             .links(head)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("current first base");
         assert!(doc.insert_before(current_first, inserted));
         assert_eq!(doc.base_url().as_str(), "https://example.test/before/");
@@ -2213,12 +2213,12 @@ mod tests {
         let doc = parse(&html);
         let sc = find_by_id(&doc, "selectedcontent", "sc").expect("sc");
         let mut depth = 0;
-        let mut current = doc.links(sc).and_then(|l| l.first_child);
+        let mut current = doc.links(sc).and_then(|l| l.first_child());
         while let Some(id) = current {
             if doc.element(id).is_some_and(|el| &*el.local_name == "div") {
                 depth += 1;
             }
-            current = doc.links(id).and_then(|l| l.first_child);
+            current = doc.links(id).and_then(|l| l.first_child());
         }
         assert_eq!(depth, DEPTH);
     }

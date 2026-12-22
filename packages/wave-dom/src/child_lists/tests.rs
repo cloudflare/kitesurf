@@ -91,11 +91,11 @@ fn many_changes_before_a_flush_count_the_rows_once() {
     let appends: Change = |doc, list, _| append(doc, list);
     let prepends: Change = |doc, list, _| {
         let row = create(doc, "li");
-        let first = doc.links(list).and_then(|links| links.first_child);
+        let first = doc.links(list).and_then(|links| links.first_child());
         assert!(doc.insert_before(first.expect("a row"), row));
     };
     let removals: Change = |doc, list, _| {
-        let first = doc.links(list).and_then(|links| links.first_child);
+        let first = doc.links(list).and_then(|links| links.first_child());
         doc.remove_node(first.expect("a row"));
     };
     let scattered: Change = |doc, list, step| {

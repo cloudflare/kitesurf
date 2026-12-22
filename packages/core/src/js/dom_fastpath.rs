@@ -1195,7 +1195,9 @@ pub(crate) fn try_fast_get(
             }
         }
         OP_FIRST_CHILD => {
-            let pick = with_node(nid, |doc, internal| Some(doc.links(internal)?.first_child))?;
+            let pick = with_node(nid, |doc, internal| {
+                Some(doc.links(internal)?.first_child())
+            })?;
             match pick {
                 None => Some(BoaValue::null()),
                 Some(cid) => mint_node(external_node_id(cid)?, ctx),

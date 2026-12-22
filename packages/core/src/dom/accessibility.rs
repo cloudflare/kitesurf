@@ -683,7 +683,7 @@ impl IndexFrame {
     fn new(doc: &Document, id: NodeId) -> Self {
         Self {
             id,
-            next_child: doc.links(id).and_then(|links| links.first_child),
+            next_child: doc.links(id).and_then(|links| links.first_child()),
             shadow_pending: true,
             entered: false,
         }
@@ -782,7 +782,7 @@ impl<'a> Context<'a> {
                         .doc
                         .attached_shadow_root_id(parent)
                         .and_then(|shadow| self.doc.links(shadow))
-                        .and_then(|links| links.first_child);
+                        .and_then(|links| links.first_child());
                     if self.input_label(parent).is_some() {
                         return Some(AxNode::InputLabel(parent));
                     }
@@ -795,7 +795,7 @@ impl<'a> Context<'a> {
                         }
                     } else {
                         walk.stage = ChildStage::Light;
-                        walk.next = self.doc.links(parent).and_then(|links| links.first_child);
+                        walk.next = self.doc.links(parent).and_then(|links| links.first_child());
                     }
                 }
                 ChildStage::Light => {

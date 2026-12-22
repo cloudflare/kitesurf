@@ -5519,7 +5519,7 @@ mod tests {
         let span = query(&doc, "#sp");
         let before = engine.bounding_client_rect(span).expect("span before");
         assert!(before.height > 0.0, "height={}", before.height);
-        let text_node = doc.links(span).and_then(|links| links.first_child).expect("text child");
+        let text_node = doc.links(span).and_then(|links| links.first_child()).expect("text child");
         assert!(doc.set_text(text_node, "hello world"));
         doc.resolve_styles();
         engine.layout_document_incremental(&mut doc, &mut tx);
@@ -5749,7 +5749,7 @@ mod tests {
         doc.resolve_styles();
         assert!(lang_is_ja_zh(Some(&doc), Some(query(&doc, "#zh"))));
         assert!(!lang_is_ja_zh(Some(&doc), Some(query(&doc, "#en"))));
-        let body_text = doc.links(query(&doc, "#en")).and_then(|links| links.first_child);
+        let body_text = doc.links(query(&doc, "#en")).and_then(|links| links.first_child());
         assert!(!lang_is_ja_zh(Some(&doc), body_text));
         let html = query(&doc, "html");
         assert!(lang_is_ja_zh(Some(&doc), Some(html)));

@@ -170,7 +170,7 @@ fn a_layout_after_lines_were_dropped_matches_a_page_without_eviction() {
         let text = page
             .doc
             .links(paragraph)
-            .and_then(|links| links.first_child);
+            .and_then(|links| links.first_child());
         assert!(page
             .doc
             .set_text(text.expect("text"), "other and longer words "));

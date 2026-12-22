@@ -411,7 +411,7 @@ impl Document {
                 continue;
             };
             self.drop_style_snapshot(node);
-            let mut child = links.first_child;
+            let mut child = links.first_child();
             while let Some(id) = child {
                 child = self.links(id).and_then(|item| item.next_sibling);
                 stack.push(id);

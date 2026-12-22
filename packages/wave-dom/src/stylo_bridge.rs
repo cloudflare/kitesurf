@@ -621,7 +621,7 @@ fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     }
     AutoFrame {
         node,
-        next_child: doc.links(node).and_then(|links| links.first_child),
+        next_child: doc.links(node).and_then(|links| links.first_child()),
         assigned_index: 0,
         mode: AUTO_FRAME_LIGHT,
     }
@@ -1022,13 +1022,13 @@ impl<'a> TNode for WaveNode<'a> {
                         return self
                             .doc()
                             .links(contents)
-                            .and_then(|links| links.first_child)
+                            .and_then(|links| links.first_child())
                             .map(|id| self.node(id));
                     }
                 }
             }
         }
-        self.link(|l| l.first_child)
+        self.link(|l| l.first_child())
     }
     #[inline] fn last_child(&self) -> Option<Self> { self.doc().last_child(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
@@ -1228,7 +1228,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     }
     fn is_empty(&self) -> bool {
         let doc = self.doc();
-        let mut child = self.links().and_then(|links| links.first_child);
+        let mut child = self.links().and_then(|links| links.first_child());
         while let Some(id) = child {
             let Some(links) = doc.links(id) else { return true; };
             let content = links.kind == NodeKind::Element
@@ -1263,20 +1263,20 @@ impl<'doc> TElement for WaveNode<'doc> {
             && &*el.local_name == "template"
         {
             if let Some(contents) = el.template_contents() {
-                let next = doc.links(contents).and_then(|links| links.first_child);
+                let next = doc.links(contents).and_then(|links| links.first_child());
                 return LayoutIterator(TraversalChildren { doc, next, assigned: None });
             }
         }
         if QUERY_LIGHT_TREE.with(|flag| flag.get()) {
-            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if !doc.has_shadow_roots() && doc.slot_assignments.is_empty() {
-            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if let Some(shadow) = el.shadow_root() {
-            let next = doc.links(shadow).and_then(|links| links.first_child);
+            let next = doc.links(shadow).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if el.ns.is_html() && &*el.local_name == "slot" {
@@ -1285,7 +1285,7 @@ impl<'doc> TElement for WaveNode<'doc> {
                 return LayoutIterator(TraversalChildren { doc, next: None, assigned });
             }
         }
-        let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+        let next = doc.links(self.node_id()).and_then(|links| links.first_child());
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
     }
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
@@ -1898,7 +1898,7 @@ fn handle_snapshots(shared: &SharedStyleContext<'_>) {
 }
 
 fn document_element(doc: &Document) -> Option<NodeId> {
-    let mut cur = doc.links(doc.root()).and_then(|links| links.first_child);
+    let mut cur = doc.links(doc.root()).and_then(|links| links.first_child());
     while let Some(id) = cur {
         let links = doc.links(id)?;
         if links.kind == NodeKind::Element {
@@ -5080,7 +5080,7 @@ mod tests {
         doc.resolve_styles();
         let bdi = by_selector(&doc, "bdi");
         assert_direction(&doc, bdi, false, "before");
-        let text = doc.links(bdi).expect("bdi").first_child.expect("text");
+        let text = doc.links(bdi).expect("bdi").first_child().expect("text");
         assert!(doc.set_text(text, "שלום"));
         doc.resolve_styles();
         assert_direction(&doc, bdi, true, "after");
@@ -5169,7 +5169,11 @@ mod tests {
         doc.resolve_styles();
 
         let paragraph = by_selector(&doc, "p");
-        let text = doc.links(paragraph).expect("p").first_child.expect("text");
+        let text = doc
+            .links(paragraph)
+            .expect("p")
+            .first_child()
+            .expect("text");
         assert!(doc.set_text(text, "שלום"));
         let edited = doc.collect_style_dirty_elements();
         assert!(edited.contains(&paragraph));

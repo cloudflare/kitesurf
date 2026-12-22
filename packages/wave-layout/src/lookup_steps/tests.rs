@@ -247,7 +247,7 @@ fn reshaping_many_paragraphs_costs_one_walk_of_the_page() {
         let blocks = page.select("b");
         let tree = page.engine.fragments();
         for &block in &blocks {
-            let label = page.doc.links(block).and_then(|links| links.first_child);
+            let label = page.doc.links(block).and_then(|links| links.first_child());
             let shaped = label.and_then(|text| tree.inline_fragment_for_node(text));
             assert!(shaped.is_some_and(|id| is_attached(tree, id)), "{block:?}");
         }

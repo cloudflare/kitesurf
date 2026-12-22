@@ -59,7 +59,7 @@ impl Page {
     }
 
     fn first_child(&self, node: NodeId) -> NodeId {
-        let child = self.doc.links(node).and_then(|links| links.first_child);
+        let child = self.doc.links(node).and_then(|links| links.first_child());
         child.expect("child node")
     }
 

@@ -4,7 +4,7 @@
 
 use std::mem::size_of;
 
-use crate::{NodeKind, TreeLinks, NO_PAYLOAD};
+use crate::{NodeId, NodeKind, TreeLinks};
 
 /// Target byte budget for each arena chunk.
 pub const CHUNK_TARGET_BYTES: usize = 64 * 1024;
@@ -222,7 +222,7 @@ impl NodeArena {
                 if !slot.vacant {
                     return None;
                 }
-                let next_free = (slot.payload_idx != NO_PAYLOAD).then_some(slot.payload_idx);
+                let next_free = slot.parent.map(NodeId::index);
                 value.generation = slot.generation;
                 value.vacant = false;
                 *slot = value;
@@ -259,7 +259,7 @@ impl NodeArena {
         let mut vacant = TreeLinks::new(NodeKind::Document);
         vacant.generation = next_generation;
         vacant.vacant = true;
-        vacant.payload_idx = free_head.unwrap_or(NO_PAYLOAD);
+        vacant.parent = free_head.and_then(NodeId::from_index);
         let previous = std::mem::replace(slot, vacant);
         if !retired {
             self.free_head = Some(index);
