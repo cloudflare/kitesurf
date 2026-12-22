@@ -7,11 +7,10 @@
 #![forbid(unsafe_code)]
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::ChunkArena;
+use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as CError;
 use crate::parser::ast::{ExprKind, FnId, Program, StmtKind};
-use crate::value::ChunkId;
 
 /// Parent compiler scope snapshot recorded when a function body was deferred.
 #[derive(Clone, Debug)]
@@ -136,14 +135,12 @@ fn shift_span(span: Span, delta: i64) -> Result<Span, CError> {
 
 pub(crate) fn shift_chunk_spans(
     chunks: &mut ChunkArena,
-    first_id: usize,
+    mark: ChunkMark,
     delta: i64,
 ) -> Result<(), CError> {
-    for index in first_id..chunks.len() {
-        let raw = core::num::NonZeroU32::new(index as u32 + 1)
-            .ok_or_else(|| CError::new(ErrorKind::InternalError, "chunk id overflow"))?;
+    for id in chunks.since(mark).to_vec() {
         let body = chunks
-            .get_mut(ChunkId::new(raw))
+            .get_mut(id)
             .and_then(|chunk| chunk.as_resident_mut())
             .ok_or_else(|| CError::new(ErrorKind::InternalError, "missing lazy chunk"))?;
         body.source_span = shift_span(body.source_span, delta)?;

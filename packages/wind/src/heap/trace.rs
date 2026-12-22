@@ -17,7 +17,7 @@ use super::{
 use crate::gc::Work;
 use crate::shape::DictObject;
 use crate::string::JsStringData;
-use crate::value::{ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 
 /// Receives the references of a value one by one.
 /// Values that are not collected, such as numbers, can be among them.
@@ -27,6 +27,12 @@ pub(crate) trait Edges {
     /// A target of a finalization registry. Weak collections and references are not reported,
     /// because the collector keeps lists of those.
     fn weak(&mut self, _target: Value) {}
+    /// The code of a function. It lives in a table of the VM, so only a collection that was
+    /// given that table does something with it.
+    fn code(&mut self, _id: ChunkId) {}
+    /// Code of which a stack trace shows the name and the URL.
+    /// Nothing can run it because of that.
+    fn code_name(&mut self, _id: ChunkId) {}
 }
 
 /// Content of an arena slot that can refer to other values.
@@ -67,6 +73,9 @@ impl Trace for DictObject {
 
 impl Trace for ClosureData {
     fn trace(&self, edges: &mut impl Edges) {
+        if let Some(chunk) = self.chunk {
+            edges.code(chunk);
+        }
         for object in self.env.into_iter().chain(self.home) {
             edges.value(Value::from_object(object));
         }
@@ -205,7 +214,7 @@ impl Trace for StackTraceData {
         match self {
             Self::Text(text) => edges.value(Value::from_string(*text)),
             Self::Override(value) => edges.value(*value),
-            Self::Frames(_) => {}
+            Self::Frames(frames) => frames.iter().for_each(|frame| edges.code_name(frame.chunk)),
         }
     }
 }

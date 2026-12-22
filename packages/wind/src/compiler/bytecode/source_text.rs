@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::Span;
 
-use super::{Chunk, ChunkArena, ChunkStorage};
+use super::{Chunk, ChunkArena, ChunkMark};
 
 impl Chunk {
     /// Slices the recorded source text for this chunk's function span.
@@ -26,27 +26,27 @@ impl Chunk {
 const MAX_LONE_SOURCE_BYTES: usize = 64 * 1024;
 
 impl ChunkArena {
-    /// Records `source` and the function span for resident chunks at or after `first`.
-    pub fn set_source_text(&mut self, first: usize, source: &Arc<str>) {
-        let new = || self.chunks.iter().skip(first).map(|chunk| &chunk.storage);
-        let has_functions = new().any(|storage| match storage {
-            ChunkStorage::Resident(body) => is_function_text(body.text_span),
-            _ => false,
+    /// Records `source` and the function span for resident chunks added after `mark`.
+    pub fn set_source_text(&mut self, mark: ChunkMark, source: &Arc<str>) {
+        let mut new = self.since(mark).iter().filter_map(|&id| self.get(id));
+        let has_functions = new.any(|chunk| {
+            let body = chunk.as_resident();
+            body.is_some_and(|body| is_function_text(body.text_span))
         });
         if !has_functions && source.len() > MAX_LONE_SOURCE_BYTES {
             return;
         }
-        for chunk in self.chunks.iter_mut().skip(first) {
-            let ChunkStorage::Resident(body) = &chunk.storage else {
-                continue;
+        self.update_since(mark, |chunk| {
+            let Some(span) = chunk.as_resident().map(|body| body.text_span) else {
+                return;
             };
-            let span = if is_function_text(body.text_span) {
-                body.text_span
+            let span = if is_function_text(span) {
+                span
             } else {
                 Span::default()
             };
             chunk.text = Some((Arc::clone(source), span));
-        }
+        });
     }
 }
 

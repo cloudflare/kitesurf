@@ -10,18 +10,6 @@ use rustc_hash::FxHashSet;
 use crate::heap::{Edges, FLAG_CLEAN, Heap, ObjectKind, Trace};
 use crate::value::{ObjectId, UpvalId, Value};
 
-/// A value that was written to since the last collection is old as well.
-/// The marks alone do not tell that.
-pub(crate) fn is_old(heap: &Heap, value: Value) -> bool {
-    if let Some(id) = value.as_string().filter(|id| id.is_gc_managed()) {
-        return heap.strings.is_old(id);
-    }
-    if let Some(raw) = value.as_symbol().and_then(Heap::symbol_slot) {
-        return heap.symbols.is_old(raw);
-    }
-    heap.is_settled(value)
-}
-
 /// Fails for a young value. The holder is only known for what lies in an object itself, as the
 /// arenas do not know who owns a slot.
 struct OnlyOld<'a> {
@@ -29,11 +17,23 @@ struct OnlyOld<'a> {
     holder: Option<(ObjectId, ObjectKind)>,
 }
 
+impl OnlyOld<'_> {
+    fn is_old(&self, value: Value) -> bool {
+        if let Some(id) = value.as_string().filter(|id| id.is_gc_managed()) {
+            return self.heap.strings.is_old(id);
+        }
+        if let Some(raw) = value.as_symbol().and_then(Heap::symbol_slot) {
+            return self.heap.symbols.is_old(raw);
+        }
+        self.heap.is_settled(value)
+    }
+}
+
 impl Edges for OnlyOld<'_> {
     fn value(&mut self, value: Value) {
         let holder = self.holder;
         assert!(
-            is_old(self.heap, value),
+            self.is_old(value),
             "the collector was not told that {holder:?} was given {value:?}"
         );
     }

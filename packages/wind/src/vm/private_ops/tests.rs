@@ -642,3 +642,22 @@ fn caches_of_private_members_keep_their_place() {
     assert_eq!(public.kind(), IcKind::OwnInline);
     assert_eq!(public.private_place(), None);
 }
+
+/// Another class can get the number of freed code. It must not count as the second evaluation of
+/// the class that had the number before, or no cache would work for it.
+#[test]
+fn freed_classes_leave_no_evaluations_behind() {
+    let mut engine = Engine::new().expect("engine");
+    let before = engine.realm().vm.private_names.declared.len();
+    for _ in 0..3 {
+        let source =
+            "(() => new (eval('(class { #v = 3; read() { return this.#v } })'))().read())()";
+        assert_eq!(run(&mut engine, source), "3");
+        let vm = &mut engine.realm_mut().vm;
+        let declared = &vm.private_names.declared;
+        assert_eq!(declared.len(), before + 1);
+        assert!(declared.values().all(|class| class.evaluations == 1));
+        vm.collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(vm.private_names.declared.len(), before);
+    }
+}

@@ -406,6 +406,7 @@ pub fn evict_chunk(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
+    chunks.drop_unwanted(store);
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
@@ -445,6 +446,7 @@ pub fn evict_chunk(
             .filter(|v| v.is_gc_managed())
             .collect(),
         atoms: body.referenced_atoms().collect(),
+        children: body.child_chunks.as_slice().into(),
     }));
     Ok(true)
 }
@@ -455,12 +457,14 @@ pub fn restore_chunk(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
+    chunks.drop_unwanted(store);
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for restore"));
     };
     let (key, byte_len, expected_crc) = match &chunk.storage {
         ChunkStorage::Resident(_) => return Ok(()),
         ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32),
+        ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
     let mut bytes = Vec::with_capacity(byte_len as usize);

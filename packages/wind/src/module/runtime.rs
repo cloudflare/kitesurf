@@ -162,7 +162,7 @@ fn prepare_module(
             ModuleKind::Text(Value::from_string(vm.heap.strings.intern_str(&text)))
         }
         (ModuleSource::Source(text), None) => {
-            let first = vm.chunks.len();
+            let first = vm.chunks.mark();
             let (info, chunks, immutable) = compile_source(vm, &text)?;
             if let Some(url) = url {
                 vm.chunks.set_source_url(first, url);

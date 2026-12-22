@@ -9,6 +9,7 @@ use crate::heap::{Heap, payload_index};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
+pub(crate) use code::{Code, ReachedCode};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
 pub(crate) use mark::Work;
 
@@ -16,8 +17,7 @@ pub(crate) use mark::Work;
 mod burst_tests;
 #[cfg(test)]
 mod check;
-#[cfg(test)]
-pub(crate) use check::is_old;
+mod code;
 mod gray;
 mod mark;
 #[cfg(all(test, not(feature = "gc_zeal")))]
@@ -180,6 +180,8 @@ pub struct GcStats {
     pub upvalues_freed: usize,
     /// Closure data slots freed.
     pub closures_freed: usize,
+    /// Chunks of code freed. They are not part of `total_freed`.
+    pub chunks_freed: usize,
     /// Total cells and slots freed.
     pub total_freed: usize,
     /// Live object cell bytes after sweep.
@@ -197,7 +199,7 @@ enum Kind {
 
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
-    run(heap, extra_roots, host, Kind::FullAndTrim)
+    run(heap, extra_roots, host, Kind::FullAndTrim, None)
 }
 
 /// Runs a full collection because the heap has grown, and not because somebody asked for it.
@@ -206,7 +208,20 @@ pub(crate) fn collect_due<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
 ) -> GcStats {
-    run(heap, extra_roots, host, Kind::Full)
+    run(heap, extra_roots, host, Kind::Full, None)
+}
+
+/// Runs a full collection that frees code as well. `extra_roots` must leave out the constants,
+/// because those of dead code go together with it. `asked` says that an embedder wants it.
+pub(crate) fn collect_with_code<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+    asked: bool,
+    code: Code<'_>,
+) -> GcStats {
+    let kind = if asked { Kind::FullAndTrim } else { Kind::Full };
+    run(heap, extra_roots, host, kind, Some(code))
 }
 
 /// Frees only what was created since the last collection, and keeps everything older. That is
@@ -216,7 +231,7 @@ pub(crate) fn collect_young<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
 ) -> GcStats {
-    let stats = run(heap, extra_roots, host, Kind::Young);
+    let stats = run(heap, extra_roots, host, Kind::Young, None);
     #[cfg(test)]
     check::nothing_reachable_was_freed(heap, extra_roots);
     stats
@@ -229,10 +244,10 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
     let host = &mut crate::host::NoopHostHooks;
     let count = heap.alloc_count();
     if count.is_multiple_of(2) {
-        run::<()>(heap, &[], host, Kind::FullAndTrim);
+        run::<()>(heap, &[], host, Kind::FullAndTrim, None);
         return;
     }
-    run::<()>(heap, &[], host, Kind::Young);
+    run::<()>(heap, &[], host, Kind::Young, None);
     // Reading the whole heap again each time would make the tests take twice as long. The check
     // of the writes runs every time, and finds a mistake before anything is freed.
     #[cfg(test)]
@@ -246,6 +261,7 @@ fn run<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
     kind: Kind,
+    code: Option<Code<'_>>,
 ) -> GcStats {
     let full = kind != Kind::Young;
     #[cfg(test)]
@@ -255,10 +271,19 @@ fn run<V>(
     let bytes_before = heap.live_bytes();
     let mut work = Work::new(full);
     mark::add_roots(heap, &mut work, extra_roots);
-    weak::mark_all(heap, &mut work);
+    let chunks_freed = match code {
+        Some(code) => code.mark_and_sweep(heap, &mut work),
+        None => {
+            weak::mark_all(heap, &mut work);
+            0
+        }
+    };
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
-    let stats = sweep::sweep(heap, &work, host);
+    let stats = GcStats {
+        chunks_freed,
+        ..sweep::sweep(heap, &work, host)
+    };
     if full {
         heap.trim(kind == Kind::FullAndTrim);
     }
