@@ -14,6 +14,7 @@ pub mod element;
 pub mod flat_tree;
 pub mod parse;
 mod presentational_hints;
+mod selector_features;
 mod simple_query;
 mod style_snapshot;
 #[cfg(test)]
@@ -42,6 +43,7 @@ use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
+use selector_features::SelectorFeatures;
 use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::context::QuirksMode;
@@ -4497,8 +4499,8 @@ impl Document {
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.settle_style_elements();
         self.note_stylesheet_attr_references(css);
-        let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, None, None);
+        let features = self.selector_features(&arc);
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(DocumentStyleSheet(arc.clone()), &guard);
@@ -4508,8 +4510,8 @@ impl Document {
             owner: None,
             media: None,
             disabled: false,
-            has_has_selector: has_has,
-            has_sibling_selector: has_sibling,
+            has_has_selector: features.has_relative,
+            has_sibling_selector: features.has_sibling,
         });
         self.recompute_selector_features();
         self.full_restyle_needed = true;
@@ -4654,14 +4656,15 @@ impl Document {
         base_url: Option<&Url>,
     ) -> bool {
         self.note_stylesheet_attr_references(css);
-        let (has_has, has_sibling) = stylesheet_selector_features(css);
+        let sheet = self.build_stylesheet(css, media, base_url);
+        let features = self.selector_features(&sheet);
         let entry = AuthorSheetEntry {
-            sheet: self.build_stylesheet(css, media, base_url),
+            sheet,
             owner: Some(node),
             media: media.map(str::to_owned),
             disabled: false,
-            has_has_selector: has_has,
-            has_sibling_selector: has_sibling,
+            has_has_selector: features.has_relative,
+            has_sibling_selector: features.has_sibling,
         };
         self.insert_parsed_stylesheet(node, entry, index);
         true
@@ -4728,8 +4731,9 @@ impl Document {
         };
         self.settle_style_elements();
         self.note_stylesheet_attr_references(css);
-        let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let sheet = DocumentStyleSheet(self.build_stylesheet(css, None, None));
+        let sheet = self.build_stylesheet(css, None, None);
+        let features = self.selector_features(&sheet);
+        let sheet = DocumentStyleSheet(sheet);
         let guard = self.shared_lock.read();
         if let Some(data) = self.shadows.get_mut(payload) {
             data.author_stylesheets
@@ -4740,7 +4744,7 @@ impl Document {
         drop(guard);
         self.rare_doc_mut()
             .shadow_sheet_features
-            .push((shadow_root, None, has_has, has_sibling));
+            .push((shadow_root, None, features.has_relative, features.has_sibling));
         self.recompute_selector_features();
         self.full_restyle_needed = true;
         self.damage
@@ -5125,13 +5129,13 @@ impl Document {
         let media = self.attr(node, &local_name!("media")).map(str::to_owned);
         let css = self.collect_element_text(node);
         self.note_stylesheet_attr_references(&css);
-        let (has_has, has_sibling) = stylesheet_selector_features(&css);
         let sheet = self.build_stylesheet(&css, media.as_deref(), None);
+        let features = self.selector_features(&sheet);
         drop(css);
         self.trim_style_text(node);
         if let Some(shadow) = self.containing_shadow_root_for(node) {
             self.remove_shadow_sheet_for_node(shadow, node);
-            if self.insert_shadow_sheet_for_style(shadow, node, sheet, has_has, has_sibling) {
+            if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
             self.restyle_for_new_sheet();
@@ -5143,8 +5147,8 @@ impl Document {
             owner: Some(node),
             media,
             disabled: false,
-            has_has_selector: has_has,
-            has_sibling_selector: has_sibling,
+            has_has_selector: features.has_relative,
+            has_sibling_selector: features.has_sibling,
         };
         let len = self.author_stylesheets.len();
         let insert_at =
@@ -5172,8 +5176,7 @@ impl Document {
         shadow: NodeId,
         node: NodeId,
         arc: ServoArc<Stylesheet>,
-        has_has: bool,
-        has_sibling: bool,
+        features: SelectorFeatures,
     ) -> bool {
         let Some(payload) = self.shadow_payload_idx(shadow) else {
             return false;
@@ -5212,7 +5215,12 @@ impl Document {
         drop(guard);
         self.rare_doc_mut()
             .shadow_sheet_features
-            .push((shadow, Some(node), has_has, has_sibling));
+            .push((
+                shadow,
+                Some(node),
+                features.has_relative,
+                features.has_sibling,
+            ));
         self.recompute_selector_features();
         true
     }
@@ -7135,51 +7143,6 @@ fn attr_damage(affects_slots: bool, affects_generated_content: bool) -> Damage {
         damage.insert(Damage::COUNTERS);
     }
     damage
-}
-
-fn stylesheet_selector_features(css: &str) -> (bool, bool) {
-    let bytes = css.as_bytes();
-    let mut filtered = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index += 2;
-            while index < bytes.len() {
-                if bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/') {
-                    index += 2;
-                    break;
-                }
-                index += 1;
-            }
-            continue;
-        }
-        if matches!(byte, b'"' | b'\'') {
-            let quote = byte;
-            index += 1;
-            while index < bytes.len() {
-                let current = bytes[index];
-                index += 1;
-                if current == b'\\' {
-                    index += 1;
-                    continue;
-                }
-                if current == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-        filtered.push(byte.to_ascii_lowercase());
-        index += 1;
-    }
-    let has_has = filtered.windows(5).any(|window| window == b":has(");
-    let has_sibling = filtered.iter().any(|&byte| matches!(byte, b'+' | b'~'))
-        || filtered.windows(5).any(|window| window == b":nth-")
-        || filtered.windows(6).any(|window| window == b"-child")
-        || filtered.windows(8).any(|window| window == b"-of-type")
-        || filtered.windows(3).any(|window| window == b"of ");
-    (has_has, has_sibling)
 }
 
 fn is_style_element(doc: &Document, node: NodeId) -> bool {
