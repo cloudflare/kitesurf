@@ -129,6 +129,7 @@ genrule(
         ],
         data = [
             "cdp.mjs",
+            "cpu.mjs",
             "page-profile.mjs",
             "page-run.mjs",
             "pages.mjs",
@@ -155,20 +156,26 @@ genrule(
     for name in PAGES
 ]
 
-# Profiles public pages from the network. The list is not in the repository.
+# Profiles or compares public pages from the network. The list is not in the repository.
 js_test(
     name = "web",
     size = "large",
     data = [
         "cdp.mjs",
         "page-profile.mjs",
+        "cpu.mjs",
         "recording.mjs",
+        "web-compare.mjs",
+        "web-load.mjs",
         "web-run.mjs",
         "//packages/engine:assets",
         "//packages/engine:dist",
         "//packages/engine-server:pkg",
     ] + glob(
-        ["web-sites.json"],
+        [
+            "baseline-engine/**",
+            "web-sites.json",
+        ],
         allow_empty = True,
     ),
     entry_point = "web-case.mjs",

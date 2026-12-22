@@ -6,9 +6,9 @@
 // Loads one page in the engine on workerd. Prints one line of JSON with the wall time and the CPU
 // time of workerd for each round, for the load and for the work on the page.
 
-import { readFileSync, readdirSync } from "node:fs";
 import { startEngine } from "../engine-server/server.mjs";
 import { connect } from "./cdp.mjs";
+import { cpuMs } from "./cpu.mjs";
 import { startProfile } from "./page-profile.mjs";
 import { PAGES, servePages } from "./pages.mjs";
 
@@ -16,26 +16,6 @@ const [root, dist, name, mode, rounds = "5", profiled] = process.argv.slice(2);
 const page = PAGES[name];
 if (!page) throw new Error("unknown page: " + name);
 const TIMEOUT_MS = 60_000;
-
-/** The CPU time of all workerd processes that this one started, in milliseconds. Linux only. */
-function cpuMs() {
-  if (process.platform !== "linux") return performance.now();
-  let ticks = 0;
-  for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
-    let stat;
-    try {
-      stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    } catch {
-      continue;
-    }
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (stat.includes("(workerd)") && Number(fields[1]) === process.pid) {
-      ticks += Number(fields[11]) + Number(fields[12]);
-    }
-  }
-  if (!ticks) throw new Error("no workerd process found");
-  return ticks * 10;
-}
 
 const wasmBytes = (stats) => stats.bridge?.swapAlloc?.peakLiveBytes ?? 0;
 
