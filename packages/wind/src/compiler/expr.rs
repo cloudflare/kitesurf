@@ -2,12 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Expression dispatch, destination-driven operands, binary fusion, and branch emission.
+//! Expression dispatch, destination-driven operands, and binary fusion.
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::dynamic_scope::dynamic_error;
-use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::emit::Compiler;
 use crate::compiler::module::Folded;
 use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
@@ -15,12 +15,12 @@ use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
+mod branches;
 mod call;
 mod chains;
 mod ops;
 mod optional;
 
-use ops::fused_jump_op;
 pub(crate) use ops::{ImmutableAssign, LValue, compound_binary, unwrap_paren};
 pub(crate) mod super_ops;
 
@@ -912,84 +912,5 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         self.emit_identifier_into(new_target, span.start, span, dst)
-    }
-
-    /// Emits `if !truthy(expr) jump label`, fusing compare+jump when possible.
-    pub(crate) fn emit_branch_false(
-        &mut self,
-        expr: ExprId,
-        label: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mut id = unwrap_paren(self.arena, expr);
-        let mut flipped = false;
-        let node = self.arena.expr(id);
-        if let ExprKind::Unary {
-            op: UnaryOp::Not,
-            arg,
-        } = node.kind
-        {
-            flipped = true;
-            id = unwrap_paren(self.arena, arg);
-        }
-        if let ExprKind::Binary { op, left, right } = self.arena.expr(id).kind
-            && !flipped
-            && let Some(fused) = fused_jump_op(op, false)
-        {
-            if let Some(imm) = self.const_u16_operand(right) {
-                let mark = self.temp_mark();
-                let lreg = self.prepare_binary_left(left, right, node.span)?;
-                let imm_op = match fused {
-                    Opcode::LtJmpFalse => Opcode::LtJmpFalseImm,
-                    Opcode::LeJmpFalse => Opcode::LeJmpFalseImm,
-                    _ => Opcode::EqJmpFalseImm,
-                };
-                let pc = self.ctx().code.len();
-                self.emit_abx(imm_op, lreg, imm, span);
-                self.emit(0, span);
-                self.add_fixup(pc, label, FixupKind::ExtRel24);
-                self.free_temps(mark);
-                return Ok(());
-            }
-            let mark = self.temp_mark();
-            let lreg = self.prepare_binary_left(left, right, node.span)?;
-            let rreg = self.operand_reg(right)?.0;
-            let pc = self.ctx().code.len();
-            self.emit_abci(fused, lreg, rreg, 0, span);
-            self.add_fixup(
-                pc,
-                label,
-                FixupKind::Fused {
-                    op: fused,
-                    a: lreg,
-                    b: rreg,
-                },
-            );
-            self.free_temps(mark);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        if flipped {
-            let cond = self.operand_reg(id)?.0;
-            self.emit_jmp_if_true_label(cond, label, span);
-        } else {
-            let cond = self.operand_reg(expr)?.0;
-            self.emit_jmp_if_false_label(cond, label, span);
-        }
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn const_u16_operand(&mut self, expr: ExprId) -> Option<u16> {
-        let value = self.const_expr_value(expr)?;
-        if !value.is_i32() {
-            return None;
-        }
-        let int = value.as_i32_unchecked();
-        if (0..=u16::MAX as i32).contains(&int) {
-            Some(int as u16)
-        } else {
-            None
-        }
     }
 }
