@@ -82,6 +82,10 @@ fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
     }
 }
 
+/// Up to this many calls of a method chain, each window starts one register behind that of the
+/// next call, so every result already is the next receiver. Longer chains share one window.
+const SHORT_CHAIN: usize = 8;
+
 impl<'a> Compiler<'a> {
     pub(crate) fn is_method_call(&self, callee: ExprId) -> bool {
         let ExprKind::Member {
@@ -125,7 +129,9 @@ impl<'a> Compiler<'a> {
         Ok(base)
     }
 
-    fn prepare_call_base(&mut self, dst: u8, span: Span) -> Result<u8, JsError> {
+    /// Returns where a call window starts, which is where the call leaves its result. That is `dst`
+    /// itself if nothing is in use behind it.
+    pub(crate) fn prepare_call_base(&mut self, dst: u8, span: Span) -> Result<u8, JsError> {
         let temp_start = self.ctx().locals_next + self.ctx().temp_live;
         if u16::from(dst) + 1 == temp_start {
             return Ok(dst);
@@ -149,9 +155,7 @@ impl<'a> Compiler<'a> {
         let MemberProp::Ident(atom) = property else {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
-        let receiver = self.alloc_temps(1, span)?;
-        debug_assert_eq!(receiver, base + 1);
-        self.compile_expr_to(object, base + 1)?;
+        self.fill_window(base + 1, &[object], span)?;
         let slot = self.reusable_ic_slot(atom);
         if slot.is_none() {
             let mark = self.temp_mark();
@@ -162,11 +166,7 @@ impl<'a> Compiler<'a> {
         }
         let slot = self.load_method_before(base, slot, arg_ids, span)?;
         let argc = arg_ids.len() as u16;
-        for (offset, &arg) in arg_ids.iter().enumerate() {
-            let reg = self.alloc_temp(span)?;
-            debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
-            self.compile_expr_to(arg, reg)?;
-        }
+        self.fill_window(base + 2, arg_ids, span)?;
         match slot {
             Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
             None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
@@ -187,7 +187,7 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         };
         for &arg in args {
-            if !self.is_inert(arg)? {
+            if !self.is_pure(arg)? {
                 self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
                 return Ok(None);
             }
@@ -323,15 +323,13 @@ impl<'a> Compiler<'a> {
             method_callee = inner_callee;
             method_args = inner_args;
         }
-        if steps.len() < 2 {
+        if steps.len() <= SHORT_CHAIN {
             return Ok(false);
         }
         let mark = self.temp_mark();
         let base_reg = self.prepare_call_base(dst, span)?;
-        let receiver = self.alloc_temps(1, span)?;
-        debug_assert_eq!(receiver, base_reg + 1);
         let result = (|| {
-            self.compile_expr_to(base_expr, base_reg + 1)?;
+            self.fill_window(base_reg + 1, &[base_expr], span)?;
             let window_mark = self.temp_mark();
             let count = steps.len();
             for (index, &(step_callee, step_args)) in steps.iter().rev().enumerate() {
@@ -353,11 +351,7 @@ impl<'a> Compiler<'a> {
                 let arg_ids = self.arena.expr_items(step_args);
                 let slot = self.load_method_before(base_reg, slot, arg_ids, span)?;
                 let argc = arg_ids.len() as u16;
-                for (offset, &arg) in arg_ids.iter().enumerate() {
-                    let reg = self.alloc_temp(span)?;
-                    debug_assert_eq!(u16::from(reg), u16::from(base_reg) + 2 + offset as u16);
-                    self.compile_expr_to(arg, reg)?;
-                }
+                self.fill_window(base_reg + 2, arg_ids, span)?;
                 match slot {
                     Some(slot) => {
                         self.emit_abc(Opcode::CallMethodIc, base_reg, argc as u8, slot, span)
@@ -405,22 +399,26 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
-        let base = self.prepare_window_base(dst, argc, span)?;
-        let result = self.emit_new_window(base, argc, callee, arg_ids, has_spread, span);
-        if result.is_ok() && base != dst {
+        if has_spread {
+            let base = self.prepare_window_base(dst, argc, span)?;
+            self.emit_new_spread(base, callee, arg_ids, span)?;
+            self.emit_mov(dst, base, span);
+        } else {
+            let base = self.prepare_call_base(dst, span)?;
+            self.compile_in_place(callee, base)?;
+            self.fill_window(base + 1, arg_ids, span)?;
+            self.emit_abc(Opcode::Construct, base, argc as u8, 0, span);
             self.emit_mov(dst, base, span);
         }
         self.free_temps(mark);
-        result
+        Ok(())
     }
 
-    fn emit_new_window(
+    fn emit_new_spread(
         &mut self,
         base: u8,
-        argc: u16,
         callee: ExprId,
         args: &[ExprId],
-        has_spread: bool,
         span: Span,
     ) -> Result<(), JsError> {
         self.compile_expr_to(callee, base)?;
@@ -430,17 +428,11 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_to(inner, reg)?;
             } else {
                 self.compile_expr_to(arg, reg)?;
-                if has_spread {
-                    self.wrap_spread_argument(reg, span);
-                }
+                self.wrap_spread_argument(reg, span);
             }
         }
-        if has_spread {
-            let payload = (base + 1) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
-        } else {
-            self.emit_abc(Opcode::Construct, base, argc as u8, 0, span);
-        }
+        let payload = (base + 1) as u32 | ((args.len() as u32) << 8);
+        self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
         Ok(())
     }
 }
@@ -721,6 +713,8 @@ impl<'a> Compiler<'a> {
         if !is_arrow && func_has_direct_eval {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
+        let late = self.plan_late_locals(body_stmts, &lexicals, &hoisted);
+        let is_late = |atom: Atom| late.iter().any(|&(name, _)| name == atom);
         if separate {
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
             if arguments_reg.is_some() {
@@ -747,7 +741,11 @@ impl<'a> Compiler<'a> {
             let param_values = self.param_binding_regs();
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
             self.ctx_mut().func_scope = body_scope;
+            self.expect_late_locals(&late);
             for (atom, kind) in hoisted {
+                if is_late(atom) {
+                    continue;
+                }
                 let (reg, wide) = self.alloc_local_slot(span)?;
                 self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
                 if let Some(&(_, param_reg)) = param_values.iter().find(|(name, _)| *name == atom) {
@@ -760,7 +758,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             for decl in lexicals {
-                if decl.kind == BindingKind::Function {
+                if decl.kind == BindingKind::Function || is_late(decl.atom) {
                     continue;
                 }
                 let needs_tdz = decl.needs_tdz;
@@ -782,8 +780,9 @@ impl<'a> Compiler<'a> {
                 self.emit_reset_local(reg, wide, span)?;
             }
         } else {
+            self.expect_late_locals(&late);
             for (atom, kind) in hoisted {
-                if self.local_binding(atom).is_some() {
+                if self.local_binding(atom).is_some() || is_late(atom) {
                     continue;
                 }
                 let (reg, wide) = self.alloc_local_slot(span)?;
@@ -793,7 +792,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             for decl in lexicals {
-                if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
+                let bound = self.local_binding(decl.atom).is_some() || is_late(decl.atom);
+                if decl.kind == BindingKind::Function || bound {
                     continue;
                 }
                 let needs_tdz = decl.needs_tdz;
@@ -871,15 +871,7 @@ impl<'a> Compiler<'a> {
             self.ctx_mut().prove_this_initialized = true;
         }
         if !expr_body.is_none() {
-            let mark = self.temp_mark();
-            if let Some(reg) = self.try_direct_local(expr_body)? {
-                self.emit_abx(Opcode::Return, reg, 0, span);
-            } else {
-                let dst = self.alloc_temp(span)?;
-                self.compile_expr_to(expr_body, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, span);
-            }
-            self.free_temps(mark);
+            self.emit_expression_body(expr_body, span)?;
         } else {
             self.compile_statements(body_stmts)?;
             if !body_stmts

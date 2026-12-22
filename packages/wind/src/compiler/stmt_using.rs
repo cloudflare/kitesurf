@@ -333,7 +333,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let Some(resource) = self.resource_for_pat(ctx, pat) else {
-            return self.emit_decl_init(pat, init, VarKind::Const, span);
+            return self.emit_decl_init((pat, init), VarKind::Const, false, span);
         };
         let mark = self.temp_mark();
         let value_tmp = self.alloc_temp(span)?;
@@ -684,43 +684,6 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(arg, reg)?;
         self.emit_ext(ExtOp::Throw, reg as u16, 0, span);
         self.free_temps(mark);
-        Ok(())
-    }
-
-    pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
-        let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
-        if arg.is_none() && finalized.is_none() {
-            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let reg = match finalized {
-            Some(reg) => reg,
-            None => self.alloc_temp(span)?,
-        };
-        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
-            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
-        if arg.is_none() {
-            self.emit_undefined(reg, span);
-        } else if !async_gen && let Some(local) = self.try_direct_local(arg)? {
-            if finalized.is_some() {
-                self.emit_mov(reg, local, span);
-            } else {
-                self.emit_abx(Opcode::Return, local, 0, span);
-                self.free_temps(mark);
-                return Ok(());
-            }
-        } else {
-            self.compile_expr_to(arg, reg)?;
-            if async_gen {
-                self.emit_await_op(reg, reg, span);
-            }
-        }
-        self.free_temps(mark);
-        if finalized.is_some() {
-            return self.emit_finalizer_return(ctx, reg, span);
-        }
-        self.emit_abx(Opcode::Return, reg, 0, span);
         Ok(())
     }
 

@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FuncCtx};
-use crate::compiler::expr::{TargetUse, unwrap_paren};
+use crate::compiler::expr::{CHAIN_LOOP_THRESHOLD, TargetUse, unwrap_paren};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -49,7 +49,14 @@ impl FuncCtx {
                 || ext == ExtOp::In as u8
                 || ext == ExtOp::InstanceOf as u8
                 || ext == ExtOp::Pos as u8
-                || ext == ExtOp::BitNot as u8;
+                || ext == ExtOp::BitNot as u8
+                || ext == ExtOp::TypeOf as u8
+                || ext == ExtOp::TypeOfGlobal as u8
+                || ext == ExtOp::NewClosure as u8
+                || ext == ExtOp::NewArray as u8
+                || ext == ExtOp::NewArrayWithSpread as u8
+                || ext == ExtOp::NewRegExp as u8
+                || ext == ExtOp::TemplateConcat as u8;
             if !allowed || decode_bx(word) != u16::from(from) {
                 return false;
             }
@@ -134,10 +141,7 @@ impl Compiler<'_> {
                 op: AssignOp::Assign,
                 target,
                 value: stored,
-            } if self.locals_are_private()
-                && !self.in_try_statement()
-                && self.is_plain_member(target) =>
-            {
+            } if self.is_plain_member(target) && self.can_change_early(reg, ExprId::NONE) => {
                 let inner = arena.expr(unwrap_paren(arena, value)).span;
                 return self.compile_shared_store((target, stored), reg, inner);
             }
@@ -145,16 +149,31 @@ impl Compiler<'_> {
             ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
                 let end_label = self.new_label();
                 self.compile_local_store(left, reg, None, span)?;
-                match op {
-                    LogicalOp::And => self.emit_jmp_if_false_label(reg, end_label, span),
-                    LogicalOp::Or => self.emit_jmp_if_true_label(reg, end_label, span),
-                    LogicalOp::Nullish => {
-                        self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, end_label, span);
-                    }
-                }
+                self.emit_keep_jump(op, reg, end_label, span);
                 self.compile_expr_to(right, reg)?;
                 self.bind_label(end_label);
                 return Ok(());
+            }
+            ExprKind::Logical { op, left, right }
+                if self.logical_chain_length(value) <= CHAIN_LOOP_THRESHOLD =>
+            {
+                // In `x = x || y` the variable already holds the value of the left side.
+                let kept = self.named_register(left)? == Some(reg);
+                if kept || self.can_change_early(reg, right) {
+                    let end_label = self.new_label();
+                    if !kept {
+                        self.compile_local_store(left, reg, None, span)?;
+                    }
+                    self.emit_keep_jump(op, reg, end_label, span);
+                    self.compile_local_store(right, reg, None, span)?;
+                    self.bind_label(end_label);
+                    return Ok(());
+                }
+            }
+            ExprKind::Object { .. } | ExprKind::Call { .. } | ExprKind::New { .. }
+                if self.can_change_early(reg, value) =>
+            {
+                return self.compile_expr_to(value, reg);
             }
             _ => {}
         }
@@ -167,6 +186,17 @@ impl Compiler<'_> {
         }
         self.free_temps(mark);
         Ok(())
+    }
+
+    /// Skips the right side of a logical operator when the left one in `reg` is the result.
+    fn emit_keep_jump(&mut self, op: LogicalOp, reg: u8, end: usize, span: Span) {
+        match op {
+            LogicalOp::And => self.emit_jmp_if_false_label(reg, end, span),
+            LogicalOp::Or => self.emit_jmp_if_true_label(reg, end, span),
+            LogicalOp::Nullish => {
+                self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, reg, end, span);
+            }
+        }
     }
 
     /// Compiles `target op= value` for the local in `reg`, reading it before `value` changes it.

@@ -2,17 +2,19 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! What is certain about the locals of a function without inner functions and `eval`. Nothing
-//! else can reach them, so its own source shows every value they can hold.
+//! What is certain about the locals of a function without `eval`. Only its own statements and the
+//! functions inside it can reach them, so its source shows every value they can hold.
 
 use core::cmp::Reverse;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::{compound_binary, unwrap_paren};
+use crate::compiler::late_locals::LateLocal;
 use crate::compiler::scope::{BindingKind, NameList, Visit, pattern_names, visit_expr, visit_function};
+use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::tuning;
@@ -65,46 +67,135 @@ impl Fact {
     }
 }
 
-/// `owner` is set for a function whose locals are private to it. The rest is only computed for
-/// functions that ask, because most never do arithmetic on integers.
+/// `owner` is set when only the statements of a function, and of functions inside it, can reach
+/// its locals. The rest is computed on demand, because most functions never ask.
 #[derive(Default)]
 pub(crate) struct LocalFacts {
     owner: Option<FnId>,
+    inside: Inside,
+    others: Option<Others>,
     kinds: Option<FxHashMap<Atom, Fact>>,
     pub(super) open_handlers: u32,
+    pub(super) late: Vec<LateLocal>,
+}
+
+/// What a function contains that can run while its own statements wait.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Inside {
+    #[default]
+    Nothing,
+    Functions,
+    /// The parser lists the names that a function uses, but not those of a class body.
+    Classes,
+}
+
+/// The functions around a whole program run once. Walking through all of it to save a few
+/// copies there would cost more than it gains.
+const MAX_SPAN: u32 = 64 * 1024;
+
+/// The names that inner functions use, by whether they also assign them.
+#[derive(Default)]
+struct Others {
+    seen: FxHashSet<Atom>,
+    /// `None` if it is not known yet, and an empty option if all names count.
+    assigned: Option<Option<FxHashSet<Atom>>>,
 }
 
 impl Compiler<'_> {
-    /// Notes whether only the statements of function `id` can reach its locals. `shared` is true
-    /// when an `arguments` object is connected to the parameters.
+    /// Notes who can reach the locals of function `id`. `shared` is true when an `arguments`
+    /// object is connected to the parameters.
     pub(crate) fn note_private_locals(&mut self, id: FnId, shared: bool) {
         if !tuning::INTEGER_FACTS {
             return;
         }
         let arena = self.arena;
         let func = &arena.functions[id.0 as usize];
-        let inside =
-            |span: crate::error::Span| func.span.start <= span.start && span.end <= func.span.end;
-        // The parser finishes inner functions and classes first, so the arena has them in front,
-        // ordered by where they end.
-        let last = (id.0 as usize)
-            .checked_sub(1)
-            .map(|index| &arena.functions[index]);
+        if shared || func.has_direct_eval || inner_functions(arena, id).any(|f| f.has_direct_eval) {
+            return;
+        }
         let class = arena
             .classes
             .partition_point(|class| class.span.end <= func.span.start);
-        let encloses = last.is_some_and(|inner| inside(inner.span))
-            || arena
-                .classes
-                .get(class)
-                .is_some_and(|class| inside(class.span));
-        if !shared && !func.has_direct_eval && !encloses {
-            self.ctx_mut().locals.owner = Some(id);
+        let class = arena.classes.get(class);
+        let inside = if class.is_some_and(|class| encloses(func.span, class.span)) {
+            Inside::Classes
+        } else if inner_functions(arena, id).next().is_some() {
+            Inside::Functions
+        } else {
+            Inside::Nothing
+        };
+        let locals = &mut self.ctx_mut().locals;
+        (locals.owner, locals.inside) = (Some(id), inside);
+    }
+
+    /// Whether the function contains no other function that could reach its locals.
+    pub(crate) fn locals_are_private(&self) -> bool {
+        let locals = &self.ctx().locals;
+        locals.owner.is_some() && locals.inside == Inside::Nothing
+    }
+
+    pub(super) fn knows_other_users(&self) -> bool {
+        self.ctx().locals.owner.is_some()
+    }
+
+    /// Whether anything but the statements of this function can read or assign the local `name`.
+    /// If not, it can change early or late without anyone noticing.
+    pub(crate) fn others_see(&mut self, name: Atom) -> bool {
+        let locals = &self.ctx().locals;
+        match (locals.owner, locals.inside) {
+            (Some(_), Inside::Nothing) => false,
+            (Some(id), Inside::Functions) => self.others(id).seen.contains(&name),
+            _ => true,
         }
     }
 
-    pub(crate) fn locals_are_private(&self) -> bool {
-        self.ctx().locals.owner.is_some()
+    /// Whether anything but the statements of this function can assign the local `name`. If not, no
+    /// call and no getter changes it.
+    pub(crate) fn others_assign(&mut self, name: Atom) -> bool {
+        let (owner, inside) = (self.ctx().locals.owner, self.ctx().locals.inside);
+        let Some(id) = owner else {
+            return true;
+        };
+        match inside {
+            Inside::Nothing => return false,
+            Inside::Functions if !self.others(id).seen.contains(&name) => return false,
+            _ => {}
+        }
+        match self.assigned_by_others(id) {
+            Some(names) => names.contains(&name),
+            None => true,
+        }
+    }
+
+    fn others(&mut self, id: FnId) -> &mut Others {
+        let arena = self.arena;
+        let others = &mut self.ctx_mut().locals.others;
+        others.get_or_insert_with(|| {
+            let mut found = Others::default();
+            let mut start = u32::MAX;
+            // The names of a function include those of the functions inside it.
+            for inner in inner_functions(arena, id) {
+                if inner.span.start < start {
+                    start = inner.span.start;
+                    found.seen.extend(inner.lazy_refs.iter().copied());
+                }
+            }
+            found
+        })
+    }
+
+    /// Returns `None` when every name has to count as assigned.
+    fn assigned_by_others(&mut self, id: FnId) -> Option<&FxHashSet<Atom>> {
+        let (arena, eval_atom) = (self.arena, self.atom_eval);
+        let span = arena.functions[id.0 as usize].span;
+        let assigned = self.others(id).assigned.get_or_insert_with(|| {
+            if span.end - span.start > MAX_SPAN {
+                return None;
+            }
+            let found = visit_function(arena, id, eval_atom, OthersAssign::new(eval_atom));
+            (!found.uses_eval).then(|| found.names.into_iter().collect())
+        });
+        assigned.as_ref()
     }
 
     /// Whether a handler of this function can still see its locals after an exception.
@@ -114,7 +205,7 @@ impl Compiler<'_> {
     }
 
     /// Returns the smallest kind that is certain for the value of `expr`.
-    /// Variables only have one in a function that keeps them private.
+    /// Variables only have one if no inner function assigns them.
     pub(crate) fn expr_kind(&mut self, expr: ExprId) -> Kind {
         let arena = self.arena;
         let kind = kind_of(arena, expr, &|_, _| Kind::Any, 0);
@@ -122,10 +213,24 @@ impl Compiler<'_> {
             return kind;
         };
         if self.ctx().locals.kinds.is_none() {
-            let kinds = collect(arena, owner, self.atom_eval, self.atom_arguments);
+            let kinds = self.collect_kinds(owner);
             self.ctx_mut().locals.kinds = Some(kinds);
         }
         kind_of(arena, expr, &|atom, at| self.local_kind(atom, at), 0)
+    }
+
+    fn collect_kinds(&mut self, owner: FnId) -> FxHashMap<Atom, Fact> {
+        let arena = self.arena;
+        let mut unknown = vec![self.atom_arguments];
+        if self.ctx().locals.inside != Inside::Nothing {
+            let Some(names) = self.assigned_by_others(owner) else {
+                return FxHashMap::default();
+            };
+            unknown.extend(names.iter().copied());
+            // A function in a block can also become the value of a variable outside of it.
+            unknown.extend(inner_functions(arena, owner).filter_map(|inner| inner.name));
+        }
+        collect(arena, owner, self.atom_eval, unknown)
     }
 
     fn local_kind(&self, atom: Atom, at: u32) -> Kind {
@@ -191,12 +296,9 @@ impl Compiler<'_> {
         }
         let mut names = Vec::new();
         visit_expr(self.arena, expr, self.atom_eval, Names(&mut names));
-        let private = self.locals_are_private();
-        Ok(names.iter().all(|&name| {
-            private
-                && self
-                    .local_binding(name)
-                    .is_some_and(|binding| !binding.global)
+        Ok(names.into_iter().all(|name| {
+            let binding = self.local_binding(name);
+            binding.is_some_and(|binding| !binding.global) && !self.others_assign(name)
         }))
     }
 
@@ -250,6 +352,74 @@ struct Names<'a>(&'a mut Vec<Atom>);
 impl Visit for Names<'_> {
     fn identifier(&mut self, atom: Atom, _: u32) {
         self.0.push(atom);
+    }
+}
+
+fn encloses(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// All functions inside of `id`, the last one first. The parser finishes them before the function
+/// itself, so they stand right in front of it, ordered by where they end.
+fn inner_functions(arena: &AstArena, id: FnId) -> impl Iterator<Item = &FunctionAst> {
+    let outer = arena.functions[id.0 as usize].span;
+    let before = arena.functions[..id.0 as usize].iter().rev();
+    before.take_while(move |inner| encloses(outer, inner.span))
+}
+
+/// Collects what inner functions and classes assign. Names of their own can be among it, which
+/// only means that a local of the same name is not trusted either.
+struct OthersAssign {
+    names: Vec<Atom>,
+    depth: u32,
+    uses_eval: bool,
+    eval_atom: Atom,
+}
+
+impl OthersAssign {
+    fn new(eval_atom: Atom) -> Self {
+        Self {
+            names: Vec::new(),
+            depth: 0,
+            uses_eval: false,
+            eval_atom,
+        }
+    }
+}
+
+impl Visit for OthersAssign {
+    fn eval_call(&mut self, _: u32) {
+        self.uses_eval = true;
+    }
+
+    fn closure(&mut self) {
+        self.depth += 1;
+    }
+
+    fn closure_end(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn loop_head(&mut self, arena: &AstArena, head: &ForHead) {
+        if self.depth > 0
+            && let ForHead::Expr(target) = head
+        {
+            visit_expr(arena, *target, self.eval_atom, Names(&mut self.names));
+        }
+    }
+
+    fn expr(&mut self, arena: &AstArena, id: ExprId) {
+        let target = match arena.expr(id).kind {
+            ExprKind::Assign { target, .. } | ExprKind::Update { arg: target, .. } => target,
+            _ => return,
+        };
+        let member = matches!(
+            arena.expr(unwrap_paren(arena, target)).kind,
+            ExprKind::Member { .. }
+        );
+        if self.depth > 0 && !member {
+            visit_expr(arena, target, self.eval_atom, Names(&mut self.names));
+        }
     }
 }
 
@@ -328,12 +498,17 @@ impl Visit for Collector {
     }
 }
 
-fn collect(arena: &AstArena, id: FnId, eval_atom: Atom, arguments: Atom) -> FxHashMap<Atom, Fact> {
+fn collect(
+    arena: &AstArena,
+    id: FnId,
+    eval_atom: Atom,
+    unknown: Vec<Atom>,
+) -> FxHashMap<Atom, Fact> {
     let func = &arena.functions[id.0 as usize];
     let mut found = Collector {
         facts: FxHashMap::default(),
         writes: Vec::new(),
-        unknown: vec![arguments],
+        unknown,
         has_with: false,
         eval_atom,
     };

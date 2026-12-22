@@ -131,6 +131,10 @@ impl SinglePass<'_> {
                     let span = self.cur_span();
                     self.bump()?;
                     let atom = self.member_name()?;
+                    if allow_calls && self.at_p(P::LParen) {
+                        ev = self.emit_method_call(ev, atom, span)?;
+                        continue;
+                    }
                     let obj = self.object_reg(ev, span)?;
                     let slot = self.ic_slot(atom);
                     ev = Ev::Prop {
@@ -180,7 +184,7 @@ impl SinglePass<'_> {
         }
     }
 
-    fn is_temp(&self, reg: u8) -> bool {
+    pub(super) fn is_temp(&self, reg: u8) -> bool {
         u16::from(reg) >= self.ctx().locals_next
     }
 
@@ -252,45 +256,48 @@ impl SinglePass<'_> {
         true
     }
 
+    /// Calls `receiver.atom(...)`. The receiver is computed where the call expects it, so only one
+    /// that already is in another register needs a copy.
+    fn emit_method_call(&mut self, receiver: Ev, atom: Atom, span: Span) -> R<Ev> {
+        let start = self.cur.start;
+        let base = self.reuse_dst_window()?;
+        let recv = self.alloc_temp()?;
+        self.load_to(receiver, recv, span)?;
+        let slot = self.ic_slot(atom);
+        if slot.is_none() {
+            let mark = self.temp_mark();
+            let key = self.alloc_temp()?;
+            self.emit_atom_key_const(atom, key, span)?;
+            self.emit_abc(Opcode::GetElem, base, recv, key, span);
+            self.free_temps(mark);
+        }
+        let load = self.ctx().code.len();
+        if let Some(slot) = slot {
+            self.emit_abc(Opcode::GetPropIc, base, recv, slot, span);
+        }
+        let argc = self.parse_args_window(recv)?;
+        let full = Span::new(start, self.cur.end);
+        if let Some(slot) = slot
+            && self.drop_method_load(load)
+        {
+            self.emit_abc(Opcode::CallMethodIc, base, argc, slot, full);
+        } else {
+            self.emit_abc(Opcode::Call, base, argc, 0, full);
+        }
+        Ok(Ev::Temp(base))
+    }
+
     pub(super) fn emit_call(&mut self, callee: Ev, span: Span) -> R<Ev> {
         match callee {
-            Ev::Prop {
-                obj,
-                slot,
-                atom,
-                span: pspan,
-            } => {
-                let base = self.reuse_dst_window()?;
-                let recv = self.alloc_temp()?;
-                self.emit_mov(recv, obj, pspan);
-                if slot.is_none() {
-                    let mark = self.temp_mark();
-                    let key = self.alloc_temp()?;
-                    self.emit_atom_key_const(atom, key, pspan)?;
-                    self.emit_abc(Opcode::GetElem, base, recv, key, pspan);
-                    self.free_temps(mark);
-                }
-                let load = self.ctx().code.len();
-                if let Some(slot) = slot {
-                    self.emit_abc(Opcode::GetPropIc, base, recv, slot, pspan);
-                }
-                let argc = self.parse_args_window(recv)?;
-                let full = Span::new(span.start, self.cur.end);
-                if let Some(slot) = slot
-                    && self.drop_method_load(load)
-                {
-                    self.emit_abc(Opcode::CallMethodIc, base, argc, slot, full);
-                } else {
-                    self.emit_abc(Opcode::Call, base, argc, 0, full);
-                }
-                Ok(Ev::Temp(base))
-            }
+            // A method call is recognized by its name, before the property is read.
+            // Nothing else may lose the receiver.
+            Ev::Prop { .. } => Err(()),
             Ev::Elem {
                 obj,
                 key,
                 span: espan,
             } => {
-                let base = self.alloc_temp()?;
+                let base = self.reuse_dst_window()?;
                 let recv = self.alloc_temp()?;
                 self.emit_mov(recv, obj, espan);
                 self.emit_abc(Opcode::GetElem, base, recv, key, espan);

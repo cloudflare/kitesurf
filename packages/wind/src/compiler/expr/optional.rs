@@ -11,6 +11,10 @@ use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
+/// With fewer temporaries in use than this, a call in a chain gets its own window, which starts
+/// where its result belongs. The first calls of a very long chain share one and copy instead.
+const OWN_WINDOWS: u16 = 16;
+
 impl Compiler<'_> {
     pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;
@@ -89,6 +93,10 @@ impl Compiler<'_> {
                 let mark = self.temp_mark();
                 let next = self.ctx().locals_next + mark;
                 let base = match pair {
+                    _ if u16::from(dst) + 1 == next && mark < OWN_WINDOWS => {
+                        self.alloc_temp(span)?;
+                        dst
+                    }
                     Some(base) if u16::from(base) + 2 == next => base,
                     _ => self.alloc_temps(2, span)?,
                 };
@@ -112,7 +120,9 @@ impl Compiler<'_> {
         fail: usize,
         span: Span,
     ) -> Result<(), JsError> {
+        let (locals, wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         self.emit_chain_callee(callee, base, fail, span)?;
+        self.restore_locals(locals, wide);
         if optional {
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
         }
@@ -123,14 +133,12 @@ impl Compiler<'_> {
             .ok()
             .filter(|&argc| !has_spread && self.temps_fit(u16::from(argc)));
         let mark = self.temp_mark();
-        let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
-        debug_assert_eq!(first, base + 2);
         if let Some(argc) = argc {
-            for (reg, &arg) in (first..).zip(arg_ids) {
-                self.compile_expr_to(arg, reg)?;
-            }
+            self.fill_window(base + 2, arg_ids, span)?;
             self.emit_abc(Opcode::Call, base, argc, 0, span);
         } else {
+            let first = self.alloc_temp(span)?;
+            debug_assert_eq!(first, base + 2);
             self.emit_argument_array(first, arg_ids, span)?;
             let payload = u32::from(first) | (1u32 << 8) | (1u32 << 16);
             self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);

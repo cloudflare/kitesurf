@@ -27,18 +27,9 @@ pub(crate) enum TargetUse {
     Unknown,
     /// Only this value is computed.
     Store(ExprId),
-    /// The target is read, and then this value is computed. Without one it is `ExprId::NONE`.
-    /// Only a function with private locals may say so, because reading can run a getter.
+    /// The target is read, which can run a getter, and then this value is computed. Without one it
+    /// is `ExprId::NONE`.
     Update(ExprId),
-}
-
-impl TargetUse {
-    pub(crate) fn value(self) -> Option<ExprId> {
-        match self {
-            Self::Unknown => None,
-            Self::Store(value) | Self::Update(value) => Some(value),
-        }
-    }
 }
 
 impl LValue {
@@ -52,13 +43,6 @@ impl LValue {
 }
 
 impl Compiler<'_> {
-    pub(crate) fn update_use(&self, value: ExprId) -> TargetUse {
-        match self.locals_are_private() {
-            true => TargetUse::Update(value),
-            false => TargetUse::Unknown,
-        }
-    }
-
     fn const_int(&mut self, expr: ExprId) -> Option<i32> {
         self.const_expr_value(expr)?.as_i32()
     }
@@ -204,16 +188,11 @@ impl Compiler<'_> {
             let key = self.reg_or_temp(local, base, span)?;
             return Ok(LValue::ElemAt { obj, key, index });
         }
-        let stays = match usage {
-            TargetUse::Unknown => false,
-            TargetUse::Store(value) => !self.may_change_local(key, value)?,
-            // Reading converts an object to a property key and keeps the result for the write, so
-            // the register must not be that of a variable.
-            TargetUse::Update(value) => {
-                self.expr_kind(key) <= Kind::Primitive && !self.may_change_local(key, value)?
-            }
-        };
-        let local = match stays {
+        // Reading converts an object to a property key and keeps the result for the write, so the
+        // register must not be that of a variable.
+        let converts =
+            matches!(usage, TargetUse::Update(_)) && self.expr_kind(key) > Kind::Primitive;
+        let local = match !converts && self.stays_until_write(key, usage)? {
             true => self.try_direct_local(key)?,
             false => None,
         };
@@ -241,6 +220,7 @@ impl Compiler<'_> {
         index: ElemIndex,
         value: ExprId,
     ) -> Result<bool, JsError> {
+        let mut hidden = !self.in_try_statement();
         if index.steps() {
             let ExprKind::Identifier(atom) = self.arena.expr(base).kind else {
                 return Ok(false);
@@ -248,6 +228,7 @@ impl Compiler<'_> {
             if expr_references_any(self.arena, value, &[atom], self.atom_eval) {
                 return Ok(false);
             }
+            hidden = hidden && !self.others_see(atom);
         }
         if self.is_settled(value)? {
             return Ok(true);
@@ -257,7 +238,6 @@ impl Compiler<'_> {
         if self.expr_kind(base) > Kind::Plain {
             return Ok(false);
         }
-        let hidden = self.locals_are_private() && !self.in_try_statement();
         Ok(!index.steps() || hidden || self.is_pure(value)?)
     }
 

@@ -548,16 +548,14 @@ impl<'a> Compiler<'a> {
             return self.emit_large_computed_method_call(dst, object, key_expr, arg_ids, span);
         }
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
-        self.compile_expr_to(object, base + 1)?;
+        let base = self.prepare_call_base(dst, span)?;
+        self.fill_window(base + 1, &[object], span)?;
+        let (locals, wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
+        self.restore_locals(locals, wide);
+        self.fill_window(base + 2, arg_ids, span)?;
         self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
+        self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())
     }
@@ -577,23 +575,19 @@ impl<'a> Compiler<'a> {
             return self.emit_large_private_method_call(dst, object, raw, arg_ids, span);
         }
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
-        self.compile_expr_to(object, base + 1)?;
+        let base = self.prepare_call_base(dst, span)?;
+        self.fill_window(base + 1, &[object], span)?;
         let slot = self.private_slot(raw, PRIVATE_ACCESS)?;
         if slot.is_none() {
             self.emit_private_get(base, base + 1, raw, span)?;
         }
         let slot = self.load_method_before(base, slot, arg_ids, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
+        self.fill_window(base + 2, arg_ids, span)?;
         match slot {
             Some(slot) => self.emit_abc(Opcode::CallMethodIc, base, argc as u8, slot, span),
             None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
         }
-        if base != dst {
-            self.emit_mov(dst, base, span);
-        }
+        self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())
     }

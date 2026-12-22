@@ -548,11 +548,7 @@ impl<'a> Compiler<'a> {
                     MemberProp::Expr(key) => self.may_change_local(*object, key)?,
                     _ => false,
                 };
-                let stays = match usage.value() {
-                    Some(value) => !self.may_change_local(*object, value)?,
-                    None => false,
-                };
-                let direct = !key_changes_object && stays;
+                let direct = !key_changes_object && self.stays_until_write(*object, usage)?;
                 let obj = match direct || immutable_object {
                     true => self.try_direct_local(*object)?,
                     false => None,

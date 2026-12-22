@@ -22,7 +22,7 @@ pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
 pub(crate) use refscan::{
     Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
-    expr_references_any, reads_class_name_early, visit_expr, visit_function,
+    expr_references_any, reads_class_name_early, visit_expr, visit_function, visit_stmts,
 };
 
 /// Bound name with its source span.

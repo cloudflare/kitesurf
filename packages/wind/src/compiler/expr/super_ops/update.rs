@@ -4,7 +4,7 @@
 
 use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::compiler::emit::Compiler;
-use crate::compiler::expr::unwrap_paren;
+use crate::compiler::expr::{TargetUse, unwrap_paren};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{ExprId, ExprKind, MemberProp, UpdateOp};
@@ -38,7 +38,7 @@ impl Compiler<'_> {
             return self.emit_update_local(dst, reg, imm, prefix, span);
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, self.update_use(ExprId::NONE))?;
+        let lv = self.prepare_lvalue(target, span, TargetUse::Update(ExprId::NONE))?;
         let old = match self.is_scratch_reg(dst) && !prefix {
             true => dst,
             false => self.alloc_temp(span)?,

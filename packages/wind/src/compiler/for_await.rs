@@ -187,7 +187,11 @@ impl<'a> Compiler<'a> {
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
         let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let direct = self.head_register(left)?;
+        let val = match direct {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         let stepped = self.new_label();
         if kind == IterKind::Sync {
             self.emit_iter_jump(ExtOp::IterStep, val, iter, stepped, span);
@@ -235,7 +239,10 @@ impl<'a> Compiler<'a> {
         for &(reg, wide) in resets {
             self.emit_reset_local(reg, wide, span)?;
         }
-        let assigned = self.assign_for_of_head(left, val, span, ctx);
+        let assigned = match direct {
+            Some(_) => Ok(()),
+            None => self.assign_for_of_head(left, val, span, ctx),
+        };
         self.free_temps(iter_mark);
         if let Err(err) = assigned {
             self.pop_finalizer(ctx);

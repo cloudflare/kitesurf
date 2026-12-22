@@ -18,6 +18,7 @@ pub mod lazy;
 mod lazy_free;
 pub mod lazy_store;
 mod lazy_snapshot;
+mod late_locals;
 mod local_facts;
 mod module;
 mod operand_order;

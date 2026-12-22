@@ -31,6 +31,31 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Computes each value where the call expects it. Every register is only taken when its turn
+    /// comes, so a call among the values can leave its own result in place, too.
+    pub(crate) fn fill_window(
+        &mut self,
+        first: u8,
+        values: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        for (index, &value) in values.iter().enumerate() {
+            let reg = self.alloc_temp(span)?;
+            debug_assert_eq!(usize::from(reg), usize::from(first) + index);
+            self.compile_in_place(value, reg)?;
+        }
+        Ok(())
+    }
+
+    /// Computes a part of a window. The hidden locals of `value` are free again afterwards, or the
+    /// next part would not follow this one.
+    pub(crate) fn compile_in_place(&mut self, value: ExprId, reg: u8) -> Result<(), JsError> {
+        let (locals, wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
+        let result = self.compile_expr_to(value, reg);
+        self.restore_locals(locals, wide);
+        result
+    }
+
     pub(super) fn prepare_window_base(
         &mut self,
         dst: u8,
@@ -163,18 +188,14 @@ impl<'a> Compiler<'a> {
         }
         let base = self.prepare_call_base(dst, span)?;
         let result = (|| {
-            self.compile_expr_to(callee, base)?;
+            self.compile_in_place(callee, base)?;
             let window = self.alloc_temps(1, span)?;
             debug_assert_eq!(window, base + 1);
             let direct_eval = self.is_direct_eval_callee(callee);
             if direct_eval {
                 self.emit_undefined(base + 1, span);
             }
-            for (offset, &arg) in arg_ids.iter().enumerate() {
-                let reg = self.alloc_temp(span)?;
-                debug_assert_eq!(u16::from(reg), u16::from(base) + 2 + offset as u16);
-                self.compile_expr_to(arg, reg)?;
-            }
+            self.fill_window(base + 2, arg_ids, span)?;
             if direct_eval {
                 self.emit_direct_eval(base, argc as u8, false, span)?;
             } else {
@@ -353,14 +374,13 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc, span)?;
+        let base = self.prepare_call_base(dst, span)?;
+        self.alloc_temp(span)?;
         self.emit_this(base + 1, span)?;
         let atom_idx = self.chunk_atom_idx(atom)?;
         let payload = (base + 1) as u32 | ((atom_idx as u32) << 8);
         self.emit_ext(ExtOp::GetSuperProp, base as u16, payload, span);
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + 2 + index as u8)?;
-        }
+        self.fill_window(base + 2, arg_ids, span)?;
         self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
         self.emit_mov(dst, base, span);
         self.free_temps(mark);

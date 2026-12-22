@@ -40,6 +40,12 @@ mod stmt_labels;
 #[path = "stmt_switch.rs"]
 mod stmt_switch;
 
+#[path = "stmt_decl.rs"]
+mod stmt_decl;
+
+#[path = "stmt_return.rs"]
+mod stmt_return;
+
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
@@ -236,7 +242,12 @@ impl<'a> Compiler<'a> {
         let eval_atom = self.atom_eval;
         analyze_lexicals(self.arena, stmts, decls, eval_atom);
         let mut resets: smallvec::SmallVec<[(u8, Option<u16>); 4]> = smallvec::SmallVec::new();
+        let late = self.plan_late_locals(stmts, decls, &[]);
+        self.expect_late_locals(&late);
         for &decl in decls.iter() {
+            if late.iter().any(|&(atom, _)| atom == decl.atom) {
+                continue;
+            }
             let needs_tdz = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
             let (reg, wide) = self.alloc_local_slot(span)?;
             let tdz = needs_tdz && decl.needs_tdz;
@@ -308,7 +319,11 @@ impl<'a> Compiler<'a> {
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
         let result = self.compile_stmt_inner(stmt_id, ctx);
-        self.restore_locals(saved_locals, saved_wide);
+        // A declaration frees what it needs only for itself. A variable that gets its register
+        // there keeps it until the end of its block.
+        if !matches!(self.arena.stmt(stmt_id).kind, StmtKind::VarDecl { .. }) {
+            self.restore_locals(saved_locals, saved_wide);
+        }
         result
     }
 
@@ -374,98 +389,6 @@ impl<'a> Compiler<'a> {
             StmtKind::FunctionDecl { func } => self.emit_annex_b_function_update(*func, span),
             StmtKind::ClassDecl { class } => self.compile_class_decl(*class, span),
         }
-    }
-
-    fn compile_var_decl(
-        &mut self,
-        kind: VarKind,
-        decls: Range,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let arena = self.arena;
-        for decl in arena.declarators(decls) {
-            let saved_locals = self.ctx().locals_next;
-            let saved_wide = self.ctx().wide_locals_next;
-            let (pat, init) = (decl.pat, decl.init);
-            let result = if init.is_none() {
-                if kind == VarKind::Let {
-                    self.emit_uninitialized_let(pat)
-                } else {
-                    Ok(())
-                }
-            } else if kind.is_using() {
-                self.emit_using_declaration(ctx, pat, init, span)
-            } else {
-                self.emit_decl_init(pat, init, kind, span)
-            };
-            self.restore_locals(saved_locals, saved_wide);
-            result?;
-        }
-        Ok(())
-    }
-
-    fn emit_uninitialized_let(&mut self, pat: PatId) -> Result<(), JsError> {
-        let mut names = NameList::new();
-        pattern_names(self.arena, pat, &mut names);
-        for &(atom, name_span) in &names {
-            let declared = self
-                .local_binding(atom)
-                .is_some_and(|binding| binding.kind == BindingKind::Let);
-            if !declared {
-                continue;
-            }
-            self.store_undefined_binding(atom, name_span)?;
-        }
-        Ok(())
-    }
-
-    fn store_undefined_binding(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
-        if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
-            self.emit_undefined(reg, span);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let tmp = self.alloc_temp(span)?;
-        self.emit_undefined(tmp, span);
-        let result = self.store_name(atom, tmp, span);
-        self.free_temps(mark);
-        result
-    }
-
-    fn emit_decl_init(
-        &mut self,
-        pat: PatId,
-        init: ExprId,
-        kind: VarKind,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let node = self.arena.pat(pat);
-        if let PatKind::Ident(atom) = node.kind {
-            let name = self.is_anonymous_function_definition(init).then_some(atom);
-            if let Resolved::Local { reg, needs_tdz, .. } = self.resolve_name(atom)? {
-                // Code that runs before the initializer ends can read a `var`, or a `let` that
-                // is named earlier, so those keep their old value until it does.
-                if kind == VarKind::Var || needs_tdz {
-                    return self.compile_local_store(init, reg, name, span);
-                }
-                return self.compile_named_initializer(init, reg, name, span);
-            }
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_named_initializer(init, tmp, name, span)?;
-            self.store_name(atom, tmp, span)?;
-            self.free_temps(mark);
-            return Ok(());
-        }
-        let mark = self.temp_mark();
-        let tmp = self.alloc_temp(span)?;
-        let result = self.compile_expr_to(init, tmp);
-        if result.is_ok() {
-            self.bind_pattern_from_reg(pat, tmp, span)?;
-        }
-        self.free_temps(mark);
-        result
     }
 
     fn compile_if(
@@ -908,7 +831,11 @@ impl<'a> Compiler<'a> {
         let done = self.new_label();
         self.bind_label(loop_label);
         let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let direct = self.head_register(left)?;
+        let val = match direct {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         let pc = self.ctx().code.len();
         self.emit_ext(
             ExtOp::ForInNext,
@@ -920,7 +847,10 @@ impl<'a> Compiler<'a> {
         for &(reg, wide) in resets {
             self.emit_reset_local(reg, wide, span)?;
         }
-        let assigned = self.assign_for_head(left, val, span, ctx);
+        let assigned = match direct {
+            Some(_) => Ok(()),
+            None => self.assign_for_head(left, val, span, ctx),
+        };
         if assigned.is_ok() {
             self.push_loop_targets(labels, done, cont_label);
             let body_result = self.compile_stmt_with(body, ctx);

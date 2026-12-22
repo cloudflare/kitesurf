@@ -73,7 +73,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, self.update_use(value))?;
+        let lv = self.prepare_lvalue(target, span, TargetUse::Update(value))?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
         let new_reg = match self.is_scratch_reg(dst) {

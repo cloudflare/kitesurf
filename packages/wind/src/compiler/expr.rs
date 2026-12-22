@@ -27,7 +27,7 @@ pub(crate) use numeric::TargetUse;
 pub(crate) use ops::{ImmutableAssign, LValue, compound_binary, unwrap_paren};
 pub(crate) mod super_ops;
 
-const CHAIN_LOOP_THRESHOLD: usize = 32;
+pub(crate) const CHAIN_LOOP_THRESHOLD: usize = 32;
 
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {

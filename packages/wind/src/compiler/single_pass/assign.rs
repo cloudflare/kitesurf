@@ -123,6 +123,26 @@ impl SinglePass<'_> {
         Ok(())
     }
 
+    /// Returns a register that keeps a part of an assignment target until the write. Only the
+    /// value of a variable can change until then; `this` and temporaries stay as they are.
+    fn stable_reg(&mut self, reg: u8, span: Span) -> R<u8> {
+        match reg {
+            0 => Ok(reg),
+            _ => self.own_reg(reg, span),
+        }
+    }
+
+    /// The same for a key that is read and written. Reading converts it to a property key in its
+    /// register, which must not be that of a variable or of `this`.
+    fn own_reg(&mut self, reg: u8, span: Span) -> R<u8> {
+        if self.is_temp(reg) {
+            return Ok(reg);
+        }
+        let tmp = self.alloc_temp()?;
+        self.emit_mov(tmp, reg, span);
+        Ok(tmp)
+    }
+
     fn check_global_store(&self, target: &Ev) -> R<()> {
         if let Ev::Global(atom) = target
             && let Some(binding) = self.find_in_func(0, *atom)
@@ -191,12 +211,10 @@ impl SinglePass<'_> {
                 atom,
                 span: pspan,
             } => {
-                let stable = if pure || obj == 0 {
+                let stable = if pure {
                     obj
                 } else {
-                    let tmp = self.alloc_temp()?;
-                    self.emit_mov(tmp, obj, pspan);
-                    tmp
+                    self.stable_reg(obj, pspan)?
                 };
                 let value = self.parse_assignment()?;
                 let (res, out) = self.materialize_store_value(value, span)?;
@@ -208,19 +226,10 @@ impl SinglePass<'_> {
                 key,
                 span: espan,
             } => {
-                let stable_obj = if pure || obj == 0 {
-                    obj
+                let (stable_obj, stable_key) = if pure {
+                    (obj, key)
                 } else {
-                    let o = self.alloc_temp()?;
-                    self.emit_mov(o, obj, espan);
-                    o
-                };
-                let stable_key = if pure {
-                    key
-                } else {
-                    let k = self.alloc_temp()?;
-                    self.emit_mov(k, key, espan);
-                    k
+                    (self.stable_reg(obj, espan)?, self.stable_reg(key, espan)?)
                 };
                 let value = self.parse_assignment()?;
                 let (res, out) = self.materialize_store_value(value, span)?;
@@ -278,8 +287,7 @@ impl SinglePass<'_> {
                 atom,
                 span: pspan,
             } => {
-                let stable = self.alloc_temp()?;
-                self.emit_mov(stable, obj, pspan);
+                let stable = self.stable_reg(obj, pspan)?;
                 let old = self.alloc_temp()?;
                 self.load_prop(old, stable, slot, atom, pspan)?;
                 let rhs = self.parse_assignment()?;
@@ -294,10 +302,8 @@ impl SinglePass<'_> {
                 key,
                 span: espan,
             } => {
-                let stable_obj = self.alloc_temp()?;
-                self.emit_mov(stable_obj, obj, espan);
-                let stable_key = self.alloc_temp()?;
-                self.emit_mov(stable_key, key, espan);
+                let stable_obj = self.stable_reg(obj, espan)?;
+                let stable_key = self.own_reg(key, espan)?;
                 let old = self.alloc_temp()?;
                 self.emit_abc(Opcode::GetElemRef, old, stable_obj, stable_key, espan);
                 let rhs = self.parse_assignment()?;
@@ -375,8 +381,7 @@ impl SinglePass<'_> {
                 atom,
                 span: pspan,
             } => {
-                let stable = self.alloc_temp()?;
-                self.emit_mov(stable, obj, pspan);
+                let stable = self.stable_reg(obj, pspan)?;
                 let old = self.alloc_temp()?;
                 self.load_prop(old, stable, slot, atom, pspan)?;
                 let new = self.alloc_temp()?;
@@ -393,10 +398,8 @@ impl SinglePass<'_> {
                 key,
                 span: espan,
             } => {
-                let stable_obj = self.alloc_temp()?;
-                self.emit_mov(stable_obj, obj, espan);
-                let stable_key = self.alloc_temp()?;
-                self.emit_mov(stable_key, key, espan);
+                let stable_obj = self.stable_reg(obj, espan)?;
+                let stable_key = self.own_reg(key, espan)?;
                 let old = self.alloc_temp()?;
                 self.emit_abc(Opcode::GetElemRef, old, stable_obj, stable_key, espan);
                 let new = self.alloc_temp()?;

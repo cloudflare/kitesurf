@@ -28,6 +28,7 @@ pub(crate) trait Visit {
     fn catch_param(&mut self, _: &AstArena, _: PatId) {}
     fn with_statement(&mut self) {}
     fn closure(&mut self) {}
+    fn closure_end(&mut self) {}
     fn enter_loop(&mut self) {}
     fn leave_loop(&mut self) {}
 }
@@ -375,6 +376,7 @@ impl<V: Visit> BodyScanner<'_, V> {
     fn function(&mut self, id: FnId) {
         self.tracker.closure();
         self.function_parts(id);
+        self.tracker.closure_end();
     }
 
     fn function_parts(&mut self, id: FnId) {
@@ -411,6 +413,7 @@ impl<V: Visit> BodyScanner<'_, V> {
                 }
             }
         }
+        self.tracker.closure_end();
     }
 
     fn template(&mut self, range: Range) {
@@ -550,6 +553,26 @@ pub(crate) fn visit_expr<V: Visit>(
         eval_atom,
     };
     scanner.expr(expr);
+    scanner.tracker
+}
+
+/// Shows `visitor` the statements of a list that start in front of `end`.
+pub(crate) fn visit_stmts<V: Visit>(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    end: u32,
+    eval_atom: Atom,
+    visitor: V,
+) -> V {
+    let mut scanner = BodyScanner {
+        arena,
+        tracker: visitor,
+        max_pos: end,
+        eval_atom,
+    };
+    for &stmt in stmts {
+        scanner.stmt(stmt);
+    }
     scanner.tracker
 }
 

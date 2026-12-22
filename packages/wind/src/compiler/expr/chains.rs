@@ -71,7 +71,7 @@ impl<'a> Compiler<'a> {
         count
     }
 
-    pub(super) fn logical_chain_length(&self, root: ExprId) -> usize {
+    pub(crate) fn logical_chain_length(&self, root: ExprId) -> usize {
         let mut count = 0;
         let mut cur = root;
         while count <= CHAIN_LOOP_THRESHOLD {

@@ -114,9 +114,14 @@ impl<'a> Compiler<'a> {
                 break;
             }
             let mark = self.temp_mark();
-            let val = self.alloc_temp(span)?;
-            self.emit_iter_step(&iter, val, span)?;
-            if !item.is_none() {
+            if let Some((reg, name, init)) = self.item_register(item)? {
+                self.emit_iter_step(&iter, reg, span)?;
+                if !init.is_none() {
+                    self.emit_default_if_undefined(init, reg, Some(name), span)?;
+                }
+            } else {
+                let val = self.alloc_temp(span)?;
+                self.emit_iter_step(&iter, val, span)?;
                 self.bind_pattern_from_reg(item, val, span)?;
             }
             self.free_temps(mark);
@@ -335,6 +340,48 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Reads a property into the variable `name`, or its default if it is undefined.
+    fn bind_property(
+        &mut self,
+        (name, init): (Atom, ExprId),
+        (object, key): (u8, ExcludedKey),
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let direct = self.declared_register(name, !init.is_none())?;
+        let out = match direct {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
+        self.get_keyed_value(out, object, key, span)?;
+        if !init.is_none() {
+            self.emit_default_if_undefined(init, out, Some(name), span)?;
+        }
+        if direct.is_none() {
+            self.store_name(name, out, span)?;
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Returns the register for the next value of an iterator if `item` is a variable, with the
+    /// default of that variable. Its register is written before there is a value.
+    fn item_register(&mut self, item: PatId) -> Result<Option<(u8, Atom, ExprId)>, JsError> {
+        let arena = self.arena;
+        if item.is_none() {
+            return Ok(None);
+        }
+        let (pat, init) = match arena.pat(item).kind {
+            PatKind::Default { pat, init } => (pat, init),
+            _ => (item, ExprId::NONE),
+        };
+        let PatKind::Ident(name) = arena.pat(pat).kind else {
+            return Ok(None);
+        };
+        let reg = self.declared_register(name, true)?;
+        Ok(reg.map(|reg| (reg, name, init)))
+    }
+
     fn bind_object_pattern(
         &mut self,
         props: Range,
@@ -354,6 +401,13 @@ impl<'a> Compiler<'a> {
                         let (key, value) = (*key, *value);
                         let key = self.resolve_prop_key(key, span)?;
                         excluded.push(key);
+                        let (pat, init) = match arena.pat(value).kind {
+                            PatKind::Default { pat, init } => (pat, init),
+                            _ => (value, ExprId::NONE),
+                        };
+                        if let PatKind::Ident(name) = arena.pat(pat).kind {
+                            return self.bind_property((name, init), (value_reg, key), span);
+                        }
                         let mark = self.temp_mark();
                         let out = self.alloc_temp(span)?;
                         self.get_keyed_value(out, value_reg, key, span)?;
@@ -361,17 +415,9 @@ impl<'a> Compiler<'a> {
                         self.free_temps(mark);
                     }
                     PatProp::Shorthand { name, init } => {
-                        let (name, init) = (*name, *init);
-                        let key = ExcludedKey::Atom(name);
+                        let key = ExcludedKey::Atom(*name);
                         excluded.push(key);
-                        let mark = self.temp_mark();
-                        let out = self.alloc_temp(span)?;
-                        self.get_keyed_value(out, value_reg, key, span)?;
-                        if !init.is_none() {
-                            self.emit_default_if_undefined(init, out, Some(name), span)?;
-                        }
-                        self.store_name(name, out, span)?;
-                        self.free_temps(mark);
+                        self.bind_property((*name, *init), (value_reg, key), span)?;
                     }
                     PatProp::Rest(rest) => {
                         let rest = *rest;
