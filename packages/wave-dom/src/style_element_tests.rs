@@ -254,11 +254,97 @@ fn readers_outside_a_style_resolution_see_a_pending_sheet() {
     assert!(doc.owns_stylesheet(style));
     assert!(doc.has_author_stylesheets());
 
+    assert_eq!(doc.collect_font_face_rules().len(), 1);
+
     let _ = doc.take_damage();
     let target = by_id(&doc, "a");
     set(&mut doc, target, "title", "text");
     assert!(doc.damage().contains(Damage::COUNTERS));
-    assert_eq!(doc.collect_font_face_rules().len(), 1);
+}
+
+/// Whether a write to the `<style>` only restyles the elements that its rules match. Everything
+/// else asks for new boxes through the epoch, whatever the elements look like.
+fn is_local(doc: &mut Document, text: NodeId, css: &str) -> bool {
+    let epoch = doc.style_epoch();
+    assert!(doc.set_text(text, css));
+    doc.resolve_styles();
+    doc.style_epoch() == epoch
+}
+
+#[test]
+fn only_rules_whose_elements_are_known_are_local() {
+    let local = [
+        "#a { color: red }",
+        "#a, .x > p + p::before { color: red; & b { color: red } }",
+        "p:has(b) { color: red }",
+        "* { color: red }",
+        "li::marker { color: red }",
+        "@media screen { #a { color: red } }",
+        "@supports (color: red) { #a { color: red } }",
+        "@layer one { #a { color: red } }",
+        "@layer one, two;",
+        "@keyframes unused { to { color: red } }",
+        "#a { color: red } } #b { color: red }",
+    ];
+    let page_wide = [
+        "@font-face { font-family: f; src: url(f.woff2) }",
+        "@counter-style c { system: cyclic; symbols: x }",
+        "@property --p { syntax: '<length>'; inherits: false; initial-value: 1px }",
+        "@container (min-width: 1px) { #a { color: red } }",
+        "@media screen { @container (min-width: 1px) { #a { color: red } } }",
+        "p::first-line { color: red }",
+        "p::first-letter { color: red }",
+        "::selection { color: red }",
+        "#a { counter-increment: n }",
+        "@media screen { #a { counter-reset: n } }",
+    ];
+    for (rules, expected) in [(&local[..], true), (&page_wide[..], false)] {
+        for rule in rules {
+            let (mut doc, _, text) = page();
+            let changed = format!("i {{}} {rule}");
+            assert_eq!(is_local(&mut doc, text, &changed), expected, "added {rule}");
+            assert_eq!(is_local(&mut doc, text, "i {}"), expected, "removed {rule}");
+        }
+    }
+}
+
+#[test]
+fn keyframes_that_an_element_names_restyle_the_page() {
+    let (mut doc, _, text) = page();
+    let animated = "#a { animation: move 9s }";
+    assert!(is_local(&mut doc, text, animated));
+    assert!(!doc.has_active_animations());
+    let keyframes = format!("{animated} @keyframes move {{ to {{ width: 9px }} }}");
+    assert!(!is_local(&mut doc, text, &keyframes));
+    assert!(doc.has_active_animations());
+}
+
+#[test]
+fn a_changed_text_keeps_the_order_and_the_context_of_its_rules() {
+    let red = "p { color: rgb(1, 1, 1) }";
+    let blue = "p { color: rgb(2, 2, 2) }";
+    let cases = [
+        (format!("{red} {blue}"), rgb(2, 2, 2)),
+        (format!("{blue} {red}"), rgb(1, 1, 1)),
+        (format!("{red} {blue} {red}"), rgb(1, 1, 1)),
+        (format!("{blue} /* {red} */"), rgb(2, 2, 2)),
+        (format!("{red} !! {{}} {blue} p {{ color: "), rgb(2, 2, 2)),
+        (format!("<!-- {red} --> !! {blue}"), rgb(1, 1, 1)),
+        (format!("{blue} @nothing; {red}"), rgb(1, 1, 1)),
+        (
+            format!("@namespace url(urn:other); {blue} *|p {{ color: rgb(3, 3, 3) }}"),
+            rgb(3, 3, 3),
+        ),
+        (
+            format!("{red} @namespace url(urn:other); {blue}"),
+            rgb(2, 2, 2),
+        ),
+    ];
+    let (mut doc, _, text) = page();
+    for (css, expected) in &cases {
+        assert!(doc.set_text(text, css));
+        assert_eq!(color(&mut doc, "a"), *expected, "{css}");
+    }
 }
 
 #[test]
@@ -279,6 +365,82 @@ fn at_rules_written_in_pieces_apply() {
     assert!(doc.has_active_animations());
     let name = Atom::from("ks");
     assert!(doc.with_counter_style_rule(&name, |_| ()).is_some());
+}
+
+#[test]
+fn the_selector_flags_follow_the_rules_of_a_changed_sheet() {
+    let (mut doc, _, text) = page();
+    for (css, has_relative, has_sibling) in [
+        ("i {} b + b {}", false, true),
+        ("i {} b + b {} p:has(b) {}", true, true),
+        ("i {} p:has(b) {}", true, false),
+        ("i {} b { & ~ & {} } p:has(b) {}", true, true),
+        ("i {} b { & ~ & {} }", false, true),
+        ("i {} @media print { b { &:has(p) {} } }", true, false),
+        ("i {} b { width: calc(1px + 1px) }", false, false),
+    ] {
+        assert!(doc.set_text(text, css));
+        doc.resolve_styles();
+        let flags = (doc.has_has_selector(), doc.has_sibling_selector());
+        assert_eq!(flags, (has_relative, has_sibling), "{css}");
+    }
+}
+
+#[test]
+fn a_rule_and_the_class_it_matches_can_change_in_one_step() {
+    for (rule, target) in [
+        (".on { color: rgb(1, 1, 1) }", "a"),
+        (".on + p { color: rgb(1, 1, 1) }", "b"),
+        ("body:has(.on) p { color: rgb(1, 1, 1) }", "b"),
+    ] {
+        let (mut doc, _, text) = page();
+        let initial = color(&mut doc, target);
+        let a = by_id(&doc, "a");
+        let with_rule = format!("i {{}} {rule}");
+        for class_first in [true, false] {
+            for (class, css, expected) in [
+                ("on", with_rule.as_str(), rgb(1, 1, 1)),
+                ("", "i {}", initial),
+            ] {
+                if class_first {
+                    set(&mut doc, a, "class", class);
+                }
+                assert!(doc.set_text(text, css));
+                if !class_first {
+                    set(&mut doc, a, "class", class);
+                }
+                let case = format!("{css} with class '{class}', class first: {class_first}");
+                assert_eq!(color(&mut doc, target), expected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_animation_in_a_shadow_tree_goes_on_after_a_rule_change() {
+    let mut doc = Document::from_html(
+        "<!doctype html><style id=s>@keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
+         </style><body><div id=host></div></body>",
+    );
+    let text = doc.last_child(by_id(&doc, "s")).expect("style text");
+    let host = by_id(&doc, "host");
+    let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+    let outer = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+    let inner = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
+    set(&mut doc, inner, "style", "animation: fade 10s linear");
+    assert!(doc.append_child(outer, inner));
+    assert!(doc.append_child(shadow.expect("shadow root"), outer));
+    let opacity = |doc: &mut Document, now: f64| {
+        doc.resolve_styles_at(now);
+        let style = doc.computed_style(inner).expect("computed style");
+        (style.get_effects().opacity * 10.0).round()
+    };
+    assert_eq!(opacity(&mut doc, 0.0), 0.0);
+    assert_eq!(opacity(&mut doc, 1.0), 1.0);
+    append(&mut doc, text, "#host { color: red }");
+    for (now, expected) in [(2.0, 2.0), (3.0, 3.0), (4.0, 4.0)] {
+        assert_eq!(opacity(&mut doc, now), expected, "at {now} seconds");
+    }
 }
 
 #[test]

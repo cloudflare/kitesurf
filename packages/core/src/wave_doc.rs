@@ -536,6 +536,13 @@ impl WaveDoc {
 
     fn flush_style_invalidations(&mut self) {
         let _ = self.dom.resolve_styles_at(self.last_resolve_now);
+        self.dom.mark_preserve_damage();
+        // The next resolution replaces this list, and nothing else names the markers that changed
+        // here. New boxes and a full paint need no names.
+        if !self.dom.restyled_markers().is_empty() {
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.

@@ -2157,13 +2157,16 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             doc.stylist.flush(&guards)
         };
         let style_snapshots = doc.take_style_snapshots();
-        if !invalidations.is_empty() {
+        let has_restyled_rules = !invalidations.is_empty() && {
             let doc_ref: &Document = doc;
             let _doc_guard = DocGuard::set(doc_ref);
-            let root = handle(root_id);
-            if invalidations.process_style(root, style_snapshots.as_deref()) {
-                should_traverse = true;
-            }
+            invalidations.process_style(handle(root_id), style_snapshots.as_deref())
+        };
+        if has_restyled_rules {
+            should_traverse = true;
+            // Stylo marks the way from the root element down, and `clear_style_dirty` starts at the
+            // document. A mark that stays would keep a later change from being noticed.
+            doc.set_node_flags(doc.root(), NODE_STYLE_DESCENDANT_DIRTY);
         }
         if let Some(snapshots) = style_snapshots.as_deref() {
             doc.invalidate_relative_selectors(snapshots);
@@ -4158,9 +4161,9 @@ mod tests {
             *computed_style(&doc, p).expect("p").get_color(),
             AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
         );
-        let epoch = doc.style_epoch();
+        let epoch = doc.style_text_epoch();
         assert!(doc.set_text(text, "p { color: rgb(0, 0, 255); }"));
-        assert!(doc.style_epoch() > epoch);
+        assert!(doc.style_text_epoch() > epoch);
         doc.resolve_styles();
         assert_eq!(
             *computed_style(&doc, p).expect("p").get_color(),

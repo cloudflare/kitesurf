@@ -1,0 +1,421 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Finds the rules that a new text of a `<style>` adds or removes. Scripts insert a rule whenever
+//! a component first appears, and restyling the whole page for each costs a first layout.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
+use rustc_hash::FxHashSet;
+use selectors::parser::Selector;
+use servo_arc::Arc as ServoArc;
+use style::invalidation::stylesheets::RuleChangeKind;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId};
+use style::selector_parser::{PseudoElement, SelectorImpl};
+use style::shared_lock::{Locked, SharedRwLockReadGuard};
+use style::stylesheets::{CssRule, DocumentStyleSheet, StylesheetContents};
+use style::Atom;
+
+use crate::selector_features::SelectorFeatures;
+use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
+
+/// What tells the rules of a `<style>` apart when its text changes: a hash of the text of each
+/// rule, in their order. Keeping the text itself would double what a sheet needs.
+pub(crate) struct RuleTexts {
+    hashes: Vec<u64>,
+    may_count: bool,
+}
+
+impl RuleTexts {
+    /// Returns `None` when the rules do not line up with the text, as when a compat rule was added
+    /// to them. Every change of such a sheet is then a new sheet.
+    pub(crate) fn of(
+        css: &str,
+        contents: &StylesheetContents,
+        guard: &SharedRwLockReadGuard,
+    ) -> Option<Self> {
+        let texts = split_rules(css);
+        let made = rules_by_text(&texts, contents.rules(guard), guard)?;
+        let valid = texts.iter().zip(&made).filter(|(_, rule)| rule.is_some());
+        Some(Self {
+            hashes: valid.map(|(text, _)| text.hash()).collect(),
+            may_count: mentions_counters(css),
+        })
+    }
+}
+
+/// The rules that a changed `<style>` has now, and those of them that came and went. Rules with
+/// the same text in the same order are the same objects as before.
+pub(crate) struct RuleChange {
+    index: usize,
+    texts: RuleTexts,
+    rules: Vec<CssRule>,
+    added: Vec<CssRule>,
+    removed: Vec<CssRule>,
+    new_css: String,
+    added_features: SelectorFeatures,
+}
+
+struct RuleText<'a> {
+    css: &'a str,
+    location: SourceLocation,
+}
+
+impl RuleText<'_> {
+    /// `FxHasher` has only 32 bits on wasm. Two rules of a large sheet would share a hash often
+    /// enough for some page to keep the wrong one.
+    fn hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.css.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// Split a sheet where Stylo's parser does, including the rules that Stylo then rejects. The
+/// locations let `rules_by_text` check that both agree.
+fn split_rules(css: &str) -> Vec<RuleText<'_>> {
+    let mut input = Parser::new(css);
+    let mut texts = Vec::new();
+    loop {
+        input.skip_whitespace();
+        let start = input.state();
+        let end = match input.next() {
+            Ok(Token::CDO | Token::CDC) => continue,
+            Ok(Token::AtKeyword(_)) => Delimiter::Semicolon | Delimiter::CurlyBracketBlock,
+            Ok(_) => Delimiter::CurlyBracketBlock,
+            Err(_) => return texts,
+        };
+        input.reset(&start);
+        let _: Result<(), ParseError<()>> = input.parse_until_after(end, |_| Ok(()));
+        texts.push(RuleText {
+            css: input.slice_from(start.position()),
+            location: start.source_location(),
+        });
+    }
+}
+
+/// The rule that Stylo made of each text, `None` for a text it rejected. The result is `None` if
+/// a rule is left over, because then nothing says which text any rule came from.
+fn rules_by_text(
+    texts: &[RuleText<'_>],
+    rules: &[CssRule],
+    guard: &SharedRwLockReadGuard,
+) -> Option<Vec<Option<CssRule>>> {
+    let mut rest = rules.iter().peekable();
+    let made = texts
+        .iter()
+        .map(|text| {
+            let own = rest.next_if(|rule| location(rule, guard) == Some(text.location));
+            own.cloned()
+        })
+        .collect();
+    rest.peek().is_none().then_some(made)
+}
+
+fn location(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Option<SourceLocation> {
+    Some(match rule {
+        CssRule::Style(rule) => rule.read_with(guard).source_location,
+        CssRule::Keyframes(rule) => rule.read_with(guard).source_location,
+        CssRule::FontFace(rule) => rule.read_with(guard).source_location,
+        CssRule::CounterStyle(rule) => rule.read_with(guard).source_location,
+        CssRule::Page(rule) => rule.read_with(guard).source_location,
+        CssRule::Media(rule) => rule.source_location,
+        CssRule::Supports(rule) => rule.source_location,
+        CssRule::Container(rule) => rule.source_location,
+        CssRule::LayerBlock(rule) => rule.source_location,
+        CssRule::LayerStatement(rule) => rule.source_location,
+        _ => return None,
+    })
+}
+
+/// For each new text the old rule with that text, as long as both keep their order. A rule that
+/// moved counts as removed and added, since its place in the cascade changed.
+fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
+    let known: FxHashSet<u64> = old.iter().copied().collect();
+    let mut next = 0;
+    let mut kept = Vec::with_capacity(new.len());
+    for hash in new {
+        let rest = if known.contains(hash) {
+            &old[next..]
+        } else {
+            &[]
+        };
+        let found = rest.iter().position(|other| other == hash);
+        let found = found.map(|offset| next + offset);
+        next = found.map_or(next, |found| found + 1);
+        kept.push(found);
+    }
+    kept
+}
+
+fn mentions_counters(css: &str) -> bool {
+    css.as_bytes()
+        .windows(8)
+        .any(|window| window.eq_ignore_ascii_case(b"counter-"))
+}
+
+/// Layout reads counter properties from the text of the page's `<style>` elements, where a rule
+/// counts even if another one overrides it. No computed style shows that such a rule changed.
+fn sets_counters(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
+    let block = match rule {
+        CssRule::Style(rule) => Some(&rule.read_with(guard).block),
+        CssRule::NestedDeclarations(rule) => Some(&rule.read_with(guard).block),
+        _ => None,
+    };
+    let counts = |block: &ServoArc<Locked<PropertyDeclarationBlock>>| {
+        [
+            LonghandId::CounterReset,
+            LonghandId::CounterIncrement,
+            LonghandId::CounterSet,
+        ]
+        .into_iter()
+        .any(|id| {
+            let id = PropertyDeclarationId::Longhand(id);
+            block.read_with(guard).contains(id)
+        })
+    };
+    let children = rule.children(guard);
+    block.is_some_and(counts) || children.iter().any(|child| sets_counters(child, guard))
+}
+
+/// Whether Stylo finds every element that `rule` can affect. It has no answer for the other kinds
+/// of rules, or one that leaves out what they do to layout.
+fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
+    let is_known = match rule {
+        CssRule::Style(rule) => {
+            let selectors = &rule.read_with(guard).selectors;
+            selectors.slice().iter().all(has_tracked_pseudo)
+        }
+        CssRule::Media(_)
+        | CssRule::Supports(_)
+        | CssRule::LayerBlock(_)
+        | CssRule::LayerStatement(_)
+        | CssRule::NestedDeclarations(_) => true,
+        _ => false,
+    };
+    let children = rule.children(guard);
+    is_known && children.iter().all(|child| is_judged(child, guard))
+}
+
+/// A restyle compares these pseudo-elements. Boxes and paint look the others up when they need
+/// them, or ask once per page whether any rule names them, so a restyle does not reach them.
+fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
+    match selector.pseudo_elements().as_slice() {
+        [] => true,
+        [pseudo] => matches!(
+            pseudo,
+            PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+        ),
+        _ => false,
+    }
+}
+
+impl Document {
+    /// How the text `css` changes the rules of the sheet that `node` has. `None` asks for a new
+    /// sheet: there is none yet, or its rules would not be read today as they were then.
+    pub(crate) fn rule_change(
+        &self,
+        node: NodeId,
+        media: Option<&str>,
+        css: &str,
+    ) -> Option<RuleChange> {
+        let mut entries = self.author_stylesheets.iter();
+        let index = entries.position(|entry| entry.owner == Some(node))?;
+        let entry = &self.author_stylesheets[index];
+        let old = entry.rule_texts.as_ref()?;
+        let guard = self.shared_lock.read();
+        let contents = entry.sheet.contents.read_with(&guard);
+        let is_current = !entry.disabled && entry.media.as_deref() == media;
+        if !is_current || !self.parses_like(contents) {
+            return None;
+        }
+        let texts = split_rules(css);
+        let hashes: Vec<u64> = texts.iter().map(RuleText::hash).collect();
+        let kept = align(&old.hashes, &hashes);
+        let unknown = texts.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
+        let unknown: Vec<&str> = unknown.map(|(text, _)| text.css).collect();
+        let new_css = unknown.join("\n");
+        let (made, added_features) = self.parse_rules(&new_css, unknown.len(), &guard)?;
+
+        let old_rules = contents.rules(&guard);
+        let added = made.iter().flatten().cloned().collect();
+        let removed = removed_rules(old_rules, &kept);
+        let mut made = made.into_iter();
+        let rules = kept.iter().map(|kept| match kept {
+            Some(at) => Some(old_rules[*at].clone()),
+            None => made.next().flatten(),
+        });
+        let valid = hashes.into_iter().zip(rules);
+        let (hashes, rules) = valid.filter_map(|(hash, rule)| Some((hash, rule?))).unzip();
+        Some(RuleChange {
+            index,
+            texts: RuleTexts {
+                hashes,
+                may_count: old.may_count || mentions_counters(&new_css),
+            },
+            rules,
+            added,
+            removed,
+            new_css,
+            added_features,
+        })
+    }
+
+    /// The rule that Stylo makes of each of the `count` rules in `css`, `None` for a rejected one,
+    /// and what their selectors need. A namespace would change how the rest of the sheet is read.
+    fn parse_rules(
+        &self,
+        css: &str,
+        count: usize,
+        guard: &SharedRwLockReadGuard,
+    ) -> Option<(Vec<Option<CssRule>>, SelectorFeatures)> {
+        let sheet = self.build_stylesheet(css, None, None);
+        let contents = sheet.contents.read_with(guard);
+        let made = rules_by_text(&split_rules(css), contents.rules(guard), guard)?;
+        let is_usable = made.len() == count && self.parses_like(contents);
+        is_usable.then(|| (made, self.selector_features(&sheet)))
+    }
+
+    fn parses_like(&self, contents: &StylesheetContents) -> bool {
+        let namespaces = &contents.namespaces;
+        contents.url_data == self.url_extra_data
+            && contents.quirks_mode == self.quirks_mode
+            && namespaces.default.is_none()
+            && namespaces.prefixes.is_empty()
+    }
+
+    /// Give a sheet its new rules and tell Stylo which ones changed. Nothing happens to the styles
+    /// of elements that match kept rules, as those are the same objects.
+    pub(crate) fn apply_rule_change(&mut self, change: RuleChange) {
+        let is_local = self.is_local_change(&change);
+        self.note_stylesheet_attr_references(&change.new_css);
+        let has_changed = !change.added.is_empty() || !change.removed.is_empty();
+        let entry = &mut self.author_stylesheets[change.index];
+        entry.rule_texts = Some(change.texts);
+        let sheet = DocumentStyleSheet(entry.sheet.clone());
+        if !has_changed {
+            return;
+        }
+        let guard = self.shared_lock.read();
+        let rules = sheet.0.contents.read_with(&guard).rules.clone();
+        drop(guard);
+        let mut guard = self.shared_lock.write();
+        rules.write_with(&mut guard).0 = change.rules;
+        drop(guard);
+        self.update_selector_features(change.index, change.added_features, &change.removed);
+        self.report_changed_rules(&sheet, &change.added, &change.removed, is_local);
+        self.restyle_for_rules(is_local);
+    }
+
+    /// Added rules can only turn the flags of a sheet on, and need no look at the other rules. A
+    /// removed rule may have been the only one that needed a flag.
+    fn update_selector_features(
+        &mut self,
+        index: usize,
+        added: SelectorFeatures,
+        removed: &[CssRule],
+    ) {
+        let entry = &self.author_stylesheets[index];
+        let features = if removed.is_empty() {
+            SelectorFeatures {
+                has_relative: entry.has_has_selector || added.has_relative,
+                has_sibling: entry.has_sibling_selector || added.has_sibling,
+            }
+        } else {
+            self.selector_features(&entry.sheet)
+        };
+        let entry = &mut self.author_stylesheets[index];
+        entry.has_has_selector = features.has_relative;
+        entry.has_sibling_selector = features.has_sibling;
+        self.recompute_selector_features();
+    }
+
+    /// Stylo restyles the whole page for any `@keyframes`. Those of a local change animate nothing
+    /// yet, so another rule can stand in for them: any one makes Stylo read the sheet again.
+    fn report_changed_rules(
+        &mut self,
+        sheet: &DocumentStyleSheet,
+        added: &[CssRule],
+        removed: &[CssRule],
+        is_local: bool,
+    ) {
+        let is_keyframes = |rule: &CssRule| matches!(rule, CssRule::Keyframes(_));
+        let mut all = added.iter().chain(removed);
+        let skips_keyframes = is_local && all.any(|rule| !is_keyframes(rule));
+        let guard = self.shared_lock.read();
+        for (rules, kind) in [
+            (removed, RuleChangeKind::Removal),
+            (added, RuleChangeKind::Insertion),
+        ] {
+            for rule in rules {
+                if skips_keyframes && is_keyframes(rule) {
+                    continue;
+                }
+                self.stylist.rule_changed(sheet, rule, &guard, kind, &[]);
+            }
+        }
+    }
+
+    fn is_local_change(&self, change: &RuleChange) -> bool {
+        let guard = self.shared_lock.read();
+        let rules = change.added.iter().chain(&change.removed);
+        self.are_local(rules, change.texts.may_count, &guard)
+    }
+
+    /// Whether all that a sheet does when it comes or goes is to restyle the elements that Stylo
+    /// finds for its rules.
+    pub(crate) fn is_local_sheet(&self, entry: &AuthorSheetEntry) -> bool {
+        let guard = self.shared_lock.read();
+        let rules = entry.sheet.contents.read_with(&guard).rules(&guard);
+        let texts = entry.rule_texts.as_ref();
+        texts.is_some_and(|texts| self.are_local(rules.iter(), texts.may_count, &guard))
+    }
+
+    /// Whether these rules change nothing but the styles of elements that Stylo finds for them.
+    /// Layout then learns all it needs from those styles, as after a change of a class.
+    fn are_local<'r>(
+        &self,
+        rules: impl Iterator<Item = &'r CssRule>,
+        may_count: bool,
+        guard: &SharedRwLockReadGuard,
+    ) -> bool {
+        if self.full_restyle_needed {
+            return false;
+        }
+        let mut keyframes = FxHashSet::default();
+        for rule in rules {
+            if let CssRule::Keyframes(rule) = rule {
+                keyframes.insert(rule.read_with(guard).name.as_atom().clone());
+            } else if !is_judged(rule, guard) || (may_count && sets_counters(rule, guard)) {
+                return false;
+            }
+        }
+        keyframes.is_empty() || !self.is_any_animated_by(&keyframes)
+    }
+
+    /// Whether an element names one of these keyframes. It keeps its style when they change, so
+    /// nothing but a restyle of all elements starts or stops the animation.
+    fn is_any_animated_by(&self, keyframes: &FxHashSet<Atom>) -> bool {
+        let names_them = |style: &ServoArc<ComputedValues>| {
+            let mut names = style.get_ui().animation_name_iter();
+            names.any(|name| name.as_atom().is_some_and(|name| keyframes.contains(name)))
+        };
+        let mut elements = self.iter_nodes().filter_map(|(id, _)| self.element(id));
+        elements.any(|element| {
+            let data = element.stylo_data.borrow();
+            let pseudos = BOX_PSEUDOS
+                .iter()
+                .filter_map(|pseudo| data.styles.pseudos.get(pseudo));
+            let mut styles = data.styles.get_primary().into_iter().chain(pseudos);
+            styles.any(names_them)
+        })
+    }
+}
+
+fn removed_rules(old: &[CssRule], kept: &[Option<usize>]) -> Vec<CssRule> {
+    let kept: FxHashSet<usize> = kept.iter().flatten().copied().collect();
+    let removed = old.iter().enumerate().filter(|(at, _)| !kept.contains(at));
+    removed.map(|(_, rule)| rule.clone()).collect()
+}
