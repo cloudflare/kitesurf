@@ -932,17 +932,31 @@ fn run_ext(
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            let leading = args.payload as usize;
             let argc = usize::from(frame.argc);
-            let mut values = Vec::new();
-            for index in leading..argc {
-                let value = vm
+            let values = if args.payload & (1 << 31) != 0 {
+                let leading = (args.payload & 0xFF) as usize;
+                let arguments_reg = ((args.payload >> 8) & 0xFF) as usize;
+                let arguments = vm
                     .regs
-                    .get(base + index + 1)
+                    .get(base + arguments_reg)
                     .copied()
                     .unwrap_or(Value::UNDEFINED);
-                values.push(value);
-            }
+                arguments.as_object().map_or_else(Vec::new, |arguments_id| {
+                    (leading..argc)
+                        .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
+                        .collect()
+                })
+            } else {
+                let leading = args.payload as usize;
+                (leading..argc)
+                    .map(|index| {
+                        vm.regs
+                            .get(base + index + 1)
+                            .copied()
+                            .unwrap_or(Value::UNDEFINED)
+                    })
+                    .collect()
+            };
             let value = iter::array_from_values(vm, &values);
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue

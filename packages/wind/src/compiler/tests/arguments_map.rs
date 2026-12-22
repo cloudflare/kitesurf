@@ -496,6 +496,32 @@ fn mapped_arguments_rows() {
 }
 
 #[test]
+fn rest_parameters_do_not_alias_arguments() {
+    check(&[
+        (
+            r#"function f(a,...rest){ arguments[0]=1; var seen=rest.join(","); arguments[1]=2; return [a,seen,rest.join(",")].join("|") } f(3,4,5)"#,
+            "3|4,5|4,5",
+        ),
+        (
+            r#"function f(a,...rest){ var x=1; return [a,x,rest.join(",")].join("|") } f(3,4,5,6)"#,
+            "3|1|4,5,6",
+        ),
+        (
+            r#"function f(...rest){ return rest.join(",") } f(3,4,5)"#,
+            "3,4,5",
+        ),
+        (
+            r#"function linked(a){ arguments[0]=9; return a } linked(1)"#,
+            "9",
+        ),
+        (
+            r#"function linked(a){ a=9; return arguments[0] } linked(1)"#,
+            "9",
+        ),
+    ]);
+}
+
+#[test]
 fn mapped_arguments_mark_their_cells_across_gc_zeal() {
     let source = r#"
         function hold(a) { return arguments; }

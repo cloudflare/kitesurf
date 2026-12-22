@@ -177,11 +177,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn emit_params_prologue(
         &mut self,
         plans: &[ParamPlan],
-        emit_rest: bool,
+        arguments_reg: Option<u8>,
         span: Span,
     ) -> Result<(), JsError> {
         self.ctx_mut().eval.in_params = true;
-        let result = self.emit_params_prologue_inner(plans, emit_rest, span);
+        let result = self.emit_params_prologue_inner(plans, arguments_reg, span);
         self.ctx_mut().eval.in_params = false;
         result
     }
@@ -189,7 +189,7 @@ impl<'a> Compiler<'a> {
     fn emit_params_prologue_inner(
         &mut self,
         plans: &[ParamPlan],
-        emit_rest: bool,
+        arguments_reg: Option<u8>,
         span: Span,
     ) -> Result<(), JsError> {
         let split = if Self::has_parameter_expressions(plans) {
@@ -208,13 +208,10 @@ impl<'a> Compiler<'a> {
                     self.emit_param_default(plan.pat, init, plan.slot, moved, span)?
                 }
                 ParamKind::Rest(leading) => {
-                    if emit_rest {
-                        self.emit_ext(
-                            ExtOp::RestParams,
-                            u16::from(plan.slot),
-                            leading as u32,
-                            span,
-                        );
+                    if let Some(arguments_reg) = arguments_reg {
+                        let payload =
+                            (1u32 << 31) | (u32::from(arguments_reg) << 8) | u32::from(leading);
+                        self.emit_ext(ExtOp::RestParams, u16::from(plan.slot), payload, span);
                     }
                     let inner = match self.arena.pat(plan.pat).kind {
                         PatKind::Rest(inner) => inner,

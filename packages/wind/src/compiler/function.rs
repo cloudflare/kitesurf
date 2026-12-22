@@ -678,8 +678,7 @@ impl<'a> Compiler<'a> {
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
-            let emit_rest = arguments_reg.is_some();
-            if !emit_rest {
+            if arguments_reg.is_none() {
                 for plan in &plans {
                     if let ParamKind::Rest(leading) = plan.kind {
                         self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
@@ -701,7 +700,7 @@ impl<'a> Compiler<'a> {
                 span,
             );
             self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, emit_rest, span)?;
+            self.emit_params_prologue(&plans, arguments_reg, span)?;
             let param_values = self.param_binding_regs();
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
             self.ctx_mut().func_scope = body_scope;
@@ -786,7 +785,7 @@ impl<'a> Compiler<'a> {
                 self.emit_reset_local(reg, wide, span)?;
             }
             self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, arguments_reg.is_some(), span)?;
+            self.emit_params_prologue(&plans, arguments_reg, span)?;
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {
