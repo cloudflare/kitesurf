@@ -293,7 +293,10 @@ fn controls_sit_on_the_baseline_of_their_text() {
         ("type=color style='height:60px'", 54.0),
         ("type=checkbox", 13.0),
         ("type=checkbox style='margin:10px;height:30px'", 30.0),
-        ("type=radio style='appearance:none;margin:5px;width:20px;height:20px'", 25.0),
+        (
+            "type=radio style='appearance:none;margin:5px;width:20px;height:20px'",
+            25.0,
+        ),
         ("type=range", 16.0),
     ] {
         let got = baseline_of(input);

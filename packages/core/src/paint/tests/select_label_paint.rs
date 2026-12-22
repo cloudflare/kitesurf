@@ -37,7 +37,11 @@ fn a_checkbox_without_its_native_look_has_no_mark() {
     };
     let empty = ks_render_html_to_png("<!DOCTYPE html>", "https://test.example/", 40, 40);
     for kind in ["checkbox", "radio"] {
-        assert_eq!(picture(kind, "none"), empty, "{kind} without its native look");
+        assert_eq!(
+            picture(kind, "none"),
+            empty,
+            "{kind} without its native look"
+        );
         assert_ne!(picture(kind, "auto"), empty, "{kind} with its native look");
     }
 }
