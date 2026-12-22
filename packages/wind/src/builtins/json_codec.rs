@@ -11,7 +11,7 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 #[path = "json_members.rs"]
 mod members;
-pub(crate) use members::needs_lookup;
+pub(crate) use members::{needs_lookup, read_plain_property};
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
@@ -636,6 +636,7 @@ struct Serializer<'a> {
     out: String,
     gap: &'a str,
     stack: Vec<ObjectId>,
+    layouts: members::Layouts,
 }
 impl Serializer<'_> {
     fn newline_indent(&mut self, depth: usize) {
@@ -757,7 +758,7 @@ impl Serializer<'_> {
         }
     }
 }
-fn is_callable(header: &ObjHeader) -> bool {
+pub(crate) fn is_callable(header: &ObjHeader) -> bool {
     header.flags & FLAG_CALLABLE != 0
         || matches!(
             header.kind,
@@ -891,6 +892,7 @@ pub fn json_stringify_value(
         out: String::new(),
         gap: space.unwrap_or(""),
         stack: Vec::new(),
+        layouts: members::Layouts::default(),
     };
     let ctx = Ctx { heap, atoms };
     let wrote = serializer.write_value(value, &ctx, 0)?;
