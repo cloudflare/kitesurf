@@ -136,7 +136,64 @@ fn valid_type_value(value: &str) -> bool {
         })
 }
 
-const TZ_CASE_EXCEPTIONS: &str = "America/Port-au-Prince CET EET EST HST MET MST WET Africa/Dar_es_Salaam America/Argentina/ComodRivadavia America/Knox_IN America/Port_of_Spain Antarctica/DumontDUrville Antarctica/McMurdo Australia/ACT Australia/LHI Australia/NSW Brazil/DeNoronha Chile/EasterIsland Europe/Isle_of_Man GB-Eire GMT+0 GMT-0 GMT0 Greenwich Kwajalein Mexico/BajaNorte Mexico/BajaSur NZ-CHAT Navajo PRC ROC ROK US/Alaska US/Aleutian US/Arizona US/Central US/East-Indiana US/Eastern US/Hawaii US/Indiana-Starke US/Michigan US/Mountain US/Pacific US/Samoa";
+const TIME_ZONE_NAMES: &[(&str, &str)] = &[
+    (
+        "",
+        "CET CST6CDT Cuba EET EST EST5EDT Egypt Eire Factory GB GB-Eire GMT GMT+0 GMT-0 GMT0 Greenwich HST Hongkong Iceland Iran Israel Jamaica Japan Kwajalein Libya MET MST MST7MDT NZ NZ-CHAT Navajo PRC PST8PDT Poland Portugal ROC ROK Singapore Turkey UCT UTC Universal W-SU WET Zulu",
+    ),
+    (
+        "Africa",
+        "Abidjan Accra Addis_Ababa Algiers Asmara Asmera Bamako Bangui Banjul Bissau Blantyre Brazzaville Bujumbura Cairo Casablanca Ceuta Conakry Dakar Dar_es_Salaam Djibouti Douala El_Aaiun Freetown Gaborone Harare Johannesburg Juba Kampala Khartoum Kigali Kinshasa Lagos Libreville Lome Luanda Lubumbashi Lusaka Malabo Maputo Maseru Mbabane Mogadishu Monrovia Nairobi Ndjamena Niamey Nouakchott Ouagadougou Porto-Novo Sao_Tome Timbuktu Tripoli Tunis Windhoek",
+    ),
+    (
+        "America",
+        "Adak Anchorage Anguilla Antigua Araguaina Argentina/Buenos_Aires Argentina/Catamarca Argentina/ComodRivadavia Argentina/Cordoba Argentina/Jujuy Argentina/La_Rioja Argentina/Mendoza Argentina/Rio_Gallegos Argentina/Salta Argentina/San_Juan Argentina/San_Luis Argentina/Tucuman Argentina/Ushuaia Aruba Asuncion Atikokan Atka Bahia Bahia_Banderas Barbados Belem Belize Blanc-Sablon Boa_Vista Bogota Boise Buenos_Aires Cambridge_Bay Campo_Grande Cancun Caracas Catamarca Cayenne Cayman Chicago Chihuahua Ciudad_Juarez Coral_Harbour Cordoba Costa_Rica Coyhaique Creston Cuiaba Curacao Danmarkshavn Dawson Dawson_Creek Denver Detroit Dominica Edmonton Eirunepe El_Salvador Ensenada Fort_Nelson Fort_Wayne Fortaleza Glace_Bay Godthab Goose_Bay Grand_Turk Grenada Guadeloupe Guatemala Guayaquil Guyana Halifax Havana Hermosillo Indiana/Indianapolis Indiana/Knox Indiana/Marengo Indiana/Petersburg Indiana/Tell_City Indiana/Vevay Indiana/Vincennes Indiana/Winamac Indianapolis Inuvik Iqaluit Jamaica Jujuy Juneau Kentucky/Louisville Kentucky/Monticello Knox_IN Kralendijk La_Paz Lima Los_Angeles Louisville Lower_Princes Maceio Managua Manaus Marigot Martinique Matamoros Mazatlan Mendoza Menominee Merida Metlakatla Mexico_City Miquelon Moncton Monterrey Montevideo Montreal Montserrat Nassau New_York Nipigon Nome Noronha North_Dakota/Beulah North_Dakota/Center North_Dakota/New_Salem Nuuk Ojinaga Panama Pangnirtung Paramaribo Phoenix Port-au-Prince Port_of_Spain Porto_Acre Porto_Velho Puerto_Rico Punta_Arenas Rainy_River Rankin_Inlet Recife Regina Resolute Rio_Branco Rosario Santa_Isabel Santarem Santiago Santo_Domingo Sao_Paulo Scoresbysund Shiprock Sitka St_Barthelemy St_Johns St_Kitts St_Lucia St_Thomas St_Vincent Swift_Current Tegucigalpa Thule Thunder_Bay Tijuana Toronto Tortola Vancouver Virgin Whitehorse Winnipeg Yakutat Yellowknife",
+    ),
+    (
+        "Antarctica",
+        "Casey Davis DumontDUrville Macquarie Mawson McMurdo Palmer Rothera South_Pole Syowa Troll Vostok",
+    ),
+    ("Arctic", "Longyearbyen"),
+    (
+        "Asia",
+        "Aden Almaty Amman Anadyr Aqtau Aqtobe Ashgabat Ashkhabad Atyrau Baghdad Bahrain Baku Bangkok Barnaul Beirut Bishkek Brunei Calcutta Chita Choibalsan Chongqing Chungking Colombo Dacca Damascus Dhaka Dili Dubai Dushanbe Famagusta Gaza Harbin Hebron Ho_Chi_Minh Hong_Kong Hovd Irkutsk Istanbul Jakarta Jayapura Jerusalem Kabul Kamchatka Karachi Kashgar Kathmandu Katmandu Khandyga Kolkata Krasnoyarsk Kuala_Lumpur Kuching Kuwait Macao Macau Magadan Makassar Manila Muscat Nicosia Novokuznetsk Novosibirsk Omsk Oral Phnom_Penh Pontianak Pyongyang Qatar Qostanay Qyzylorda Rangoon Riyadh Saigon Sakhalin Samarkand Seoul Shanghai Singapore Srednekolymsk Taipei Tashkent Tbilisi Tehran Tel_Aviv Thimbu Thimphu Tokyo Tomsk Ujung_Pandang Ulaanbaatar Ulan_Bator Urumqi Ust-Nera Vientiane Vladivostok Yakutsk Yangon Yekaterinburg Yerevan",
+    ),
+    (
+        "Atlantic",
+        "Azores Bermuda Canary Cape_Verde Faeroe Faroe Jan_Mayen Madeira Reykjavik South_Georgia St_Helena Stanley",
+    ),
+    (
+        "Australia",
+        "ACT Adelaide Brisbane Broken_Hill Canberra Currie Darwin Eucla Hobart LHI Lindeman Lord_Howe Melbourne NSW North Perth Queensland South Sydney Tasmania Victoria West Yancowinna",
+    ),
+    ("Brazil", "Acre DeNoronha East West"),
+    (
+        "Canada",
+        "Atlantic Central Eastern Mountain Newfoundland Pacific Saskatchewan Yukon",
+    ),
+    ("Chile", "Continental EasterIsland"),
+    (
+        "Etc",
+        "GMT GMT+0 GMT+1 GMT+10 GMT+11 GMT+12 GMT+2 GMT+3 GMT+4 GMT+5 GMT+6 GMT+7 GMT+8 GMT+9 GMT-0 GMT-1 GMT-10 GMT-11 GMT-12 GMT-13 GMT-14 GMT-2 GMT-3 GMT-4 GMT-5 GMT-6 GMT-7 GMT-8 GMT-9 GMT0 Greenwich UCT UTC Universal Zulu",
+    ),
+    (
+        "Europe",
+        "Amsterdam Andorra Astrakhan Athens Belfast Belgrade Berlin Bratislava Brussels Bucharest Budapest Busingen Chisinau Copenhagen Dublin Gibraltar Guernsey Helsinki Isle_of_Man Istanbul Jersey Kaliningrad Kiev Kirov Kyiv Lisbon Ljubljana London Luxembourg Madrid Malta Mariehamn Minsk Monaco Moscow Nicosia Oslo Paris Podgorica Prague Riga Rome Samara San_Marino Sarajevo Saratov Simferopol Skopje Sofia Stockholm Tallinn Tirane Tiraspol Ulyanovsk Uzhgorod Vaduz Vatican Vienna Vilnius Volgograd Warsaw Zagreb Zaporozhye Zurich",
+    ),
+    (
+        "Indian",
+        "Antananarivo Chagos Christmas Cocos Comoro Kerguelen Mahe Maldives Mauritius Mayotte Reunion",
+    ),
+    ("Mexico", "BajaNorte BajaSur General"),
+    (
+        "Pacific",
+        "Apia Auckland Bougainville Chatham Chuuk Easter Efate Enderbury Fakaofo Fiji Funafuti Galapagos Gambier Guadalcanal Guam Honolulu Johnston Kanton Kiritimati Kosrae Kwajalein Majuro Marquesas Midway Nauru Niue Norfolk Noumea Pago_Pago Palau Pitcairn Pohnpei Ponape Port_Moresby Rarotonga Saipan Samoa Tahiti Tarawa Tongatapu Truk Wake Wallis Yap",
+    ),
+    (
+        "US",
+        "Alaska Aleutian Arizona Central East-Indiana Eastern Hawaii Indiana-Starke Michigan Mountain Pacific Samoa",
+    ),
+];
 fn canonical_time_zone(input: &str) -> Option<String> {
     if input.is_empty() || !input.is_ascii() {
         return None;
@@ -165,95 +222,25 @@ fn canonical_time_zone(input: &str) -> Option<String> {
         }
         return Some(format!("{}{hour:02}:{minute:02}", bytes[0] as char));
     }
-    if let Some(found) = TZ_CASE_EXCEPTIONS
-        .split_ascii_whitespace()
-        .find(|entry| entry.eq_ignore_ascii_case(input))
-    {
-        return Some(found.to_owned());
-    }
-    let lower = input.to_ascii_lowercase();
-    let special = match lower.as_str() {
-        "utc" => Some("UTC"),
-        "gmt" => Some("GMT"),
-        "etc/utc" => Some("Etc/UTC"),
-        "etc/gmt" => Some("Etc/GMT"),
-        "etc/gmt0" => Some("Etc/GMT0"),
-        "etc/uct" => Some("Etc/UCT"),
-        "universal" => Some("Universal"),
-        "zulu" => Some("Zulu"),
-        "w-su" => Some("W-SU"),
-        "uct" => Some("UCT"),
-        "nz" => Some("NZ"),
-        "gb" => Some("GB"),
-        "eire" => Some("Eire"),
-        "cuba" => Some("Cuba"),
-        "egypt" => Some("Egypt"),
-        "hongkong" => Some("Hongkong"),
-        "iceland" => Some("Iceland"),
-        "iran" => Some("Iran"),
-        "israel" => Some("Israel"),
-        "jamaica" => Some("Jamaica"),
-        "japan" => Some("Japan"),
-        "libya" => Some("Libya"),
-        "poland" => Some("Poland"),
-        "portugal" => Some("Portugal"),
-        "singapore" => Some("Singapore"),
-        "turkey" => Some("Turkey"),
-        "cst6cdt" => Some("CST6CDT"),
-        "est5edt" => Some("EST5EDT"),
-        "mst7mdt" => Some("MST7MDT"),
-        "pst8pdt" => Some("PST8PDT"),
-        _ => None,
+    let (region, rest) = match input.split_once('/') {
+        Some((region, rest)) => (region, rest),
+        None => ("", input),
     };
-    if let Some(mapped) = special {
-        return Some(mapped.to_owned());
-    }
-    if let Some(rest) = lower.strip_prefix("etc/gmt")
-        && !rest.is_empty()
-        && (rest.bytes().next() == Some(b'+') || rest.bytes().next() == Some(b'-'))
-        && rest.len() <= 3
-        && rest[1..].bytes().all(|b| b.is_ascii_digit())
-    {
-        return Some(format!("Etc/GMT{rest}"));
-    }
-    if !input.contains('/') {
-        return None;
-    }
-    for part in input.split('/') {
-        if part.is_empty()
-            || part.len() > 14
-            || part.starts_with('.')
-            || !part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return None;
+    for &(group, names) in TIME_ZONE_NAMES {
+        if !group.eq_ignore_ascii_case(region) {
+            continue;
         }
-    }
-    let mixed = input.bytes().any(|b| b.is_ascii_lowercase())
-        && input.bytes().any(|b| b.is_ascii_uppercase());
-    if mixed {
-        return Some(input.to_owned());
-    }
-    let mut out = String::new();
-    for (part_index, part) in input.split('/').enumerate() {
-        if part_index > 0 {
-            out.push('/');
-        }
-        let mut start = true;
-        for ch in part.chars() {
-            if start {
-                out.push(ch.to_ascii_uppercase());
-                start = false;
-            } else if matches!(ch, '_' | '-') {
-                out.push(ch);
-                start = true;
-            } else {
-                out.push(ch.to_ascii_lowercase());
+        for name in names.split(' ') {
+            if name.eq_ignore_ascii_case(rest) {
+                return Some(if group.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{group}/{name}")
+                });
             }
         }
     }
-    Some(out)
+    None
 }
 
 fn supported_calendar(raw: &str) -> Option<String> {

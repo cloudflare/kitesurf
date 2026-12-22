@@ -416,6 +416,38 @@ mod tests {
         }
     }
     #[test]
+    fn time_zone_names_are_case_insensitive_members() {
+        let rows = [
+            ("america/new_york", Some("America/New_York")),
+            ("Etc/GMT+5", Some("Etc/GMT+5")),
+            ("UTC", Some("UTC")),
+            ("+05:30", Some("+05:30")),
+            ("US/Pacific", Some("US/Pacific")),
+            ("asia/kolkata", Some("Asia/Kolkata")),
+            ("asia/calcutta", Some("Asia/Calcutta")),
+            ("gmt", Some("GMT")),
+            ("europe/lisbon", Some("Europe/Lisbon")),
+            ("Foo", None),
+            ("Invalid/Zone", None),
+            ("America/Nowhere", None),
+        ];
+        for (zone, expected) in rows {
+            let source = format!(
+                "new Intl.DateTimeFormat('en',{{timeZone:'{zone}'}}).resolvedOptions().timeZone"
+            );
+            match expected {
+                Some(value) => assert_eq!(eval(&source), value, "{zone}"),
+                None => assert_eq!(
+                    catches(&format!(
+                        "new Intl.DateTimeFormat('en',{{timeZone:'{zone}'}})"
+                    )),
+                    "RangeError",
+                    "{zone}"
+                ),
+            }
+        }
+    }
+    #[test]
     fn locale_option_read_order_matches_v8() {
         assert_eq!(
             eval(
