@@ -210,11 +210,64 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let style = ctx.boxes.style_by_id(container.style_id);
     let basis = None;
     let transferred = transferred_inline_min(style, space);
-    let round_up = transferred.is_some();
-    let auto_basis =
-        transferred.or_else(|| Some(space.available.inline).filter(|v| v.is_finite() && *v > 0.0));
     let mode = style.writing_mode;
     let dir = style.direction;
+    let p = style
+        .padding
+        .map(|v| v.resolve_or_zero(space.pct_block).max(0.0));
+    let b = style.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, dir);
+    let inset_b = pb.block_start + pb.block_end;
+    let col_pb_inline = pb.inline_start + pb.inline_end;
+    let col_width = axis_value(style, mode, Axis::Columns);
+    let col_min_width = axis_min(style, mode, Axis::Columns);
+    let col_max_width = axis_max(style, mode, Axis::Columns);
+    let col_content = |v: f32| content_size(style, v.max(0.0), col_pb_inline);
+    let col_definite = (!col_width.has_percentage())
+        .then(|| col_width.resolve(space.pct_inline))
+        .flatten()
+        .map(col_content);
+    let col_max = (!col_max_width.has_percentage())
+        .then(|| col_max_width.resolve(space.pct_inline))
+        .flatten()
+        .map(col_content);
+    let col_min = (!col_min_width.has_percentage())
+        .then(|| col_min_width.resolve(space.pct_inline))
+        .flatten()
+        .map(col_content);
+    let col_max_basis = col_definite.or(col_max);
+    let col_min_basis = if col_max_basis.is_none() {
+        match (transferred, col_min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    } else {
+        None
+    };
+    let block_basis = space.pct_block;
+    let row_min_height = axis_min(style, mode, Axis::Rows);
+    let row_max_height = axis_max(style, mode, Axis::Rows);
+    let row_content = |v: f32| content_size(style, v.max(0.0), inset_b);
+    let row_max = (!row_max_height.has_percentage())
+        .then(|| row_max_height.resolve(block_basis))
+        .flatten()
+        .map(row_content);
+    let row_min = (!row_min_height.has_percentage())
+        .then(|| row_min_height.resolve(block_basis))
+        .flatten()
+        .map(row_content);
+    let container_block_basis = axis_value(style, mode, Axis::Rows)
+        .resolve(space.pct_block)
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(style, v.max(0.0), inset_b))
+        .or_else(|| space.used_block.filter(|v| v.is_finite()));
+    let row_max_basis = container_block_basis.or(row_max);
+    let row_min_basis = if row_max_basis.is_none() {
+        row_min
+    } else {
+        None
+    };
     let inherited = subgrid(&style.grid_template_columns, space.subgrid_cols.as_ref())
         .map(|t| subgrid_content_tracks(t, style, mode, dir, Axis::Columns, None));
     let gap = inherited.as_ref().map_or_else(
@@ -228,34 +281,34 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         .map_or_else(|| style.row_gap.resolve(0.0).max(0.0), |g| g.gutter);
     let col_defs = expanded_tracks(
         &style.grid_template_columns,
-        basis,
-        auto_basis,
+        space.pct_inline,
+        col_max_basis,
+        col_min_basis,
         gap,
-        round_up,
     );
     let row_defs = expanded_tracks(
         &style.grid_template_rows,
-        space.pct_block,
-        space.pct_block,
+        block_basis,
+        row_max_basis,
+        row_min_basis,
         row_gap,
-        false,
     );
     let nc = track_count(
         &style.grid_template_columns,
         space.subgrid_cols.as_ref(),
-        basis,
-        auto_basis,
+        space.pct_inline,
+        col_max_basis,
+        col_min_basis,
         gap,
-        round_up,
     )
     .max(area_extent(style, Axis::Columns));
     let nr = track_count(
         &style.grid_template_rows,
         space.subgrid_rows.as_ref(),
-        space.pct_block,
-        None,
+        block_basis,
+        row_max_basis,
+        row_min_basis,
         row_gap,
-        false,
     )
     .max(area_extent(style, Axis::Rows));
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
@@ -263,17 +316,6 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let col_names = axis_line_names(style, Axis::Columns, col_defs.len(), col_auto);
     let row_names = axis_line_names(style, Axis::Rows, row_defs.len(), row_auto);
     let fixed_rows = fixed_row_tracks(&row_defs, space.pct_block);
-    let p = style
-        .padding
-        .map(|v| v.resolve_or_zero(space.pct_block).max(0.0));
-    let b = style.border.map(|v| v.max(0.0));
-    let pb = logical(add(p, b), mode, dir);
-    let inset_b = pb.block_start + pb.block_end;
-    let container_block_basis = axis_value(style, mode, Axis::Rows)
-        .resolve(space.pct_block)
-        .filter(|v| v.is_finite())
-        .map(|v| content_size(style, v.max(0.0), inset_b))
-        .or_else(|| space.used_block.filter(|v| v.is_finite()));
     let (mut items, _) = collect(
         ctx,
         id,
@@ -296,10 +338,10 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         co,
         nc,
         basis,
-        auto_basis,
+        col_max_basis,
+        col_min_basis,
         inherited.as_ref(),
         gap,
-        round_up,
     );
     let max_tracks = tracks(
         &style.grid_template_columns,
@@ -308,10 +350,10 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         co,
         nc,
         basis,
-        auto_basis,
+        col_max_basis,
+        col_min_basis,
         inherited.as_ref(),
         gap,
-        round_up,
     );
     let min = size_tracks(
         min_tracks,
@@ -333,9 +375,18 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     );
     let min_content = min.iter().sum::<f32>() + gap * min.len().saturating_sub(1) as f32;
     let max_content = max.iter().sum::<f32>() + gap * max.len().saturating_sub(1) as f32;
+    let explicit_w = col_definite;
+    let min_w = col_min.unwrap_or(0.0).max(0.0);
+    let max_w = col_max.unwrap_or(f32::INFINITY).max(min_w);
+    let (mut min_c, mut max_c) = match explicit_w {
+        Some(w) => (w, w),
+        None => (min_content.max(0.0), max_content.max(min_content).max(0.0)),
+    };
+    min_c = min_c.max(min_w).min(max_w).max(0.0);
+    max_c = max_c.max(min_c).max(min_w).min(max_w).max(min_c);
     IntrinsicSizes {
-        min_content: min_content.max(0.0),
-        max_content: max_content.max(min_content),
+        min_content: min_c,
+        max_content: max_c,
     }
 }
 
@@ -473,37 +524,45 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         || style.row_gap.resolve(definite_b.unwrap_or(0.0)).max(0.0),
         |g| g.gutter,
     );
+    let row_max_basis = explicit_b
+        .or(derived_b)
+        .or_else(|| max_b.is_finite().then_some(max_b));
+    let row_min_basis = if row_max_basis.is_none() && min_b > 0.0 {
+        Some(min_b)
+    } else {
+        None
+    };
     let nc = track_count(
         &style.grid_template_columns,
         space.subgrid_cols.as_ref(),
         Some(content_i),
         Some(content_i),
+        None,
         gap_c,
-        false,
     )
     .max(area_extent(style, Axis::Columns));
     let nr = track_count(
         &style.grid_template_rows,
         space.subgrid_rows.as_ref(),
         definite_b,
-        definite_b,
+        row_max_basis,
+        row_min_basis,
         gap_r,
-        false,
     )
     .max(area_extent(style, Axis::Rows));
     let mut col_defs = expanded_tracks(
         &style.grid_template_columns,
         Some(content_i),
         Some(content_i),
+        None,
         gap_c,
-        false,
     );
     let mut row_defs = expanded_tracks(
         &style.grid_template_rows,
         definite_b,
-        definite_b,
+        row_max_basis,
+        row_min_basis,
         gap_r,
-        false,
     );
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
     let row_auto = auto_repeat_iterations(style, Axis::Rows, row_defs.len());
@@ -519,8 +578,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             row_names = merge_subgrid_names(names, &row_names);
         }
     }
-    let explicit_cols = col_names.len().saturating_sub(1);
-    let explicit_rows = row_names.len().saturating_sub(1);
     let fixed_rows = fixed_row_tracks(&row_defs, definite_b);
     let mut item_space = space.clone();
     item_space.pct_inline = Some(content_i);
@@ -565,6 +622,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .zip(keep.iter().copied())
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
+        collapse_auto_fit_names(&mut col_names, &keep);
         size.cols = max_end.max(co + col_defs.len()).clamp(1, MAX_TRACKS);
         col_keep = Some(keep);
     }
@@ -582,9 +640,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .zip(keep.iter().copied())
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
+        collapse_auto_fit_names(&mut row_names, &keep);
         size.rows = max_end.max(ro + row_defs.len()).clamp(1, MAX_TRACKS);
         row_keep = Some(keep);
     }
+    let explicit_cols = col_names.len().saturating_sub(1);
+    let explicit_rows = row_names.len().saturating_sub(1);
     let col_auto_tracks = auto_tracks(style, Axis::Columns);
     let row_auto_tracks = auto_tracks(style, Axis::Rows);
     let ctracks = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
@@ -596,9 +657,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             nc,
             Some(content_i),
             Some(content_i),
+            None,
             inherited_c.as_ref(),
             gap_c,
-            false,
         )
     } else {
         tracks_from_defs(&col_defs, col_auto_tracks, size.cols, co, Some(content_i))
@@ -611,10 +672,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             ro,
             nr,
             definite_b,
-            definite_b,
+            row_max_basis,
+            row_min_basis,
             inherited_r.as_ref(),
             gap_r,
-            false,
         )
     } else {
         tracks_from_defs(&row_defs, row_auto_tracks, size.rows, ro, definite_b)
@@ -706,9 +767,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 nr,
                 basis,
                 basis,
+                None,
                 inherited_r.as_ref(),
                 final_gap_r,
-                false,
             )
         } else {
             tracks_from_defs(&row_defs, row_auto_tracks, size.rows, ro, basis)
@@ -1724,16 +1785,19 @@ fn auto_repeat_count(
     repeated: &[TrackSize],
     before: &[TrackSize],
     after: &[TrackSize],
-    basis: Option<f32>,
+    pct_basis: Option<f32>,
+    max_size: Option<f32>,
+    min_size: Option<f32>,
     gap: f32,
-    round_up: bool,
 ) -> usize {
     if repeated.is_empty() {
         return 1;
     }
-    let Some(basis) = basis else {
+    let Some(size) = max_size.or(min_size) else {
         return 1;
     };
+    let round_up = max_size.is_none();
+    let basis = pct_basis.unwrap_or(size);
     let fixed = |tracks: &[TrackSize]| {
         tracks
             .iter()
@@ -1754,7 +1818,7 @@ fn auto_repeat_count(
     if denominator <= 0.0 {
         return 1;
     }
-    let numerator = basis - fixed_non_repeat - gap * (fixed_count as f32 - 1.0);
+    let numerator = size - fixed_non_repeat - gap * (fixed_count as f32 - 1.0);
     let raw = (numerator / denominator).max(0.0);
     let count = if round_up {
         raw.ceil() as usize
@@ -1776,9 +1840,9 @@ fn track_pct(t: &TrackSize) -> bool {
 fn expanded_tracks(
     list: &GridTrackList,
     pct_basis: Option<f32>,
-    auto_basis: Option<f32>,
+    max_basis: Option<f32>,
+    min_basis: Option<f32>,
     gap: f32,
-    round_up: bool,
 ) -> Vec<TrackSize> {
     match list {
         GridTrackList::Tracks(v) => v.clone(),
@@ -1789,12 +1853,7 @@ fn expanded_tracks(
             ..
         } => {
             let count = auto_repeat_count(
-                repeated,
-                before,
-                after,
-                auto_basis.or(pct_basis),
-                gap,
-                round_up,
+                repeated, before, after, pct_basis, max_basis, min_basis, gap,
             );
             let mut out = before.clone();
             for _ in 0..count {
@@ -1820,13 +1879,13 @@ fn track_count(
     list: &GridTrackList,
     parent: Option<&SubgridTracks>,
     basis: Option<f32>,
-    auto_basis: Option<f32>,
+    max_basis: Option<f32>,
+    min_basis: Option<f32>,
     gap: f32,
-    round_up: bool,
 ) -> usize {
     match list {
         GridTrackList::Tracks(v) => v.len().min(MAX_TRACKS),
-        GridTrackList::AutoRepeat { .. } => expanded_tracks(list, basis, auto_basis, gap, round_up)
+        GridTrackList::AutoRepeat { .. } => expanded_tracks(list, basis, max_basis, min_basis, gap)
             .len()
             .min(MAX_TRACKS),
         GridTrackList::Subgrid => parent.map_or(0, |v| v.track_sizes.len().min(MAX_TRACKS)),
@@ -2210,10 +2269,10 @@ fn tracks(
     offset: usize,
     explicit: usize,
     basis: Option<f32>,
-    auto_basis: Option<f32>,
+    max_basis: Option<f32>,
+    min_basis: Option<f32>,
     inherited: Option<&SubgridTracks>,
     gap: f32,
-    round_up: bool,
 ) -> Vec<Track> {
     if matches!(list, GridTrackList::Subgrid) {
         if let Some(parent) = inherited {
@@ -2225,7 +2284,7 @@ fn tracks(
                 .collect();
         }
     }
-    let expanded = expanded_tracks(list, basis, auto_basis, gap, round_up);
+    let expanded = expanded_tracks(list, basis, max_basis, min_basis, gap);
     let defs = expanded.as_slice();
     (0..count.min(MAX_TRACKS))
         .map(|i| {
@@ -3252,6 +3311,29 @@ fn merge_subgrid_names(mut inherited: Vec<Vec<String>>, own: &[Vec<String>]) -> 
         }
     }
     inherited
+}
+fn collapse_auto_fit_names(names: &mut Vec<Vec<String>>, keep: &[bool]) {
+    let mut out: Vec<Vec<String>> =
+        Vec::with_capacity(keep.iter().filter(|kept| **kept).count() + 1);
+    if let Some(first) = names.first() {
+        out.push(first.clone());
+    }
+    for (index, kept) in keep.iter().enumerate() {
+        let line = names.get(index + 1).cloned().unwrap_or_default();
+        if *kept {
+            out.push(line);
+        } else if let Some(last) = out.last_mut() {
+            for name in line {
+                if !last.contains(&name) {
+                    last.push(name);
+                }
+            }
+        }
+    }
+    if names.len() > keep.len() + 1 {
+        out.extend(names.iter().skip(keep.len() + 1).cloned());
+    }
+    *names = out;
 }
 
 fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -> f32 {

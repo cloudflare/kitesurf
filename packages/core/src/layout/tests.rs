@@ -23,6 +23,7 @@ mod float_with_trailing_comment;
 mod flex_and_stretch_sizes;
 mod grid_baseline;
 mod grid_abspos_areas;
+mod grid_auto_repeat;
 mod grid_baseline_and_sizing;
 mod grid_container;
 mod grid_form_stretch;
