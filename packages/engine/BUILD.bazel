@@ -52,6 +52,7 @@ filegroup(
     srcs = glob(["public/fonts/**"]),
     visibility = [
         "//packages/core:__pkg__",
+        "//packages/wave-layout:__pkg__",
         "//packages/wave-text:__pkg__",
     ],
 )

@@ -1884,11 +1884,7 @@ mod tests {
     }
     #[test]
     fn hyphen_measure_and_shape_with_real_font() {
-        let Some(font_bytes) =
-            real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("Arimo.ttf");
         let mut shaper = Shaper::new();
         let mut scratch = ShapedBuffer::default();
         let mut p = params("aaa");
@@ -2022,11 +2018,7 @@ mod tests {
 
     #[test]
     fn measure_run_advance_matches_real_font_shaping_and_caches() {
-        let Some(font_bytes) =
-            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
         let mut p = params("hello ");
         p.font_id = 7;
@@ -2170,18 +2162,19 @@ mod tests {
         shape_one(&mut zero, params("hi"));
         assert_eq!(zero.cache_len(), 0);
     }
-    fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
+    fn real_font_bytes(name: &str) -> Vec<u8> {
         let candidates = [
             format!("packages/engine/public/fonts/{name}"),
             format!("../engine/public/fonts/{name}"),
         ];
-        candidates.iter().find_map(|path| std::fs::read(path).ok())
+        candidates
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+            .unwrap_or_else(|| panic!("test font {name} is missing"))
     }
     #[test]
     fn real_font_shapes_when_available() {
-        let Some(font_bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("Arimo.ttf");
         let mut shaper = Shaper::new();
         let mut p = params("abc");
         p.font_id = 7;
@@ -2196,9 +2189,7 @@ mod tests {
     }
     #[test]
     fn real_font_word_cache_is_font_size_independent() {
-        let Some(font_bytes) = real_font_bytes("NotoSans.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
         let mut sized = Vec::new();
         for size in [12.0_f32, 16.0, 24.0] {
@@ -2234,9 +2225,7 @@ mod tests {
     }
     #[test]
     fn cached_shape_plan_matches_uncached_shaping() {
-        let Some(font_bytes) = real_font_bytes("NotoSans.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let font = Font::new(font_bytes, 0).expect("font parses");
         let mut plain = Buffer::new();
         plain.push_str("hello");
@@ -2276,11 +2265,7 @@ mod tests {
 
     #[test]
     fn vertical_shaping_advances_are_positive() {
-        let Some(font_bytes) =
-            real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("Arimo.ttf");
         let mut shaper = Shaper::new();
         let mut p = params("ab");
         p.font_id = 7;
@@ -2294,7 +2279,7 @@ mod tests {
 
     #[test]
     fn vertical_runs_have_the_metrics_of_horizontal_runs() {
-        let font_bytes = real_font_bytes("NotoSerif.ttf").expect("bundled font");
+        let font_bytes = real_font_bytes("NotoSerif.ttf");
         let mut shaper = Shaper::new();
         let mut run = params("FAIL");
         run.font_id = 7;
@@ -2311,11 +2296,7 @@ mod tests {
 
     #[test]
     fn kerning_and_ligatures_can_be_disabled() {
-        let Some(font_bytes) =
-            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
         let mut kerning_changed = false;
         for text in ["AV", "To", "WA", "Ta"] {
@@ -2425,11 +2406,7 @@ mod tests {
 
     #[test]
     fn combining_acute_shapes_above_baseline_with_negative_y_offset() {
-        let Some(font_bytes) =
-            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
         for is_vertical in [false, true] {
             let mut p = params("Q\u{0301}");
@@ -2453,11 +2430,7 @@ mod tests {
 
     #[test]
     fn variation_key_ignores_absent_opsz_axis() {
-        let Some(font_bytes) =
-            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let base = Font::new(font_bytes.clone(), 0).expect("font parses");
         let axes = base.axes();
         let has_wght = axes.get_by_tag(harfrust::Tag::new(b"wght")).is_some();
@@ -2478,11 +2451,7 @@ mod tests {
 
     #[test]
     fn release_scratch_clears_cached_fonts() {
-        let Some(font_bytes) =
-            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
-        else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
         let mut p = params("hello");
         p.font_id = 7;
@@ -2497,9 +2466,7 @@ mod tests {
 
     #[test]
     fn shared_font_blob_is_not_copied_per_face() {
-        let Some(mut font_bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let mut font_bytes = real_font_bytes("Arimo.ttf");
         font_bytes.resize(8 * 1024 * 1024, 0);
         let blob = Blob::from(font_bytes);
         let mut shaper = Shaper::new();
@@ -2524,9 +2491,7 @@ mod tests {
 
     #[test]
     fn resolved_weight_clamps_variable_axis_and_shaping() {
-        let Some(bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("InterVariable.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_with_descriptors(
@@ -2571,9 +2536,7 @@ mod tests {
 
     #[test]
     fn variable_font_weight_changes_shaping_and_cache_key() {
-        let Some(font_bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("InterVariable.ttf");
         let mut shaper = Shaper::new();
         let mut regular_params = params("Hamburgefonstiv");
         regular_params.font_id = 11;
@@ -2592,9 +2555,7 @@ mod tests {
 
     #[test]
     fn small_caps_and_extra_features_shape_and_cache_apart() {
-        let Some(font_bytes) = real_font_bytes("NotoSans.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut p = params("abc");
         p.font_id = 7;
         p.font_bytes = &font_bytes;
@@ -2645,9 +2606,7 @@ mod tests {
 
     #[test]
     fn language_is_applied_to_buffer_and_plan_cache() {
-        let Some(font_bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let font_bytes = real_font_bytes("Arimo.ttf");
         let mut p = params("i");
         p.font_id = 7;
         p.font_bytes = &font_bytes;

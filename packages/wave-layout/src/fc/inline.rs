@@ -4159,13 +4159,13 @@ mod tests {
         let widths: Vec<f32> = items.iter().map(|item| if let LineItem::TextRun { width, .. } = item { *width } else { 0.0 }).collect();
         assert!(widths[0] > 24.0); assert!((widths.iter().sum::<f32>() - output[0].rect.width).abs() < 1e-3);
     }
-    fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
-        let candidates = [format!("packages/engine/public/fonts/{name}"), format!("../../engine/public/fonts/{name}")];
-        candidates.iter().find_map(|path| std::fs::read(path).ok())
+    fn real_font_bytes(name: &str) -> Vec<u8> {
+        let path = format!("{}/../engine/public/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(&path).or_else(|_| std::fs::read(format!("packages/engine/public/fonts/{name}"))).unwrap_or_else(|err| panic!("{path}: {err}"))
     }
     #[test] fn default_font_cache_matches_per_char_resolution() {
         use wave_text::fonts::{FontStyle, GenericFamily};
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let style = BoxStyle { generic_family: GenericFamily::SansSerif, ..BoxStyle::default() };
         let style_id = StyleId(0);
         let direct = |registry: &wave_text::fonts::FontRegistry, ch: char| {
@@ -4231,7 +4231,7 @@ mod tests {
     }
     #[test] fn font_selection_uses_style_family_and_weight() {
         use wave_text::fonts::FontFaceDescriptors;
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         for (weight, expected) in [(400.0, 0u32), (700.0, 1u32)] {
             let mut fonts = wave_text::fonts::FontRegistry::new();
             let regular = FontFaceDescriptors { family: Some("Pick".into()), weight_min: Some(400.0), weight_max: Some(400.0), ..Default::default() };
@@ -4336,7 +4336,7 @@ mod tests {
         assert!((lines(&frags, id)[0].rect.height - 10.0).abs() < 1e-3);
     }
     #[test] fn soft_hyphen_breaks_and_renders_hyphen() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut tree = BoxTree::new();
         let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Arimo"))].into(), ..BoxStyle::default() };
         let root_id = root(&mut tree, style.clone());
@@ -4478,7 +4478,7 @@ mod tests {
         assert!((frag.border_rect.y + frag.border_rect.height + 4.0 - line.baseline).abs() < 1e-3, "y={} h={} baseline={}", frag.border_rect.y, frag.border_rect.height, line.baseline);
     }
     #[test] fn hidden_soft_hyphen_width_is_zero_until_break() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut tree = BoxTree::new();
         let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Arimo"))].into(), ..BoxStyle::default() };
         let root_id = root(&mut tree, style.clone());
@@ -4542,7 +4542,7 @@ mod tests {
     #[test] fn ordered_font_families_and_mixed_script_fallback() {
         use std::sync::Arc;
         use wave_text::fonts::{FontRegistry, GenericFamily};
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut fonts = FontRegistry::new();
         fonts.register_font_bytes(bytes.clone(), Some("Mono"), Vec::new()).expect("mono");
         fonts.register_font_bytes(bytes.clone(), Some("Arial"), Vec::new()).expect("arial");
@@ -4652,7 +4652,7 @@ mod tests {
     }
     #[test] fn font_cache_reports_face_clamped_weight() {
         use wave_text::fonts::{FontFaceDescriptors, FontRegistry};
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut fonts = FontRegistry::new();
         for (min, max) in [(400.0, 500.0), (600.0, 700.0)] {
             let face = FontFaceDescriptors { family: Some("Clamp".into()), weight_min: Some(min), weight_max: Some(max), ..Default::default() };
@@ -4669,7 +4669,7 @@ mod tests {
     }
     #[test] fn shaping_registered_face_uses_font_blob_path() {
         use wave_text::fonts::FontRegistry;
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else { return };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut fonts = FontRegistry::new();
         fonts.register_font_bytes(bytes, Some("Blob"), Vec::new()).expect("font");
         let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Blob"))].into(), ..BoxStyle::default() };
