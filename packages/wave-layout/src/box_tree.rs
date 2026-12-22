@@ -717,8 +717,8 @@ impl BoxTree {
         self.len() == 0
     }
 
-    /// Whether `other` has the same box kinds, node ids, sibling links and list markers: cached
-    /// list items hold their marker, whose counter text or image size no DOM dirty bit tracks.
+    /// Whether `other` has the same box kinds, node ids, sibling links and marker images, whose
+    /// size no DOM dirty bit tracks. Compare text with `changed_generated_text` afterwards.
     pub fn same_structure(&self, other: &BoxTree) -> bool {
         if self.len() != other.len() {
             return false;
@@ -742,9 +742,7 @@ impl BoxTree {
             if a.kind != b.kind || a.node_id != b.node_id || a.next_sibling != b.next_sibling {
                 return false;
             }
-            if (a.is_outside_marker() || b.is_outside_marker())
-                && (a.flags != b.flags || self.synthetic_text_of(a) != other.synthetic_text_of(b))
-            {
+            if a.is_outside_marker() != b.is_outside_marker() {
                 return false;
             }
             if a.is_marker_image() && self.meta_of(a) != other.meta_of(b) {

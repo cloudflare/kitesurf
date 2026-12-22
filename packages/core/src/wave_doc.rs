@@ -796,6 +796,17 @@ impl WaveDoc {
                 }
             }
         }
+        for &(id, marker_damage) in self.dom.restyled_markers() {
+            changed_nodes.push(id);
+            if marker_damage.contains(Damage::LAYOUT) {
+                layout_style_changed = true;
+            } else {
+                // An outside marker lies beside the border box of its item, which is all that a
+                // plain repaint covers. The ink of the item includes the marker.
+                paint_nodes.push(id);
+                ink_nodes.push(id);
+            }
+        }
         let style_dirty_set: FxHashSet<NodeId> = style_dirty.into_iter().collect();
         let post_layout_dirty =
             collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
