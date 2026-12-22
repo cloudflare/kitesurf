@@ -443,9 +443,10 @@ impl ElementsArena {
         self.slots.buffer_bytes()
     }
 
-    /// Returns `true` when the tracked total equals the sum over live buffers.
-    pub fn accounting_exact(&self) -> bool {
-        self.slots.accounting_exact()
+    /// Recomputes the buffer bytes by scanning live buffers. The accounting check compares
+    /// them with the tracked total.
+    pub fn recompute_bytes(&self) -> usize {
+        self.slots.recompute_bytes()
     }
 
     /// Reads an element from the buffer at `id`.
