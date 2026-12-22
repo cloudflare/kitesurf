@@ -417,17 +417,21 @@ fn a_rule_and_the_class_it_matches_can_change_in_one_step() {
 #[test]
 fn an_animation_in_a_shadow_tree_goes_on_after_a_rule_change() {
     let mut doc = Document::from_html(
-        "<!doctype html><style id=s>@keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
-         </style><body><div id=host></div></body>",
+        "<!doctype html><style id=s>i { color: blue }</style><body><div id=host></div></body>",
     );
     let text = doc.last_child(by_id(&doc, "s")).expect("style text");
     let host = by_id(&doc, "host");
     let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+    let shadow = shadow.expect("shadow root");
+    let sheet = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+    let rules = doc.create_text("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
+    assert!(doc.append_child(sheet, rules));
+    assert!(doc.append_child(shadow, sheet));
     let outer = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
     let inner = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
     set(&mut doc, inner, "style", "animation: fade 10s linear");
     assert!(doc.append_child(outer, inner));
-    assert!(doc.append_child(shadow.expect("shadow root"), outer));
+    assert!(doc.append_child(shadow, outer));
     let opacity = |doc: &mut Document, now: f64| {
         doc.resolve_styles_at(now);
         let style = doc.computed_style(inner).expect("computed style");

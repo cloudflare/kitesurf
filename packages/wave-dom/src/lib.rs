@@ -8631,7 +8631,7 @@ mod tests {
         doc.add_author_stylesheet("p { color: blue; }");
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();
-        doc.update_style_element(style);
+        assert!(doc.set_text(text, "@font-face { font-family: a; src: url(a) }"));
         doc.settle_style_elements();
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();
