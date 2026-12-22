@@ -7,9 +7,10 @@
 
 use std::collections::VecDeque;
 
+use crate::builtins::object::is_callable;
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind, PromiseState, Reaction};
+use crate::heap::{PromiseState, Reaction};
 use crate::host::{HostHooks, RejectionOp};
 use crate::value::{ObjectId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
@@ -85,15 +86,6 @@ pub(super) fn enqueue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) {
     if host.queue_microtask(vm, job).is_none() {
         vm.microtasks.push_back(job);
     }
-}
-
-fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
-        || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
 }
 
 fn run_callback(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callback: Value) -> R<()> {
