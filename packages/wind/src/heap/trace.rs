@@ -15,7 +15,7 @@ use super::{
     UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::Work;
-use crate::shape::DictObject;
+use crate::shape::{DictObject, collectable_symbol};
 use crate::string::JsStringData;
 use crate::value::{ObjectId, UpvalId, Value};
 
@@ -58,6 +58,9 @@ impl Trace for DictObject {
         for entry in self.iter() {
             edges.value(entry.value);
             edges.value(entry.setter);
+            if let Some(name) = collectable_symbol(entry.atom) {
+                edges.value(Value::from_symbol(name));
+            }
         }
     }
 }

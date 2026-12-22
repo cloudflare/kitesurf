@@ -789,3 +789,94 @@ fn a_pinned_symbol_keeps_its_id() {
     assert!(heap.symbol(dropped).is_none());
     assert_eq!(heap.alloc_symbol(None, false), dropped);
 }
+
+/// Nothing but the property holds these symbols. If one is freed, the next symbol gets its id and
+/// finds the property of the other.
+#[test]
+fn a_symbol_lives_as_long_as_the_property_it_names() {
+    let holders = [
+        "{ [Symbol('a')]: 1 }",
+        "Object.defineProperty({}, Symbol('a'), { get: () => 1, enumerable: true })",
+        "(() => { const o = { x: 1 }; delete o.x; o[Symbol('a')] = 1; return o })()",
+        "Object.assign([1, 2], { [Symbol('a')]: 1 })",
+        "Object.assign(function () {}, { [Symbol('a')]: 1 })",
+        "class { static [Symbol('a')] = 1 }",
+        "Object.freeze({ [Symbol('a')]: 1 })",
+        "new Proxy({ [Symbol('a')]: 1 }, {})",
+    ];
+    for holder in holders {
+        let mut engine = crate::Engine::new().expect("engine");
+        let mut run = |source: &str| {
+            let result = engine.eval_script(source).expect(source);
+            engine
+                .realm_mut()
+                .vm
+                .collect_garbage(&mut crate::DefaultHost);
+            result
+        };
+        run(&format!("globalThis.o = {holder}; 0"));
+        run("for (let i = 0; i < 9; i++) Symbol('gone')");
+        let source = "(() => { const own = Object.getOwnPropertySymbols(o), more = [];
+            for (let i = 0; i < 200; i++) more.push(Symbol('other'));
+            return [own.length, own[0].description, o[own[0]], more.some((key) => key in o)].join() })()";
+        assert_eq!(run(source), "1,a,1,false", "{holder}");
+    }
+}
+
+/// Only the symbol is young here, and its value is a number. So the report of the new name is all
+/// that a young collection gets, and for a shape there is not even an object that was written to.
+#[test]
+fn a_young_collection_keeps_the_symbol_that_an_old_object_was_given() {
+    let host = &mut crate::DefaultHost;
+    for object in [
+        "{}",
+        "[1]",
+        "(() => { const o = { x: 1, y: 2 }; delete o.x; return o })()",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let setup = format!("globalThis.o = {object}");
+        engine.eval_value(&setup).expect("setup");
+        engine.realm_mut().vm.collect_garbage(host);
+        engine.eval_value("o[Symbol('a')] = 1").expect("add");
+        for full in [false, false, true, false] {
+            let vm = &mut engine.realm_mut().vm;
+            if full {
+                vm.collect_garbage(host);
+            } else {
+                vm.collect_young(host);
+            }
+            let found = engine.eval_value(
+                "(() => { const [own] = Object.getOwnPropertySymbols(o), more = [];
+                    for (let i = 0; i < 50; i++) more.push(Symbol());
+                    return own.description === 'a' && !more.some((key) => key in o) ? o[own] : 0 })()",
+            );
+            assert_eq!(found.expect("read").as_i32(), Some(1), "{object}, {full}");
+        }
+    }
+}
+
+#[test]
+fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
+    let mut heap = Heap::new();
+    let (kept, dropped) = (
+        heap.alloc_symbol(None, false),
+        heap.alloc_symbol(None, false),
+    );
+    let mut dict = crate::shape::DictObject::new();
+    for symbol in [kept, dropped] {
+        dict.insert(
+            crate::Atom::from_symbol(symbol),
+            crate::PropertyFlags::DEFAULT,
+            Value::from_i32(1),
+            Value::UNDEFINED,
+        );
+    }
+    dict.remove(crate::Atom::from_symbol(dropped));
+    let mut header = plain(ObjectKind::Ordinary);
+    header.shape = crate::value::ShapeId::DICT;
+    header.aux = heap.dicts.alloc_raw(dict);
+    let object = heap.alloc_object(SlabClass::Class0, header);
+    collect(&mut heap, &[Value::from_object(object)], &mut NoopHostHooks);
+    assert!(heap.symbol(kept).is_some());
+    assert!(heap.symbol(dropped).is_none());
+}

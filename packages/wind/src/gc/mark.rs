@@ -78,6 +78,11 @@ impl Work {
 }
 
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
+    // Shapes are never freed, so the symbols in them have to stay as well. Another symbol with
+    // the id of a freed one would find its property.
+    for symbol in heap.shapes.take_new_symbols() {
+        heap.pin_symbol(symbol);
+    }
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);
         let header = heap.header(id);

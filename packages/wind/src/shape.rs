@@ -12,7 +12,7 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ObjectId, ShapeId};
+use crate::value::{ObjectId, ShapeId, SymbolId};
 
 mod dict;
 pub use dict::{DictEntry, DictObject};
@@ -230,8 +230,17 @@ impl Shape {
 pub struct ShapeTable {
     shapes: Vec<Shape>,
     names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
+    /// The symbols that got into a shape since the last collection. No object is written for
+    /// that, so without this list a young collection would not hear of them.
+    new_symbols: Vec<SymbolId>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+}
+
+/// The symbol a property is named by, if the collector could free it.
+pub(crate) fn collectable_symbol(name: Atom) -> Option<SymbolId> {
+    name.symbol_id()
+        .filter(|id| id.is_gc_managed() && !crate::vm::is_private_atom(name))
 }
 
 impl Default for ShapeTable {
@@ -250,6 +259,7 @@ impl ShapeTable {
         Self {
             shapes,
             names: Vec::new(),
+            new_symbols: Vec::new(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
         }
@@ -271,6 +281,12 @@ impl ShapeTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
+    }
+
+    /// Hands the collector the symbols that name a property in a new shape.
+    /// It has to keep them, as nothing will tell it about them again.
+    pub(crate) fn take_new_symbols(&mut self) -> Vec<SymbolId> {
+        core::mem::take(&mut self.new_symbols)
     }
 
     /// Visits every atom referenced by the shape tree.
@@ -446,6 +462,7 @@ impl ShapeTable {
             lookup,
         });
         self.record_transition(parent, atom, flags, id);
+        self.new_symbols.extend(collectable_symbol(atom));
         if flags.invalidates_prototype_ic() {
             self.bump_all_proto_epochs();
         }
