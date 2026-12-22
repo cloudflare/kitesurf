@@ -596,6 +596,8 @@ impl Vm {
         }
     }
 
+    /// Visits all roots except the constants of the code. A young collection leaves most of
+    /// those out, and they are the only roots that a program can have a million of.
     fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
         for &value in self.live_registers() {
             visit(value);
@@ -682,7 +684,6 @@ impl Vm {
         {
             visit(Value::from_object(id));
         }
-        self.chunks.visit_constants(visit);
     }
 
     /// Collects all VM roots for an explicit GC pass.
@@ -691,6 +692,7 @@ impl Vm {
             self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
         );
         self.visit_roots(&mut |value| roots.push(value));
+        self.chunks.visit_constants(&mut |value| roots.push(value));
         roots
     }
 
@@ -699,6 +701,7 @@ impl Vm {
         host.before_gc(self);
         self.drop_unused_registers();
         let roots = self.collect_roots();
+        self.chunks.constants_are_marked();
         crate::gc::collect(&mut self.heap, &roots, host)
     }
 
