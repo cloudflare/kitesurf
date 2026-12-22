@@ -38,26 +38,49 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
+    evaluate_source(vm, host, source, true)
+}
+
+fn evaluate_source(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+    allow_lazy: bool,
+) -> R<Value> {
     let first = vm.chunks.len();
-    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-    ) {
-        result?
+    let lazy = allow_lazy
+        && vm.lazy_enabled
+        && !vm.installing_builtins
+        && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+    let chunk = if lazy {
+        crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )?
+        let chunk = if let Some(result) =
+            crate::compiler::single_pass::try_compile_script_single_pass(
+                source,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+            ) {
+            result?
+        } else {
+            let program = crate::parser::parse_script_with_proposals(
+                source,
+                &mut vm.atoms,
+                false,
+                vm.proposals,
+            )?;
+            crate::compiler::compile_script(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                false,
+            )?
+        };
+        vm.attach_source(first, source);
+        chunk
     };
-    vm.attach_source(first, source);
     with_roots(vm, |vm| {
         let closure = alloc_script_closure(vm, chunk);
         vm.root_temp(closure);
@@ -76,7 +99,7 @@ pub(super) fn evaluate_late_builtin(
     source: &str,
 ) -> R<Value> {
     let first = vm.chunks.len();
-    let result = evaluate_script_source(vm, host, source);
+    let result = evaluate_source(vm, host, source, false);
     vm.chunks.mark_late_builtins(first);
     result
 }

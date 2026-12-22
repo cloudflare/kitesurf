@@ -11,6 +11,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, SymbolId, Value};
 
+use crate::compiler::lazy_store::{EvalLazy, MIN_LAZY_EVAL_SOURCE};
 use crate::parser::ast::Program;
 use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
@@ -317,8 +318,21 @@ pub(crate) fn indirect_eval(
         script: true,
         ..EvalScope::default()
     };
-    let chunk = compile_eval_program(&mut program, vm, &scope, false)?;
-    if !decode_surrogates {
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && source.len() >= MIN_LAZY_EVAL_SOURCE;
+    let (script, text) = if lazy {
+        let text: std::sync::Arc<str> = std::sync::Arc::from(source);
+        let script = vm.lazy_store.add_script(std::sync::Arc::clone(&text));
+        (Some(script), Some(text))
+    } else {
+        (None, None)
+    };
+    let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
+    if let Some(text) = &text {
+        vm.chunks.set_source_text(first, text);
+    } else if !decode_surrogates {
         vm.attach_source(first, source);
     }
     let base = vm.enter_roots();
@@ -385,7 +399,35 @@ fn compile_eval_program(
     vm: &mut Vm,
     eval_scope: &EvalScope,
     class_init: bool,
+    lazy_script: Option<u32>,
 ) -> Result<ChunkId, JsError> {
+    if let Some(script) = lazy_script {
+        let mut store = std::mem::take(&mut vm.lazy_store);
+        let policy = store.policy;
+        let proposals = vm.proposals;
+        let result = {
+            let mut lazy = EvalLazy {
+                store: &mut store,
+                script,
+                policy,
+                proposals,
+            };
+            program.compile_direct_eval(
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                eval_scope,
+                class_init,
+                Some(&mut lazy),
+            )
+        };
+        if result.is_err() {
+            store.undo_pending();
+        }
+        store.drop_empty_script(script);
+        vm.lazy_store = store;
+        return result.map_err(crate::parser::PError::into_inner);
+    }
     program
         .compile_direct_eval(
             &mut vm.heap,
@@ -393,6 +435,7 @@ fn compile_eval_program(
             &mut vm.chunks,
             eval_scope,
             class_init,
+            None,
         )
         .map_err(crate::parser::PError::into_inner)
 }
@@ -441,7 +484,7 @@ fn prepare_direct_eval(
     if eval_scope.script {
         declare_eval_functions(vm, host, &program)?;
     }
-    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init)?;
+    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
     if !decode_surrogates {
         vm.attach_source(first, source);
     }
@@ -681,5 +724,98 @@ mod tests {
             .expect("eval var configurable"),
             "1,true"
         );
+    }
+
+    fn lazy_engine() -> crate::Engine {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.enable_lazy_compilation_forced();
+        engine
+    }
+
+    #[test]
+    fn lazy_indirect_eval_keeps_early_errors_and_compiles_on_first_call() {
+        let pad = "/* pad */ ".repeat(600);
+        let mut engine = lazy_engine();
+        let bad = format!("(0, eval)('function bad() {{ let a; let a; {pad} }}')");
+        let error = engine.eval_script(&bad).expect_err("early error");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        assert!(
+            error.message.contains("already been declared"),
+            "{}",
+            error.message
+        );
+        assert_eq!(engine.realm().vm.lazy_mem_stats().live_entries, 0);
+
+        let good = format!("(0, eval)('function good() {{ {pad} return 41 }}')");
+        engine.eval_script(&good).expect("indirect eval");
+        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+        assert!(created > 0, "created {created}");
+        assert_eq!(compiled, 0, "compiled before the first call");
+        assert_eq!(engine.eval_script("good() + 1").expect("call"), "42");
+        let (_, compiled_after, _) = engine.realm().vm.lazy_run_stats();
+        assert!(compiled_after > 0);
+        assert_eq!(
+            engine
+                .eval_script("good.toString().startsWith('function good()')")
+                .expect("source"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn small_eval_stays_eager_and_large_scripts_without_functions_are_dropped() {
+        let mut engine = lazy_engine();
+        for _ in 0..50 {
+            engine
+                .eval_script("(0, eval)('var small = 1; small')")
+                .expect("small eval");
+        }
+        let (created, _, _) = engine.realm().vm.lazy_run_stats();
+        assert_eq!(created, 0);
+        assert_eq!(engine.realm().vm.lazy_mem_stats().script_bytes, 0);
+
+        let pad = "/* pad */ ".repeat(600);
+        let source = format!("(0, eval)('var large = 1; {pad}')");
+        engine.eval_script(&source).expect("large eval");
+        let stats = engine.realm().vm.lazy_mem_stats();
+        assert_eq!(stats.live_entries, 0);
+        assert_eq!(stats.script_bytes, 0);
+    }
+
+    #[test]
+    fn lazy_new_function_compiles_on_first_call_and_keeps_metadata() {
+        let pad = "/* pad */ ".repeat(600);
+        let body = format!("{pad} return 41");
+        let mut engine = lazy_engine();
+        let source = format!("var f = new Function('a', '{body}'); [f.name, f.length].join('|')");
+        assert_eq!(
+            engine.eval_script(&source).expect("new Function"),
+            "anonymous|1"
+        );
+        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+        assert!(created > 0, "created {created}");
+        assert_eq!(compiled, 0, "compiled before the first call");
+        assert_eq!(engine.eval_script("f() + 1").expect("call"), "42");
+        let expected = format!("function anonymous(a\n) {{\n{body}\n}}");
+        assert_eq!(
+            engine.eval_script("f.toString()").expect("toString"),
+            expected
+        );
+        let bad =
+            format!("try {{ new Function('a', '{pad} let a; let a;') }} catch (e) {{ e.name }}");
+        assert_eq!(
+            engine.eval_script(&bad).expect("early error"),
+            "SyntaxError"
+        );
+    }
+
+    #[test]
+    fn large_direct_eval_stays_eager() {
+        let pad = "/* pad */ ".repeat(600);
+        let mut engine = lazy_engine();
+        let source = format!("var x = 5; eval('function inner() {{ {pad} return x }} inner()')");
+        assert_eq!(engine.eval_script(&source).expect("direct eval"), "5");
+        let (created, _, _) = engine.realm().vm.lazy_run_stats();
+        assert_eq!(created, 0);
     }
 }
