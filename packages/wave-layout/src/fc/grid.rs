@@ -4943,6 +4943,8 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         };
         let mut origin_i = static_i + align_i;
         let mut origin_b = static_b + align_b;
+        let mut center_i = matches!(ja, AlignValue::Center).then(|| static_i + static_i_size * 0.5);
+        let mut center_b = matches!(aa, AlignValue::Center).then(|| static_b + static_b_size * 0.5);
         let (align_i, align_i_size) = if is_cb && col_placed {
             (col_area, col_size)
         } else {
@@ -4959,6 +4961,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
                 || origin_i + size.inline > align_i + align_i_size + EPSILON)
         {
             origin_i = align_i;
+            center_i = None;
         }
         if aa_safe
             && matches!(aa, AlignValue::End | AlignValue::Center)
@@ -4966,6 +4969,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
                 || origin_b + size.block > align_b + align_b_size + EPSILON)
         {
             origin_b = align_b;
+            center_b = None;
         }
         let desired = LogicalRect {
             origin: LogicalPoint {
@@ -4975,9 +4979,24 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             size,
         }
         .to_physical(grid.physical, grid.mode, grid.direction);
+        let center_phys = LogicalRect {
+            origin: LogicalPoint {
+                inline: center_i.unwrap_or(0.0),
+                block: center_b.unwrap_or(0.0),
+            },
+            size: LogicalSize::default(),
+        }
+        .to_physical(grid.physical, grid.mode, grid.direction);
+        let (x_center, y_center) = if grid.mode.is_vertical() {
+            (center_b.map(|_| center_phys.x), center_i.map(|_| center_phys.y))
+        } else {
+            (center_i.map(|_| center_phys.x), center_b.map(|_| center_phys.y))
+        };
         let static_pos = OofStaticPosition {
             x: desired.x,
             y: desired.y,
+            x_center,
+            y_center,
             ..OofStaticPosition::default()
         };
         let candidate = OofCandidate::new(i.id, static_pos, fixed);

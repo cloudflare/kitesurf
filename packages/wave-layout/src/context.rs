@@ -564,6 +564,10 @@ pub struct OofStaticPosition {
     pub x_end: bool,
     /// The bottom side of the margin box is at `y`, not its top side.
     pub y_end: bool,
+    /// Centre of the static position rectangle when alignment centres the horizontal axis.
+    pub x_center: Option<f32>,
+    /// Centre of the static position rectangle when alignment centres the vertical axis.
+    pub y_center: Option<f32>,
 }
 
 impl OofStaticPosition {
@@ -591,6 +595,8 @@ impl OofStaticPosition {
             y: rect.y,
             x_end: start.right > 0.0,
             y_end: start.bottom > 0.0,
+            x_center: None,
+            y_center: None,
         }
     }
 }

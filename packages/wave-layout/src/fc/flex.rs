@@ -1180,7 +1180,39 @@ mod helpers {
             size: LogicalSize { inline: border_i + m_inline[0] + m_inline[1], block: border_b + m_block[0] + m_block[1] },
         };
         let rect = margin_box.to_physical(container, mode, dir);
-        OofStaticPosition { x: rect.x, y: rect.y, ..OofStaticPosition::default() }
+        let main_center = matches!(style.justify_content, AlignValue::Center);
+        let cross_center = align == AlignValue::Center;
+        let (center_i, center_b) = if cfg.is_row {
+            (
+                main_center.then(|| origin[0] + cfg.content_inline * 0.5),
+                cross_center.then(|| origin[1] + content_block * 0.5),
+            )
+        } else {
+            (
+                cross_center.then(|| origin[0] + cfg.content_inline * 0.5),
+                main_center.then(|| origin[1] + content_block * 0.5),
+            )
+        };
+        let center_phys = LogicalRect {
+            origin: LogicalPoint {
+                inline: center_i.unwrap_or(0.0),
+                block: center_b.unwrap_or(0.0),
+            },
+            size: LogicalSize::default(),
+        }
+        .to_physical(container, mode, dir);
+        let (x_center, y_center) = if mode.is_vertical() {
+            (center_b.map(|_| center_phys.x), center_i.map(|_| center_phys.y))
+        } else {
+            (center_i.map(|_| center_phys.x), center_b.map(|_| center_phys.y))
+        };
+        OofStaticPosition {
+            x: rect.x,
+            y: rect.y,
+            x_center,
+            y_center,
+            ..OofStaticPosition::default()
+        }
     }
     pub(super) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }

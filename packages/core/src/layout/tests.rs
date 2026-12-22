@@ -84,6 +84,7 @@ mod nowrap_leading_inline_box;
 mod offset_parent_fixed;
 mod orthogonal_contribution;
 mod position_inline_cb;
+mod positioned_grids;
 mod quirks_layout;
 mod radar_grid_repro;
 mod ruby;

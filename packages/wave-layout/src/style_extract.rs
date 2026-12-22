@@ -2503,16 +2503,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || box_style.contain.contains(Contain::STRICT)
         || box_style.contain.contains(Contain::CONTENT))
         && !box_style.get_container_type().is_size_container_type();
-    let grid_template_columns = if subgrid_allowed {
-        grid_track_list(&pos.grid_template_columns)
-    } else {
-        GridTrackList::Tracks(Vec::new())
-    };
-    let grid_template_rows = if subgrid_allowed {
-        grid_track_list(&pos.grid_template_rows)
-    } else {
-        GridTrackList::Tracks(Vec::new())
-    };
+    let grid_template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
+    let grid_template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
     BoxStyle {
         display,
         position: position_kind(box_style.position),
@@ -3840,6 +3832,12 @@ fn align_value(flags: AlignFlags) -> AlignValue {
 }
 map_fn!(gap_length(value: &NonNegativeLengthPercentageOrNormal) -> LengthPct; NonNegativeLengthPercentageOrNormal::Normal => LengthPct::Px(0.0), NonNegativeLengthPercentageOrNormal::LengthPercentage(lp) => length_pct(&lp.0));
 map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTemplateComponent::None => GridTrackList::Tracks(Vec::new()), GridTemplateComponent::Subgrid(_) => GridTrackList::Subgrid, GridTemplateComponent::TrackList(list) => flatten_track_list(list));
+fn track_list(value: &GridTemplateComponent, subgrid_allowed: bool) -> GridTrackList {
+    match grid_track_list(value) {
+        GridTrackList::Subgrid if !subgrid_allowed => GridTrackList::Tracks(Vec::new()),
+        other => other,
+    }
+}
 map_fn!(table_layout(value: StyloTableLayout) -> TableLayoutMode; StyloTableLayout::Auto => TableLayoutMode::Auto, StyloTableLayout::Fixed => TableLayoutMode::Fixed);
 map_fn!(border_collapse(value: StyloBorderCollapse) -> BorderCollapse; StyloBorderCollapse::Separate => BorderCollapse::Separate, StyloBorderCollapse::Collapse => BorderCollapse::Collapse);
 map_fn!(caption_side(value: StyloCaptionSide) -> CaptionSide; StyloCaptionSide::Top => CaptionSide::Top, StyloCaptionSide::Bottom => CaptionSide::Bottom);

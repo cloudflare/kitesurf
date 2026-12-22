@@ -492,6 +492,18 @@ pub(crate) fn place_oof_candidates(
             .origin
             .and_then(|origin| ctx.fragments.offset_within(origin, cb_fragment))
             .unwrap_or_default();
+        let h_center = if h_insets[0].is_none() && h_insets[1].is_none() {
+            static_pos.x_center.map(|center| center + origin.x - cb.x)
+        } else {
+            None
+        };
+        let v_center = if v_insets[0].is_none() && v_insets[1].is_none() {
+            static_pos.y_center.map(|center| center + origin.y - cb.y)
+        } else {
+            None
+        };
+        let h_space = h_center.map(|center| (2.0 * center.min(cb_w - center)).max(0.0));
+        let v_space = v_center.map(|center| (2.0 * center.min(cb_h - center)).max(0.0));
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
@@ -617,7 +629,12 @@ pub(crate) fn place_oof_candidates(
         }
         if mode.is_vertical() {
             if content_h.is_none() {
-                let available = (cb_h
+                let basis = if height_lp.is_auto() {
+                    v_space.unwrap_or(cb_h)
+                } else {
+                    cb_h
+                };
+                let available = (basis
                     - v_insets[0].unwrap_or(0.0)
                     - v_insets[1].unwrap_or(0.0)
                     - margin[0].unwrap_or(0.0)
@@ -637,7 +654,12 @@ pub(crate) fn place_oof_candidates(
                 }
             }
         } else if content_w.is_none() {
-            let available = (cb_w
+            let basis = if width_lp.is_auto() {
+                h_space.unwrap_or(cb_w)
+            } else {
+                cb_w
+            };
+            let available = (basis
                 - h_insets[0].unwrap_or(0.0)
                 - h_insets[1].unwrap_or(0.0)
                 - margin[3].unwrap_or(0.0)
@@ -723,6 +745,12 @@ pub(crate) fn place_oof_candidates(
         }
         if let Some(center) = anchors.center(false) {
             y = cb.y + center - height * 0.5;
+        }
+        if let Some(center) = h_center {
+            x = cb.x + center - (width + hm_start + hm_end) * 0.5 + hm_start;
+        }
+        if let Some(center) = v_center {
+            y = cb.y + center - (height + vm_start + vm_end) * 0.5 + vm_start;
         }
         let rect = PhysicalRect {
             x,
