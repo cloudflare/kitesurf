@@ -7,7 +7,7 @@
 use super::{Ctx, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::PendingHandler;
-use crate::compiler::scope::{BindingKind, NameList, pattern_names};
+use crate::compiler::scope::{BindingKind, LexDecls, analyze_params, declare_param_names};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{CatchClause, PatKind, StmtId};
@@ -154,11 +154,17 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             if let PatKind::Ident(atom) = node.kind {
                 self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
             } else {
-                let mut names = NameList::new();
-                pattern_names(self.arena, pat, &mut names);
-                for &(atom, _) in &names {
+                let mut decls = LexDecls::new();
+                declare_param_names(self.arena, pat, BindingKind::Catch, &mut decls);
+                let param = core::iter::once(pat);
+                analyze_params(self.arena, param, &mut decls, self.atom_eval);
+                for decl in decls {
                     let (local, wide) = self.alloc_local_slot(span)?;
-                    self.bind_local_slot(atom, BindingKind::Catch, local, wide, 0, false, false)?;
+                    let (at, early) = (decl.init_pos, decl.needs_tdz);
+                    self.bind_local_slot(decl.atom, decl.kind, local, wide, at, early, false)?;
+                    if early {
+                        self.emit_reset_local(local, wide, span)?;
+                    }
                 }
                 self.bind_pattern_from_reg(pat, reg, span)?;
             }

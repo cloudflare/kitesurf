@@ -300,7 +300,10 @@ impl FreeScanner<'_> {
                             self.nested_function(*func);
                         }
                         PropAst::Spread { arg } => self.expr(*arg),
-                        PropAst::CoverInitialized { init, .. } => self.expr(*init),
+                        PropAst::CoverInitialized { name, init } => {
+                            self.note(*name);
+                            self.expr(*init);
+                        }
                     }
                 }
             }

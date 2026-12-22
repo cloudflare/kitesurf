@@ -326,6 +326,12 @@ impl<'a> Compiler<'a> {
         {
             return Ok(());
         }
+        self.emit_global_check(atom, span)
+    }
+
+    /// Reads a global, which throws if it has no value yet. The position alone cannot tell: the
+    /// default in `let {a, b = (a = 1)} = x` stands before the end of the declaration of `a`.
+    pub(crate) fn emit_global_check(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         let idx = self.chunk_atom_idx(atom)?;
@@ -520,34 +526,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<super::LValue, JsError> {
         let node = self.arena.expr(super::unwrap_paren(self.arena, target));
         match &node.kind {
-            ExprKind::Identifier(atom) => {
-                let (atom, at) = (*atom, node.span.start);
-                match self.resolve_name(atom)? {
-                    Resolved::Dynamic { depth } => {
-                        let scope = self.alloc_temp(span)?;
-                        self.emit_find_scope(atom, depth, scope, span)?;
-                        let mut fallback = None;
-                        self.emit_scope_branch(
-                            scope,
-                            span,
-                            |_| Ok(()),
-                            |this| {
-                                fallback = Some(this.prepare_static_name(atom, at, span)?);
-                                Ok(())
-                            },
-                        )?;
-                        let fallback = fallback.ok_or_else(|| {
-                            JsError::new(ErrorKind::InternalError, "missing static fallback")
-                        })?;
-                        Ok(super::LValue::Dynamic {
-                            scope,
-                            atom,
-                            fallback: Box::new(fallback),
-                        })
-                    }
-                    _ => self.prepare_static_name(atom, at, span),
-                }
-            }
+            ExprKind::Identifier(atom) => self.prepare_name(*atom, node.span.start, span),
             ExprKind::Member {
                 object, property, ..
             } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
@@ -624,6 +603,38 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Finds the variable that an assignment in front of position `at` names.
+    /// One that has no value yet cannot be assigned either.
+    pub(crate) fn prepare_name(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        span: Span,
+    ) -> Result<super::LValue, JsError> {
+        let Resolved::Dynamic { depth } = self.resolve_name(atom)? else {
+            return self.prepare_static_name(atom, at, span);
+        };
+        let scope = self.alloc_temp(span)?;
+        self.emit_find_scope(atom, depth, scope, span)?;
+        let mut fallback = None;
+        self.emit_scope_branch(
+            scope,
+            span,
+            |_| Ok(()),
+            |this| {
+                fallback = Some(this.prepare_static_name(atom, at, span)?);
+                Ok(())
+            },
+        )?;
+        let fallback = fallback
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing static fallback"))?;
+        Ok(super::LValue::Dynamic {
+            scope,
+            atom,
+            fallback: Box::new(fallback),
+        })
+    }
+
     fn prepare_static_name(
         &mut self,
         atom: Atom,
@@ -673,7 +684,7 @@ impl<'a> Compiler<'a> {
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
-                    self.emit_throw_reference_error(span)?;
+                    self.emit_global_check(atom, span)?;
                 }
                 let immutable = self
                     .lookup_binding_info(atom)
