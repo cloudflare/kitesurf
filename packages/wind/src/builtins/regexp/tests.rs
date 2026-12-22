@@ -472,3 +472,17 @@ fn production_fuel_finishes_d8_bounded_patterns() {
         assert!(elapsed < limit, "{source}: {elapsed:?}");
     }
 }
+
+#[test]
+fn backtracking_restores_nested_loops_and_open_groups() {
+    let source = r#"
+        [/(?:(?:-+)+){2,}b?a*/.exec('aab--'), /((a?)+)*c/.test('aaaa'),
+         /(?:(?:a?|b)?){2}c/.test('aab'), /(a?\1)a/.exec('a'), /(a*\1)a/.exec('aa'),
+         /(a{0,2}\1)(?=a){2}/.exec('-ab-a'), /([ab]{2}|\1\b){2}/.exec('aac'),
+         /((a)|b)*c/.exec('abc')].map((m) => JSON.stringify(m)).join(' ')
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        r#"["--"] false false ["a",""] ["aa","a"] ["",""] ["aa","aa"] ["abc","b",null]"#
+    );
+}
