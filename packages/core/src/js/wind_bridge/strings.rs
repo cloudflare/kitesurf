@@ -171,18 +171,15 @@ pub fn intern_units(vm: &mut Vm, units: &[u16], scratch: &mut Vec<u8>) -> String
     vm.heap.alloc_utf16(units)
 }
 
-/// Interns well-formed UTF-8 bytes into the Wind string arena.
-pub fn intern_utf8(vm: &mut Vm, bytes: &[u8], scratch: &mut Vec<u16>) -> StringId {
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        return StringId::EMPTY;
-    };
-    if text.is_empty() {
-        return StringId::EMPTY;
+/// Interns text into the Wind string arena, narrowing Latin-1.
+pub fn intern_text(vm: &mut Vm, text: &str) -> StringId {
+    match text.as_bytes() {
+        [] => StringId::EMPTY,
+        [byte] => StringId(u32::from(*byte) + 1),
+        bytes if text.is_ascii() => vm.heap.alloc_latin1(bytes),
+        _ => {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            intern_units(vm, &units, &mut Vec::new())
+        }
     }
-    if text.is_ascii() {
-        return vm.heap.alloc_latin1(text.as_bytes());
-    }
-    scratch.clear();
-    scratch.extend(text.encode_utf16());
-    vm.heap.alloc_utf16(scratch)
 }

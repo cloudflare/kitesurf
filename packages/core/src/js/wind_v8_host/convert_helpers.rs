@@ -10,17 +10,6 @@ use wind::vm::Vm;
 
 use super::super::handles::{SharedRef, VmSwap};
 
-pub(super) fn js_has_surrogates(value: &JsValue) -> bool {
-    let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
-    let Ok(test) = Reflect::get(&regexp, &JsValue::from_str("test")) else {
-        return true;
-    };
-    let Ok(test) = test.dyn_into::<js_sys::Function>() else {
-        return true;
-    };
-    Reflect::apply(&test, &regexp, &Array::of1(value)).map_or(true, |found| found.is_truthy())
-}
-
 pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue, id: ObjectId) {
     let proto = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
