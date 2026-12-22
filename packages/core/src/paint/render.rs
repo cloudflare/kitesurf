@@ -19,7 +19,7 @@ use wave_layout::FragmentId;
 use crate::paint::canvas::raster_hash;
 use crate::paint::damage::{damage_area, spread, DamageArea};
 use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
-use crate::wave_doc::WaveDoc;
+use crate::wave_doc::{count_visits, WaveDoc};
 use crate::{DomHandle, LayoutMode};
 
 // Mirrors the damage-summary cap: past it a list reads as overflow,
@@ -282,6 +282,7 @@ fn paint_outset(doc: &WaveDoc, node_id: NodeId) -> Option<f64> {
     let mut reach: f64 = 0.0;
     let mut stack = vec![node_id];
     while let Some(id) = stack.pop() {
+        count_visits(1);
         stack.extend(doc.dom.children(id));
         let Some(computed) = doc.dom.with_computed_style(id, outset_reach) else {
             continue;
@@ -317,6 +318,7 @@ fn walk_fragment_subtree(
         let Some(fragment) = tree.get(id) else {
             continue;
         };
+        count_visits(1);
         visit(id, fragment);
         let mut child = fragment.first_child;
         while let Some(child_id) = child {
@@ -557,6 +559,7 @@ fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
     use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     let mut ids = Vec::new();
+    count_visits(doc.dom.node_count());
     for (id, _) in doc.dom.iter_nodes() {
         let Some(check) = doc.dom.with_computed_style(id, |styles| {
             if styles
@@ -660,6 +663,20 @@ fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     layout.set_inline_keep_extent(Some(extent));
     layout.ensure_visible_inline_shaped(dom, text);
     layout.set_inline_keep_extent(keep);
+}
+
+/// Shape the text in the document `rows` of a clip that starts at `x`. One on the screen takes what
+/// a frame of the whole screen has, so that a small repaint does not look for text around itself.
+fn scroll_to_clip(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
+    let scroll = root_scroll(doc);
+    let screen = (scroll.y, scroll.y + doc.dom.viewport().height);
+    // Clips start on whole pixels, and the page can be scrolled by less than one.
+    // Text is shaped far enough around the screen to cover the difference.
+    if rows.0 > screen.0 - 1.0 && rows.1 < screen.1 + 1.0 {
+        scroll_to_rows(doc, scroll.x, screen);
+    } else {
+        scroll_to_rows(doc, x, rows);
+    }
 }
 
 pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
@@ -958,7 +975,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         let entry_scroll = root_scroll(&doc);
-        scroll_to_rows(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
+        scroll_to_clip(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
         // A document crop paints at scroll 0 so fixed boxes stay at the clip origin;
         // a viewport fragment keeps the entry scroll so fixed boxes stay pinned.
         if document_crop {

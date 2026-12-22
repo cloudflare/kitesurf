@@ -17,7 +17,7 @@ mod text_rects;
 pub use crate::query_ext::*;
 pub(crate) use text_rects::{Run, RunText};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollState {
     offsets: FxHashMap<FragmentId, PhysicalPoint>,
 }

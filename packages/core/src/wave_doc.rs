@@ -749,6 +749,14 @@ impl WaveDoc {
         reaches.map(|(&node, &reach)| (node, reach))
     }
 
+    /// Whether something can reach further out than in the last frame. A new color cannot, but
+    /// damage that names no element can be anything, and a list that scrolled moves its rows.
+    pub(crate) fn may_reach_further(&self) -> bool {
+        let is_unnamed =
+            !self.last_resolve_damage.is_empty() && self.last_resolve_paint_nodes.is_empty();
+        is_unnamed || !self.last_resolve_ink_nodes.is_empty() || !self.repainted_nodes.is_empty()
+    }
+
     /// Add what `nodes` drew before the restyle that replaced the styles in `restyled`. Those that
     /// are listed already were added when they first changed after the frame on screen.
     fn note_moved_ink(&mut self, nodes: &[NodeId], restyled: &[(NodeId, ElementStyles)]) {
@@ -2974,7 +2982,7 @@ thread_local! {
 }
 
 #[inline]
-fn count_visits(nodes: usize) {
+pub(crate) fn count_visits(nodes: usize) {
     #[cfg(test)]
     FLUSH_VISITS.set(FLUSH_VISITS.get() + nodes);
     let _ = nodes;

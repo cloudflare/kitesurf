@@ -28,6 +28,7 @@ impl LayoutEngine {
     }
 
     pub(crate) fn drop_far_lines(&mut self) {
+        self.shaped_view = None;
         for id in self.far_text() {
             let payload = self.fragments.evict_text(id);
             self.round_backup.set_payload(id, payload);

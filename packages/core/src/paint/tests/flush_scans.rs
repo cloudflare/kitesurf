@@ -64,9 +64,11 @@ fn set(dom: &DomHandle, id: &str, name: &str, value: &str) {
     settle(dom);
 }
 
+type Rects = Vec<(f32, f32, f32, f32)>;
+
 /// What the page shows, with the rects of all elements that a case changes. Two pages with the
 /// same markup number their nodes alike, so the bytes can be compared.
-fn view(dom: &DomHandle) -> (Vec<u8>, Vec<Vec<(f32, f32, f32, f32)>>) {
+fn view(dom: &DomHandle) -> (Vec<u8>, Vec<Rects>) {
     let ids = ["outer", "link", "icon", "mark", "em", "user", "box"];
     let rects = ids.map(|id| dom.test_client_rects(query_selector_id(dom, &format!("#{id}"))));
     (dom.render_scene(0, 0, 0, 0, false, true), rects.to_vec())
@@ -226,4 +228,65 @@ fn a_new_color_reads_neither_the_page_nor_the_other_icons() {
     assert_eq!(cost("#plain", "data-x", "1"), 0);
     assert_eq!(cost("#a7", "class", "hot"), 1, "only the icon in the link");
     assert_eq!(cost("#a7", "class", ""), 1);
+}
+
+/// Hover two items in turn and take a frame of each. This returns the damage and how many nodes
+/// were looked at from the event to the end of the frame. A sticky box holds the page, as in apps.
+fn hovers(elements: usize, rules: &str) -> Vec<(usize, String)> {
+    let rows = "<p><b>b</b><i>i</i><u>u</u></p>".repeat(elements / 4);
+    let body = format!(
+        "<style>.item{{height:20px}}.item:hover{{color:red}}{rules}</style>\
+         <div style='position:sticky;top:0'><div class=item>one</div><div class=item>two</div>\
+         <section>{rows}</section></div>"
+    );
+    let dom = laid_out(&body, 300);
+    dom.set_animation_events_requested(true);
+    let frame = || {
+        dom.resolve_layout();
+        let damage = dom.take_damage_summary();
+        let scene = dom.render_scene_clip(0, 0, 300, 40, false, true, false);
+        assert!(!scene.is_empty());
+        let pinned = dom.pinned_rects().expect("the sticky box");
+        assert_eq!(pinned.len(), 5);
+        damage
+    };
+    frame();
+    let hovers = [5.0, 25.0, 5.0].map(|y| {
+        let before = FLUSH_VISITS.get();
+        assert!(dom.set_hover_at(5.0, y));
+        let damage = frame();
+        (FLUSH_VISITS.get() - before, damage)
+    });
+    hovers.to_vec()
+}
+
+#[test]
+fn a_hover_costs_the_same_on_any_page_until_its_frame_is_done() {
+    let small = hovers(2_000, "");
+    for (visits, damage) in &small {
+        assert!((1..40).contains(visits), "{visits} nodes");
+        assert!(damage.contains("\"area\":[") && !damage.contains("\"area\":[]"));
+    }
+    assert_eq!(small, hovers(8_000, ""));
+}
+
+#[test]
+fn links_that_fade_together_do_not_order_the_page_on_every_frame() {
+    for (visits, _) in hovers(2_000, ".item{transition:color 9s}") {
+        assert!(visits < 100, "{visits} nodes");
+    }
+}
+
+#[test]
+fn a_clip_of_the_screen_shapes_no_text_around_it() {
+    let dom = laid_out(&"<p>text</p>".repeat(400), 300);
+    let shaped = || dom.doc.borrow().layout.fragments().text_bytes();
+    dom.render_scene(0, 0, 0, 0, false, true);
+    let screen = shaped();
+    for y in [0, 100, 260] {
+        dom.render_scene_clip(0, y, 300, 40, false, true, false);
+        assert_eq!(shaped(), screen, "a clip at {y}");
+    }
+    dom.render_scene_clip(0, 3_000, 300, 40, false, true, true);
+    assert!(shaped() > screen, "a clip far down has its text");
 }

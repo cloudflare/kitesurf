@@ -136,6 +136,18 @@ pub struct LayoutEngine {
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
+    /// Where no text near the screen lacked its lines when a frame last looked for some. All that
+    /// moves boxes or drops lines has to forget it.
+    shaped_view: Option<TextView>,
+}
+
+/// What besides the fragments decides which text is near the screen. The size of the screen is not
+/// in it, because a page gets a layout for a new one.
+#[derive(Debug, PartialEq)]
+struct TextView {
+    scroll: ScrollState,
+    keep_extent: Option<(f32, f32)>,
+    is_eviction_disabled: bool,
 }
 
 /// Layout position, scroll offset and visible rows that a fragment passes to its children, from
@@ -243,6 +255,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        self.shaped_view = None;
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
         self.laid_out_with = Some(inputs);
@@ -535,14 +548,24 @@ impl LayoutEngine {
         }
     }
 
-    /// Re-shape evicted inline blocks that intersect the current visible band.
+    /// Re-shape evicted inline blocks that intersect the current visible band. Finding them visits
+    /// every fragment of the page, so frames of the same view look only once.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn ensure_visible_inline_shaped(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
     ) -> usize {
+        let view = TextView {
+            scroll: self.scroll.clone(),
+            keep_extent: self.inline_keep_extent,
+            is_eviction_disabled: self.inline_eviction_disabled,
+        };
+        if self.shaped_view.as_ref() == Some(&view) {
+            return 0;
+        }
         let candidates = self.collect_reshape_candidates();
+        self.shaped_view = candidates.is_empty().then_some(view);
         let mut reshaped = 0usize;
         for (old_id, abs_y, reshape_band) in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
@@ -888,6 +911,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         run: impl FnOnce(&mut LayoutCtx<'_>) -> R,
     ) -> R {
+        self.shaped_view = None;
         let mut ctx = LayoutCtx::new(
             Some(doc),
             &self.boxes,

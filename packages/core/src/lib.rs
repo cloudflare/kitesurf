@@ -1393,6 +1393,7 @@ impl DomHandle {
                 layout_changed: bool,
                 had_construct_damage: bool,
                 bg_attachment_changed: bool,
+                may_reach_further: bool,
             }
             let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
             {
@@ -1436,6 +1437,7 @@ impl DomHandle {
                 layout_changed,
                 had_construct_damage,
                 bg_attachment_changed,
+                may_reach_further: doc.may_reach_further(),
             }
         }));
         drop(doc);
@@ -1467,7 +1469,7 @@ impl DomHandle {
                 if initial_resolve || outcome.layout_changed || has_non_repaint {
                     self.layout_epoch
                         .set(self.layout_epoch.get().wrapping_add(1));
-                } else if !outcome.damage.is_empty() || outcome.bg_attachment_changed {
+                } else if outcome.may_reach_further || outcome.bg_attachment_changed {
                     // Paint-only resolves keep layout_epoch warm so scroll excess survives
                     // spinners; refresh pinned ink rects for outline/box-shadow/filter edits.
                     if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {

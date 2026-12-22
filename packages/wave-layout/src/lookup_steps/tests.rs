@@ -260,6 +260,39 @@ fn reshaping_many_paragraphs_costs_one_walk_of_the_page() {
     );
 }
 
+/// Put the page at `y` and shape what is there, as each frame does. This returns the steps and how
+/// many texts got their lines.
+fn frame_at(page: &mut Page, y: f32) -> (usize, usize) {
+    let Page { doc, text, engine } = page;
+    engine.set_page_scroll(0.0, y);
+    let mut reshaped = 0;
+    let steps = during(|| reshaped = engine.ensure_visible_inline_shaped(doc, text));
+    (steps, reshaped)
+}
+
+#[test]
+fn frames_look_for_text_without_lines_once_per_view() {
+    const FAR: f32 = 6000.0;
+    for count in [500, 2_000] {
+        let mut page = Page::new(&"<p>text <span>more</span></p>".repeat(count));
+        let (steps, reshaped) = frame_at(&mut page, FAR);
+        assert!(steps > count && reshaped > 0, "text comes on screen");
+        frame_at(&mut page, FAR);
+        assert_eq!(frame_at(&mut page, FAR), (0, 0), "nothing changed");
+
+        let first = page.select("p")[0];
+        page.move_boxes(&[first], 1);
+        assert!(frame_at(&mut page, FAR).0 > count, "a layout drops lines");
+        frame_at(&mut page, FAR);
+        assert_eq!(frame_at(&mut page, FAR), (0, 0), "nothing changed");
+
+        page.engine.set_page_scroll(0.0, 0.0);
+        page.engine.drop_far_lines();
+        assert!(frame_at(&mut page, FAR).1 > 0, "lines went far away");
+        assert!(frame_at(&mut page, FAR / 2.0).0 > count, "a scroll");
+    }
+}
+
 #[test]
 fn first_layout_looks_up_in_proportion_to_the_page() {
     for (name, open, repeated) in [
