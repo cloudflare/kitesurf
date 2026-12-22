@@ -21,6 +21,7 @@ use crate::value::{ChunkId, Value};
 mod comments;
 mod full_compiler;
 mod jumps;
+mod operands;
 mod root;
 mod unresolved;
 

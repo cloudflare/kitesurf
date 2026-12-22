@@ -61,6 +61,19 @@ impl<'a> SinglePass<'a> {
         Err(())
     }
 
+    /// Whether the statement ends behind the current token. A line break is not enough when the
+    /// next line goes on with an operator, a call or a property.
+    pub(super) fn next_ends_statement(&mut self) -> R<bool> {
+        let next = self.peek()?;
+        Ok(match next.kind {
+            Tk::Eof | Tk::Punct(P::Semicolon | P::RBrace) => true,
+            Tk::Keyword(Kw::In | Kw::Instanceof) => false,
+            Tk::Ident(_) | Tk::Keyword(_) | Tk::Number(_) | Tk::Str => next.line_before,
+            Tk::Punct(P::PlusPlus | P::MinusMinus) => next.line_before,
+            _ => false,
+        })
+    }
+
     pub(super) fn is_expr_stmt_start(&self) -> bool {
         match self.cur.kind {
             Tk::Number(_)
@@ -535,12 +548,8 @@ impl<'a> SinglePass<'a> {
             self.expect_semicolon()?;
             return Ok(());
         }
-        let simple = if matches!(self.cur.kind, Tk::Ident(_) | Tk::Keyword(Kw::This)) {
-            let next = self.peek()?;
-            matches!(next.kind, Tk::Eof | Tk::Punct(P::Semicolon | P::RBrace)) || next.line_before
-        } else {
-            false
-        };
+        let simple = matches!(self.cur.kind, Tk::Ident(_) | Tk::Keyword(Kw::This))
+            && self.next_ends_statement()?;
         if simple {
             let ev = self.parse_primary()?;
             let reg = self.value_reg(ev, span)?;
