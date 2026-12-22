@@ -36,18 +36,40 @@ impl AttrReferences {
     /// Add the name at the start of `arguments`, the text after `attr(`.
     fn add(&mut self, arguments: &str) {
         let arguments = arguments.trim_start();
-        let is_name = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii();
-        let end = arguments.find(|ch| !is_name(ch)).unwrap_or(arguments.len());
+        // A placeholder such as `attr(<name>)` names no attribute.
+        if arguments.starts_with('<') {
+            return;
+        }
+        let is_name =
+            |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii();
+        let (name, rest) = match arguments.as_bytes().first().copied() {
+            Some(quote @ (b'"' | b'\'')) => {
+                let Some(end) = arguments[1..].find(char::from(quote)).map(|end| end + 1) else {
+                    self.any = true;
+                    return;
+                };
+                let name = &arguments[1..end];
+                if name.is_empty() || !name.chars().all(is_name) {
+                    self.any = true;
+                    return;
+                }
+                (name, &arguments[end + 1..])
+            }
+            _ => {
+                let end = arguments.find(|ch| !is_name(ch)).unwrap_or(arguments.len());
+                (&arguments[..end], &arguments[end..])
+            }
+        };
         // An escape, a namespace, a comment or a function such as `var()` follows no plain name.
-        let is_plain = arguments[end..]
+        let is_plain = rest
             .chars()
             .next()
             .is_none_or(|ch| ch.is_ascii_whitespace() || matches!(ch, ')' | ','));
-        if end == 0 || !is_plain {
+        if name.is_empty() || !is_plain {
             self.any = true;
             return;
         }
-        let name = arguments[..end].to_ascii_lowercase().into_boxed_str();
+        let name = name.to_ascii_lowercase().into_boxed_str();
         if !self.names.contains(&name) {
             self.names.push(name);
         }

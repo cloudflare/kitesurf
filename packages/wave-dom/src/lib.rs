@@ -2320,14 +2320,22 @@ impl Document {
         })
     }
 
+    /// Whether an attribute only reaches layout through the cascade. A style resolution turns its
+    /// change into layout damage when a rule gives it another box.
+    fn attr_only_reaches_layout_through_style(local: &LocalName, ns: NamespaceId) -> bool {
+        if ns != NamespaceId::None {
+            return false;
+        }
+        let name: &str = local;
+        matches!(name, "class" | "id" | "style" | "role")
+            || name.starts_with("data-")
+            || name.starts_with("aria-")
+    }
+
     /// Layout reads some attributes itself, such as spans and labels, so a restyle without any
     /// effect does not show that it can be left out. These names only reach it through styles.
     fn note_layout_attr_change(&mut self, local: &LocalName, ns: NamespaceId) {
-        let name: &str = local;
-        let only_styles = matches!(name, "class" | "id" | "style" | "role")
-            || name.starts_with("data-")
-            || name.starts_with("aria-");
-        if ns != NamespaceId::None || !only_styles {
+        if !Self::attr_only_reaches_layout_through_style(local, ns) {
             self.rare_doc_mut().has_unstyled_change = true;
             self.rare_doc_mut().has_unplaced_change = true;
         }
@@ -2636,6 +2644,18 @@ impl Document {
         rare.has_unstyled_change = true;
     }
 
+    /// Take the damage of styles out, if a layout has nothing else to do but maybe to paint.
+    /// Returns whether it did. New children and an emptied element count as something else.
+    pub fn take_lone_style_damage(&mut self) -> bool {
+        let mut others = self.damage();
+        others.remove(Damage::PAINT);
+        let is_alone = others == Damage::STYLE;
+        if is_alone {
+            self.damage.remove(Damage::STYLE);
+        }
+        is_alone
+    }
+
     /// Put back damage that was taken or refined. It is no new change.
     pub fn restore_damage(&mut self, damage: Damage) {
         if damage
@@ -2712,6 +2732,7 @@ impl Document {
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
         let is_shown_text = self.attr_is_shown_text(node, &local, ns);
+        let style_only = Self::attr_only_reaches_layout_through_style(&local, ns);
         let is_only_shown = self.attr_is_only_shown(node, &local, ns);
         let precise = is_only_shown
             || self.snapshot_before_attribute_change(
@@ -2764,7 +2785,7 @@ impl Document {
             self.follow_attributes(node);
         }
         self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, !is_shown_text);
+        self.mark_node_dirty(node, true, !is_shown_text && !style_only);
         if !precise {
             self.mark_style_change_at(node);
         }
@@ -2789,7 +2810,10 @@ impl Document {
         } else {
             let changes_boxes =
                 affects_generated_content || self.attr_changes_boxes(node, &local, ns);
-            let damage = attr_damage(affects_slots, affects_generated_content);
+            let mut damage = attr_damage(affects_slots, affects_generated_content);
+            if style_only && !affects_generated_content {
+                damage.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
+            }
             self.mark_attr_damage(node, damage, changes_boxes);
             self.note_layout_attr_change(&local, ns);
         }
@@ -2852,6 +2876,7 @@ impl Document {
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
         let is_shown_text = self.attr_is_shown_text(node, local, ns);
+        let style_only = Self::attr_only_reaches_layout_through_style(local, ns);
         let is_only_shown = self.attr_is_only_shown(node, local, ns);
         let precise = is_only_shown
             || self.snapshot_before_attribute_change(
@@ -2899,7 +2924,7 @@ impl Document {
             self.follow_attributes(node);
         }
         self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, !is_shown_text);
+        self.mark_node_dirty(node, true, !is_shown_text && !style_only);
         if !precise {
             self.mark_style_change_at(node);
         }
@@ -2922,7 +2947,10 @@ impl Document {
         } else {
             let changes_boxes =
                 affects_generated_content || self.attr_changes_boxes(node, local, ns);
-            let damage = attr_damage(affects_slots, affects_generated_content);
+            let mut damage = attr_damage(affects_slots, affects_generated_content);
+            if style_only && !affects_generated_content {
+                damage.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
+            }
             self.mark_attr_damage(node, damage, changes_boxes);
             self.note_layout_attr_change(local, ns);
         }

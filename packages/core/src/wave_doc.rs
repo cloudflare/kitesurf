@@ -1166,6 +1166,7 @@ impl WaveDoc {
             // The layout can go on without new styles, and takes the marks of the changed texts.
             // So nothing tells the next flush about them.
             self.font_needs = None;
+            self.restyled.is_resolved = true;
             return false;
         }
         self.dom.flush_slot_assignments();
@@ -1179,12 +1180,22 @@ impl WaveDoc {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
         let restyled = std::mem::take(&mut self.restyled);
-        if restyled.is_resolved
+        // Styles that wait for a render-blocking sheet are no work for a layout, and a pass on every
+        // read would find nothing to do. Their damage has to come back, because the resolution that
+        // follows the sheet reports no layout damage without it.
+        let holds_styles = self.has_pending_critical_resources()
+            && !self.replaced_layout_dirty
+            && self.dom.layout_dirty_nodes().is_empty()
+            && self.dom.take_lone_style_damage();
+        let is_up_to_date = restyled.is_resolved
             && !restyled.needs_layout
             && self
                 .layout
-                .restyle(&mut self.dom, &self.text, &restyled.faded)
-        {
+                .restyle(&mut self.dom, &self.text, &restyled.faded);
+        if holds_styles {
+            self.dom.mark_damage(Damage::STYLE);
+        }
+        if is_up_to_date {
             self.lay_out_fields();
             self.reveal_caret();
             return;
