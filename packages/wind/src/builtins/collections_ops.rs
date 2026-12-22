@@ -210,7 +210,7 @@ mod tests {
         );
         let static_a = Value::from_string(StringId(98));
         let base = heap.strings.intern_latin1(b"az");
-        let dynamic_a = Value::from_string(heap.strings.slice(base, 0, 1));
+        let dynamic_a = Value::from_string(heap.strings.slice_view(base, 0, 1));
         assert!(same_value_zero(static_a, dynamic_a, &heap));
         assert_eq!(
             hash_value(static_a, &mut heap),

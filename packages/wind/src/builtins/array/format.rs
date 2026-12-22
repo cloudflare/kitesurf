@@ -4,9 +4,10 @@
 
 //! `Array.prototype.toString` and `toLocaleString` formatting helpers.
 
-use super::join::{COMMA, JoinText};
+use super::join::COMMA;
 use super::ops;
 use crate::builtins::sval;
+use crate::string::TextBuilder;
 use super::*;
 
 pub(super) fn array_to_string(
@@ -46,10 +47,10 @@ pub(super) fn array_to_locale_string(
         vm.root_temp(options);
         let len = length_of(vm, host, this)?;
         let locale_atom = vm.atoms.intern("toLocaleString");
-        let mut out = JoinText::default();
+        let mut out = TextBuilder::default();
         for index in 0..len {
             if index > 0 {
-                out.push_sep(COMMA);
+                out.push_text(COMMA);
             }
             let value = get_at(vm, host, this, index)?;
             vm.root_temp(value);
@@ -64,9 +65,9 @@ pub(super) fn array_to_locale_string(
                 out.push_string(&vm.heap.strings, text);
                 continue;
             }
-            let mut active = Vec::new();
+            let mut active = ops::Active::new();
             ops::append_join_element(vm, host, value, &mut out, &mut active)?;
         }
-        Ok(out.finish(&mut vm.heap.strings))
+        Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
     })
 }

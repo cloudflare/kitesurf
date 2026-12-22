@@ -95,11 +95,8 @@ pub(crate) fn to_string_value(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Value, JsError> {
-    if value.is_string() {
-        return Ok(value);
-    }
-    if let Some(number) = value.as_f64() {
-        return Ok(sval(vm, &number_ops::number_to_string(number, 10)));
+    if let Some(id) = vm.heap.strings.primitive_text(value) {
+        return Ok(Value::from_string(id));
     }
     if value.is_object() {
         let primitive = to_primitive(vm, host, value, true)?;
@@ -132,8 +129,8 @@ pub(crate) fn to_number(
         return to_number(vm, host, primitive);
     }
     if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(number_ops::string_to_number(&text));
+        let strings = &vm.heap.strings;
+        return Ok(strings.with_text(id, number_ops::string_to_number));
     }
     ops::to_number(vm, host, value)
 }

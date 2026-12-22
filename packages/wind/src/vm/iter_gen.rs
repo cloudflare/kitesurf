@@ -231,11 +231,20 @@ fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     Value::from_object(object)
 }
 
-pub(crate) fn template_concat_values(
+pub(crate) fn template_concat_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
+    base: usize,
+    start: u8,
+    count: u8,
 ) -> Result<Value, JsError> {
+    let first = base + usize::from(start);
+    if let Some(parts) = vm.regs.get(first..first + usize::from(count))
+        && let Some(text) = vm.heap.strings.short_template(parts)
+    {
+        return Ok(Value::from_string(text));
+    }
+    let values = collect_window_values(vm, base, start, count);
     let mut result: Option<StringId> = None;
     for value in values {
         let base = vm.enter_roots();
@@ -253,7 +262,7 @@ pub(crate) fn template_concat_values(
             ));
         };
         result = Some(match result {
-            Some(left) => vm.heap.strings.try_rope(left, id)?,
+            Some(left) => vm.heap.strings.concat(left, id)?,
             None => id,
         });
     }
