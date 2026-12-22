@@ -150,7 +150,9 @@ struct GridSize {
     cols: usize,
 }
 struct Occupancy {
-    rows: Vec<Vec<bool>>,
+    bits: Vec<u64>,
+    words_per_row: usize,
+    rows: usize,
     cols: usize,
 }
 struct Laid {
@@ -2859,8 +2861,11 @@ fn place(
 ) -> GridSize {
     let cols = (nc + co).clamp(1, MAX_TRACKS);
     let rows = (nr + ro).clamp(1, MAX_TRACKS);
+    let words_per_row = cols.div_ceil(64);
     let mut occ = Occupancy {
-        rows: vec![vec![false; cols]; rows],
+        bits: vec![0; rows * words_per_row],
+        words_per_row,
+        rows,
         cols,
     };
     for i in items.iter_mut() {
@@ -3101,7 +3106,7 @@ fn minor_extent(
     (ro, co): (usize, usize),
 ) -> usize {
     let (placed, base, origin) = if column_flow {
-        (occ.rows.len(), base_rows, ro)
+        (occ.rows, base_rows, ro)
     } else {
         (occ.cols, base_cols, co)
     };
@@ -3113,21 +3118,65 @@ fn minor_extent(
     needed.max().unwrap_or(1).max(placed).max(base).max(1)
 }
 
+fn low_mask(bits: usize) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn any_set(bits: &[u64], base: usize, start: usize, end: usize) -> bool {
+    let first = start / 64;
+    let last = (end - 1) / 64;
+    let start_bit = start % 64;
+    let end_bit = (end - 1) % 64 + 1;
+    if first == last {
+        return bits[base + first] & low_mask(end_bit) & !low_mask(start_bit) != 0;
+    }
+    if bits[base + first] & !low_mask(start_bit) != 0 {
+        return true;
+    }
+    for word in &bits[base + first + 1..base + last] {
+        if *word != 0 {
+            return true;
+        }
+    }
+    bits[base + last] & low_mask(end_bit) != 0
+}
+
+fn set_bits(bits: &mut [u64], base: usize, start: usize, end: usize) {
+    let first = start / 64;
+    let last = (end - 1) / 64;
+    let start_bit = start % 64;
+    let end_bit = (end - 1) % 64 + 1;
+    if first == last {
+        bits[base + first] |= low_mask(end_bit) & !low_mask(start_bit);
+        return;
+    }
+    bits[base + first] |= !low_mask(start_bit);
+    for word in &mut bits[base + first + 1..base + last] {
+        *word = u64::MAX;
+    }
+    bits[base + last] |= low_mask(end_bit);
+}
+
 impl Occupancy {
     fn fits(&self, r: usize, c: usize, rs: usize, cs: usize) -> bool {
         let re = r.saturating_add(rs);
         let ce = c.saturating_add(cs);
-        re <= MAX_TRACKS
-            && ce <= MAX_TRACKS
-            && !(r..re).any(|y| {
-                (c..ce).any(|x| {
-                    self.rows
-                        .get(y)
-                        .and_then(|row| row.get(x))
-                        .copied()
-                        .unwrap_or(false)
-                })
-            })
+        if re > MAX_TRACKS || ce > MAX_TRACKS {
+            return false;
+        }
+        let re = re.min(self.rows);
+        let ce = ce.min(self.cols);
+        if r >= re || c >= ce {
+            return true;
+        }
+        (r..re).all(|y| {
+            let base = y * self.words_per_row;
+            !any_set(&self.bits, base, c, ce)
+        })
     }
     fn mark(&mut self, r: usize, c: usize, rs: usize, cs: usize) {
         let (re, ce) = (
@@ -3137,18 +3186,29 @@ impl Occupancy {
         if r >= re || c >= ce {
             return;
         }
-        if self.rows.len() < re {
-            let cols = self.cols;
-            self.rows.resize_with(re, || vec![false; cols]);
-        }
         if self.cols < ce {
-            for row in &mut self.rows {
-                row.resize(ce, false);
-            }
             self.cols = ce;
+            let needed = ce.div_ceil(64);
+            if needed > self.words_per_row {
+                let words = needed.max(self.words_per_row * 2);
+                let mut bits = vec![0u64; self.rows * words];
+                for row in 0..self.rows {
+                    let src = row * self.words_per_row;
+                    let dst = row * words;
+                    bits[dst..dst + self.words_per_row]
+                        .copy_from_slice(&self.bits[src..src + self.words_per_row]);
+                }
+                self.bits = bits;
+                self.words_per_row = words;
+            }
         }
-        for row in &mut self.rows[r..re] {
-            row[c..ce].fill(true);
+        if self.rows < re {
+            self.bits.resize(re * self.words_per_row, 0);
+            self.rows = re;
+        }
+        for y in r..re {
+            let base = y * self.words_per_row;
+            set_bits(&mut self.bits, base, c, ce);
         }
     }
 }
