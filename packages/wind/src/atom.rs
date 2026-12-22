@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 12] = [
+const KNOWN_NAMES: [&str; 17] = [
     "prototype",
     "length",
     "name",
@@ -28,6 +28,11 @@ const KNOWN_NAMES: [&str; 12] = [
     "\0ks_fields",
     "then",
     "__ks_async_func_proto",
+    "enumerable",
+    "configurable",
+    "writable",
+    "get",
+    "set",
 ];
 
 impl Atom {
@@ -46,6 +51,11 @@ impl Atom {
     pub(crate) const FIELD_INIT: Self = Self(9);
     pub(crate) const THEN: Self = Self(10);
     pub(crate) const ASYNC_FUNCTION_PROTO: Self = Self(11);
+    pub(crate) const ENUMERABLE: Self = Self(12);
+    pub(crate) const CONFIGURABLE: Self = Self(13);
+    pub(crate) const WRITABLE: Self = Self(14);
+    pub(crate) const GET: Self = Self(15);
+    pub(crate) const SET: Self = Self(16);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -251,6 +261,16 @@ impl AtomTable {
         Atom(id)
     }
 
+    /// Returns the atom of a name that is already known. A page can ask for any number of
+    /// names that no object has, and none of them needs to be stored for the answer.
+    pub(crate) fn find(&self, name: &str) -> Option<Atom> {
+        let bytes = name.as_bytes();
+        let found = self.table.find(hash_bytes(bytes), |&id| {
+            bytes_equal(entry_bytes(&self.buf, &self.offsets, id), bytes)
+        })?;
+        Some(Atom(*found))
+    }
+
     /// Resolves an `Atom` back to its UTF-8 text.
     #[inline]
     pub fn resolve(&self, atom: Atom) -> Option<&str> {
@@ -372,12 +392,29 @@ mod tests {
             (Atom::FIELD_INIT, "\0ks_fields"),
             (Atom::THEN, "then"),
             (Atom::ASYNC_FUNCTION_PROTO, "__ks_async_func_proto"),
+            (Atom::ENUMERABLE, "enumerable"),
+            (Atom::CONFIGURABLE, "configurable"),
+            (Atom::WRITABLE, "writable"),
+            (Atom::GET, "get"),
+            (Atom::SET, "set"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());
         for (atom, name) in known {
             assert_eq!(table.intern(name), atom, "{name}");
         }
+    }
+
+    #[test]
+    fn finding_a_name_does_not_store_it() {
+        let mut table = AtomTable::with_known_names();
+        let known = table.len();
+        assert_eq!(table.find("value"), Some(Atom::VALUE));
+        assert_eq!(table.find("other"), None);
+        assert_eq!(table.len(), known);
+        let other = table.intern("other");
+        assert_eq!(table.find("other"), Some(other));
+        assert_eq!(table.find(""), None);
     }
 
     #[test]

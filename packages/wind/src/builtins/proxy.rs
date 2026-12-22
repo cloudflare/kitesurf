@@ -10,6 +10,7 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, Sl
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::plain_object::allows_any_answer;
 use crate::vm::{Vm, ops, unwrap_proxy};
 use super::reflect::{
     atom_key, bool_value, complete_descriptor, desc_is_accessor, desc_is_data, desc_is_generic,
@@ -571,7 +572,8 @@ pub fn proxy_get(
         let trap_args = [data.target, key, receiver];
         let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
         vm.root_temp(result);
-        if let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
+        if !allows_any_answer(vm, data.target, atom)
+            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
             && !target_desc.configurable.unwrap_or(false)
         {
             let violated = if desc_is_accessor(&target_desc) {
@@ -613,7 +615,8 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        if let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
+        if !allows_any_answer(vm, data.target, atom)
+            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
             && !target_desc.configurable.unwrap_or(false)
         {
             let violated = if desc_is_accessor(&target_desc) {

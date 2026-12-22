@@ -4,7 +4,8 @@
 
 //! Spread and holder-array calls.
 
-use super::super::{ExtOutcome, iter};
+use super::super::call::{call_ic, construct_ic};
+use super::super::{CallOutcome, ExtOutcome, iter};
 use super::{ExtArgs, error_outcome, holder_array_values, read_reg, set_dest};
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -33,6 +34,9 @@ pub(super) fn call_spread(
             Err(error) => return error_outcome(vm, instr_pc, error),
         }
     };
+    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
+        return outcome;
+    }
     let result = if construct {
         super::super::call::construct_value(vm, host, callee, &flattened)
     } else {
@@ -44,5 +48,190 @@ pub(super) fn call_spread(
             ExtOutcome::Continue
         }
         Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+/// Puts the arguments where a call without spread has them. The callee then runs in the current
+/// loop, not in a nested one. Returns `None` when an instruction cannot count that many.
+fn call_in_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    values: &[Value],
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    let callee = args.reg0();
+    let first = usize::from(callee) + if construct { 1 } else { 2 };
+    let end = first + values.len();
+    if end > usize::from(u8::MAX) {
+        return None;
+    }
+    if vm.regs.len() < base + end {
+        vm.regs.resize(base + end, Value::UNDEFINED);
+    }
+    vm.regs[base + first..base + end].copy_from_slice(values);
+    let argc = values.len() as u8;
+    let resume_pc = instr_pc + 2;
+    let outcome = if construct {
+        construct_ic(vm, host, callee, argc, instr_pc, resume_pc)
+    } else {
+        call_ic(vm, host, callee, argc, instr_pc, resume_pc)
+    };
+    Some(match outcome {
+        CallOutcome::Pushed => ExtOutcome::Pushed,
+        CallOutcome::Value(_) => ExtOutcome::Continue,
+        CallOutcome::Caught => ExtOutcome::Caught,
+        CallOutcome::Unhandled => ExtOutcome::Unhandled,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::counters::{Event, total};
+
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn spread_arguments_reach_every_kind_of_callee() {
+        for (source, expected) in [
+            (
+                "((a, ...rest) => [a, rest.length, rest])(...[1, 2, 3])",
+                "1,2,2,3",
+            ),
+            ("((...rest) => rest.length)(...[], ...[])", "0"),
+            (
+                "((...rest) => rest)(0, ...[1.5, 2], 'x', ...'yz', ...new Set([3]))",
+                "0,1.5,2,x,y,z,3",
+            ),
+            (
+                "((a, b = 7, ...rest) => [a, b, rest.length])(...[, undefined])",
+                ",7,0",
+            ),
+            (
+                "(function () { return arguments.length })(...Array(300))",
+                "300",
+            ),
+            (
+                "((...rest) => rest.length + rest[299])(...Array(300).fill(1))",
+                "301",
+            ),
+            ("Math.max(...[1, 9, 3])", "9"),
+            (
+                "({ x: 5, m(...a) { return this.x + a.length } }).m(...[1, 2])",
+                "7",
+            ),
+            (
+                "(function (a, b) { return this.x + a + b }).bind({ x: 1 }, 2)(...[3])",
+                "6",
+            ),
+            ("(function (a) { return this + a }).call(...[1, 2])", "3"),
+            ("new Proxy((a, b) => a * b, {})(...[3, 4])", "12"),
+            (
+                "[...(function* (a, b) { yield a; yield b })(...[1, 2])]",
+                "1,2",
+            ),
+            ("new Date(...[2020, 1, 3]).getDate()", "3"),
+            (
+                "new (class { constructor(...a) { this.n = a.length } })(...[1, 2, 3]).n",
+                "3",
+            ),
+            (
+                "(() => { class A { constructor(...a) { this.a = a } } \
+                 class B extends A { constructor(...a) { super(...a, 9) } } \
+                 class C extends B {} return new C(...[1, 2]).a })()",
+                "1,2,9",
+            ),
+            (
+                "new (function F(a) { this.a = a }.bind(null, 4))(...[5]).a",
+                "4",
+            ),
+            ("Reflect.ownKeys(new Array(...[3])).join()", "length"),
+        ] {
+            assert_eq!(eval(&format!("String({source})")), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn errors_and_changed_iterators_behave_as_before() {
+        for (source, expected) in [
+            (
+                "const f = (...a) => { throw a.length }; let seen; \
+                 try { f(...[1, 2]) } catch (e) { seen = e } finally { seen += '!' } seen",
+                "2!",
+            ),
+            (
+                "const names = []; for (const f of [() => (void 0)(...[1]), () => ({}).m(...[1]), \
+                     () => (class {})(...[]), () => new (() => {})(...[]), () => ((a) => a)(...5), \
+                     () => ((a) => a)(...null)]) try { f() } catch (e) { names.push(e.name) } \
+                     names.join()",
+                "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+            ),
+            (
+                "const deep = (...a) => deep(...a, 1); let name; try { deep() } catch (e) { name \
+                     = e.name } name",
+                "RangeError",
+            ),
+            (
+                "const list = [1, 2], values = Array.prototype[Symbol.iterator]; \
+                 Array.prototype[Symbol.iterator] = function* () { yield 'patched' }; \
+                 const seen = [((...a) => a.length)(...list), [...list].length]; \
+                 Array.prototype[Symbol.iterator] = values; seen.join()",
+                "1,1",
+            ),
+            (
+                "const proto = Object.getPrototypeOf([][Symbol.iterator]()), next = proto.next; \
+                     let calls = 0; \
+                 proto.next = function () { calls++; return next.call(this) }; \
+                 const sum = ((a, b) => a + b)(...[1, 2]); proto.next = next; [sum, calls].join()",
+                "3,3",
+            ),
+            (
+                "const list = [1, 2, 3]; const more = { *[Symbol.iterator]() { list.length = 0; \
+                     yield {} } }; \
+                 [((...a) => a.length)(...list, ...more), list.length].join()",
+                "4,0",
+            ),
+            (
+                "const a = [1, , 3]; const copy = [...a]; [copy.length, 1 in copy, [...copy, \
+                     ...a, 4].length].join()",
+                "3,true,7",
+            ),
+            (
+                "const a = [1, 2], b = [...a], c = [...a, , 'x'], d = [...'hi', ...a]; \
+                     b.push(0.5); a[0] = 9; \
+                 [b, c.length, 2 in c, d].join(';')",
+                "1,2,0.5;4;false;h,i,1,2",
+            ),
+            (
+                "let closed = 0; const it = { [Symbol.iterator]: () => it, \
+                     next: () => { throw 'stop' }, return: () => { closed++ } }; let seen; \
+                 try { ((...a) => a)(...it) } catch (e) { seen = e } [seen, closed].join()",
+                "stop,0",
+            ),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn spread_calls_start_no_nested_loop() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const list = [1, 2, 3]; const f = (a, ...rest) => a + rest.length; \
+                 class P { constructor(a, b) { this.b = b } } \
+                 function run(n) { let sum = 0; \
+                     for (let i = 0; i < n; i++) sum += f(...list) + f(i, ...list) + new \
+                     P(...list).b; \
+                     return sum }",
+            )
+            .expect("setup");
+        let before = total(Event::NestedRun);
+        assert_eq!(engine.eval_script("run(10)").expect("run"), "125");
+        assert_eq!(total(Event::NestedRun) - before, 1);
     }
 }

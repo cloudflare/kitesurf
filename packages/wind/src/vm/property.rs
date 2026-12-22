@@ -11,6 +11,8 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod array_set_length;
 mod spread;
+mod store;
+pub(crate) use store::{add_property, change_attributes, store_in_shape};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -268,6 +270,9 @@ pub fn set_property(
     let Some(id) = target.as_object() else {
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
+    if super::plain_object::assign(vm, id, atom, value) {
+        return Ok(true);
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let result = host.host_set_prop(vm, header.host_handle(), target, atom, value)?;
@@ -424,7 +429,13 @@ pub fn get_element(
         return get_index(vm, host, recv, index);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
-    get_property(vm, host, recv, atom)
+    let plain = recv
+        .as_object()
+        .and_then(|id| super::plain_object::read(vm, id, atom));
+    match plain {
+        Some(found) => Ok(found.unwrap_or(Value::UNDEFINED)),
+        None => get_property(vm, host, recv, atom),
+    }
 }
 #[inline]
 pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
@@ -657,6 +668,9 @@ pub fn set_element(
         return set_index(vm, host, target, index, value, strict);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
+    if let Some(id) = target.as_object() {
+        store::leave_shape_of_map(vm, id, atom)?;
+    }
     set_property(vm, host, target, atom, value, strict)
 }
 fn set_index(
@@ -822,7 +836,9 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
-    if excluded.is_none() && spread::copy_plain(vm, dest_id, id) {
+    if excluded.is_none() && spread::copy_plain(vm, dest_id, id)
+        || spread::copy_listed(vm, host, dest_id, id, excluded)?
+    {
         return Ok(());
     }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;
