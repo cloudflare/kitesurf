@@ -294,7 +294,6 @@ F test/staging/sm/RegExp/constructor-regexp.js
 F test/staging/sm/RegExp/ignoreCase-non-latin1-to-latin1.js
 F test/staging/sm/RegExp/unicode-back-reference.js
 F test/staging/sm/String/matchAll.js
-F test/staging/sm/String/string-upper-lower-mapping.js
 F test/staging/sm/Symbol/as-base-value.js
 F test/staging/sm/Symbol/toStringTag.js
 F test/staging/sm/TypedArray/constructor-ArrayBuffer-species-wrap.js
