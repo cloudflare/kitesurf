@@ -739,6 +739,10 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
+        // Annex B lets a sloppy `for (var a = 1 in object)` run its initializer once.
+        if let &ForHead::Var(VarKind::Var, decls) = left {
+            self.compile_var_decl(VarKind::Var, decls, span, ctx)?;
+        }
         let needs_tdz_scope = match left {
             ForHead::Var(
                 VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
