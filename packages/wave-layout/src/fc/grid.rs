@@ -5818,13 +5818,6 @@ fn finite(v: f32) -> f32 {
 fn clamp(v: f32, min: f32, max: f32) -> f32 {
     finite(v).max(min).min(max.max(min))
 }
-fn block_from_inline(v: f32, r: f32, m: WritingMode) -> f32 {
-    if m.is_vertical() {
-        v * r
-    } else {
-        v / r
-    }
-}
 fn inline_from_block(v: f32, r: f32, m: WritingMode) -> f32 {
     if m.is_vertical() {
         v / r
