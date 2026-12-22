@@ -543,6 +543,7 @@ impl Builder<'_> {
         if is_direct_inline_host(kind)
             && !needs_full
             && !is_editing_host(self.doc, node)
+            && !self.tree.style_by_id(style).is_multicol()
             && self.is_pure_inline_dom_subtree(node, 0)
         {
             let mut box_node = BoxNode::new(kind, Some(node), style);
@@ -1111,8 +1112,9 @@ impl Builder<'_> {
     }
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
+        let multicol = self.tree.style_by_id(style).is_multicol();
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        let (mut read, mut has_block) = (0usize, false);
+        let (mut read, mut has_block) = (0usize, multicol);
         while read < children.len() {
             let child = children[read];
             if self.box_is_oof(child) {

@@ -56,6 +56,134 @@ fn assert_rects(
     }
 }
 
+fn ahem_doc(html: &str) -> DomHandle {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    super::form_control_baseline::deliver_ahem(&dom);
+    dom.resolve_layout();
+    dom
+}
+
+fn line_rects(dom: &DomHandle, selector: &str) -> Vec<(f32, f32, f32, f32)> {
+    let id = dom.query_selector(selector).expect("query parses");
+    assert!(id > 0, "selector must match: {selector}");
+    let node = dom.resolve_node_id(id as u32).expect("live element");
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let scroll = wave_layout::query::ScrollState::default();
+    let mut out = Vec::new();
+    let mut stack: Vec<_> = tree.fragments_for_node(node).to_vec();
+    while let Some(frag_id) = stack.pop() {
+        let Some(fragment) = tree.get(frag_id) else {
+            continue;
+        };
+        if let Some(origin) = wave_layout::query::absolute_border_rect(tree, frag_id, &scroll) {
+            for line in tree.lines_for(fragment) {
+                out.push((
+                    origin.x + line.rect.x,
+                    origin.y + line.rect.y,
+                    line.rect.width,
+                    line.rect.height,
+                ));
+            }
+        }
+        stack.extend(tree.children(frag_id));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    out
+}
+
+fn assert_line_start(actual: (f32, f32, f32, f32), x: f32, y: f32, label: &str) {
+    assert!(
+        (actual.0 - x).abs() < 0.02 && (actual.1 - y).abs() < 0.02,
+        "{label}: got {actual:?}, want start ({x}, {y})"
+    );
+}
+
+#[test]
+fn inline_only_multicol_balances_lines() {
+    let words = vec!["AAAAAAAAAA"; 8].join(" ");
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}</style>\
+         <div id=m style=\"columns:2;column-gap:0;width:200px;font:10px/10px Ahem\">{words}</div>"
+    );
+    let dom = ahem_doc(&html);
+    let id = dom.query_selector("#m").expect("query parses") as u32;
+    assert_rect(
+        dom.test_get_inline_aware_rect(id),
+        (0.0, 0.0, 200.0, 40.0),
+        "inline multicol container",
+    );
+    let lines = line_rects(&dom, "#m");
+    assert_eq!(lines.len(), 8, "line count: {lines:?}");
+    assert_line_start(lines[4], 100.0, 0.0, "line 5");
+}
+
+#[test]
+fn inline_only_multicol_keeps_breaks_and_inline_block() {
+    let line = "AAAAAAAAAA";
+    let body = format!(
+        "{line}<br>{line}<br>{line}<br>{line}<br>{line}<br>\
+         <span id=ib style=\"display:inline-block;vertical-align:top;width:20px;height:10px\"></span>AAAAAAAA<br>\
+         {line}<br>{line}"
+    );
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}</style>\
+         <div id=m style=\"columns:2;column-gap:0;width:200px;font:10px/10px Ahem\">{body}</div>"
+    );
+    let dom = ahem_doc(&html);
+    let id = dom.query_selector("#m").expect("query parses") as u32;
+    assert_rect(
+        dom.test_get_inline_aware_rect(id),
+        (0.0, 0.0, 200.0, 40.0),
+        "inline multicol with breaks",
+    );
+    let lines = line_rects(&dom, "#m");
+    assert_eq!(lines.len(), 8, "line count: {lines:?}");
+    assert_line_start(lines[4], 100.0, 0.0, "line 5");
+    let ib = dom.query_selector("#ib").expect("query parses") as u32;
+    assert_rect(
+        dom.test_get_inline_aware_rect(ib),
+        (100.0, 10.0, 20.0, 10.0),
+        "inline block in line 6",
+    );
+}
+
+#[test]
+fn inline_only_multicol_matches_fresh_after_text_change() {
+    let words = vec!["AAAAAAAAAA"; 8].join(" ");
+    let style = "columns:2;column-gap:0;width:200px;font:10px/10px Ahem";
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}</style>\
+         <div id=m style=\"{style}\">short</div>"
+    );
+    let dom = ahem_doc(&html);
+    let id = dom.query_selector("#m").expect("query parses") as u32;
+    assert!(dom.set_node_text(id, &words));
+    dom.resolve_layout();
+    let fresh_html = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}</style>\
+         <div id=m style=\"{style}\">{words}</div>"
+    );
+    let fresh = ahem_doc(&fresh_html);
+    let fresh_id = fresh.query_selector("#m").expect("query parses") as u32;
+    assert_rect(
+        dom.test_get_inline_aware_rect(id),
+        fresh.test_get_inline_aware_rect(fresh_id),
+        "container after text change",
+    );
+    let changed = line_rects(&dom, "#m");
+    let expected = line_rects(&fresh, "#m");
+    assert_eq!(changed.len(), expected.len(), "line count");
+    for (index, (got, want)) in changed.iter().zip(&expected).enumerate() {
+        assert_rect(
+            *got,
+            *want,
+            &format!("line {} after text change", index + 1),
+        );
+    }
+}
+
 #[test]
 fn columns_balance_fixed_height_boxes() {
     let body = "<div id=case style='width:300px;column-count:3;column-gap:10px'>\
@@ -581,5 +709,328 @@ fn column_balance_splits_only_when_an_avoid_box_starts_the_column() {
         &client_rects(t10, "#Ta"),
         &[(0.0, 0.0, 160.0, 40.0)],
         &["T10 Ta"],
+    );
+}
+
+fn doc_rects(html: &str, selectors: &[&str]) -> Vec<(f32, f32, f32, f32)> {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    selectors
+        .iter()
+        .map(|selector| {
+            let id = dom.query_selector(selector).expect("query parses");
+            assert!(id > 0, "selector must match: {selector}");
+            dom.test_get_inline_aware_rect(id as u32)
+        })
+        .collect()
+}
+
+fn doc_client_rects(html: &str, selector: &str) -> Vec<(f32, f32, f32, f32)> {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector(selector).expect("query parses");
+    assert!(id > 0, "selector must match: {selector}");
+    dom.test_client_rects(id as u32)
+}
+
+#[test]
+fn vertical_rl_columns_place_and_split() {
+    let v1 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-rl}\
+        .m{columns:2;column-gap:0;inline-size:200px;block-size:100px}\
+        .m>div{width:40px;height:50px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(v1, &["#m", "#a", "#b"]),
+        &[
+            (700.0, 0.0, 100.0, 200.0),
+            (760.0, 0.0, 40.0, 50.0),
+            (760.0, 100.0, 40.0, 50.0),
+        ],
+        &["v1 m", "v1 a", "v1 b"],
+    );
+    let v2 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-rl}\
+        .m{columns:2;column-gap:0;inline-size:200px;block-size:100px;direction:rtl}\
+        .m>div{width:40px;height:50px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(v2, &["#m", "#a", "#b"]),
+        &[
+            (700.0, 0.0, 100.0, 200.0),
+            (760.0, 150.0, 40.0, 50.0),
+            (760.0, 50.0, 40.0, 50.0),
+        ],
+        &["v2 m", "v2 a", "v2 b"],
+    );
+    let v3 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-rl}\
+        .m{columns:2;column-gap:0;inline-size:200px;block-size:100px}\
+        .m>div{width:40px;height:120px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(v3, &["#m", "#a", "#b"]),
+        &[
+            (700.0, 0.0, 100.0, 200.0),
+            (760.0, 0.0, 40.0, 120.0),
+            (760.0, 100.0, 40.0, 120.0),
+        ],
+        &["v3 m", "v3 a", "v3 b"],
+    );
+    let v10 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-rl}\
+        .m{columns:2;column-fill:auto;column-gap:0;inline-size:200px;block-size:100px}\
+        .m>div{width:40px;height:60px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div><div id=c></div></div>";
+    assert_rects(
+        &doc_rects(v10, &["#m", "#a", "#b"]),
+        &[
+            (700.0, 0.0, 100.0, 200.0),
+            (760.0, 0.0, 40.0, 60.0),
+            (720.0, 0.0, 40.0, 60.0),
+        ],
+        &["v10 m", "v10 a", "v10 b"],
+    );
+    assert_rects(
+        &doc_client_rects(v10, "#c"),
+        &[(700.0, 0.0, 20.0, 60.0), (780.0, 100.0, 20.0, 60.0)],
+        &["v10 c first", "v10 c second"],
+    );
+}
+
+#[test]
+fn vertical_lr_columns_place_and_split() {
+    let v4 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-lr}\
+        .m{columns:2;column-gap:10px;inline-size:200px;block-size:100px}\
+        .m>div{width:40px;height:120px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(v4, &["#m", "#a", "#b"]),
+        &[
+            (0.0, 0.0, 100.0, 200.0),
+            (0.0, 0.0, 40.0, 120.0),
+            (0.0, 105.0, 40.0, 120.0),
+        ],
+        &["v4 m", "v4 a", "v4 b"],
+    );
+    let v5 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-lr}\
+        .m{columns:2;column-gap:10px;inline-size:200px;block-size:100px;direction:rtl}\
+        .m>div{width:40px;height:120px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(v5, &["#m", "#a", "#b"]),
+        &[
+            (0.0, 0.0, 100.0, 200.0),
+            (0.0, 80.0, 40.0, 120.0),
+            (0.0, -25.0, 40.0, 120.0),
+        ],
+        &["v5 m", "v5 a", "v5 b"],
+    );
+    let v11 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-lr}\
+        .m{columns:2;column-fill:auto;column-gap:0;inline-size:200px;block-size:100px;direction:rtl}\
+        .m>div{width:40px;height:60px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div><div id=c></div></div>";
+    assert_rects(
+        &doc_rects(v11, &["#m", "#a", "#b"]),
+        &[
+            (0.0, 0.0, 100.0, 200.0),
+            (0.0, 140.0, 40.0, 60.0),
+            (40.0, 140.0, 40.0, 60.0),
+        ],
+        &["v11 m", "v11 a", "v11 b"],
+    );
+    assert_rects(
+        &doc_client_rects(v11, "#c"),
+        &[(80.0, 140.0, 20.0, 60.0), (0.0, 40.0, 20.0, 60.0)],
+        &["v11 c first", "v11 c second"],
+    );
+    let v14 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-lr}\
+        .m{columns:2;column-fill:auto;column-gap:0;inline-size:160px;block-size:60px}\
+        .c{position:relative;inline-size:80px;block-size:120px}\
+        .a{position:absolute;inset-block-end:0;inset-inline-end:0;width:20px;height:40px}</style>\
+        <div class=m id=m><div class=c id=c><div class=a id=a></div></div></div>";
+    assert_rects(
+        &doc_client_rects(v14, "#c"),
+        &[(0.0, 0.0, 60.0, 80.0), (0.0, 80.0, 60.0, 80.0)],
+        &["v14 c first", "v14 c second"],
+    );
+    assert_rects(
+        &doc_rects(v14, &["#a"]),
+        &[(40.0, 120.0, 20.0, 40.0)],
+        &["v14 a"],
+    );
+    let v14b = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-lr}\
+        .m{columns:2;column-fill:auto;column-gap:0;inline-size:160px;block-size:60px}\
+        .c{position:relative;inline-size:80px;block-size:120px}\
+        .a{position:absolute;inset-block-start:0;inset-inline-start:0;width:20px;height:40px}</style>\
+        <div class=m id=m><div class=c id=c><div class=a id=a></div></div></div>";
+    assert_rects(
+        &doc_rects(v14b, &["#a"]),
+        &[(0.0, 0.0, 20.0, 40.0)],
+        &["v14b a"],
+    );
+}
+
+#[test]
+fn vertical_avoid_splits_along_block_axis() {
+    let html = |mode: &str, dir: &str| {
+        format!(
+            "<!DOCTYPE html><style>body{{margin:0;writing-mode:{mode}}}\
+            .m{{columns:3;column-gap:10px;inline-size:500px;block-size:30px;direction:{dir}}}\
+            .m>div{{width:40px;height:160px;break-inside:avoid;min-block-size:40px}}</style>\
+            <div class=m id=m><div id=a></div><div id=b></div></div>"
+        )
+    };
+    let rl_ltr = html("vertical-rl", "ltr");
+    assert_rects(
+        &doc_rects(&rl_ltr, &["#m"]),
+        &[(770.0, 0.0, 30.0, 500.0)],
+        &["v6 m"],
+    );
+    assert_rects(
+        &doc_client_rects(&rl_ltr, "#a"),
+        &[(770.0, 0.0, 30.0, 160.0), (790.0, 170.0, 10.0, 160.0)],
+        &["v6 a first", "v6 a second"],
+    );
+    assert_rects(
+        &doc_client_rects(&rl_ltr, "#b"),
+        &[(770.0, 340.0, 30.0, 160.0), (790.0, 510.0, 10.0, 160.0)],
+        &["v6 b first", "v6 b second"],
+    );
+    let rl_rtl = html("vertical-rl", "rtl");
+    assert_rects(
+        &doc_client_rects(&rl_rtl, "#a"),
+        &[(770.0, 340.0, 30.0, 160.0), (790.0, 170.0, 10.0, 160.0)],
+        &["v7 a first", "v7 a second"],
+    );
+    assert_rects(
+        &doc_client_rects(&rl_rtl, "#b"),
+        &[(770.0, 0.0, 30.0, 160.0), (790.0, -170.0, 10.0, 160.0)],
+        &["v7 b first", "v7 b second"],
+    );
+    let lr_ltr = html("vertical-lr", "ltr");
+    assert_rects(
+        &doc_client_rects(&lr_ltr, "#a"),
+        &[(0.0, 0.0, 30.0, 160.0), (0.0, 170.0, 10.0, 160.0)],
+        &["v8 a first", "v8 a second"],
+    );
+    assert_rects(
+        &doc_client_rects(&lr_ltr, "#b"),
+        &[(0.0, 340.0, 30.0, 160.0), (0.0, 510.0, 10.0, 160.0)],
+        &["v8 b first", "v8 b second"],
+    );
+    let lr_rtl = html("vertical-lr", "rtl");
+    assert_rects(
+        &doc_client_rects(&lr_rtl, "#a"),
+        &[(0.0, 340.0, 30.0, 160.0), (0.0, 170.0, 10.0, 160.0)],
+        &["v9 a first", "v9 a second"],
+    );
+    assert_rects(
+        &doc_client_rects(&lr_rtl, "#b"),
+        &[(0.0, 0.0, 30.0, 160.0), (0.0, -170.0, 10.0, 160.0)],
+        &["v9 b first", "v9 b second"],
+    );
+}
+
+#[test]
+fn horizontal_rtl_columns_place_from_inline_end() {
+    let rtl = "<!DOCTYPE html><style>body{margin:0}\
+        .m{columns:2;column-gap:10px;width:200px;height:100px;direction:rtl}\
+        .m>div{width:60px;height:40px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(rtl, &["#m", "#a", "#b"]),
+        &[
+            (0.0, 0.0, 200.0, 100.0),
+            (140.0, 0.0, 60.0, 40.0),
+            (35.0, 0.0, 60.0, 40.0),
+        ],
+        &["v13 m", "v13 a", "v13 b"],
+    );
+    let ltr = "<!DOCTYPE html><style>body{margin:0}\
+        .m{columns:2;column-gap:10px;width:200px;height:100px}\
+        .m>div{width:60px;height:40px}</style>\
+        <div class=m id=m><div id=a></div><div id=b></div></div>";
+    assert_rects(
+        &doc_rects(ltr, &["#m", "#a", "#b"]),
+        &[
+            (0.0, 0.0, 200.0, 100.0),
+            (0.0, 0.0, 60.0, 40.0),
+            (105.0, 0.0, 60.0, 40.0),
+        ],
+        &["v15 m", "v15 a", "v15 b"],
+    );
+}
+
+#[test]
+fn nested_columns_cap_height_and_use_own_columns() {
+    let n3 = "<!DOCTYPE html><style>body{margin:0}\
+        .o{columns:2;column-fill:auto;height:100px;width:400px;column-gap:0}\
+        .i{columns:2;column-fill:auto}.i>div{height:50px}</style>\
+        <div class=o id=o><div class=i id=i><div id=a></div><div id=b></div>\
+        <div id=c></div><div id=d></div></div></div>";
+    assert_rects(
+        &doc_rects(n3, &["#o", "#i", "#a", "#b", "#c", "#d"]),
+        &[
+            (0.0, 0.0, 400.0, 100.0),
+            (0.0, 0.0, 200.0, 100.0),
+            (0.0, 0.0, 92.0, 50.0),
+            (0.0, 50.0, 92.0, 50.0),
+            (108.0, 0.0, 92.0, 50.0),
+            (108.0, 50.0, 92.0, 50.0),
+        ],
+        &["n3 o", "n3 i", "n3 a", "n3 b", "n3 c", "n3 d"],
+    );
+    let n4 = "<!DOCTYPE html><style>body{margin:0}\
+        .o{columns:2;column-fill:auto;height:100px;width:400px;column-gap:0}\
+        .i{columns:2}.i>div{height:30px}</style>\
+        <div class=o id=o><div class=i id=i><div id=a></div><div id=b></div>\
+        <div id=c></div><div id=d></div></div></div>";
+    assert_rects(
+        &doc_rects(n4, &["#o", "#i", "#a", "#b", "#c", "#d"]),
+        &[
+            (0.0, 0.0, 400.0, 100.0),
+            (0.0, 0.0, 200.0, 60.0),
+            (0.0, 0.0, 92.0, 30.0),
+            (0.0, 30.0, 92.0, 30.0),
+            (108.0, 0.0, 92.0, 30.0),
+            (108.0, 30.0, 92.0, 30.0),
+        ],
+        &["n4 o", "n4 i", "n4 a", "n4 b", "n4 c", "n4 d"],
+    );
+    let n5 = "<!DOCTYPE html><style>body{margin:0}\
+        .o{columns:2;column-fill:auto;height:100px;width:400px;column-gap:0}\
+        .i{columns:2;column-fill:auto;height:150px}.i>div{height:50px}</style>\
+        <div class=o id=o><div class=i id=i><div id=a></div><div id=b></div>\
+        <div id=c></div><div id=d></div></div></div>";
+    assert_rects(
+        &doc_client_rects(n5, "#i"),
+        &[(0.0, 0.0, 200.0, 100.0), (200.0, 0.0, 200.0, 50.0)],
+        &["n5 i first", "n5 i second"],
+    );
+    assert_rects(
+        &doc_rects(n5, &["#a", "#b", "#c", "#d"]),
+        &[
+            (0.0, 0.0, 92.0, 50.0),
+            (0.0, 50.0, 92.0, 50.0),
+            (108.0, 0.0, 92.0, 50.0),
+            (108.0, 50.0, 92.0, 50.0),
+        ],
+        &["n5 a", "n5 b", "n5 c", "n5 d"],
+    );
+    let n6 = "<!DOCTYPE html><style>body{margin:0;writing-mode:vertical-rl}\
+        .o{columns:2;column-fill:auto;inline-size:400px;block-size:100px;column-gap:0}\
+        .i{columns:2;column-fill:auto;inline-size:200px}.i>div{width:50px;height:50px}</style>\
+        <div class=o id=o><div class=i id=i><div id=a></div><div id=b></div>\
+        <div id=c></div><div id=d></div></div></div>";
+    assert_rects(
+        &doc_rects(n6, &["#o", "#i", "#a", "#b", "#c", "#d"]),
+        &[
+            (700.0, 0.0, 100.0, 400.0),
+            (700.0, 0.0, 100.0, 200.0),
+            (750.0, 0.0, 50.0, 50.0),
+            (700.0, 0.0, 50.0, 50.0),
+            (750.0, 108.0, 50.0, 50.0),
+            (700.0, 108.0, 50.0, 50.0),
+        ],
+        &["n6 o", "n6 i", "n6 a", "n6 b", "n6 c", "n6 d"],
     );
 }

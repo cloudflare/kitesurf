@@ -8,13 +8,14 @@ use rustc_hash::FxHashMap;
 
 use crate::box_tree::BoxTree;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
+use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ColumnFill, ColumnSpan};
 use crate::FragmentId;
 
 mod slice;
 use slice::{
     choose_cut, collect_breaks, columns_needed_strict, count_splits, sort_breaks, split_fragment,
-    Breaks,
+    BlockAxis, Breaks,
 };
 
 const MAX_COLUMNS: usize = 1024;
@@ -78,21 +79,26 @@ fn choose_column_height(
     definite: Option<f32>,
     min_height: f32,
     max_height: f32,
+    limit: Option<f32>,
 ) -> f32 {
+    let cap = |height: f32| limit.map_or(height, |limit| height.min(limit.max(0.0)));
     if let Some(height) = definite {
         let height = height
             .clamp(min_height, max_height.max(min_height))
             .max(0.0);
+        let height = cap(height);
         return if fill == ColumnFill::Balance {
             balance_height(breaks, spec.count, height)
         } else {
             height
         };
     }
+    let natural = breaks.end.max(0.0);
+    let upper = cap(natural);
     if fill == ColumnFill::Auto {
-        return breaks.end.max(0.0);
+        return upper;
     }
-    balance_height(breaks, spec.count, breaks.end.max(0.0))
+    balance_height(breaks, spec.count, upper)
 }
 
 fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
@@ -128,21 +134,25 @@ fn place_segment_columns(
     tree: &mut FragmentTree,
     spec: ColumnSpec,
     mut remaining: Vec<FragmentId>,
-    seg_origin_abs: f32,
-    output_y: f32,
+    axis: BlockAxis,
+    seg_origin_flow: f32,
+    seg_output: f32,
+    inline_size: f32,
+    inline_reversed: bool,
     fill: ColumnFill,
     definite: Option<f32>,
     min_height: f32,
     max_height: f32,
+    limit: Option<f32>,
     slice_budget: &mut usize,
 ) -> (f32, u32, Vec<FragmentId>) {
     if remaining.is_empty() {
         return (0.0, 0, Vec::new());
     }
     let mut breaks = Breaks::default();
-    collect_breaks(boxes, tree, &remaining, seg_origin_abs, &mut breaks);
+    collect_breaks(boxes, tree, &remaining, axis, seg_origin_flow, &mut breaks);
     sort_breaks(&mut breaks);
-    let height = choose_column_height(&breaks, spec, fill, definite, min_height, max_height);
+    let height = choose_column_height(&breaks, spec, fill, definite, min_height, max_height, limit);
     let mut source_of: FxHashMap<FragmentId, usize> = FxHashMap::default();
     let mut ordered: Vec<(usize, usize, FragmentId)> = Vec::with_capacity(remaining.len());
     let mut next_seq = remaining.len();
@@ -168,8 +178,10 @@ fn place_segment_columns(
             let Some(child) = tree.get(child_id) else {
                 continue;
             };
-            let child_top = child.border_rect.y - seg_origin_abs;
-            let child_bottom = child_top + child.border_rect.height;
+            let child_flow = axis.flow(child.border_rect) - seg_origin_flow;
+            let child_extent = axis.extent(child.border_rect);
+            let child_top = child_flow;
+            let child_bottom = child_top + child_extent;
             if child_top >= cut - EPS {
                 next_remaining.push(child_id);
                 continue;
@@ -178,16 +190,14 @@ fn place_segment_columns(
                 placed.push((child_id, cursor));
                 continue;
             }
-            let cut_abs = seg_origin_abs + cut;
-            let needed = count_splits(tree, child_id, child.border_rect.y, cut_abs);
+            let needed = count_splits(tree, child_id, child_top, cut, axis);
             if needed > *slice_budget {
                 hit_budget = true;
                 placed.push((child_id, cursor));
                 continue;
             }
             *slice_budget -= needed;
-            if let Some(continuation) =
-                split_fragment(boxes, tree, child_id, child.border_rect.y, cut_abs)
+            if let Some(continuation) = split_fragment(boxes, tree, child_id, child_top, cut, axis)
             {
                 let source = source_of.get(&child_id).copied().unwrap_or(0);
                 let seq = next_seq;
@@ -229,16 +239,26 @@ fn place_segment_columns(
     let mut used_height = 0.0f32;
     for (index, placed) in columns.iter().enumerate() {
         let col_start = placed.first().map_or(0.0, |&(_, start)| start);
-        let dx = index as f32 * (spec.width + spec.gap);
-        let dy = output_y - col_start;
+        let inline_offset = index as f32 * (spec.width + spec.gap);
+        let inline_shift = if inline_reversed {
+            inline_size - spec.width - inline_offset
+        } else {
+            inline_offset
+        };
         for &(id, _) in placed {
             let Some(fragment) = tree.get_mut(id) else {
                 continue;
             };
-            let flow_bottom = fragment.border_rect.y - seg_origin_abs + fragment.border_rect.height;
-            used_height = used_height.max(flow_bottom - col_start);
-            fragment.border_rect.x += dx;
-            fragment.border_rect.y += dy;
+            let rect = fragment.border_rect;
+            let flow_end = axis.flow(rect) - seg_origin_flow + axis.extent(rect);
+            used_height = used_height.max(flow_end - col_start);
+            let new_flow = axis.flow(rect) + seg_output - col_start;
+            axis.place(&mut fragment.border_rect, new_flow);
+            if axis.vertical {
+                fragment.border_rect.y += inline_shift;
+            } else {
+                fragment.border_rect.x += inline_shift;
+            }
         }
     }
     ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
@@ -261,9 +281,31 @@ pub(crate) fn layout_columns(
     definite_height: Option<f32>,
     min_height: f32,
     max_height: f32,
-    _content_origin_x: f32,
+    content_origin_x: f32,
     content_origin_y: f32,
+    fragmentainer: Option<(f32, f32)>,
 ) -> (f32, u32) {
+    let mode = style.writing_mode;
+    let dir = style.direction;
+    let vertical = mode.is_vertical();
+    let provisional_block = definite_height.unwrap_or(0.0);
+    let origin = if vertical {
+        if mode.starts_right() {
+            content_origin_x + provisional_block
+        } else {
+            content_origin_x
+        }
+    } else {
+        content_origin_y
+    };
+    let axis = BlockAxis::new(mode, origin);
+    let inline_size =
+        spec.width * spec.count as f32 + spec.gap * (spec.count as f32 - 1.0).max(0.0);
+    let inline_reversed = match (mode, dir) {
+        (WritingMode::SidewaysLr, Direction::Ltr) => true,
+        (_, Direction::Rtl) => true,
+        _ => false,
+    };
     let initial_fragments = tree.len();
     let mut slice_budget = initial_fragments.saturating_mul(4).saturating_add(1024);
     let children: Vec<FragmentId> = tree.children(container).collect();
@@ -287,35 +329,39 @@ pub(crate) fn layout_columns(
     if !flow.is_empty() {
         segments.push(Segment::Flow(flow));
     }
-    let mut output_y = 0.0f32;
+    let mut output_block = 0.0f32;
     let mut tall_cursor = 0.0f32;
     let mut used_columns = 0u32;
     let mut final_children: Vec<FragmentId> = Vec::new();
     for segment in segments {
         match segment {
             Segment::Flow(children) => {
-                let seg_origin_abs = content_origin_y + tall_cursor;
                 let tall_end = children
                     .iter()
                     .filter_map(|&id| tree.get(id))
-                    .map(|f| f.border_rect.y + f.border_rect.height - content_origin_y)
+                    .map(|f| axis.flow(f.border_rect) + axis.extent(f.border_rect))
                     .fold(tall_cursor, f32::max);
-                let seg_output_y = output_y - tall_cursor;
+                let seg_output = output_block - tall_cursor;
+                let fragment_limit = fragmentainer.map(|(_, available)| available);
                 let (height, columns, ordered) = place_segment_columns(
                     boxes,
                     tree,
                     spec,
                     children,
-                    seg_origin_abs,
-                    seg_output_y,
+                    axis,
+                    tall_cursor,
+                    seg_output,
+                    inline_size,
+                    inline_reversed,
                     style.column_fill(),
                     definite_height,
                     min_height,
                     max_height,
+                    fragment_limit,
                     &mut slice_budget,
                 );
                 used_columns = used_columns.max(columns);
-                output_y += height;
+                output_block += height;
                 final_children.extend(ordered);
                 tall_cursor = tall_end;
             }
@@ -323,12 +369,12 @@ pub(crate) fn layout_columns(
                 let Some(spanner) = tree.get(id) else {
                     continue;
                 };
-                let tall_top = spanner.border_rect.y - content_origin_y;
-                let height = spanner.border_rect.height;
+                let tall_top = axis.flow(spanner.border_rect);
+                let height = axis.extent(spanner.border_rect);
                 if let Some(spanner) = tree.get_mut(id) {
-                    spanner.border_rect.y += output_y - tall_top;
+                    axis.place(&mut spanner.border_rect, output_block);
                 }
-                output_y += height;
+                output_block += height;
                 tall_cursor = tall_top + height;
                 used_columns = used_columns.max(1);
                 final_children.push(id);
@@ -341,11 +387,11 @@ pub(crate) fn layout_columns(
         used_columns,
         width: spec.width,
         gap: spec.gap,
-        content_height: output_y,
+        content_height: output_block,
     };
     let index = tree.push_column_info(info);
     if let Some(fragment) = tree.get_mut(container) {
         fragment.set_payload(FragmentPayload::Columns(index));
     }
-    (output_y, used_columns)
+    (output_block, used_columns)
 }

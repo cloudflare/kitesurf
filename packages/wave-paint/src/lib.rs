@@ -1089,6 +1089,40 @@ fn canvas_background(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn column_rule_rect(
+    content_abs: PhysicalRect,
+    offset: f32,
+    rule_width: f32,
+    vertical: bool,
+    reversed: bool,
+) -> PhysicalRect {
+    if vertical {
+        let center = if reversed {
+            content_abs.y + content_abs.height - offset
+        } else {
+            content_abs.y + offset
+        };
+        PhysicalRect {
+            x: content_abs.x,
+            y: center - rule_width * 0.5,
+            width: content_abs.width,
+            height: rule_width,
+        }
+    } else {
+        let center = if reversed {
+            content_abs.x + content_abs.width - offset
+        } else {
+            content_abs.x + offset
+        };
+        PhysicalRect {
+            x: center - rule_width * 0.5,
+            y: content_abs.y,
+            width: rule_width,
+            height: content_abs.height,
+        }
+    }
+}
+
 fn paint_fragment_entry<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
@@ -1454,15 +1488,25 @@ fn paint_fragment_entry<S: PaintSink>(
                 };
                 let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
                 let used = info.used_columns.min(info.count).max(1);
+                let box_style = cv.get_inherited_box();
+                let mode = *box_style.get_writing_mode();
+                let direction = *box_style.get_direction();
+                let vertical = !matches!(
+                    mode,
+                    style::values::computed::WritingModeProperty::HorizontalTb
+                );
+                let reversed = match (mode, direction) {
+                    (
+                        style::values::computed::WritingModeProperty::SidewaysLr,
+                        style::values::computed::DirectionProperty::Ltr,
+                    ) => true,
+                    (_, style::values::computed::DirectionProperty::Rtl) => true,
+                    _ => false,
+                };
                 for i in 1..used {
-                    let center =
-                        content_abs.x + i as f32 * (info.width + info.gap) - info.gap * 0.5;
-                    let rect = PhysicalRect {
-                        x: center - rule_width * 0.5,
-                        y: content_abs.y,
-                        width: rule_width,
-                        height: content_abs.height,
-                    };
+                    let offset = i as f32 * (info.width + info.gap) - info.gap * 0.5;
+                    let rect =
+                        column_rule_rect(content_abs, offset, rule_width, vertical, reversed);
                     sink.fill_rect(rect, color);
                 }
             }

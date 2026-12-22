@@ -16,7 +16,7 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
 use wave_dom::{Document, NodeId};
@@ -482,6 +482,11 @@ mod inner {
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline),
             definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
+            multicol_block: if multicol_spec.is_some() && style.column_fill() == ColumnFill::Auto {
+                explicit_content
+            } else {
+                None
+            },
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
@@ -556,6 +561,10 @@ mod inner {
         } else {
             explicit_content.unwrap_or(auto_min)
         };
+        let fragmentainer = space.fragmentainer_block_size.map(|block| {
+            let block = block.max(0.0);
+            (block, (block - space.fragmentainer_offset).max(0.0))
+        });
         let multicol_height = multicol_spec.map(|spec| {
             let (height, _) = crate::fc::multicol::layout_columns(
                 boxes,
@@ -568,6 +577,7 @@ mod inner {
                 max_h,
                 content_origin_x,
                 content_origin_y,
+                fragmentainer,
             );
             height
         });
@@ -705,6 +715,7 @@ mod inner {
         marker: Option<BoxId>,
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, span_inline: Option<f32>, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
+        multicol_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
         border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
@@ -806,6 +817,7 @@ mod inner {
             space.used_inline = None;
             space.used_block = None;
             space.border_override = None;
+            space.fragmentainer_block_size = None;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
                 reproject_space(&space, child_style.writing_mode, self.dir)
@@ -1031,6 +1043,9 @@ mod inner {
             };
             let mut space = self.child_space(style);
             space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
+            if let Some(block) = self.multicol_block {
+                space.fragmentainer_block_size = Some(block);
+            }
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
             space.bfc_inline_offset = self.bfc_inline_offset + margin_inline_start;
             space.bfc_container_inline = self.bfc_container_inline;
