@@ -144,7 +144,7 @@ fn ta_to_locale_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
@@ -168,7 +168,8 @@ fn ta_to_locale_string(
             vm.root_temp(value);
             let atom = vm.atoms.intern("toLocaleString");
             let func = get_property(vm, host, value, atom)?;
-            let text_value = vm.call_value(func, value, &[], host)?;
+            let locale_args = [arg(args, 0), arg(args, 1)];
+            let text_value = vm.call_value(func, value, &locale_args, host)?;
             vm.root_temp(text_value);
             out.push_str(&to_text(vm, host, text_value)?);
         }

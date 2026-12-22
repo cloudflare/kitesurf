@@ -543,3 +543,12 @@ fn slice_copies_forward_when_same_buffer_target_starts_inside_source() {
         "1,2,3,4,5,6,1,2,9,10|1,2|1,2,3,4,5,6,1,2,9,10",
     );
 }
+
+#[test]
+fn to_locale_string_passes_its_arguments_to_each_element() {
+    check(
+        "Number.prototype.toLocaleString = function (...a) { return this + ':' + a.join('/'); }; \
+         new Uint8Array([1, 2]).toLocaleString('de', 'opts')",
+        "1:de/opts,2:de/opts",
+    );
+}
