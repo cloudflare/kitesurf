@@ -15,6 +15,8 @@ use crate::parser::RegExpFlags;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{StringId, Value};
 
+mod decode;
+
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
 
@@ -532,7 +534,7 @@ pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsErro
     let flags = validate_regexp_flags(flags)?;
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let regress_flags = regress_flags(flags, unicode);
-    let codepoints = pattern_codepoints(pattern, unicode);
+    let codepoints = decode::decode_pattern(pattern, flags)?;
     regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
         .map(|_| ())
         .map_err(|err| {
@@ -557,7 +559,7 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
 fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let regress_flags = regress_flags(flags, unicode);
-    let codepoints = pattern_codepoints(pattern, unicode);
+    let codepoints = decode::decode_pattern(pattern, flags)?;
     let regex =
         regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags).map_err(|err| {
             JsError::new(
@@ -573,31 +575,6 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
         flags,
         named_groups: named.into(),
     })
-}
-
-fn pattern_codepoints(units: &[u16], unicode: bool) -> Vec<u32> {
-    if !unicode {
-        return units.iter().map(|&unit| u32::from(unit)).collect();
-    }
-    let mut out = Vec::with_capacity(units.len());
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if is_high_surrogate(unit)
-            && let Some(&low) = units.get(index + 1)
-            && is_low_surrogate(low)
-        {
-            let scalar = 0x1_0000
-                + (u32::from(unit - HIGH_SURROGATE_START) << 10)
-                + u32::from(low - LOW_SURROGATE_START);
-            out.push(scalar);
-            index += 2;
-            continue;
-        }
-        out.push(u32::from(unit));
-        index += 1;
-    }
-    out
 }
 
 fn scan_named_groups(pattern: &[u16], unicode_sets: bool) -> Vec<(Box<str>, u32)> {
@@ -702,25 +679,28 @@ fn decode_name_escape(pattern: &[u16], index: usize) -> (Option<u32>, usize) {
     if braced {
         cursor += 1;
     }
-    let limit = if braced { 6 } else { 4 };
     let mut value = 0u32;
     let mut digits = 0u8;
+    let mut overflow = false;
     while let Some(unit) = pattern.get(cursor).copied() {
         if braced && unit == u16::from(b'}') {
             cursor += 1;
-            return ((digits > 0).then_some(value), cursor);
+            return ((digits > 0 && !overflow).then_some(value), cursor);
         }
         let Some(digit) = hex_value(unit) else {
             break;
         };
-        value = (value << 4) | digit;
-        digits += 1;
+        value = value.saturating_mul(16).saturating_add(digit);
+        if value > 0x10_FFFF {
+            overflow = true;
+        }
+        digits = digits.saturating_add(1);
         cursor += 1;
-        if digits > limit || value > 0x10_FFFF {
+        if !braced && digits > 4 {
             return (None, cursor);
         }
     }
-    if braced || digits == 0 {
+    if braced || digits != 4 || overflow {
         return (None, cursor);
     }
     (Some(value), cursor)

@@ -135,6 +135,33 @@ fn last_index_property_storage_and_recompilation() {
 }
 #[test]
 #[rustfmt::skip]
+fn unicode_pattern_decoding_surrogates_and_case_folding() {
+    check(r#"JSON.stringify(/[\uD83D\uDC38]/u.exec("\u{1F438}"))"#, r#"["🐸"]"#);
+    check(r#"eval("/[\\uD83D\\uDC38]/u").test("\u{1F438}")"#, "true");
+    check(r#"new RegExp("\\uD83D\\uDC38","u").test("\u{1F438}")"#, "true");
+    check(r#"eval("/[\\\\uD83D" + String.fromCharCode(0xDC38) + "]/u").test("\u{1F438}")"#, "false");
+    check(r#"JSON.stringify(/\uD83D\uDC38?/u.exec("\uD83D"))"#, r#"[""]"#);
+    check(r#"/\uD83D\uDC38+/u.exec("\uD83D") === null"#, "true");
+    check(r#"/\u{10FFFF}/u.test("\u{10FFFF}")"#, "true");
+    check(r#"new RegExp("\\u{" + "0".repeat(100000) + "1234}","u").test("\u{1234}")"#, "true");
+    check(r#"/(\u0178)/i.test("\xFF") + "/" + /(\u0178)/u.test("\xFF") + "/" + /(\u0178)/ui.test("\xFF")"#, "true/false/true");
+    check(r#"/(\u017F)/iu.test("s") + "/" + /(k)/iu.test("\u212A")"#, "true/true");
+    check(r#"new RegExp("(?<a\\u0062>x)","").exec("x").groups.ab"#, "x");
+    check(r#"/(k)/iu.test("\u212A")"#, "true");
+    check(r#"new RegExp("(?<𝓑>brown)").exec("brown").groups["𝓑"]"#, "brown");
+    check(r#"/(k)/i.test("\u212A")"#, "false");
+}
+#[test]
+#[rustfmt::skip]
+fn surrogates_do_not_collide_with_private_use_text() {
+    check(r#"[/[\uD800-\uDFFF]/u.test("\uE012"), /\uD800/u.test("\uE000"), /^[\u{E000}-\u{10FFFF}]$/u.test("\uD800"), /[\uE000-\uF8FF]/u.test("\uD800"), /\uE800/i.test("\u017F"), /[\uE000-\uF8FF]/i.test("\u017F")].join("|")"#, "false|false|false|false|false|false");
+    check(r#"[/^\uD800a$/u.test("\uD800a"), /^a\uD800b$/u.test("a\uD800b"), /^a\uD800$/u.test("a\uD800")].join("|")"#, "true|true|true");
+    check(r#""\uE012a\uE013".replace(/[\uE000-\uF8FF]/g, "")"#, "a");
+    check(r#"/^[^\uD800-\uDFFF]*$/u.test("hello")"#, "true");
+    check(r#"/^[^\uD800-\uDFFF]*$/u.test("a\uD800b")"#, "false");
+}
+#[test]
+#[rustfmt::skip]
 fn source_escaping_and_tostring_constructor_order() {
     check(r#"JSON.stringify(/a\/b/.source)"#, r#""a\\/b""#);
     check(r#"JSON.stringify(new RegExp("\\\\").source)"#, r#""\\\\""#);

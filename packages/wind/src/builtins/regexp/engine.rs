@@ -346,25 +346,28 @@ fn decode_name_escape(units: &[u16], index: usize) -> (Option<u32>, usize) {
     if braced {
         cursor += 1;
     }
-    let limit = if braced { 6 } else { 4 };
     let mut value = 0u32;
     let mut digits = 0u8;
+    let mut overflow = false;
     while let Some(&unit) = units.get(cursor) {
         if braced && unit == u16::from(b'}') {
             cursor += 1;
-            return ((digits > 0).then_some(value), cursor);
+            return ((digits > 0 && !overflow).then_some(value), cursor);
         }
         let Some(digit) = hex_value(unit) else {
             break;
         };
-        value = (value << 4) | digit;
-        digits += 1;
+        value = value.saturating_mul(16).saturating_add(digit);
+        if value > 0x10_FFFF {
+            overflow = true;
+        }
+        digits = digits.saturating_add(1);
         cursor += 1;
-        if digits > limit || value > 0x10_FFFF {
+        if !braced && digits > 4 {
             return (None, cursor);
         }
     }
-    if braced || digits == 0 {
+    if braced || digits != 4 || overflow {
         return (None, cursor);
     }
     (Some(value), cursor)
