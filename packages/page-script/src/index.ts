@@ -3210,6 +3210,7 @@ function notifyControlValueMutation(
     } else if (typeof control.setSelectionRange === "function") {
       control.setSelectionRange(cursor, cursor);
     }
+    if (control._id !== undefined) state.dom?.revealCaret(control._id);
   } catch {}
   try {
     __ks_dispatchTrusted(

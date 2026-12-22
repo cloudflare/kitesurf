@@ -2189,7 +2189,7 @@ fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut
     }
 }
 
-fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
+pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     let base = tree.style_by_id(base_id);
     if base.display == DisplayMode::Inline
         && base.position == PositionKind::Static

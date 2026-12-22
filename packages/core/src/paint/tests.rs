@@ -56,4 +56,5 @@ mod svg_root_background;
 mod svg_sprite_use;
 mod svg_view_fragment;
 mod svg_zero_viewbox;
+mod text_fields;
 mod untouched_controls;

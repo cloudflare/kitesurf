@@ -189,38 +189,6 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         Some((metrics.ascent, metrics.descent))
     }
 
-    fn measure_form_text(&self, node: NodeId, text: &str, font_size_px: f32) -> Option<f32> {
-        if text.is_empty() {
-            return Some(0.0);
-        }
-        let resolved = resolve_form_font(self.doc, Some(node), text.chars().next())?;
-        let (blob, face_index) = self.doc.text.fonts.font_blob(resolved)?;
-        let size_px = if font_size_px.is_finite() {
-            font_size_px.clamp(1.0, 256.0)
-        } else {
-            DEFAULT_FORM_FONT_SIZE
-        };
-        let mut shaper = Shaper::new();
-        let mut shaped = ShapedBuffer::default();
-        let params = ShapeRunParams {
-            font_id: resolved.index(),
-            font_generation: self.doc.text.fonts.generation(),
-            font_bytes: blob.data(),
-            font_blob: Some(blob),
-            face_index,
-            font_size_px: size_px,
-            text,
-            source_offset: 0,
-            is_rtl: false,
-            is_vertical: false,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            options: ShapeRunOptions::default(),
-        };
-        shaper.shape_run(params, &mut shaped);
-        Some(shaped.glyphs.iter().map(|glyph| glyph.x_advance).sum())
-    }
-
     fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().generating_pseudo(box_id)
     }

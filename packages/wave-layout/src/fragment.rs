@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, OofCandidate};
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
+use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId};
 
@@ -852,6 +853,9 @@ pub struct FragmentTree {
     /// static positions count from fragments in it, so they stay right wherever it goes.
     pending_oofs: FxHashMap<FragmentId, Vec<OofCandidate>>,
     left_floats: FxHashMap<FragmentId, LeftFloats>,
+    /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
+    /// because a long text would cost more to copy than the page around it.
+    field_texts: FxHashMap<FragmentId, Rc<FieldText>>,
 }
 
 impl FragmentTree {
@@ -1514,6 +1518,7 @@ impl FragmentTree {
                 self.evicted_layouts.remove(&id);
                 self.pending_oofs.remove(&id);
                 self.left_floats.remove(&id);
+                self.field_texts.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -1601,6 +1606,21 @@ impl FragmentTree {
 
     pub(crate) fn left_floats(&self, id: FragmentId) -> Option<&LeftFloats> {
         self.left_floats.get(&id)
+    }
+
+    pub(crate) fn set_field_text(&mut self, id: FragmentId, text: Rc<FieldText>) {
+        self.field_texts.insert(id, text);
+    }
+
+    pub fn field_text(&self, id: FragmentId) -> Option<&Rc<FieldText>> {
+        self.field_texts.get(&id)
+    }
+
+    /// The fragment of the text field `node` and the text in it.
+    /// This is `None` for every other node.
+    pub fn field_of(&self, node: NodeId) -> Option<(FragmentId, &Rc<FieldText>)> {
+        let mut ids = self.fragments_for_node(node).iter();
+        ids.find_map(|&id| Some((id, self.field_texts.get(&id)?)))
     }
 
     pub(crate) fn has_left_floats(&self) -> bool {
@@ -1725,6 +1745,9 @@ impl FragmentTree {
         }
         if let Some(&margin) = src.collapsed_margins.get(&src_id) {
             self.collapsed_margins.insert(new_id, margin);
+        }
+        if let Some(text) = src.field_texts.get(&src_id) {
+            self.field_texts.insert(new_id, Rc::clone(text));
         }
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
@@ -2051,6 +2074,7 @@ impl FragmentTree {
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(&id);
+            self.field_texts.remove(&id);
             self.replaced.insert(id, None);
         }
     }

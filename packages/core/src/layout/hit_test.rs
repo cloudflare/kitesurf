@@ -14,7 +14,6 @@ use style::values::computed::basic_shape::{BasicShape, ClipPath, ShapeRadius};
 use style::values::computed::{Length, LengthPercentage, PositionOrAuto};
 use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
 use wasm_bindgen::prelude::*;
-use wave_dom::element::FormControlState;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::HitTestResult;
@@ -594,33 +593,9 @@ fn clip_excludes_hit(doc: &WaveDoc, node: NodeId, x: f32, y: f32) -> bool {
     false
 }
 
-fn text_control_value(doc: &Document, node: NodeId) -> Option<String> {
-    match doc.form_control_state(node) {
-        Some(FormControlState::TextInput { value, .. })
-        | Some(FormControlState::TextArea { value, .. }) => return Some(value.clone()),
-        _ => {}
-    }
-    match doc.default_form_control_state(node)? {
-        FormControlState::TextInput { value, .. } | FormControlState::TextArea { value, .. } => {
-            Some(value)
-        }
-        _ => None,
-    }
-}
-
-fn text_control_caret_offset(value: &str, x: f32, text_rect: PhysicalRect) -> usize {
-    // The caret paints with the same approximate monospace advance as the form control.
-    let font_size = if text_rect.height.is_finite() {
-        text_rect.height.clamp(1.0, 256.0)
-    } else {
-        16.0
-    };
-    let advance = (font_size * 0.6).max(1.0);
-    let target = ((x - text_rect.x) / advance).round().max(0.0) as usize;
-    value.chars().take(target).map(|ch| ch.len_utf16()).sum()
-}
-
-fn form_control_caret(
+/// The text field at a document point and the UTF-16 offset in its value for a caret there. The
+/// lines of a field are not among those of the page, so `caret_from_point` does not see them.
+pub(crate) fn form_control_caret(
     doc: &WaveDoc,
     x: f32,
     y: f32,
@@ -629,35 +604,10 @@ fn form_control_caret(
     let mut current = Some(top_hit_node(doc, x, y)?);
     for _ in 0..MAX_ANCESTOR_DEPTH {
         let id = current?;
-        let Some(value) = text_control_value(&doc.dom, id) else {
-            current = flat_tree_parent(&doc.dom, id);
-            continue;
-        };
-        let frag_id = crate::layout::scroll::node_fragment(doc, id)?;
-        let tree = doc.layout.fragments();
-        let fragment = tree.get(frag_id)?;
-        let border = wave_layout::query::absolute_border_rect(tree, frag_id, doc.layout.scroll())?;
-        let edges = fragment.border(tree);
-        let padding = fragment.padding(tree);
-        let content_width =
-            (border.width - edges.left - edges.right - padding.left - padding.right).max(0.0);
-        let content_height =
-            (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0);
-        let painted_box =
-            edges.left > 0.0 || edges.right > 0.0 || edges.bottom > 0.0 || edges.top > 0.0;
-        let inset = if painted_box {
-            0.0
-        } else {
-            content_width.min(content_height) * 0.25
-        };
-        let text_rect = physical_rect(
-            border.x + edges.left + padding.left + inset,
-            border.y + edges.top + padding.top + inset,
-            (content_width - inset * 2.0).max(0.0),
-            (content_height - inset * 2.0).max(0.0),
-        );
-        let offset = text_control_caret_offset(&value, viewport.x, text_rect);
-        return Some((id, offset));
+        if let Some(offset) = doc.layout.field_offset_at(&doc.dom, id, viewport) {
+            return Some((id, offset));
+        }
+        current = flat_tree_parent(&doc.dom, id);
     }
     None
 }

@@ -157,22 +157,6 @@ fn decoration_style(kind: style::values::computed::TextDecorationStyle) -> Decor
     }
 }
 
-/// Caret placement inside a focused text field.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CaretPaint {
-    pub offset: usize,
-    pub color: Rgba8,
-}
-
-/// Visual bidi ordering mode for text inside a form control.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TextControlBidi {
-    #[default]
-    Ltr,
-    Rtl,
-    Plaintext,
-}
-
 /// UA default selection highlight colour for text and form controls.
 pub const SELECTION_HIGHLIGHT_COLOR: Rgba8 = Rgba8::new(51, 144, 255, 102);
 
@@ -180,23 +164,6 @@ pub const SELECTION_HIGHLIGHT_COLOR: Rgba8 = Rgba8::new(51, 144, 255, 102);
 #[derive(Clone, Debug, PartialEq)]
 #[rustfmt::skip]
 pub enum FormControlPaintSpec {
-    TextField {
-        text: String,
-        placeholder: String,
-        is_placeholder: bool,
-        accent: Rgba8,
-        text_color: Rgba8,
-        placeholder_color: Rgba8,
-        caret: Option<CaretPaint>,
-        selection: Option<(usize, usize)>,
-        font_size: f32,
-        line_height: f32,
-        multiline: bool,
-        bidi: TextControlBidi,
-        draw_box: bool,
-        caret_x: Option<f32>,
-        selection_x: Option<(f32, f32)>,
-    },
     Checkbox { checked: bool, accent: Rgba8 },
     Radio { checked: bool, accent: Rgba8 },
     Range { fraction: f32, accent: Rgba8 },
@@ -1740,12 +1707,14 @@ fn text_decoration_run(cv: &ComputedValues, font_size_px: f32) -> Option<Decorat
     })
 }
 
-fn glyph_run_style(ctx: &LinePaintContext<'_>, cv: &ComputedValues) -> GlyphRunStyle {
+pub(crate) fn glyph_run_style(
+    provider: Option<&dyn PaintResourceProvider>,
+    cv: &ComputedValues,
+) -> GlyphRunStyle {
     let (weight, font_style, stretch) = text_run_font(cv);
     let italic = font_style != FontStyle::Normal;
     let synthetic_oblique = italic
-        && ctx
-            .provider
+        && provider
             .is_some_and(|provider| provider.synthetic_oblique(cv, weight, font_style, stretch));
     GlyphRunStyle {
         weight,
@@ -1852,7 +1821,7 @@ fn resolve_text_run_style(
                 absolute_to_rgba8(&cv.get_inherited_text().color)
             },
             extract_text_shadows(cv),
-            glyph_run_style(ctx, cv),
+            glyph_run_style(ctx.provider, cv),
         )
     };
     let resolved = match pseudo_style.as_deref() {
@@ -2480,49 +2449,6 @@ pub fn paint_form_control<S: PaintSink>(
         sink.begin_part(node, part);
     }
     match spec {
-        FormControlPaintSpec::TextField {
-            text,
-            placeholder,
-            is_placeholder,
-            accent,
-            text_color,
-            placeholder_color,
-            caret,
-            selection,
-            font_size,
-            line_height,
-            multiline,
-            bidi,
-            draw_box,
-            caret_x,
-            selection_x,
-        } => {
-            paint_text_field(
-                sink,
-                control,
-                if *is_placeholder {
-                    placeholder.as_str()
-                } else {
-                    text.as_str()
-                },
-                *is_placeholder,
-                *accent,
-                if *is_placeholder {
-                    *placeholder_color
-                } else {
-                    *text_color
-                },
-                *caret,
-                *selection,
-                *font_size,
-                *line_height,
-                *multiline,
-                *bidi,
-                *draw_box,
-                *caret_x,
-                *selection_x,
-            );
-        }
         FormControlPaintSpec::Checkbox { checked, accent } => {
             paint_control_box(sink, control, *accent);
             if *checked {
@@ -2748,315 +2674,6 @@ fn selected_text_byte_range(doc: &Document, text_node: NodeId) -> Option<(usize,
     (sel_start < sel_end).then_some((sel_start, sel_end))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_text_field<S: PaintSink>(
-    sink: &mut S,
-    control: PhysicalRect,
-    content: &str,
-    is_placeholder: bool,
-    accent: Rgba8,
-    color: Rgba8,
-    caret: Option<CaretPaint>,
-    selection: Option<(usize, usize)>,
-    font_size: f32,
-    line_height: f32,
-    multiline: bool,
-    bidi: TextControlBidi,
-    draw_box: bool,
-    caret_x: Option<f32>,
-    selection_x: Option<(f32, f32)>,
-) {
-    let text_rect = if draw_box {
-        paint_control_box(sink, control, accent);
-        inset_text_box(control)
-    } else {
-        control
-    };
-    let font_size = positive_or(font_size, text_rect.height.clamp(1.0, 256.0));
-    let line_height = positive_or(line_height, font_size * 1.2);
-    let active_selection = if is_placeholder { None } else { selection };
-    if multiline {
-        paint_multiline_text_field(
-            sink,
-            text_rect,
-            content,
-            color,
-            caret,
-            active_selection,
-            font_size,
-            line_height,
-            bidi,
-            caret_x,
-            selection_x,
-        );
-    } else {
-        paint_single_line_text_field(
-            sink,
-            text_rect,
-            content,
-            color,
-            caret,
-            active_selection,
-            font_size,
-            line_height,
-            bidi,
-            caret_x,
-            selection_x,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_single_line_text_field<S: PaintSink>(
-    sink: &mut S,
-    text_rect: PhysicalRect,
-    content: &str,
-    color: Rgba8,
-    caret: Option<CaretPaint>,
-    selection: Option<(usize, usize)>,
-    font_size: f32,
-    line_height: f32,
-    bidi: TextControlBidi,
-    caret_x: Option<f32>,
-    selection_x: Option<(f32, f32)>,
-) {
-    let row_h = line_height.min(text_rect.height.max(0.0));
-    let row_y = text_rect.y + ((text_rect.height - row_h) * 0.5).max(0.0);
-    if let Some((sel_start, sel_end)) = selection.filter(|(s, e)| s < e) {
-        let (x0, x1) = selection_x.unwrap_or_else(|| {
-            (
-                sel_start as f32 * font_size * 0.6,
-                sel_end as f32 * font_size * 0.6,
-            )
-        });
-        paint_selection_strip(sink, text_rect, row_y, row_h, x0, x1);
-    }
-    if !content.is_empty() {
-        let visual = visual_line_text(content, bidi);
-        let draw_h = font_size.min(text_rect.height.max(1.0));
-        let draw_y = text_rect.y + ((text_rect.height - draw_h) * 0.5).max(0.0);
-        sink.draw_form_control_text(
-            rect(text_rect.x, draw_y, text_rect.width, draw_h),
-            &visual,
-            color,
-        );
-    }
-    if let Some(caret) = caret {
-        let advance = caret_x
-            .unwrap_or_else(|| content.chars().take(caret.offset).count() as f32 * font_size * 0.6);
-        paint_text_field_caret(sink, text_rect, row_y, row_h, advance, caret.color);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_multiline_text_field<S: PaintSink>(
-    sink: &mut S,
-    text_rect: PhysicalRect,
-    content: &str,
-    color: Rgba8,
-    caret: Option<CaretPaint>,
-    selection: Option<(usize, usize)>,
-    font_size: f32,
-    line_height: f32,
-    bidi: TextControlBidi,
-    caret_x: Option<f32>,
-    selection_x: Option<(f32, f32)>,
-) {
-    let single_line = !content.contains('\n');
-    let mut char_offset = 0usize;
-    let mut caret_drawn = false;
-    for (line_index, raw_line) in content.split('\n').enumerate() {
-        let line_y = text_rect.y + (line_index as f32) * line_height;
-        if line_y >= text_rect.y + text_rect.height {
-            break;
-        }
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line_chars = raw_line.chars().count();
-        let avail_h = (text_rect.y + text_rect.height - line_y).max(0.0);
-        let row_h = line_height.min(avail_h);
-        paint_multiline_selection(
-            sink,
-            text_rect,
-            line_y,
-            row_h,
-            char_offset,
-            line_chars,
-            font_size,
-            selection,
-            if single_line { selection_x } else { None },
-        );
-        if !line.is_empty() {
-            let visual = visual_line_text(line, bidi);
-            let draw_h = font_size.min(avail_h.max(1.0));
-            sink.draw_form_control_text(
-                rect(text_rect.x, line_y, text_rect.width, draw_h),
-                &visual,
-                color,
-            );
-        }
-        if !caret_drawn {
-            if let Some(c) =
-                caret.filter(|c| c.offset >= char_offset && c.offset <= char_offset + line_chars)
-            {
-                let col = c.offset - char_offset;
-                let advance = caret_x.unwrap_or_else(|| col as f32 * font_size * 0.6);
-                paint_text_field_caret(sink, text_rect, line_y, row_h, advance, c.color);
-                caret_drawn = true;
-            }
-        }
-        char_offset += line_chars + 1;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_multiline_selection<S: PaintSink>(
-    sink: &mut S,
-    text_rect: PhysicalRect,
-    line_y: f32,
-    row_h: f32,
-    char_offset: usize,
-    line_chars: usize,
-    font_size: f32,
-    selection: Option<(usize, usize)>,
-    override_x: Option<(f32, f32)>,
-) {
-    let Some((sel_start, sel_end)) = selection.filter(|(s, e)| s < e) else {
-        return;
-    };
-    let line_end = char_offset + line_chars;
-    let ov_start = sel_start.max(char_offset).saturating_sub(char_offset);
-    let ov_end = sel_end.min(line_end).saturating_sub(char_offset);
-    if ov_start >= ov_end {
-        return;
-    }
-    let (x0, x1) = override_x.unwrap_or_else(|| {
-        (
-            ov_start as f32 * font_size * 0.6,
-            ov_end as f32 * font_size * 0.6,
-        )
-    });
-    paint_selection_strip(sink, text_rect, line_y, row_h, x0, x1);
-}
-
-fn paint_selection_strip<S: PaintSink>(
-    sink: &mut S,
-    text_rect: PhysicalRect,
-    y: f32,
-    height: f32,
-    x0: f32,
-    x1: f32,
-) {
-    let lo = x0.clamp(0.0, text_rect.width.max(0.0));
-    let hi = x1.clamp(lo, text_rect.width.max(0.0));
-    let width = (hi - lo).max(1.0).min((text_rect.width - lo).max(0.0));
-    if width > 0.0 && height > 0.0 {
-        sink.fill_rect(
-            rect(text_rect.x + lo, y, width, height),
-            SELECTION_HIGHLIGHT_COLOR,
-        );
-    }
-}
-
-fn paint_text_field_caret<S: PaintSink>(
-    sink: &mut S,
-    text_rect: PhysicalRect,
-    y: f32,
-    height: f32,
-    advance: f32,
-    color: Rgba8,
-) {
-    let max_x = (text_rect.x + text_rect.width - 1.0).max(text_rect.x);
-    let x = (text_rect.x + advance).round().clamp(text_rect.x, max_x);
-    sink.fill_rect(rect(x, y, 1.0, height.max(0.0)), color);
-}
-
-fn visual_line_text(line: &str, bidi: TextControlBidi) -> String {
-    let base_rtl = match bidi {
-        TextControlBidi::Ltr => false,
-        TextControlBidi::Rtl => true,
-        TextControlBidi::Plaintext => first_strong_rtl(line),
-    };
-    reorder_line_visual(line, base_rtl)
-}
-
-fn first_strong_rtl(text: &str) -> bool {
-    for ch in text.chars() {
-        let code = ch as u32;
-        if code == 0x200E {
-            return false;
-        }
-        if matches!(code, 0x061C | 0x200F) {
-            return true;
-        }
-        let rtl_block = matches!(
-            code,
-            0x0590..=0x08FF
-                | 0xFB1D..=0xFDFF
-                | 0xFE70..=0xFEFF
-                | 0x10800..=0x10FFF
-                | 0x1E800..=0x1EFFF
-        );
-        if rtl_block && ch.is_alphabetic() {
-            return true;
-        }
-        if ch.is_alphabetic() {
-            return false;
-        }
-    }
-    false
-}
-
-fn is_bidi_format_control(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
-    )
-}
-
-fn reorder_line_visual(line: &str, base_rtl: bool) -> String {
-    let runs = wave_text::bidi_segment::resolve_bidi_runs(line, base_rtl);
-    if runs.is_empty() {
-        return String::new();
-    }
-    let levels: Vec<u8> = runs.iter().map(|run| run.level).collect();
-    let order = wave_text::bidi_segment::visual_reorder_levels(&levels);
-    let mut out = String::with_capacity(line.len());
-    for index in order {
-        let run = runs[index];
-        let slice = line.get(run.start as usize..run.end as usize).unwrap_or("");
-        append_visual_run(&mut out, slice, run.is_rtl());
-    }
-    out
-}
-
-fn append_visual_run(out: &mut String, slice: &str, rtl: bool) {
-    if rtl {
-        for ch in slice.chars().rev() {
-            if !is_bidi_format_control(ch) {
-                out.push(ch);
-            }
-        }
-        return;
-    }
-    for ch in slice.chars() {
-        if !is_bidi_format_control(ch) {
-            out.push(ch);
-        }
-    }
-}
-
-fn inset_text_box(control: PhysicalRect) -> PhysicalRect {
-    let pad = 2.0_f32
-        .min(control.width.max(0.0) * 0.25)
-        .min(control.height.max(0.0) * 0.25);
-    rect(
-        control.x + pad,
-        control.y + pad,
-        (control.width - pad * 2.0).max(0.0),
-        (control.height - pad * 2.0).max(0.0),
-    )
-}
-
 /// The chevron that marks a dropdown.
 fn paint_select_arrow<S: PaintSink>(sink: &mut S, control: PhysicalRect, color: Rgba8) {
     let center_x = f64::from(control.x + control.width - 9.5);
@@ -3076,7 +2693,7 @@ fn paint_select_arrow<S: PaintSink>(sink: &mut S, control: PhysicalRect, color: 
     sink.fill_path(&path, color);
 }
 
-fn paint_control_box<S: PaintSink>(sink: &mut S, control: PhysicalRect, accent: Rgba8) {
+pub(crate) fn paint_control_box<S: PaintSink>(sink: &mut S, control: PhysicalRect, accent: Rgba8) {
     sink.fill_rect(control, Rgba8::WHITE);
     sink.stroke_rect(control, BORDER_WIDTH, accent);
 }
@@ -3349,32 +2966,6 @@ mod tests {
         let author_box = paint_control(2, rect(0.0, 0.0, 120.0, 21.0), &select_spec(false));
         assert!(!author_box.fills.iter().any(|(fill, _)| fill.width == 120.0));
         assert_eq!(author_box.form_texts.len(), 1);
-        let text_spec = FormControlPaintSpec::TextField {
-            text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
-            selection: None, font_size: 16.0, line_height: 19.2, multiline: false,
-            bidi: super::TextControlBidi::Ltr, draw_box: true, caret_x: None, selection_x: None,
-        };
-        let field = paint_control(5, rect(0.0, 0.0, 100.0, 20.0), &text_spec);
-        assert_eq!(field.form_texts.len(), 1); assert_eq!(field.form_texts[0].1, "hello");
-        let painted_spec = FormControlPaintSpec::TextField {
-            text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
-            selection: None, font_size: 16.0, line_height: 19.2, multiline: false,
-            bidi: super::TextControlBidi::Ltr, draw_box: false, caret_x: None, selection_x: None,
-        };
-        let painted = paint_control(5, rect(0.0, 0.0, 100.0, 20.0), &painted_spec);
-        assert!(painted.fills.is_empty());
-        assert_eq!(painted.form_texts.len(), 1);
-        assert_eq!(painted.form_texts[0].1, "hello");
-        let placeholder_spec = FormControlPaintSpec::TextField {
-            text: String::new(), placeholder: "hint".to_owned(), is_placeholder: true, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
-            selection: None, font_size: 16.0, line_height: 19.2, multiline: false,
-            bidi: super::TextControlBidi::Ltr, draw_box: true, caret_x: None, selection_x: None,
-        };
-        let placeholder = paint_control(6, rect(0.0, 0.0, 100.0, 20.0), &placeholder_spec);
-        assert_eq!(placeholder.form_texts.len(), 1); assert_eq!(placeholder.form_texts[0].1, "hint");
     }
 
     fn styled_doc(html: &str, selector: &str) -> (Document, NodeId) {
@@ -3751,42 +3342,6 @@ mod tests {
         assert!(!sink.gradients.is_empty());
         assert!(sink.gradients.len() <= MAX_GRADIENT_TILE_STOPS / 256);
         assert!(sink.gradients.len() * 256 <= MAX_GRADIENT_TILE_STOPS);
-    }
-
-    #[test]
-    fn text_field_selection_bidi_and_caret_emit_expected_commands() {
-        let accent = Rgba8::new(0, 95, 204, 255);
-        let red = Rgba8::new(255, 0, 0, 255);
-        let sel_spec = FormControlPaintSpec::TextField {
-            text: "select this".to_owned(), placeholder: String::new(), is_placeholder: false, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
-            selection: Some((0, 6)), font_size: 20.0, line_height: 24.0, multiline: false,
-            bidi: super::TextControlBidi::Ltr, draw_box: true, caret_x: None, selection_x: None,
-        };
-        let sel = paint_control(7, rect(0.0, 0.0, 200.0, 30.0), &sel_spec);
-        assert!(sel.fills.iter().any(|(_, c)| *c == super::SELECTION_HIGHLIGHT_COLOR));
-
-        let rtl_spec = FormControlPaintSpec::TextField {
-            text: "!123@".to_owned(), placeholder: String::new(), is_placeholder: false, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
-            selection: None, font_size: 32.0, line_height: 38.4, multiline: true,
-            bidi: super::TextControlBidi::Rtl, draw_box: true, caret_x: None, selection_x: None,
-        };
-        let rtl = paint_control(8, rect(0.0, 0.0, 300.0, 80.0), &rtl_spec);
-        assert_eq!(rtl.form_texts[0].1, "@123!");
-
-        let plain_spec = FormControlPaintSpec::TextField {
-            text: "!123@\n\u{200F}!123@".to_owned(), placeholder: String::new(), is_placeholder: false, accent,
-            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR,
-            caret: Some(super::CaretPaint { offset: 5, color: red }),
-            selection: None, font_size: 16.0, line_height: 24.0, multiline: true,
-            bidi: super::TextControlBidi::Plaintext, draw_box: false, caret_x: None, selection_x: None,
-        };
-        let plain = paint_control(9, rect(20.0, 20.0, 300.0, 80.0), &plain_spec);
-        assert_eq!(plain.form_texts.len(), 2);
-        assert_eq!(plain.form_texts[0].1, "!123@");
-        assert_eq!(plain.form_texts[1].1, "@123!");
-        assert!(plain.fills.iter().any(|(r, c)| *c == red && (r.x - 68.0).abs() <= 1.0 && (r.height - 24.0).abs() <= 0.1));
     }
 
     #[test]

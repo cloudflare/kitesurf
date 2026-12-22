@@ -26,6 +26,7 @@ mod cssom_view_geometry;
 mod display_none_release;
 mod editing_host_line;
 mod element_replacement;
+mod field_caret;
 mod fieldset_legend;
 mod float_cache_incremental;
 mod float_placement;
