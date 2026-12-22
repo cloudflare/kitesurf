@@ -88,7 +88,7 @@ pub(super) fn install_extra(
         tag_value,
         PropertyFlags::CONFIGURABLE,
     );
-    let next_atom = vm.atoms.intern("next");
+    let next_atom = crate::atom::Atom::NEXT;
     let next_fn = vm.register_native(next_atom, ops::iter_next);
     crate::builtins::object::set_function_meta(vm, next_fn, "next", 0);
     let _ = crate::builtins::object::define_data(

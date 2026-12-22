@@ -587,7 +587,7 @@ pub(crate) fn object_own_keys(
     let (dense_len, listed) = own_indices(vm, id, header, typed_count);
     let mut strings: Vec<Atom> = Vec::new();
     if header.kind == ObjectKind::Array {
-        strings.push(vm.atoms.intern("length"));
+        strings.push(crate::atom::Atom::LENGTH);
     }
     let mut symbols: Vec<Atom> = Vec::new();
     let mut aliases: Vec<(u32, Atom)> = Vec::new();

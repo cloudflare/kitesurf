@@ -121,7 +121,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
-    let length_atom = vm.atoms.intern("length");
+    let length_atom = crate::atom::Atom::LENGTH;
     let length = get_property(vm, host, value, length_atom)?;
     vm.root_temp(length);
     to_length(vm, host, length)

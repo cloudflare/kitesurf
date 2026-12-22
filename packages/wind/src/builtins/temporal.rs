@@ -143,12 +143,12 @@ fn init_constructor(
         vm.heap.set_header(ctor_id, &header);
     }
     let proto_value = Value::from_object(proto);
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let _ = define_data(vm, ctor_id, proto_atom, proto_value, PropertyFlags::NONE);
     set_function_meta(vm, native, name, length);
     let atom = vm.atoms.intern(name);
     let _ = define_data(vm, temporal, atom, native, METHOD_FLAGS);
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, proto, ctor_atom, native, METHOD_FLAGS);
     store_proto(vm, name, proto);
     Ok((proto, ctor_id))
@@ -240,7 +240,7 @@ pub(crate) fn resolve_construct_target(
                 &format!("Temporal.{name} requires 'new'"),
             ));
         }
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let proto = get_property(vm, host, this, proto_atom)?;
         let proto_id = proto
             .as_object()
