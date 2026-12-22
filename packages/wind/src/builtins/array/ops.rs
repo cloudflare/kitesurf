@@ -557,6 +557,7 @@ fn same_value_zero(vm: &Vm, left: Value, right: Value) -> bool {
     }
 }
 
+#[rustfmt::skip]
 fn dense_search(
     vm: &Vm,
     target: Value,
@@ -580,10 +581,7 @@ fn dense_search(
     let kind = vm.heap.elements.get(elements)?;
     let found = match kind {
         ElementsKind::Sparse(_) => return None,
-        ElementsKind::Empty => {
-            if len != 0 { return None; }
-            None
-        }
+        ElementsKind::Empty => { if len != 0 { return None; } None }
         ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_) => {
             array_ops::index_of_dense(kind, search, from, mode)
         }
@@ -876,6 +874,7 @@ fn make_iterator_result(
     })
 }
 
+#[rustfmt::skip]
 fn make_array_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

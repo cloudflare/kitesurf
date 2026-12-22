@@ -24,9 +24,16 @@ pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
-pub(super) const HIDDEN_TARGET: &str = "__ksCollTarget";
-pub(super) const HIDDEN_INDEX: &str = "__ksCollIndex";
-pub(super) const HIDDEN_ITER_PROTO: &str = "__ksCollIterProto";
+pub(super) const HIDDEN_TARGET: &str = "\0ksCollTarget";
+pub(super) const HIDDEN_INDEX: &str = "\0ksCollIndex";
+pub(super) const HIDDEN_ITER_PROTO: &str = "\0ksCollIterProto";
+
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+
+pub(super) fn hidden_slot_atom(vm: &mut Vm, name: &str) -> Atom {
+    let raw = vm.atoms.intern(name);
+    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
 pub(super) const METHOD_FLAGS: PropertyFlags =
     PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 pub(super) const ACCESSOR_FLAGS: PropertyFlags =

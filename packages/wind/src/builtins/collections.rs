@@ -34,8 +34,8 @@ use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
     MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, current_iterator_symbol,
-    define_method, get_dict_value, global_proto, is_callable_value, iter_result, require_new,
-    set_dict_entry, this_payload, update_dict_value, weak_map_store,
+    define_method, get_dict_value, global_proto, hidden_slot_atom, is_callable_value, iter_result,
+    require_new, set_dict_entry, this_payload, update_dict_value, weak_map_store,
 };
 
 type MapEntry = (Value, Value);
@@ -294,12 +294,12 @@ fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 #[rustfmt::skip]
 fn create_iterator(vm: &mut Vm, host: Host<'_>, target: Value, ctor_name: &str, kind: u32) -> R<Value> {
     let proto = global_proto(vm, host, ctor_name)?;
-    let hidden_atom = vm.atoms.intern(HIDDEN_ITER_PROTO);
+    let hidden_atom = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
     let iter_proto = get_property(vm, host, Value::from_object(proto), hidden_atom)?;
     let Some(iter_proto) = iter_proto.as_object() else { return Err(err(ErrorKind::TypeError, "iterator prototype missing")); };
     let mut dict = DictObject::new();
-    let target_atom = vm.atoms.intern(HIDDEN_TARGET);
-    let index_atom = vm.atoms.intern(HIDDEN_INDEX);
+    let target_atom = hidden_slot_atom(vm, HIDDEN_TARGET);
+    let index_atom = hidden_slot_atom(vm, HIDDEN_INDEX);
     dict.insert(target_atom, PropertyFlags::NONE, target, Value::UNDEFINED);
     dict.insert(index_atom, PropertyFlags::NONE, Value::from_i32(0), Value::UNDEFINED);
     let raw = vm.heap.dicts.alloc_raw(dict);
@@ -352,8 +352,8 @@ fn collection_iter_next(
         return Err(err(ErrorKind::TypeError, message));
     }
     let kind = header.aux_u32;
-    let target_atom = vm.atoms.intern(HIDDEN_TARGET);
-    let index_atom = vm.atoms.intern(HIDDEN_INDEX);
+    let target_atom = hidden_slot_atom(vm, HIDDEN_TARGET);
+    let index_atom = hidden_slot_atom(vm, HIDDEN_INDEX);
     let target =
         get_dict_value(vm, id, target_atom).ok_or_else(|| err(ErrorKind::TypeError, message))?;
     let target_kind = if is_map {
@@ -733,7 +733,7 @@ fn install_proto(
         vm.heap.set_header(id, &header);
     }
     set_dict_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
-    let hidden = vm.atoms.intern(HIDDEN_ITER_PROTO);
+    let hidden = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
     set_dict_entry(
         vm,
         proto,
@@ -911,6 +911,24 @@ mod tests {
             ("(function(){var s=new Set([1,2,3]);var like={size:0,has:function(){throw new Error('has')},keys:function(){return {get next(){s.clear();s.add(4);return function(){return {done:true}}}}}};return [...s.symmetricDifference(like)].join(',')})()", "4"),
             ("(function(){var seen=[];var s=new Set([1,2,3]);var like={size:100,has:function(v){if(v===2&&seen.indexOf(v)<0){s.delete(v);s.add(v)}seen.push(v);return true},keys:function(){throw new Error('keys')}};var r=[...s.intersection(like)].join(',');return r+'|'+seen.join(',')})()", "1,2,3|1,2,3,2"),
             ("(function(){var s=new Set([1,2]);return [...s.union(new Set([2,3]))].join(',')+'|'+[...s.intersection(new Set([2,3]))].join(',')+'|'+[...s.symmetricDifference(new Set([2,3]))].join(',')})()", "1,2,3|2|1,3"),
+            ("(function(){var b=new Set(['a','b','c','d','e']);var i=0,v=['x','b','c','c'];var like={size:4,get has(){b.add('q');return function(){throw new Error('has')}},keys(){return {next(){if(i===0){b.delete('b');b.delete('c');b.add('b');b.add('d')}return {done:i>=v.length,value:v[i++]}}}}};return [...b.symmetricDifference(like)].join(',')})()", "a,c,d,e,q,x"),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval_text(source), *expected, "{source}");
+        }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn map_and_set_iterator_slots_are_not_page_visible() {
+        let rows: &[(&str, &str)] = &[
+            ("Object.getOwnPropertyNames(Map.prototype).filter(function(k){return k.indexOf('__ks')>=0}).length+'|'+Object.getOwnPropertyNames(Set.prototype).filter(function(k){return k.indexOf('__ks')>=0}).length", "0|0"),
+            ("Object.getOwnPropertyNames(new Map().entries()).length+'|'+Object.getOwnPropertyNames(new Set().values()).length", "0|0"),
+            ("(function(){var m=new Map([['a',1],['b',2]]),it=m.entries(),r=[];var s;while(!(s=it.next()).done)r.push(s.value.join(':'));return r.join(',')+'|'+it.next().done})()", "a:1,b:2|true"),
+            ("(function(){var m=new Map([[1,'x'],[2,'y']]);var out=[];m.forEach(function(v,k){out.push(k+v)});return [...m.keys()].join(',')+'|'+[...m.values()].join(',')+'|'+out.join(',')+'|'+m.size})()", "1,2|x,y|1x,2y|2"),
+            ("(function(){var s=new Set([1,2,3]);var it=s.values();it.next();s.delete(2);s.add(4);return [...it].join(',')})()", "3,4"),
+            ("(function(){var m=new Map([[1,2],[3,4]]);return [...new Set([1,2]).union(m)].join(',')+'|'+[...new Map(m).keys()].join(',')})()", "1,2,3|1,3"),
+            ("(function(){var it=new Map().entries();return [Object.getPrototypeOf(it)===Object.getPrototypeOf(new Set().values()) ? 'same' : 'different', Object.getPrototypeOf(Object.getPrototypeOf(it))===Iterator.prototype].join('|')})()", "different|true"),
         ];
         for (source, expected) in rows {
             assert_eq!(eval_text(source), *expected, "{source}");
