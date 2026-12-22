@@ -4,7 +4,8 @@
 
 //! Unit tests for rooting, mark-sweep, ephemerons, weak refs, and gray graphs.
 
-use super::{collect, take_ephemeron_visits, RootScope};
+use super::weak::take_ephemeron_visits;
+use super::{RootScope, collect};
 use crate::heap::{
     ClosureData, FinalizationRegistration, FinalizationRegistryData, Heap, ObjHeader, ObjectKind,
     PromiseData, PromiseState, Reaction, SlabClass, UpvalueCell, WeakMapData, WeakRefData,

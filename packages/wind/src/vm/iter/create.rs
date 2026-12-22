@@ -8,7 +8,6 @@
 use super::gen_impl::*;
 use super::*;
 use crate::builtins::object::own_entry;
-use crate::vm::upvalue::PAYLOAD_WORD;
 
 /// Creates the generator of a function whose parameters need no code of their own. `None` is
 /// for all others, and for functions whose `prototype` is not the one they started with.
@@ -49,7 +48,7 @@ pub(super) fn create_plain(
         saved,
         ..GeneratorData::default()
     });
-    vm.heap.set_word(id.raw(), PAYLOAD_WORD, u64::from(payload));
+    vm.heap.set_payload(id, u64::from(payload));
     Some(Value::from_object(id))
 }
 

@@ -74,12 +74,9 @@ impl Default for ViewCache {
 
 impl ViewCache {
     /// Strings never change, so a copy is only wrong once its id names another string.
-    /// The arena reports every id it frees.
-    #[inline(always)]
-    pub(super) fn forget(&mut self, id: StringId) {
-        if self.id == id {
-            *self = Self::default();
-        }
+    /// The arena drops it when it frees this one.
+    pub(super) fn id(&self) -> StringId {
+        self.id
     }
 }
 
@@ -232,7 +229,7 @@ mod tests {
         let first = arena.intern_latin1(&[0xe9; CACHED_LENGTH]);
         text(&mut arena, first, false);
         assert!(!arena.view.units.is_empty());
-        arena.free_dynamic(first);
+        arena.sweep(true);
         assert!(arena.view.units.is_empty());
         let second = arena.intern_latin1(&[0xe8; CACHED_LENGTH]);
         assert_eq!(first, second);
