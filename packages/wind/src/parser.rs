@@ -227,6 +227,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_dynamic: bool,
     pub(crate) has_with: bool,
     pub(crate) has_private: bool,
+    /// Set by syntax that may be an error depending on what comes later or on what is around it:
+    /// private names, `{ a = 1 }` and `__proto__`. See `validate_program`.
+    pub(crate) check_expressions: bool,
 }
 
 /// Parses a script with the given initial strictness.
@@ -374,7 +377,7 @@ fn parse_function_body_inner(
         is_module: false,
         strict: parser.strict,
     };
-    pattern::validate_program(&program, parser.atoms, &[])?;
+    pattern::validate_program(&program, parser.atoms, &[], parser.check_expressions)?;
     Ok(program)
 }
 
@@ -440,6 +443,7 @@ impl<'a> Parser<'a> {
             has_dynamic: false,
             has_with: false,
             has_private: false,
+            check_expressions: false,
         })
     }
 
@@ -453,7 +457,8 @@ impl<'a> Parser<'a> {
             is_module: false,
             strict: self.strict,
         };
-        pattern::validate_program(&program, self.atoms, &self.eval_privates)?;
+        let (privates, check) = (&self.eval_privates, self.check_expressions);
+        pattern::validate_program(&program, self.atoms, privates, check)?;
         Ok(program)
     }
 
@@ -467,7 +472,7 @@ impl<'a> Parser<'a> {
             is_module: true,
             strict: true,
         };
-        pattern::validate_program(&program, self.atoms, &[])?;
+        pattern::validate_program(&program, self.atoms, &[], self.check_expressions)?;
         Ok(program)
     }
 
