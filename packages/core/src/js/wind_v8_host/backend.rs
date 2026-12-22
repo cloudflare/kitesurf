@@ -852,7 +852,10 @@ impl V8HostCallbacks for V8Host {
     fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> bool {
         let (queue, callback) = {
             let shared = self.shared.borrow();
-            (shared.v8_queue_microtask.clone(), shared.job_callback.clone())
+            (
+                shared.v8_queue_microtask.clone(),
+                shared.job_callback.clone(),
+            )
         };
         let Ok(queue) = queue.dyn_into::<Function>() else {
             return false;
