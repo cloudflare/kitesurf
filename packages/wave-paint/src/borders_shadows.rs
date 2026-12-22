@@ -16,6 +16,7 @@ use style::values::computed::{
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::fragment::{Fragment, FragmentTree, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::query::RunText;
 use wave_layout::FragmentId;
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
@@ -1658,11 +1659,10 @@ fn text_node_is_visible_non_empty(
     let Some(full) = doc.text(text_node) else {
         return false;
     };
-    let slice = match range {
-        Some((start, end)) => full.get(start..end).unwrap_or(full),
-        None => full,
-    };
-    text_is_non_empty_for_empty_cells(slice, collapse)
+    let text = range.and_then(|_| RunText::of_node(doc, text_node));
+    let part = text.as_ref().zip(range);
+    let part = part.and_then(|(text, (start, end))| text.text().get(start..end));
+    text_is_non_empty_for_empty_cells(part.unwrap_or(full), collapse)
 }
 
 fn element_visibility_visible(doc: &Document, node: NodeId) -> bool {
@@ -3036,29 +3036,35 @@ fn collapsed_table_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+/// Every cell of the table asks for this, so it goes backwards from the end and stops at the first.
 fn last_visible_table_cell(doc: &Document, table: NodeId) -> Option<NodeId> {
-    let mut last = None;
-    let mut stack: Vec<NodeId> = doc.children(table).into_iter().rev().collect();
-    while let Some(id) = stack.pop() {
-        let Some(cv) = doc.primary_styles(id) else {
-            continue;
-        };
-        let display = *cv.get_box().get_display();
-        if matches!(display, Display::TableCell) {
-            if matches!(cv.get_inherited_box().visibility, Visibility::Visible) {
-                last = Some(id);
+    let mut current = doc.last_child(table)?;
+    loop {
+        let mut inside = None;
+        if let Some(cv) = doc.primary_styles(current) {
+            match *cv.get_box().get_display() {
+                Display::TableCell => {
+                    if matches!(cv.get_inherited_box().visibility, Visibility::Visible) {
+                        return Some(current);
+                    }
+                }
+                Display::None => {}
+                _ => inside = doc.last_child(current),
             }
-            continue;
         }
-        if matches!(display, Display::None) {
-            continue;
-        }
-        let children = doc.children(id);
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
+        current = match inside {
+            Some(child) => child,
+            None => loop {
+                if let Some(previous) = doc.prev_sibling(current) {
+                    break previous;
+                }
+                current = doc.links(current)?.parent?;
+                if current == table {
+                    return None;
+                }
+            },
+        };
     }
-    last
 }
 
 fn table_grid_fragment(

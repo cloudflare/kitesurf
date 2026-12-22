@@ -4,13 +4,12 @@
 
 //! Inline SVG serialization, CSS stamping, sprite hoisting, and intrinsic dimensions.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use html5ever::LocalName;
+use rustc_hash::FxHashMap;
 use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
 use style::color::ColorSpace;
@@ -25,15 +24,21 @@ use style::context::QuirksMode;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style_traits::ToCss as _;
 use usvg::roxmltree;
-use wave_dom::element::{ElementData, NamespaceId};
+use wave_dom::element::{ElementData, NamespaceId, SvgSnapshot};
 use wave_dom::{Document, NodeId, NodeKind, Viewport};
 use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
 mod relative;
+mod shared;
+mod text_alone;
 mod viewport;
 use relative::has_relative_content;
 pub(crate) use relative::RelativeSvg;
+pub(crate) use shared::InlineSvgs;
+#[cfg(test)]
+pub(crate) use shared::TREES;
+pub(crate) use text_alone::{lay_out_text, serialize_style_elements, serialize_text, svg_parent};
 pub(crate) use viewport::{
     image_transform, parse_preserve_aspect, parse_view_box, PreserveAspect, SvgLength, SvgViewport,
 };
@@ -48,7 +53,6 @@ const MAX_HOIST_BYTES: usize = 512 * 1024;
 const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
 const SVG_RASTER_MAX_DIM: u32 = 600;
-const MAX_SVG_IMAGE_CACHE_ENTRIES: usize = 32;
 const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 const BACKGROUND: &str = "background";
 /// usvg fills only the viewBox with a root `background-color`. This sheet turns that off: usvg
@@ -81,38 +85,30 @@ const SVG_GEOMETRY_ATTRS: [&str; 12] = [
 
 const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimage"];
 
+/// The images that an inline SVG names, by the `href` that it has for each. The document has the
+/// bytes, and pictures share them.
+pub(crate) type SvgImages = FxHashMap<String, Arc<Vec<u8>>>;
+
+#[cfg(test)]
 thread_local! {
-    static SVG_IMAGE_CACHE: RefCell<HashMap<String, Arc<Vec<u8>>>> =
-        RefCell::new(HashMap::new());
+    pub(crate) static RASTER_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Cache fetched bytes for an external SVG `<image>` reference.
-#[allow(dead_code)]
-pub(crate) fn cache_svg_image_bytes(url: &str, bytes: &[u8]) {
-    SVG_IMAGE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_SVG_IMAGE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(url.to_string(), Arc::new(bytes.to_vec()));
-    });
-}
-
-fn cached_svg_image_bytes(url: &str) -> Option<Arc<Vec<u8>>> {
-    SVG_IMAGE_CACHE.with(|cache| cache.borrow().get(url).cloned())
+/// Whether a raster in an SVG has a format that is known, and pixels that fit into memory.
+/// Its header tells both.
+fn is_svg_raster(bytes: &[u8]) -> bool {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
+    let dimensions = reader.ok().and_then(|reader| reader.into_dimensions().ok());
+    dimensions.is_some_and(|(width, height)| {
+        u128::from(width) * u128::from(height) * 4 <= u128::from(MAX_SVG_RASTER_RGBA_BYTES)
+    })
 }
 
 /// Decode a raster with bounded dimensions and memory, downscaling large inputs.
 pub(crate) fn decode_svg_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let dimensions = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    let pixels = u128::from(dimensions.0)
-        .checked_mul(u128::from(dimensions.1))?
-        .checked_mul(4)?;
-    if pixels > u128::from(MAX_SVG_RASTER_RGBA_BYTES) {
+    #[cfg(test)]
+    RASTER_DECODES.set(RASTER_DECODES.get() + 1);
+    if !is_svg_raster(bytes) {
         return None;
     }
     let mut limits = image::Limits::default();
@@ -223,17 +219,13 @@ fn validate_svg_image_kind(kind: usvg::ImageKind) -> Option<usvg::ImageKind> {
         usvg::ImageKind::PNG(bytes)
         | usvg::ImageKind::JPEG(bytes)
         | usvg::ImageKind::GIF(bytes)
-        | usvg::ImageKind::WEBP(bytes) => decode_svg_raster(bytes.as_slice()).is_some(),
+        | usvg::ImageKind::WEBP(bytes) => is_svg_raster(bytes),
         usvg::ImageKind::SVG(_) => true,
     };
     valid.then_some(kind)
 }
 
-fn svg_image_kind_from_bytes(
-    bytes: &[u8],
-    _options: &usvg::Options,
-    _resolvers: &usvg::Resolvers<'_>,
-) -> Option<usvg::ImageKind> {
+fn svg_image_kind_from_bytes(bytes: &Arc<Vec<u8>>) -> Option<usvg::ImageKind> {
     if bytes.is_empty() {
         return None;
     }
@@ -245,7 +237,7 @@ fn svg_image_kind_from_bytes(
         return nested_svg_kind(bytes);
     }
     let format = image::guess_format(bytes).ok()?;
-    let data = Arc::new(bytes.to_vec());
+    let data = bytes.clone();
     let kind = match format {
         image::ImageFormat::Png => usvg::ImageKind::PNG(data),
         image::ImageFormat::Jpeg => usvg::ImageKind::JPEG(data),
@@ -297,7 +289,9 @@ fn nested_svg_kind(bytes: &[u8]) -> Option<usvg::ImageKind> {
     Some(usvg::ImageKind::SVG(wrapper))
 }
 
-fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
+/// What the `<image>`s in an SVG show. An SVG that is an image itself has no `images`, because it
+/// must not load any other.
+fn svg_image_href_resolver(images: Option<&SvgImages>) -> usvg::ImageHrefResolver<'_> {
     usvg::ImageHrefResolver {
         resolve_data: Box::new(|mime, data, opts, resolvers| {
             if mime == "image/svg+xml" && mentions_background(&data) {
@@ -307,10 +301,7 @@ fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
                 usvg::ImageHrefResolver::default_data_resolver()(mime, data, opts, resolvers)?;
             validate_svg_image_kind(kind)
         }),
-        resolve_string: Box::new(|href, opts, resolvers| {
-            let bytes = cached_svg_image_bytes(href)?;
-            svg_image_kind_from_bytes(&bytes, opts, resolvers)
-        }),
+        resolve_string: Box::new(move |href, _, _| svg_image_kind_from_bytes(images?.get(href)?)),
     }
 }
 
@@ -415,6 +406,7 @@ impl ParsedSvg {
 #[cfg(test)]
 thread_local! {
     pub(crate) static PREFIX_CHOICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Choose a synthetic id prefix that no author id in `doc` starts with.
@@ -465,9 +457,50 @@ pub(crate) fn choose_id_prefix(doc: &Document) -> String {
     SYNTHETIC_ID_PREFIX.to_string()
 }
 
-/// The synthetic id stamped on an SVG descendant that has no author id.
-pub(crate) fn synthetic_id(prefix: &str, node: NodeId) -> String {
-    format!("{prefix}{}", node.raw())
+/// The synthetic id stamped on an SVG descendant that has no author id, which is the one at
+/// `index` among the elements that are written.
+fn synthetic_id(prefix: &str, index: usize) -> String {
+    format!("{prefix}{index}")
+}
+
+/// Whether an element gets into the source. One with a colon in its name, which the HTML parser
+/// leaves in foreign content, would need a namespace declaration, and usvg skips other namespaces.
+fn is_written(element: &ElementData, is_root: bool) -> bool {
+    !element.local_name.contains(':') && (is_root || element.ns.is_svg())
+}
+
+/// What only says something about an SVG.
+/// Titles differ between icons that look the same.
+fn is_description(element: &ElementData) -> bool {
+    matches!(&*element.local_name, "title" | "desc" | "metadata")
+}
+
+/// The elements of an SVG that get into its source, in the order in which they are written there.
+/// Synthetic ids count them.
+pub(crate) fn written_elements(doc: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || loop {
+        let node = pending.pop()?;
+        let is_root = node == root;
+        let written = doc
+            .element(node)
+            .filter(|element| is_written(element, is_root));
+        let Some(element) = written else {
+            continue;
+        };
+        if is_root || !is_description(element) {
+            pending.extend(doc.children(node).into_iter().rev());
+        }
+        return Some(node);
+    })
+}
+
+/// Attributes that only name an element. They show through the selectors of a `<style>` in the
+/// SVG alone, and lists give every icon others.
+fn is_name(attribute: &str) -> bool {
+    matches!(attribute, "class" | "role")
+        || attribute.starts_with("aria-")
+        || attribute.starts_with("data-")
 }
 
 /// Whether `node` is an `<svg>` root rather than a nested SVG element.
@@ -490,31 +523,82 @@ pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
     true
 }
 
-/// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped.
-pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> String {
-    let root_font_px = doc
-        .primary_styles(host)
-        .map(|style| style.get_font().font_size.computed_size().px())
-        .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(16.0);
-    let mut writer = SvgWriter {
-        doc,
-        out: String::new(),
-        prefix,
-        verbatim: false,
-        root_font_px,
-    };
+/// A serialized inline `<svg>`. `borrowed` has the ids that it takes from elsewhere in the
+/// document, with what each finds, since its text also changes when one of those does.
+pub(crate) struct SvgSource {
+    pub(crate) text: String,
+    pub(crate) borrowed: Vec<(String, Option<NodeId>)>,
+    pub(crate) has_reserved_id: bool,
+    has_styles: bool,
+}
+
+/// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped. If an author
+/// id could be a stamped one, `has_reserved_id` asks for another prefix from `choose_id_prefix`.
+pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> SvgSource {
+    #[cfg(test)]
+    SERIALIZATIONS.set(SERIALIZATIONS.get() + 1);
+    let source = write_inline_svg(doc, host, prefix, false);
+    match source.has_styles {
+        true => write_inline_svg(doc, host, prefix, true),
+        false => source,
+    }
+}
+
+fn write_inline_svg(doc: &Document, host: NodeId, prefix: &str, keeps_names: bool) -> SvgSource {
+    let mut writer = SvgWriter::new(doc, host, prefix);
+    writer.keeps_names = keeps_names;
     writer.write_element(host, 0);
-    let mut source = writer.out;
-    hoist_external_refs(doc, &mut source);
+    let mut source = SvgSource {
+        text: writer.out,
+        borrowed: Vec::new(),
+        has_reserved_id: writer.has_reserved_id,
+        has_styles: writer.has_styles,
+    };
+    hoist_external_refs(doc, &mut source, keeps_names);
     source
+}
+
+/// The source of an inline SVG up to the attributes of its root.
+/// This is all that `natural_size` reads.
+pub(crate) fn serialize_root(doc: &Document, host: NodeId) -> Option<String> {
+    let mut writer = SvgWriter::new(doc, host, SYNTHETIC_ID_PREFIX);
+    writer.write_tag(host, doc.element(host)?, 0, "svg");
+    Some(writer.out)
+}
+
+/// The natural size of an inline SVG. Its root alone decides that, so the box of a chart that a
+/// script changes needs no picture of the chart.
+pub(crate) fn natural_size(source: &str) -> Option<SvgSnapshot> {
+    let end = root_tag_bounds(source).map_or(source.len(), |(_, end)| end);
+    let root = format!("{}></svg>", &source[..end]);
+    let parsed = parse_svg_data(root.as_bytes(), None).ok()?;
+    Some(SvgSnapshot {
+        natural_width: parsed.natural_width,
+        natural_height: parsed.natural_height,
+        aspect_ratio: parsed.aspect_ratio,
+    })
+}
+
+/// The inline `<svg>` that draws `node`, which can be a text in it. Nothing in it has a box, and
+/// what its elements look like only reaches the page through the snapshot of this root.
+pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let is_svg = |id: NodeId| doc.element(id).is_some_and(|el| el.ns.is_svg());
+    let parent = |id: NodeId| doc.links(id)?.parent;
+    let is_element = doc.element(node).is_some();
+    let start = if is_element { node } else { parent(node)? };
+    if !is_svg(start) {
+        return None;
+    }
+    let ancestors = std::iter::successors(Some(start), |&id| parent(id));
+    let root = ancestors.filter(|&id| is_svg(id)).last()?;
+    (&*doc.element(root)?.local_name == "svg").then_some(root)
 }
 
 /// What draws the tree. The page paints the CSS box of an inline `<svg>`, but nothing else paints
 /// the root of an image, so only the two kinds of image get a background.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SvgRole {
-    Inline,
+#[derive(Clone, Copy)]
+enum SvgRole<'a> {
+    Inline(&'a SvgImages),
     Image,
     NestedImage,
 }
@@ -525,7 +609,16 @@ pub(crate) fn parse_svg_data(
     data: &[u8],
     fragment: Option<&str>,
 ) -> Result<ParsedSvg, usvg::Error> {
-    parse_svg_bytes(data, fragment, SvgRole::Inline)
+    parse_svg_bytes(data, fragment, SvgRole::Inline(&SvgImages::default()))
+}
+
+/// Like `parse_svg_data`, for an inline SVG that shows other images.
+/// Only these can load any.
+pub(crate) fn parse_svg_with_images(
+    source: &str,
+    images: &SvgImages,
+) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg_text(source, None, SvgRole::Inline(images))
 }
 
 /// Parse an SVG image resource; its tree is kept in user coordinates for `image_transform`.
@@ -539,7 +632,7 @@ pub(crate) fn parse_svg_image_data(
 fn parse_svg_bytes(
     data: &[u8],
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(data);
@@ -562,18 +655,39 @@ struct SvgWriter<'a> {
     prefix: &'a str,
     verbatim: bool,
     root_font_px: f32,
+    has_reserved_id: bool,
+    keeps_names: bool,
+    has_styles: bool,
+    written: usize,
 }
 
-impl SvgWriter<'_> {
-    fn write_element(&mut self, node: NodeId, nesting: usize) {
-        let Some(element) = self.doc.element(node) else {
-            return;
-        };
-        // A colon-named element (an HTML parser foreign-content leftover) or a non-SVG one
-        // would need a namespace declaration the serializer does not emit; usvg skips them.
-        if element.local_name.contains(':') || (nesting > 0 && !element.ns.is_svg()) {
-            return;
+/// The computed font size of `node`, which `em` and, on the root, `rem` lengths refer to.
+/// Font sizes that only usvg reads, such as those of the attribute, do not count here.
+pub(crate) fn computed_font_size(doc: &Document, node: NodeId) -> f32 {
+    doc.primary_styles(node)
+        .map(|style| style.get_font().font_size.computed_size().px())
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .unwrap_or(16.0)
+}
+
+impl<'a> SvgWriter<'a> {
+    fn new(doc: &'a Document, host: NodeId, prefix: &'a str) -> Self {
+        Self {
+            doc,
+            out: String::new(),
+            prefix,
+            verbatim: false,
+            root_font_px: computed_font_size(doc, host),
+            has_reserved_id: false,
+            keeps_names: true,
+            has_styles: false,
+            written: 0,
         }
+    }
+
+    /// Write the start tag of `element` up to its last attribute, under another `name` if the
+    /// caller wants it to be read as another kind of element.
+    fn write_tag(&mut self, node: NodeId, element: &ElementData, nesting: usize, name: &str) {
         let styles = if self.verbatim {
             None
         } else {
@@ -600,12 +714,14 @@ impl SvgWriter<'_> {
                     && &*attr.local == "id"
                     && !self.doc.strings().get(attr.value).is_empty()
             });
-            (!has_id).then(|| synthetic_id(self.prefix, node))
+            (!has_id).then(|| synthetic_id(self.prefix, self.written))
         } else {
             None
         };
+        self.written += 1;
+        self.has_styles |= name == "style";
         self.out.push('<');
-        self.out.push_str(&element.local_name);
+        self.out.push_str(name);
         if nesting == 0 && !self.verbatim {
             self.out.push_str(" xmlns=\"");
             self.out.push_str(SVG_NS);
@@ -622,6 +738,23 @@ impl SvgWriter<'_> {
             transform_stamped,
             stamp_id.as_deref(),
         );
+    }
+
+    fn write_element(&mut self, node: NodeId, nesting: usize) {
+        let Some(element) = self.doc.element(node) else {
+            return;
+        };
+        if !is_written(element, nesting == 0) {
+            return;
+        }
+        if nesting > 0 && is_description(element) {
+            // Selectors such as `:first-child` can tell that it is there.
+            // Nothing else about it shows.
+            self.written += 1;
+            self.out.push_str("<title />");
+            return;
+        }
+        self.write_tag(node, element, nesting, &element.local_name);
         let children: Vec<NodeId> = self
             .doc
             .children(node)
@@ -678,6 +811,9 @@ impl SvgWriter<'_> {
             if stamp_id.is_some() && local == "id" {
                 continue;
             }
+            if !self.keeps_names && is_name(local) {
+                continue;
+            }
             if attr.ns == NamespaceId::Custom {
                 continue;
             }
@@ -699,6 +835,11 @@ impl SvgWriter<'_> {
             }
             if local == "style" {
                 has_style_attr = true;
+                // Declarations that a script changed are written as CSS serializes them, in lower
+                // case, and usvg only knows this keyword with the capital that authors use.
+                if value.contains("currentcolor") {
+                    value = value.replace("currentcolor", "currentColor");
+                }
                 if transform_stamped {
                     value = strip_transform_declarations(&value);
                 }
@@ -714,8 +855,10 @@ impl SvgWriter<'_> {
                     }
                     value.push_str("background-color:initial!important");
                 }
-            } else if local == "id" && self.verbatim {
-                // Hoisted targets keep their authored ids verbatim.
+            } else if local == "id" {
+                // Hoisted targets keep the ids that authors gave them, so theirs can collide with
+                // a synthetic one as well.
+                self.has_reserved_id |= value.starts_with(SVG_SNAPSHOT_SEED);
             }
             if SVG_COLOR_ATTRS.contains(&local) {
                 value = normalize_color_attr(&value);
@@ -1030,6 +1173,13 @@ fn svg_opacity_value(opacity: &style::values::computed::SVGOpacity) -> f32 {
 }
 
 fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
+    let [a, b, c, d, e, f] = css_transform(style)?.as_coeffs();
+    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+}
+
+/// The transform that CSS gives an element, which replaces the one of its attribute.
+/// It is `None` without one or if it changes nothing.
+pub(crate) fn css_transform(style: &ComputedValues) -> Option<Affine> {
     let box_style = style.get_box();
     let reference_box = euclid::default::Rect::new(
         euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
@@ -1096,11 +1246,7 @@ fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
         resolved *= transform;
     }
     resolved = origin_translation * resolved * origin_translation.inverse();
-    if resolved == Affine::IDENTITY {
-        return None;
-    }
-    let [a, b, c, d, e, f] = resolved.as_coeffs();
-    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+    (resolved != Affine::IDENTITY).then_some(resolved)
 }
 
 fn strip_transform_declarations(style: &str) -> String {
@@ -1118,7 +1264,11 @@ fn strip_transform_declarations(style: &str) -> String {
         .join(";")
 }
 
-fn resolve_viewport_unit(value: &str, viewport: (f32, f32), root_font_px: f32) -> Option<f32> {
+pub(crate) fn resolve_viewport_unit(
+    value: &str,
+    viewport: (f32, f32),
+    root_font_px: f32,
+) -> Option<f32> {
     let value = value.trim();
     let number_len = value
         .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
@@ -1264,7 +1414,8 @@ fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
     }
 }
 
-fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
+fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool) {
+    let outer_html = &mut source.text;
     if !outer_html.contains("href=\"#") {
         return;
     }
@@ -1284,7 +1435,9 @@ fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
         if !seen.insert(id.clone()) || present.contains(&id) {
             continue;
         }
-        let Some(target_id) = doc.get_element_by_id(&id) else {
+        let target = doc.get_element_by_id(&id);
+        source.borrowed.push((id, target));
+        let Some(target_id) = target else {
             continue;
         };
         let before = defs.len();
@@ -1294,8 +1447,14 @@ fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
             prefix: SYNTHETIC_ID_PREFIX,
             verbatim: true,
             root_font_px: 16.0,
+            has_reserved_id: false,
+            keeps_names,
+            has_styles: false,
+            written: 0,
         };
         writer.write_element(target_id, 0);
+        source.has_reserved_id |= writer.has_reserved_id;
+        source.has_styles |= writer.has_styles;
         defs.push_str(&writer.out);
         collect_fragment_refs(&defs[before..], &mut queue);
         collect_ids(&defs[before..], &mut present);
@@ -1590,7 +1749,7 @@ fn root_background(svg: &roxmltree::Document, width: f32, height: f32) -> Option
 fn parse_svg_text(
     text: &str,
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     crate::resources::fonts::with_wave_font_registry(|registry| {
         parse_svg_text_with_fonts(text, registry, fragment, role)
@@ -1601,7 +1760,7 @@ fn parse_svg_text_with_fonts(
     text: &str,
     registry: &FontRegistry,
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let xml_options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -1648,7 +1807,8 @@ fn parse_svg_text_with_fonts(
     if degenerate_view_box {
         source = rewrite_root_tag(&source, &["display"], &[("display", "none".to_string())]);
     }
-    let image_viewbox = if role == SvgRole::Image && !degenerate_view_box {
+    let is_image = matches!(role, SvgRole::Image);
+    let image_viewbox = if is_image && !degenerate_view_box {
         viewbox.filter(|[_, _, width, height]| *width > 0.0 && *height > 0.0)
     } else {
         None
@@ -1665,11 +1825,15 @@ fn parse_svg_text_with_fonts(
     }
     let mut options = usvg::Options::default();
     options.font_size = 16.0;
-    let may_have_background = role != SvgRole::Inline && text.contains(BACKGROUND);
+    let images = match role {
+        SvgRole::Inline(images) => Some(images),
+        SvgRole::Image | SvgRole::NestedImage => None,
+    };
+    let may_have_background = images.is_none() && text.contains(BACKGROUND);
     options.style_sheet = may_have_background.then(|| NO_VIEWBOX_BACKGROUND.to_string());
     let font_resolver = SvgFontResolver { registry };
     let resolvers = usvg::Resolvers {
-        image_href: svg_image_href_resolver(),
+        image_href: svg_image_href_resolver(images),
         font: &font_resolver,
     };
     let tree = match parse_usvg(&source, &options, &resolvers) {
@@ -1735,10 +1899,8 @@ fn parse_svg_text_with_fonts(
         None
     };
     let has_own_size = natural_width.is_some() && natural_height.is_some();
-    let is_relative = role == SvgRole::Image
-        && image_viewbox.is_none()
-        && !has_own_size
-        && has_relative_content(&source);
+    let is_relative =
+        is_image && image_viewbox.is_none() && !has_own_size && has_relative_content(&source);
     let relative = is_relative.then(|| {
         let root_style = root.attribute("style").unwrap_or_default();
         Rc::new(RelativeSvg::new(source, root_style, options))

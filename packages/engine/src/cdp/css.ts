@@ -17,6 +17,7 @@ import {
   type QueryDomCarrier,
   type EnumeratedStyleSheet,
 } from "./page-session.ts";
+import { pickTarget } from "./target.ts";
 import { ensureTargetDom, releasedFallbackError } from "./dom-release.ts";
 import { parseStyleSheetRules } from "../wasm.ts";
 import { cookieKeyFor } from "./cookie-jar-registry.ts";
@@ -186,18 +187,6 @@ export const cssDomain = defineDomain("CSS", {
       }) satisfies Protocol.CSS.TakeComputedStyleUpdatesResponse,
   },
 });
-
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined) {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
-}
 
 async function readStyleAttribute(
   _ctx: DispatchCtx,

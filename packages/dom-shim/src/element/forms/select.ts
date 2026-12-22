@@ -26,6 +26,7 @@ import {
   ownerSelectOf,
   cachedSingleSelectChoice,
   explicitlySelected,
+  storeSelectedness,
 } from "./select-options.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
@@ -250,7 +251,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     const bool = !!v;
     const owner = ownerSelectOf(this);
     if (owner) selectClearedWith.delete(owner);
-    optionSelected.set(this._id, { selected: bool, dirty: true });
+    storeSelectedness(this, { selected: bool, dirty: true });
     let p = this.parentNode;
     while (p && !(p instanceof HTMLSelectElement)) {
       p = p.parentNode;
@@ -260,7 +261,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
         const siblings = selectOptions(p);
         for (const o of siblings) {
           if (o !== this) {
-            optionSelected.set(o._id, { selected: false, dirty: true });
+            storeSelectedness(o, { selected: false, dirty: true });
           }
         }
       }

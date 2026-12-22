@@ -70,7 +70,12 @@ export interface RenderPdfReply {
   memory?: RendererMemoryStats;
 }
 
-type RenderPortMethod = "recordScene" | "getPaintResources" | "getFontUrlData" | "recordPdfScenes";
+type RenderPortMethod =
+  | "recordScene"
+  | "getPaintResources"
+  | "getFontUrlData"
+  | "refetchImage"
+  | "recordPdfScenes";
 
 /** Lets PageRenderer pull scene records and paint resources from PageScript. */
 export type RenderPort = {

@@ -6,7 +6,7 @@
 
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom, nodeFor } from "../state.js";
-import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
+import { hostIdToDoc, moPendingObservers, linkLoadFired, parsedHandle } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { runAsOwnOperation } from "../custom-element-reactions.js";
 import { KsEvent } from "../events/event.js";
@@ -19,7 +19,7 @@ const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
 
 // Observer delivery is the engine's microtask, not the page's: a queueMicrotask polyfill built on a
 // MutationObserver would otherwise wait on this delivery, which waits on the polyfill.
-const queueObserverMicrotask: ((task: () => void) => void) | null =
+export const queueEngineMicrotask: ((task: () => void) => void) | null =
   typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
@@ -99,7 +99,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
         /^(?:https?:|data:)/i.test(href)
       )
         return;
-      if (Number.isFinite(id)) linkLoadFired.set(id, href);
+      if (Number.isFinite(id)) linkLoadFired.set(id, { href, load: 0 });
       queueMicrotask(() => {
         let live = false;
         let nowHref = "";
@@ -108,7 +108,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
           nowHref = String(el.href ?? "");
         } catch {}
         if (!live || nowHref !== href) {
-          if (Number.isFinite(id) && linkLoadFired.get(id) === href) {
+          if (Number.isFinite(id) && linkLoadFired.get(id)?.href === href) {
             linkLoadFired.delete(id);
           }
           return;
@@ -214,14 +214,44 @@ function scheduleMoDelivery() {
       }
     }
   };
-  if (queueObserverMicrotask) {
-    queueObserverMicrotask(fire);
+  if (queueEngineMicrotask) {
+    queueEngineMicrotask(fire);
   } else {
     setTimeout(fire, 0);
   }
 }
 
 const mutationObservers: ObserverRegistration[] = [];
+
+// A node of a parsed document has no page id, and its id there can be another node's here. No
+// change of such a document is recorded; adoption gives the node an id, and its observers with it.
+const NO_PAGE_NODE = -1;
+const parsedTargets = new WeakMap<object, ObserverRegistration[]>();
+
+// The registrations of a parsed document's node, or undefined for every other target.
+// A parsed document counts as one of its nodes.
+function parsedRegistrations(target: object): ObserverRegistration[] | undefined {
+  const handle = parsedHandle(target);
+  if (handle === undefined || handle === dom) return undefined;
+  let registrations = parsedTargets.get(target);
+  if (!registrations) parsedTargets.set(target, (registrations = []));
+  return registrations;
+}
+
+// For a page node that moves into a parsed document. From there on its id must not match one of the
+// page.
+export function releaseObservers(node: object, nodeId: number): void {
+  const own = mutationObservers.filter((entry) => entry.targetId === nodeId);
+  if (own.length === 0) return;
+  for (const entry of own) entry.targetId = NO_PAGE_NODE;
+  parsedTargets.set(node, own);
+}
+
+export function moveObservers(adopted: object, nodeId: number): void {
+  if (mutationObservers.length === 0) return;
+  for (const entry of parsedTargets.get(adopted) ?? []) entry.targetId = nodeId;
+  parsedTargets.delete(adopted);
+}
 const transientSourcesByTarget = new Map<number, Set<ObserverRegistration>>();
 const transientTargetsBySource = new Map<ObserverRegistration, Set<number>>();
 
@@ -229,6 +259,7 @@ function forEachMatchingTransientSource(
   targetId: number,
   visit: (source: ObserverRegistration) => void,
 ): void {
+  if (transientSourcesByTarget.size === 0) return;
   let cur = targetId;
   let safety = 0;
   while (safety <= OBSERVER_ANCESTOR_HOP_LIMIT) {
@@ -267,6 +298,12 @@ export function mutationObserverCount(): number {
   return mutationObservers.length;
 }
 
+// Whether a record of an attribute change can need the value before it. A style keeps no text, so
+// reading it for the other observers would serialize all declarations for every write.
+export function wantsOldAttributeValues(): boolean {
+  return mutationObservers.some(({ options }) => options.attributeOldValue);
+}
+
 function observerMatchesTarget(entry: ObserverRegistration, targetId: number): boolean {
   return targetMatchesRegistration(targetId, entry.targetId, entry.options.subtree);
 }
@@ -277,22 +314,12 @@ function targetMatchesRegistration(
   subtree: boolean,
 ): boolean {
   if (registeredTargetId === targetId) return true;
-  if (!subtree) return false;
-  let cur = targetId;
-  let safety = 0;
-  while (safety < OBSERVER_ANCESTOR_HOP_LIMIT) {
-    let parent;
-    try {
-      parent = dom.parentId(cur);
-    } catch {
-      return false;
-    }
-    if (parent < 0 || parent === cur) return false;
-    if (parent === registeredTargetId) return true;
-    cur = parent;
-    safety++;
+  if (!subtree || registeredTargetId === NO_PAGE_NODE) return false;
+  try {
+    return dom.isInclusiveAncestor(registeredTargetId, targetId);
+  } catch {
+    return false;
   }
-  return false;
 }
 
 export function hasChildListObserver(targetId: number): boolean {
@@ -354,6 +381,16 @@ export function registerTransientObservers(rootId: number): void {
   if (moPendingObservers.size > 0) scheduleMoDelivery();
 }
 
+function wantsMutation(
+  options: NormalizedObserverOptions,
+  kind: MutationKind,
+  attributeName: unknown,
+): boolean {
+  if (!options[kind]) return false;
+  const filter = kind === "attributes" ? options.attributeFilter : undefined;
+  return !filter || filter.includes(attributeName);
+}
+
 // An observer can match several ancestor registrations; queue one record, keeping the old
 // value if any matching registration requests it, including a removed subtree's transient ones.
 // https://dom.spec.whatwg.org/#queue-a-mutation-record
@@ -366,32 +403,22 @@ function queueMutationRecord(
   if (!target || typeof target._id !== "number") return;
   const targetId = target._id;
   const interested = new Map<MutationObserverImpl, boolean>();
-  const consider = (entry: ObserverRegistration, matches: boolean): void => {
-    if (!matches) return;
-    const opts = entry.options;
-    if (kind === "attributes") {
-      if (!opts.attributes) return;
-      if (
-        Array.isArray(opts.attributeFilter) &&
-        !opts.attributeFilter.includes(extras.attributeName)
-      )
-        return;
-    } else if (kind === "characterData") {
-      if (!opts.characterData) return;
-    } else if (kind === "childList") {
-      if (!opts.childList) return;
-    } else {
-      return;
-    }
+  const consider = ({ observer, options }: ObserverRegistration): void => {
     const wantsOldValue =
-      (kind === "attributes" && opts.attributeOldValue) ||
-      (kind === "characterData" && opts.characterDataOldValue);
-    interested.set(entry.observer, interested.get(entry.observer) === true || wantsOldValue);
+      (kind === "attributes" && options.attributeOldValue) ||
+      (kind === "characterData" && options.characterDataOldValue);
+    interested.set(observer, interested.get(observer) === true || wantsOldValue);
   };
+  const wants = ({ options }: ObserverRegistration): boolean =>
+    wantsMutation(options, kind, extras.attributeName);
+  // The options come first: they rule out most observers, and the place in the tree takes a wasm
+  // call for each one that is left.
   for (const entry of mutationObservers) {
-    consider(entry, observerMatchesTarget(entry, targetId));
+    if (wants(entry) && observerMatchesTarget(entry, targetId)) consider(entry);
   }
-  forEachMatchingTransientSource(targetId, (source) => consider(source, true));
+  forEachMatchingTransientSource(targetId, (source) => {
+    if (wants(source)) consider(source);
+  });
   // A created document's children live under its host element, so the tree reports the host as
   // the mutation target; the record must name the document the page passed to observe().
   const recordTarget: Idl.Node = hostIdToDoc.get(targetId) ?? target;
@@ -542,6 +569,30 @@ export function markWrittenScript(id: number): void {
   if (id < 0) return;
   runtimeCreatedScriptIds.add(id);
   writtenScriptIds.add(id);
+}
+
+// A script that the page made runs when it first gets into the page, also by way of a parsed
+// document. One that the parser made there never runs.
+const releasedScripts = new WeakMap<object, { hasRun: boolean; isAsync: boolean }>();
+
+export function isCreatedScript(id: number): boolean {
+  return runtimeCreatedScriptIds.has(id);
+}
+
+export function releaseScript(node: object, id: number): void {
+  const isAsync = forceAsyncScriptIds.delete(id);
+  const hasRun = executedScriptIds.delete(id);
+  writtenScriptIds.delete(id);
+  if (runtimeCreatedScriptIds.delete(id)) releasedScripts.set(node, { hasRun, isAsync });
+}
+
+export function adoptScript(node: object, id: number): void {
+  const released = releasedScripts.get(node);
+  if (!released) return;
+  releasedScripts.delete(node);
+  runtimeCreatedScriptIds.add(id);
+  if (released.hasRun) executedScriptIds.add(id);
+  if (released.isAsync) forceAsyncScriptIds.add(id);
 }
 
 export function copyScriptStartedFlag(src: LinkishNode, clone: LinkishNode): void {
@@ -747,8 +798,9 @@ export class MutationObserverImpl implements Idl.MutationObserver {
    * Old-value and filter options infer the matching observation flag.
    */
   observe(target: Idl.Node, options?: Idl.MutationObserverInit) {
-    const observed = observableTarget(target);
-    if (!observed) {
+    const parsed = parsedRegistrations(target);
+    const targetId = parsed ? NO_PAGE_NODE : observableTarget(target)?._id;
+    if (targetId === undefined) {
       throw new TypeError("MutationObserver.observe: invalid target");
     }
     const opts = options || {};
@@ -808,17 +860,16 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     // An existing registration for this target only gets new options.
     for (let i = 0; i < mutationObservers.length; i++) {
       const e = mutationObservers[i];
-      if (e.observer === this && e.targetId === observed._id) {
+      const isSameTarget = parsed ? parsed.includes(e) : e.targetId === targetId;
+      if (e.observer === this && isSameTarget) {
         clearTransientSource(e);
         e.options = normalized;
         return;
       }
     }
-    mutationObservers.push({
-      observer: this,
-      targetId: observed._id,
-      options: normalized,
-    });
+    const registration = { observer: this, targetId, options: normalized };
+    mutationObservers.push(registration);
+    parsed?.push(registration);
   }
   disconnect() {
     clearTransientObservers(this);

@@ -6,7 +6,9 @@
 
 import { NodeBase, type WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { elementDocument, liveDocument } from "../state.js";
+import { ksInternals } from "../internals.js";
+import { dom, elementDocument } from "../state.js";
+import { parsedClasses } from "../registries.js";
 import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
 import {
   BRANDED_NODE,
@@ -27,7 +29,6 @@ import {
 } from "./reflect.js";
 import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
 import "./aria.js";
-import "./svg.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 
 // Install Element's remaining own mixins, finalize Element, and attach its IDL
@@ -80,9 +81,11 @@ interface HTMLElement extends InstalledHTMLElementMembers {
 const nonceSlots = new WeakMap<object, string>();
 
 class HTMLElement extends Element implements Idl.HTMLElement {
-  declare attachInternals: () => object;
+  declare attachInternals: () => Idl.ElementInternals;
   static [Symbol.hasInstance](v: unknown): boolean {
-    return v != null && this.prototype.isPrototypeOf(v);
+    if (v == null) return false;
+    if (this.prototype.isPrototypeOf(v)) return true;
+    return parsedClasses.get(this)?.prototype.isPrototypeOf(v) ?? false;
   }
   get accessKey() {
     return this.getAttribute("accesskey") || "";
@@ -222,82 +225,13 @@ defineReflectedLong(HTMLElementProto, "tabIndex", "tabindex", -1);
 
 const InternalElementCtorToken = Symbol("kitesurfInternalElementCtor");
 
-// HTML element interface constructors are not user-constructable: only nodeFor
-// holds the token. A hand-written subclass calls this after super().
-// https://html.spec.whatwg.org/#htmlconstructor
-function checkInternalConstruct(token: unknown, name: string): void {
-  if (token !== InternalElementCtorToken) {
-    throw new TypeError("Illegal constructor: " + name + " is not user-constructable");
-  }
-}
+ksInternals.isValueOf = (element) => dom.isValue((element as Element)._id) ?? null;
 
-// PageScript's registry does not expose the constructor-to-name mapping that a customized
-// built-in's HTML constructor needs, so record define() calls as the registry is installed.
-interface CustomizedBuiltinDefinition {
-  readonly name: string;
-  readonly extendsTag: string;
-}
-const customizedBuiltinDefinitions = new WeakMap<object, CustomizedBuiltinDefinition>();
-let customElementsRegistry: unknown;
-
-function wrapCustomElementRegistry(registry: unknown): unknown {
-  if (registry === null || typeof registry !== "object") return registry;
-  const define = Reflect.get(registry, "define");
-  if (typeof define !== "function") return registry;
-  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-    const result = Reflect.apply(define, this, args);
-    try {
-      const [tagName, constructor, options] = args;
-      const extendsTag =
-        options !== null && typeof options === "object"
-          ? Reflect.get(options, "extends")
-          : undefined;
-      if (typeof constructor === "function" && typeof extendsTag === "string") {
-        customizedBuiltinDefinitions.set(constructor, { name: String(tagName), extendsTag });
-      }
-    } catch {}
-    return result;
-  };
-  Object.defineProperty(wrapped, "name", { value: "define", configurable: true });
-  Object.defineProperty(wrapped, "length", { value: 2, configurable: true });
-  Reflect.set(registry, "define", wrapped);
-  return registry;
-}
-
-if (Object.getOwnPropertyDescriptor(globalThis, "customElements") === undefined) {
-  try {
-    Object.defineProperty(globalThis, "customElements", {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return customElementsRegistry;
-      },
-      set(value) {
-        customElementsRegistry = wrapCustomElementRegistry(value);
-      },
-    });
-  } catch {}
-}
-
-// A subclass of an HTML interface is constructible only when define() registered it as a
-// customized built-in whose extends tag names that same interface.
-function customizedBuiltinElement(
-  interfaceCtor: { readonly prototype: object },
-  newTarget: Function,
-): HTMLElement | null {
-  const definition = customizedBuiltinDefinitions.get(newTarget);
-  if (!definition) return null;
-  try {
-    const element = liveDocument().createElement(definition.extendsTag, {
-      is: definition.name,
-    }) as HTMLElement;
-    if (!interfaceCtor.prototype.isPrototypeOf(element)) return null;
-    element.setAttribute("is", definition.name);
-    Object.setPrototypeOf(element, newTarget.prototype);
-    return element;
-  } catch {
-    return null;
-  }
+// HTML element interface constructors are not user-constructable: only nodeFor holds the token, and
+// define() admits a class that extends one. Hand-written subclasses call this after super().
+function checkInternalConstruct(token: unknown, name: string, newTarget: Function): void {
+  if (token === InternalElementCtorToken || ksInternals.isCustomizedBuiltin?.(newTarget)) return;
+  throw new TypeError("Illegal constructor: " + name + " is not user-constructable");
 }
 
 // The members an HTML interface adds to HTMLElement.
@@ -324,12 +258,8 @@ function defineHTMLClass<N extends HTMLInterfaceName, Extras extends object = Re
   const cls = {
     [name]: class extends HTMLElement {
       constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
-        if (token !== InternalElementCtorToken && new.target !== cls) {
-          const element = customizedBuiltinElement(cls, new.target);
-          if (element) return element;
-        }
         super(nodeId, info);
-        checkInternalConstruct(token, name);
+        checkInternalConstruct(token, name, new.target);
       }
     },
   }[name];
@@ -355,25 +285,6 @@ function mergeWithNextTextNode(node: NodeBase | null) {
   next.remove();
 }
 
-HTMLElement.prototype.attachInternals = function () {
-  return {
-    shadowRoot: null,
-    form: null,
-    states: new Set(),
-    willValidate: false,
-    validity: { valid: true },
-    validationMessage: "",
-    labels: [],
-    setFormValue() {},
-    setValidity() {},
-    checkValidity() {
-      return true;
-    },
-    reportValidity() {
-      return true;
-    },
-  };
-};
 HTMLElement.prototype.showPopover = function () {};
 HTMLElement.prototype.hidePopover = function () {};
 HTMLElement.prototype.togglePopover = function (_force) {

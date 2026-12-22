@@ -65,7 +65,7 @@ class HTMLIFrameElement extends HTMLElement implements Idl.HTMLIFrameElement {
   declare __ks_iframeContentWindow?: unknown;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLIFrameElement");
+    checkInternalConstruct(token, "HTMLIFrameElement", new.target);
   }
   get contentDocument(): Idl.Document | null {
     return this.__ks_iframeContentDocument ?? null;
@@ -87,7 +87,7 @@ interface HTMLEmbedElement extends Pick<
 class HTMLEmbedElement extends HTMLElement implements Idl.HTMLEmbedElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLEmbedElement");
+    checkInternalConstruct(token, "HTMLEmbedElement", new.target);
   }
   getSVGDocument(): Idl.Document | null {
     return svgDocumentOf(this);
@@ -121,7 +121,7 @@ interface HTMLObjectElement extends Pick<
 class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLObjectElement");
+    checkInternalConstruct(token, "HTMLObjectElement", new.target);
   }
   getSVGDocument(): Idl.Document | null {
     return svgDocumentOf(this);

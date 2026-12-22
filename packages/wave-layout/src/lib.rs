@@ -10,9 +10,15 @@ pub mod box_builder;
 pub mod box_tree;
 pub mod context;
 pub mod counters;
+mod dirty_nodes;
+pub mod far_text;
 pub mod fc;
+pub mod field_text;
 pub mod fragment;
+#[cfg(test)]
+mod fragment_visits;
 pub mod geometry;
+mod in_place;
 #[cfg(test)]
 mod lookup_steps;
 pub mod marker_chars;
@@ -20,11 +26,13 @@ pub mod query;
 mod query_ext;
 #[cfg(test)]
 mod reshape_tests;
+pub mod restyle;
 pub mod round_grid;
 #[cfg(test)]
 mod sibling_visits;
 pub mod style_extract;
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU32;
@@ -32,23 +40,26 @@ use std::num::NonZeroU32;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
+use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
 use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_changed, sync_dirty_styles};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::dirty_nodes::DirtyNodes;
+use crate::fc::anchor::AnchorMap;
 use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
-use crate::query::ScrollState;
+use crate::query::{Places, ScrollState};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(size_of::<FragmentId>() == 4);
 const _: () = assert!(size_of::<Option<FragmentId>>() == 4);
-const _: () = assert!(size_of::<LayoutCacheEntry>() <= 56);
+const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
 
 /// Identifier of a layout box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -92,22 +103,15 @@ impl FragmentId {
     }
 }
 
-/// Cached layout result for a box under one constraint hash.
+/// Cached layout result for a box under one constraint hash. Every box has room for one, so it only
+/// repeats the size of the fragment, which a container can still change after the layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutCacheEntry {
     pub constraint_hash: u64,
     pub width: f32,
     pub height: f32,
-    pub content_width: f32,
-    pub content_height: f32,
-    pub first_baseline: f32,
-    pub last_baseline: f32,
-    pub min_content: f32,
-    pub max_content: f32,
     pub flags: u32,
-    pub pass: u32, // The layout pass that has `prev_frag_id` in its fragment tree.
     pub prev_frag_id: Option<FragmentId>,
-    pub rare_idx: Option<NonZeroU32>,
 }
 
 /// Top-level layout engine owning the box tree, fragment tree, cache, and scroll state.
@@ -132,6 +136,21 @@ pub struct LayoutEngine {
     /// them visits every box of the page.
     first_line_sources: FxHashMap<BoxId, FirstLineSource>,
     scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
+    laid_out_with: Option<restyle::LayoutInputs>,
+    text_left: usize,
+    /// Where no text near the screen lacked its lines when a frame last looked for some. All that
+    /// moves boxes or drops lines has to forget it.
+    shaped_view: Option<TextView>,
+    places: OnceCell<Places>,
+}
+
+/// What besides the fragments decides which text is near the screen. The size of the screen is not
+/// in it, because a page gets a layout for a new one.
+#[derive(Debug, PartialEq)]
+struct TextView {
+    scroll: ScrollState,
+    keep_extent: Option<(f32, f32)>,
+    is_eviction_disabled: bool,
 }
 
 /// Layout position, scroll offset and visible rows that a fragment passes to its children, from
@@ -152,6 +171,13 @@ impl BandFrame {
             band: (-2.0 * vh, 3.0 * vh),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The boxes and fragments of the last layout that were there while new boxes were built. Both
+    /// trees of a page at once are what a load needs the most memory for.
+    static KEPT_FOR_BUILD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Columns lay their text out as one strip before they cut it, so its place there does not say
@@ -182,15 +208,6 @@ fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
             .or_else(|| doc.shadow_root_data(id).map(|data| data.host));
     }
     false
-}
-
-fn has_dirty_form_control(doc: &Document) -> bool {
-    doc.iter_nodes().any(|(node, _)| {
-        doc.is_layout_dirty(node)
-            && doc
-                .element(node)
-                .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
-    })
 }
 
 fn reshape_band_for(
@@ -231,8 +248,12 @@ impl LayoutEngine {
     ) -> &FragmentTree {
         let _ = self.layout_pass(doc, text, true);
         doc.clear_all_layout_dirty();
+        doc.clear_replaced_texts();
+        doc.clear_unstyled_change();
+        // Counters and slots only matter to the boxes, which are up to date now. Left in place,
+        // they would ask every later resolve for new boxes until something painted.
         let mut damage = doc.take_damage();
-        damage.remove(Damage::LAYOUT | Damage::CONSTRUCT_BOX);
+        damage.remove(Damage::LAYOUT | Damage::CONSTRUCT_BOX | Damage::COUNTERS | Damage::SLOTS);
         doc.mark_damage(damage);
         &self.fragments
     }
@@ -244,14 +265,18 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        self.shaped_view = None;
+        self.places.take();
+        let inputs = self.inputs(doc, text);
+        let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
+        self.laid_out_with = Some(inputs);
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
-        let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
-            || doc.damage().contains(Damage::COUNTERS)
-            || has_dirty_form_control(doc)
-            || metadata_changed;
+        let dirty = DirtyNodes::of(doc);
+        let needs_other_boxes =
+            dirty.have_form_control() || dirty.may_move_first_letter() || metadata_changed;
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
@@ -259,6 +284,24 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
+        let mut needs_boxes = needs_other_boxes
+            || viewport_changed
+            || style_epoch_changed
+            || self.boxes.root().is_none();
+        // New children ask for new boxes too, but it is known where those go. All other damage of
+        // that kind can be anywhere.
+        let changes = doc.child_changes().filter(|_| !needs_boxes);
+        needs_boxes |=
+            doc.damage().contains(Damage::CONSTRUCT_BOX) || doc.damage().contains(Damage::COUNTERS);
+        if !needs_boxes || changes.is_some() {
+            self.boxes.rename_texts(doc.replaced_texts());
+            let can_stay = incremental && has_same_inputs && !font_generation_changed;
+            let changes = changes.unwrap_or(&[]);
+            if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
+                return &self.fragments;
+            }
+        }
+        let mut added_text = self.added_text();
         let page_scroll = self.capture_scroll_offsets();
         let mut prev_fragments = std::mem::take(&mut self.fragments);
         self.round_backup.restore(&mut prev_fragments);
@@ -270,21 +313,20 @@ impl LayoutEngine {
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }
-        let mut needs_boxes =
-            structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
         if !needs_boxes && reuse_allowed {
-            let restyled = sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
-            needs_boxes = restyled.is_none();
-            // No key finds the old layouts of a restyled box any more, and piling up they would
-            // make the cache evict boxes that did not change.
-            for id in restyled.into_iter().flatten() {
-                self.cache.prepared.forget_around(&self.boxes, id);
-                self.cache.invalidate_box(id);
-            }
+            needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
         }
         if needs_boxes {
-            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
             reuse_allowed &= !metadata_changed;
+            if !reuse_allowed {
+                // Nothing reads the old boxes and fragments any more, as when a web font arrives.
+                // Building the new boxes beside them would make this the peak of the load.
+                prev_fragments.clear();
+                self.boxes = BoxTree::new();
+            }
+            #[cfg(test)]
+            KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
+            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
             if reuse_allowed {
                 self.keep_layouts(&new_boxes, &mut prev_fragments);
             } else {
@@ -292,14 +334,19 @@ impl LayoutEngine {
             }
             self.boxes = new_boxes;
         }
-        if self.boxes.uses_anchors() {
+        let uses_anchors = self.boxes.uses_anchors();
+        let anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
+        let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
+        if lacks_anchors {
             reuse_allowed = false;
             self.cache.clear();
         }
         if reuse_allowed {
-            prev_fragments.index_evicted_text();
+            prev_fragments.index_for_copies();
+            self.fragments.reserve_like(&prev_fragments);
         } else {
             prev_fragments.clear();
+            added_text = 0;
         }
         self.last_style_epoch = style_epoch;
         self.last_font_generation = font_generation;
@@ -326,8 +373,11 @@ impl LayoutEngine {
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
         let has_measured = !self.cache.prepared.is_empty();
-        self.cache.measures.begin_pass(&self.boxes, doc, has_measured);
-        let (root_frag, hits, misses) = {
+        self.cache
+            .measures
+            .begin_pass(&self.boxes, doc, has_measured);
+        self.cache.prepared.begin_pass();
+        let (root_frag, copied, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
             let cache = &mut self.cache;
@@ -335,17 +385,27 @@ impl LayoutEngine {
             ctx.first_line_sources = first_line_sources;
             ctx.cache_enabled = reuse_allowed || incremental;
             ctx.has_cell_rows = self.round_grid.is_some();
+            if let Some(anchors) = anchors {
+                ctx.anchors = OnceCell::from(anchors);
+            }
             if reuse_allowed {
                 ctx = ctx.with_prev_fragments(&prev_fragments);
             }
             let frag = ctx.layout_child(root_box, &space, &mut exclusions);
             self.first_line_sources = ctx.first_line_sources;
-            (frag, ctx.cache_hits, ctx.cache_misses)
+            (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
+        self.follow_copies(&prev_fragments, copied);
+        if lacks_anchors {
+            self.cache.clear();
+        }
+        self.fragments
+            .keep_wide_spans(&prev_fragments, |node| doc.links(node).is_some());
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
         self.cache.prepared.end_pass();
+        self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
         round_grid::round_tree(
             &mut self.fragments,
@@ -353,6 +413,7 @@ impl LayoutEngine {
             self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
             &mut self.round_backup,
         );
+        self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
         self.restore_scroll_offsets(doc, page_scroll);
         self.cache_hits = hits;
         self.cache_misses = misses;
@@ -360,6 +421,32 @@ impl LayoutEngine {
         self.last_viewport = viewport_key;
         self.last_quirks = quirks;
         &self.fragments
+    }
+
+    /// Give dirty boxes their new styles. Returns whether that is enough, or false if the change
+    /// needs other boxes.
+    fn restyle_boxes(
+        &mut self,
+        doc: &Document,
+        dirty: &DirtyNodes<'_>,
+        fonts: &FontRegistry,
+    ) -> bool {
+        if dirty.are_only_texts() {
+            // An element around the text can have an equal style at another address by now, and
+            // a new style can get the address of its old one.
+            self.boxes.clear_computed_style_cache();
+            return true;
+        }
+        let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc, Some(fonts)) else {
+            return false;
+        };
+        // The hash of a style leaves some values out, so the key of an old layout can still fit a
+        // box that has a new style.
+        for id in restyled {
+            self.cache.prepared.forget_around(&self.boxes, id);
+            self.cache.invalidate_box(id);
+        }
+        true
     }
 
     /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has
@@ -385,20 +472,37 @@ impl LayoutEngine {
         }
     }
 
+    /// Point the cached layouts at the copies that this pass made of their fragments. A probe may
+    /// have dropped its copy, and the id can belong to another box by now.
+    fn follow_copies(&mut self, old: &FragmentTree, copied: Vec<(FragmentId, FragmentId)>) {
+        let box_in = |tree: &FragmentTree, id| tree.get(id).map(|fragment| fragment.box_id);
+        let mut copies = vec![None; old.slot_count()];
+        for (from, to) in copied {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
+            if box_in(old, from) == box_in(&self.fragments, to) {
+                copies[from.index() as usize] = Some(to);
+            }
+        }
+        let copy_of = |id: FragmentId| copies.get(id.index() as usize).copied().flatten();
+        self.cache.finish_pass(copy_of);
+        self.fragments.keep_copied_layouts(old, copy_of);
+    }
+
+    /// Keep the offsets by node, because a layout gives the fragments other ids. Only a box that
+    /// scrolled has one. The stand-in for a box that is gone has no place, and keeps its offset.
     fn capture_scroll_offsets(&mut self) -> Option<PhysicalPoint> {
         let root = self.fragments.root()?;
         let page_scroll = self.scroll.get(root);
-        let mut updates = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if let Some(fragment) = self.fragments.get(id) {
-                if let Some(node) = fragment.node_id {
-                    updates.push((node, fragment.box_id, self.scroll.get(id)));
-                }
-                stack.extend(self.fragments.children(id));
-            }
-        }
-        for (node, box_id, offset) in updates {
+        let tree = &self.fragments;
+        let placed = self.scroll.offsets().filter_map(|(id, offset)| {
+            let fragment = tree.get(id)?;
+            let node = fragment.node_id?;
+            let is_placed = id == root || fragment.parent.is_some();
+            let is_first = tree.fragments_for_node(node).first() == Some(&id);
+            (is_placed && is_first).then_some((node, fragment.box_id, offset))
+        });
+        for (node, box_id, offset) in placed {
             if offset.x != 0.0 || offset.y != 0.0 {
                 self.scroll_by_node.insert(node, (box_id, offset));
             } else {
@@ -482,22 +586,24 @@ impl LayoutEngine {
         }
     }
 
-    /// Re-shape evicted inline blocks that intersect the current visible band.
+    /// Re-shape evicted inline blocks that intersect the current visible band. Finding them visits
+    /// every fragment of the page, so frames of the same view look only once.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn ensure_visible_inline_shaped(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
     ) -> usize {
-        let Some(root) = self.fragments.root() else {
-            return 0;
+        let view = TextView {
+            scroll: self.scroll.clone(),
+            keep_extent: self.inline_keep_extent,
+            is_eviction_disabled: self.inline_eviction_disabled,
         };
-        let candidates = self.collect_reshape_candidates(
-            root,
-            BandFrame::at_root(doc.viewport().height),
-            self.inline_keep_extent,
-            self.inline_eviction_disabled,
-        );
+        if self.shaped_view.as_ref() == Some(&view) {
+            return 0;
+        }
+        let candidates = self.collect_reshape_candidates();
+        self.shaped_view = candidates.is_empty().then_some(view);
         let mut reshaped = 0usize;
         for (old_id, abs_y, reshape_band) in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
@@ -544,12 +650,14 @@ impl LayoutEngine {
         let Some(outermost) = path.iter().rposition(is_evicted) else {
             return false;
         };
-        let mut frame = BandFrame::at_root(doc.viewport().height);
+        let mut outer = self.root_frame();
         for (step, fragment) in path[outermost + 1..].iter().rev() {
-            frame = self.band_frame_inside(*step, fragment, frame);
+            let frame = self.band_frame_at(*step, fragment, outer);
+            outer = self.band_frame_inside(*step, fragment, frame);
         }
         let (target, fragment) = path[outermost];
-        let abs_y = frame.y + fragment.border_rect.y - frame.scroll;
+        let frame = self.band_frame_at(target, &fragment, outer);
+        let abs_y = frame.y - frame.scroll;
         let extent = (top, top + path[0].1.border_rect.height.max(1.0));
         let disabled = self.inline_eviction_disabled;
         let band = reshape_band_for(frame.band, Some(extent), frame.scroll, disabled);
@@ -622,80 +730,141 @@ impl LayoutEngine {
         })
     }
 
+    fn root_frame(&self) -> BandFrame {
+        BandFrame::at_root(self.last_viewport.1)
+    }
+
+    /// The frame of `id` in the one that its parent has for it. What moves a box on screen and not
+    /// in the layout counts as scrolling, and a fixed box does not scroll at all.
+    fn band_frame_at(&self, id: FragmentId, fragment: &Fragment, outer: BandFrame) -> BandFrame {
+        let mut frame = if fragment.is_fixed_position() {
+            self.root_frame()
+        } else {
+            outer
+        };
+        frame.y = outer.y + fragment.border_rect.y;
+        if let Some(matrix) = self.fragments.transform(id) {
+            frame.scroll -= matrix[5];
+        }
+        if self.can_stick_near(fragment, frame) {
+            frame.scroll -= query::compute_sticky_offset(&self.fragments, id, &self.scroll).y;
+        }
+        frame
+    }
+
+    /// Whether `fragment` is sticky and may be near the screen. It only moves away from sides with
+    /// an inset, inside its parent. Finding where it is reads all boxes around it several times.
+    fn can_stick_near(&self, fragment: &Fragment, frame: BandFrame) -> bool {
+        let FragmentPayload::Sticky(index) = fragment.payload() else {
+            return false;
+        };
+        let Some(sticky) = self.fragments.sticky(index) else {
+            return false;
+        };
+        let top = frame.y - frame.scroll;
+        // The parts of a table stick inside of the table and not of their parent.
+        // How far that is from here is not known.
+        let parent = fragment.parent.filter(|_| !fragment.is_table_part());
+        let parent = parent.and_then(|id| self.fragments.get(id));
+        let (start, end) = parent.map_or(ALL_ROWS, |parent| {
+            let start = top - fragment.border_rect.y;
+            (start, start + self.height_with_overflow(parent))
+        });
+        let highest = sticky.bottom.map_or(top, |_| top.min(start));
+        let lowest = sticky.top.map_or(top, |_| top.max(end));
+        let bottom = lowest + self.height_with_overflow(fragment);
+        highest <= frame.band.1 && bottom >= frame.band.0
+    }
+
+    fn height_with_overflow(&self, fragment: &Fragment) -> f32 {
+        let overflow = fragment.scroll_overflow(&self.fragments).height;
+        fragment.border_rect.height.max(overflow)
+    }
+
     fn band_frame_inside(
         &self,
         id: FragmentId,
         fragment: &Fragment,
-        outer: BandFrame,
+        frame: BandFrame,
     ) -> BandFrame {
-        let y = outer.y + fragment.border_rect.y;
         let is_root = Some(id) == self.fragments.root();
         if !fragment.clips_overflow() && !is_root {
-            return BandFrame { y, ..outer };
+            return frame;
         }
-        let visual_y = y - outer.scroll;
-        let scroll = outer.scroll + self.scroll.get(id).y;
+        let scroll = frame.scroll + self.scroll.get(id).y;
         if is_root {
-            return BandFrame { y, scroll, ..outer };
+            return BandFrame { scroll, ..frame };
         }
+        let visual_y = frame.y - frame.scroll;
         let viewport = fragment.border_rect.height.max(1.0);
         let own = (visual_y - 2.0 * viewport, visual_y + 3.0 * viewport);
-        let band = (outer.band.0.max(own.0), outer.band.1.min(own.1));
-        BandFrame { y, scroll, band }
+        let band = (frame.band.0.max(own.0), frame.band.1.min(own.1));
+        BandFrame {
+            scroll,
+            band,
+            ..frame
+        }
     }
 
-    fn collect_reshape_candidates(
-        &self,
-        root: FragmentId,
-        root_frame: BandFrame,
-        keep: Option<(f32, f32)>,
-        eviction_disabled: bool,
-    ) -> Vec<(FragmentId, f32, (f32, f32))> {
-        let mut candidates = Vec::new();
-        let mut cut_columns = FxHashSet::default();
-        let mut stack = vec![(root, root_frame)];
-        while let Some((id, frame)) = stack.pop() {
+    /// Call `visit` for every fragment, parents first, with the frame that it is in. It returns
+    /// whether to go on inside the fragment.
+    fn visit_frames(&self, mut visit: impl FnMut(FragmentId, &Fragment, BandFrame) -> bool) {
+        let root = self.fragments.root();
+        let mut stack = Vec::from_iter(root.map(|root| (root, self.root_frame())));
+        while let Some((id, outer)) = stack.pop() {
             #[cfg(test)]
             crate::lookup_steps::record();
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let BandFrame { scroll, band, .. } = frame;
-            let layout_y = frame.y + fragment.border_rect.y;
-            let visual_y = layout_y - scroll;
-            let height = fragment.border_rect.height;
-            let band_hit = eviction_disabled || intersects_range(visual_y, height, band);
-            let keep_hit = keep.is_some_and(|range| intersects_range(layout_y, height, range));
-            if (band_hit || keep_hit)
-                && matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
-            {
+            let frame = self.band_frame_at(id, fragment, outer);
+            if !visit(id, fragment, frame) {
+                continue;
+            }
+            let inside = self.band_frame_inside(id, fragment, frame);
+            let first = stack.len();
+            stack.extend(self.fragments.children(id).map(|child| (child, inside)));
+            stack[first..].reverse();
+        }
+    }
+
+    /// Whether text has to have its lines where it is now. They can reach out of its box, as those
+    /// of a whole page do if it is only as tall as the screen.
+    fn is_near(&self, text: &Fragment, frame: BandFrame) -> bool {
+        let height = self.height_with_overflow(text);
+        let is_kept = |rows| intersects_range(frame.y, height, rows);
+        self.inline_eviction_disabled
+            || self.inline_keep_extent.is_some_and(is_kept)
+            || intersects_range(frame.y - frame.scroll, height, frame.band)
+    }
+
+    fn collect_reshape_candidates(&self) -> Vec<(FragmentId, f32, (f32, f32))> {
+        let mut candidates = Vec::new();
+        if !self.fragments.has_evicted() {
+            return candidates;
+        }
+        let mut cut_columns = FxHashSet::default();
+        self.visit_frames(|id, fragment, frame| {
+            let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+            if is_evicted && self.is_near(fragment, frame) {
+                let visual_y = frame.y - frame.scroll;
                 let is_cut = self.is_cut(fragment);
                 match is_cut.then(|| self.outermost_columns(id)).flatten() {
                     Some(columns) if cut_columns.insert(columns) => {
                         candidates.push((columns, visual_y, ALL_ROWS));
                     }
                     Some(_) => {}
-                    None => {
-                        let band = reshape_band_for(band, keep, scroll, eviction_disabled);
-                        candidates.push((id, visual_y, band));
-                    }
+                    None => candidates.push((id, visual_y, self.reshape_band(frame))),
                 }
             }
-            let inside = self.band_frame_inside(id, fragment, frame);
-            let mut children = Vec::new();
-            let mut child = fragment.first_child;
-            while let Some(child_id) = child {
-                children.push(child_id);
-                child = self
-                    .fragments
-                    .get(child_id)
-                    .and_then(|node| node.next_sibling);
-            }
-            for child_id in children.into_iter().rev() {
-                stack.push((child_id, inside));
-            }
-        }
+            true
+        });
         candidates
+    }
+
+    fn reshape_band(&self, frame: BandFrame) -> (f32, f32) {
+        let (keep, disabled) = (self.inline_keep_extent, self.inline_eviction_disabled);
+        reshape_band_for(frame.band, keep, frame.scroll, disabled)
     }
 
     fn unrounded_content_size(&self, id: FragmentId) -> Option<PhysicalSize> {
@@ -776,24 +945,9 @@ impl LayoutEngine {
             band.1.max(abs_y + rect.height + 1.0),
         );
         space.abs_block_y = abs_y;
-        let mut exclusions = ExclusionSpace::new();
+        self.forget_places_around(old_id);
         let before = self.fragments.mark();
-        let new_id = {
-            let mut ctx = LayoutCtx::new(
-                Some(doc),
-                &self.boxes,
-                text,
-                &mut self.fragments,
-                &mut self.cache,
-            );
-            ctx.first_line_sources = std::mem::take(&mut self.first_line_sources);
-            ctx.suppress_cache = true;
-            ctx.cache_enabled = false;
-            ctx.has_cell_rows = self.round_grid.is_some();
-            let new_id = ctx.layout_child(fragment.box_id, &space, &mut exclusions);
-            self.first_line_sources = ctx.first_line_sources;
-            new_id
-        };
+        let (new_id, _) = self.lay_out_alone(doc, text, fragment.box_id, &space);
         // Where columns cut their text depends on its lines, and so does their height.
         // Evicted text has the height of its lines already.
         let is_columns = matches!(fragment.payload(), FragmentPayload::Columns(_));
@@ -816,7 +970,66 @@ impl LayoutEngine {
             rect,
             parent_origin,
         );
+        self.forget_places_around(old_id);
         true
+    }
+
+    /// Where the fragments are. Finding out takes one walk through the page, and what it finds
+    /// holds until the next layout.
+    pub(crate) fn places(&self) -> &Places {
+        let make = || Places::of(&self.fragments, Some(&self.boxes));
+        self.places.get_or_init(make)
+    }
+
+    /// To call before and after the text in `id` is laid out again. The box of the text stays where
+    /// it is, so only the boxes in it have new fragments, and most text has none.
+    fn forget_places_around(&mut self, id: FragmentId) {
+        if self.fragments.children(id).next().is_some() {
+            self.places.take();
+        }
+    }
+
+    /// Do something for a box of the last layout, with what that layout had. It changes nothing for
+    /// the other boxes, so the cached layouts stay as they are.
+    fn rerun<R>(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        run: impl FnOnce(&mut LayoutCtx<'_>) -> R,
+    ) -> R {
+        self.shaped_view = None;
+        let mut ctx = LayoutCtx::new(
+            Some(doc),
+            &self.boxes,
+            text,
+            &mut self.fragments,
+            &mut self.cache,
+        );
+        ctx.first_line_sources = std::mem::take(&mut self.first_line_sources);
+        ctx.is_rerun = true;
+        ctx.suppress_cache = true;
+        ctx.cache_enabled = false;
+        ctx.has_cell_rows = self.round_grid.is_some();
+        let result = run(&mut ctx);
+        self.first_line_sources = ctx.first_line_sources;
+        result
+    }
+
+    /// Lay out one box in a space that it had, and tell whether that is all of it. It is not if the
+    /// box left a positioned box or a float to those around it.
+    fn lay_out_alone(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        id: BoxId,
+        space: &ConstraintSpace,
+    ) -> (FragmentId, bool) {
+        self.rerun(doc, text, |ctx| {
+            let mut exclusions = ExclusionSpace::new();
+            let fragment = ctx.layout_child(id, space, &mut exclusions);
+            let is_complete = ctx.oof_candidates.is_empty() && exclusions.is_empty();
+            (fragment, is_complete)
+        })
     }
 
     /// The space for a part of text that a cut left without one. It is as wide as the part, which
@@ -953,7 +1166,8 @@ impl LayoutEngine {
         doc: &Document,
         hit_point: PhysicalPoint,
     ) -> Option<(NodeId, usize)> {
-        query::caret_from_point(&self.fragments, doc, hit_point, &self.scroll)
+        let places = self.places();
+        query::caret_from_point(&self.fragments, doc, places, hit_point, &self.scroll)
     }
 
     /// Viewport-space client rects for a DOM node.
@@ -975,6 +1189,7 @@ impl LayoutEngine {
     pub fn release_scratch(&mut self) {
         self.cache.clear();
         self.round_backup.clear();
+        self.places.take();
     }
 }
 
@@ -1025,7 +1240,7 @@ mod tests {
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<FragmentId>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
-        assert!(size_of::<LayoutCacheEntry>() <= 56);
+        assert_eq!(size_of::<LayoutCacheEntry>(), 24);
     }
 
     #[test]
@@ -1044,7 +1259,7 @@ mod tests {
     fn layout_cache_entry_defaults_are_zeroed() {
         let entry = LayoutCacheEntry::default();
         assert_eq!(entry.constraint_hash, 0);
-        assert_eq!(entry.rare_idx, None);
+        assert_eq!(entry.prev_frag_id, None);
         assert_eq!(entry.flags, 0);
     }
 
@@ -1287,7 +1502,7 @@ mod tests {
         assert!(doc.set_text(text_node, &long));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 99, "cache hits");
+        assert_eq!(engine.last_cache_misses(), 0, "clean siblings stay");
         let mut fresh_text = TextContext::new();
         let mut fresh = LayoutEngine::new();
         let _ = fresh.layout_document(&doc, &mut fresh_text);
@@ -1610,7 +1825,7 @@ mod tests {
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 60, "clean boxes are reused");
+        assert_eq!(engine.last_cache_hits(), 0, "clean boxes are not looked at");
         let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
         assert_eq!(measured, 1, "only the edited item measures its marker");
         assert_items_match_fresh(&doc, &engine, &["i0", "i29", "i30", "i31", "i59"]);
@@ -2064,7 +2279,7 @@ mod tests {
         assert!(doc.set_text(text_node, &"word ".repeat(40)));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 99, "clean list items are reused");
+        assert_eq!(engine.last_cache_misses(), 0, "clean list items stay");
         let mut fresh_text = TextContext::new();
         let mut fresh = LayoutEngine::new();
         let _ = fresh.layout_document(&doc, &mut fresh_text);
@@ -2664,7 +2879,7 @@ mod tests {
             .expect("img element")
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
-            src: String::new(),
+            src: "".into(),
             natural_width: 20.0,
             natural_height: 50.0,
             loaded: true,
@@ -2729,7 +2944,7 @@ mod tests {
                 .expect("img element")
                 .ensure_rare()
                 .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
-                src: String::new(),
+                src: "".into(),
                 natural_width: 600.0,
                 natural_height: 300.0,
                 loaded: true,

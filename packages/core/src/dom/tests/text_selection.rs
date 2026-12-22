@@ -30,3 +30,15 @@ fn dom_selection_uses_text_after_dropped_leading_whitespace() {
         "x"
     );
 }
+
+#[test]
+fn a_selection_keeps_the_offsets_that_the_page_gave() {
+    let html = "<!DOCTYPE html><p id=target>\u{e9}\u{1f600} text</p>";
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let text_id = dom.child_ids(query_selector_id(&dom, "#target"))[0];
+    assert!(dom.set_dom_selection(text_id, 3, text_id, 8));
+    let doc = dom.doc.borrow();
+    let selection = doc.text_selection().expect("selection is set");
+    assert_eq!((selection.anchor_offset, selection.focus_offset), (3, 8));
+}

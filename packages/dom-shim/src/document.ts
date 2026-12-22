@@ -4,6 +4,7 @@
 
 // Live and detached Document implementations; parser-backed documents live in parser.ts.
 
+import type { KsNodeIdentity } from "../../core/pkg/kitesurf_core";
 import {
   dom,
   liveDocument,
@@ -17,6 +18,7 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
+  makeTreeCollection,
   makeChildrenCollection,
   activeElement,
   readyState,
@@ -35,13 +37,14 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   opts,
-  customElementIsValue,
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
+import { copyControlState } from "./element/forms/input-state.js";
 import {
   elemNs,
   tagNameSelector,
   xmlOwned,
+  detachedDocuments,
   hostIdToDoc,
   elementOwnerIsHtml,
   nodeOwnerDoc,
@@ -50,7 +53,6 @@ import {
   stampedPiIds,
   commentData,
   formBehindProxy,
-  hasParsedHandle,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import {
@@ -126,6 +128,7 @@ import {
   elementsFromPointForRoot,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
+import { caretPositionFromPoint, caretRangeFromPoint } from "./caret-position.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
@@ -143,13 +146,18 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  isEqualNode,
   nodeHandle,
+  usableBaseURL,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
 import {
   deferReactions,
   runAsOwnOperation,
+  setIsValue,
+  upgradeCopied,
+  upgradeCreated,
   withCustomElementReactions,
 } from "./custom-element-reactions.js";
 
@@ -174,14 +182,6 @@ function rootViewport(): { w: number; h: number } {
     w: DEFAULT_VIEWPORT_WIDTH_CSS_PX,
     h: DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   };
-}
-
-function upgradeIfCustomElement(node: unknown, tag: string): void {
-  const hook: unknown = ksInternals.upgradeCustomElement;
-  if (typeof hook !== "function") return;
-  try {
-    runAsOwnOperation(() => hook(node, tag));
-  } catch {}
 }
 
 // adoptNode and importNode must reject a shadow root but accept a plain
@@ -289,11 +289,10 @@ interface DocumentImpl
     >,
     SharedDocumentTypeGaps {}
 
-type ForeignDocumentMethod =
-  | "querySelector"
-  | "querySelectorAll"
-  | "getElementById"
-  | "getElementsByTagName";
+// What wasm says about a new HTML element depends on its name alone. Pages create thousands of one
+// name, and each answer is an object with three strings.
+const createdIdentities = new Map<string, KsNodeIdentity>();
+
 const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
 const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
 
@@ -324,20 +323,6 @@ function doctypeCompatMode(
   return /^-\/\/w3c\/\/dtd html 4\.01 transitional\/\//i.test(publicId)
     ? "BackCompat"
     : "CSS1Compat";
-}
-
-// DOMPurify calls document.getElementsByTagName on a parsed document, which
-// must not answer from the live DOM. Such a receiver (a registered parsed
-// document) answers with its own method. It isn't a DocumentImpl, whatever the
-// method's `this` type says, so the cast below carries the same fiction.
-function foreignDocumentMethod<K extends ForeignDocumentMethod>(
-  self: unknown,
-  name: K,
-): DocumentImpl[K] | null {
-  if (!self || typeof self !== "object" || !hasParsedHandle(self)) return null;
-  const method: unknown = Reflect.get(self, name);
-  if (typeof method !== "function" || method === DocumentImpl.prototype[name]) return null;
-  return method as DocumentImpl[K];
 }
 
 const documentStyleSheets = new WeakMap<object, ReturnType<typeof makeStyleSheetList>>();
@@ -740,6 +725,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       try {
         copyImportedAttributes(el, clone);
       } catch {}
+      upgradeCopied(el, clone);
+      if (localName === "input" || localName === "textarea") copyControlState(el, clone);
+      // The content of a template is not among its children. Reading it first also takes it out of
+      // them in a template that the parser made.
+      const content = deep && localName === "template" ? el.content : undefined;
+      for (const child of content ? Array.from(content.childNodes) : []) {
+        const childClone = this.importNode(child, true);
+        if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
+      }
       if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
@@ -961,9 +955,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "querySelector");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelector(DOCUMENT_ID, selector);
   }
   querySelectorAll(selector: string): NodeListCls<Element> {
@@ -972,14 +963,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    const foreign = foreignDocumentMethod(this, "querySelectorAll");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelectorAll(DOCUMENT_ID, selector);
   }
   getElementById(id: string): Element | null {
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "getElementById");
-    if (foreign) return foreign.call(this, id);
     // DOMString conversion: null searches for "null". No element matches "".
     const key = String(id);
     if (key === "") return null;
@@ -987,12 +973,10 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return nid >= 0 ? elementFor(nid) : null;
   }
   getElementsByTagName(name: string): HtmlCollectionCls {
-    const foreign = foreignDocumentMethod(this, "getElementsByTagName");
-    if (foreign) return foreign.call(this, name);
     // The query only narrows the candidates: the name the page sees, with its prefix and case, is
     // in elemNs rather than in the wasm node, so the filter still decides.
     const qname = String(name);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from<Element>(
           scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(qname)),
@@ -1009,7 +993,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ns =
       namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
     const ln = String(localName);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(ln)));
         return cand.filter((el) => {
@@ -1101,15 +1085,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The fast path answers from the wasm node name, not this qname; keep it
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);
-    const node = mintedNode(id, ELEMENT_NODE);
-    if (typeof options === "object" && options !== null && typeof options.is === "string") {
-      customElementIsValue.set(node, options.is);
+    const is = typeof options === "object" && options !== null ? options.is : undefined;
+    if (is !== undefined) setIsValue(id, String(is));
+    const isPlain = isHtmlDocument && !nonAscii;
+    const known = isPlain ? createdIdentities.get(localName) : undefined;
+    const node = mintedNode(id, ELEMENT_NODE, known);
+    // Only a frozen record is shared by all wrappers of its name, and their number is limited. Any
+    // other one belongs to its wrapper.
+    if (isPlain && !known && Object.isFrozen(node._info)) {
+      createdIdentities.set(localName, node._info);
     }
-    // A defined custom element is constructed synchronously, so its
-    // constructor has run when createElement returns. github's behaviors.js
-    // reads `createElement("turbo-frame").delegate`, set in the constructor.
-    // No connectedCallback: the element is detached.
-    upgradeIfCustomElement(node, localName);
+    upgradeCreated(node, localName, is !== undefined);
     return node;
   }
 
@@ -1182,7 +1168,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // fast path must never answer for this node (fastpath.ts).
     fastpathMarkSpecial(id);
     const node = mintedNode(id, ELEMENT_NODE);
-    if (isHtmlNs) upgradeIfCustomElement(node, localForWasm);
+    if (isHtmlNs) upgradeCreated(node, localForWasm);
     return node;
   }
   createTextNode(data: string): TextNode {
@@ -1643,6 +1629,16 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   elementsFromPoint(x: number, y: number): Element[] {
     return elementsFromPointForRoot(x, y, this);
   }
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): ReturnType<typeof caretPositionFromPoint> {
+    return caretPositionFromPoint(arguments.length, x, y, options);
+  }
+  caretRangeFromPoint(x?: number, y?: number): ReturnType<typeof caretRangeFromPoint> {
+    return caretRangeFromPoint(x, y);
+  }
 }
 
 deferReactions(DocumentImpl.prototype, ["adoptNode", "execCommand"]);
@@ -1866,6 +1862,7 @@ class DetachedDocument implements Idl.Document {
   declare _baseUrl: string;
   declare _contentType: string;
   declare _isHtml: boolean;
+  declare _base: { readonly seq: number; readonly url: string } | undefined;
   declare _implementation: DOMImplementationCls | undefined;
   // The namespace createDocument() was given; null for createHTMLDocument
   // and DOMParser. contentType and the element factories branch on it.
@@ -1884,8 +1881,16 @@ class DetachedDocument implements Idl.Document {
   get documentURI() {
     return this._baseUrl || "about:blank";
   }
-  get baseURI() {
-    return documentBaseURI(this._baseUrl || "about:blank");
+  // The page's own <base> says nothing about another document. Each URL that an element reflects
+  // asks for this, so it is looked up once until something changes.
+  get baseURI(): string {
+    const seq = getInternalState().mutationSeq | 0;
+    if (this._base?.seq !== seq) {
+      const href = this.querySelector("base[href]")?.getAttribute("href");
+      const url = (href && usableBaseURL(href, this.URL)) || this.URL;
+      Object.defineProperty(this, "_base", { value: { seq, url }, configurable: true });
+    }
+    return this._base?.url ?? this.URL;
   }
   get characterSet() {
     return "UTF-8";
@@ -1938,6 +1943,7 @@ class DetachedDocument implements Idl.Document {
       enumerable: false,
     });
     hostIdToDoc.set(hostId, this);
+    detachedDocuments.add(this);
     fastpathMarkSpecial(hostId);
     Object.defineProperty(this, "nodeType", {
       value: DOCUMENT_NODE,
@@ -2413,19 +2419,7 @@ class DetachedDocument implements Idl.Document {
     return this.lookupNamespaceURI(null) === ns;
   }
   isEqualNode(other: Idl.Node | null) {
-    if (!other || other.nodeType !== DOCUMENT_NODE) return false;
-    // Documents compare by children only, not by URL or other metadata.
-    const a = this.childNodes;
-    const b = other.childNodes;
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      const ai = a[i],
-        bi = b[i];
-      if (!ai || !bi) return ai === bi;
-      if (typeof ai.isEqualNode !== "function") return false;
-      if (!ai.isEqualNode(bi)) return false;
-    }
-    return true;
+    return isEqualNode(this, other);
   }
   cloneNode(deep?: boolean): DetachedDocument {
     const c = new DetachedDocument();
@@ -2880,6 +2874,12 @@ class DetachedDocument implements Idl.Document {
     return [];
   }
   set adoptedStyleSheets(_v) {}
+  caretPositionFromPoint(_x: number, _y: number): null {
+    return null;
+  }
+  caretRangeFromPoint(_x?: number, _y?: number): null {
+    return null;
+  }
   getSelection(): null {
     return null;
   }
@@ -3308,9 +3308,10 @@ ksInternals.reportException = reportException;
 // For page-script's HTMLElement constructor: a wrapper with no upgrade.
 // `new CustomElementCtor()` already runs the user constructor, and a
 // second run throws when V8 re-initializes private fields.
-ksInternals.createElementNoUpgrade = (tag: string) => {
+ksInternals.createElementNoUpgrade = (tag, is) => {
   try {
     const id = dom.createElement(String(tag).toLowerCase());
+    if (is !== undefined) setIsValue(id, is);
     return nodeFor(id);
   } catch {
     return null;

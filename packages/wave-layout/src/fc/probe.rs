@@ -4,7 +4,7 @@
 
 //! Trial layouts: measure a box, then discard its fragments.
 
-use super::LayoutCtx;
+use super::{LayoutCtx, LayoutMark};
 use crate::box_tree::StyleId;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::geometry::{PhysicalSize, WritingMode};
@@ -59,17 +59,23 @@ impl Probed {
     }
 }
 
+/// A trial layout that can still become the one on the page. Its fragments are the last ones, and
+/// nothing that has to stay may come after them until it is clear whether they do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Trial {
+    pub(crate) fragment: FragmentId,
+    pub(crate) first_left: usize, // The first of the positioned boxes that it left to wait.
+    pub(crate) left: usize,
+    mark: LayoutMark,
+}
+
 impl LayoutCtx<'_> {
     /// Lay out `id` in its own formatting context and keep only the measurements.
     /// A container probes its child and then lays it out, so a repeated probe of the same
     /// key would double the cost at every nesting level.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn probe(&mut self, id: BoxId, space: &ConstraintSpace) -> Probed {
-        let style_id = self
-            .boxes
-            .get(id)
-            .map_or(StyleId::default(), |b| b.style_id);
-        let hash = self.cache_hash(id, style_id, space);
+        let hash = self.trial_hash(id, space);
         if let Some(probed) = self.cache.measures.get_probed(id, hash) {
             return probed;
         }
@@ -81,13 +87,73 @@ impl LayoutCtx<'_> {
         let oof_mark = self.oof_candidates.len();
         let prev_suppress = self.suppress_cache;
         self.suppress_cache = true;
+        // Nobody takes the floats that leave the box of a trial, so a cached layout with some must
+        // not pass for the one that the caller of an outer layout is waiting for.
+        let outer_replay = std::mem::take(&mut self.float_replay);
         let fragment = self.layout_child(id, space, &mut ExclusionSpace::new());
+        self.float_replay = outer_replay;
         let probed = self.measure_fragment(fragment);
         self.fragments.rollback(mark);
         self.oof_candidates.truncate(oof_mark);
         self.suppress_cache = prev_suppress;
         self.cache.measures.insert_probed(id, hash, probed);
         probed
+    }
+
+    fn trial_hash(&self, id: BoxId, space: &ConstraintSpace) -> u64 {
+        let style_id = self
+            .boxes
+            .get(id)
+            .map_or(StyleId::default(), |b| b.style_id);
+        self.cache_hash(id, style_id, space)
+    }
+
+    /// Like `probe`, for a layout that the box is likely to end up with. There is no trial to keep
+    /// if an earlier one has the answer.
+    pub(crate) fn try_out(
+        &mut self,
+        id: BoxId,
+        space: &ConstraintSpace,
+    ) -> (Probed, Option<Trial>) {
+        let hash = self.trial_hash(id, space);
+        if let Some(probed) = self.cache.measures.get_probed(id, hash) {
+            return (probed, None);
+        }
+        #[cfg(test)]
+        {
+            self.cache.measures.misses += 1;
+        }
+        let mark = self.mark();
+        let outer_replay = std::mem::take(&mut self.float_replay);
+        let was_trying = std::mem::replace(&mut self.is_trying, true);
+        let fragment = self.layout_child(id, space, &mut ExclusionSpace::new());
+        self.is_trying = was_trying;
+        self.float_replay = outer_replay;
+        let probed = self.measure_fragment(fragment);
+        self.cache.measures.insert_probed(id, hash, probed);
+        let trial = Trial {
+            fragment,
+            first_left: mark.waiting,
+            left: self.oof_candidates.len() - mark.waiting,
+            mark,
+        };
+        (probed, Some(trial))
+    }
+
+    /// Throw a trial away, with all that was laid out after it. What it copied is noted already, so
+    /// this loses nothing that an edit in one of the boxes has to know.
+    pub(crate) fn give_up(&mut self, trial: Trial) {
+        self.free_since(trial.mark);
+    }
+
+    /// The fragment of a trial that is the layout of its box after all. Sticky boxes read the size
+    /// of the boxes around them, which nobody knows during a trial, so one with them has to go.
+    pub(crate) fn settle(&mut self, trial: Trial, can_stay: bool) -> Option<FragmentId> {
+        if can_stay && !self.has_sticky_since(trial.mark) {
+            return Some(trial.fragment);
+        }
+        self.give_up(trial);
+        None
     }
 
     pub(crate) fn measure_fragment(&self, id: FragmentId) -> Probed {

@@ -110,6 +110,7 @@ fn parse_html_parts_with_scripting(
     opts.tokenizer.discard_bom = false;
     opts.tree_builder.scripting_enabled = scripting_enabled;
     feed_str_parts(html5ever::parse_document(sink, opts), parts);
+    doc.settle_style_elements();
     doc.sync_url_target();
     doc
 }
@@ -141,6 +142,7 @@ fn parse_xml_parts_with_scripting(
     let mut opts = XmlParseOpts::default();
     opts.tokenizer.discard_bom = false;
     feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
+    doc.settle_style_elements();
     doc.sync_url_target();
     doc
 }
@@ -581,6 +583,7 @@ pub struct WaveTreeSink<'a> {
     doc: RefCell<&'a mut Document>,
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
+    has_templates: Cell<bool>,
 }
 
 impl<'a> WaveTreeSink<'a> {
@@ -590,6 +593,7 @@ impl<'a> WaveTreeSink<'a> {
             doc: RefCell::new(doc),
             root_override: None,
             declarative_templates: RefCell::new(Vec::new()),
+            has_templates: Cell::new(false),
         }
     }
 
@@ -599,6 +603,7 @@ impl<'a> WaveTreeSink<'a> {
             doc: RefCell::new(doc),
             root_override: Some(root),
             declarative_templates: RefCell::new(Vec::new()),
+            has_templates: Cell::new(false),
         }
     }
 }
@@ -679,11 +684,7 @@ fn set_attr_with_style(
     } else {
         doc.set_attr(node, name.local, name.ns, name.prefix, value);
     }
-    if is_style {
-        if !style_attr_needs_eager_parse(value) {
-            doc.inline_styles_dirty = true;
-            return;
-        }
+    if is_style && style_attr_needs_eager_parse(value) {
         let url = &doc.url_extra_data;
         let quirks = doc.quirks_mode;
         let block = parse_style(value, url, None, quirks, Rule::Style);
@@ -894,7 +895,7 @@ impl TreeSink for WaveTreeSink<'_> {
             }
             doc.remove_node(template);
         }
-        if !fragment && doc.scripting() {
+        if !fragment && doc.scripting() && self.has_templates.get() {
             attach_pending_declarative_shadows(doc);
         }
         doc.flush_dirty_controls();
@@ -931,6 +932,7 @@ impl TreeSink for WaveTreeSink<'_> {
             apply_attr(doc, id, attr);
         }
         if flags.template {
+            self.has_templates.set(true);
             let contents = doc.create_node(NodeKind::Document);
             doc.set_template_contents(id, Some(contents));
         }
@@ -1776,7 +1778,7 @@ mod tests {
 
     #[test]
     fn font_face_rules_are_collected_from_author_stylesheets() {
-        let doc = parse(
+        let mut doc = parse(
             "<!doctype html><html><head><style>\
              @font-face { font-family: \"X\"; src: url(\"x.woff2\"); }\
              p { color: red; }</style></head></html>",

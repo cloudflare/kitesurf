@@ -10,6 +10,8 @@ use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHasher};
 
+use crate::inline_style::DeferredText;
+
 /// Target byte budget for each text chunk (fits in `u16` offset).
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -110,6 +112,28 @@ impl TextBuffer {
     /// more than the stored bytes.
     pub fn reserved_bytes(&self) -> usize {
         self.chunks.iter().map(String::capacity).sum()
+    }
+
+    /// Bytes that a live text holds. One that outgrew the shared chunks has a chunk of its own, and
+    /// the spare space there counts: without it, every append would copy the whole text.
+    pub fn held_bytes(&self, span: TextSpan) -> usize {
+        self.own_chunk(span)
+            .map_or(span.len as usize, |index| self.chunks[index].capacity())
+    }
+
+    /// Give back the spare space of a text that has a chunk of its own. The next append to it has
+    /// to grow the chunk again, so this is for texts that are complete for now.
+    pub fn trim(&mut self, span: TextSpan) {
+        if let Some(index) = self.own_chunk(span) {
+            self.chunks[index].shrink_to_fit();
+        }
+    }
+
+    fn own_chunk(&self, span: TextSpan) -> Option<usize> {
+        let index = span.chunk as usize;
+        let len = span.len as usize;
+        let owns = len > TEXT_CHUNK_BYTES && self.chunks.get(index)?.len() == len;
+        owns.then_some(index)
     }
 
     /// Drop all chunks and stored text.
@@ -250,11 +274,28 @@ impl InternedStr {
     }
 }
 
+/// The span of a string in `StringInterner::deferred`. An empty text has another one, so no text
+/// in the buffer is mistaken for it.
+const DEFERRED: TextSpan = TextSpan {
+    chunk: u16::MAX,
+    offset: u16::MAX,
+    len: 0,
+};
+
+/// In a box of their own, as every document has this and few have any.
+#[derive(Debug, Default)]
+struct DeferredTexts {
+    texts: FxHashMap<u32, DeferredText>,
+}
+
 /// Per-document deduplicated string pool backed by a [`TextBuffer`].
 #[derive(Debug, Default)]
 pub struct StringInterner {
     buffer: TextBuffer,
     spans: Vec<TextSpan>,
+    /// Strings that are only made when something reads them, by index. No two attributes share
+    /// one.
+    deferred: Box<DeferredTexts>,
     buckets: FxHashMap<u64, u32>,
     collisions: Vec<(u64, u32)>,
 }
@@ -302,10 +343,60 @@ impl StringInterner {
         index
     }
 
+    /// Store `text` in the place of `old` if that is a deferred text too, or as a new string.
+    /// Repeated writes of one attribute therefore leave nothing behind.
+    pub(crate) fn defer(&mut self, old: InternedStr, text: DeferredText) -> InternedStr {
+        if let Some(slot) = self.deferred.texts.get_mut(&old.index()) {
+            *slot = text;
+            return old;
+        }
+        self.push_deferred(text)
+    }
+
+    fn push_deferred(&mut self, text: DeferredText) -> InternedStr {
+        let index = u32::try_from(self.spans.len()).expect("interner index space is exhausted");
+        self.spans.push(DEFERRED);
+        self.deferred.texts.insert(index, text);
+        InternedStr::new(index)
+    }
+
+    /// Drop the text `id` if it is deferred, when its attribute is gone or got another value. Its
+    /// declarations would stay until the next compaction.
+    pub(crate) fn forget_deferred(&mut self, id: InternedStr) {
+        self.deferred.texts.remove(&id.index());
+    }
+
+    /// Take over the attribute value `id` of `other`. A text that nothing has read yet is not made
+    /// for this either.
+    pub(crate) fn adopt_attr_value(&mut self, other: &Self, id: InternedStr) -> InternedStr {
+        match other.deferred.texts.get(&id.index()) {
+            Some(text) => self.push_deferred(text.clone()),
+            None => self.intern_attr_value(other.get(id)),
+        }
+    }
+
+    /// Bytes that `id` takes in the buffer. A deferred text takes none, even after something read
+    /// it.
+    pub(crate) fn stored_bytes(&self, id: InternedStr) -> usize {
+        self.spans[id.index() as usize].len as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_count(&self) -> usize {
+        self.deferred.texts.len()
+    }
+
     /// Return the text for `id`.
     #[inline]
     pub fn get(&self, id: InternedStr) -> &str {
         let span = self.spans[id.index() as usize];
+        if span == DEFERRED {
+            return self
+                .deferred
+                .texts
+                .get(&id.index())
+                .map_or("", DeferredText::text);
+        }
         self.buffer.get(span)
     }
 
@@ -335,6 +426,7 @@ impl StringInterner {
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.spans.clear();
+        self.deferred.texts.clear();
         self.buckets.clear();
         self.collisions.clear();
     }

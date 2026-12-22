@@ -1,0 +1,233 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Size containers: what they measured in the last layout, and which elements have a style that
+//! depends on it. Most containers are never asked for their size, and a page grows with every
+//! edit, so only those elements are styled again when a container changes.
+
+use std::cell::{Cell, RefCell};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
+use style::values::computed::ContainerType;
+
+use crate::flat_tree::flat_parent;
+use crate::{Damage, Document, NodeId};
+
+#[derive(Debug, Default)]
+pub(crate) struct SizeContainers {
+    nodes: Vec<NodeId>,
+    /// Content sizes. A side that queries cannot see is zero, so it never counts as a change.
+    sizes: FxHashMap<NodeId, (f32, f32)>,
+    /// Elements whose style asked for the size of a container. Can name some that no longer do.
+    dependents: FxHashSet<NodeId>,
+    /// Styled elements that became a container, so what is inside has not asked for its size.
+    new_containers: FxHashSet<NodeId>,
+    /// A style resolved outside the traversal asked for a size, and nothing says for whom.
+    has_unknown_dependents: bool,
+}
+
+/// What one traversal finds out, merged into the document when it is over.
+#[derive(Default)]
+struct Traversal {
+    containers: Vec<NodeId>,
+    new_containers: Vec<NodeId>,
+    dependents: Vec<NodeId>,
+    /// Elements can share a style without matching rules themselves, so the style tells on them.
+    dependent_styles: FxHashSet<usize>,
+}
+
+thread_local! {
+    static TRAVERSAL: RefCell<Traversal> = RefCell::new(Traversal::default());
+    static IS_STYLING: Cell<bool> = const { Cell::new(false) };
+    static ASKED_FOR_SIZE: Cell<bool> = const { Cell::new(false) };
+    static ASKED_ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Forget what a traversal that panicked left behind.
+pub(crate) fn begin_traversal() {
+    TRAVERSAL.with(|state| *state.borrow_mut() = Traversal::default());
+    IS_STYLING.set(false);
+}
+
+pub(crate) fn note_size_lookup() {
+    if IS_STYLING.get() {
+        ASKED_FOR_SIZE.set(true);
+    } else {
+        ASKED_ELSEWHERE.set(true);
+    }
+}
+
+pub(crate) fn begin_element() {
+    IS_STYLING.set(true);
+    ASKED_FOR_SIZE.set(false);
+}
+
+pub(crate) fn end_element(
+    node: NodeId,
+    old: Option<&ServoArc<ComputedValues>>,
+    new: Option<&ServoArc<ComputedValues>>,
+) {
+    IS_STYLING.set(false);
+    let Some(new) = new else {
+        return;
+    };
+    let kind = *new.get_box().get_container_type();
+    let is_container = kind.is_size_container_type();
+    let address = std::ptr::from_ref::<ComputedValues>(new) as usize;
+    TRAVERSAL.with(|state| {
+        let mut state = state.borrow_mut();
+        if ASKED_FOR_SIZE.get() {
+            state.dependent_styles.insert(address);
+            state.dependents.push(node);
+        } else if state.dependent_styles.contains(&address) {
+            state.dependents.push(node);
+        }
+        if is_container {
+            state.containers.push(node);
+            if old.is_some_and(|old| *old.get_box().get_container_type() != kind) {
+                state.new_containers.push(node);
+            }
+        }
+    });
+}
+
+impl Document {
+    pub(crate) fn finish_container_traversal(&mut self) {
+        let found = TRAVERSAL.with(|state| std::mem::take(&mut *state.borrow_mut()));
+        if !found.containers.is_empty() {
+            let state = &mut self.rare_doc_mut().size_containers;
+            for node in found.containers {
+                if !state.nodes.contains(&node) {
+                    state.nodes.push(node);
+                }
+            }
+            state.new_containers.extend(found.new_containers);
+        }
+        if !found.dependents.is_empty() {
+            let state = &mut self.rare_doc_mut().size_containers;
+            state.dependents.extend(found.dependents);
+        }
+    }
+
+    fn size_containers(&self) -> Option<&SizeContainers> {
+        self.rare_doc.as_deref().map(|rare| &rare.size_containers)
+    }
+
+    /// Whether any element has been styled as a size query container.
+    pub fn has_size_container(&self) -> bool {
+        self.size_containers()
+            .is_some_and(|state| !state.nodes.is_empty())
+    }
+
+    fn container_type(&self, node: NodeId) -> Option<(ContainerType, bool)> {
+        let style = self.primary_styles(node)?;
+        let kind = *style.get_box().get_container_type();
+        kind.is_size_container_type()
+            .then(|| (kind, style.writing_mode.is_horizontal()))
+    }
+
+    /// Live size container nodes whose computed style is still a size container.
+    pub fn size_container_nodes(&self) -> Vec<NodeId> {
+        let nodes = self.size_containers().map(|state| state.nodes.as_slice());
+        let nodes = nodes.unwrap_or_default().iter().copied();
+        nodes
+            .filter(|&node| self.container_type(node).is_some())
+            .collect()
+    }
+
+    /// Update the laid-out sizes of query containers, returning nodes whose size changed.
+    pub fn set_container_sizes(&mut self, sizes: &[(NodeId, f32, f32)]) -> Vec<NodeId> {
+        let visible = |&(node, width, height): &(NodeId, f32, f32)| {
+            let size = match self.container_type(node) {
+                Some((kind, _)) if kind.intersects(ContainerType::SIZE) => (width, height),
+                Some((_, true)) => (width, 0.0),
+                Some((_, false)) => (0.0, height),
+                None => (width, height),
+            };
+            (node, size)
+        };
+        let next: FxHashMap<NodeId, (f32, f32)> = sizes.iter().map(visible).collect();
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return Vec::new();
+        };
+        let state = &mut rare.size_containers;
+        let mut changed = Vec::new();
+        for (&node, size) in &next {
+            if state.sizes.get(&node) != Some(size) {
+                changed.push(node);
+            }
+        }
+        for &node in state.sizes.keys() {
+            if !next.contains_key(&node) {
+                changed.push(node);
+            }
+        }
+        state.sizes = next;
+        changed
+    }
+
+    /// Laid-out content size recorded for query container `node`, zero on a side that queries
+    /// cannot see.
+    pub fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.size_containers()?.sizes.get(&node).copied()
+    }
+
+    /// Ask for new styles where they depend on the size of the `changed` containers. Returns
+    /// whether there are any, since without them the page is as it should be.
+    pub fn restyle_for_container_sizes(&mut self, changed: &[NodeId]) -> bool {
+        let asked_elsewhere = ASKED_ELSEWHERE.replace(false);
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return false;
+        };
+        let state = &mut rare.size_containers;
+        state.has_unknown_dependents |= asked_elsewhere;
+        let is_unknown = state.has_unknown_dependents;
+        let new_containers = std::mem::take(&mut state.new_containers);
+        let dependents: Vec<NodeId> = state.dependents.iter().copied().collect();
+        let mut inside_known = FxHashSet::default();
+        let mut restyles = false;
+        for &node in changed {
+            let is_gone = self.container_size(node).is_none();
+            if is_unknown || is_gone || new_containers.contains(&node) {
+                self.set_restyle_hint(node, RestyleHint::restyle_subtree());
+                restyles = true;
+            } else {
+                inside_known.insert(node);
+            }
+        }
+        if inside_known.is_empty() {
+            return restyles;
+        }
+        for node in dependents {
+            if !self.is_in_document(node) {
+                if let Some(rare) = self.rare_doc.as_deref_mut() {
+                    rare.size_containers.dependents.remove(&node);
+                }
+                continue;
+            }
+            let ancestors =
+                std::iter::successors(flat_parent(self, node), |&id| flat_parent(self, id));
+            let mut ancestors = ancestors;
+            if ancestors.any(|id| inside_known.contains(&id)) {
+                self.restyle_element(node);
+                restyles = true;
+            }
+        }
+        restyles
+    }
+
+    /// Match the rules for one element again. What inherits from it follows if it changes.
+    fn restyle_element(&mut self, node: NodeId) {
+        let Some(el) = self.element(node) else {
+            return;
+        };
+        let hint = RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_PSEUDOS;
+        el.stylo_data.borrow_mut().hint.insert(hint);
+        self.mark_node_dirty(node, true, false);
+        self.mark_damage(Damage::STYLE);
+    }
+}

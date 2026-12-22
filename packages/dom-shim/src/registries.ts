@@ -16,10 +16,11 @@ import type {
   DocumentFragmentImpl,
   HtmlCollectionCls,
   HTMLOptionsCollectionCls,
+  NamedNodeMapCls,
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
-import type { ParsedDocument, ParsedElement } from "./parser.js";
+import type { ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 
 export interface InputControlState {
   valueDirty: boolean;
@@ -67,6 +68,10 @@ export function hasLiveWrapper(nodeId: number): boolean {
   return liveWrapper(nodeId) !== undefined || liveAdoptedWrapper(nodeId) !== undefined;
 }
 
+// What other modules keep by the id of a page node. No later node gets the id, so it only matters
+// for a node that lives on elsewhere.
+export const tablesByNodeId: Array<{ delete(id: number): unknown }> = [];
+
 export function forgetNodeIds(ids: Iterable<number>): void {
   for (const id of ids) {
     weakWrappers.delete(id);
@@ -97,7 +102,9 @@ export function forgetNodeIds(ids: Iterable<number>): void {
 // update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
 export const activationListenerIds = new Set<number>();
 
-export const linkLoadFired = new Map<number, string>();
+// The URL whose event a link fired, and the load it was for: 0 if it fired before the sheet came.
+// The same URL loads again after the link was disabled, and then the event is due again.
+export const linkLoadFired = new Map<number, { href: string; load: number }>();
 
 export const formState = new Map<number, { value?: string; checked?: boolean }>();
 
@@ -156,7 +163,16 @@ export class SelectednessWeakMap<K extends object, V> extends WeakMap<K, V> {
   }
 }
 
-export const optionSelected = new SelectednessMap<number, { selected: boolean; dirty: boolean }>();
+export interface Selectedness {
+  selected: boolean;
+  dirty: boolean;
+}
+export const optionSelected = new SelectednessMap<number, Selectedness>();
+
+// The same for parsed controls. They are their own keys, as a page node can have the id of one, and
+// the state must not keep their document.
+export const parsedInputState = new WeakMap<object, InputControlState>();
+export const parsedOptionSelected = new SelectednessWeakMap<object, Selectedness>();
 
 export const selectionState = new Map<number, { start: number; end: number; direction: string }>();
 
@@ -185,6 +201,10 @@ export function tagNameSelector(name: string): string {
 }
 
 export const hostIdToDoc = new Map<number, DetachedDocument>();
+
+// Every document of the page but `document` itself, by its wrapper. The map above finds them by
+// the id of their host.
+export const detachedDocuments = new WeakSet<object>();
 
 // Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
 export const attrInstances = new WeakMap<Element, Map<string, AttrCls>>();
@@ -221,6 +241,10 @@ export const commentData = new Map<number, string>();
 export const nodeListCache = new WeakMap<object, NodeListCls<NodeBase>>();
 
 export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
+
+// An element has one map of its attributes for as long as a script can tell. Pages that compare
+// trees read it from every element once, so the shim does not hold it.
+export const attributesCache = new WeakMap<object, WeakRef<NamedNodeMapCls>>();
 export const optionsCache = new WeakMap<object, HTMLOptionsCollectionCls>();
 
 export const classListCache = new WeakMap<object, DOMTokenListCls>();
@@ -230,8 +254,12 @@ export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
 export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
 export const sizesCache = new WeakMap<object, DOMTokenListCls>();
 
-// Per-instance getter function for live NodeLists. WeakMap-keyed by the proxy.
-export const nodeListGetters = new WeakMap<object, () => NodeBase[]>();
+// What a NodeList lists now, by the list that the page holds. Reads by index through the list
+// itself would each go through its proxy.
+export interface NodeListSource {
+  items(): NodeBase[];
+}
+export const nodeListSources = new WeakMap<object, NodeListSource>();
 
 // A sheet holds its owner, so its cache must not outlive the owner's wrapper.
 export const sheetCache = new WeakMap<object, CSSStyleSheetCtor>();
@@ -315,7 +343,10 @@ export function registerFinalizationHeld(
 // here, so it is unreachable, and the handle free to go, once a script holds none of them.
 export interface ParsedSource {
   readonly handle: DomHandle;
-  readonly wrappers: Map<number, ParsedElement>;
+  readonly wrappers: Map<number, ParsedElement | ParsedFragment>;
+  // The custom elements of the page that scripts moved here. Only they have callbacks, and a
+  // document without one never looks for any.
+  custom?: Set<object>;
 }
 
 // A parser wrapper's source, kept off the page-visible object: page code can
@@ -340,6 +371,25 @@ export function registerParsedSource(node: object, source: ParsedSource): void {
 
 export function unregisterParsedSource(node: object): void {
   weakMapRemove(parsedSources, node);
+}
+
+// The classes of parsed elements, by the page interface that each stands for. Their prototypes are
+// not the page's, so `instanceof` finds a parsed element here.
+export const parsedClasses = new Map<object, { readonly prototype: object }>();
+
+// A custom element in a parsed document has the members of its class before those of a parsed
+// element. `members` are the latter, and `page` is the prototype that it had in the page.
+export const customShapes = new WeakMap<
+  object,
+  { readonly page: object; readonly members: object }
+>();
+
+// The id of a node in the page, or -1. A script can move a node into a parsed document while an
+// observer still has it, and the id that it has there is another node's in the page.
+export function pageNodeId(node: unknown): number {
+  if (typeof node !== "object" || node === null || hasParsedHandle(node)) return -1;
+  const id: unknown = Reflect.get(node, "_id");
+  return typeof id === "number" ? id : -1;
 }
 
 export const boundFromGlobal = new WeakMap<object, Function>();

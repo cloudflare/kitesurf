@@ -4,10 +4,10 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { isDomNode, pageNodeId, wrapXmlDocument } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
-import { createCustomElementRegistry } from "./custom-elements.ts";
+import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
 import {
   ks_bridge_buffer_bytes,
@@ -518,10 +518,9 @@ function installWebAssemblyShim(): void {
 // installGlobals runs again on teardown; Function and eval are patched once.
 let functionPatched = false;
 let evalPatched = false;
-// Reverse registry (ctor to defined tag), filled by customElements.define() and read by the
-// HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
-// but every call re-wraps HTMLElement, so both must see the same map.
-const ctorTagNames = new WeakMap<object, string>();
+// What each defined class constructs, filled by customElements.define() and read by HTMLElement's
+// constructor. Every installGlobals wraps HTMLElement again, but only the first makes a registry.
+const definedNames = new WeakMap<object, ElementNames>();
 
 // Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
 // WPT runner serves every test from http://web-platform.test:8000, including its .https.any
@@ -553,6 +552,7 @@ export interface InstallGlobalsOptions {
   resourceTimings?: readonly ResourceTimingSeed[];
   /** Whether this navigation's COOP/COEP headers made the document cross-origin isolated. */
   crossOriginIsolated?: boolean;
+  navigationType?: "reload" | "back_forward"; // absent for any other navigation
 }
 
 export function installGlobals(
@@ -1875,62 +1875,12 @@ export function installGlobals(
       Reflect.set(globalThis, name, cls);
     }
     try {
-      const builtSvg: unknown = built ? Reflect.get(built, "SVGElement") : undefined;
-      const builtElement: unknown = built ? Reflect.get(built, "Element") : undefined;
-      const __svgBase =
-        typeof builtSvg === "function"
-          ? builtSvg
-          : class SVGElement extends ((typeof builtElement === "function"
-              ? builtElement
-              : Object) as any) {};
-      copyHandlerAccessors(__svgBase.prototype, handlerNames("all"));
-      Reflect.set(globalThis, "SVGElement", __svgBase);
+      for (const [name, svgInterface] of Object.entries(built.svgInterfaces ?? {})) {
+        Reflect.set(globalThis, name, svgInterface);
+      }
+      copyHandlerAccessors(built.svgInterfaces?.SVGElement.prototype, handlerNames("all"));
       if (typeof Reflect.get(globalThis, "SVGAnimatedString") !== "function") {
         Reflect.set(globalThis, "SVGAnimatedString", SVGAnimatedString);
-      }
-      for (const constructorName of [
-        "SVGAElement",
-        "SVGSVGElement",
-        "SVGGElement",
-        "SVGPathElement",
-        "SVGUseElement",
-        "SVGRectElement",
-        "SVGCircleElement",
-        "SVGEllipseElement",
-        "SVGLineElement",
-        "SVGPolygonElement",
-        "SVGPolylineElement",
-        "SVGTextElement",
-        "SVGTSpanElement",
-        "SVGImageElement",
-        "SVGDefsElement",
-        "SVGSymbolElement",
-        "SVGMarkerElement",
-        "SVGClipPathElement",
-        "SVGMaskElement",
-        "SVGPatternElement",
-        "SVGLinearGradientElement",
-        "SVGRadialGradientElement",
-        "SVGStopElement",
-        "SVGForeignObjectElement",
-        "SVGTitleElement",
-        "SVGDescElement",
-        "SVGStyleElement",
-        "SVGScriptElement",
-        "SVGGraphicsElement",
-        "SVGGeometryElement",
-      ]) {
-        let svgInterface = Reflect.get(globalThis, constructorName);
-        if (typeof svgInterface !== "function") {
-          svgInterface = class extends (__svgBase as any) {};
-          Reflect.set(globalThis, constructorName, svgInterface);
-        }
-        // Every SVG element interface inherits from SVGElement, which inherits
-        // the Element members (style, SVG timing) that pages rely on.
-        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
-          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
-        }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
       copyHandlerAccessors(
@@ -2074,10 +2024,16 @@ export function installGlobals(
       "CSSMatrixComponent",
       "DOMMatrixReadOnly",
       "DOMMatrix",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "SVGMatrix",
+      "SVGPoint",
+      "SVGRect",
       "Path2D",
       "DOMRectReadOnly",
       "DOMRect",
       "DOMRectList",
+      "CaretPosition",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -2088,6 +2044,7 @@ export function installGlobals(
     if (built.StaticRange) globalThis.StaticRange = built.StaticRange;
     if (built.Selection) globalThis.Selection = built.Selection;
     if (built.ValidityState) ksGlobal.ValidityState = built.ValidityState;
+    if (built.ElementInternals) ksGlobalByKey.ElementInternals = built.ElementInternals;
     if (built.CanvasRenderingContext2D)
       ksGlobal.CanvasRenderingContext2D = built.CanvasRenderingContext2D;
     if (built.CanvasGradient) ksGlobal.CanvasGradient = built.CanvasGradient;
@@ -2127,6 +2084,7 @@ export function installGlobals(
           domException: ksGlobal.DOMException ?? TypeError,
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
+          navigationType: options.navigationType,
           EventTarget: ksGlobal.EventTarget,
         },
         options.resourceTimings ?? [],
@@ -2265,9 +2223,8 @@ export function installGlobals(
         target: unknown,
         forceResolve: boolean,
       ): ResizeObserverSizes => {
-        const nodeId: unknown =
-          typeof target === "object" && target !== null ? Reflect.get(target, "_id") : undefined;
-        if (typeof nodeId === "number") {
+        const nodeId = pageNodeId(target);
+        if (nodeId >= 0) {
           const resolve = forceResolve || !resizeObserverLayoutCommitted();
           try {
             const dom = resolve ? ensurePaintDom() : state.dom;
@@ -3010,21 +2967,23 @@ export function installGlobals(
             super(...args);
             return;
           }
+          const names = definedNames.get(new.target);
+          // A class can extend only the interface of the built-in element it was defined for.
+          // The element still has that interface's prototype here.
+          const become = (element: object) => {
+            const { prototype } = new.target;
+            if (names?.is && !Object.getPrototypeOf(element).isPrototypeOf(prototype)) {
+              throw new TypeError("Illegal constructor");
+            }
+            return Object.setPrototypeOf(element, prototype);
+          };
           const frame = upgradeTargets[upgradeTargets.length - 1];
           if (frame && !frame.consumed) {
             frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
+            return become(frame.target);
           }
-          const tag = ctorTagNames.get(new.target);
-          const mint = ksInternals.createElementNoUpgrade;
-          if (tag && typeof mint === "function") {
-            const element = mint(tag);
-            if (element) {
-              Object.setPrototypeOf(element, new.target.prototype);
-              return element;
-            }
-          }
+          const element = names && ksInternals.createElementNoUpgrade?.(names.localName, names.is);
+          if (element) return become(element);
           super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
         }
       };
@@ -3047,10 +3006,9 @@ export function installGlobals(
       Object.defineProperty(Patched, Symbol.hasInstance, {
         value: function (this: unknown, v: unknown) {
           if (v == null) return false;
-          if (this !== Patched) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
-          }
-          return Base.prototype.isPrototypeOf(v);
+          // The shim's own test also knows the elements of parsed documents.
+          // Their prototypes are not among the page's.
+          return Reflect.apply(Base[Symbol.hasInstance], this === Patched ? Base : this, [v]);
         },
         configurable: true,
       });
@@ -3066,7 +3024,7 @@ export function installGlobals(
     }
     if (typeof globalThis.customElements !== "object") {
       globalThis.customElements = createCustomElementRegistry({
-        tagNames: ctorTagNames,
+        names: definedNames,
         candidates: (...args) => state.dom?.customElementCandidates(...args) ?? [],
         elementFor: (id) => state.resolveNodeId(id),
       });
@@ -4080,15 +4038,7 @@ export function installGlobals(
           if (kind === "xml") {
             // Core decodes the bytes and returns nothing for a body that is not well-formed.
             const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
-            if (!parsed) return null;
-            const name = parsed.doctypeName;
-            const doctype =
-              name === undefined
-                ? null
-                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const { encoding, exactNames } = parsed;
-            const handle = parsed.intoHandle();
-            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+            return parsed ? wrapXmlDocument(parsed, url, essence) : null;
           }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;
@@ -4916,38 +4866,6 @@ export function installGlobals(
         enumerable: false,
       });
     }
-    if (typeof ksGlobal.DOMPoint === "undefined") {
-      class DOMPointReadOnly {
-        x: number;
-        y: number;
-        z: number;
-        w: number;
-        constructor(x?: any, y?: any, z?: any, w?: any) {
-          this.x = Number(x ?? 0);
-          this.y = Number(y ?? 0);
-          this.z = Number(z ?? 0);
-          this.w = w === undefined ? 1 : Number(w);
-        }
-        static fromPoint(p: any) {
-          return new (this as any)(p?.x, p?.y, p?.z, p?.w);
-        }
-        toJSON() {
-          return { x: this.x, y: this.y, z: this.z, w: this.w };
-        }
-      }
-      class DOMPoint extends DOMPointReadOnly {}
-      for (const [n, v] of [
-        ["DOMPointReadOnly", DOMPointReadOnly],
-        ["DOMPoint", DOMPoint],
-      ] as const) {
-        Object.defineProperty(globalThis, n, {
-          value: v,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      }
-    }
     if (typeof ksGlobal.FontFace === "undefined") {
       // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`
       // entries in order, ignoring `local()`, `format()`, `tech()`, and CSS comments.
@@ -5483,6 +5401,7 @@ export function installGlobals(
       "DOMRect",
       "DOMRectReadOnly",
       "DOMRectList",
+      "CaretPosition",
       "DOMPoint",
       "DOMPointReadOnly",
       "DOMQuad",

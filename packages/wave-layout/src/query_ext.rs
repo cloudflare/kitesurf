@@ -10,14 +10,13 @@ use wave_dom::NodeId;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
-    collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
-    point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
-    sticky_offset, transform_local_rect, union_rects, HitTestResult, RunText, ScrollState,
-    IDENTITY,
+    fragment_to_viewport, mat_apply, mat_invert, origin, point_in_clipping_ancestors,
+    raw_fragment_to_viewport, rect, rect_contains, scroll_metrics, sticky_offset,
+    transform_local_rect, union_rects, HitTestResult, Places, Run, RunText, ScrollState, IDENTITY,
 };
 use crate::FragmentId;
 
-fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
+pub(crate) fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
     let Some(root) = tree.root() else {
         return;
     };
@@ -152,6 +151,69 @@ fn hits_in_fragment(
     Some((inline, base))
 }
 
+/// Where the content of a fragment starts in the viewport, summed on the way down. It only has to
+/// tell which fragments are nowhere near a point, and `hits_in_fragment` decides about the rest.
+#[derive(Clone, Copy)]
+struct HitOffset {
+    /// `None` below a transform, where every fragment stays a candidate.
+    scrolled: Option<(f64, f64)>,
+    /// The same without any scrolling, for fixed fragments further down.
+    unscrolled: (f64, f64),
+}
+
+struct HitWalk<'a> {
+    tree: &'a FragmentTree,
+    boxes: Option<&'a crate::box_tree::BoxTree>,
+    scroll: &'a ScrollState,
+    point: (f64, f64),
+}
+
+impl HitWalk<'_> {
+    /// How far a sum in `f32` from the fragment up may be from the one in `f64` from the root down.
+    const SLACK: f64 = 8.0;
+
+    /// Whether the point can be in `fragment`, and the offset of its content.
+    fn enter(&self, id: FragmentId, fragment: &Fragment, parent: HitOffset) -> (bool, HitOffset) {
+        let base = if fragment.is_fixed_position() {
+            parent.scrolled.map(|_| parent.unscrolled)
+        } else {
+            parent.scrolled
+        };
+        let is_root = self.tree.root() == Some(id);
+        let sticky = crate::query::own_sticky_shift(self.tree, id, fragment, self.scroll);
+        let border = fragment.border_rect;
+        let dx = f64::from(border.x) + f64::from(sticky.x);
+        let dy = f64::from(border.y) + f64::from(sticky.y);
+        let unscrolled = (parent.unscrolled.0 + dx, parent.unscrolled.1 + dy);
+        let Some((x, y)) = base.filter(|_| self.tree.transform(id).is_none()) else {
+            let offset = HitOffset {
+                scrolled: None,
+                unscrolled,
+            };
+            return (true, offset);
+        };
+        let (x, y) = (x + dx, y + dy);
+        let near = |at: f64, start: f64, size: f32| {
+            at >= start - Self::SLACK && at <= start + f64::from(size) + Self::SLACK
+        };
+        let is_near = near(self.point.0, x, border.width) && near(self.point.1, y, border.height);
+        let scroll = if is_root || fragment.clips_overflow() {
+            self.scroll.get(id)
+        } else {
+            PhysicalPoint::default()
+        };
+        let scrolled = Some((x - f64::from(scroll.x), y - f64::from(scroll.y)));
+        let is_finite = x.is_finite() && y.is_finite();
+        (
+            is_root || is_near || !is_finite,
+            HitOffset {
+                scrolled,
+                unscrolled,
+            },
+        )
+    }
+}
+
 #[derive(Default)]
 struct FlowOrder {
     blocks: Vec<FragmentId>,
@@ -167,105 +229,132 @@ impl FlowOrder {
     }
 }
 
+/// A stacking context, whether the point can be in its own box, and the offset of its content.
+#[derive(Clone, Copy)]
+struct HitContext {
+    id: FragmentId,
+    is_near: bool,
+    offset: HitOffset,
+}
+
 enum ZeroOrder {
-    Stack(FragmentId),
-    Auto(FragmentId, FlowOrder),
+    Stack(HitContext),
+    Auto(FlowOrder),
 }
 
 #[derive(Default)]
 struct HitBuckets {
-    neg: Vec<(i32, usize, FragmentId)>,
+    neg: Vec<(i32, usize, HitContext)>,
     pos0: Vec<(usize, ZeroOrder)>,
-    pos: Vec<(i32, usize, FragmentId)>,
+    pos: Vec<(i32, usize, HitContext)>,
 }
 
-fn collect_hit_order(
-    tree: &FragmentTree,
-    boxes: Option<&crate::box_tree::BoxTree>,
-    root: FragmentId,
-    out: &mut Vec<FragmentId>,
-) {
-    out.push(root);
-    if tree.get(root).is_some_and(Fragment::skips_contents) {
-        return;
+fn collect_hit_order(walk: &HitWalk<'_>, context: HitContext, out: &mut Vec<FragmentId>) {
+    let HitContext {
+        id: root,
+        is_near,
+        offset,
+    } = context;
+    if is_near {
+        out.push(root);
     }
     let mut buckets = HitBuckets::default();
     let mut flow = FlowOrder::default();
     let mut counter = 0usize;
-    collect_hit_participants(tree, boxes, root, &mut counter, &mut flow, &mut buckets);
+    collect_hit_participants(walk, root, offset, &mut counter, &mut flow, &mut buckets);
     buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
-    for (_, _, id) in buckets.neg {
-        collect_hit_order(tree, boxes, id, out);
+    for (_, _, context) in buckets.neg {
+        collect_hit_order(walk, context, out);
     }
     flow.extend_into(out);
     buckets.pos0.sort_by_key(|(order, _)| *order);
     for (_, entry) in buckets.pos0 {
         match entry {
-            ZeroOrder::Stack(id) => collect_hit_order(tree, boxes, id, out),
-            ZeroOrder::Auto(owner, local) => {
-                out.push(owner);
-                local.extend_into(out);
-            }
+            ZeroOrder::Stack(context) => collect_hit_order(walk, context, out),
+            ZeroOrder::Auto(local) => local.extend_into(out),
         }
     }
     buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
-    for (_, _, id) in buckets.pos {
-        collect_hit_order(tree, boxes, id, out);
+    for (_, _, context) in buckets.pos {
+        collect_hit_order(walk, context, out);
     }
 }
 
 fn collect_hit_participants(
-    tree: &FragmentTree,
-    boxes: Option<&crate::box_tree::BoxTree>,
+    walk: &HitWalk<'_>,
     parent: FragmentId,
+    parent_offset: HitOffset,
     counter: &mut usize,
     flow: &mut FlowOrder,
     buckets: &mut HitBuckets,
 ) {
-    if tree.get(parent).is_some_and(Fragment::skips_contents) {
+    let tree = walk.tree;
+    let Some(owner) = tree.get(parent).filter(|owner| !owner.skips_contents()) else {
         return;
-    }
-    for child in tree.children(parent) {
+    };
+    let mut next = owner.first_child;
+    while let Some(child) = next {
         let Some(fragment) = tree.get(child) else {
-            continue;
+            break;
         };
+        next = fragment.next_sibling;
+        let (is_near, offset) = walk.enter(child, fragment, parent_offset);
         // A generated box can be laid out under a different ancestor. Its source order is still
         // right after its own element, or a tie would put the element's box on top of it.
-        let order = tree
-            .hit_node(child)
-            .map(|node| node.index() as usize * 2)
-            .or_else(|| {
-                let origin = boxes?.pseudo_origin(fragment.box_id)?;
-                Some(origin.index() as usize * 2 + 1)
-            })
-            .unwrap_or(u32::MAX as usize + *counter);
+        let count = *counter;
+        let order = || {
+            tree.hit_node(child)
+                .map(|node| node.index() as usize * 2)
+                .or_else(|| {
+                    let origin = walk.boxes?.pseudo_origin(fragment.box_id)?;
+                    Some(origin.index() as usize * 2 + 1)
+                })
+                .unwrap_or(u32::MAX as usize + count)
+        };
         *counter += 1;
         if fragment.is_stacking_context() {
             let zval = fragment.z_index(tree).unwrap_or(0);
+            let context = HitContext {
+                id: child,
+                is_near,
+                offset,
+            };
             if zval < 0 {
-                buckets.neg.push((zval, order, child));
+                buckets.neg.push((zval, order(), context));
             } else if zval > 0 {
-                buckets.pos.push((zval, order, child));
+                buckets.pos.push((zval, order(), context));
             } else {
-                buckets.pos0.push((order, ZeroOrder::Stack(child)));
+                buckets.pos0.push((order(), ZeroOrder::Stack(context)));
             }
         } else if fragment.is_positioned() {
             let mut local = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut local, buckets);
-            buckets.pos0.push((order, ZeroOrder::Auto(child, local)));
+            collect_hit_participants(walk, child, offset, counter, &mut local, buckets);
+            let mut own = Vec::new();
+            own.extend(is_near.then_some(child));
+            local.extend_into(&mut own);
+            if !own.is_empty() {
+                let blocks = own;
+                let local = FlowOrder {
+                    blocks,
+                    ..FlowOrder::default()
+                };
+                buckets.pos0.push((order(), ZeroOrder::Auto(local)));
+            }
         } else if fragment.is_float() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
-            flow.floats.push(child);
+            collect_hit_participants(walk, child, offset, counter, &mut sub, buckets);
+            flow.floats.extend(is_near.then_some(child));
             sub.extend_into(&mut flow.floats);
         } else if fragment.is_inline_level() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
-            flow.inline.push(child);
+            collect_hit_participants(walk, child, offset, counter, &mut sub, buckets);
+            flow.inline.extend(is_near.then_some(child));
             sub.extend_into(&mut flow.inline);
         } else {
-            flow.blocks.push(child);
-            collect_hit_participants(tree, boxes, child, counter, flow, buckets);
+            flow.blocks.extend(is_near.then_some(child));
+            if fragment.first_child.is_some() {
+                collect_hit_participants(walk, child, offset, counter, flow, buckets);
+            }
         }
     }
 }
@@ -286,8 +375,25 @@ pub(crate) fn hit_candidates<'a>(
     scroll: &'a ScrollState,
 ) -> impl Iterator<Item = HitTestResult> + 'a {
     let mut order = Vec::new();
-    if let Some(root) = tree.root() {
-        collect_hit_order(tree, boxes, root, &mut order);
+    let root = tree.root().and_then(|id| Some((id, tree.get(id)?)));
+    if let Some((id, fragment)) = root {
+        let walk = HitWalk {
+            tree,
+            boxes,
+            scroll,
+            point: (f64::from(hit_point.x), f64::from(hit_point.y)),
+        };
+        let start = HitOffset {
+            scrolled: Some((0.0, 0.0)),
+            unscrolled: (0.0, 0.0),
+        };
+        let (is_near, offset) = walk.enter(id, fragment, start);
+        let context = HitContext {
+            id,
+            is_near,
+            offset,
+        };
+        collect_hit_order(&walk, context, &mut order);
     }
     order
         .into_iter()
@@ -296,141 +402,89 @@ pub(crate) fn hit_candidates<'a>(
         .flat_map(|(inline, base)| inline.into_iter().chain([base]))
 }
 
-fn glyph_groups(
-    tree: &FragmentTree,
-    glyph_start: u32,
-    glyph_len: u32,
-    run_x: f32,
-) -> Vec<(usize, f32, f32)> {
-    let start = glyph_start as usize;
-    let Some(end) = start.checked_add(glyph_len as usize) else {
-        return Vec::new();
-    };
-    let Some(glyphs) = tree.glyphs().get(start..end) else {
-        return Vec::new();
-    };
-    let mut groups: Vec<(usize, f32, f32)> = Vec::new();
-    let mut cursor = run_x;
-    for glyph in glyphs {
-        let advance = glyph.advance.max(0.0);
-        let x0 = cursor;
-        let x1 = cursor + advance;
-        cursor = x1;
-        let cluster = glyph.cluster as usize;
-        match groups.iter_mut().find(|group| group.0 == cluster) {
-            Some(group) => {
-                group.1 = group.1.min(x0);
-                group.2 = group.2.max(x1);
-            }
-            None => groups.push((cluster, x0, x1)),
-        }
-    }
-    groups.sort_by_key(|group| group.0);
-    groups
+pub(crate) fn has_vertical_lines(tree: &FragmentTree, fragment: &Fragment) -> bool {
+    let lines = tree.lines_for(fragment).iter();
+    let mut items = lines.flat_map(|line| tree.line_items(line));
+    let first = items.find_map(|item| match item {
+        LineItem::TextRun { is_vertical, .. } => Some(*is_vertical),
+        _ => None,
+    });
+    first == Some(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn offset_in_run(
-    tree: &FragmentTree,
-    glyph_start: u32,
-    glyph_len: u32,
-    run_x: f32,
-    run_width: f32,
-    source_start: usize,
-    source_end: usize,
-    is_rtl: bool,
-    local_x: f32,
-) -> usize {
-    let groups = glyph_groups(tree, glyph_start, glyph_len, run_x);
-    if groups.is_empty() {
-        let span = source_end.saturating_sub(source_start);
-        let ratio = if run_width > 0.0 {
-            ((local_x - run_x) / run_width).clamp(0.0, 1.0)
-        } else {
-            0.0
+/// The runs of text nodes on a line. A `<br>` leaves an empty run at the end of its line too, but
+/// it has no offsets, so a caret has to stay in the text beside it.
+pub(crate) fn text_runs<'a>(
+    tree: &'a FragmentTree,
+    doc: &'a wave_dom::Document,
+    line: &LineBox,
+) -> impl Iterator<Item = (NodeId, Run<'a>)> + 'a {
+    tree.line_items(line).iter().filter_map(move |item| {
+        let LineItem::TextRun {
+            node_id: Some(node),
+            ..
+        } = item
+        else {
+            return None;
         };
-        return source_start + (span as f32 * ratio).round() as usize;
-    }
-    let mut best_offset = source_start;
-    let mut best_dist = f32::INFINITY;
-    let mut consider = |x: f32, offset: usize| {
-        let dist = (x - local_x).abs();
-        if dist < best_dist {
-            best_dist = dist;
-            best_offset = offset;
-        }
-    };
-    for (cluster, x0, x1) in &groups {
-        if is_rtl {
-            consider(*x1, *cluster);
-        } else {
-            consider(*x0, *cluster);
-        }
-    }
-    let final_x = if is_rtl {
-        groups.last().map_or(run_x, |group| group.1)
-    } else {
-        groups.last().map_or(run_x + run_width, |group| group.2)
-    };
-    consider(final_x, source_end);
-    best_offset
+        doc.text(*node)?;
+        Some((*node, Run::new(tree.glyphs(), item)?))
+    })
 }
 
+/// The caret on a line that is nearest to a place along it, and how far that is from its text.
+/// Where the direction of the text changes, the run that the place is in decides.
+pub(crate) fn caret_on_line(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    line: &LineBox,
+    is_vertical: bool,
+    along: f32,
+) -> Option<(f32, (NodeId, usize))> {
+    let place = |run: &Run<'_>| along - if is_vertical { run.y } else { run.x };
+    let distance = |run: &Run<'_>| run.distance_to(place(run));
+    let runs = text_runs(tree, doc, line);
+    let (node, run) = runs.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
+    let text = RunText::of_node(doc, node)?;
+    let caret = text.caret_offset(run.caret_near(text.text(), place(&run)).first);
+    Some((distance(&run), (node, caret)))
+}
+
+/// A caret in `fragment`, and how far away the point is along the line. A point in its box counts
+/// as on the nearest line. Others need a line at their height, as boxes side by side have.
 fn caret_in_fragment(
     tree: &FragmentTree,
     doc: &wave_dom::Document,
     fragment: &Fragment,
     lx: f32,
     ly: f32,
-) -> Option<(NodeId, usize)> {
-    let line = tree
-        .lines_for(fragment)
-        .iter()
-        .find(|line| ly >= line.rect.y && ly < line.rect.y + line.rect.height)?;
-    let mut best: Option<(f32, NodeId, usize)> = None;
-    for item in tree.line_items(line) {
-        let LineItem::TextRun {
-            node_id: Some(node),
-            glyph_start,
-            glyph_len,
-            source_start,
-            source_end,
-            x,
-            width,
-            is_rtl,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        // A `<br>` leaves an empty run at the end of its line too, but it has no offsets, so the
-        // caret has to stay in the text beside it.
-        if doc.text(*node).is_none() {
-            continue;
+) -> Option<(f32, (NodeId, usize))> {
+    let is_vertical = has_vertical_lines(tree, fragment);
+    let (width, height) = (fragment.border_rect.width, fragment.border_rect.height);
+    let is_inside = rect_contains(rect(0.0, 0.0, width, height), crate::query::point(lx, ly));
+    let (along, box_length, across) = if is_vertical {
+        (ly, height, lx)
+    } else {
+        (lx, width, ly)
+    };
+    let rows = |line: &LineBox| {
+        let rect = line.rect;
+        if is_vertical {
+            rect.x..rect.x + rect.width
+        } else {
+            rect.y..rect.y + rect.height
         }
-        let clamped_x = lx.clamp(*x, *x + width);
-        let dist = (lx - clamped_x).abs();
-        let offset = offset_in_run(
-            tree,
-            *glyph_start,
-            *glyph_len,
-            *x,
-            *width,
-            *source_start as usize,
-            *source_end as usize,
-            *is_rtl,
-            clamped_x,
-        );
-        if best
-            .as_ref()
-            .is_none_or(|(best_dist, ..)| dist < *best_dist)
-        {
-            best = Some((dist, *node, offset));
-        }
-    }
-    let (_, node, offset) = best?;
-    let text = RunText::of_node(doc, node)?;
-    Some((node, text.caret_offset(offset)))
+    };
+    let gap = |line: &LineBox| (rows(line).start - across).max(across - rows(line).end);
+    let lines = tree.lines_for(fragment);
+    let line = lines.iter().find(|line| rows(line).contains(&across));
+    let line = line.or_else(|| {
+        let nearest = lines.iter().min_by(|a, b| gap(a).total_cmp(&gap(b)));
+        nearest.filter(|_| is_inside)
+    })?;
+    let (from_text, caret) = caret_on_line(tree, doc, line, is_vertical, along)?;
+    let from_box = (along - along.clamp(0.0, box_length.max(0.0))).abs();
+    Some((from_text.min(from_box), caret))
 }
 
 fn caret_in_letter_beside(
@@ -453,20 +507,20 @@ fn caret_in_letter_beside(
     if !rect_contains(bounds, crate::query::point(x, y)) {
         return None;
     }
-    caret_in_fragment(tree, doc, letter, x, y)
+    let (_, caret) = caret_in_fragment(tree, doc, letter, x, y)?;
+    Some(caret)
 }
 
 /// Locate the text node and UTF-16 caret offset under a viewport point.
-pub fn caret_from_point(
+pub(crate) fn caret_from_point(
     tree: &FragmentTree,
     doc: &wave_dom::Document,
+    places: &Places,
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> Option<(NodeId, usize)> {
-    let root = tree.root()?;
-    let mut order = Vec::new();
-    collect_stacking(tree, root, &mut order);
-    for &frag_id in order.iter().rev() {
+    let mut nearest: Option<(f32, (NodeId, usize))> = None;
+    for frag_id in places.at_row(tree, scroll, hit_point.y) {
         let Some(fragment) = tree.get(frag_id) else {
             continue;
         };
@@ -486,12 +540,19 @@ pub fn caret_from_point(
             continue;
         };
         let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
-        if let Some(caret) = caret_in_fragment(tree, doc, fragment, lx, ly) {
-            let in_letter = caret_in_letter_beside(tree, doc, fragment, hit_point, scroll);
-            return in_letter.or(Some(caret));
+        let Some((away, caret)) = caret_in_fragment(tree, doc, fragment, lx, ly) else {
+            continue;
+        };
+        if nearest.is_some_and(|(least, _)| least <= away) {
+            continue;
+        }
+        let in_letter = caret_in_letter_beside(tree, doc, fragment, hit_point, scroll);
+        nearest = Some((away, in_letter.unwrap_or(caret)));
+        if away == 0.0 {
+            break;
         }
     }
-    None
+    nearest.map(|(_, caret)| caret)
 }
 
 fn text_run_rects_for_line(
@@ -650,6 +711,16 @@ pub fn resize_observer_boxes(tree: &FragmentTree, node: NodeId) -> Option<[f32; 
 /// Composed 2D affine transform from the fragment root to `frag_id`.
 pub fn composed_transform(tree: &FragmentTree, frag_id: FragmentId) -> [f32; 6] {
     raw_fragment_to_viewport(tree, frag_id, None).unwrap_or(IDENTITY)
+}
+
+/// Affine transform from the border box of `frag_id` to the viewport, with the offsets of the
+/// scrollers and sticky boxes around it.
+pub fn viewport_transform(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: &ScrollState,
+) -> [f32; 6] {
+    fragment_to_viewport(tree, frag_id, Some(scroll)).unwrap_or(IDENTITY)
 }
 
 /// Unscrolled document-space origin of a fragment.
@@ -1021,33 +1092,15 @@ mod tests {
         let root = query_node(&doc, "root");
         let text = first_text_child(&doc, root);
         let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
-        let left = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(bounds.x + 0.1, bounds.y + bounds.height * 0.5),
-            engine.scroll(),
-        );
+        let middle_row = bounds.y + bounds.height * 0.5;
+        let left = engine.caret_from_point(&doc, point(bounds.x + 0.1, middle_row));
         assert_eq!(left, Some((text, 0)));
-        let right = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width - 0.1,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
-        );
+        let right = point(bounds.x + bounds.width - 0.1, middle_row);
+        let right = engine.caret_from_point(&doc, right);
         assert_eq!(right, Some((text, 11)));
-        let middle = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width * 0.5,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
-        )
-        .expect("middle caret");
+        let middle = point(bounds.x + bounds.width * 0.5, middle_row);
+        let middle = engine.caret_from_point(&doc, middle);
+        let middle = middle.expect("middle caret");
         assert_eq!(middle.0, text);
         assert!(middle.1 > 0 && middle.1 < 11, "offset={}", middle.1);
 
@@ -1058,15 +1111,11 @@ mod tests {
         let root = query_node(&doc, "root");
         let text = first_text_child(&doc, root);
         let bounds = text_node_rect(engine.fragments(), text, engine.scroll()).expect("text rect");
-        let end = caret_from_point(
-            engine.fragments(),
-            &doc,
-            point(
-                bounds.x + bounds.width - 0.1,
-                bounds.y + bounds.height * 0.5,
-            ),
-            engine.scroll(),
+        let end = point(
+            bounds.x + bounds.width - 0.1,
+            bounds.y + bounds.height * 0.5,
         );
+        let end = engine.caret_from_point(&doc, end);
         assert_eq!(end, Some((text, 4)));
     }
 
@@ -1111,7 +1160,7 @@ mod tests {
                     let along = step as f32 + 0.5;
                     let x = if is_rtl { width - along } else { along };
                     let at = point(bounds.x + x, bounds.y + bounds.height * 0.5);
-                    caret_from_point(tree, &doc, at, scroll).expect("caret").1
+                    engine.caret_from_point(&doc, at).expect("caret").1
                 })
                 .collect();
             assert!(carets.is_sorted(), "{direction} {carets:?}");

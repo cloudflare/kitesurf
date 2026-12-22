@@ -46,7 +46,7 @@ interface NavigateOptions {
   via?: "input" | "event";
 }
 
-async function navigate(opts: NavigateOptions) {
+function openTab() {
   const sent: Sent[] = [];
   const jar = createCookieJar();
   jar.setFromHeader(VICTIM, "session=1; Secure; HttpOnly; SameSite=Strict");
@@ -89,6 +89,11 @@ async function navigate(opts: NavigateOptions) {
   } as unknown as DispatchCtx;
   const target = createPageTarget(ctx, "about:blank");
   target.sessions.add(SID);
+  return { ctx, target, sent };
+}
+
+async function navigate(opts: NavigateOptions) {
+  const { ctx, target, sent } = openTab();
   const post = { url: opts.url, postData: opts.postData, postContentType: opts.postContentType };
   if (opts.via) {
     let handler: UpstreamEventHandler | null = null;
@@ -161,5 +166,74 @@ describe("a page-started document navigation", () => {
     const form = { url: VICTIM, via, postData: "a=1" };
     expect(await navigate({ ...form, postContentType: "application/json" })).toEqual([]);
     expect(await navigate({ ...form, postContentType: "text/plain" })).toEqual(FORM_POST);
+  });
+});
+
+describe("a navigation that one of two tabs starts", () => {
+  const PAGE = `${ATTACKER}/`;
+
+  // The second tab, whose page answers a click with `reply`. By then its client has detached.
+  // A lookup by session would now find the first tab.
+  function openSecondTab(reply: object) {
+    const { ctx, target: first } = openTab();
+    const second = createPageTarget(ctx, PAGE);
+    second.sessions.add("session-2");
+    let handler: UpstreamEventHandler | null = null;
+    // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only the page-realm fields.
+    const stub = {
+      dispatchMouseEvent: async () => {
+        second.sessions.clear();
+        return reply;
+      },
+      setUpstreamEventHandler: (h: UpstreamEventHandler | null) => (handler = h),
+    } as unknown as PageScriptStub;
+    installUpstreamEventHandler(ctx, second, stub, second.navigateGeneration, PAGE);
+    second.pageScript = stub;
+    const send: UpstreamEventHandler = (event, params) => handler?.(event, params);
+    return { ctx, first, second, send };
+  }
+
+  const click = (sessionId: string) =>
+    ({
+      id: 1,
+      method: "Input.dispatchMouseEvent",
+      params: { type: "mouseReleased", x: 1, y: 1, button: "left", clickCount: 1 },
+      sessionId,
+    }) as CdpRequest;
+
+  it.each([
+    ["a form submit", VICTIM, { navigatePost: { url: VICTIM, postData: "a=1" } }],
+    ["a link", VICTIM, { navigateTo: VICTIM }],
+    ["a fragment link", `${PAGE}#a`, { hashNavigateTo: `${PAGE}#a` }],
+  ])("%s clicked in the second stays there", async (_name, url, reply) => {
+    const { ctx, first, second } = openSecondTab(reply);
+    await handleInput(ctx, click("session-2"));
+    expect([first.url, second.url]).toEqual(["about:blank", url]);
+  });
+
+  it("a form that script submits in the second stays there", async () => {
+    const { first, second, send } = openSecondTab({});
+    second.sessions.clear();
+    send("kitesurf.formSubmitNavigate", { url: VICTIM });
+    await expect.poll(() => second.url).toBe(VICTIM);
+    expect(first.url).toBe("about:blank");
+  });
+
+  it("a click for a session that is gone fails and reaches no tab", async () => {
+    const { ctx, first, second } = openSecondTab({ navigateTo: VICTIM });
+    first.pageScript = second.pageScript;
+    await expect(handleInput(ctx, click("session-3"))).rejects.toThrow(
+      "Session with given id not found.",
+    );
+    expect([first.url, second.url]).toEqual(["about:blank", PAGE]);
+  });
+
+  it("a tab that closes while its page answers loads nothing", async () => {
+    const { ctx, second, send } = openSecondTab({});
+    const { loaderId } = second;
+    send("kitesurf.formSubmitNavigate", { url: VICTIM });
+    ctx.browser.targets.delete(second.targetId);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect([second.url, second.loaderId]).toEqual([PAGE, loaderId]);
   });
 });

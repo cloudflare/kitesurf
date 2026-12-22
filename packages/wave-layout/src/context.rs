@@ -4,6 +4,8 @@
 
 mod float_index;
 
+use std::rc::Rc;
+
 use self::float_index::{FloatIndex, block_end};
 use crate::{BoxId, FragmentId};
 use crate::geometry::{
@@ -143,6 +145,29 @@ impl ExclusionSpace {
     pub(crate) fn is_mirrored(&self) -> bool {
         self.mirror.is_some()
     }
+    pub(crate) fn mirror_axis(&self) -> Option<f32> {
+        self.mirror
+    }
+    /// Whether no margin can move any of the floats any more. This also holds for an empty space,
+    /// which has none to move.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.open_from == self.floats.len()
+    }
+    /// The floats after the first `count`, as they are stored. They count from the start edge of
+    /// the context in either view.
+    pub(crate) fn floats_from(&self, count: usize) -> &[FloatExclusion] {
+        self.floats.as_slice().get(count..).unwrap_or(&[])
+    }
+    /// Add `floats` that another space stored, moved by `shift`. Their places are final, as those
+    /// of the floats that `add_float` records.
+    pub(crate) fn add_settled(&mut self, floats: &[FloatExclusion], shift: f32) {
+        let mirror = self.mirror.take();
+        for mut float in floats.iter().copied() {
+            float.rect.origin.block += shift;
+            self.add_float(float);
+        }
+        self.mirror = mirror;
+    }
     fn unmirror_float(&self, mut exclusion: FloatExclusion) -> FloatExclusion {
         if let Some(axis) = self.mirror {
             let rect = &mut exclusion.rect;
@@ -227,57 +252,51 @@ impl ExclusionSpace {
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
         self.open_margin = margin;
     }
-    /// Return the free part of the inline range `container` across
-    /// `[block_start, block_start + block_size)`.
+    /// Return the free part of `within` across `[block_start, block_start + block_size)`. A box
+    /// with a negative margin reaches past the edges of its context, and only floats narrow it.
     pub fn available_band(
         &self,
         block_start: f32,
         block_size: f32,
-        container: (f32, f32),
+        within: (f32, f32),
     ) -> (f32, f32) {
-        let container = (container.0, container.1.max(container.0));
+        let (from, to) = (within.0, within.1.max(within.0));
         let band_end = block_start + block_size;
-        let (mut inline_start, mut inline_end) = match self.mirror {
-            Some(axis) => (axis - container.1, axis - container.0),
-            None => container,
-        };
+        let (mut inline_start, mut inline_end) = (from, to);
         for exclusion in self.floats.candidates(block_start, band_end) {
             if !overlaps_band(exclusion, block_start, band_end) {
                 continue;
             }
-            match exclusion.side {
-                FloatBandSide::Left => {
-                    let edge = exclusion.rect.origin.inline + exclusion.rect.size.inline;
-                    inline_start = inline_start.max(edge);
-                }
-                FloatBandSide::Right => {
-                    inline_end = inline_end.min(exclusion.rect.origin.inline);
-                }
+            let start = exclusion.rect.origin.inline;
+            let end = start + exclusion.rect.size.inline;
+            match (exclusion.side, self.mirror) {
+                (FloatBandSide::Left, None) => inline_start = inline_start.max(end),
+                (FloatBandSide::Right, None) => inline_end = inline_end.min(start),
+                (FloatBandSide::Left, Some(axis)) => inline_end = inline_end.min(axis - end),
+                (FloatBandSide::Right, Some(axis)) => inline_start = inline_start.max(axis - start),
             }
         }
-        if let Some(axis) = self.mirror {
-            (inline_start, inline_end) = (axis - inline_end, axis - inline_start);
-        }
-        let start = inline_start.clamp(container.0, container.1);
-        let end = inline_end.clamp(container.0, container.1).max(start);
+        let start = inline_start.min(to);
+        let end = inline_end.clamp(start, to);
         (start, end)
     }
-    /// Find the lowest band at or below `min_block_start` that fits the box.
+    /// Find the first band of `within` at or below `min_block_start` that fits the box. One that is
+    /// too wide for all of `within` goes below every float.
     pub fn find_band_for_box(
         &self,
         min_block_start: f32,
         needed_inline: f32,
         needed_block: f32,
-        container: (f32, f32),
+        within: (f32, f32),
     ) -> (f32, f32, f32) {
-        let container = (container.0, container.1.max(container.0));
-        if needed_inline > container.1 - container.0 {
+        let (from, to) = (within.0, within.1.max(within.0));
+        if needed_inline > to - from {
             let offset = min_block_start.max(self.max_float_block_end());
-            return (offset, container.0, container.1);
+            return (offset, from, to);
         }
         let mut offset = min_block_start;
         loop {
-            let (inline_start, inline_end) = self.available_band(offset, needed_block, container);
+            let (inline_start, inline_end) = self.available_band(offset, needed_block, within);
             if inline_end - inline_start >= needed_inline {
                 return (offset, inline_start, inline_end);
             }
@@ -287,7 +306,7 @@ impl ExclusionSpace {
             offset = next_offset;
         }
         let offset = offset.max(self.max_float_block_end());
-        (offset, container.0, container.1)
+        (offset, from, to)
     }
     /// Return the block position after clearing the requested float sides.
     pub fn clearance_offset(&self, clear_left: bool, clear_right: bool, current_block: f32) -> f32 {
@@ -369,6 +388,15 @@ pub struct SubgridTracks {
 pub(crate) struct SubgridGaps {
     pub(crate) rows: Vec<(i32, usize, f32)>,
     pub(crate) cols: Vec<(i32, usize, f32)>,
+}
+
+/// Which heights of the boxes around it a box reads. The others can change without a new layout of
+/// the box, as the height of a long page does with every row that a script adds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OuterHeights {
+    None,
+    Percentages, // Only the one that its percentages resolve against.
+    All,
 }
 
 /// Layout constraints, percentage basis, and propagation state for one box.
@@ -501,11 +529,30 @@ impl ConstraintSpace {
             ..self.clone()
         }
     }
-    fn write_common_constraints(&self, hasher: &mut Fnv1a) {
+    /// These constraints as far as the size of a box can depend on them. That is what the caches of
+    /// sizes and layouts have in their keys.
+    pub(crate) fn without_place(&self) -> Self {
+        let top_strut = MarginStrut {
+            ignores_quirky: self.top_strut.ignores_quirky,
+            ..MarginStrut::default()
+        };
+        Self {
+            top_strut,
+            keep_inline_band: self.keep_inline_band,
+            keep_inline_extent: self.keep_inline_extent,
+            ..self.without_position()
+        }
+    }
+    fn write_common_constraints(&self, hasher: &mut Fnv1a, heights: OuterHeights) {
         hasher.write_f32(self.available.inline);
-        hasher.write_f32(self.available.block);
+        if heights == OuterHeights::All {
+            hasher.write_f32(self.available.block);
+        }
+        if heights != OuterHeights::None {
+            hasher.write_option_f32(self.pct_block);
+            hasher.write_bool(self.quirk_pct_block);
+        }
         hasher.write_option_f32(self.pct_inline);
-        hasher.write_option_f32(self.pct_block);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
         hasher.write_option_f32(self.span_inline);
@@ -515,7 +562,6 @@ impl ConstraintSpace {
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
-        hasher.write_bool(self.quirk_pct_block);
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
@@ -551,7 +597,7 @@ impl ConstraintSpace {
     /// Hash constraints that affect local fragment geometry for incremental reuse.
     pub fn constraint_hash(&self) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
         hasher.write_f32(self.top_strut.negative);
@@ -569,11 +615,11 @@ impl ConstraintSpace {
         hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
         hasher.finish()
     }
-    /// Hash constraints for subtree cache lookup, keeping absolute block offsets
-    /// out of the key when pagination is inactive.
-    pub fn layout_cache_hash(&self) -> u64 {
+    /// Hash constraints for subtree cache lookup. Absolute block offsets only count for pagination,
+    /// and of the heights around the box only `heights` do.
+    pub fn layout_cache_hash(&self, heights: OuterHeights) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, heights);
         let offset = if self.fragmentainer_block_size.is_some() {
             self.fragmentainer_offset
         } else {
@@ -596,7 +642,7 @@ impl ConstraintSpace {
     /// Hash these constraints and an exclusion fingerprint for layout caching.
     pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
         let mut hasher = Fnv1a::new();
-        self.write_common_constraints(&mut hasher);
+        self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
@@ -707,6 +753,32 @@ fn canonical_f32_bits(value: f32) -> u64 {
 
 struct Fnv1a(u64);
 
+/// Constraints that are compared with new ones. The cells of a table take turns with some for each
+/// column, so comparing with the last ones alone would share nothing there.
+const RECENT_SPACES: usize = 32;
+
+/// Constraints that many boxes have in common. A long page would otherwise need more memory for
+/// them than for its fragments.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSpaces {
+    recent: Vec<Rc<ConstraintSpace>>,
+}
+
+impl SharedSpaces {
+    pub(crate) fn share(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
+        let mut recent = self.recent.iter().rev();
+        if let Some(known) = recent.find(|known| ***known == space) {
+            return Rc::clone(known);
+        }
+        if self.recent.len() == RECENT_SPACES {
+            self.recent.remove(0);
+        }
+        let space = Rc::new(space);
+        self.recent.push(Rc::clone(&space));
+        space
+    }
+}
+
 impl Fnv1a {
     fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
@@ -779,7 +851,7 @@ impl Fnv1a {
 mod tests {
     use super::{
         ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut,
-        OofStaticPosition, SubgridTracks,
+        OofStaticPosition, OuterHeights, SubgridTracks,
     };
     use crate::geometry::{
         Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, WritingMode,
@@ -890,6 +962,26 @@ mod tests {
     }
 
     #[test]
+    fn a_band_past_the_edges_of_the_context_is_free_up_to_its_floats() {
+        let mut space = ExclusionSpace::new();
+        let within = (-10.0, 310.0);
+        assert_eq!(space.available_band(0.0, 10.0, within), within);
+        space.add_float(exclusion(-10.0, 0.0, 5.0, 30.0, FloatBandSide::Left));
+        assert_eq!(space.available_band(0.0, 10.0, within), (-5.0, 310.0));
+        assert_eq!(space.available_band(0.0, 10.0, (0.0, 300.0)), (0.0, 300.0));
+        space.add_float(exclusion(260.0, 0.0, 50.0, 20.0, FloatBandSide::Right));
+        assert_eq!(space.available_band(0.0, 10.0, within), (-5.0, 260.0));
+        let band = space.find_band_for_box(0.0, 312.0, 10.0, within);
+        assert_band(band, (20.0, -5.0, 310.0));
+        let band = space.find_band_for_box(0.0, 320.0, 10.0, within);
+        assert_band(band, (30.0, -10.0, 310.0));
+
+        space.toggle_mirror(300.0);
+        assert_eq!(space.available_band(0.0, 10.0, within), (40.0, 305.0));
+        assert_eq!(space.available_band(40.0, 10.0, within), within);
+    }
+
+    #[test]
     fn exclusion_space_moves_oversized_box_past_floats() {
         let mut space = ExclusionSpace::new();
         space.add_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left));
@@ -921,6 +1013,38 @@ mod tests {
         space.toggle_mirror(300.0);
         assert_eq!(space.available_band(50.0, 10.0, all), (0.0, 220.0));
         assert_eq!(space.clearance_offset(false, true, 0.0), 60.0);
+    }
+
+    #[test]
+    fn settled_floats_move_to_another_space_in_both_views() {
+        let mut space = ExclusionSpace::new();
+        space.add_float(exclusion(0.0, 0.0, 50.0, 10.0, FloatBandSide::Left));
+        space.toggle_mirror(300.0);
+        space.add_open_float(exclusion(0.0, 10.0, 80.0, 40.0, FloatBandSide::Left), 0.0);
+        assert!(
+            !space.is_settled(),
+            "a margin can still move the second one"
+        );
+        space.settle(0.0);
+        assert!(space.is_settled() && space.ends_above(50.0) && !space.ends_above(49.0));
+
+        for is_mirrored in [false, true] {
+            let mut other = ExclusionSpace::new();
+            if is_mirrored {
+                other.toggle_mirror(300.0);
+            }
+            other.add_settled(space.floats_from(1), 5.0);
+            assert_eq!(other.is_mirrored(), is_mirrored);
+            assert!(other.is_settled() && other.ends_above(55.0));
+            assert_eq!(other.max_float_block_start(), 15.0);
+            let band = other.available_band(15.0, 10.0, (0.0, 300.0));
+            let free = if is_mirrored {
+                (80.0, 300.0)
+            } else {
+                (0.0, 220.0)
+            };
+            assert_eq!(band, free);
+        }
     }
 
     #[test]
@@ -1007,6 +1131,34 @@ mod tests {
         bfc.bfc_inline_offset = 0.0;
         bfc.bfc_container_inline = 320.0;
         assert_ne!(base.constraint_hash(), bfc.constraint_hash());
+    }
+
+    #[test]
+    fn a_layout_key_has_only_the_heights_that_the_box_reads() {
+        const HEIGHTS: [OuterHeights; 3] = [
+            OuterHeights::None,
+            OuterHeights::Percentages,
+            OuterHeights::All,
+        ];
+        let base = viewport(800.0, 600.0);
+        let mut roomier = base.clone();
+        roomier.available.block = 900.0;
+        let mut taller = base.clone();
+        taller.pct_block = Some(900.0);
+        let mut looser = base.clone();
+        looser.quirk_pct_block = true;
+        for (other, same) in [
+            (roomier, [true, true, false]),
+            (taller, [true, false, false]),
+            (looser, [true, false, false]),
+        ] {
+            let is_same =
+                |heights| base.layout_cache_hash(heights) == other.layout_cache_hash(heights);
+            assert_eq!(HEIGHTS.map(is_same), same, "{other:?}");
+        }
+        let wider = viewport(900.0, 600.0);
+        let is_same = |heights| base.layout_cache_hash(heights) == wider.layout_cache_hash(heights);
+        assert_eq!(HEIGHTS.map(is_same), [false; 3]);
     }
 
     #[test]

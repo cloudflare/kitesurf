@@ -77,6 +77,9 @@ export const MAX_RETAINED_FALLBACK_HTML_CHARS = 1 << 20;
 const FALLBACK_HTML_COMPRESS_MIN_CHARS = 16 * 1024;
 
 export function releaseFallbackHtml(target: TargetState): void {
+  // Only the navigation reads the scan, which has the text of every inline script and srcdoc. The
+  // page runs those from its own copy.
+  target.docScan = null;
   if (typeof target.html !== "string") return;
   if (target.html.length > MAX_RETAINED_FALLBACK_HTML_CHARS) {
     target.html = "";

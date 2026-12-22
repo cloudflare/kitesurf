@@ -19,6 +19,7 @@ use paint::render::{DamageFanout, RbiImageRecency};
 use style::transitions::{
     collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
 };
+use wave_doc::SvgUpdate;
 
 mod backend;
 mod dom;
@@ -472,6 +473,15 @@ fn ks_panic_log(location: &str, msg: &str) {
     console_error(&full);
 }
 
+/// What a flush brings up to date. Matrices of SVG elements only depend on boxes, and scripts read
+/// one after each change of a chart.
+#[derive(Copy, Clone, PartialEq)]
+enum Flush {
+    Style,
+    Boxes,
+    All,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum LayoutMode {
     Full,
@@ -727,6 +737,7 @@ fn now_for_animations() -> f64 {
 struct LayoutDirty {
     layout: std::cell::Cell<bool>,
     style: std::cell::Cell<bool>,
+    pictures: std::cell::Cell<bool>,
 }
 
 impl LayoutDirty {
@@ -734,22 +745,40 @@ impl LayoutDirty {
         Self {
             layout: std::cell::Cell::new(true),
             style: std::cell::Cell::new(true),
+            pictures: std::cell::Cell::new(false),
         }
     }
 
     fn get(&self) -> bool {
+        self.layout.get() || self.pictures.get()
+    }
+
+    /// Whether boxes can be outdated, and not only the pictures of inline SVGs in them.
+    /// Those are left out of a flush for boxes.
+    fn boxes(&self) -> bool {
         self.layout.get()
     }
 
     fn set(&self, dirty: bool) {
         self.layout.set(dirty);
         self.style.set(dirty);
+        self.pictures.set(false);
     }
 }
 
 pub(crate) struct PinnedRectsCacheEntry {
     pub(crate) key: (u32, u32, u32),
     pub(crate) rects: Option<Vec<f64>>,
+}
+
+/// What the rects on the screen followed from when `geometryEpoch` was last read. A scroll of a box
+/// inside the page starts no layout, so the offsets are compared.
+#[derive(Default)]
+struct SeenGeometry {
+    epoch: u32,
+    layout: u32,
+    moves: u32,
+    scroll: wave_layout::query::ScrollState,
 }
 
 type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
@@ -783,6 +812,9 @@ pub struct DomHandle {
     /// Bumped by every resolve that can change geometry or overflow, so caches and size
     /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// What `geometryEpoch` saw last. The epoch only moves when somebody asks for it, so a scroll
+    /// does not have to report itself.
+    seen_geometry: RefCell<SeenGeometry>,
     /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
     pinned_candidates_epoch: Cell<u32>,
     /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
@@ -1005,7 +1037,7 @@ impl DomHandle {
         pending_redraw: Arc<AtomicBool>,
         scripting: bool,
     ) -> DomHandle {
-        doc.dom.compact_pools();
+        doc.dom.settle_parsed_pools();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_ua_stylesheet(&sheet);
         }
@@ -1023,6 +1055,7 @@ impl DomHandle {
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            seen_geometry: RefCell::default(),
             pinned_candidates_epoch: Cell::new(0),
             root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
@@ -1296,21 +1329,31 @@ impl DomHandle {
     }
 
     fn ensure_layout(&self) {
-        self.flush_resolve(false);
+        self.flush_resolve(Flush::All);
+    }
+
+    /// For readers of boxes only. The inline SVGs that changed get their pictures with the next
+    /// paint or read of what is in them.
+    fn ensure_boxes(&self) {
+        self.flush_resolve(Flush::Boxes);
     }
 
     /// For readers of computed values only: restyles without layout, which waits for the next
     /// geometry read or paint.
     fn ensure_style(&self) {
-        self.flush_resolve(true);
+        self.flush_resolve(Flush::Style);
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn flush_resolve(&self, requested_style_only: bool) {
+    fn flush_resolve(&self, flush: Flush) {
         if self.layout_mode.get() == LayoutMode::Off {
             return;
         }
-        let dirty = self.layout_dirty.get();
+        let requested_style_only = flush == Flush::Style;
+        let dirty = match flush {
+            Flush::Boxes => self.layout_dirty.boxes(),
+            Flush::Style | Flush::All => self.layout_dirty.get(),
+        };
         if !dirty && !self.animating.get() {
             return;
         }
@@ -1345,12 +1388,21 @@ impl DomHandle {
             if doc.dom.has_size_container() {
                 let _ = sync_container_sizes(&mut doc);
             }
-            let style_done = doc.resolve_style_only(now);
+            let svg_update = match flush {
+                _ if doc.dom.has_size_container() => SvgUpdate::Draw,
+                Flush::Style if style_only => SvgUpdate::None,
+                Flush::Boxes => SvgUpdate::Size,
+                Flush::Style | Flush::All => SvgUpdate::Draw,
+            };
+            let style_done = doc.flush_style(now, svg_update);
             let has_container = doc.dom.has_size_container();
             let laid_out = !style_only || !style_done || has_container;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
+                }
+                if svg_update == SvgUpdate::None {
+                    let _ = doc.resolve_style_only(now);
                 }
                 self.pending_redraw.store(false, Ordering::Relaxed);
                 doc.layout_only();
@@ -1365,7 +1417,7 @@ impl DomHandle {
                     doc.last_resolve_had_construct_damage = main_construct || settle_construct;
                 }
             } else if doc.last_resolve_had_construct_damage || doc.last_resolve_layout_changed {
-                doc.dom.mark_preserve_damage();
+                doc.dom.keep_damage();
             }
             // Inside the same borrow: stylo retires a finished transition
             // during resolve, so the diff has to run before anything else.
@@ -1385,6 +1437,8 @@ impl DomHandle {
                 layout_changed: bool,
                 had_construct_damage: bool,
                 bg_attachment_changed: bool,
+                may_reach_further: bool,
+                has_outdated_svgs: bool,
             }
             let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
             {
@@ -1428,6 +1482,8 @@ impl DomHandle {
                 layout_changed,
                 had_construct_damage,
                 bg_attachment_changed,
+                may_reach_further: doc.may_reach_further(),
+                has_outdated_svgs: svg_update == SvgUpdate::Size && doc.has_outdated_svgs(),
             }
         }));
         drop(doc);
@@ -1444,6 +1500,7 @@ impl DomHandle {
             // overflow, or box construction could have changed.
             Ok(outcome) => {
                 self.layout_dirty.set(false);
+                self.layout_dirty.pictures.set(outcome.has_outdated_svgs);
                 self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
                 let has_non_repaint = outcome.damage.contains(Damage::LAYOUT)
@@ -1459,7 +1516,7 @@ impl DomHandle {
                 if initial_resolve || outcome.layout_changed || has_non_repaint {
                     self.layout_epoch
                         .set(self.layout_epoch.get().wrapping_add(1));
-                } else if !outcome.damage.is_empty() || outcome.bg_attachment_changed {
+                } else if outcome.may_reach_further || outcome.bg_attachment_changed {
                     // Paint-only resolves keep layout_epoch warm so scroll excess survives
                     // spinners; refresh pinned ink rects for outline/box-shadow/filter edits.
                     if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
@@ -1607,6 +1664,28 @@ impl DomHandle {
         self.layout_epoch.get()
     }
 
+    /// Another number after any layout, scroll or clip that can move a rect or what of it shows.
+    /// Like `layoutEpoch` it never resolves, so a caller can skip its reads while it stays.
+    #[wasm_bindgen(js_name = "geometryEpoch")]
+    pub fn geometry_epoch(&self) -> u32 {
+        let mut seen = self.seen_geometry.borrow_mut();
+        let Ok(doc) = self.doc.try_borrow() else {
+            seen.epoch = seen.epoch.wrapping_add(1);
+            return seen.epoch;
+        };
+        let (layout, moves) = (self.layout_epoch.get(), doc.moves_without_layout);
+        let scroll = doc.layout.scroll();
+        if (seen.layout, seen.moves) != (layout, moves) || seen.scroll != *scroll {
+            *seen = SeenGeometry {
+                epoch: seen.epoch.wrapping_add(1),
+                layout,
+                moves,
+                scroll: scroll.clone(),
+            };
+        }
+        seen.epoch
+    }
+
     /// Deliberately does NOT resolve: IntersectionObserver samples the last committed layout.
     #[wasm_bindgen(js_name = "layoutClean")]
     pub fn layout_clean(&self) -> bool {
@@ -1694,11 +1773,8 @@ fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Da
             break;
         }
         let repeats = history.record(doc, &changed);
-        for node in changed {
-            doc.dom.set_restyle_hint(
-                node,
-                ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
-            );
+        if !doc.dom.restyle_for_container_sizes(&changed) {
+            break;
         }
         let _ = doc.resolve_style_only(now);
         damage = damage.union(doc.last_resolve_damage);

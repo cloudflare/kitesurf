@@ -16,9 +16,11 @@ import {
   formsAllowed,
   topNavigationAllowed,
 } from "../../state.js";
+import { deferReactions } from "../../custom-element-reactions.js";
+import { ksInternals } from "../../internals.js";
 import { parseUrlForNode, urlencodedSerialize } from "../../text-encoding.js";
 import { dispatchTrustedEvent } from "../../events/dispatch.js";
-import { elemNs, formBehindProxy, optionSelected } from "../../registries.js";
+import { elemNs, formBehindProxy, hasParsedHandle, optionSelected } from "../../registries.js";
 import {
   getInternalState,
   type IframePost,
@@ -35,9 +37,11 @@ import { inputTypeOf, inputStateOf, ksPushInputText } from "./input-state.js";
 import {
   compareTreeOrder,
   formListedDescendants,
+  isFormAssociated,
   isFormListed,
   resolveFormOwner,
 } from "./listed.js";
+import { checkControlValidity } from "./validity.js";
 import { selectOptions, resyncSelectLabel } from "./select-options.js";
 import {
   namedTargetIframe,
@@ -188,7 +192,8 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
         out.push(control);
         seen.add(control);
       }
-      const formId = elementAttributes.get.call(form, "id");
+      const isParsed = hasParsedHandle(form);
+      const formId = isParsed ? form.getAttribute("id") : elementAttributes.get.call(form, "id");
       let addedExternal = false;
       if (formId && form.isConnected) {
         for (const e of externalFormControls(form, formId, seen)) {
@@ -460,6 +465,8 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
         resetTextArea(e);
       } else if (e instanceof HTMLSelectElement) {
         resetSelect(e);
+      } else if (isFormAssociated(e)) {
+        ksInternals.queueFormReset?.(e);
       }
     }
   }
@@ -468,7 +475,9 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     let allValid = true;
     for (let i = 0; i < els.length; i++) {
       const c = els[i];
-      if (hasCheckValidity(c)) {
+      if (isFormAssociated(c)) {
+        if (!checkControlValidity(c)) allValid = false;
+      } else if (hasCheckValidity(c)) {
         if (!c.checkValidity()) allValid = false;
       }
     }
@@ -479,13 +488,17 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     let allValid = true;
     for (let i = 0; i < els.length; i++) {
       const c = els[i];
-      if (hasReportValidity(c)) {
+      if (isFormAssociated(c)) {
+        if (!checkControlValidity(c)) allValid = false;
+      } else if (hasReportValidity(c)) {
         if (!c.reportValidity()) allValid = false;
       }
     }
     return allValid;
   }
 }
+
+deferReactions(HTMLFormElement.prototype, ["reset"]);
 
 defineReflectedString(HTMLFormElement.prototype, "rel", "rel");
 defineReflectedString(HTMLFormElement.prototype, "acceptCharset", "accept-charset");

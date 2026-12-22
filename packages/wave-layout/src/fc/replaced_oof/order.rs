@@ -11,10 +11,10 @@ use crate::{BoxId, FragmentId};
 
 /// A laid-out box that is not linked under its containing block yet. The box is kept because
 /// the fragment of an anonymous table wrapper names the table inside it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PlacedOof {
-    pub(super) fragment: FragmentId,
-    pub(super) box_id: BoxId,
+    pub(crate) fragment: FragmentId,
+    pub(crate) box_id: BoxId,
 }
 
 struct Sibling {

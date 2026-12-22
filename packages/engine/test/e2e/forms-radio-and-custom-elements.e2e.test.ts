@@ -179,7 +179,7 @@ test("form-associated custom elements merge in tree order and respect their form
       <x-field id="first" name="first"></x-field>
       <input name="middle" value="m">
       <x-field id="last" name="last"></x-field>
-      <div id="notface" name="notface"></div>
+      <x-plain id="notface" name="notface"></x-plain>
     </form>
     <form id="other"><x-field id="elsewhere" name="elsewhere"></x-field></form>
     <x-field id="external" name="external" form="f"></x-field>
@@ -199,8 +199,14 @@ test("form-associated custom elements merge in tree order and respect their form
       byId("elsewhere").internals.setFormValue("other");
       byId("external").internals.setFormValue("4");
       byId("unowned").internals.setFormValue("none");
-      // A non-form-associated element never submits a value.
-      byId("notface").attachInternals().setFormValue("ignored");
+      // An element whose class is not form-associated never submits a value.
+      // Its internals refuse one.
+      customElements.define("x-plain", class extends HTMLElement {});
+      try {
+        byId("notface").attachInternals().setFormValue("ignored");
+      } catch (error) {
+        globalThis.__faceRefused = error.name;
+      }
       globalThis.__faceOrder = Array.from(new FormData(byId("f")).entries());
       globalThis.__faceOther = Array.from(new FormData(byId("other")).entries());
     </script>`,
@@ -209,7 +215,7 @@ test("form-associated custom elements merge in tree order and respect their form
   const result = await page.evaluate(() => {
     const order = Reflect.get(globalThis, "__faceOrder") as Array<[string, FormDataEntryValue]>;
     const other = Reflect.get(globalThis, "__faceOther") as Array<[string, FormDataEntryValue]>;
-    return { order, other };
+    return { order, other, refused: Reflect.get(globalThis, "__faceRefused") };
   });
 
   expect(result.order).toEqual([
@@ -219,4 +225,5 @@ test("form-associated custom elements merge in tree order and respect their form
     ["external", "4"],
   ]);
   expect(result.other).toEqual([["elsewhere", "other"]]);
+  expect(result.refused).toBe("NotSupportedError");
 }, 60_000);

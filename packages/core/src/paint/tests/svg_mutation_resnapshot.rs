@@ -4,6 +4,8 @@
 
 #![cfg(test)]
 
+use crate::svg_snapshot::SERIALIZATIONS;
+use crate::test_support::query_selector_id;
 use crate::DomHandle;
 
 fn svg_tree_of(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<usvg::Tree>> {
@@ -11,7 +13,7 @@ fn svg_tree_of(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<usvg::Tree>>
     let node = doc
         .query_selector(doc.root(), sel)
         .expect("selector must parse")?;
-    doc.svg_snapshots.get(&node).cloned()
+    doc.svgs.tree(node).cloned()
 }
 
 fn first_fill_rgb(tree: &usvg::Tree) -> Option<(u8, u8, u8)> {
@@ -54,6 +56,45 @@ fn attribute_mutation_inside_svg_updates_the_snapshot() {
         Some((0, 128, 0)),
         "snapshot froze at first paint after a child attribute mutation"
     );
+}
+
+#[test]
+fn a_script_that_builds_a_chart_makes_one_snapshot_of_it() {
+    let dom = DomHandle::new(PAGE, "https://example.com/");
+    dom.resolve_layout();
+    let svg = query_selector_id(&dom, "#s");
+    let before = SERIALIZATIONS.get();
+    for _ in 0..50 {
+        let bar = dom.create_element_ns("http://www.w3.org/2000/svg", "rect");
+        assert!(dom.insert_before_node(svg, bar, query_selector_id(&dom, "#r")));
+        assert!(dom.set_attribute(bar, "width", "5"));
+        assert!(dom.set_attribute(bar, "height", "5"));
+        assert!(dom.set_attribute(bar, "fill", "#008000"));
+        dom.flush_styles();
+    }
+    assert_eq!(SERIALIZATIONS.get() - before, 0);
+    dom.resolve_layout();
+    assert_eq!(SERIALIZATIONS.get() - before, 1);
+    let tree = svg_tree_of(&dom, "#s").expect("snapshot");
+    assert_eq!(first_fill_rgb(&tree), Some((0, 128, 0)));
+}
+
+#[test]
+fn what_is_taken_out_leaves_every_snapshot_that_shows_it() {
+    let html = r##"<svg style="display:none"><symbol id="star"><path id="shape" d="M0 0h9v9z"
+        fill="#ff0000"/></symbol></svg>
+        <svg id="own"><path id="mark" d="M0 0h9v9z" fill="#ff0000"/></svg>
+        <svg id="icon"><use href="#star"/></svg>"##;
+    for (taken, shown_in) in [("#mark", "#own"), ("#shape", "#icon"), ("#star", "#icon")] {
+        let dom = DomHandle::new(html, "https://example.com/");
+        dom.resolve_layout();
+        let fill = || first_fill_rgb(&svg_tree_of(&dom, shown_in).expect("snapshot"));
+        assert_eq!(fill(), Some((255, 0, 0)), "{taken} shows");
+        assert!(dom.remove_node(query_selector_id(&dom, taken)));
+        dom.flush_styles();
+        dom.resolve_layout();
+        assert_eq!(fill(), None, "{taken} is gone");
+    }
 }
 
 #[test]

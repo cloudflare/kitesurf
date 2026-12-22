@@ -11,9 +11,16 @@ const PAGE_A = "https://ks.invalid/__fixtures/lifecycle.html";
 const PAGE_TALL = "https://ks.invalid/__fixtures/sticky-root-overflow.html";
 const PAGE_B = "https://ks.invalid/__fixtures/events.html";
 
+// A move comes in a later task and restores the scroll position after its popstate listeners, so
+// the test looks one task after them.
 test("same-document history.back honours history.scrollRestoration", async ({ page }) => {
   await page.goto(PAGE_A, { waitUntil: "load" });
-  const result = await page.evaluate(() => {
+  const result = await page.evaluate(async () => {
+    const after = (move: () => void) =>
+      new Promise((resolve) => {
+        addEventListener("popstate", () => setTimeout(resolve), { once: true });
+        move();
+      });
     const spacer = document.createElement("div");
     spacer.style.height = "3000px";
     document.body.appendChild(spacer);
@@ -25,15 +32,15 @@ test("same-document history.back honours history.scrollRestoration", async ({ pa
     window.scrollTo(0, 420);
     history.pushState({ step: 2 }, "", "#step2");
     window.scrollTo(0, 0);
-    history.back();
+    await after(() => history.back());
     const restoredAuto = window.scrollY;
 
-    history.forward();
+    await after(() => history.forward());
     history.scrollRestoration = "manual";
     window.scrollTo(0, 300);
     history.pushState({ step: 3 }, "", "#step3");
     window.scrollTo(0, 50);
-    history.back();
+    await after(() => history.back());
     const stayedManual = window.scrollY;
 
     return { afterInvalid, restoredAuto, stayedManual };
@@ -46,18 +53,25 @@ test("same-document history.back honours history.scrollRestoration", async ({ pa
   });
 });
 
-test("history.scrollRestoration survives same-document traversal", async ({ page }) => {
+test("history.scrollRestoration belongs to the entry it was set on", async ({ page }) => {
   await page.goto(PAGE_A, { waitUntil: "load" });
-  const result = await page.evaluate(() => {
+  const result = await page.evaluate(async () => {
+    const after = (move: () => void) =>
+      new Promise((resolve) => {
+        addEventListener("popstate", resolve, { once: true });
+        move();
+      });
     const initial = history.scrollRestoration;
     history.pushState({ step: 2 }, "", "#step2");
-    history.back();
+    await after(() => history.back());
     history.scrollRestoration = "manual";
-    history.forward();
-    return { initial, afterForward: history.scrollRestoration };
+    await after(() => history.forward());
+    const afterForward = history.scrollRestoration;
+    await after(() => history.back());
+    return { initial, afterForward, afterBack: history.scrollRestoration };
   });
 
-  expect(result).toEqual({ initial: "auto", afterForward: "manual" });
+  expect(result).toEqual({ initial: "auto", afterForward: "auto", afterBack: "manual" });
 });
 
 test("cross-document goBack restores the prior entry's scroll position", async ({ page }) => {

@@ -5,9 +5,10 @@
 // Custom element callbacks and the upgrades of parsed elements wait for the end of the operation
 // that caused them, so they see the finished tree. Each element runs all of its own in one go.
 
+import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { ELEMENT_NODE } from "./constants.js";
 import { ksInternals } from "./internals.js";
-import { liveWrapper } from "./registries.js";
+import { hasParsedHandle, liveWrapper, type ParsedSource } from "./registries.js";
 import { dom, inScriptlessDocument } from "./state.js";
 
 type Reaction = () => void;
@@ -115,6 +116,44 @@ export function recordParsedChildren(parent: { _id: number }): void {
   parsed.push(Array.from(dom.childIds(parent._id)));
 }
 
+// A created element is constructed at once, so its constructor has run when the page gets it. An
+// error of the page's own code must not reach the caller.
+export function upgradeCreated(element: object, tagName: string, mayHaveIs = false): void {
+  const upgrade = ksInternals.upgradeCustomElement;
+  if (upgrade) attempt(() => runAsOwnOperation(() => upgrade(element, tagName, mayHaveIs)));
+}
+
+// Whether a script created an element with an `is` value, so that only then a copy asks for one.
+// Markup has it as an attribute, which copies have anyway.
+let hasIsValues = false;
+
+export function setIsValue(id: number, is: string): void {
+  hasIsValues = true;
+  dom.setIsValue(id, is);
+}
+
+// A node that moves into another document is a copy to the core, made from its name and attributes.
+// The value is in neither.
+export function carryIsValue(from: DomHandle, fromId: number, to: DomHandle, toId: number): void {
+  const is = hasIsValues ? from.isValue(fromId) : undefined;
+  if (is !== undefined) to.setIsValue(toId, is);
+}
+
+interface CopiedElement {
+  readonly _id: number;
+  readonly localName: string;
+}
+
+// A copy gets its `is` after its creation, like its attributes. Only that can make a built-in
+// element custom, so other pages skip the upgrade.
+export function upgradeCopied(source: { readonly _id: number }, copy: CopiedElement): void {
+  if (hasIsValues && !hasParsedHandle(source)) {
+    const is = dom.isValue(source._id);
+    if (is !== undefined) dom.setIsValue(copy._id, is);
+  }
+  if (ksInternals.isCustomizedBuiltin) upgradeCreated(copy, copy.localName, true);
+}
+
 interface TreeNode {
   readonly _id: number;
   readonly nodeType: number;
@@ -125,7 +164,8 @@ interface TreeNode {
 // here would keep it for nothing.
 function wrappedCandidates(rootId: number): object[] {
   const elements: object[] = [];
-  for (const id of dom.customElementCandidates(rootId, true, "")) {
+  const is = ksInternals.isCustomizedBuiltin ? "*" : "";
+  for (const id of dom.customElementCandidates(rootId, true, "", is)) {
     const element = liveWrapper(id);
     if (element) elements.push(element);
   }
@@ -138,7 +178,7 @@ export function queueDisconnected(node: TreeNode): void {
   const hook = ksInternals.queueDisconnected;
   if (!hook || node.nodeType !== ELEMENT_NODE) return;
   attempt(() => {
-    if (node.isConnected) hook(wrappedCandidates(node._id));
+    if (node.isConnected) hook(wrappedCandidates(node._id), node._id);
   });
 }
 
@@ -147,7 +187,7 @@ export function queueDisconnectedChildren(parent: TreeNode): void {
   if (!hook) return;
   attempt(() => {
     if (!parent.isConnected) return;
-    for (const id of dom.childIds(parent._id)) hook(wrappedCandidates(id));
+    for (const id of dom.childIds(parent._id)) hook(wrappedCandidates(id), id);
   });
 }
 
@@ -155,4 +195,32 @@ export function queueAdopted(node: TreeNode, from: object | null, to: object): v
   const hook = ksInternals.queueAdopted;
   if (!hook || from === to || !(node._id >= 0)) return;
   attempt(() => hook(wrappedCandidates(node._id), from, to));
+}
+
+// The page's custom elements in a parsed document, from a node down. The walks above only know the
+// nodes of the page.
+function customUnder({ handle, custom }: ParsedSource, rootId: number): object[] {
+  const isUnder = (element: object): boolean =>
+    handle.isInclusiveAncestor(rootId, Number(Reflect.get(element, "_id")));
+  return Array.from(custom ?? []).filter(isUnder);
+}
+
+export function queueParsedRemoval(source: ParsedSource, rootId: number): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueDisconnected?.(customUnder(source, rootId), rootId));
+}
+
+export function queueParsedAdoption(
+  source: ParsedSource,
+  rootId: number,
+  from: unknown,
+  to: object,
+): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueAdopted?.(customUnder(source, rootId), from, to));
+}
+
+export function queueParsedInsertion(source: ParsedSource, rootId: number): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueConnected?.(customUnder(source, rootId)));
 }

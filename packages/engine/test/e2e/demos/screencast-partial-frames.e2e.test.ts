@@ -265,6 +265,75 @@ test("a transform move ships as a partial that clears the old position", async (
   expect(info.relaunchCount, "no renderer relaunch burned the base").toBe(0);
 });
 
+test("a scroll and a new color ship as one partial frame", async ({ page, cdpSession }) => {
+  const HTML_URL =
+    "data:text/html;charset=utf-8," +
+    encodeURIComponent(`<!doctype html>
+<html><head><style>
+  body { margin: 0; background: #ffffff; height: 3000px; }
+  #patch { position: absolute; left: 100px; top: 300px; width: 60px;
+           height: 60px; background: #0000ff; }
+  #below { position: absolute; left: 100px; top: 2500px; width: 60px;
+           height: 60px; background: #0000ff; }
+</style></head>
+<body><div id="patch"></div><div id="below"></div></body></html>`);
+  await page.goto(HTML_URL, { timeout: 25_000 });
+
+  const frames: Uint8Array[] = [];
+  cdpSession.on("Page.screencastFrame", (ev: { data: string; sessionId: number }) => {
+    frames.push(Uint8Array.from(Buffer.from(ev.data, "base64")));
+    cdpSession.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {});
+  });
+  await cdpSession.send("Page.startScreencast", { format: "png", everyNthFrame: 1 });
+  await expect.poll(() => frames.length, { timeout: 15_000 }).toBeGreaterThan(0);
+
+  const getInfo = () => cdpSession.send("Kitesurf.getRendererInfo");
+  const partialsBefore = (await getInfo()).partialFramesRendered;
+  const at = (x: number, y: number) => sample(decodePng(frames[frames.length - 1]), x, y);
+  await page.evaluate(() => {
+    scrollTo(0, 100);
+    document.getElementById("patch")!.style.background = "#ff0000";
+    document.getElementById("below")!.style.background = "#ff0000";
+  });
+  await expect.poll(() => near(at(130, 230), [255, 0, 0]), { timeout: 10_000 }).toBe(true);
+  expect(near(at(130, 330), [255, 255, 255]), "the patch left its old place").toBe(true);
+
+  await cdpSession.send("Page.stopScreencast");
+  const info = await getInfo();
+  expect(info.partialFramesRendered, "the scroll composited").toBeGreaterThan(partialsBefore);
+  expect(info.relaunchCount, "no renderer relaunch burned the base").toBe(0);
+});
+
+test("a running animation ships partial frames", async ({ page, cdpSession }) => {
+  const HTML_URL =
+    "data:text/html;charset=utf-8," +
+    encodeURIComponent(`<!doctype html>
+<html><head><style>
+  @keyframes fade { from { opacity: 1 } to { opacity: 0.2 } }
+  body { margin: 0; background: #ffffff; }
+  #box { position: absolute; left: 100px; top: 200px; width: 60px; height: 60px;
+         background: #0000ff; animation: fade 1s linear infinite alternate; }
+</style></head>
+<body><div id="box"></div></body></html>`);
+  await page.goto(HTML_URL, { timeout: 25_000 });
+
+  const shades = new Set<number>();
+  cdpSession.on("Page.screencastFrame", (ev: { data: string; sessionId: number }) => {
+    const png = decodePng(Uint8Array.from(Buffer.from(ev.data, "base64")));
+    shades.add(sample(png, 130, 230)[0]);
+    cdpSession.send("Page.screencastFrameAck", { sessionId: ev.sessionId }).catch(() => {});
+  });
+  const getInfo = () => cdpSession.send("Kitesurf.getRendererInfo");
+  await cdpSession.send("Page.startScreencast", { format: "png", everyNthFrame: 1 });
+  await expect.poll(() => shades.size, { timeout: 15_000 }).toBeGreaterThan(0);
+  const partialsBefore = (await getInfo()).partialFramesRendered;
+  await expect.poll(() => shades.size, { timeout: 15_000 }).toBeGreaterThan(4);
+
+  await cdpSession.send("Page.stopScreencast");
+  const info = await getInfo();
+  expect(info.partialFramesRendered, "the ticks composited").toBeGreaterThan(partialsBefore);
+});
+
 test("a transform move of a box with overflowing text clears the old text", async ({
   page,
   cdpSession,

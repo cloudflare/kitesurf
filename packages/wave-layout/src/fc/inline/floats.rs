@@ -133,19 +133,10 @@ fn find_float_band(
     inline: f32,
     block: f32,
 ) -> (f32, f32, f32) {
-    let needed = inline.min(frame.inline);
-    let mut at = at;
-    for _ in 0..=exclusions.len() {
-        let container = (frame.inline_origin, frame.inline_origin + frame.inline);
-        let band = exclusions.available_band(at, block.max(FIT_SLACK), container);
-        let (start, end) = local_band(band, frame.inline_origin, frame.inline);
-        if end - start >= needed - FIT_SLACK {
-            return (at, start, end);
-        }
-        let Some(next) = exclusions.next_float_end(at) else {
-            break;
-        };
-        at = next;
-    }
-    (at.max(exclusions.max_float_block_end()), 0.0, frame.inline)
+    let needed = inline.min(frame.inline) - FIT_SLACK;
+    let within = (frame.inline_origin, frame.inline_origin + frame.inline);
+    let block = block.max(FIT_SLACK);
+    let (at, start, end) = exclusions.find_band_for_box(at, needed, block, within);
+    let (start, end) = local_band((start, end), frame.inline_origin, frame.inline);
+    (at, start, end)
 }

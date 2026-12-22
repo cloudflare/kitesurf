@@ -44,12 +44,18 @@ import { ELEMENT_NODE, HTML_NS } from "../src/constants.js";
 import { Element, InternalElementCtorToken, resolveElementClass } from "../src/element/index.js";
 import {
   makeHtmlCollection,
+  makeTreeCollection,
   scopedQuerySelector,
   scopedQuerySelectorAll,
 } from "../src/collections.js";
 import type { NodeBase } from "../src/node-base.js";
 import { noteWasmNameHoldsPrefix, resetRegistries, tagNameSelector } from "../src/registries.js";
-import { setMakeHtmlCollection, setNodeFor, setScopedQueries } from "../src/state.js";
+import {
+  setMakeHtmlCollection,
+  setMakeTreeCollection,
+  setNodeFor,
+  setScopedQueries,
+} from "../src/state.js";
 
 let wrappers: Map<number, NodeBase>;
 
@@ -85,6 +91,7 @@ beforeEach(() => {
   fake.wrapped.length = 0;
   setNodeFor(nodeFor);
   setMakeHtmlCollection(makeHtmlCollection);
+  setMakeTreeCollection(makeTreeCollection);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
 });
 

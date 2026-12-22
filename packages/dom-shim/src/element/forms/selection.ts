@@ -11,6 +11,7 @@ import { dispatchTrustedEvent } from "../../events/dispatch.js";
 import { selectionState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { KsEvent } from "../../events/event.js";
+import { KEYED_BY_OBJECT } from "../../node-base.js";
 import { inputTypeOf, SELECTION_TYPES } from "./input-state.js";
 import { isHtmlTag } from "../html-tag.js";
 import { defineAttribute } from "../reflect.js";
@@ -56,12 +57,14 @@ function ksToUint32(v: unknown): number {
 }
 
 const pendingSelectEvent = new Set();
-function ksSetSelectionRange(
+// Returns whether the selection is another one now.
+// The events are left to the caller.
+function ksStoreSelection(
   control: TextControl,
   start: number,
   end: number,
   direction: string | undefined,
-) {
+): boolean {
   const len = String(control.value).length;
   const b = Math.min(end, len);
   const a = Math.min(start, b);
@@ -71,9 +74,22 @@ function ksSetSelectionRange(
   s.start = a;
   s.end = b;
   s.direction = dir;
-  if (!changed) return;
-  ksPushSelectionToWasm(control);
+  if (changed) ksPushSelectionToWasm(control);
+  return changed;
+}
+
+function ksSetSelectionRange(
+  control: TextControl,
+  start: number,
+  end: number,
+  direction: string | undefined,
+) {
+  if (!ksStoreSelection(control, start, end, direction)) return;
   ksFireControlSelectionchange(control);
+  ksFireSelect(control);
+}
+
+function ksFireSelect(control: TextControl) {
   const id = control._id;
   if (pendingSelectEvent.has(id)) return;
   pendingSelectEvent.add(id);
@@ -119,27 +135,37 @@ function ksFireControlSelectionchange(control: TextControl) {
   }, 0);
 }
 
-function ksCollapseSelectionTo(control: TextControl, offset: number) {
+// A page has no selection API on an email address or a number. Setting such a value moves its
+// caret too, but fires nothing, as the page cannot read where the caret went.
+function ksCollapseSelectionTo(control: TextControl, offset: number, direction = "none") {
   const position = Math.min(Math.max(offset, 0), String(control.value).length);
   const s = selectionStateOf(control);
-  const changed = s.start !== position || s.end !== position || s.direction !== "none";
+  const changed = s.start !== position || s.end !== position;
   s.start = position;
   s.end = position;
-  s.direction = "none";
+  s.direction = direction;
   ksPushSelectionToWasm(control);
-  if (changed) ksFireControlSelectionchange(control);
+  if (changed && supportsSelection(control)) ksFireControlSelectionchange(control);
 }
 
 function ksCollapseSelectionToEnd(control: TextControl): void {
+  if (control[KEYED_BY_OBJECT]) return;
   ksCollapseSelectionTo(control, String(control.value).length);
+}
+
+// The end that stays when the user extends the selection, and the one where the caret is.
+// Both are the same offset if nothing is selected.
+function ksSelectionEnds(control: TextControl): [number, number] {
+  const { start, end, direction } = selectionStateOf(control);
+  return direction === "backward" ? [end, start] : [start, end];
 }
 
 function ksPushSelectionToWasm(control: TextControl) {
   try {
-    const s = selectionStateOf(control);
-    if (dom.setInputSelection(control._id, s.start | 0, s.end | 0)) {
+    const [anchor, caret] = ksSelectionEnds(control);
+    if (dom.setInputSelection(control._id, anchor, caret)) {
       markDamageNode(control._id);
-      bumpMutationSeq();
+      bumpMutationSeq("paint");
     }
   } catch {}
 }
@@ -152,7 +178,8 @@ type SelectionMember =
   | "select"
   | "setRangeText";
 type SelectionPrototype = TextControl & {
-  __ksCollapseSelectionTo?: (offset: number) => void;
+  __ksSelectionEnds?: () => [number, number];
+  __ksSelect?: (anchor: number, caret: number) => void;
 };
 function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
   defineAttribute(Cls.prototype, "selectionStart", {
@@ -215,8 +242,18 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     }
     ksSetSelectionRange(this, ksToUint32(start), ksToUint32(end), direction);
   };
-  Cls.prototype.__ksCollapseSelectionTo = function (this: TextControl, offset: number) {
-    if (supportsSelection(this)) ksCollapseSelectionTo(this, offset);
+  // PageScript selects text for the user with these two, in every control that has text. A caret
+  // has a direction then too, and `select` comes before `selectionchange`.
+  Cls.prototype.__ksSelectionEnds = function (this: TextControl) {
+    return ksSelectionEnds(this);
+  };
+  Cls.prototype.__ksSelect = function (this: TextControl, anchor: number, caret: number) {
+    if (anchor === caret) return ksCollapseSelectionTo(this, caret, "forward");
+    const [start, end] = [Math.min(anchor, caret), Math.max(anchor, caret)];
+    const direction = caret < anchor ? "backward" : "forward";
+    if (!ksStoreSelection(this, start, end, direction)) return;
+    ksFireSelect(this);
+    ksFireControlSelectionchange(this);
   };
   Cls.prototype.select = function (this: TextControl) {
     if (!supportsSelect(this)) return;

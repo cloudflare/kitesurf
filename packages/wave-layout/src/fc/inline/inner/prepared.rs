@@ -115,6 +115,9 @@ impl Store {
 pub(crate) struct PreparedInlines {
     kept: Store,
     recent: Store,
+    /// Style ids in the box tree by the address of the computed style. Only a layout pass has it:
+    /// a restyle after the pass can free a style and give its address to another one.
+    computed_styles: Option<FxHashMap<usize, StyleId>>,
 }
 
 impl std::fmt::Debug for PreparedInlines {
@@ -124,6 +127,20 @@ impl std::fmt::Debug for PreparedInlines {
 }
 
 impl PreparedInlines {
+    pub(crate) fn begin_pass(&mut self) {
+        self.computed_styles = Some(FxHashMap::default());
+    }
+
+    pub(crate) fn computed_style(&self, key: usize) -> Option<StyleId> {
+        self.computed_styles.as_ref()?.get(&key).copied()
+    }
+
+    pub(crate) fn remember_computed_style(&mut self, key: usize, id: StyleId) {
+        if let Some(styles) = &mut self.computed_styles {
+            styles.insert(key, id);
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.kept.contents.is_empty()
     }
@@ -137,7 +154,15 @@ impl PreparedInlines {
         }
     }
 
+    /// Forget the content of a box whose text changed since. Those around it have none of it, so
+    /// theirs can stay.
+    pub(crate) fn forget(&mut self, root: BoxId) {
+        self.kept.remove(root);
+        self.recent.remove(root);
+    }
+
     pub(crate) fn end_pass(&mut self) {
+        self.computed_styles = None;
         self.recent = Store::default();
     }
 

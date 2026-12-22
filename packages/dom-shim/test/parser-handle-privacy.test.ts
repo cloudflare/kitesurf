@@ -18,6 +18,9 @@ const fake = vi.hoisted(() => {
     children: number[];
   }
   class FakeHandle {
+    static parseXml() {
+      return { encoding: "UTF-8", intoHandle: () => new FakeHandle() };
+    }
     nodes: FakeNode[] = [];
     constructor(_html = "", _baseUrl = "") {
       this.nodes.push(
@@ -44,6 +47,12 @@ const fake = vi.hoisted(() => {
     }
     nodeInfo(id: number): FakeNode | null {
       return this.nodes[id] ?? null;
+    }
+    templateContents(): undefined {
+      return undefined;
+    }
+    elementName(id: number): string[] {
+      return ["", "", this.nodes[id]?.localName ?? ""];
     }
     childIds(id: number): number[] {
       return this.nodes[id]?.children ?? [];
@@ -77,6 +86,13 @@ const fake = vi.hoisted(() => {
     setAttribute(id: number, name: string, value: string): void {
       const node = this.nodes[id];
       if (node) node.attributes.push(name, value);
+    }
+    adjacentSiblingId(id: number, forward: boolean): number {
+      const siblings = this.childIds(this.parentId(id));
+      return siblings[siblings.indexOf(id) + (forward ? 1 : -1)] ?? -1;
+    }
+    insertBeforeNode(parent: number, child: number, _reference: number): void {
+      this.appendChildNode(parent, child);
     }
     appendChildNode(parent: number, child: number): void {
       const parentNode = this.nodes[parent];

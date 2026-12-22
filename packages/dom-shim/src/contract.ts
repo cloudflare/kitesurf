@@ -15,6 +15,7 @@ export type { ScrollIntoViewOptions } from "./idl/types.generated.js";
 export {
   buildDocument,
   isDomNode,
+  pageNodeId,
   listModelContextTools,
   stopModelContextToolWatch,
   callModelContextTool,
@@ -22,7 +23,8 @@ export {
   setModelContextTaskScheduler,
   setControlValueAsUser,
   decodeHtmlBytes,
-  xmlDocumentFromHandle,
+  parseFrameDocument,
+  wrapXmlDocument,
   parseUrlForNode,
   setWrapperSweepScheduler,
   setAnimationTaskScheduler,

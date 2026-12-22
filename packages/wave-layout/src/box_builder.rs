@@ -7,7 +7,7 @@
 use style::counter_style::CounterStyle;
 use std::sync::Arc;
 
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, LonghandId};
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
@@ -21,6 +21,7 @@ use wave_text::fonts::FontRegistry;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::box_tree::splice::Counters;
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
     BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER,
@@ -37,6 +38,7 @@ use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
 use style::values::specified::box_::DisplayInside;
 
+mod children;
 mod fieldset;
 mod first_letter;
 mod inline_split;
@@ -52,9 +54,10 @@ const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 const MAX_BOX_DEPTH: usize = 256;
-const MAX_FALLBACK_RULES: usize = 256;
-const MAX_RULE_MATCHES: usize = 4096;
 const PRESCAN_BUDGET: usize = 100_000;
+
+pub(crate) use children::{build_children, number_before_first, NewChildren};
+pub(crate) use ordinals::list_around;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
@@ -64,42 +67,14 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 /// Build a CSS box tree using `fonts` for form control intrinsic sizes.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
+    #[cfg(test)]
+    TREE_BUILDS.with(|count| count.set(count.get() + 1));
     let mut tree = BoxTree::new();
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
         ..BoxStyle::default()
     });
-    let style_css = collect_style_text(doc);
-    let style_css_lower = if style_css.is_empty() {
-        String::new()
-    } else {
-        style_css.to_ascii_lowercase()
-    };
-    let counter_rules = parse_counter_rules(doc, &style_css, &style_css_lower);
-    let counter_styles = AuthorCounterStyles::new(doc);
-    let mut builder = Builder {
-        doc,
-        fonts,
-        tree,
-        counter_rules,
-        counter_styles,
-        display_override_cache: FxHashMap::default(),
-        alt_text_style_cache: FxHashMap::default(),
-        alt_icon_style_cache: FxHashMap::default(),
-        anonymous_style_cache: FxHashMap::default(),
-        default_display_cache: FxHashMap::default(),
-        depth: 0,
-        child_stack: Vec::new(),
-        counters: CounterResolver::new(),
-        ordinals: ordinals::ListOrdinals::default(),
-        current_ordinal: 0,
-        quote_depth: 0,
-        prescan_budget: PRESCAN_BUDGET,
-        first_letter: first_letter::FirstLetterState::new(doc),
-        inline_split: inline_split::InlineSplitState::default(),
-        has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
-        legend: None,
-    };
+    let mut builder = Builder::new(doc, fonts, tree);
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
     builder.build_children(doc.root(), root_style, root_kind);
@@ -134,11 +109,15 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
     builder.tree
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TREE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 struct Builder<'a> {
     doc: &'a Document,
     fonts: Option<&'a FontRegistry>,
     tree: BoxTree,
-    counter_rules: Vec<CounterRule>,
     counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     alt_text_style_cache: FxHashMap<StyleId, StyleId>,
@@ -157,6 +136,12 @@ struct Builder<'a> {
     has_first_line: bool,
     /// The legend of the fieldset whose children are being built.
     legend: Option<NodeId>,
+    has_loose_items: bool,
+    has_loose_numbers: bool,
+    /// Counters that the elements so far change for those outside of the parent, which has not
+    /// ended yet.
+    changed: Counters,
+    reads_outside: bool, // Text shows a counter that starts in front of the elements built here.
 }
 
 struct ElementCounterState {
@@ -164,6 +149,37 @@ struct ElementCounterState {
     is_list_item: bool,
     is_contents: bool,
     ordinal: Option<i32>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(doc: &'a Document, fonts: Option<&'a FontRegistry>, tree: BoxTree) -> Self {
+        Self {
+            doc,
+            fonts,
+            tree,
+            counter_styles: AuthorCounterStyles::new(doc),
+            display_override_cache: FxHashMap::default(),
+            alt_text_style_cache: FxHashMap::default(),
+            alt_icon_style_cache: FxHashMap::default(),
+            anonymous_style_cache: FxHashMap::default(),
+            default_display_cache: FxHashMap::default(),
+            depth: 0,
+            child_stack: Vec::new(),
+            counters: CounterResolver::new(),
+            ordinals: ordinals::ListOrdinals::default(),
+            current_ordinal: 0,
+            quote_depth: 0,
+            prescan_budget: PRESCAN_BUDGET,
+            first_letter: first_letter::FirstLetterState::new(doc),
+            inline_split: inline_split::InlineSplitState::default(),
+            has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
+            legend: None,
+            has_loose_items: false,
+            has_loose_numbers: false,
+            changed: Counters::default(),
+            reads_outside: false,
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -223,6 +239,7 @@ impl Builder<'_> {
             NodeKind::Element => {
                 let mut state = self.element_counter_ops(node);
                 if state.is_list_item {
+                    self.has_loose_items |= self.ordinals.are_loose();
                     let step = list_item_step(&state.ops);
                     let fixed = list_item_fixed(self.doc, node, &state.ops);
                     state.ordinal = Some(self.ordinals.next_item(
@@ -253,15 +270,65 @@ impl Builder<'_> {
                     state.is_contents,
                 );
                 self.current_ordinal = state.ordinal.unwrap_or(0);
+                let first = self.child_stack.len();
+                let before = std::mem::take(&mut self.changed);
                 self.build_element(node, kind, inlinize);
                 self.counters.exit_element(node);
                 self.ordinals.exit(node);
+                self.note_counters(node, &state, first, before);
             }
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
         }
         self.depth -= 1;
+    }
+
+    /// Note what an element changed for the boxes after it, by its box. A counter that it resets is
+    /// gone when its parent ends, with all changes to it.
+    #[inline(never)]
+    fn note_counters(
+        &mut self,
+        node: NodeId,
+        state: &ElementCounterState,
+        first: usize,
+        before: Counters,
+    ) {
+        let list = self.ordinals.list().filter(|_| state.is_list_item);
+        if let Some((list, number)) = list {
+            self.tree.counters_mut().note_item(node, list, number);
+        }
+        let (own, reset) = self.counters_of(&state.ops);
+        let changed = self.changed.with(own);
+        let own_box = match self.child_stack.get(first..) {
+            Some(&[id]) => Some(id),
+            _ => None,
+        };
+        self.tree.counters_mut().note_change(own_box, changed);
+        // An element without a box is on one level with its children in the scopes of counters.
+        // So what they change can get out of it, whatever it resets.
+        let mut left = changed;
+        if state.is_list_item {
+            left = left.with(self.tree.counters_mut().of_items());
+        }
+        if !state.is_contents {
+            left = left.without(reset);
+        }
+        self.changed = before.with(left);
+    }
+
+    /// The counters in `ops`, and those of them that get a reset. Changes to the latter end with
+    /// the parent, as a reset makes a new counter.
+    fn counters_of(&mut self, ops: &[CounterOp]) -> (Counters, Counters) {
+        let (mut all, mut reset) = (Counters::default(), Counters::default());
+        for op in ops {
+            let counter = self.tree.counters_mut().of_name(op.name());
+            all = all.with(counter);
+            if matches!(op, CounterOp::Reset { .. }) {
+                reset = reset.with(counter);
+            }
+        }
+        (all, reset)
     }
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -279,7 +346,7 @@ impl Builder<'_> {
                 self.build_node(summary, style, kind, inlinize);
             } else {
                 // A details element with no summary child renders a default summary line.
-                let marker_style = self.marker_style_for_node(node, style);
+                let marker_style = self.marker_style_for(node, None, style);
                 let text = format_marker(&marker_style, 1, &mut self.counter_styles)
                     .unwrap_or_else(|| " ".to_owned());
                 let text_style = self.text_style_for(style);
@@ -467,14 +534,13 @@ impl Builder<'_> {
                 ordinal: None,
             };
         }
-        let raw = raw_element_counter_ops(doc, &self.counter_rules, node);
-        let (mut resets, increments, sets) = partition_counter_ops(raw);
-        let inline_resets_list_item = inline_counter_ops(doc, node)
-            .iter()
-            .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
-        let resets_list_item = resets
-            .iter()
-            .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
+        let (mut resets, increments, sets) = partition_counter_ops(style_counter_ops(doc, node));
+        let is_list_item_reset =
+            |op: &CounterOp| matches!(op, CounterOp::Reset { name, .. } if name == "list-item");
+        let resets_list_item = resets.iter().any(is_list_item_reset);
+        // A computed reset to 0 can come from the UA sheet, so ask the attribute who wrote it.
+        let inline_resets_list_item =
+            resets_list_item && inline_counter_ops(doc, node).iter().any(is_list_item_reset);
         let author_list_item_reset = resets.iter().any(|op| {
             matches!(op, CounterOp::Reset { name, value, reversed }
                 if name == "list-item" && (*reversed || *value != 0))
@@ -1286,8 +1352,19 @@ impl Builder<'_> {
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
         let multicol = self.tree.style_by_id(style).is_multicol();
+        self.wrap_runs(children, style, multicol)
+    }
+
+    /// Wrap the text between blocks. `has_block` tells of one that is not among the `children`, so
+    /// that a lone text gets a box of its own too.
+    fn wrap_runs(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+        mut has_block: bool,
+    ) -> Vec<BoxId> {
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        let (mut read, mut has_block) = (0usize, multicol);
+        let mut read = 0usize;
         while read < children.len() {
             let child = children[read];
             if self.box_is_oof(child) {
@@ -1398,15 +1475,22 @@ impl Builder<'_> {
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let ops = self.pseudo_counter_ops(node, pseudo);
         let ordinal = if is_list_item {
+            self.note_number();
+            self.has_loose_items |= self.ordinals.are_loose();
             let step = list_item_step(&ops);
             let fixed = list_item_set(&ops);
             self.ordinals.next_item(Some(node), step, fixed)
         } else {
             0
         };
+        let (own, reset) = self.counters_of(&ops);
+        self.changed = self.changed.with(own.without(reset));
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
-        let Some(content) = self.eval_content(&style, &quotes) else {
+        let content_tree = self
+            .counter_styles
+            .scope(node, Some(pseudo), LonghandId::Content);
+        let Some(content) = self.eval_content(&style, &quotes, content_tree) else {
             self.counters.exit_pseudo();
             return;
         };
@@ -1427,15 +1511,11 @@ impl Builder<'_> {
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if is_list_item {
-            let (marker_style, inside) = {
-                let style_data = self.tree.style_by_id(style_id);
-                (
-                    marker_style_from_box(style_data.list_style_type),
-                    style_data.list_style_inside
-                        || (style_data.is_inline_list_item()
-                            && style_data.display != DisplayMode::InlineBlock),
-                )
-            };
+            let marker_style = self.marker_style_for(node, Some(pseudo), style_id);
+            let style_data = self.tree.style_by_id(style_id);
+            let inside = style_data.list_style_inside
+                || (style_data.is_inline_list_item()
+                    && style_data.display != DisplayMode::InlineBlock);
             let symbol = symbol_list_style(&marker_style);
             let text = format_marker(&marker_style, ordinal, &mut self.counter_styles);
             if let Some(marker) = self.alloc_marker_box(
@@ -1482,22 +1562,25 @@ impl Builder<'_> {
         quotes.unwrap_or_else(|| element_quotes(self.doc, node))
     }
 
-    fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes) -> Option<String> {
+    /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
+    /// looked up from `scope`, the tree that declares the value.
+    fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
         let pieces = style.content_pieces();
         if !pieces.is_empty() {
-            return Some(self.eval_pieces(pieces, quotes));
+            return Some(self.eval_pieces(pieces, quotes, scope));
         }
         style.content_text().map(str::to_string)
     }
 
-    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes) -> String {
+    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
         let mut out = String::new();
         for piece in pieces {
+            self.note_read(piece);
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
                 ContentPiece::Counter { name, style } => {
                     let value = self.counters.value(name);
-                    out.push_str(&self.counter_styles.format(style, value));
+                    out.push_str(&self.counter_styles.format(style, scope, value));
                 }
                 ContentPiece::Counters {
                     name,
@@ -1505,7 +1588,7 @@ impl Builder<'_> {
                     style,
                 } => {
                     let styles = &mut self.counter_styles;
-                    let format = |value| styles.format(style, value);
+                    let format = |value| styles.format(style, scope, value);
                     out.push_str(&self.counters.format_counters(name, separator, format));
                 }
                 ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
@@ -1515,6 +1598,31 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// Note what a piece of text depends on. Every quote changes how deep the next one is, and
+    /// only `counters()` shows the counters around the innermost one.
+    fn note_read(&mut self, piece: &ContentPiece) {
+        let counters = self.tree.counters_mut();
+        match piece {
+            ContentPiece::String(_) => {}
+            ContentPiece::Counter { name, .. } => {
+                counters.note_read(name);
+                self.reads_outside |= !self.counters.is_own(name);
+            }
+            ContentPiece::Counters { name, .. } => {
+                counters.note_read(name);
+                self.reads_outside = true;
+            }
+            ContentPiece::OpenQuote
+            | ContentPiece::CloseQuote
+            | ContentPiece::NoOpenQuote
+            | ContentPiece::NoCloseQuote => {
+                counters.note_quotes_read();
+                self.changed = self.changed.with(Counters::QUOTES);
+                self.reads_outside = true;
+            }
+        }
     }
 
     fn push_quote(&mut self, out: &mut String, open: bool, quotes: &Quotes) {
@@ -1546,7 +1654,7 @@ impl Builder<'_> {
     }
 
     fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
-        let marker_style = self.marker_style_for_node(node, style);
+        let marker_style = self.marker_style_for(node, None, style);
         let style_data = self.tree.style_by_id(style);
         let inside = style_data.list_style_inside
             || (style_data.is_inline_list_item() && style_data.display != DisplayMode::InlineBlock);
@@ -1558,7 +1666,11 @@ impl Builder<'_> {
         let content = computed
             .as_deref()
             .zip(marker_pseudo.as_ref())
-            .and_then(|(cv, marker)| self.eval_content(marker, cv.get_quotes()));
+            .and_then(|(cv, marker)| {
+                let pseudo = Some(PseudoElement::Marker);
+                let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
+                self.eval_content(marker, cv.get_quotes(), scope)
+            });
         let (image, symbol) = match content {
             Some(_) => (None, None),
             None => (
@@ -1568,9 +1680,13 @@ impl Builder<'_> {
                 symbol_list_style(&marker_style),
             ),
         };
+        let is_number = content.is_none() && image.is_none() && symbol.is_none();
         let ordinal = self.current_ordinal;
         let styles = &mut self.counter_styles;
         let text = content.or_else(|| format_marker(&marker_style, ordinal, styles));
+        if is_number && text.as_ref().is_some_and(|text| !text.is_empty()) {
+            self.note_number();
+        }
         if let Some(marker) = self.alloc_marker_box(
             node,
             style,
@@ -1582,6 +1698,12 @@ impl Builder<'_> {
         ) {
             self.child_stack.push(marker);
         }
+    }
+
+    fn note_number(&mut self) {
+        let list = self.ordinals.list().map(|(list, _)| list);
+        self.tree.counters_mut().note_number(list);
+        self.has_loose_numbers |= self.ordinals.are_loose();
     }
 
     /// Allocate the marker box of a list item from its resolved content. `marker_pseudo` is the
@@ -1636,15 +1758,24 @@ impl Builder<'_> {
         Some(marker)
     }
 
-    fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
-        let author = &self.counter_styles;
-        let computed = self.doc.with_computed_style(node, |cv| {
-            marker_style_from_computed(&cv.get_list().list_style_type.0, author)
-        });
-        if let Some(marker) = computed {
-            return marker;
-        }
-        marker_style_from_box(self.tree.style_by_id(style).list_style_type)
+    /// The marker of a list item, which is `node` or its `pseudo`. `style` is only read when there
+    /// is no computed style, because a box style does not keep names and strings.
+    fn marker_style_for(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        style: StyleId,
+    ) -> MarkerStyle {
+        let computed = match pseudo {
+            Some(pseudo) => self.doc.probe_pseudo_style(node, pseudo),
+            None => self.doc.computed_style(node),
+        };
+        let Some(computed) = computed else {
+            return marker_style_from_box(self.tree.style_by_id(style).list_style_type);
+        };
+        let author = &mut self.counter_styles;
+        let scope = author.scope(node, pseudo, LonghandId::ListStyleType);
+        marker_style_from_computed(&computed.get_list().list_style_type.0, scope, author)
     }
 
     /// Without a `::marker` rule `base` is the item's own style, whose padding, size, alignment
@@ -2246,7 +2377,7 @@ fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut
     }
 }
 
-fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
+pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     let base = tree.style_by_id(base_id);
     if base.display == DisplayMode::Inline
         && base.position == PositionKind::Static
@@ -2340,14 +2471,14 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
 
 fn marker_style_from_computed(
     value: &CounterStyle,
-    author: &AuthorCounterStyles<'_>,
+    scope: NodeId,
+    author: &mut AuthorCounterStyles<'_>,
 ) -> MarkerStyle {
-    match value {
-        CounterStyle::None => MarkerStyle::None,
-        CounterStyle::String(text) => MarkerStyle::Text(text.to_string()),
-        CounterStyle::Name(name) if author.defines(&name.0) => MarkerStyle::Author(name.0.clone()),
-        CounterStyle::Name(name) => MarkerStyle::from_name(&name.0),
-        CounterStyle::Symbols { .. } => MarkerStyle::Unknown,
+    match (author.find(value, scope), value) {
+        (Some(style), _) => MarkerStyle::Author(style),
+        (None, CounterStyle::Name(name)) => MarkerStyle::from_name(&name.0),
+        (None, CounterStyle::String(text)) => MarkerStyle::Text(text.to_string()),
+        (None, CounterStyle::None | CounterStyle::Symbols { .. }) => MarkerStyle::None,
     }
 }
 
@@ -2383,7 +2514,7 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
         ListStyleType::Disc => CounterStyleKind::Disc,
         ListStyleType::Circle => CounterStyleKind::Circle,
         ListStyleType::Square => CounterStyleKind::Square,
-        ListStyleType::Decimal => CounterStyleKind::Decimal,
+        ListStyleType::Decimal | ListStyleType::Other => CounterStyleKind::Decimal,
         ListStyleType::DecimalLeadingZero => CounterStyleKind::DecimalLeadingZero,
         ListStyleType::LowerRoman => CounterStyleKind::LowerRoman,
         ListStyleType::UpperRoman => CounterStyleKind::UpperRoman,
@@ -2394,24 +2525,8 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
         ListStyleType::Georgian => CounterStyleKind::Georgian,
         ListStyleType::DisclosureOpen => CounterStyleKind::DisclosureOpen,
         ListStyleType::DisclosureClosed => CounterStyleKind::DisclosureClosed,
-        ListStyleType::Other => return MarkerStyle::Unknown,
     };
     MarkerStyle::BuiltIn(kind)
-}
-
-fn raw_element_counter_ops(doc: &Document, rules: &[CounterRule], node: NodeId) -> Vec<CounterOp> {
-    let mut ops = style_counter_ops(doc, node);
-    if ops.is_empty() {
-        ops = inline_counter_ops(doc, node);
-    }
-    if ops.is_empty() {
-        for rule in rules {
-            if rule.nodes.contains(&node) {
-                ops.extend(rule.ops.iter().cloned());
-            }
-        }
-    }
-    ops
 }
 
 fn partition_counter_ops(ops: Vec<CounterOp>) -> (Vec<CounterOp>, Vec<CounterOp>, Vec<CounterOp>) {
@@ -2548,60 +2663,6 @@ fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
         .unwrap_or_default()
 }
 
-struct CounterRule {
-    nodes: FxHashSet<NodeId>,
-    ops: Vec<CounterOp>,
-}
-
-fn parse_counter_rules(doc: &Document, css: &str, lower: &str) -> Vec<CounterRule> {
-    if !lower.contains("counter-reset")
-        && !lower.contains("counter-increment")
-        && !lower.contains("counter-set")
-    {
-        return Vec::new();
-    }
-    parse_css_counter_rules(doc, css)
-}
-
-fn parse_css_counter_rules(doc: &Document, css: &str) -> Vec<CounterRule> {
-    let mut rules = Vec::new();
-    let mut rest = css;
-    'outer: while let Some(open) = rest.find('{') {
-        let selector_text = rest[..open].trim();
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let body = &after[..close];
-        rest = &after[close + 1..];
-        if selector_text.starts_with('@') {
-            continue;
-        }
-        let ops = counter_declaration_ops(body);
-        if ops.is_empty() {
-            continue;
-        }
-        for selector in selector_text.split(',') {
-            if rules.len() >= MAX_FALLBACK_RULES {
-                break 'outer;
-            }
-            let selector = selector.trim();
-            if selector.contains(':') {
-                continue;
-            }
-            let base = if selector.is_empty() { "*" } else { selector };
-            let Ok(nodes) = doc.query_selector_all(doc.root(), base) else {
-                continue;
-            };
-            rules.push(CounterRule {
-                nodes: nodes.into_iter().take(MAX_RULE_MATCHES).collect(),
-                ops: ops.clone(),
-            });
-        }
-    }
-    rules
-}
-
 fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     let Some(style) = doc.attr(node, &LocalName::from("style")) else {
         return Vec::new();
@@ -2677,28 +2738,6 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
     }
 }
 
-fn collect_style_text(doc: &Document) -> String {
-    let mut out = String::new();
-    if doc.author_stylesheets().next().is_none() {
-        return out;
-    }
-    let mut stack = vec![doc.root()];
-    while let Some(node) = stack.pop() {
-        if doc
-            .element(node)
-            .is_some_and(|el| &*el.local_name == "style")
-        {
-            out.push_str(&doc.text_content(node));
-            out.push('\n');
-            continue;
-        }
-        let start = stack.len();
-        for_each_flat_child(doc, node, |child| stack.push(child));
-        stack[start..].reverse();
-    }
-    out
-}
-
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
 /// Whether any laid-out form control's intrinsic metadata disagrees with the DOM.
 pub fn form_control_metadata_changed(
@@ -2706,18 +2745,10 @@ pub fn form_control_metadata_changed(
     doc: &Document,
     fonts: Option<&FontRegistry>,
 ) -> bool {
-    let Some(root) = tree.root() else {
-        return false;
-    };
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    for &id in tree.form_controls() {
         let Some(node) = tree.get(id) else {
             continue;
         };
-        stack.extend(tree.children(id));
-        if node.kind != BoxKind::Replaced || !tree.meta_of(node).is_form_control {
-            continue;
-        }
         let Some(nid) = node.node_id else {
             continue;
         };
@@ -3153,7 +3184,7 @@ mod tests {
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
-                src: String::new(),
+                src: "".into(),
                 natural_width: 20.0,
                 natural_height: 50.0,
                 loaded: true,
@@ -3664,28 +3695,27 @@ mod tests {
     }
 
     #[test]
-    fn counter_rules_and_matches_are_bounded() {
-        let mut html = String::from("<style>");
-        for _ in 0..4_000 {
-            html.push_str("div{counter-increment:n 1}\n");
+    fn only_counter_properties_that_win_the_cascade_count() {
+        let cases = [
+            ("p{counter-increment:n}", "1"),
+            ("p{counter-increment:n} p{counter-increment:none}", "0"),
+            ("p{counter-increment:n!important}", "1"),
+            ("@media print{i{} p{counter-increment:n}}", "0"),
+            ("@media screen{i{} p{counter-increment:n}}", "1"),
+            ("@media screen{i{color:red}} p{counter-increment:n}", "1"),
+            ("@media print{i{color:red}} p{counter-increment:n}", "1"),
+            ("p{& i{counter-increment:n} color:red}", "0"),
+            ("/* p{counter-increment:n} */", "0"),
+        ];
+        for (rules, expected) in cases {
+            let doc = parse_resolved(&format!(
+                "<style>body{{counter-reset:n}} p::before{{content:counter(n)}} {rules}</style>\
+                 <p id=p>text"
+            ));
+            let tree = build_box_tree(&doc);
+            let shown = pseudo_text(&tree, &doc, "p");
+            assert_eq!(shown.as_deref(), Some(expected), "{rules}");
         }
-        html.push_str("</style>");
-        for _ in 0..5_000 {
-            html.push_str("<div></div>");
-        }
-        let doc = parse_doc(&html);
-        let css = collect_style_text(&doc);
-        let lower = css.to_ascii_lowercase();
-        let rules = parse_counter_rules(&doc, &css, &lower);
-        assert!(rules.len() <= MAX_FALLBACK_RULES, "rules={}", rules.len());
-        assert!(
-            rules
-                .iter()
-                .all(|rule| rule.nodes.len() <= MAX_RULE_MATCHES),
-            "rule match cap exceeded"
-        );
-        let tree = build_box_tree(&doc);
-        assert!(tree.len() >= 5_000, "boxes={}", tree.len());
     }
 
     #[test]

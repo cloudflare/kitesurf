@@ -4,8 +4,9 @@
 
 // Holds per-document shim state and forward declarations used to wire module dependencies.
 
-import type { DomHandle as WasmDomHandle } from "../../core/pkg/kitesurf_core";
-import type { RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { DomHandle as WasmDomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
+import type { DocumentHistory, RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import type { ShimWindow } from "./window.js";
 import type {
@@ -54,6 +55,7 @@ export interface RuleStyleDeclarationStore {
   length(): number;
   item(index: number): string;
   setCssText(cssText: string): void;
+  free(): void;
 }
 
 export type DomOperation =
@@ -116,7 +118,16 @@ export type UrlChangeKind =
   | "navigate"
   | "pushState"
   | "replaceState"
-  | "traverse";
+  | "traverse"
+  | "frameStep";
+
+// `history` is the distance of a move, or what a "navigate" does to the current entry when it
+// does not add one. A "frameStep" keeps the URL: it adds a step for a frame, or moves over one.
+export type SetCurrentUrl = (
+  newUrl: string,
+  kind: UrlChangeKind,
+  history?: number | HistoryHandling,
+) => void;
 
 export interface BuildDocumentOpts {
   pageUrl: string;
@@ -137,14 +148,16 @@ export interface BuildDocumentOpts {
   referrer?: string;
   getCurrentUrl?: () => string;
   getDocumentUrl?: () => string;
-  setCurrentUrl?: (newUrl: string, kind: UrlChangeKind, historyDelta?: number) => void;
+  setCurrentUrl?: SetCurrentUrl;
+  history?: DocumentHistory;
+  traverseHistory?: (delta: number) => void; // to an entry of another document
+  navigateFrame?: (frame: object, url: string) => void; // as a history move does
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;
   parseTypedStyleValue?: (property: string, cssText: string) => unknown;
   parseTypedNumericValue?: (cssText: string) => unknown;
   parseCounterStyleRule?: (css: string, field: string, value: string) => unknown;
-  serializeInlineStyle?: (css: string) => string;
   getInlinePropertyValue?: (cssText: string, property: string) => string;
   createRuleStyleDeclaration?: (
     context: "style" | "keyframe" | "font-face" | "page",
@@ -160,6 +173,15 @@ export interface BuildDocumentOpts {
     endId: number,
     endOffset: number,
   ) => number[] | null;
+  // Reads the page's layout, or gives null while there is none that could be read. The page first
+  // has to register its fonts and to leave print.
+  readGeometry?: <T>(read: (dom: DomHandle) => T) => T | null;
+  // Carets are a node and an offset in its text. A point is in the viewport, and so is `goal`, a
+  // place along the line or NaN.
+  getCaretFromPoint?: (x: number, y: number) => number[] | null;
+  getCaretRect?: (id: number, offset: number) => number[] | null;
+  getCaretLine?: (id: number, offset: number) => number[] | null;
+  getCaretBeside?: (id: number, offset: number, lines: number, goal: number) => number[] | null;
   getScrollInfoByAuthId?: (id: number) => AuthScrollInfoSnapshot | null;
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
@@ -219,12 +241,15 @@ export let topNavigationAllowed: boolean = true;
 
 export let getCurrentUrl: () => string = () => "";
 export let getDocumentUrl: () => string = () => "";
-export let setCurrentUrl:
-  | ((url: string, kind: UrlChangeKind, historyDelta?: number) => void)
-  | null = null;
+export let setCurrentUrl: SetCurrentUrl | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
 export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
 export let getRangeRects: BuildDocumentOpts["getRangeRects"];
+export let readGeometry: BuildDocumentOpts["readGeometry"];
+export let getCaretFromPoint: BuildDocumentOpts["getCaretFromPoint"];
+export let getCaretRect: BuildDocumentOpts["getCaretRect"];
+export let getCaretLine: BuildDocumentOpts["getCaretLine"];
+export let getCaretBeside: BuildDocumentOpts["getCaretBeside"];
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;
 export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot | null) | null =
   null;
@@ -343,10 +368,6 @@ export interface ShadowRootOptions {
 }
 export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
 
-// The `is` option a custom element was created with (document.createElement(tag, { is })).
-// attachShadow() reads it to look up a customized built-in's disabledFeatures.
-export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
-
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
@@ -374,8 +395,9 @@ export function fastpathMarkSpecial(nodeId: number): void {
   } catch {}
 }
 
-let nodeForFn: ((nodeId: number) => NodeBase | null) | null = null;
-export function setNodeFor(fn: (nodeId: number) => NodeBase | null): void {
+type NodeFor = (nodeId: number, identity?: KsNodeIdentity) => NodeBase | null;
+let nodeForFn: NodeFor | null = null;
+export function setNodeFor(fn: NodeFor): void {
   nodeForFn = fn;
 }
 export function nodeFor(nodeId: number): NodeBase | null {
@@ -459,8 +481,9 @@ interface WrapperByNodeType {
 export function mintedNode<K extends keyof WrapperByNodeType>(
   nodeId: number,
   nodeType: K,
+  identity?: KsNodeIdentity,
 ): WrapperByNodeType[K] {
-  const node = nodeForFn!(nodeId);
+  const node = nodeForFn!(nodeId, identity);
   if (!node || node.nodeType !== nodeType) {
     throw new TypeError(`dom-shim: new node ${nodeId} did not wrap as nodeType ${nodeType}`);
   }
@@ -477,11 +500,7 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
-export type NodeListSeqKey = "mutationSeq" | "childSeq";
-type MakeNodeList = <T extends NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
-) => NodeListCls<T>;
+type MakeNodeList = <T extends NodeBase>(source: number | (() => T[])) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
@@ -504,6 +523,8 @@ let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
 type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
 let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
+type MakeTreeCollection = (getList: () => Element[]) => HtmlCollectionCls;
+let makeTreeCollectionFn: MakeTreeCollection | null = null;
 type MakeDOMTokenList = (
   el: Element,
   attr: string,
@@ -526,6 +547,9 @@ export function setMakeHtmlCollection(fn: MakeHtmlCollection): void {
 export function setMakeChildrenCollection(fn: MakeChildrenCollection): void {
   makeChildrenCollectionFn = fn;
 }
+export function setMakeTreeCollection(fn: MakeTreeCollection): void {
+  makeTreeCollectionFn = fn;
+}
 export function setMakeDOMTokenList(fn: MakeDOMTokenList): void {
   makeDOMTokenListFn = fn;
 }
@@ -533,10 +557,9 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
   makeNamedNodeMapFn = fn;
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
+  source: number | (() => T[]),
 ): NodeListCls<T> {
-  return makeNodeListFn!(getList, seqKey);
+  return makeNodeListFn!(source);
 }
 export function makeHtmlCollection(
   getList: () => Element[],
@@ -558,6 +581,9 @@ export function makeHtmlCollection(
 }
 export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
   return makeChildrenCollectionFn!(parentId);
+}
+export function makeTreeCollection(getList: () => Element[]): HtmlCollectionCls {
+  return makeTreeCollectionFn!(getList);
 }
 export function makeDOMTokenList(
   el: Element,
@@ -591,6 +617,25 @@ export function runCloneSteps(...args: Parameters<CloneStep>): void {
 }
 export function runCloneStepsDeep(...args: Parameters<CloneStep>): void {
   wired(cloneStepsDeep, "runCloneStepsDeep")(...args);
+}
+type NamedAccess = (node: Element, localName: string) => object;
+let namedAccess: NamedAccess | null = null;
+export function setNamedAccess(access: NamedAccess): void {
+  namedAccess = access;
+}
+// What scripts get for a form of a parsed document: a control's name reads as a member of it, as
+// for a form of the page.
+export function withNamedAccess<T extends object>(form: T): T {
+  const node: object = form;
+  return wired(namedAccess, "withNamedAccess")(node as Element, "form") as T;
+}
+type AdoptionStep = (node: NodeBase) => void;
+let adoptionStep: AdoptionStep | null = null;
+export function setAdoptionStep(step: AdoptionStep): void {
+  adoptionStep = step;
+}
+export function runAdoptionStep(node: NodeBase): void {
+  wired(adoptionStep, "runAdoptionStep")(node);
 }
 
 type ParseFragmentInContext = (
@@ -674,6 +719,11 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getRectByAuthId = o && typeof o.getRectByAuthId === "function" ? o.getRectByAuthId : null;
   getClientRectsByAuthId = o?.getClientRectsByAuthId;
   getRangeRects = o?.getRangeRects;
+  readGeometry = o?.readGeometry;
+  getCaretFromPoint = o?.getCaretFromPoint;
+  getCaretRect = o?.getCaretRect;
+  getCaretLine = o?.getCaretLine;
+  getCaretBeside = o?.getCaretBeside;
   getScrollInfoByAuthId =
     o && typeof o.getScrollInfoByAuthId === "function" ? o.getScrollInfoByAuthId : null;
   getOffsetMetricsByAuthId =

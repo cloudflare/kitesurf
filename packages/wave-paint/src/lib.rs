@@ -13,8 +13,10 @@ pub mod effects_replaced;
 pub mod fieldset;
 pub mod ksc0_sink;
 mod reference_filter;
+mod selected_text;
 pub mod stacking;
 pub mod style_extract;
+mod text_field;
 
 use std::hash::{Hash, Hasher};
 
@@ -280,11 +282,6 @@ pub trait PaintResourceProvider {
         false
     }
 
-    /// Measure the horizontal advance of `text` in `node`'s computed font, if known.
-    fn measure_form_text(&self, _node: NodeId, _text: &str, _font_size_px: f32) -> Option<f32> {
-        None
-    }
-
     /// Rounded ascent and descent of a run's font, as layout uses them.
     fn rounded_font_metrics(&self, _font_id: u32, _font_size_px: f32) -> Option<(f32, f32)> {
         None
@@ -451,6 +448,13 @@ pub trait PaintSink {
     fn draw_image_node(&mut self, _node: NodeId, _rect: PhysicalRect, _src: &str) -> bool {
         false
     }
+    /// Whether the sink writes the text of runs, as a PDF does. Finding it means collapsing the
+    /// white space of a whole node, which no picture needs.
+    fn wants_text_run_hint(&self) -> bool {
+        false
+    }
+    /// The text that the source offsets of the next run count in.
+    /// It is the text of a node with its white space collapsed.
     fn begin_text_run_hint(&mut self, _text: &str) {}
     fn end_text_run_hint(&mut self) {}
     /// How far the baseline of a control's label sits below the middle of its line, when the font
@@ -613,6 +617,7 @@ impl DisplayListBuilder {
             canvas_painted = true;
         }
         self.glyph_scratch.clear();
+        let selection = selected_text::SelectedTexts::of(doc);
         let mut layer_budget = self.max_layers as usize;
         let mut frames: Vec<ActiveFrame> = Vec::new();
         let mut suppressed_depth: u32 = 0;
@@ -645,9 +650,14 @@ impl DisplayListBuilder {
                 continue;
             };
             let pseudo = styles.pseudo(fragments, frag);
+            let element_style = if pseudo.is_none() {
+                frag.node_id.and_then(|nid| doc.computed_style(nid))
+            } else {
+                None
+            };
             let style = match &pseudo {
-                Some(pseudo) => Some(pseudo.style.clone()),
-                None => frag.node_id.and_then(|nid| doc.computed_style(nid)),
+                Some(pseudo) => Some(&*pseudo.style),
+                None => element_style.as_deref(),
             };
             let bounds = PhysicalRect {
                 x: entry.abs_origin.x,
@@ -681,10 +691,11 @@ impl DisplayListBuilder {
                 bounds,
                 clip,
                 scroll,
-                style.as_deref(),
+                style,
                 pseudo.as_ref().map(|pseudo| pseudo.origin),
                 propagated_node,
                 resources,
+                selection.as_ref(),
                 &mut layer_budget,
                 &mut self.glyph_scratch,
                 &mut work_budget,
@@ -819,7 +830,13 @@ fn begin_effect_scope<S: PaintSink>(
     };
     let doc = styles.doc;
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
+    let has_transform = border_rect_override.is_none()
+        && !foreign_anchor
+        && fragments.transform(fragment_id).is_some();
     let push = |cv: &style::properties::ComputedValues| {
+        if !style_has_effects(cv, has_transform) {
+            return Some(effects_replaced::ActiveEffectGuard::default());
+        }
         let mut spec = match border_rect_override {
             Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, doc, rect),
             None => style_extract::extract_effect_spec(
@@ -856,6 +873,27 @@ fn begin_effect_scope<S: PaintSink>(
         None => styles.with_style(fragments, frag, push),
     };
     pushed.unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
+}
+
+fn style_has_effects(cv: &style::properties::ComputedValues, has_transform: bool) -> bool {
+    use style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::{Blend, Isolation};
+    use style::values::specified::box_::WillChangeBits;
+    if has_transform {
+        return true;
+    }
+    let effects = cv.get_effects();
+    effects.opacity < 1.0
+        || effects.mix_blend_mode != Blend::Normal
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || !matches!(cv.get_svg().clip_path, ClipPath::None)
+        || matches!(cv.get_box().isolation, Isolation::Isolate)
+        || cv
+            .get_box()
+            .will_change
+            .bits
+            .intersects(WillChangeBits::BACKDROP_ROOT)
 }
 
 /// The mask of a pseudo-element's own box. The sink finds an element's mask by its node, which
@@ -1138,6 +1176,7 @@ fn paint_fragment_entry<S: PaintSink>(
     pseudo_origin: Option<NodeId>,
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
+    selection: Option<&selected_text::SelectedTexts>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
     work_budget: &mut Option<u64>,
@@ -1165,6 +1204,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 provider: resources,
                 fragment_hidden: hidden,
                 inline_piece_totals: backgrounds_text::InlinePieceTotals::default(),
+                selection,
             };
             backgrounds_text::paint_line_boxes_with_context(
                 sink,
@@ -1180,12 +1220,22 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let grid_child_id = if matches!(
-        entry.phase,
-        stacking::PaintPhase::BackgroundAndBorders
-            | stacking::PaintPhase::Floats
-            | stacking::PaintPhase::Positioned
-    ) {
+    let needs_same_box_child = matches!(frag.payload(), FragmentPayload::Sticky(_))
+        || (frag.is_table_part()
+            && style.is_none_or(|cv| {
+                matches!(
+                    *cv.get_box().get_display(),
+                    style::values::computed::Display::Table
+                        | style::values::computed::Display::InlineTable
+                )
+            }));
+    let grid_child_id = if needs_same_box_child
+        && matches!(
+            entry.phase,
+            stacking::PaintPhase::BackgroundAndBorders
+                | stacking::PaintPhase::Floats
+                | stacking::PaintPhase::Positioned
+        ) {
         fragments.children(entry.fragment_id).find(|&id| {
             fragments
                 .get(id)
@@ -1561,6 +1611,23 @@ fn paint_fragment_entry<S: PaintSink>(
             work_budget,
         );
     }
+    let text = fragments.field_text(entry.fragment_id);
+    if let Some((node, text)) = frag.node_id.zip(text) {
+        let field = text_field::TextField {
+            doc,
+            node,
+            style,
+            text,
+            fragments,
+            fragment: frag,
+            abs_origin: entry.abs_origin,
+            scroll: scroll.get(entry.fragment_id),
+            bounds,
+            provider: resources,
+        };
+        field.paint(sink);
+        return;
+    }
     paint_replaced_content(
         sink,
         doc,
@@ -1892,7 +1959,6 @@ fn paint_replaced_content<S: PaintSink>(
             style,
             replaced,
             resource.as_ref(),
-            resources,
             fit,
             object_position,
         );
@@ -1964,7 +2030,6 @@ fn paint_replaced_fallback<S: PaintSink>(
     style: Option<&style::properties::ComputedValues>,
     replaced: Option<&ReplacedData>,
     resource: Option<&ReplacedResource>,
-    resources: Option<&dyn PaintResourceProvider>,
     fit: effects_replaced::ObjectFit,
     object_position: [style::values::computed::LengthPercentage; 2],
 ) {
@@ -2022,9 +2087,7 @@ fn paint_replaced_fallback<S: PaintSink>(
             default_state = doc.default_form_control_state(node).filter(|state| {
                 matches!(
                     state,
-                    FormControlState::TextInput { .. }
-                        | FormControlState::TextArea { .. }
-                        | FormControlState::Range { .. }
+                    FormControlState::Range { .. }
                         | FormControlState::Select { .. }
                         | FormControlState::Checkbox { .. }
                         | FormControlState::Radio { .. }
@@ -2036,32 +2099,8 @@ fn paint_replaced_fallback<S: PaintSink>(
     };
     if let Some(state) = form_state {
         let accent = style.map_or(Rgba8::new(0, 95, 204, 255), style_extract::accent_color);
-        let text_color = control_text_color(style);
-        let caret_color = style.map_or(text_color, style_extract::caret_color);
-        let (font_size, line_height) =
-            style.map_or((16.0, 19.2), style_extract::form_control_metrics);
-        let bidi = style.map_or(
-            backgrounds_text::TextControlBidi::Ltr,
-            style_extract::text_control_bidi,
-        );
-        let placeholder = match state {
-            FormControlState::TextInput { .. } | FormControlState::TextArea { .. } => {
-                placeholder_color(doc, node)
-            }
-            _ => backgrounds_text::PLACEHOLDER_COLOR,
-        };
-        let has_author_box = style.is_some_and(|cv| {
-            let borders = style_extract::computed_border_widths(cv);
-            style_extract::has_background(cv)
-                || borders.top > 0.0
-                || borders.right > 0.0
-                || borders.bottom > 0.0
-                || borders.left > 0.0
-        });
-        let appearance = style.map_or(style::values::computed::Appearance::None, |cv| {
-            cv.get_box().appearance
-        });
-        let appearance_none = appearance == style::values::computed::Appearance::None;
+        let (font_size, _) = style.map_or((16.0, 19.2), style_extract::form_control_metrics);
+        let appearance_none = appearance(style) == style::values::computed::Appearance::None;
         // Without its native look a checkbox or radio button is an ordinary box with no mark.
         if appearance_none
             && matches!(
@@ -2071,38 +2110,40 @@ fn paint_replaced_fallback<S: PaintSink>(
         {
             return;
         }
-        let draw_box = !has_author_box
-            && !matches!(
-                appearance,
-                style::values::computed::Appearance::None
-                    | style::values::computed::Appearance::BaseSelect
-            );
-        let is_text_field = matches!(
-            state,
-            FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
-        );
-        let control_rect = if is_text_field && !draw_box {
-            content_box
-        } else {
-            bounds
-        };
         let ctx = FormControlContext {
-            node,
             accent,
-            text_color,
-            caret_color,
-            placeholder_color: placeholder,
-            focused: doc.get_focussed_node_id() == Some(node),
+            text_color: control_text_color(style),
             font_size,
-            line_height,
-            bidi,
-            draw_box,
+            draw_box: draws_native_box(style),
             appearance_none,
-            resources,
         };
-        let spec = form_control_spec(state, &ctx);
-        backgrounds_text::paint_form_control(sink, Some(node), control_rect, &spec);
+        if let Some(spec) = form_control_spec(state, &ctx) {
+            backgrounds_text::paint_form_control(sink, Some(node), bounds, &spec);
+        }
     }
+}
+
+fn appearance(
+    style: Option<&style::properties::ComputedValues>,
+) -> style::values::computed::Appearance {
+    style.map_or(style::values::computed::Appearance::None, |cv| {
+        cv.get_box().appearance
+    })
+}
+
+/// Whether a control shows the box of its native look, which a page replaces with any background
+/// or border of its own.
+fn draws_native_box(style: Option<&style::properties::ComputedValues>) -> bool {
+    use style::values::computed::Appearance;
+    let has_author_box = style.is_some_and(|cv| {
+        let borders = style_extract::computed_border_widths(cv);
+        style_extract::has_background(cv)
+            || borders.top > 0.0
+            || borders.right > 0.0
+            || borders.bottom > 0.0
+            || borders.left > 0.0
+    });
+    !has_author_box && !matches!(appearance(style), Appearance::None | Appearance::BaseSelect)
 }
 
 fn control_text_color(style: Option<&style::properties::ComputedValues>) -> Rgba8 {
@@ -2155,168 +2196,23 @@ fn paint_svg_resource<S: PaintSink>(
     sink.end_part();
 }
 
-struct FormControlContext<'a> {
-    node: NodeId,
+struct FormControlContext {
     accent: Rgba8,
     text_color: Rgba8,
-    caret_color: Rgba8,
-    placeholder_color: Rgba8,
-    focused: bool,
     font_size: f32,
-    line_height: f32,
-    bidi: backgrounds_text::TextControlBidi,
     draw_box: bool,
     appearance_none: bool,
-    resources: Option<&'a dyn PaintResourceProvider>,
 }
 
-fn byte_to_char_offset(value: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(value.len());
-    value
-        .char_indices()
-        .take_while(|&(index, _)| index < clamped)
-        .count()
-}
-
-fn selection_char_range(value: &str, selection: (usize, usize)) -> Option<(usize, usize)> {
-    let a = byte_to_char_offset(value, selection.0);
-    let b = byte_to_char_offset(value, selection.1);
-    let (start, end) = if a <= b { (a, b) } else { (b, a) };
-    (start < end).then_some((start, end))
-}
-
-fn caret_paint(
-    value: &str,
-    selection: (usize, usize),
-    color: Rgba8,
-    focused: bool,
-) -> Option<backgrounds_text::CaretPaint> {
-    if !focused || selection.0 != selection.1 {
-        return None;
-    }
-    let offset = byte_to_char_offset(value, selection.1);
-    Some(backgrounds_text::CaretPaint { offset, color })
-}
-
-fn char_prefix(text: &str, char_count: usize) -> &str {
-    match text.char_indices().nth(char_count) {
-        Some((byte_idx, _)) => &text[..byte_idx],
-        None => text,
-    }
-}
-
-fn caret_line_prefix(text: &str, char_offset: usize, multiline: bool) -> &str {
-    if !multiline {
-        return char_prefix(text, char_offset);
-    }
-    let mut seen = 0usize;
-    for raw_line in text.split('\n') {
-        let len = raw_line.chars().count();
-        if char_offset <= seen + len {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            return char_prefix(line, char_offset - seen);
-        }
-        seen += len + 1;
-    }
-    ""
-}
-
-fn measure_caret_x(
-    ctx: &FormControlContext<'_>,
-    text: &str,
-    multiline: bool,
-    caret: Option<backgrounds_text::CaretPaint>,
-) -> Option<f32> {
-    let provider = ctx.resources?;
-    let caret = caret?;
-    let prefix = caret_line_prefix(text, caret.offset, multiline);
-    provider.measure_form_text(ctx.node, prefix, ctx.font_size)
-}
-
-fn measure_selection_x(
-    ctx: &FormControlContext<'_>,
-    text: &str,
-    multiline: bool,
-    selection: Option<(usize, usize)>,
-) -> Option<(f32, f32)> {
-    if multiline && text.contains('\n') {
-        return None;
-    }
-    let provider = ctx.resources?;
-    let (start, end) = selection?;
-    let x0 = provider.measure_form_text(ctx.node, char_prefix(text, start), ctx.font_size)?;
-    let x1 = provider.measure_form_text(ctx.node, char_prefix(text, end), ctx.font_size)?;
-    Some((x0, x1))
-}
-
+/// What to paint for a control, or `None` for a text field. Those need the lines of their text,
+/// which are in their fragment.
 fn form_control_spec(
     state: &FormControlState,
-    ctx: &FormControlContext<'_>,
-) -> backgrounds_text::FormControlPaintSpec {
+    ctx: &FormControlContext,
+) -> Option<backgrounds_text::FormControlPaintSpec> {
     use backgrounds_text::FormControlPaintSpec as Spec;
-    match state {
-        FormControlState::TextInput {
-            value,
-            placeholder,
-            is_password,
-            selection,
-            ..
-        } => {
-            let text = if *is_password {
-                "*".repeat(value.chars().count())
-            } else {
-                value.clone()
-            };
-            let caret = caret_paint(value, *selection, ctx.caret_color, ctx.focused);
-            let sel = selection_char_range(value, *selection);
-            let caret_x = measure_caret_x(ctx, &text, false, caret);
-            let selection_x = measure_selection_x(ctx, &text, false, sel);
-            Spec::TextField {
-                is_placeholder: value.is_empty(),
-                text,
-                placeholder: placeholder.clone(),
-                accent: ctx.accent,
-                text_color: ctx.text_color,
-                placeholder_color: ctx.placeholder_color,
-                caret,
-                selection: sel,
-                font_size: ctx.font_size,
-                line_height: ctx.line_height,
-                multiline: false,
-                bidi: ctx.bidi,
-                draw_box: ctx.draw_box,
-                caret_x,
-                selection_x,
-            }
-        }
-        FormControlState::TextArea {
-            value,
-            placeholder,
-            selection,
-            ..
-        } => {
-            let caret = caret_paint(value, *selection, ctx.caret_color, ctx.focused);
-            let sel = selection_char_range(value, *selection);
-            let caret_x = measure_caret_x(ctx, value, true, caret);
-            let selection_x = measure_selection_x(ctx, value, true, sel);
-            Spec::TextField {
-                is_placeholder: value.is_empty(),
-                text: value.clone(),
-                placeholder: placeholder.clone(),
-                accent: ctx.accent,
-                text_color: ctx.text_color,
-                placeholder_color: ctx.placeholder_color,
-                caret,
-                selection: sel,
-                font_size: ctx.font_size,
-                line_height: ctx.line_height,
-                multiline: true,
-                bidi: ctx.bidi,
-                draw_box: ctx.draw_box,
-                caret_x,
-                selection_x,
-            }
-        }
+    let spec = match state {
+        FormControlState::TextInput { .. } | FormControlState::TextArea { .. } => return None,
         FormControlState::Checkbox { checked, .. } => Spec::Checkbox {
             checked: *checked,
             accent: ctx.accent,
@@ -2353,7 +2249,8 @@ fn form_control_spec(
             draw_box: ctx.draw_box,
             appearance_none: false,
         },
-    }
+    };
+    Some(spec)
 }
 
 #[cfg(test)]
@@ -4177,6 +4074,15 @@ mod tests {
              <td class='v'>&nbsp;</td>\
              </tr></table></body></html>",
             viewport(),
+        );
+        let indented = paint_html(
+            "<!doctype html><style>table{border-collapse:separate;empty-cells:hide}\
+             td{background:rgb(0,128,0)}</style><table><tr><td>\n        x</td></tr></table>",
+            viewport(),
+        );
+        assert!(
+            indented.fills.iter().any(|(_, c)| *c == green),
+            "a cell with indented text is not empty"
         );
         assert!(
             !sink.fills.iter().any(|(_, c)| *c == red),

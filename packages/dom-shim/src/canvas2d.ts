@@ -4,11 +4,12 @@
 
 // Queues Canvas 2D operations in JavaScript and flushes them to wasm-backed canvas surfaces.
 
+import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import type * as Idl from "./idl/types.generated.js";
 import { SVG_NS } from "./constants.js";
 import { ksGlobal, ksGlobalByKey, dom, getDocumentUrl } from "./state.js";
 import { getInternalState } from "./internal-state.js";
-import { canvas2dCache, postMutationHooks } from "./registries.js";
+import { canvas2dCache, parsedHandle, postMutationHooks } from "./registries.js";
 import { DOMRectReadOnly } from "./element/rect.js";
 import { markBrandWrapped } from "./webidl.js";
 import { ksInternals } from "./internals.js";
@@ -1954,6 +1955,31 @@ function buildContextImpl(canvas: CanvasHost) {
     }
   }
 
+  // The handle of a node that a parsed document owns, whose id is another node's in the page.
+  // Such a document loads no image, so its images and canvases are sources that draw nothing.
+  function foreignHandle(source: object): DomHandle | null {
+    const handle = parsedHandle(source);
+    return handle === undefined || handle === dom ? null : handle;
+  }
+  function isForeignSource(handle: DomHandle, id: number): boolean {
+    try {
+      const info = handle.nodeInfo(id);
+      const name = info ? stringToLowerCase(info.localName) : "";
+      if (name === "image") return info?.namespaceURI === SVG_NS;
+      return name === "img" || name === "canvas" || name === "video";
+    } catch {
+      return false;
+    }
+  }
+  // Unlike an image that did not load, a canvas always makes a pattern. One of a parsed document is
+  // blank, and a blank canvas of the page can stand in for it.
+  function patternSource(image: object): object {
+    const id = Reflect.get(image, "_id");
+    const handle = typeof id === "number" ? foreignHandle(image) : null;
+    if (!handle || handle.nodeInfo(id)?.localName !== "canvas") return image;
+    return makeTempCanvas(1, 1)?.canvas ?? image;
+  }
+
   // allowSvgImage stays off for drawImage: the renderer resolves only <img>
   // pixels, so createPattern is the caller that must accept an SVG <image>
   // instead of rejecting it as a non-source.
@@ -1962,7 +1988,7 @@ function buildContextImpl(canvas: CanvasHost) {
     if (!img || typeof img !== "object") return null;
     // Resolve source type and URL from wasm instead of trusting page-writable wrapper attributes.
     const id = Reflect.get(img, "_id");
-    if (typeof id !== "number" || id < 0) return null;
+    if (typeof id !== "number" || id < 0 || foreignHandle(img)) return null;
     let info: { kind: string; src: string } | null;
     try {
       info = dom.canvasSourceInfo(id);
@@ -1982,7 +2008,9 @@ function buildContextImpl(canvas: CanvasHost) {
   function isPixelLessSourceValue(img: unknown): boolean {
     if (!img || typeof img !== "object") return false;
     const id = Reflect.get(img, "_id");
-    return typeof id === "number" && id >= 0 && isPixelLessSource(id);
+    if (typeof id !== "number" || id < 0) return false;
+    const handle = foreignHandle(img);
+    return handle ? isForeignSource(handle, id) : isPixelLessSource(id);
   }
 
   // Draw queued operations from a canvas source before the renderer snapshots
@@ -2924,7 +2952,7 @@ function buildContextImpl(canvas: CanvasHost) {
       if (!allFinite(v)) throw new TypeError("gradient coordinates must be finite");
       return new CanvasGradientShim(CANVAS_STYLE_TOKEN, { k: "conic", v, stops: [] });
     },
-    createPattern(image: unknown, repetition?: string) {
+    createPattern(source: unknown, repetition?: string) {
       // [LegacyNullToEmptyString]: null becomes "", but undefined stays
       // "undefined" and is not a valid repetition keyword.
       let rep: string;
@@ -2936,12 +2964,13 @@ function buildContextImpl(canvas: CanvasHost) {
         throw domExc("invalid repetition", "SyntaxError");
       }
       if (
-        image === null ||
-        image === undefined ||
-        (typeof image !== "object" && typeof image !== "function")
+        source === null ||
+        source === undefined ||
+        (typeof source !== "object" && typeof source !== "function")
       ) {
         throw new TypeError("createPattern: image is not a CanvasImageSource");
       }
+      const image = patternSource(source);
       const src = imageSource(image, true);
       // A video with no frame is a valid source that simply makes no pattern.
       if (!src) {

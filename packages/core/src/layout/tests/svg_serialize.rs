@@ -150,13 +150,24 @@ fn identity_transform_is_not_stamped() {
 }
 
 #[test]
-fn a_resolve_reads_the_document_once_to_pick_ids_for_every_svg() {
+fn a_resolve_reads_the_document_at_most_once_to_pick_ids_for_every_svg() {
     use crate::svg_snapshot::PREFIX_CHOICES;
-    let icon = r#"<svg width="10" height="10"><rect width="5" height="5"/></svg>"#;
-    let dom = DomHandle::new(&icon.repeat(12), "https://test.example/");
-    dom.resolve_layout();
-    let before = PREFIX_CHOICES.get();
-    let _ = dom.doc_for_test().borrow_mut().resolve_style(0.0);
-    assert_eq!(PREFIX_CHOICES.get() - before, 1);
-    assert_eq!(dom.doc_for_test().borrow().svg_snapshots.len(), 12);
+    let choices = |id: &str, width: u32| {
+        let icon =
+            format!(r#"<svg width="10" height="10"><rect {id} width="5" height="5"/></svg>"#);
+        let dom = DomHandle::new(&icon.repeat(12), "https://test.example/");
+        dom.set_viewport(400, 300);
+        dom.resolve_layout();
+        // Lengths in attributes can follow the viewport, so another width renews the snapshots
+        // of all of them, while the same one renews none.
+        dom.set_viewport(width, 300);
+        let before = PREFIX_CHOICES.get();
+        let _ = dom.doc_for_test().borrow_mut().resolve_style(0.0);
+        assert_eq!(dom.doc_for_test().borrow().svgs.counts().0, 12);
+        PREFIX_CHOICES.get() - before
+    };
+    assert_eq!(choices("", 500), 0, "no author id is in the way");
+    let reserved = r#"id="__ks_n_1""#;
+    assert_eq!(choices(reserved, 500), 1, "one choice serves all");
+    assert_eq!(choices(reserved, 400), 0, "nothing changed");
 }

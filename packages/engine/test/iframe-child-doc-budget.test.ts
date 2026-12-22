@@ -72,6 +72,7 @@ async function navigate(mode: "fanout" | "large", url: string): Promise<void> {
   });
   const ctx = stub<DispatchCtx>({ browser, env: {}, client: testClient() });
   const target = createPageTarget(ctx, "about:blank");
+  target.sessions.add("S1");
   const nav = { id: 1, method: "Page.navigate", params: { url }, sessionId: "S1" } as never;
   await handlePage(ctx, nav).catch(() => {});
   const pending = [...target.frames.values()].map((f) => f.pendingLoad).filter((p) => p != null);

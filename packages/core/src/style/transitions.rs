@@ -13,6 +13,8 @@ use stylo_atoms::Atom;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
 
+use crate::wave_doc::count_visits;
+
 pub(crate) type TransitionKey = (usize, OwnedPropertyDeclarationId);
 
 pub(crate) type TransitionStates = HashMap<TransitionKey, Tracked>;
@@ -122,10 +124,12 @@ fn live_animations(
     let mut known_ranks: HashMap<usize, usize> = HashMap::new();
     let mut ranks = HashMap::new();
     if need_ranks {
+        // The sets also hold transitions. Those have no rank, so counting them would walk the tree
+        // on every frame while two links fade.
         let mut needed: HashSet<usize> = sets
-            .keys()
-            .filter(|key| key.pseudo_element.is_none())
-            .map(|key| key.node.id())
+            .iter()
+            .filter(|(key, set)| key.pseudo_element.is_none() && !set.animations.is_empty())
+            .map(|(key, _)| key.node.id())
             .collect();
         needed.extend(prev.keys().map(|key| key.0));
         if needed.len() > 1 {
@@ -218,6 +222,7 @@ fn tree_ranks(doc: &Document, needed: &HashSet<usize>) -> HashMap<usize, usize> 
     let mut found = 0usize;
     let mut stack: Vec<NodeId> = vec![doc.root()];
     while let Some(id) = stack.pop() {
+        count_visits(1);
         let opaque = id.raw() as usize;
         if needed.contains(&opaque) {
             ranks.insert(opaque, counter);

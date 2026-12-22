@@ -4,6 +4,7 @@
 
 // Implements page IntersectionObserver callbacks from layout geometry and task scheduling.
 
+import { pageNodeId } from "./dom-shim.js";
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
@@ -17,6 +18,15 @@ const FRAME_MS = 16;
 
 const MAX_FORCED_BACKOFF_MS = 250;
 
+// What `intersectionGeometries` returns for each target: whether there is a root, the rects of the
+// root, the target and what of it shows, whether it intersects, and how much of it.
+const NUMBERS_PER_TARGET = 15;
+const ROOT_RECT_AT = 1;
+const TARGET_RECT_AT = 5;
+const SHOWN_RECT_AT = 9;
+const IS_INTERSECTING_AT = 13;
+const RATIO_AT = 14;
+
 type Margin = { value: number; percent: boolean };
 
 type EntryData = {
@@ -28,15 +38,6 @@ type EntryData = {
   isIntersecting: boolean;
   isVisible: boolean;
   intersectionRatio: number;
-};
-
-type IntersectionGeometry = {
-  target: Rect;
-  rootBounds: Rect | null;
-  intersectionRect: Rect;
-  isIntersecting: boolean;
-  intersectionRatio: number;
-  isVisible?: boolean;
 };
 
 type ObserverRecord = EntryData | null | undefined;
@@ -54,8 +55,6 @@ type ObserverInstance = {
   _delay: number;
   _trackVisibility: boolean;
   _createdWhileDisabled: boolean;
-  _check: (target: any, resolve: boolean) => void;
-  _checkAll: (resolve: boolean) => void;
   takeRecords: () => any[];
 };
 
@@ -63,6 +62,9 @@ const active = new Set<ObserverInstance>();
 let timer: unknown = null;
 let installedWindow: any = null;
 let gate: string | null = null;
+// What all targets were last measured with, or null if some of them still have to be. Most changes
+// of a page only recolor something, and then every target is where it was.
+let measuredView: string | null = null;
 let scrollTask: true | null = null;
 let setTask: ((callback: () => void, ms?: number) => unknown) | null = null;
 let clearTask: ((id: unknown) => void) | null = null;
@@ -313,15 +315,27 @@ function assertObserver(value: unknown): asserts value is ObserverInstance {
   }
 }
 
-function gateValue(win: any): string {
-  const internal = getInternalState();
+function viewValue(win: any): string {
   return [
-    internal.mutationSeq | 0,
     Number(win?.scrollX) || 0,
     Number(win?.scrollY) || 0,
     Number(win?.innerWidth) || 0,
     Number(win?.innerHeight) || 0,
   ].join("/");
+}
+
+function gateValue(win: any): string {
+  return `${getInternalState().mutationSeq | 0}/${viewValue(win)}`;
+}
+
+// Whether a target can be elsewhere than when all were last measured. This expects a clean layout.
+// A null gate asks for a check in any case.
+function isViewChanged(dom: { geometryEpoch?: () => number } | null): boolean {
+  const epoch = dom?.geometryEpoch?.();
+  const view = epoch === undefined ? null : `${epoch}/${viewValue(installedWindow)}`;
+  const isChanged = gate === null || view === null || view !== measuredView;
+  measuredView = view;
+  return isChanged;
 }
 
 function queueTask(callback: () => void): void {
@@ -371,61 +385,127 @@ function rootBounds(observer: ObserverInstance, win: any): Rect | null {
   return observer._root && observer._root.nodeType === 1 ? rect(observer._root) : viewport(win);
 }
 
-function entryFor(
-  observer: ObserverInstance,
-  target: any,
-  win: any,
-  resolve: boolean,
-): EntryData | null {
-  const fallback = (): EntryData | null =>
-    resolve
-      ? {
-          time: Number(ksGlobal.performance?.now?.()) || Date.now(),
-          target,
-          rootBounds: rootBounds(observer, win),
-          boundingClientRect: zeroRect(),
-          intersectionRect: zeroRect(),
-          isIntersecting: false,
-          isVisible: false,
-          intersectionRatio: 0,
-        }
-      : null;
-  const nodeId = target?._id;
-  if (typeof nodeId !== "number") return fallback();
+function emptyEntry(observer: ObserverInstance, target: any): EntryData {
+  return {
+    time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+    target,
+    rootBounds: rootBounds(observer, installedWindow),
+    boundingClientRect: zeroRect(),
+    intersectionRect: zeroRect(),
+    isIntersecting: false,
+    isVisible: false,
+    intersectionRatio: 0,
+  };
+}
 
-  const pairs = (margins: Margin[]) =>
-    new Float32Array(margins.flatMap(({ value, percent }) => [value, percent ? 1 : 0]));
+function rectAt(numbers: Float64Array, at: number): Rect {
+  const [x, y, width, height] = numbers.subarray(at, at + 4);
+  return { x, y, top: y, left: x, right: x + width, bottom: y + height, width, height };
+}
+
+function entryAt(numbers: Float64Array, observer: ObserverInstance, target: any): EntryData {
+  const intersectionRatio = numbers[RATIO_AT];
+  return {
+    time: Number(ksGlobal.performance?.now?.()) || Date.now(),
+    target,
+    rootBounds: numbers[0] === 1 ? rectAt(numbers, ROOT_RECT_AT) : null,
+    boundingClientRect: rectAt(numbers, TARGET_RECT_AT),
+    intersectionRect: rectAt(numbers, SHOWN_RECT_AT),
+    isIntersecting:
+      numbers[IS_INTERSECTING_AT] === 1 && intersectionRatio >= (observer._thresholds[0] ?? 0),
+    isVisible: false,
+    intersectionRatio,
+  };
+}
+
+interface Measurement {
+  observers: number[];
+  margins: number[];
+  ids: number[];
+  targets: [ObserverInstance, any][];
+}
+
+function measure(measurement: Measurement, resolve: boolean): Float64Array | null {
   const paint = resolve ? ensurePaintDom() : state.dom;
-  if (!paint || typeof paint.intersectionGeometry !== "function") return fallback();
+  if (!paint || typeof paint.intersectionGeometries !== "function") return null;
   try {
-    const geometry: IntersectionGeometry = JSON.parse(
-      paint.intersectionGeometry(
-        nodeId,
-        observer._rootId,
-        pairs(observer._margins),
-        pairs(observer._scrollMargins),
-        state.scrollX,
-        state.scrollY,
-        resolve,
-      ),
+    if (resolve) paint.resolveLayout();
+    const numbers = paint.intersectionGeometries(
+      new Int32Array(measurement.observers),
+      new Float32Array(measurement.margins),
+      new Uint32Array(measurement.ids),
+      state.scrollX,
+      state.scrollY,
     );
-    if (!geometry?.target || !geometry.intersectionRect) return fallback();
-    const intersectionRatio = Number(geometry.intersectionRatio) || 0;
-    return {
-      time: Number(ksGlobal.performance?.now?.()) || Date.now(),
-      target,
-      rootBounds: geometry.rootBounds,
-      boundingClientRect: geometry.target,
-      intersectionRect: geometry.intersectionRect,
-      isIntersecting:
-        Boolean(geometry.isIntersecting) && intersectionRatio >= (observer._thresholds[0] ?? 0),
-      isVisible: Boolean(geometry.isVisible),
-      intersectionRatio,
-    };
+    return numbers?.length === measurement.ids.length * NUMBERS_PER_TARGET ? numbers : null;
   } catch {
     invalidatePaintDom();
-    return fallback();
+    return null;
   }
+}
+
+// Check the targets of all observers with one read of the layout, as a page can watch hundreds of
+// images. Without `resolve` a target that cannot be measured keeps what it had.
+function checkTargets(watched: Iterable<[ObserverInstance, any[]]>, resolve: boolean): void {
+  const measurement: Measurement = { observers: [], margins: [], ids: [], targets: [] };
+  for (const [observer, targets] of watched) {
+    const first = measurement.ids.length;
+    for (const target of targets) {
+      const id = pageNodeId(target);
+      if (observer._root == null && target.ownerDocument?.defaultView == null) {
+        observer._targets.set(target, null);
+      } else if (id >= 0) {
+        measurement.ids.push(id);
+        measurement.targets.push([observer, target]);
+      } else if (resolve) {
+        noteEntry(observer, target, emptyEntry(observer, target));
+      }
+    }
+    const count = measurement.ids.length - first;
+    if (count === 0) continue;
+    measurement.observers.push(observer._rootId, count);
+    for (const { value, percent } of [...observer._margins, ...observer._scrollMargins]) {
+      measurement.margins.push(value, percent ? 1 : 0);
+    }
+  }
+  if (measurement.ids.length === 0) return;
+  const numbers = measure(measurement, resolve);
+  if (!numbers) measuredView = null;
+  measurement.targets.forEach(([observer, target], index) => {
+    const at = index * NUMBERS_PER_TARGET;
+    if (numbers) {
+      const own = numbers.subarray(at, at + NUMBERS_PER_TARGET);
+      noteEntry(observer, target, entryAt(own, observer, target));
+    } else if (resolve) {
+      noteEntry(observer, target, emptyEntry(observer, target));
+    }
+  });
+}
+
+function noteEntry(observer: ObserverInstance, target: any, current: EntryData): void {
+  const previous = observer._targets.get(target);
+  if (previous && observer._delay > 0 && current.time - previous.time < observer._delay) {
+    // The next check has to look again, even if nothing moves until then.
+    // This one came too early to count.
+    measuredView = null;
+    return;
+  }
+  observer._targets.set(target, current);
+  if (!crossed(previous, current, observer._thresholds)) return;
+  observer._pending.push(entryFrom(current));
+  if (observer._delivery !== null) return;
+  observer._delivery = true;
+  queueTask(() => {
+    observer._delivery = null;
+    if (!observerAllowed(observer)) return;
+    const records = observer.takeRecords();
+    if (records.length === 0) return;
+    try {
+      observer._callback.call(observer, records, observer);
+    } catch (error) {
+      reportCallbackError(installedWindow, error);
+    }
+  });
 }
 
 function crossed(
@@ -442,12 +522,19 @@ function crossed(
   );
 }
 
-export function runIntersectionObservers(resolve: boolean): void {
-  if (active.size === 0) return;
+function runIntersectionObservers(resolve: boolean): void {
+  const watched: [ObserverInstance, any[]][] = [];
   for (const observer of active) {
-    if (!observerAllowed(observer)) continue;
-    observer._checkAll(resolve);
+    if (!observerAllowed(observer)) {
+      measuredView = null;
+      continue;
+    }
+    // A target that was never checked has a task for that.
+    // Its first entry can be due before those of the others.
+    const known = [...observer._targets].filter(([, previous]) => previous !== undefined);
+    watched.push([observer, known.map(([target]) => target)]);
   }
+  checkTargets(watched, resolve);
 }
 
 export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"): void {
@@ -464,8 +551,10 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     state.paintCacheViewportW === state.paintViewportW &&
     state.paintCacheViewportH === state.paintViewportH
   ) {
+    const isChanged = isViewChanged(state.dom);
     gate = next;
     forcedBackoffMs = 0;
+    if (!isChanged) return;
     stats.free++;
     runIntersectionObservers(false);
     return;
@@ -481,9 +570,16 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
       ? Math.min(MAX_FORCED_BACKOFF_MS, Math.max(FRAME_MS, forcedBackoffMs * 2))
       : 0;
   lastForcedAt = now;
-  gate = next;
   stats.forced++;
-  runIntersectionObservers(true);
+  const paint = ensurePaintDom();
+  try {
+    paint?.resolveLayout();
+  } catch {
+    invalidatePaintDom();
+  }
+  const isChanged = isViewChanged(paint);
+  gate = next;
+  if (isChanged) runIntersectionObservers(true);
 }
 
 export function installIntersectionObserver(
@@ -588,7 +684,7 @@ export function installIntersectionObserver(
       gate = null;
       poll();
       queueTask(() => {
-        if (this._targets.has(target)) this._check(target, true);
+        if (this._targets.has(target)) checkTargets([[this, [target]]], true);
       });
     },
     unobserve(this: ObserverInstance, target: any): void {
@@ -615,49 +711,6 @@ export function installIntersectionObserver(
       const records = this._pending;
       this._pending = [];
       return records;
-    },
-  });
-
-  Object.defineProperties(IntersectionObserverImpl.prototype, {
-    _check: {
-      configurable: true,
-      value: function (this: ObserverInstance, target: any, resolve: boolean): void {
-        if (!this._targets.has(target)) return;
-        const previous = this._targets.get(target);
-        if (this._root == null && target.ownerDocument?.defaultView == null) {
-          this._targets.set(target, null);
-          return;
-        }
-        const current = entryFor(this, target, win, resolve);
-        if (current === null) return;
-        if (previous && this._delay > 0 && current.time - previous.time < this._delay) {
-          return;
-        }
-        this._targets.set(target, current);
-        if (!crossed(previous, current, this._thresholds)) return;
-        this._pending.push(entryFrom(current));
-        if (this._delivery !== null) return;
-        this._delivery = true;
-        queueTask(() => {
-          this._delivery = null;
-          if (!observerAllowed(this)) return;
-          const records = this.takeRecords();
-          if (records.length === 0) return;
-          try {
-            this._callback.call(this, records, this);
-          } catch (error) {
-            reportCallbackError(win, error);
-          }
-        });
-      },
-    },
-    _checkAll: {
-      configurable: true,
-      value: function (this: ObserverInstance, resolve: boolean): void {
-        for (const [target, previous] of this._targets) {
-          if (previous !== undefined) this._check(target, resolve);
-        }
-      },
     },
   });
 

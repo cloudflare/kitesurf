@@ -11,7 +11,8 @@ use crate::geometry::PhysicalRect;
 use crate::query::absolute_layout_rect;
 use crate::FragmentId;
 
-const STYLE: &str = "<style>table { border-spacing: 0; } td { padding: 0; } u { padding: 0 3px; }\
+pub(super) const STYLE: &str =
+    "<style>table { border-spacing: 0; } td { padding: 0; } u { padding: 0 3px; }\
     .collapse { border-collapse: collapse; } .collapse td { border: 6px solid; }\
     .first::first-line { font-size: 24px; } .letter::first-letter { font-size: 30px; }\
     .flex { display: flex; } .grid { display: grid; grid-template-columns: 90px 1fr; }\
@@ -259,7 +260,7 @@ const COUNTED: &[(&str, &str, &[usize])] = &[
     ),
 ];
 
-fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(super) fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
     let counted = COUNTED.iter().map(|&(name, body, _)| (name, body));
     CASES.iter().copied().chain(counted)
 }
@@ -309,7 +310,7 @@ fn describe_item(tree: &FragmentTree, item: &LineItem, origin: PhysicalRect) -> 
     }
 }
 
-fn fragments(tree: &FragmentTree) -> Vec<FragmentId> {
+pub(super) fn fragments(tree: &FragmentTree) -> Vec<FragmentId> {
     let (mut found, mut stack) = (Vec::new(), vec![tree.root().expect("root")]);
     while let Some(id) = stack.pop() {
         found.push(id);
@@ -319,24 +320,28 @@ fn fragments(tree: &FragmentTree) -> Vec<FragmentId> {
     found
 }
 
+pub(super) fn describe_lines(tree: &FragmentTree, id: FragmentId) -> Vec<String> {
+    let mut out = Vec::new();
+    let origin = absolute_layout_rect(tree, id).expect("place");
+    for line in tree.lines_for(tree.get(id).expect("fragment")) {
+        let place = PhysicalRect {
+            x: origin.x + line.rect.x,
+            y: origin.y + line.rect.y,
+            ..line.rect
+        };
+        out.push(format!("line {:?}", units(place)));
+        let items = tree.line_items(line).iter();
+        out.extend(items.map(|item| describe_item(tree, item, origin)));
+    }
+    out
+}
+
 /// Every line with its runs, and then the rects of every element. How fragments nest is left out,
 /// because no page can tell.
 fn describe(page: &Page) -> Vec<String> {
     let tree = page.engine.fragments();
-    let mut out = Vec::new();
-    for id in fragments(tree) {
-        let origin = absolute_layout_rect(tree, id).expect("place");
-        for line in tree.lines_for(tree.get(id).expect("fragment")) {
-            let place = PhysicalRect {
-                x: origin.x + line.rect.x,
-                y: origin.y + line.rect.y,
-                ..line.rect
-            };
-            out.push(format!("line {:?}", units(place)));
-            let items = tree.line_items(line).iter();
-            out.extend(items.map(|item| describe_item(tree, item, origin)));
-        }
-    }
+    let ids = fragments(tree).into_iter();
+    let mut out: Vec<String> = ids.flat_map(|id| describe_lines(tree, id)).collect();
     for node in page.select("body *") {
         let rects = page.engine.client_rects(node).into_iter();
         let rects: Vec<[i32; 4]> = rects.map(units).collect();
@@ -345,7 +350,7 @@ fn describe(page: &Page) -> Vec<String> {
     out
 }
 
-fn evicted(page: &Page) -> usize {
+pub(super) fn evicted(page: &Page) -> usize {
     let tree = page.engine.fragments();
     let payloads = fragments(tree).into_iter().filter_map(|id| tree.get(id));
     payloads
@@ -364,10 +369,14 @@ fn difference(body: &str, copies: bool) -> Option<String> {
     }
     page.scroll_to(5000.0);
     kept.scroll_to(5000.0);
-    if evicted(&page) > 0 {
+    first_difference(&page, &kept)
+}
+
+pub(super) fn first_difference(page: &Page, kept: &Page) -> Option<String> {
+    if evicted(page) > 0 {
         return Some("some text has no lines".into());
     }
-    let (found, wanted) = (describe(&page), describe(&kept));
+    let (found, wanted) = (describe(page), describe(kept));
     assert!(wanted[1].contains("\""), "the page has text: {wanted:#?}");
     let mut pairs = found.iter().zip(&wanted);
     let first = pairs.find(|(found, wanted)| found != wanted);
@@ -386,6 +395,33 @@ fn text_in_every_container_gets_the_lines_it_would_have_had() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The rects of every element and of what is directly in it, and the box that each of them is
+/// linked to as long as it has no lines.
+fn links(page: &Page) -> Vec<String> {
+    let tree = page.engine.fragments();
+    let elements = page.select("body *").into_iter();
+    let nodes = elements.flat_map(|node| std::iter::once(node).chain(page.doc.children(node)));
+    let describe = |node| {
+        let rects = page.engine.client_rects(node).into_iter().map(units);
+        let rects: Vec<[i32; 4]> = rects.collect();
+        let text = tree.inline_fragment_for_node(node);
+        let text = text.and_then(|id| tree.get(id)).map(|text| text.box_id);
+        format!("{node:?} {rects:?} in {text:?}")
+    };
+    nodes.map(describe).collect()
+}
+
+#[test]
+fn a_copy_of_text_without_lines_keeps_the_links_of_what_is_in_it() {
+    for (name, body) in cases() {
+        let mut page = Page::new(&format!("{STYLE}{body}"), true);
+        let before = links(&page);
+        let Page { doc, text, engine } = &mut page;
+        let _ = engine.layout_document_incremental(doc, text);
+        assert_eq!(links(&page), before, "{name}");
+    }
 }
 
 #[test]

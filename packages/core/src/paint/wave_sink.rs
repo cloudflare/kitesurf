@@ -4,6 +4,9 @@
 
 //! `wave_paint::PaintSink` adapter onto the KSC0 `RecordingScene`.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::f64::consts::SQRT_2;
 use std::sync::Arc;
 
 use anyrender::{
@@ -31,11 +34,14 @@ use wave_paint::{
 use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
-use crate::paint::scene_record::{RecordingScene, ENGINE_KEY_MARKER};
+use crate::paint::scene_record::{mix64, RecordingScene, ENGINE_KEY_MARKER};
 use crate::svg_snapshot::{decode_svg_raster, image_transform};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
 const LAYER_CLIP_BOUND: f64 = 1.0e5;
+/// A backdrop filter blurs what is around its box, so what is this close to a frame can still show
+/// in it.
+const FRAME_MARGIN: f64 = 64.0;
 const DEFAULT_FORM_FONT_SIZE: f32 = 16.0;
 const MAX_PATTERN_DEPTH: usize = 16;
 const MAX_PATTERN_TILES: usize = 4096;
@@ -189,38 +195,6 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         Some((metrics.ascent, metrics.descent))
     }
 
-    fn measure_form_text(&self, node: NodeId, text: &str, font_size_px: f32) -> Option<f32> {
-        if text.is_empty() {
-            return Some(0.0);
-        }
-        let resolved = resolve_form_font(self.doc, Some(node), text.chars().next())?;
-        let (blob, face_index) = self.doc.text.fonts.font_blob(resolved)?;
-        let size_px = if font_size_px.is_finite() {
-            font_size_px.clamp(1.0, 256.0)
-        } else {
-            DEFAULT_FORM_FONT_SIZE
-        };
-        let mut shaper = Shaper::new();
-        let mut shaped = ShapedBuffer::default();
-        let params = ShapeRunParams {
-            font_id: resolved.index(),
-            font_generation: self.doc.text.fonts.generation(),
-            font_bytes: blob.data(),
-            font_blob: Some(blob),
-            face_index,
-            font_size_px: size_px,
-            text,
-            source_offset: 0,
-            is_rtl: false,
-            is_vertical: false,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            options: ShapeRunOptions::default(),
-        };
-        shaper.shape_run(params, &mut shaped);
-        Some(shaped.glyphs.iter().map(|glyph| glyph.x_advance).sum())
-    }
-
     fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().generating_pseudo(box_id)
     }
@@ -281,6 +255,63 @@ struct ActivePart {
     mask: Option<MaskSpec>,
 }
 
+/// The image that a hash stands for.
+/// Backgrounds only name their image by that, and once more for each tile.
+#[derive(Clone, Copy)]
+enum HashedImage<'a> {
+    Raster(u32, u32, &'a Arc<Vec<u8>>),
+    Svg(&'a CoreImageData),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SVG_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static IMAGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A path of an SVG with its coordinates scaled up for the scene. `name` is the same for equal
+/// ones, which the scene copies, so most are never converted.
+struct SvgShape<'a> {
+    path: &'a usvg::tiny_skia_path::Path,
+    scale: f64,
+    name: u64,
+    bez: OnceCell<BezPath>,
+}
+
+impl<'a> SvgShape<'a> {
+    fn new(path: &'a usvg::tiny_skia_path::Path, scale: f64) -> Self {
+        let points = path.points().iter();
+        let points = points.map(|p| u64::from(p.x.to_bits()) << 32 | u64::from(p.y.to_bits()));
+        let verbs = path.verbs().iter().map(|&verb| verb as u64);
+        let words = points.chain(verbs).chain([scale.to_bits()]);
+        Self {
+            path,
+            scale,
+            name: words.fold(path.len() as u64 + 1, |hash, word| mix64(hash ^ word, 0)),
+            bez: OnceCell::new(),
+        }
+    }
+
+    fn bez(&self) -> &BezPath {
+        self.bez.get_or_init(|| {
+            #[cfg(test)]
+            SVG_PATHS.set(SVG_PATHS.get() + 1);
+            let mut bez = usvg_path_to_bez(self.path);
+            bez.apply_affine(Affine::scale(self.scale));
+            bez
+        })
+    }
+
+    /// What to give to the next fill or stroke of `scene`, which is nothing if it has an equal
+    /// path already.
+    fn for_scene(&self, scene: &mut RecordingScene, is_fill: bool) -> Cow<'_, BezPath> {
+        match scene.name_next_path(self.name, is_fill) {
+            true => Cow::Owned(BezPath::new()),
+            false => Cow::Borrowed(self.bez()),
+        }
+    }
+}
+
 /// Bridges `wave_paint` sink calls onto `RecordingScene` ops.
 pub(crate) struct WaveRecordingSink<'a> {
     scene: &'a mut RecordingScene,
@@ -298,6 +329,13 @@ pub(crate) struct WaveRecordingSink<'a> {
     glyph_run_style: Option<GlyphRunStyle>,
     gradient_space: ColorSpaceTag,
     pattern_stack: Vec<usize>,
+    images_by_hash: FxHashMap<u64, Option<HashedImage<'a>>>,
+    /// The part of the scene that shows. Large SVGs are often only partly in it.
+    /// It is `None` if that is not known.
+    frame: Option<Rect>,
+    /// How deep in the scene each open layer with a filter is. These can move what is drawn into
+    /// the frame.
+    filter_depths: Vec<u32>,
 }
 
 impl<'a> WaveRecordingSink<'a> {
@@ -319,20 +357,47 @@ impl<'a> WaveRecordingSink<'a> {
             glyph_run_style: None,
             gradient_space: ColorSpaceTag::Srgb,
             pattern_stack: Vec::new(),
+            images_by_hash: FxHashMap::default(),
+            frame: None,
+            filter_depths: Vec::new(),
         }
     }
 
-    /// Create a sink whose scene coordinates start at `origin` in viewport space.
-    pub(crate) fn new_at_origin(
+    /// Create a sink for the part of the viewport in `clip`, which starts at the origin of the
+    /// scene.
+    pub(crate) fn for_frame(
         scene: &'a mut RecordingScene,
         doc: &'a WaveDoc,
-        origin: [f64; 2],
+        clip: PhysicalRect,
     ) -> Self {
         let mut sink = Self::new(scene, doc);
-        if origin[0] != 0.0 || origin[1] != 0.0 {
-            sink.transforms = vec![Affine::translate((-origin[0], -origin[1]))];
+        if clip.x != 0.0 || clip.y != 0.0 {
+            let origin = (-f64::from(clip.x), -f64::from(clip.y));
+            sink.transforms = vec![Affine::translate(origin)];
         }
+        let frame = Rect::new(0.0, 0.0, f64::from(clip.width), f64::from(clip.height));
+        sink.frame = Some(frame.inflate(FRAME_MARGIN, FRAME_MARGIN));
         sink
+    }
+
+    /// Whether nothing with these bounds shows in the frame.
+    /// Whole boxes were left out before, but not the parts of a picture.
+    fn is_outside(&self, bounds: Rect, transform: Affine) -> bool {
+        let frame = self.frame.filter(|_| self.filter_depths.is_empty());
+        frame.is_some_and(|frame| !frame.overlaps(transform.transform_rect_bbox(bounds)))
+    }
+
+    fn image_by_hash(&mut self, hash: u64) -> Option<HashedImage<'a>> {
+        let doc = self.doc;
+        let search = || {
+            #[cfg(test)]
+            IMAGE_SEARCHES.set(IMAGE_SEARCHES.get() + 1);
+            let raster = find_raster_by_hash(doc, hash);
+            let raster =
+                raster.map(|(width, height, rgba)| HashedImage::Raster(width, height, rgba));
+            raster.or_else(|| find_svg_by_hash(doc, hash).map(HashedImage::Svg))
+        };
+        *self.images_by_hash.entry(hash).or_insert_with(search)
     }
 
     fn current_transform(&self) -> Affine {
@@ -556,6 +621,7 @@ impl<'a> WaveRecordingSink<'a> {
         self.push_clip(ClipShape::Rect(rect));
         let mut sink = WaveRecordingSink::new(self.scene, &child);
         sink.in_srcdoc = true;
+        sink.frame = self.frame.filter(|_| self.filter_depths.is_empty());
         sink.transforms[0] = transform;
         builder.paint_document_with_resources(
             &child.dom,
@@ -759,13 +825,24 @@ impl<'a> WaveRecordingSink<'a> {
                     | usvg::ImageKind::WEBP(bytes) => bytes,
                     _ => return,
                 };
-                let Some((width, height, rgba)) = decode_svg_raster(bytes.as_slice()) else {
-                    return;
-                };
                 let size = image.size();
                 if size.width() <= 0.0 || size.height() <= 0.0 {
                     return;
                 }
+                let bounds = Rect::new(0.0, 0.0, size.width().into(), size.height().into());
+                if self.is_outside(bounds, image_transform) {
+                    return;
+                }
+                if self.doc.dims_only_images {
+                    // The renderer decodes it like the other images of the page, and keeps that
+                    // for the next frames.
+                    let (width, height) = (to_u32(size.width()), to_u32(size.height()));
+                    self.paint_raster_transformed(image_transform, width, height, bytes);
+                    return;
+                }
+                let Some((width, height, rgba)) = decode_svg_raster(bytes.as_slice()) else {
+                    return;
+                };
                 let scale = Affine::scale_non_uniform(
                     f64::from(size.width()) / f64::from(width),
                     f64::from(size.height()) / f64::from(height),
@@ -780,15 +857,25 @@ impl<'a> WaveRecordingSink<'a> {
         if !path.is_visible() {
             return;
         }
-        let mut bez = usvg_path_to_bez(path.data());
-        if bez.elements().is_empty() {
+        if path.data().is_empty() {
             return;
         }
         let path_affine = base * usvg_transform(path.abs_transform());
+        let bounds = path.data().bounds();
+        let reach = path.stroke().map_or(0.0, stroke_reach);
+        let bounds = Rect::new(
+            bounds.left().into(),
+            bounds.top().into(),
+            bounds.right().into(),
+            bounds.bottom().into(),
+        );
+        if self.is_outside(bounds.inflate(reach, reach), path_affine) {
+            return;
+        }
         // KSC0 paths quantize to 1/8 px before the transform; scale tiny
         // viewBox coordinates up first and compensate in the transform.
         let scale = svg_coordinate_scale(path_affine);
-        bez.apply_affine(Affine::scale(scale));
+        let shape = SvgShape::new(path.data(), scale);
         let path_affine = path_affine * Affine::scale(1.0 / scale);
         let aa = if path.rendering_mode().use_shape_antialiasing() {
             AntiAliasing::Enabled
@@ -797,27 +884,27 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let fill_first = matches!(path.paint_order(), usvg::PaintOrder::FillAndStroke);
         if fill_first {
-            self.paint_svg_fill(path, &bez, path_affine, scale, aa);
-            self.paint_svg_stroke(path, &bez, path_affine, scale, aa);
+            self.paint_svg_fill(path, &shape, path_affine, aa);
+            self.paint_svg_stroke(path, &shape, path_affine, aa);
         } else {
-            self.paint_svg_stroke(path, &bez, path_affine, scale, aa);
-            self.paint_svg_fill(path, &bez, path_affine, scale, aa);
+            self.paint_svg_stroke(path, &shape, path_affine, aa);
+            self.paint_svg_fill(path, &shape, path_affine, aa);
         }
     }
 
     fn paint_svg_fill(
         &mut self,
         path: &usvg::Path,
-        bez: &BezPath,
+        shape: &SvgShape<'_>,
         affine: Affine,
-        scale: f64,
         aa: AntiAliasing,
     ) {
         let Some(fill) = path.fill() else {
             return;
         };
+        let scale = shape.scale;
         if let usvg::Paint::Pattern(pattern) = fill.paint() {
-            self.paint_svg_pattern_fill(fill, pattern, bez, affine, scale);
+            self.paint_svg_pattern_fill(fill, pattern, shape.bez(), affine, scale);
             return;
         }
         let Some((brush, brush_transform)) = svg_brush(fill.paint(), fill.opacity().get()) else {
@@ -830,8 +917,9 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let brush_ref = BrushRef::from(&brush);
         let paint = PaintRef::from(brush_ref);
+        let bez = shape.for_scene(self.scene, true);
         self.scene
-            .fill(rule, affine, paint, brush_transform, bez, aa);
+            .fill(rule, affine, paint, brush_transform, &*bez, aa);
     }
 
     fn paint_svg_pattern_fill(
@@ -905,14 +993,14 @@ impl<'a> WaveRecordingSink<'a> {
     fn paint_svg_stroke(
         &mut self,
         path: &usvg::Path,
-        bez: &BezPath,
+        shape: &SvgShape<'_>,
         affine: Affine,
-        scale: f64,
         aa: AntiAliasing,
     ) {
         let Some(stroke) = path.stroke() else {
             return;
         };
+        let scale = shape.scale;
         let Some((brush, brush_transform)) = svg_brush(stroke.paint(), stroke.opacity().get())
         else {
             return;
@@ -938,8 +1026,9 @@ impl<'a> WaveRecordingSink<'a> {
         }
         let brush_ref = BrushRef::from(&brush);
         let paint = PaintRef::from(brush_ref);
+        let bez = shape.for_scene(self.scene, false);
         self.scene
-            .stroke(&style, affine, paint, brush_transform, bez, aa);
+            .stroke(&style, affine, paint, brush_transform, &*bez, aa);
     }
 
     fn paint_image_data(&mut self, rect: PhysicalRect, image: &CoreImageData) {
@@ -1215,11 +1304,16 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
         let filter = self.pending_layer_filter.take();
+        if filter.is_some() {
+            self.filter_depths.push(self.scene.depth());
+        }
         self.push_scene_layer(blend, alpha, clip, filter, None);
     }
 
     fn pop_layer(&mut self) {
         self.scene.pop_layer();
+        let depth = self.scene.depth();
+        self.filter_depths.pop_if(|open| *open >= depth);
     }
 
     fn push_backdrop_filter(&mut self, clip: ClipShape, filters: &[FilterOp]) {
@@ -1413,13 +1507,12 @@ impl PaintSink for WaveRecordingSink<'_> {
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
-        let doc = self.doc;
-        if let Some((width, height, rgba)) = find_raster_by_hash(doc, image_hash) {
-            self.paint_raster_image(rect, width, height, rgba, image_hash);
-            return;
-        }
-        if let Some(image) = find_svg_by_hash(doc, image_hash) {
-            self.paint_image_data(rect, image);
+        match self.image_by_hash(image_hash) {
+            Some(HashedImage::Raster(width, height, rgba)) => {
+                self.paint_raster_image(rect, width, height, rgba, image_hash);
+            }
+            Some(HashedImage::Svg(image)) => self.paint_image_data(rect, image),
+            None => {}
         }
     }
 
@@ -1429,8 +1522,8 @@ impl PaintSink for WaveRecordingSink<'_> {
         tile: PhysicalRect,
         image_hash: u64,
     ) -> bool {
-        let doc = self.doc;
-        let Some((width, height, rgba)) = find_raster_by_hash(doc, image_hash) else {
+        let image = self.image_by_hash(image_hash);
+        let Some(HashedImage::Raster(width, height, rgba)) = image else {
             return false;
         };
         let Some(transform) = self.image_transform(tile, width, height) else {
@@ -1467,7 +1560,10 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
         let doc = self.doc;
-        if let Some(tree) = doc.svg_snapshots.get(&node) {
+        if doc.svgs.get(node).is_some() {
+            let Some(tree) = doc.svgs.tree(node) else {
+                return true;
+            };
             let view_box = html5ever::LocalName::from("viewBox");
             let view_box_lower = html5ever::LocalName::from("viewbox");
             let has_viewbox =
@@ -1520,6 +1616,10 @@ impl PaintSink for WaveRecordingSink<'_> {
             return true;
         }
         false
+    }
+
+    fn wants_text_run_hint(&self) -> bool {
+        self.scene.wants_glyph_text()
     }
 
     fn begin_text_run_hint(&mut self, text: &str) {
@@ -1953,6 +2053,13 @@ fn apply_fallback_alpha(fallback: Rgba8, normal: Rgba8, resolved: Rgba8) -> Rgba
     Rgba8::new(resolved.0[0], resolved.0[1], resolved.0[2], alpha)
 }
 
+/// How far from its path a stroke can draw, with the tips of its miter joins and the corners of
+/// its square caps.
+fn stroke_reach(stroke: &usvg::Stroke) -> f64 {
+    let tips = f64::from(stroke.miterlimit().get()).max(SQRT_2);
+    f64::from(stroke.width().get()) / 2.0 * tips
+}
+
 fn svg_coordinate_scale(affine: Affine) -> f64 {
     let c = affine.as_coeffs();
     let scale = c[0].hypot(c[1]).max(c[2].hypot(c[3]));
@@ -2038,7 +2145,7 @@ fn collect_svg_clip_group(group: &usvg::Group, base: Affine, out: &mut BezPath) 
     }
 }
 
-fn usvg_transform(transform: usvg::Transform) -> Affine {
+pub(crate) fn usvg_transform(transform: usvg::Transform) -> Affine {
     Affine::new([
         f64::from(transform.sx),
         f64::from(transform.ky),
@@ -2049,7 +2156,7 @@ fn usvg_transform(transform: usvg::Transform) -> Affine {
     ])
 }
 
-fn usvg_path_to_bez(path: &usvg::tiny_skia_path::Path) -> BezPath {
+pub(crate) fn usvg_path_to_bez(path: &usvg::tiny_skia_path::Path) -> BezPath {
     use usvg::tiny_skia_path::PathSegment;
     let mut bez = BezPath::new();
     for segment in path.segments() {

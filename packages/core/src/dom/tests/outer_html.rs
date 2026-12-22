@@ -743,3 +743,20 @@ fn get_html_returns_to_a_hosts_children_from_empty_and_nested_shadow_roots() {
         )
     );
 }
+
+#[test]
+fn markup_shows_the_is_value_that_is_no_attribute() {
+    let dom = DomHandle::new("<body></body>", "https://example.test/");
+    let button = dom.create_element("button");
+    assert!(dom.set_is_value(button, "z-\"b"));
+    assert!(dom.set_attribute(button, "id", "a"));
+    let markup = r#"<button is="z-&quot;b" id="a"></button>"#;
+    assert_eq!(dom.outer_html(button), markup);
+    assert_eq!(dom.outer_html(dom.deep_clone_node(button)), markup);
+
+    assert!(dom.set_attribute(button, "is", "x-own"));
+    assert_eq!(
+        dom.outer_html(button),
+        r#"<button id="a" is="x-own"></button>"#
+    );
+}

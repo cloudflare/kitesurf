@@ -8,6 +8,8 @@ import { DOMRectReadOnly, DOMRect, DOMRectList } from "./rect.js";
 import "./reflect.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 import {
+  adoptControlState,
+  copyControlState,
   runCloneSteps,
   runCloneStepsDeep,
   inputStateOf,
@@ -110,6 +112,7 @@ import {
   setHTMLUnsafeOn,
 } from "./shadow.js";
 import "./tag-attributes.js";
+import { SVG_INTERFACES } from "./svg.js";
 import { resolveElementClass } from "./resolve.js";
 
 export const HTML_ELEMENT_INTERFACES = {
@@ -186,8 +189,11 @@ export const HTML_ELEMENT_INTERFACES = {
 } as const;
 
 export {
+  adoptControlState,
+  copyControlState,
   Element,
   HTMLElement,
+  SVG_INTERFACES,
   HTMLInputElement,
   HTMLTextAreaElement,
   HTMLSelectElement,

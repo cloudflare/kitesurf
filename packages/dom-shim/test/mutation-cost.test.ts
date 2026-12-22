@@ -1,0 +1,246 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Element } from "../src/element/index.js";
+import { buildDocument } from "../src/index.js";
+import { MutationObserverImpl } from "../src/mutations/observer.js";
+import { elementFor, liveDocument } from "../src/state.js";
+import { FakeDom, FIRST_ID } from "./fake-dom.js";
+
+const LIST_ID = FIRST_ID;
+const [SMALL, LARGE] = [1_000, 4_000];
+
+// The calls into wasm, and the node ids that came back from them. A step that lists all siblings
+// again for every node makes few calls, but it shows in the ids.
+let cost = { calls: 0, ids: 0 };
+let page: PageDom;
+let observer: MutationObserverImpl | null = null;
+
+class PageDom extends FakeDom {
+  // The shim binds the attribute calls to the first document of the process, so they go on from
+  // there to the page of the running test.
+  override setAttribute(id: number, name: string, value: string): boolean {
+    return FakeDom.prototype.setAttribute.call(page, id, name, value);
+  }
+  querySelectorAllInSubtree(root: number, name: string): number[] {
+    return this.descendantsOf(root).filter((id) => this.nodes[id].localName === name);
+  }
+}
+
+function counted(dom: PageDom): object {
+  const methods: Record<string, unknown> = {};
+  for (const proto of [FakeDom.prototype, PageDom.prototype]) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const method: unknown = Reflect.get(dom, name);
+      if (name === "constructor" || typeof method !== "function") continue;
+      methods[name] = (...args: unknown[]): unknown => {
+        const result: unknown = Reflect.apply(method, dom, args);
+        cost.calls++;
+        if (Array.isArray(result)) cost.ids += result.length;
+        return result;
+      };
+    }
+  }
+  return Object.create(methods);
+}
+
+function openList(rows: number): Element {
+  page = new PageDom(`<ul>${"<li></li>".repeat(rows)}</ul>`);
+  const handle = counted(page) as Parameters<typeof buildDocument>[0];
+  buildDocument(handle, { pageUrl: "https://example.test/", initialCookieString: "" });
+  vi.stubGlobal("document", liveDocument());
+  const list = elementFor(LIST_ID);
+  if (!list) throw new Error("the page has no list");
+  return list;
+}
+
+const make = (name: string): Element => liveDocument().createElement(name);
+
+function wrapRows(list: Element): Element[] {
+  return Array.from(list.children);
+}
+
+function observe(target: Element): void {
+  observer = new MutationObserverImpl(() => {});
+  observer.observe(target, { childList: true, subtree: true });
+}
+
+beforeEach(() => {
+  cost = { calls: 0, ids: 0 };
+});
+
+afterEach(() => {
+  observer?.disconnect();
+  observer = null;
+  vi.unstubAllGlobals();
+});
+
+// What a script does to a list of `size` rows. Only the function that comes back is measured, and
+// the rest prepares the page for it.
+type Prepare = (list: Element, size: number) => () => void;
+
+const appendRows: Prepare = (list, size) => () => {
+  for (let i = 0; i < size; i++) list.appendChild(make("li"));
+};
+
+const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
+  ["creating and appending rows", 8, appendRows],
+  [
+    "appending rows that an observer of the whole tree sees",
+    14,
+    (list, size) => {
+      observe(list);
+      return appendRows(list, size);
+    },
+  ],
+  [
+    "inserting a fragment of rows",
+    5,
+    (list, size) => {
+      const fragment = liveDocument().createDocumentFragment();
+      for (let i = 0; i < size; i++) fragment.appendChild(make("li"));
+      return () => list.insertBefore(fragment, list.firstChild);
+    },
+  ],
+  [
+    "moving every row to the front",
+    14,
+    (list, size) => () => {
+      for (let i = 0; i < size; i++) {
+        const last = list.lastChild;
+        if (last) list.insertBefore(last, list.firstChild);
+      }
+    },
+  ],
+  [
+    "inserting rows right after the first one",
+    14,
+    (list, size) => () => {
+      const first = list.children[0];
+      for (let i = 0; i < size; i++) first.insertAdjacentElement("afterend", make("li"));
+    },
+  ],
+  [
+    "removing every second row",
+    4,
+    (list) => {
+      const rows = wrapRows(list);
+      return () => {
+        for (let i = 0; i < rows.length; i += 2) list.removeChild(rows[i]);
+      };
+    },
+  ],
+  [
+    "taking the rows out one by one from the front",
+    10,
+    (list) => () => {
+      while (list.firstChild) list.removeChild(list.firstChild);
+    },
+  ],
+  ["replaceChildren() of rows that no script has seen", 4, (list) => () => list.replaceChildren()],
+  [
+    "replaceChildren() of rows that a script holds",
+    6,
+    (list) => {
+      wrapRows(list);
+      return () => list.replaceChildren();
+    },
+  ],
+  [
+    "emptying textContent of rows that a script holds",
+    4,
+    (list) => {
+      wrapRows(list);
+      return () => {
+        list.textContent = "";
+      };
+    },
+  ],
+  [
+    "reading the lists of children after every insertion",
+    14,
+    (list, size) => () => {
+      for (let i = 0; i < size; i++) {
+        list.appendChild(make("li"));
+        expect(list.childNodes[size + i]).toBe(list.lastChild);
+        expect(list.children.length).toBe(size + i + 1);
+      }
+    },
+  ],
+  [
+    "writing an attribute of every child by its index",
+    4,
+    (list) => () => {
+      for (let i = 0; i < list.children.length; i++) list.children[i].setAttribute("title", "x");
+    },
+  ],
+  [
+    "writing an attribute of every element of a name by its index",
+    4,
+    (list) => () => {
+      const rows = list.getElementsByTagName("li");
+      for (let i = 0; i < rows.length; i++) rows[i].setAttribute("title", "x");
+    },
+  ],
+  // The range lives until it is collected, and every later removal would have to look at it. So no
+  // case may come after this one.
+  [
+    "removing rows while a range is in the list",
+    12,
+    (list) => {
+      const rows = wrapRows(list);
+      const range = liveDocument().createRange();
+      range.setStart(list, rows.length);
+      return () => {
+        for (const row of rows) list.removeChild(row);
+        expect(range.startOffset).toBe(0);
+      };
+    },
+  ],
+];
+
+function measure(prepare: Prepare, size: number): typeof cost {
+  const run = prepare(openList(size), size);
+  cost = { calls: 0, ids: 0 };
+  run();
+  observer?.disconnect();
+  return cost;
+}
+
+it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
+  const small = measure(prepare, SMALL);
+  const large = measure(prepare, LARGE);
+  expect(large.calls).toBeLessThanOrEqual(callsPerRow * LARGE + 50);
+  expect(large.calls).toBeLessThan(5 * small.calls + 50);
+  expect(large.ids).toBeLessThan(5 * small.ids + 50);
+});
+
+const steps: Array<[name: string, run: (list: Element) => unknown]> = [
+  ["appending a row", (list) => list.appendChild(make("li"))],
+  ["removing a row", (list) => list.removeChild(list.children[0])],
+  ["asking a row whether it is connected", (list) => list.children[0].isConnected],
+];
+
+// The list is in as many nested blocks as on a real page, and in far more. An observer of the
+// outermost block has to be found from the list.
+it.each(steps)("%s costs the same at any depth", (_name, run) => {
+  const costs = [4, 200].map((depth) => {
+    const list = openList(3);
+    wrapRows(list);
+    let around = list;
+    for (let i = 0; i < depth; i++) {
+      const block = make("div");
+      around.replaceWith(block);
+      block.append(around);
+      around = block;
+    }
+    observe(around);
+    cost = { calls: 0, ids: 0 };
+    run(list);
+    observer?.disconnect();
+    return cost.calls;
+  });
+  expect(costs[1]).toBe(costs[0]);
+});

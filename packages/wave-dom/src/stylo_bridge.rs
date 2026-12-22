@@ -16,6 +16,7 @@ use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Names
 use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BLOOM_HASH_MASK;
+use selectors::context::SelectorCaches;
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
 use selectors::parser::Component;
 use selectors::sink::Push;
@@ -72,12 +73,13 @@ use style::values::{AtomIdent, AtomString};
 use style::Atom;
 use stylo_dom::ElementState;
 
+use crate::child_lists::LastIndex;
 use crate::element::{
     ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
-use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
+use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
 static NS_ALL: [M5Namespace; 7] = [
@@ -95,21 +97,29 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
+        const { RefCell::new(Vec::new()) };
+    static LAST_INDEXES: RefCell<Vec<(NodeId, LastIndex)>> = const { RefCell::new(Vec::new()) };
     static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static FIRST_STYLED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
     static QUERY_LIGHT_TREE: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static RESTYLED_ITEMS: RefCell<Vec<(NodeId, Option<ServoArc<ComputedValues>>)>> =
         const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
+    /// What the slots took that were asked for since the guard was made. There is none outside of
+    /// `handle_snapshots`, as the slots can take other nodes by then.
+    static SLOTTED_NODES: RefCell<Option<SlottedNodes>> = const { RefCell::new(None) };
 }
+
+type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
 
 #[cfg(test)]
 thread_local! {
@@ -306,6 +316,24 @@ fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>
     crate::BOX_PSEUDOS.map(|pseudo| styles.pseudos.get(&pseudo))
 }
 
+/// Whether nothing was cascaded between the two, not even to an equal style. Whoever keeps
+/// something made from a style only has to look again if this is false.
+fn are_same_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let (first_line, selection) = (&PseudoElement::FirstLine, &PseudoElement::Selection);
+    generated_styles(old)
+        .into_iter()
+        .zip(generated_styles(new))
+        .chain([
+            (old.get_primary(), new.get_primary()),
+            (old.pseudos.get(first_line), new.pseudos.get(first_line)),
+            (old.pseudos.get(selection), new.pseudos.get(selection)),
+        ])
+        .all(|pair| match pair {
+            (Some(old), Some(new)) => ServoArc::ptr_eq(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        })
+}
+
 /// Whether the element or one of its pseudo-elements has a fixed background, any of which
 /// stays put while the page scrolls.
 fn paints_fixed_background(styles: &ElementStyles) -> bool {
@@ -379,6 +407,10 @@ impl<'a> WaveNode<'a> {
         unsafe {
             if let Some(el) = (*ptr).element_mut(self.node_id()) {
                 el.or_selector_flags(flags);
+            } else if let Some(payload) = (*ptr).shadow_payload_idx(self.node_id()) {
+                if let Some(data) = (*ptr).shadows.get_mut(payload) {
+                    data.selector_flags |= flags;
+                }
             } else if (*ptr)
                 .links(self.node_id())
                 .is_some_and(|links| links.kind == NodeKind::Document)
@@ -534,6 +566,21 @@ impl Drop for AutoDirCacheGuard {
     fn drop(&mut self) {
         AUTO_DIR_CACHING.with(|caching| caching.set(false));
         AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+struct SlottedNodesGuard;
+
+impl SlottedNodesGuard {
+    fn enter() -> Self {
+        SLOTTED_NODES.set(Some(FxHashMap::default()));
+        Self
+    }
+}
+
+impl Drop for SlottedNodesGuard {
+    fn drop(&mut self) {
+        SLOTTED_NODES.set(None);
     }
 }
 
@@ -1127,11 +1174,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
             return;
         }
         if let Some(parent) = self.parent_node() {
-            if parent.kind() != Some(NodeKind::ShadowRoot)
-                && (parent.as_element().is_some() || parent.kind() == Some(NodeKind::Document))
-            {
-                parent.or_selector_flags(parent_flags);
-            }
+            parent.or_selector_flags(parent_flags);
         }
     }
     #[inline] fn is_link(&self) -> bool {
@@ -1244,6 +1287,17 @@ impl<'doc> TElement for WaveNode<'doc> {
         }
         let next = doc.links(self.node_id()).and_then(|links| links.first_child);
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
+    }
+    fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
+        let Some(assigned) = self.doc().slot_assignments.get(&self.node_id()) else { return &[] };
+        let nodes = SLOTTED_NODES.with_borrow_mut(|kept| {
+            let entry = kept.as_mut()?.entry(self.node_id());
+            let nodes = entry.or_insert_with(|| assigned.iter().map(|&id| handle(id)).collect());
+            Some(std::ptr::from_ref::<[WaveNode<'static>]>(nodes))
+        });
+        let Some(nodes) = nodes else { return &[] };
+        // SAFETY: the box stays until the guard drops, and that outlives the pass which asks.
+        unsafe { &*nodes }
     }
     #[inline] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
     #[inline] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
@@ -1513,6 +1567,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         if display.is_contents() {
             return euclid::default::Size2D::new(None, None);
         }
+        crate::size_containers::note_size_lookup();
         let doc = self.doc();
         let node = self.node_id();
         let (width, height) = doc.container_size(node).unwrap_or((0.0, 0.0));
@@ -1711,7 +1766,19 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let has_font_hint = data
             .hint
             .intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT);
+        let nth_index = &mut context.thread_local.selector_caches.nth_index;
+        element
+            .doc()
+            .recall_last_index(element.node_id(), nth_index);
+        crate::size_containers::begin_element();
         recalc_style_at(self, context, element, &mut data, note_child);
+        let node_id = element.node_id();
+        let (old_primary, new_primary) = (old_styles.get_primary(), data.styles.get_primary());
+        crate::size_containers::end_element(node_id, old_primary, new_primary);
+        let nth_index = &mut context.thread_local.selector_caches.nth_index;
+        if let Some(last) = element.doc().last_index(element.node_id(), nth_index) {
+            LAST_INDEXES.with_borrow_mut(|indexes| indexes.push(last));
+        }
         let bits = data.damage.bits();
         let layout_changed =
             !had_style || (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
@@ -1724,12 +1791,6 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let new_first_line = data.styles.pseudos.get(&PseudoElement::FirstLine).cloned();
         let first_line_changed =
             first_line_style_changed(old_first_line.as_deref(), new_first_line.as_deref());
-        let is_container = primary.is_some_and(|style| {
-            style
-                .get_box()
-                .get_container_type()
-                .is_size_container_type()
-        });
         let is_item = |style: Option<&ServoArc<ComputedValues>>| {
             style.is_some_and(|style| style.get_box().display.is_list_item())
         };
@@ -1751,8 +1812,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             .iter()
             .zip(&new_generated)
             .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new));
-        let construct_changed = !had_style
-            || old_display != new_display
+        let construct_changed = old_display != new_display
             || old_position != new_position
             || old_float != new_float
             || counters_changed
@@ -1766,7 +1826,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .any(|(old, new)| fragment_state_changed(old, new));
         let paint_changed =
             bits != 0 || !had_style || old_fixed_bg != new_fixed_bg || first_line_changed;
-        let node_id = element.node_id();
+        let is_restyled = !are_same_styles(&old_styles, &data.styles);
         data.clear_restyle_flags_and_damage();
         drop(data);
         if layout_changed {
@@ -1780,7 +1840,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
             RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
         }
-        if construct_changed {
+        if !had_style {
+            FIRST_STYLED.set(true);
+        } else if construct_changed {
             RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
         }
         if counters_changed {
@@ -1792,12 +1854,12 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         if old_fixed_bg != new_fixed_bg {
             BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(true));
         }
-        if is_container {
-            SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().push(node_id));
-        }
         if is_restyled_item {
             let old_primary = old_styles.get_primary().cloned();
             RESTYLED_ITEMS.with(|items| items.borrow_mut().push((node_id, old_primary)));
+        }
+        if is_restyled {
+            REPLACED_STYLES.with(|styles| styles.borrow_mut().push((node_id, old_styles)));
         }
     }
 
@@ -1815,6 +1877,23 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
 
     fn shared_context(&self) -> &SharedStyleContext<'_> {
         &self.shared
+    }
+}
+
+/// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
+/// so by the time it meets a change it may be past the slot of a sibling that depends on it.
+fn handle_snapshots(shared: &SharedStyleContext<'_>) {
+    let _guard = SlottedNodesGuard::enter();
+    let mut caches = SelectorCaches::default();
+    for opaque in shared.snapshot_map.keys() {
+        let id = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw);
+        let Some(element) = id.and_then(|id| handle(id).as_element()) else {
+            continue;
+        };
+        let data = element.mutate_data();
+        if let Some(mut data) = data {
+            data.invalidate_style_if_needed(element, shared, None, &mut caches);
+        }
     }
 }
 
@@ -1856,49 +1935,37 @@ pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
         .attrs(&doc.attr_pool)
         .iter()
         .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
-        .map(|attr| doc.strings.get(attr.value).to_owned());
+        .map(|attr| doc.strings.get(attr.value));
     let Some(css) = css else {
         return;
     };
     let quirks = doc.quirks_mode();
-    let url_data = doc.url_extra_data.clone();
-    let lock = doc.shared_lock.clone();
-    let block = parse_style_attribute(&css, &url_data, None, quirks, CssRuleType::Style);
+    let block = parse_style_attribute(css, &doc.url_extra_data, None, quirks, CssRuleType::Style);
+    let style = ServoArc::new(doc.shared_lock.wrap(block));
     if let Some(el) = doc.element_mut(node) {
-        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
+        el.set_inline_style(Some(style));
     }
 }
 
 fn prepare_inline_styles(doc: &mut Document) {
-    if !doc.inline_styles_dirty {
-        return;
+    let rare = doc.rare_doc.as_mut();
+    let unparsed = rare.map(|rare| std::mem::take(&mut rare.unparsed_styles));
+    for node in unparsed.into_iter().flatten() {
+        flush_pending_inline_style(doc, node);
     }
-    let quirks = doc.quirks_mode();
-    let url_data = doc.url_extra_data.clone();
-    let lock = doc.shared_lock.clone();
-    let elements = &mut doc.elements;
-    let attr_pool = &doc.attr_pool;
-    let strings = &doc.strings;
-    let count = u32::try_from(elements.len()).unwrap_or(u32::MAX);
-    for index in 0..count {
-        let Some(el) = elements.get_mut(index) else {
-            continue;
-        };
-        if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
-            continue;
-        }
-        let Some(css) = el
-            .attrs(attr_pool)
-            .iter()
-            .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
-            .map(|attr| strings.get(attr.value))
-        else {
-            continue;
-        };
-        let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
-        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
-    }
-    doc.inline_styles_dirty = false;
+}
+
+/// The elements that started or stopped to contain fixed boxes. Stylo takes some of these changes
+/// for a repaint, but layout reads them to find the box that a fixed one is placed in.
+fn changed_fixed_cbs(doc: &Document, replaced: &[(NodeId, ElementStyles)]) -> Vec<NodeId> {
+    let is_changed = |(node, old): &&(NodeId, ElementStyles)| {
+        old.get_primary().is_some_and(|old| {
+            let is_cb = with_computed_style(doc, *node, establishes_fixed_cb);
+            establishes_fixed_cb(old) != is_cb.unwrap_or(false)
+        })
+    };
+    let changed = replaced.iter().filter(is_changed);
+    changed.map(|&(node, _)| node).collect()
 }
 
 /// Enable Stylo prefs Blitz set before the Wave cutover.
@@ -2040,18 +2107,26 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
+    REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
+    LAST_INDEXES.with_borrow_mut(Vec::clear);
     RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
+    FIRST_STYLED.set(false);
     RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
     RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
     BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
-    SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().clear());
+    crate::size_containers::begin_traversal();
     RESTYLED_ITEMS.with(|items| items.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
+    let child_changes = doc.hold_child_changes();
+    let has_child_changes = !child_changes.is_empty();
     let prior_damage = doc.take_damage();
     let preserve_damage = doc.take_preserve_damage();
     let full_restyle = doc.full_restyle_needed;
+    let rare = doc.rare_doc.as_mut();
+    let has_new_shadow_rules =
+        rare.is_some_and(|rare| std::mem::take(&mut rare.has_new_shadow_rules));
     let had_dirty_styles = root_id.is_some_and(|id| {
         doc.links(id).is_some_and(|links| {
             links.flags
@@ -2133,13 +2208,18 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             doc.stylist.flush(&guards)
         };
         let style_snapshots = doc.take_style_snapshots();
-        if !invalidations.is_empty() {
+        // A sheet that arrives after the page has styles restyles all of it, and then nothing needs
+        // to look for the elements that its rules can match.
+        let has_restyled_rules = !full_restyle && !invalidations.is_empty() && {
             let doc_ref: &Document = doc;
             let _doc_guard = DocGuard::set(doc_ref);
-            let root = handle(root_id);
-            if invalidations.process_style(root, style_snapshots.as_deref()) {
-                should_traverse = true;
-            }
+            invalidations.process_style(handle(root_id), style_snapshots.as_deref())
+        };
+        if has_restyled_rules {
+            should_traverse = true;
+            // Stylo marks the way from the root element down, and `clear_style_dirty` starts at the
+            // document. A mark that stays would keep a later change from being noticed.
+            doc.set_node_flags(doc.root(), NODE_STYLE_DESCENDANT_DIRTY);
         }
         if let Some(snapshots) = style_snapshots.as_deref() {
             doc.invalidate_relative_selectors(snapshots);
@@ -2178,7 +2258,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,
             current_time_for_animations: now,
-            traversal_flags: if full_restyle {
+            traversal_flags: if full_restyle || has_new_shadow_rules {
                 TraversalFlags::ForCSSRuleChanges
             } else {
                 TraversalFlags::empty()
@@ -2187,6 +2267,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,
         };
+        if doc_ref.has_shadow_roots() {
+            handle_snapshots(&shared);
+        }
         let recalc = RecalcStyle {
             shared,
             tracks_markers: doc_ref.has_marker_styles()
@@ -2199,6 +2282,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.finish_style_snapshots(style_snapshots);
+    doc.note_last_indexes(LAST_INDEXES.take());
     let markers = restyle_markers(doc);
     for &(item, damage) in &markers {
         RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
@@ -2211,6 +2295,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.note_restyled_markers(markers);
+    let replaced = REPLACED_STYLES.take();
+    let fixed_cbs = changed_fixed_cbs(doc, &replaced);
+    doc.note_replaced_styles(replaced);
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     let had_restyled = !restyled.is_empty();
     for id in restyled {
@@ -2219,15 +2306,17 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let any_layout = RESTYLE_LAYOUT_CHANGED.with(|flag| flag.replace(false));
     // Overflow-only restyles keep layout dirty so wave-layout syncs the fragment style;
     // clearing here would drop that sync before layout runs.
-    if should_traverse && !preserve_damage && !any_layout && !had_restyled {
-        doc.clear_all_layout_dirty();
-    }
-    let any_construct = RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false));
+    let is_unchanged = !any_layout && !had_restyled && !has_child_changes;
+    let needs_no_layout = should_traverse && !preserve_damage && is_unchanged;
+    // The layout finds the new elements in the lists of children that changed, and looks whether
+    // there are any others.
+    let has_unknown_elements = FIRST_STYLED.replace(false) && !has_child_changes;
+    let any_construct =
+        RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false)) || has_unknown_elements;
     let any_counters = RESTYLE_COUNTERS_CHANGED.with(|flag| flag.replace(false));
     let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
     let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
-    let containers = SIZE_CONTAINER_NODES.with(|nodes| std::mem::take(&mut *nodes.borrow_mut()));
-    doc.note_size_containers(&containers);
+    doc.finish_container_traversal();
     {
         let mut sets = sets.write();
         for set in sets.values_mut() {
@@ -2268,7 +2357,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
         }
     }
-    doc.clear_style_dirty();
+    if needs_no_layout {
+        doc.clear_all_dirty();
+    } else {
+        doc.clear_style_dirty();
+    }
     doc.full_restyle_needed = false;
     let mut remaining = prior_damage;
     remaining.remove(Damage::STYLE);
@@ -2293,7 +2386,14 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.set_background_attachment_changed(bg_changed);
+    if !fixed_cbs.is_empty() {
+        remaining.insert(Damage::LAYOUT);
+    }
+    for node in fixed_cbs {
+        doc.mark_layout_dirty(node);
+    }
     doc.damage.insert(remaining);
+    doc.settle_child_changes(child_changes, any_construct || any_counters);
 }
 
 /// Return the resolved computed style for `node`.
@@ -2600,7 +2700,41 @@ fn inherited_search_direction(element: WaveNode<'_>) -> ElementSelectorFlags {
     )
 }
 
+/// The `::selection` style that rules give to one element, and which colours they set. The style
+/// alone does not tell, as it has values for all properties.
+pub struct HighlightStyle {
+    pub style: ServoArc<ComputedValues>,
+    pub sets_background: bool,
+    pub sets_color: bool,
+}
+
 impl Document {
+    /// The `::selection` style of `node` itself. What it does not set comes from the one of its
+    /// parent, and not from `node` as it does for other pseudo-elements.
+    pub fn highlight_style(&self, node: NodeId) -> Option<HighlightStyle> {
+        let style = self.probe_pseudo_style(node, PseudoElement::Selection)?;
+        let guard = self.shared_lock.read();
+        let rules = style.rules.as_ref()?;
+        let sets = |wanted: LonghandId| {
+            let mut sources = rules
+                .self_and_ancestors()
+                .filter_map(|rule| rule.style_source());
+            sources.any(|source| {
+                let mut declarations = source.read(&guard).declarations().iter();
+                declarations.any(|declaration| {
+                    matches!(declaration.id(), PropertyDeclarationId::Longhand(id) if id == wanted)
+                })
+            })
+        };
+        let sets_background = sets(LonghandId::BackgroundColor);
+        let sets_color = sets(LonghandId::Color);
+        Some(HighlightStyle {
+            style,
+            sets_background,
+            sets_color,
+        })
+    }
+
     /// Whether the user agent style sheet gives `node` a block start or end margin.
     pub fn has_default_margin(&self, node: NodeId, end: bool) -> bool {
         let Some(el) = self.element(node) else {
@@ -2662,6 +2796,50 @@ impl Document {
             }
         }
         false
+    }
+
+    /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
+    /// in a value belong to the tree of the declaration, which computed values do not keep.
+    pub fn declaring_tree(
+        &self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        property: LonghandId,
+    ) -> NodeId {
+        let _doc_guard = DocGuard::set(self);
+        let own = pseudo.and_then(|pseudo| Some((node, self.probe_pseudo_style(node, pseudo)?)));
+        let elements = std::iter::successors(Some(node), |&id| flat_parent_element(self, id));
+        let inherited = elements.filter_map(|id| Some((id, computed_style(self, id)?)));
+        let shadow = own.into_iter().chain(inherited).find_map(|(id, style)| {
+            let level = self.declaring_level(&style, property)?;
+            Some(level.get_shadow_root_for_scoped(handle(id)))
+        });
+        shadow.flatten().map_or(self.root, |root| root.node_id())
+    }
+
+    /// The cascade level that `style` has its `property` from, or `None` if it inherits the value.
+    /// A rule is in the tree once for its important declarations and once for the others.
+    fn declaring_level(
+        &self,
+        style: &ComputedValues,
+        property: LonghandId,
+    ) -> Option<CascadeLevel> {
+        let guard = self.shared_lock.read();
+        let id = PropertyDeclarationId::Longhand(property);
+        for rule in style.rules.as_ref()?.self_and_ancestors() {
+            let source = rule.style_source();
+            let declared = source.and_then(|source| source.read(&guard).get(id));
+            let declared = declared.filter(|&(_, importance)| importance == rule.importance());
+            let Some((declaration, _)) = declared else {
+                continue;
+            };
+            match declaration.get_css_wide_keyword() {
+                None | Some(CSSWideKeyword::Initial) => return Some(rule.cascade_level()),
+                Some(CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => return None,
+                Some(_) => {} // A form of `revert` leaves the value to a weaker rule.
+            }
+        }
+        None
     }
 
     /// Whether the document has any relative selector to invalidate.
@@ -3538,6 +3716,59 @@ mod tests {
         assert!(doc.collect_font_face_rules().is_empty());
     }
 
+    #[test]
+    fn a_linked_media_change_keeps_the_parsed_rules_and_the_cascade_order() {
+        let red = AbsoluteColor::srgb_legacy(255, 0, 0, 1.0);
+        let blue = AbsoluteColor::srgb_legacy(0, 0, 255, 1.0);
+        let mut doc = Document::new();
+        let body = create(&mut doc, "body", &[]);
+        doc.append_child(doc.root(), body);
+        let p = create(&mut doc, "p", &[]);
+        let first = create(&mut doc, "link", &[]);
+        let second = create(&mut doc, "link", &[]);
+        for child in [p, first, second] {
+            doc.append_child(body, child);
+        }
+        doc.add_linked_stylesheet(first, "p { color: red; }", Some("print"));
+        doc.add_linked_stylesheet(second, "p { color: blue; }", Some("print"));
+        doc.resolve_styles();
+        let color = |doc: &mut Document| {
+            doc.resolve_styles();
+            *computed_style(doc, p).expect("p style").get_color()
+        };
+        let rules = |doc: &Document| {
+            let sheet = doc.author_stylesheets().next().expect("first sheet");
+            let guard = doc.shared_lock().read();
+            let rules = sheet.contents.read_with(&guard).rules.clone();
+            rules
+        };
+        let parsed = rules(&doc);
+
+        assert!(doc.set_linked_stylesheet_media(first, Some("all")));
+        assert_eq!(color(&mut doc), red);
+        assert_eq!(doc.author_stylesheet_media(0), Some("all"));
+        assert!(
+            ServoArc::ptr_eq(&parsed, &rules(&doc)),
+            "nothing was parsed again"
+        );
+
+        assert!(doc.set_linked_stylesheet_media(second, None));
+        assert_eq!(color(&mut doc), blue);
+        assert!(doc.set_linked_stylesheet_media(first, None));
+        assert_eq!(
+            color(&mut doc),
+            blue,
+            "the first link stays before the second"
+        );
+        assert!(doc.set_linked_stylesheet_media(second, Some("print")));
+        assert_eq!(color(&mut doc), red);
+
+        assert!(doc.remove_stylesheet_for_node(first));
+        assert!(!doc.set_linked_stylesheet_media(first, None));
+        doc.resolve_styles();
+        assert!(parsed.is_unique(), "a removed link frees its rules");
+    }
+
     fn list_doc(css: &str) -> (Document, NodeId, Vec<NodeId>) {
         let mut doc = Document::new();
         let html = create(&mut doc, "html", &[]);
@@ -4080,9 +4311,9 @@ mod tests {
             *computed_style(&doc, p).expect("p").get_color(),
             AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
         );
-        let epoch = doc.style_epoch();
+        let epoch = doc.style_text_epoch();
         assert!(doc.set_text(text, "p { color: rgb(0, 0, 255); }"));
-        assert!(doc.style_epoch() > epoch);
+        assert!(doc.style_text_epoch() > epoch);
         doc.resolve_styles();
         assert_eq!(
             *computed_style(&doc, p).expect("p").get_color(),

@@ -4,12 +4,15 @@
 
 //! CSS Lists and Counters Level 3 scoping, formatting, and list markers.
 
-use style::Atom;
+use std::rc::Rc;
+
 use wave_dom::NodeId;
 
-pub(crate) use author::AuthorCounterStyles;
+pub(crate) use author::{AuthorCounterStyles, ResolvedStyle};
 
 mod author;
+#[cfg(test)]
+mod shadow_tests;
 
 /// A single counter operation applied to an element in tree order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +27,16 @@ pub enum CounterOp {
     Set { name: String, value: i32 },
     /// Increment an existing in-scope counter, or instantiate it at zero.
     Increment { name: String, delta: i32 },
+}
+
+impl CounterOp {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Reset { name, .. } | Self::Set { name, .. } | Self::Increment { name, .. } => {
+                name
+            }
+        }
+    }
 }
 
 /// Built-in counter style used to format a counter value.
@@ -72,13 +85,12 @@ impl CounterStyleKind {
 }
 
 /// Resolved `list-style-type` used to render a default marker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MarkerStyle {
+#[derive(Clone, Debug)]
+pub(crate) enum MarkerStyle {
     None,
     BuiltIn(CounterStyleKind),
-    Author(Atom),
+    Author(Rc<ResolvedStyle>),
     Text(String),
-    Unknown,
 }
 
 impl MarkerStyle {
@@ -89,8 +101,8 @@ impl MarkerStyle {
     }
 }
 
-/// Render the default marker text for `style` and `ordinal`, reading a style that an author
-/// rule defines from `author`.
+/// Render the default marker text for `style` and `ordinal`. `author` has the styles that an
+/// author's style falls back to.
 pub(crate) fn format_marker(
     style: &MarkerStyle,
     ordinal: i32,
@@ -98,8 +110,7 @@ pub(crate) fn format_marker(
 ) -> Option<String> {
     match style {
         MarkerStyle::None => None,
-        MarkerStyle::Author(name) => Some(author.format_marker(name, ordinal)),
-        MarkerStyle::Unknown => Some("\u{25A1}".to_owned()),
+        MarkerStyle::Author(style) => Some(author.format_marker(style, ordinal)),
         MarkerStyle::Text(text) => Some(text.clone()),
         MarkerStyle::BuiltIn(CounterStyleKind::None) => None,
         MarkerStyle::BuiltIn(CounterStyleKind::Disc) => Some("\u{2022} ".to_owned()),
@@ -117,6 +128,9 @@ struct ActiveCounter {
     value: i32,
     depth: usize,
     reversed: bool,
+    /// Whether it is the innermost one of that name wherever these elements are on the page. An
+    /// element around them can have one that takes its place, or that it goes on from.
+    is_own: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +243,8 @@ impl CounterResolver {
             if counter.depth > depth || has_outer {
                 self.counters.remove(index);
             } else {
+                let counter = &mut self.counters[index];
+                counter.is_own &= counter.depth < depth;
                 index += 1;
             }
         }
@@ -237,6 +253,12 @@ impl CounterResolver {
     /// Return the innermost value of `name`, or zero when no counter is in scope.
     pub fn value(&self, name: &str) -> i32 {
         self.counter(name).map_or(0, |counter| counter.value)
+    }
+
+    /// Whether the value of `name` would be the same if the elements so far were anywhere else on
+    /// the page.
+    pub(crate) fn is_own(&self, name: &str) -> bool {
+        self.counter(name).is_some_and(|counter| counter.is_own)
     }
 
     /// Return the values of `name` from outermost to innermost scope.
@@ -308,6 +330,7 @@ impl CounterResolver {
             value,
             depth,
             reversed,
+            is_own: true,
         });
     }
 
@@ -342,6 +365,7 @@ impl CounterResolver {
             value,
             depth,
             reversed: false,
+            is_own: false,
         });
     }
 }
@@ -552,6 +576,7 @@ fn alpha(value: i32, base: u8) -> String {
 mod tests {
     use super::CounterStyleKind as Style;
     use super::{format_counter_value, AuthorCounterStyles, MarkerStyle};
+    use wave_dom::Document;
 
     #[test]
     fn predefined_styles_and_ranges() {
@@ -572,7 +597,8 @@ mod tests {
     #[test]
     fn undefined_names_mark_items_in_decimal() {
         let style = MarkerStyle::from_name("not-a-counter-style");
-        let text = super::format_marker(&style, 5, &mut AuthorCounterStyles::default());
+        let doc = Document::new();
+        let text = super::format_marker(&style, 5, &mut AuthorCounterStyles::new(&doc));
         assert_eq!(text.as_deref(), Some("5. "));
     }
 }

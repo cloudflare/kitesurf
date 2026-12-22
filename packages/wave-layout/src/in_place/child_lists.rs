@@ -1,0 +1,366 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Elements that come, go or move in a list of blocks: a message, a line of a log, a row of a feed.
+//! Only the boxes in the gap that the change left are built again.
+
+use rustc_hash::FxHashSet;
+use style::selector_parser::PseudoElement;
+use wave_dom::child_changes::{ChildChange, ChildPlace};
+use wave_dom::flat_tree::flat_parent;
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+use super::blocks::NewContent;
+use crate::box_builder::{build_children, list_around, number_before_first, NewChildren};
+use crate::box_tree::is_inline_level_box;
+use crate::dirty_nodes::DirtyNodes;
+use crate::style_extract::{FloatSide, PositionKind};
+use crate::{BoxId, LayoutEngine};
+
+/// Siblings without a block of their own that a gap can have around it. A long text with many
+/// elements in it is not worth a search.
+const MAX_GAP: usize = 64;
+
+/// A restyled child is built again with all that is in it, which is only worth it for a small one.
+/// A rule for the last child of a list restyles one of the old ones.
+const MAX_REBUILT: usize = 256;
+
+/// What a layout has to do, by the nodes that ask for it. A child in `rebuilt` gets new boxes, so
+/// nothing in it has to be looked at.
+pub(super) struct Edits<'a> {
+    pub(super) texts: Vec<NodeId>,
+    changes: Vec<ChildChange>,
+    rebuilt: FxHashSet<NodeId>,
+    doc: &'a Document,
+}
+
+/// Neighbors in a list of children, and what is between them. Both keep their boxes, and a missing
+/// one is an end of the list.
+struct Gap {
+    before: Option<BoxId>,
+    nodes: Vec<NodeId>,
+    after: Option<BoxId>,
+}
+
+impl<'a> Edits<'a> {
+    /// Sort the dirty nodes, or return `None` if one is neither a text nor in a list of children
+    /// that changed.
+    pub(super) fn of(
+        doc: &'a Document,
+        dirty: &DirtyNodes<'_>,
+        changes: &[ChildChange],
+    ) -> Option<Self> {
+        let parent = |node: NodeId| doc.links(node)?.parent;
+        let is_there = |change: &&ChildChange| parent(change.place.node()) == Some(change.parent);
+        let changes: Vec<ChildChange> = changes.iter().filter(is_there).copied().collect();
+        let lists: FxHashSet<NodeId> = changes.iter().map(|change| change.parent).collect();
+        let new = changes.iter().filter_map(|change| match change.place {
+            ChildPlace::New(node) => Some(node),
+            _ => None,
+        });
+        let mut edits = Self {
+            texts: Vec::new(),
+            rebuilt: new.collect(),
+            changes,
+            doc,
+        };
+        // A node comes after those around it in the list. So if one of them is built again, that is
+        // known here.
+        for &node in dirty.nodes() {
+            if edits.is_rebuilt(node) {
+                continue;
+            }
+            if dirty.is_text(node) {
+                edits.texts.push(node);
+                continue;
+            }
+            let parent = parent(node).filter(|parent| lists.contains(parent))?;
+            if !is_small(doc, node) {
+                return None;
+            }
+            edits.rebuilt.insert(node);
+            let place = ChildPlace::New(node);
+            edits.changes.push(ChildChange { parent, place });
+        }
+        Some(edits)
+    }
+
+    fn is_rebuilt(&self, node: NodeId) -> bool {
+        let parent = |&node: &NodeId| flat_parent(self.doc, node);
+        std::iter::successors(Some(node), parent).any(|node| self.rebuilt.contains(&node))
+    }
+
+    pub(super) fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    /// The neighbors of a change that keep their boxes. `known` returns the box of a child that is
+    /// a block, but not of one that is to be built again.
+    fn gap_at(&self, place: ChildPlace, known: impl Fn(NodeId) -> Option<BoxId>) -> Option<Gap> {
+        let known = |node: NodeId| known(node).filter(|_| !self.rebuilt.contains(&node));
+        let previous = |node: NodeId| self.doc.prev_sibling(node);
+        let next = |node: NodeId| self.doc.links(node)?.next_sibling;
+        let node = place.node();
+        let (first, last) = match place {
+            ChildPlace::After(_) => (Some(node), next(node)),
+            ChildPlace::New(_) | ChildPlace::Before(_) => (previous(node), Some(node)),
+        };
+        let (before, mut nodes) = walk(first, previous, known)?;
+        nodes.reverse();
+        let (after, following) = walk(last, next, known)?;
+        nodes.extend(following);
+        Some(Gap {
+            before,
+            nodes,
+            after,
+        })
+    }
+}
+
+/// Go from `node` to the first one with a known box. Returns that and the nodes in front of it, or
+/// `None` after too many of them.
+fn walk(
+    mut node: Option<NodeId>,
+    next: impl Fn(NodeId) -> Option<NodeId>,
+    known: impl Fn(NodeId) -> Option<BoxId>,
+) -> Option<(Option<BoxId>, Vec<NodeId>)> {
+    let mut passed = Vec::new();
+    while let Some(id) = node {
+        if let Some(known) = known(id) {
+            return Some((Some(known), passed));
+        }
+        if passed.len() == MAX_GAP {
+            return None;
+        }
+        passed.push(id);
+        node = next(id);
+    }
+    Some((None, passed))
+}
+
+fn is_small(doc: &Document, root: NodeId) -> bool {
+    let (mut stack, mut count) = (vec![root], 0);
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count + stack.len() > MAX_REBUILT {
+            return false;
+        }
+        let mut child = doc.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child.filter(|_| stack.len() <= MAX_REBUILT) {
+            stack.push(id);
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+    }
+    true
+}
+
+/// The children of the elements that are left out do not all go into the box of the element, one
+/// after the other.
+fn is_plain_parent(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|element| {
+        let name: &str = &element.local_name;
+        element.shadow_root().is_none()
+            && !matches!(name, "details" | "fieldset" | "optgroup" | "select")
+    })
+}
+
+fn is_hidden(doc: &Document, node: NodeId) -> bool {
+    let parent = |&node: &NodeId| flat_parent(doc, node);
+    std::iter::successors(Some(node), parent).any(|node| {
+        doc.with_computed_style(node, |cv| cv.get_box().display.is_none())
+            .unwrap_or(false)
+    })
+}
+
+impl LayoutEngine {
+    /// Build and lay out what changed in lists of children. Returns false if one of them is not a
+    /// plain list of blocks. The boxes can be wrong then, and all have to be built again.
+    pub(super) fn lay_out_children(
+        &mut self,
+        text: &mut TextContext,
+        edits: &mut Edits<'_>,
+    ) -> bool {
+        let doc = edits.doc;
+        let has_far_rules = [PseudoElement::FirstLetter, PseudoElement::FirstLine]
+            .iter()
+            .any(|pseudo| doc.may_have_pseudo_rules(pseudo));
+        if has_far_rules || self.is_full_of_dropped() {
+            return false;
+        }
+        for change in std::mem::take(&mut edits.changes) {
+            let is_done = matches!(change.place, ChildPlace::New(node)
+                if !edits.rebuilt.contains(&node));
+            if is_done || is_hidden(doc, change.parent) {
+                continue;
+            }
+            if self.lay_out_gap(text, edits, change).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Dropped boxes and fragments keep their memory until a pass, so there must not be more of
+    /// them than of the others for long.
+    fn is_full_of_dropped(&self) -> bool {
+        let is_much = |dropped: usize, all: usize| dropped > 1024 && dropped > all / 2;
+        is_much(self.boxes.dropped_count(), self.boxes.len())
+            || is_much(self.fragments.dropped_count(), self.fragments.len())
+    }
+
+    fn lay_out_gap(
+        &mut self,
+        text: &mut TextContext,
+        edits: &mut Edits<'_>,
+        change: ChildChange,
+    ) -> Option<()> {
+        let doc = edits.doc;
+        let block = self.block_of(doc, change.parent)?;
+        let gap = edits.gap_at(change.place, |node| self.child_block(block, node))?;
+        let (gap, removed) = self.boxes_in_gap(block, gap)?;
+        let list = list_around(doc, change.parent);
+        let own_list = list.filter(|&list| list == change.parent);
+        let number = own_list.and_then(|list| self.number_before(doc, list, gap.before));
+        let goes_on_in = own_list.zip(number);
+        let fonts = Some(&text.fonts);
+        let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes, goes_on_in)?;
+        for node in &gap.nodes {
+            edits.rebuilt.remove(node);
+        }
+        // Some elements have no box, but still count for others.
+        // One that went is not known by name, so any such element is in the way.
+        let changed = self.boxes.changed_by_boxes(&new.boxes);
+        if new.reads_outside || self.boxes.counters().are_read(changed) {
+            return None;
+        }
+        if removed.is_empty() && new.boxes.is_empty() {
+            return Some(());
+        }
+        let is_plain = self.are_plain_blocks(&gap, &new)
+            && !self.boxes.has_ruby()
+            && !self.boxes.has_split_inlines()
+            && !self.boxes.uses_anchors();
+        if !is_plain {
+            return None;
+        }
+        self.boxes
+            .replace_between(block, gap.before, gap.after, &new.boxes);
+        let dropped = self.boxes.drop_boxes(&removed);
+        let is_at_end = gap.after.is_none();
+        let counters = self.boxes.counters();
+        // Items at the end of their list change the number of no other one.
+        // They need the number in front of them if they show their own.
+        let has_items = new.has_loose_items || dropped.has_items;
+        let has_numbers = new.has_loose_numbers || counters.shows_numbers(list);
+        let changes_numbers = has_numbers && !(is_at_end && number.is_some());
+        let changes_others = counters.are_read(dropped.counters)
+            || (has_items && (counters.reads_items() || changes_numbers));
+        if changes_others {
+            return None;
+        }
+        // Waiting boxes go in front of the first layer after them. That stays the first if there is
+        // one in the box before the gap.
+        let has_layers = dropped.has_layers || self.boxes.may_have_layers(&new.boxes);
+        let is_first = !gap.before.is_some_and(|id| self.boxes.has_layers(id));
+        let content = NewContent {
+            before: gap.before,
+            removed,
+            added: new.boxes,
+            resized: None,
+            is_at_end,
+            changes_layers: has_layers && is_first,
+        };
+        self.lay_out_block(doc, text, block, content).then_some(())
+    }
+
+    /// The number that new items of a list go on from, if it shows any. Only an item in front of
+    /// the gap has one noted, and other elements there can have items in them.
+    fn number_before(&self, doc: &Document, list: NodeId, before: Option<BoxId>) -> Option<i32> {
+        let counters = self.boxes.counters();
+        if !counters.shows_numbers(Some(list)) {
+            return None;
+        }
+        let first = number_before_first(doc, list)?;
+        let Some(before) = before else {
+            return Some(first);
+        };
+        counters.number_after(self.boxes.get(before)?.node_id?)
+    }
+
+    /// The box of an element with nothing but blocks in it, if that can be laid out in place. Boxes
+    /// that did more than that in the last layout have no flow.
+    fn block_of(&self, doc: &Document, node: NodeId) -> Option<BoxId> {
+        let &[id] = self.fragments.fragments_for_node(node) else {
+            return None;
+        };
+        self.fragments.flow(id)?;
+        let box_id = self.fragments.get(id)?.box_id;
+        let is_own = self.boxes.get(box_id)?.node_id == Some(node);
+        (is_own && is_plain_parent(doc, node)).then_some(box_id)
+    }
+
+    /// The box of a child that text beside it can never be in one line with. Everything on the
+    /// other side of such a box keeps its boxes.
+    fn child_block(&self, block: BoxId, node: NodeId) -> Option<BoxId> {
+        let &[id] = self.fragments.fragments_for_node(node) else {
+            return None;
+        };
+        let box_id = self.fragments.get(id)?.box_id;
+        let own = self.boxes.get(box_id)?;
+        let is_child = own.node_id == Some(node) && own.parent == Some(block);
+        (is_child && self.is_block_in_flow(box_id)).then_some(box_id)
+    }
+
+    fn is_block_in_flow(&self, id: BoxId) -> bool {
+        self.boxes.get(id).is_some_and(|node| {
+            let style = self.boxes.style_by_id(node.style_id);
+            !is_inline_level_box(node.kind, style.display)
+                && style.float == FloatSide::None
+                && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        })
+    }
+
+    /// The boxes between two neighbors. Generated ones are at the ends of the list and stay there,
+    /// so they are the neighbors if no child is.
+    fn boxes_in_gap(&self, block: BoxId, mut gap: Gap) -> Option<(Gap, Vec<BoxId>)> {
+        let next_of = |id: BoxId| self.boxes.get(id).and_then(|node| node.next_sibling);
+        let first = || self.boxes.get(block).and_then(|node| node.first_child);
+        let mut next = gap.before.map_or_else(first, next_of);
+        let mut removed = Vec::new();
+        while let Some(id) = next.filter(|_| next != gap.after) {
+            next = next_of(id);
+            match self.boxes.made_by(id) {
+                Some(PseudoElement::After) if gap.after.is_none() => {
+                    gap.after = Some(id);
+                    return Some((gap, removed));
+                }
+                Some(PseudoElement::Before) if gap.before.is_none() && removed.is_empty() => {
+                    gap.before = Some(id);
+                }
+                None if self.boxes.is_made_of_nodes(id) => removed.push(id),
+                _ => return None,
+            }
+        }
+        (next == gap.after).then_some((gap, removed))
+    }
+
+    /// Whether the block still is a list of blocks. Without any in it, it would lay out lines, and
+    /// that is another kind of layout.
+    fn are_plain_blocks(&self, gap: &Gap, new: &NewChildren) -> bool {
+        let is_known = |&id: &BoxId| {
+            self.boxes.is_made_of_nodes(id)
+                && (self.is_block_in_flow(id) || self.is_waiting_box(id))
+        };
+        let is_block_of_element = |id: BoxId| {
+            let node = self.boxes.get(id).and_then(|node| node.node_id);
+            node.is_some() && self.is_block_in_flow(id)
+        };
+        let neighbors = gap.before.into_iter().chain(gap.after);
+        let has_block = neighbors
+            .chain(new.boxes.iter().copied())
+            .any(is_block_of_element);
+        has_block && new.boxes.iter().all(is_known)
+    }
+}

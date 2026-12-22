@@ -251,7 +251,9 @@ impl AttrPool {
 /// Image resource state kept for replaced elements.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageResourceState {
-    pub src: String,
+    /// Shared with whoever else names the image, as a `data:` URL is as long as its image.
+    /// Pages use the same one in many elements.
+    pub src: std::sync::Arc<str>,
     /// Natural size in CSS pixels, so after the density of the chosen source.
     pub natural_width: f32,
     pub natural_height: f32,
@@ -261,14 +263,13 @@ pub struct ImageResourceState {
     pub failed: bool,
 }
 
-/// Cached SVG snapshot and intrinsic dimensions.
-#[derive(Clone, Debug, Default)]
+/// The natural size of an SVG, which is all that its box depends on.
+/// Whoever draws it keeps the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SvgSnapshot {
-    pub tree: Option<usvg::Tree>,
     pub natural_width: Option<f32>,
     pub natural_height: Option<f32>,
     pub aspect_ratio: Option<f32>,
-    pub source_hash: u64,
 }
 
 /// Form control state kept for replaced form elements.
@@ -310,6 +311,18 @@ pub enum FormControlState {
     Button {
         label: String,
     },
+}
+
+/// What the offset of the caret in a text field leaves open. It holds for that offset only, so a
+/// caret that something else has moved starts over.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaretHint {
+    /// The caret is behind the line that wraps at its offset. Without this it is at the start of
+    /// the next line, which has the same offset.
+    pub ends_line: bool,
+    /// Where the first of several moves up or down started. A short line on the way must not pull
+    /// the caret to the left for good.
+    pub goal_x: Option<f32>,
 }
 
 /// Cold replaced-element payload stored out of line.
@@ -355,6 +368,8 @@ pub struct ShadowRootData {
     pub cascade_data: Box<CascadeData>,
     pub author_stylesheets: Box<AuthorStylesheetSet<DocumentStyleSheet>>,
     pub sheet_owners: Vec<(Option<NodeId>, DocumentStyleSheet)>,
+    /// How selectors matched the children of the root by their position.
+    pub selector_flags: ElementSelectorFlags,
 }
 
 impl ShadowRootData {
@@ -369,6 +384,7 @@ impl ShadowRootData {
             cascade_data: Box::new(CascadeData::new()),
             author_stylesheets: Box::new(AuthorStylesheetSet::new()),
             sheet_owners: Vec::new(),
+            selector_flags: ElementSelectorFlags::empty(),
         }
     }
 }
@@ -386,6 +402,7 @@ pub struct RareElementData {
     pub marker_pseudo: Option<NodeId>,
     pub replaced: Option<Box<ReplacedData>>,
     pub selected_option: Option<NodeId>,
+    pub is_value: Option<Box<str>>,
     pub select_has_selection: bool,
     pub may_have_animations: bool,
     pub selector_flags: usize,
@@ -442,6 +459,12 @@ impl ElementData {
     /// Return the exact custom XML namespace of this element, if any.
     pub fn custom_namespace(&self) -> Option<&Namespace> {
         self.rare.as_deref().and_then(|r| r.custom_ns.as_ref())
+    }
+
+    /// The custom element name that a script created this built-in element with, if any. It is no
+    /// attribute, though markup shows it as one.
+    pub fn is_value(&self) -> Option<&str> {
+        self.rare.as_deref().and_then(|r| r.is_value.as_deref())
     }
 
     /// Return the parsed inline `style=""` declaration block, if any.
@@ -589,7 +612,10 @@ impl ElementData {
         let interned = unchanged.unwrap_or_else(|| pool.store_value(interner, value, affects_id));
         if let Some(rel) = found {
             let slot = (start + rel) as u32;
-            pool.attrs[start + rel].value = interned;
+            let old = std::mem::replace(&mut pool.attrs[start + rel].value, interned);
+            if old != interned {
+                interner.forget_deferred(old);
+            }
             match prefix {
                 Some(p) => {
                     pool.prefixes.insert(slot, p);

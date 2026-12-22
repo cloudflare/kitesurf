@@ -7,7 +7,6 @@
 import type { Protocol } from "devtools-protocol";
 
 import { RawJsonResult, type CdpRequest, type TargetState } from "./types.ts";
-import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
 import {
   accessibilityTreeResponse,
@@ -23,6 +22,7 @@ import type {
   QueryDomArgs,
   ReadStamp,
 } from "@kitesurf/jsrpc-types/query-dom";
+import { pickTarget } from "./target.ts";
 import { ensureTargetDom, releasedFallbackError } from "./dom-release.ts";
 import { subtreeBudgetError } from "./dom-frontend.ts";
 import { assertDomReplyGraph } from "./dom.ts";
@@ -285,18 +285,6 @@ function emptyRoot(): AxRootResult {
       childIds: [],
     },
   };
-}
-
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | undefined {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
 }
 
 function pickBackendId(params: unknown): number | null {

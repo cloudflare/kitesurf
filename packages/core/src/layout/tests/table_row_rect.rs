@@ -182,10 +182,8 @@ fn a_row_below_the_viewport_does_not_intersect_it() {
 <table><tr id="row"><td style="height:20px"></td></tr></table>"#,
     );
     let row = query_selector_id(&dom, "#row");
-    let geometry = dom
-        .intersection_geometry(row, -1, vec![0.0; 8], vec![0.0; 8], 0.0, 0.0, true)
-        .unwrap_or_else(|_| panic!("intersection geometry failed"));
-    assert!(geometry.contains(r#""isIntersecting":false"#), "{geometry}");
+    let geometry = crate::test_support::intersection(&dom, row, -1, [[0.0; 8]; 2]);
+    assert_eq!(geometry["isIntersecting"], false, "{geometry}");
     let (_, y, _, h) = rect(&dom, "#row");
     assert!(y >= 2000.0 && h > 0.0, "row at {y} height {h}");
 }

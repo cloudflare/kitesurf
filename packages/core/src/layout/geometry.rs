@@ -78,73 +78,44 @@ pub(crate) struct Rect {
     pub(crate) has_box: Option<bool>,
 }
 
-#[derive(Serialize)]
-struct GeometryRect {
-    x: f64,
-    y: f64,
-    top: f64,
-    left: f64,
-    right: f64,
-    bottom: f64,
-    width: f64,
-    height: f64,
+/// Left, top, width and height from the corner of the screen. They are doubles, so that the edges
+/// that PageScript adds up are the ones that layout has.
+type ViewportRect = [f64; 4];
+
+fn viewport_rect(rect: &Rect, scroll_x: f32, scroll_y: f32) -> ViewportRect {
+    [
+        f64::from(rect.x) - f64::from(scroll_x),
+        f64::from(rect.y) - f64::from(scroll_y),
+        f64::from(rect.width),
+        f64::from(rect.height),
+    ]
 }
 
-impl GeometryRect {
-    const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        top: 0.0,
-        left: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        width: 0.0,
-        height: 0.0,
-    };
+/// The root margin and the scroll margin of an observer, each as four `[value, is_percent]` pairs
+/// in top, right, bottom, left order. PageScript writes them in intersection-observer.ts.
+const VALUES_PER_OBSERVER: usize = 16;
+/// Whether there is a root, the rects of the root, the target and what of it shows, whether it
+/// intersects, and how much of it. PageScript reads them in intersection-observer.ts.
+const NUMBERS_PER_TARGET: usize = 15;
 
-    fn from_rect(rect: &Rect, scroll_x: f32, scroll_y: f32) -> Self {
-        let x = f64::from(rect.x) - f64::from(scroll_x);
-        let y = f64::from(rect.y) - f64::from(scroll_y);
-        Self {
-            x,
-            y,
-            top: y,
-            left: x,
-            right: x + f64::from(rect.width),
-            bottom: y + f64::from(rect.height),
-            width: f64::from(rect.width),
-            height: f64::from(rect.height),
-        }
-    }
-
-    fn from_edges(left: f32, top: f32, right: f32, bottom: f32) -> Self {
-        let (left, top, right, bottom) = (
-            f64::from(left),
-            f64::from(top),
-            f64::from(right),
-            f64::from(bottom),
-        );
-        Self {
-            x: left,
-            y: top,
-            top,
-            left,
-            right,
-            bottom,
-            width: right - left,
-            height: bottom - top,
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct IntersectionGeometry {
-    target: GeometryRect,
-    root_bounds: Option<GeometryRect>,
-    intersection_rect: GeometryRect,
+    target: ViewportRect,
+    root_bounds: Option<ViewportRect>,
+    intersection_rect: ViewportRect,
     is_intersecting: bool,
-    intersection_ratio: f32,
+    intersection_ratio: f64,
+}
+
+impl IntersectionGeometry {
+    fn write(&self, numbers: &mut Vec<f64>) {
+        numbers.push(f64::from(u8::from(self.root_bounds.is_some())));
+        numbers.extend(self.root_bounds.unwrap_or_default());
+        numbers.extend(self.target);
+        numbers.extend(self.intersection_rect);
+        numbers.push(f64::from(u8::from(self.is_intersecting)));
+        numbers.push(self.intersection_ratio);
+    }
 }
 
 impl Rect {
@@ -188,7 +159,7 @@ fn union_physical(mut rects: impl Iterator<Item = PhysicalRect>) -> Option<Physi
     Some(bounds)
 }
 
-fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
+pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
     let Some(links) = doc.links(node) else {
         return false;
     };
@@ -349,6 +320,9 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     if !doc.layout.fragments().has_evicted() {
         return;
     }
+    // A script can read all of a long page between two frames. Callers read one node at a time, so
+    // no text that this takes the lines from is still needed.
+    doc.layout.evict_far_text();
     let nearest = node_fragment(doc, node);
     let WaveDoc {
         dom, layout, text, ..
@@ -584,7 +558,7 @@ fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> 
     out
 }
 
-fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
+pub(super) fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
     let element = doc.element(node)?;
     let pool = doc.attr_pool();
     let entry = element
@@ -594,16 +568,6 @@ fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str
     Some(doc.strings().get(entry.value))
 }
 
-fn svg_snapshot(doc: &WaveDoc, host: NodeId) -> Option<&usvg::Tree> {
-    if let Some(tree) = doc.svg_snapshots.get(&host) {
-        return Some(&**tree);
-    }
-    match doc.element(host).and_then(|element| element.replaced()) {
-        Some(ReplacedData::Svg(snapshot)) => snapshot.tree.as_ref(),
-        _ => None,
-    }
-}
-
 fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
     let mut cur = doc.links(node)?.parent;
     while let Some(pid) = cur {
@@ -611,7 +575,7 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
         if !element.ns.is_svg() {
             break;
         }
-        if svg_snapshot(doc, pid).is_some() {
+        if doc.svgs.get(pid).is_some() {
             return Some(pid);
         }
         cur = doc.links(pid)?.parent;
@@ -622,7 +586,10 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
 fn svg_lookup_key(doc: &WaveDoc, host: NodeId, node: NodeId) -> String {
     match attr_value(doc, node, "id").filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
-        None => doc.svg_synthetic_id(host, node),
+        None => {
+            let id = doc.svgs.synthetic_id(&doc.dom, host, node);
+            id.unwrap_or_default()
+        }
     }
 }
 
@@ -743,7 +710,7 @@ fn svg_descendant_rect_for_node(
         return None;
     }
     let host = svg_host_of(doc, node_id)?;
-    let tree = svg_snapshot(doc, host)?;
+    let tree = doc.svgs.tree(host)?;
     let fragments = doc.layout.fragments();
     let host_frag = node_fragment(doc, host)?;
     let host_fragment = fragments.get(host_frag)?;
@@ -885,7 +852,7 @@ fn padding_edges_for_node(doc: &WaveDoc, node: NodeId, [l, t, r, b]: [f32; 4]) -
 }
 
 /// Whether `style` makes its element the containing block of `position: fixed` descendants.
-fn establishes_fixed_containing_block(style: &ComputedValues) -> bool {
+pub(crate) fn establishes_fixed_containing_block(style: &ComputedValues) -> bool {
     use style::values::computed::{Perspective, Rotate, Scale, Translate};
     use style::values::specified::box_::{Contain, WillChangeBits};
 
@@ -1403,55 +1370,51 @@ impl DomHandle {
         result.ok().flatten().unwrap_or_default()
     }
 
-    /// Compute one Intersection Observer geometry result.
-    /// Margins are four `[value, is_percent]` pairs in top, right, bottom, left order.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The wasm ABI exposes these intersection geometry fields as scalar arguments."
-    )]
-    #[wasm_bindgen(js_name = "intersectionGeometry")]
-    pub fn intersection_geometry(
+    /// Where all targets of all Intersection Observers are in the last layout. `observers` has the
+    /// id of the root, or -1, and the number of targets for each observer.
+    #[wasm_bindgen(js_name = "intersectionGeometries")]
+    pub fn intersection_geometries(
         &self,
-        target_id: u32,
-        root_id: i32,
-        root_margin: Vec<f32>,
-        scroll_margin: Vec<f32>,
+        observers: &[i32],
+        margins: &[f32],
+        targets: &[u32],
         scroll_x: f32,
         scroll_y: f32,
-        resolve: bool,
-    ) -> Result<String, JsError> {
-        if resolve && self.layout_mode.get() != LayoutMode::Off {
-            self.ensure_layout();
-        }
-        let mut doc_guard = self
-            .doc
-            .try_borrow_mut()
-            .map_err(|e| JsError::new(&e.to_string()))?;
+    ) -> Option<Vec<f64>> {
+        let mut doc_guard = self.doc.try_borrow_mut().ok()?;
         let doc: &mut WaveDoc = &mut doc_guard;
-        let target_internal = self
-            .resolve_node_id(target_id)
-            .filter(|&id| node_connected(&doc.dom, id));
-        let root_internal = (root_id >= 0)
-            .then(|| self.resolve_node_id(root_id as u32))
-            .flatten()
-            .filter(|&id| node_connected(&doc.dom, id));
-        let geometry = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            if let Some(target) = target_internal {
-                ensure_node_inline_shaped(doc, target);
+        let mut numbers = Vec::with_capacity(targets.len() * NUMBERS_PER_TARGET);
+        let mut targets = targets.iter();
+        let margins = margins.chunks_exact(VALUES_PER_OBSERVER);
+        for (observer, margins) in observers.chunks_exact(2).zip(margins) {
+            let connected = |doc: &WaveDoc, id: u32| {
+                let id = self.resolve_node_id(id)?;
+                node_connected(&doc.dom, id).then_some(id)
+            };
+            let (root_margin, scroll_margin) = margins.split_at(VALUES_PER_OBSERVER / 2);
+            let root = u32::try_from(observer[0]).ok();
+            let root = root.and_then(|id| connected(doc, id));
+            let count = usize::try_from(observer[1]).unwrap_or(0);
+            for &target in targets.by_ref().take(count) {
+                let target = connected(doc, target);
+                let geometry = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    if let Some(target) = target {
+                        ensure_node_inline_shaped(doc, target);
+                    }
+                    intersection_geometry_for(
+                        doc,
+                        target,
+                        root,
+                        root_margin,
+                        scroll_margin,
+                        scroll_x,
+                        scroll_y,
+                    )
+                }));
+                geometry.unwrap_or_default().write(&mut numbers);
             }
-            intersection_geometry_for(
-                doc,
-                target_internal,
-                root_internal,
-                &root_margin,
-                &scroll_margin,
-                scroll_x,
-                scroll_y,
-            )
-        }));
-        drop(doc_guard);
-        let geometry = geometry.map_err(|_| JsError::new("intersection geometry panicked"))?;
-        serde_json::to_string(&geometry).map_err(|e| JsError::new(&e.to_string()))
+        }
+        Some(numbers)
     }
 
     #[wasm_bindgen(
@@ -1518,21 +1481,15 @@ fn intersection_geometry_for(
     let Some(root) = root else {
         return IntersectionGeometry {
             target: target
-                .map(|(_, rect)| GeometryRect::from_rect(&rect, scroll_x, scroll_y))
-                .unwrap_or(GeometryRect::ZERO),
-            root_bounds: None,
-            intersection_rect: GeometryRect::ZERO,
-            is_intersecting: false,
-            intersection_ratio: 0.0,
+                .map(|(_, rect)| viewport_rect(&rect, scroll_x, scroll_y))
+                .unwrap_or_default(),
+            ..IntersectionGeometry::default()
         };
     };
     let Some((target_node, target)) = target else {
         return IntersectionGeometry {
-            target: GeometryRect::ZERO,
-            root_bounds: Some(GeometryRect::ZERO),
-            intersection_rect: GeometryRect::ZERO,
-            is_intersecting: false,
-            intersection_ratio: 0.0,
+            root_bounds: Some(ViewportRect::default()),
+            ..IntersectionGeometry::default()
         };
     };
     let [top, right, bottom, left] =
@@ -1555,7 +1512,13 @@ fn intersection_geometry_for(
         ];
     }
     let to_viewport = |[l, t, r, b]: [f32; 4]| {
-        GeometryRect::from_edges(l - scroll_x, t - scroll_y, r - scroll_x, b - scroll_y)
+        let edges = [l - scroll_x, t - scroll_y, r - scroll_x, b - scroll_y];
+        let [l, t, r, b] = edges.map(f64::from);
+        [l, t, r - l, b - t]
+    };
+    let area = |edges: [f32; 4]| {
+        let [l, t, r, b] = edges.map(f64::from);
+        (r - l) * (b - t)
     };
     let intersection = (root_internal != Some(target_node))
         .then(|| {
@@ -1569,16 +1532,16 @@ fn intersection_geometry_for(
         })
         .flatten()
         .and_then(|clipped| intersect_edges(clipped, expanded));
-    let target_area = target.width * target.height;
+    let target_area = area(rect_edges(&target));
     IntersectionGeometry {
-        target: GeometryRect::from_rect(&target, scroll_x, scroll_y),
+        target: viewport_rect(&target, scroll_x, scroll_y),
         root_bounds: Some(to_viewport(root_bounds)),
-        intersection_rect: intersection.map_or(GeometryRect::ZERO, to_viewport),
+        intersection_rect: intersection.map(to_viewport).unwrap_or_default(),
         is_intersecting: intersection.is_some(),
         intersection_ratio: match intersection {
             None => 0.0,
             Some(_) if target_area <= 0.0 => 1.0,
-            Some([l, t, r, b]) => ((r - l) * (b - t) / target_area).min(1.0),
+            Some(edges) => (area(edges) / target_area).min(1.0),
         },
     }
 }

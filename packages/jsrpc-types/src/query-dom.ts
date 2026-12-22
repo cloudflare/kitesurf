@@ -392,6 +392,10 @@ export interface QueryDomMethods {
       contentHeight: number;
     };
   };
+  // Page.navigateToHistoryEntry: `moved` is false when the entry belongs to another document,
+  // which the engine then loads.
+  traverseHistory: { args: { delta: number; url: string }; result: { moved?: boolean } };
+  setHistoryLength: { args: { length: number }; result: { ok?: boolean } }; // for a child frame
   setCdpDomActive: { args: { active: boolean }; result: { ok?: boolean } };
   setFrameContext: {
     args: { parentOrigin: string };
@@ -490,6 +494,12 @@ export interface QueryDomMethods {
   getFontUrlData: {
     args: { url?: string; key?: string };
     result: { bytes?: Uint8Array | null; error?: string };
+  };
+  // Fetch an image again whose bytes the engine dropped. The page never gets those of another
+  // origin, so the reply only has the key under which the engine has them now.
+  refetchImage: {
+    args: { key: string };
+    result: { key: string | null };
   };
   recordPdfScenes: {
     args: {

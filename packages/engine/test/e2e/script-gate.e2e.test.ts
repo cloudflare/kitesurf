@@ -217,10 +217,12 @@ test("a relative script src resolves against the URL a history traversal returns
   const body =
     `<script>` +
     `history.pushState(null, "", "/elsewhere/x");` +
-    `history.back();` +
+    `addEventListener("popstate", function () {` +
     `var s = document.createElement("script");` +
     `s.src = "policy-script.js?tag=original-dir";` +
     `document.head.appendChild(s);` +
+    `});` +
+    `history.back();` +
     `</script>`;
   await page.goto(docUrl("", body), { waitUntil: "load" });
   await settle(page);

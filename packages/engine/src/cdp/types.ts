@@ -262,6 +262,18 @@ export interface FrameState {
   pendingLoad: Promise<void> | null;
   delaysLoadEvent: boolean;
   readyState: "loading" | "interactive" | "complete";
+  // Set while the frame's document is one that the frame's own script went to. `key` names it in
+  // the tab's history (session-history.ts); `adds`: the page has still to add a step for it.
+  startedBy?: { origin: string; key?: string; adds?: boolean; loading?: boolean };
+  historyLength?: number; // the history.length that the frame's isolate knows
+  // Counts the times that the workers of the frame's documents were ended. A document of an
+  // earlier count may start none.
+  workerEpoch?: number;
+  // The guard against a frame that keeps navigating itself, as TargetState has for the page.
+  // Absent until the frame does.
+  autoReloadUrl?: string | null;
+  autoReloadCount?: number;
+  lastLoadAt?: number;
   pageScript: PageScriptStub | null;
   // The final document URL associated with the installed OOPIF isolate.
   pageScriptUrl: string | null;
@@ -303,6 +315,8 @@ export interface StyleSheetEntry {
 }
 
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { MouseEventInit } from "@kitesurf/jsrpc-types/page-script";
+import type { LeavingHistory } from "./session-history.ts";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 export type { ParsedStyleSheet, SandboxRestrictions };
@@ -354,6 +368,12 @@ export interface TargetState {
   // The url the page isolate was sealed with. Page.navigate moves target.url to the next
   // document before it retires the isolate, so writes from the isolate's unload use this url.
   pageScriptUrl?: string;
+  // The loader the page isolate belongs to. While loaderId names another one, a navigation is
+  // replacing the document or has failed, and the engine drops what the isolate reports.
+  pageScriptLoaderId?: string;
+  // The document of the page isolate, as the history marks its entries (session-history.ts).
+  // The current entry is another document's between a commit and the isolate's unload.
+  pageScriptDocument?: object;
   pageSession?: PageSession;
   pageScriptLease: WorkerLease | null;
   // Detached about:blank holder being retired concurrently with Page.navigate prefetches,
@@ -372,6 +392,15 @@ export interface TargetState {
   navigationHistoryIndex: number;
   navigationHistoryScroll: Map<number, { x: number; y: number }>;
   nextNavigationHistoryId: number;
+  // What the pending navigation does to the history once it commits: take the entry with this id,
+  // or replace the current one. Absent when it reloads or adds an entry.
+  pendingHistoryEntry?: number | "replace";
+  // Set when the live document came from a reload or from the history: it then gets its scroll
+  // position back, and Navigation Timing names the reason.
+  historyNavigation?: "reload" | "back_forward";
+  // The entries of the document that still runs, taken before another one commits. Its unload,
+  // which comes after, fills in their states.
+  leavingHistory?: LeavingHistory;
   viewportWidth: number | null;
   viewportHeight: number | null;
   viewportMobile: boolean;
@@ -410,6 +439,13 @@ export interface TargetState {
   screencastAckCount?: number;
   extraHttpHeaders: Record<string, string>;
   userAgentOverride: string;
+  mouseMove?: MouseMoveDebounce; // since the first move (input.ts)
+}
+
+export interface MouseMoveDebounce {
+  lastDispatchAt: number;
+  pending: { init: MouseEventInit; sessionId: string | undefined } | null;
+  timerHandle: ReturnType<typeof setTimeout> | 0;
 }
 
 export interface CompiledScriptMeta {

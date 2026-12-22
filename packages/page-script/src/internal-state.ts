@@ -5,6 +5,7 @@
 // Bundle this sibling once so PageScript and the separate DOM shim share its state.
 
 import type { UpstreamMessage } from "@kitesurf/jsrpc-types/page-script";
+import type { HistoryEntryRecord } from "@kitesurf/jsrpc-types/shared";
 
 export const DEFAULT_VIEWPORT_WIDTH_PX = 1280;
 export const DEFAULT_VIEWPORT_HEIGHT_PX = 720;
@@ -215,6 +216,13 @@ export interface FontLoadRequest {
   text: string;
 }
 
+// The form owner of a form-associated custom element, and whether it is disabled by itself or by a
+// fieldset around it.
+export interface FormState {
+  readonly form: object | null;
+  readonly disabled: boolean;
+}
+
 // The hooks dom-shim, page-script and the wasm core call each other through. Declared beside the
 // record so both packages type it the same way without importing each other; dom-shim objects are
 // `object` here for the same reason as BundleDiag's `unknown`. All optional: each side installs
@@ -254,12 +262,27 @@ export interface KitesurfInternals {
   demandDeferredFonts?: () => boolean;
   // Custom-element registry hooks; page-script owns the registry.
   notifyConnected?: (root: object) => void;
-  upgradeCustomElement?: (element: object, tagName: string) => void;
+  upgradeCustomElement?: (element: object, tagName: string, mayHaveIs: boolean) => void;
   upgradeParsedCustomElements?: (nodeIds: readonly number[]) => void;
   // Present once a class with the callback is defined, so a page without one never looks for
   // elements in what it removes. The elements are the upgraded ones, in tree order.
-  queueDisconnected?: (elements: readonly object[]) => void;
+  queueDisconnected?: (elements: readonly object[], leavingId: number) => void;
   queueAdopted?: (elements: readonly object[], from: unknown, to: unknown) => void;
+  // For elements that a script moves into a parsed document. The first tells whether an element is
+  // upgraded, and keeps it so there. The second is for those that are now in the document.
+  releaseUpgraded?: (element: object) => boolean;
+  queueConnected?: (elements: readonly object[]) => void;
+  // Whether the element is an instance of the class that its own name was defined with.
+  // attachInternals serves no other element.
+  isAutonomousElement?: (element: object) => boolean;
+  // Present once a class that extends a built-in element is defined, so that only then the walks
+  // look at `is` attributes. It tells whether the class is one of those.
+  isCustomizedBuiltin?: (elementClass: object) => boolean;
+  customElementDisables?: (element: object, feature: string) => boolean;
+  // Present once a form-associated class is defined, so a form without such a control never asks
+  // about its descendants.
+  isFormAssociated?: (element: object) => boolean;
+  queueFormReset?: (element: object) => void;
   customElementObservesAttribute?: (element: object, name: string) => boolean;
   notifyCustomElementAttributeChanged?: (
     element: object,
@@ -271,11 +294,15 @@ export interface KitesurfInternals {
 
   // Installed by dom-shim for page-script. createElementNoUpgrade mints a wrapper with no
   // custom-element upgrade, for page-script's HTMLElement constructor.
-  createElementNoUpgrade?: (tag: string) => unknown;
+  createElementNoUpgrade?: (tag: string, is?: string) => unknown;
+  isValueOf?: (element: object) => string | null;
   inScriptlessDocument?: (node: { _id: number }) => boolean;
   // Runs an element's callbacks, in order, when the running DOM operation is done, or at once
   // when none runs. They must not throw.
   queueReactions?: (element: object, reactions: ReadonlyArray<() => void>) => void;
+  // With the id of a root that is about to leave the tree, the state that the element has then.
+  // The tree changes only after the callbacks of a removal are queued.
+  formStateOf?: (element: object, leavingId?: number) => FormState;
   reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;
@@ -284,6 +311,24 @@ export interface KitesurfInternals {
   // Record a fragment navigation in the page's session history and queue its events. Call it
   // before the URL and the scroll position change: the entry being left keeps both.
   enterFragment?: (url: string, replace: boolean) => void;
+  // Move `delta` entries as history.go does, for a client's back and forward. False when this
+  // document has no entry with `url` there: another document's entry has to be loaded.
+  traverseHistory?: (delta: number, url: string) => boolean;
+  // The document's own entries with their states as text, read when it is unloaded. The engine
+  // gives them back to the next document that has them.
+  historyEntries?: () => HistoryEntryRecord[];
+  // A child frame's history.length counts the tab's entries, whose number the engine reports.
+  // The frame's own pushes come on top.
+  setHistoryLength?: (length: number) => void;
+  // A frame of the page went to another document after its first: add a step to the history. Both
+  // are named as in HistoryEntryRecord.frames. The page's own entry stays the current one.
+  enterFrameStep?: (frame: object, from: string, to: string) => void;
+  // Name the frames in the markup, in document order, before a script can move them. The steps
+  // that the engine gave back name them by number.
+  adoptFrames?: (frames: readonly object[]) => void;
+  // The documents of the frames that were navigated, at the current step. A page loaded again
+  // brings its frames back to them.
+  currentFrames?: () => ReadonlyMap<object, string>;
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;

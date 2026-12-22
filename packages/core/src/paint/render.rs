@@ -17,8 +17,9 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::FragmentId;
 
 use crate::paint::canvas::raster_hash;
+use crate::paint::damage::{damage_area, spread, DamageArea};
 use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
-use crate::wave_doc::WaveDoc;
+use crate::wave_doc::{count_visits, WaveDoc};
 use crate::{DomHandle, LayoutMode};
 
 // Mirrors the damage-summary cap: past it a list reads as overflow,
@@ -74,6 +75,7 @@ struct DamageSummary {
     layout_overflow: bool,
     paint_overflow: bool,
     ink_overflow: bool,
+    area: DamageArea,
 }
 
 // One damage summary is drained per read, so a second reader would starve the
@@ -119,6 +121,7 @@ fn merge_damage(into: &mut DamageSummary, from: &DamageSummary) {
     into.layout_overflow |= from.layout_overflow;
     into.paint_overflow |= from.paint_overflow;
     into.ink_overflow |= from.ink_overflow;
+    into.area.add(from.area);
 }
 
 impl DamageFanout {
@@ -181,17 +184,20 @@ impl RbiImageRecency {
     ) {
         self.note(scene.image_hashes());
         self.last_seen.retain(|h, _| cache.contains_key(h));
-        let encoded: usize = cache
+        // The document still has the bytes of most images as they were loaded, and those cost
+        // nothing here. The rest is only for a renderer that asks for it after the frame.
+        let is_shared = |i: &crate::paint::scene_record::ImageInfo| i.wire_bytes.strong_count() > 1;
+        let held: usize = cache
             .values()
-            .filter(|i| i.format == 1)
+            .filter(|i| !is_shared(i))
             .map(|i| i.wire_bytes.data().len())
             .sum();
-        if encoded <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
+        if held <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
             return;
         }
         let oldest_kept = self.record.saturating_sub(RBI_IMAGE_KEEP_RECORDS - 1);
         let last_seen = &self.last_seen;
-        cache.retain(|h, i| i.format != 1 || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
+        cache.retain(|h, i| is_shared(i) || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
         self.last_seen.retain(|h, _| cache.contains_key(h));
     }
 }
@@ -220,9 +226,12 @@ fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
 
 const SHADOW_BLUR_REACH: f64 = 2.5;
 
-fn outset_reach(styles: &::style::properties::ComputedValues) -> Option<f64> {
+/// How far from its box or text an element draws, or `None` if a filter carries that further. One
+/// that only recolors does not.
+pub(super) fn outset_reach(styles: &::style::properties::ComputedValues) -> Option<f64> {
+    use ::style::computed_values::border_collapse::T as BorderCollapse;
     let effects = styles.get_effects();
-    if !effects.filter.0.is_empty() {
+    if spread(&effects.filter.0) > 0.0 {
         return None;
     }
     let shadow = |dx: f32, dy: f32, blur: f32, spread: f32| {
@@ -251,6 +260,13 @@ fn outset_reach(styles: &::style::properties::ComputedValues) -> Option<f64> {
         };
         own = own.max(width + offset);
     }
+    if styles.get_inherited_table().border_collapse == BorderCollapse::Collapse {
+        // Collapsed borders lie half in the cells beside them.
+        // The side that wins is as wide as it was declared.
+        let border = wave_paint::style_extract::computed_border_widths(styles);
+        let sides = [border.top, border.right, border.bottom, border.left];
+        own = own.max(sides.into_iter().fold(0.0, f32::max).into());
+    }
     Some(own)
 }
 
@@ -269,6 +285,7 @@ fn paint_outset(doc: &WaveDoc, node_id: NodeId) -> Option<f64> {
     let mut reach: f64 = 0.0;
     let mut stack = vec![node_id];
     while let Some(id) = stack.pop() {
+        count_visits(1);
         stack.extend(doc.dom.children(id));
         let Some(computed) = doc.dom.with_computed_style(id, outset_reach) else {
             continue;
@@ -304,6 +321,7 @@ fn walk_fragment_subtree(
         let Some(fragment) = tree.get(id) else {
             continue;
         };
+        count_visits(1);
         visit(id, fragment);
         let mut child = fragment.first_child;
         while let Some(child_id) = child {
@@ -313,7 +331,7 @@ fn walk_fragment_subtree(
     }
 }
 
-fn fragment_document_affine(
+pub(super) fn fragment_document_affine(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: &wave_layout::query::ScrollState,
@@ -376,7 +394,7 @@ fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
     Some(fragment_document_affine(tree, frag_id, doc.layout.scroll()))
 }
 
-fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
+pub(super) fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
     let rect = kurbo::Rect::new(
         f64::from(local.x),
         f64::from(local.y),
@@ -386,7 +404,7 @@ fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
     affine.transform_rect_bbox(rect)
 }
 
-fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> PhysicalRect {
+pub(super) fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> PhysicalRect {
     let ink = fragment.ink_overflow(tree);
     let border_local = PhysicalRect {
         x: 0.0,
@@ -403,7 +421,10 @@ fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> PhysicalRect 
     }
 }
 
-fn clamped_root_scroll(doc: &WaveDoc, tree: &FragmentTree) -> wave_layout::query::ScrollState {
+pub(super) fn clamped_root_scroll(
+    doc: &WaveDoc,
+    tree: &FragmentTree,
+) -> wave_layout::query::ScrollState {
     let mut scroll = doc.layout.scroll().clone();
     let Some(root) = tree.root() else {
         return scroll;
@@ -426,7 +447,7 @@ fn clamped_root_scroll(doc: &WaveDoc, tree: &FragmentTree) -> wave_layout::query
     scroll
 }
 
-fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
+pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::values::computed::Overflow;
     let tree = doc.layout.fragments();
     let scroll = clamped_root_scroll(doc, tree);
@@ -541,6 +562,7 @@ fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
     use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     let mut ids = Vec::new();
+    count_visits(doc.dom.node_count());
     for (id, _) in doc.dom.iter_nodes() {
         let Some(check) = doc.dom.with_computed_style(id, |styles| {
             if styles
@@ -629,11 +651,35 @@ pub(crate) fn root_scroll(doc: &WaveDoc) -> PhysicalPoint {
         })
 }
 
-fn ensure_visible_shaped(doc: &mut WaveDoc) {
+/// Scroll the page to the first of the document `rows` that a frame paints, and shape their text.
+/// A capture can have more rows than layout and scrolling keep shaped below the screen.
+fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
+    // This comes before the page moves, because a capture moves it back. A hit test then reads the
+    // lines that are on screen, and shapes none.
+    layout.evict_far_text();
+    layout.set_page_scroll(x, rows.0);
+    let keep = layout.inline_keep_extent();
+    let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
+    layout.set_inline_keep_extent(Some(extent));
     layout.ensure_visible_inline_shaped(dom, text);
+    layout.set_inline_keep_extent(keep);
+}
+
+/// Shape the text in the document `rows` of a clip that starts at `x`. One on the screen takes what
+/// a frame of the whole screen has, so that a small repaint does not look for text around itself.
+fn scroll_to_clip(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
+    let scroll = root_scroll(doc);
+    let screen = (scroll.y, scroll.y + doc.dom.viewport().height);
+    // Clips start on whole pixels, and the page can be scrolled by less than one.
+    // Text is shaped far enough around the screen to cover the difference.
+    if rows.0 > screen.0 - 1.0 && rows.1 < screen.1 + 1.0 {
+        scroll_to_rows(doc, scroll.x, screen);
+    } else {
+        scroll_to_rows(doc, x, rows);
+    }
 }
 
 pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
@@ -674,10 +720,46 @@ fn push_damage_nodes(
 fn clear_full_frame_damage(doc: &mut WaveDoc) {
     doc.pending_summary_damage = Damage::NONE;
     doc.last_resolve_damage = Damage::NONE;
+    clear_damaged_nodes(doc);
+    // The layout for the frame left this flag in the document. The next reader would take it for
+    // damage that no list names, which is the whole page.
+    if doc.dom.damage() == Damage::PAINT {
+        let _ = doc.dom.take_damage();
+    }
+}
+
+fn clear_damaged_nodes(doc: &mut WaveDoc) {
     doc.last_resolve_changed_nodes.clear();
     doc.last_resolve_paint_nodes.clear();
     doc.last_resolve_ink_nodes.clear();
-    doc.scroll_damage_nodes.clear();
+    doc.repainted_nodes.clear();
+    doc.moved_ink = DamageArea::Nothing;
+}
+
+/// Where the page changed, if all that did is a restyle or repaint of nodes that are listed. Their
+/// lists have no limit, because one rect takes the place of any number of nodes.
+fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> DamageArea {
+    let restyled = doc.last_resolve_paint_nodes.iter();
+    let nodes: Vec<NodeId> = restyled.chain(&doc.repainted_nodes).copied().collect();
+    // The ticks of an animation leave no flags, whatever they change.
+    // Only the lists tell that there were any.
+    if flags.is_empty() && is_list_complete && nodes.is_empty() {
+        return DamageArea::Nothing;
+    }
+    if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || nodes.is_empty() {
+        return DamageArea::WholePage;
+    }
+    let tree = doc.layout.fragments();
+    let are_fields = nodes.iter().all(|&node| tree.field_of(node).is_some());
+    if tree.has_evicted() && !are_fields {
+        // A layout far down the page leaves its text without lines until a frame needs them.
+        // Without lines, nothing tells where the text is. The box of a field needs none.
+        let (scroll, height) = (root_scroll(doc), doc.dom.viewport().height);
+        scroll_to_rows(doc, scroll.x, (scroll.y, scroll.y + height));
+    }
+    let mut area = doc.moved_ink;
+    area.add(damage_area(doc, &nodes, &[]));
+    area
 }
 
 fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
@@ -685,9 +767,17 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
     let flags = resolved | doc.dom.take_damage();
     doc.pending_summary_damage = Damage::NONE;
     doc.last_resolve_damage = Damage::NONE;
+    // A restyled pseudo-element is only a changed node, since its box may lie outside its
+    // element. The paint list alone would then leave its old pixels in a partial frame.
+    let paint_list_is_complete =
+        doc.last_resolve_paint_nodes.len() == doc.last_resolve_changed_nodes.len();
+    let mut summary = DamageSummary {
+        area: changed_area(doc, flags, paint_list_is_complete),
+        ..Default::default()
+    };
     if flags.is_empty() {
-        doc.scroll_damage_nodes.clear();
-        return DamageSummary::default();
+        clear_damaged_nodes(doc);
+        return summary;
     }
     let layout = flags.contains(Damage::CONSTRUCT_BOX)
         || flags.contains(Damage::LAYOUT)
@@ -695,11 +785,6 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
         || flags.contains(Damage::COUNTERS)
         || flags.contains(Damage::SLOTS);
     let resolved_nodes = !resolved.is_empty();
-    // A restyled pseudo-element is only a changed node, since its box may lie outside its
-    // element. The paint list alone would then leave its old pixels in a partial frame.
-    let paint_list_is_complete =
-        doc.last_resolve_paint_nodes.len() == doc.last_resolve_changed_nodes.len();
-    let mut summary = DamageSummary::default();
     if layout {
         if resolved_nodes && !doc.last_resolve_changed_nodes.is_empty() {
             push_damage_nodes(
@@ -721,18 +806,14 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
             }
         }
     } else if flags.contains(Damage::PAINT) {
-        if !doc.scroll_damage_nodes.is_empty() {
-            let scroll_nodes = std::mem::take(&mut doc.scroll_damage_nodes);
+        let is_named = !(doc.last_resolve_paint_nodes.is_empty() && doc.repainted_nodes.is_empty());
+        if paint_list_is_complete && is_named {
             push_damage_nodes(
                 &doc.dom,
-                &scroll_nodes,
+                &doc.repainted_nodes,
                 &mut summary.paint_nodes,
                 &mut summary.paint_overflow,
             );
-        } else if resolved_nodes
-            && paint_list_is_complete
-            && (!doc.last_resolve_paint_nodes.is_empty() || !doc.last_resolve_ink_nodes.is_empty())
-        {
             push_damage_nodes(
                 &doc.dom,
                 &doc.last_resolve_paint_nodes,
@@ -758,12 +839,7 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
             }
         }
     }
-    doc.scroll_damage_nodes.clear();
-    if resolved_nodes {
-        doc.last_resolve_changed_nodes.clear();
-        doc.last_resolve_paint_nodes.clear();
-        doc.last_resolve_ink_nodes.clear();
-    }
+    clear_damaged_nodes(doc);
     summary
 }
 
@@ -790,7 +866,7 @@ fn store_iframe_image(
         doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         1
     } else {
-        doc.mark_damage(Damage::PAINT);
+        doc.mark_repainted(node);
         0
     }
 }
@@ -904,8 +980,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         let entry_scroll = root_scroll(&doc);
-        doc.layout.set_page_scroll(sx as f32, sy as f32);
-        ensure_visible_shaped(&mut doc);
+        scroll_to_clip(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
         // A document crop paints at scroll 0 so fixed boxes stay at the clip origin;
         // a viewport fragment keeps the entry scroll so fixed boxes stay pinned.
         if document_crop {
@@ -970,7 +1045,10 @@ impl DomHandle {
         drop(doc);
         if rc == 1 {
             if layout_matches {
-                let mut summary = DamageSummary::default();
+                let mut summary = DamageSummary {
+                    area: DamageArea::WholePage,
+                    ..Default::default()
+                };
                 summary.paint_nodes.push(internal_id);
                 let mut fan = self.damage_fanout.borrow_mut();
                 fan.owe(&summary);
@@ -1015,6 +1093,7 @@ impl DomHandle {
             s = owed;
         }
         drop(fan);
+        let area = s.area.to_json(root_scroll(&doc));
         let mut node_handles = self.node_handles.borrow_mut();
         let mut ids = |v: &[NodeId]| {
             let mut out = String::from("[");
@@ -1028,7 +1107,8 @@ impl DomHandle {
             out
         };
         format!(
-            "{{\"layout\":{},\"paint\":{},\"ink\":{},\"layoutOverflow\":{},\"paintOverflow\":{}}}",
+            "{{\"layout\":{},\"paint\":{},\"ink\":{},\"layoutOverflow\":{},\"paintOverflow\":{},\
+             \"area\":{area}}}",
             ids(&s.layout_nodes),
             ids(&s.paint_nodes),
             ids(&s.ink_nodes),
@@ -1199,9 +1279,8 @@ impl DomHandle {
         let w = viewport.width as u32;
         let h = viewport.height as u32;
 
-        doc.layout
-            .set_page_scroll(scroll_x.max(0) as f32, scroll_y.max(0) as f32);
-        ensure_visible_shaped(&mut doc);
+        let top = scroll_y.max(0) as f32;
+        scroll_to_rows(&mut doc, scroll_x.max(0) as f32, (top, top + h as f32));
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = RecordingScene::new();
@@ -1289,6 +1368,13 @@ impl DomHandle {
         self.staged_scene.borrow().as_ptr() as u32
     }
 
+    /// Drops the staged scene once JS has its copy. It would lie beside the next one until that
+    /// is recorded, and linear memory never gives back what both took.
+    #[wasm_bindgen(js_name = "releaseStagedScene")]
+    pub fn release_staged_scene(&self) {
+        drop(self.staged_scene.take());
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn render_scene_inner(
         &self,
@@ -1323,8 +1409,8 @@ impl DomHandle {
         let render_h = h
             .saturating_add(effective_overdraw_top)
             .saturating_add(overdraw_bottom);
-        doc.layout.set_page_scroll(sx as f32, render_top_y as f32);
-        ensure_visible_shaped(&mut doc);
+        let rows = (render_top_y as f32, (render_top_y + render_h) as f32);
+        scroll_to_rows(&mut doc, sx as f32, rows);
 
         let mut cache_ref = match self.rbi_glyph_cache.try_borrow_mut() {
             Ok(c) => c,
@@ -1641,8 +1727,7 @@ impl DomHandle {
         let h = viewport.height as u32;
         let sx = scroll_x.max(0) as u32;
         let sy = scroll_y.max(0) as u32;
-        doc.layout.set_page_scroll(sx as f32, sy as f32);
-        ensure_visible_shaped(&mut doc);
+        scroll_to_rows(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = RecordingScene::new();

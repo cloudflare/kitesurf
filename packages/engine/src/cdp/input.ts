@@ -18,9 +18,11 @@ import {
   emitInputNavigationStarted,
   formPostContentType,
   initiatorOriginOf,
-  recordNavigationHistory,
+  navigateFromPage,
+  recordDocumentEntry,
 } from "./page.ts";
 import { applyCookieWrites } from "./runtime.ts";
+import { pickTarget } from "./target.ts";
 import { terminalSceneWheelQueue } from "./scene-stream.ts";
 import {
   fenceWheelQueues,
@@ -32,19 +34,6 @@ import {
 } from "./wheel-queue.ts";
 
 const MOUSE_MOVE_THROTTLE_MS = 33;
-
-interface PendingMove {
-  init: MouseEventInit;
-  sessionId: string | undefined;
-}
-
-interface MouseMoveDebounce {
-  lastDispatchAt: number;
-  pending: PendingMove | null;
-  timerHandle: ReturnType<typeof setTimeout> | 0;
-}
-
-const mouseMoveDebounce = new Map<string, MouseMoveDebounce>();
 
 function currentWheelState(
   ctx: DispatchCtx,
@@ -360,6 +349,7 @@ export const inputDomain = defineDomain("Input", {
         location: p.location ?? 0,
         repeat: p.autoRepeat === true,
         ttyKeyboard: ctx.browser.ttyKeyboard || !!ctx.browser.ttyUaCss,
+        ...(p.commands?.length ? { commands: p.commands } : {}),
       };
       const releaseWheelFences = await fenceWheelQueues(
         ctx.browser,
@@ -474,12 +464,7 @@ function scheduleMouseMove(
   init: MouseEventInit,
   sessionId: string | undefined,
 ): void {
-  const targetId = target.targetId;
-  let state = mouseMoveDebounce.get(targetId);
-  if (!state) {
-    state = { lastDispatchAt: 0, pending: null, timerHandle: 0 };
-    mouseMoveDebounce.set(targetId, state);
-  }
+  const state = (target.mouseMove ??= { lastDispatchAt: 0, pending: null, timerHandle: 0 });
 
   const now = Date.now();
   const sinceLast = now - state.lastDispatchAt;
@@ -504,7 +489,7 @@ function scheduleMouseMove(
 }
 
 async function flushPendingMove(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const state = mouseMoveDebounce.get(target.targetId);
+  const state = target.mouseMove;
   if (!state) return;
   if (state.timerHandle) {
     clearTimeout(state.timerHandle);
@@ -529,18 +514,6 @@ async function dispatchMouseMove(
     const result = await pageScript.dispatchMouseEvent("mousemove", init);
     applyReply(ctx, target, pageScript, result, sessionId);
   } catch {}
-}
-
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | undefined {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
 }
 
 function mapMouseType(cdp: string): string | null {
@@ -588,26 +561,26 @@ function applyReply(
   result: JsWindowDrain,
   sessionId: string | undefined,
 ): void {
-  emitConsole(ctx, result.console, sessionId);
+  emitConsole(ctx, target, result.console, sessionId);
   emitMutations(ctx, target, result.cdpMutations);
   applyCookieWrites(ctx, target, result.cookieWrites, pageScript, null);
 }
 
 function emitConsole(
   ctx: DispatchCtx,
+  target: TargetState,
   entries: ConsoleEntry[] | undefined,
   sessionId: string | undefined,
 ): void {
   if (!entries || entries.length === 0) return;
-  const target = pickTarget(ctx, sessionId);
-  const ctxId = target?.defaultContextId || 1;
+  const ctxId = target.defaultContextId || 1;
   for (const e of entries) {
     const ev = consoleEntryToCdpEvent(e, ctxId);
     ctx.emit({ method: ev.method, params: ev.params, sessionId });
   }
 }
 
-type NavigationResult = Parameters<typeof maybeFollowAnchor>[1];
+type NavigationResult = Parameters<typeof maybeFollowAnchor>[2];
 
 interface FormPost {
   url: string;
@@ -645,7 +618,7 @@ async function followNavigation(
 ): Promise<void> {
   if (!startsNavigation(result)) return;
   const loaderId = announceNavigation(ctx, target, result, sessionId);
-  const navigation = maybeFollowAnchor(ctx, result, sessionId, loaderId, initiatorOrigin);
+  const navigation = maybeFollowAnchor(ctx, target, result, sessionId, loaderId, initiatorOrigin);
   if (wait) return navigation;
   const pending: Promise<void> = navigation
     .catch((err: unknown) =>
@@ -678,8 +651,11 @@ function announceNavigation(
   return loaderId;
 }
 
+// The navigation is the clicked tab's, so the target is passed on and never looked up again: the
+// session can detach while the page answers, and a lookup then finds the first tab.
 async function maybeFollowAnchor(
   ctx: DispatchCtx,
+  target: TargetState,
   result:
     | {
         navigateTo?: string | null;
@@ -697,63 +673,34 @@ async function maybeFollowAnchor(
   loaderId: string | undefined,
   initiatorOrigin: string,
 ): Promise<void> {
-  const announced = loaderId ? { _kitesurfLoaderId: loaderId } : {};
   const navigateTo = result?.navigateTo;
   const hashNavigateTo = result?.hashNavigateTo;
   const navigatePost = formPost(result);
+  const started = {
+    _kitesurfInitiatorOrigin: initiatorOrigin,
+    _kitesurfStartedBy: "input",
+    _kitesurfLoaderId: loaderId,
+  } as const;
   if (navigatePost) {
-    const { dispatch } = await import("./dispatch.ts");
-    try {
-      await dispatch(ctx, {
-        id: -1,
-        method: "Page.navigate",
-        params: {
-          url: navigatePost.url,
-          _kitesurfInternal: true,
-          _kitesurfPostData: navigatePost.postData,
-          _kitesurfPostContentType: navigatePost.postContentType,
-          _kitesurfInitiatorOrigin: initiatorOrigin,
-          _kitesurfStartedBy: "input",
-          ...announced,
-        },
-        sessionId,
-      });
-    } catch (err) {
-      console.warn(
-        "kitesurf: form-POST Page.navigate failed:",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-    return;
+    const params = {
+      url: navigatePost.url,
+      _kitesurfPostData: navigatePost.postData,
+      _kitesurfPostContentType: navigatePost.postContentType,
+      ...started,
+    };
+    return navigateFromPage(ctx, target, "form-POST", params, sessionId);
   }
   if (typeof navigateTo === "string" && navigateTo.length > 0) {
-    const { dispatch } = await import("./dispatch.ts");
-    try {
-      await dispatch(ctx, {
-        id: -1,
-        method: "Page.navigate",
-        params: {
-          url: navigateTo,
-          _kitesurfInternal: true,
-          _kitesurfInitiatorOrigin: initiatorOrigin,
-          _kitesurfReferrerPolicy: result?.navigateReferrerPolicy || undefined,
-          _kitesurfStartedBy: "input",
-          ...announced,
-        },
-        sessionId,
-      });
-    } catch (err) {
-      console.warn(
-        "kitesurf: anchor-follow Page.navigate failed:",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-    return;
+    const params = {
+      url: navigateTo,
+      _kitesurfReferrerPolicy: result?.navigateReferrerPolicy || undefined,
+      ...started,
+    };
+    return navigateFromPage(ctx, target, "anchor-follow", params, sessionId);
   }
   if (typeof hashNavigateTo === "string" && hashNavigateTo.length > 0) {
-    const target = pickTarget(ctx, sessionId);
-    if (!target || !isFragmentChange(target, hashNavigateTo)) return;
-    if (target.url !== hashNavigateTo) recordNavigationHistory(target, hashNavigateTo, "link");
+    if (!isFragmentChange(target, hashNavigateTo)) return;
+    if (target.url !== hashNavigateTo) recordDocumentEntry(target, hashNavigateTo);
     target.url = hashNavigateTo;
     const main = target.frames.get(target.frameId);
     if (main) {

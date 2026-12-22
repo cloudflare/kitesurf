@@ -14,7 +14,8 @@ use servo_arc::Arc;
 use style::context::QuirksMode;
 use style::counter_style::{
     parse_counter_style_body, parse_counter_style_name_definition, CounterStyleRule,
-    DescriptorId as CounterStyleDescriptorId,
+    DescriptorId as CounterStyleDescriptorId, DescriptorParser as CounterStyleDescriptorParser,
+    Descriptors as CounterStyleDescriptors,
 };
 use style::font_face::{parse_font_face_block, DescriptorId, Descriptors};
 use style::media_queries::MediaList;
@@ -34,8 +35,9 @@ use style::typed_om::{
     numeric_declaration::NumericDeclaration, MathValue, NumericValue, PerspectiveValue, ToTyped,
     TransformComponent, TypedValue, UnparsedSegment,
 };
+use style::values::CustomIdent;
 use style::values::specified::calc::{CalcNode, CalcParseFlags, PercentageContext};
-use style_traits::{CssWriter, ParseError, ParsingMode, StyleParseErrorKind, ToCss};
+use style_traits::{ParseError, ParsingMode, StyleParseErrorKind, ToCss};
 use wasm_bindgen::prelude::*;
 
 #[derive(serde::Serialize)]
@@ -433,13 +435,16 @@ struct CounterStyleRuleDto {
     descriptors: Vec<CounterStyleDescriptorDto>,
 }
 
-fn parse_counter_style_rule(css: &str) -> Result<CounterStyleRule, String> {
-    let url_data = url::Url::parse("about:kitesurf-counter-style")
+fn counter_style_url_data() -> Result<UrlExtraData, String> {
+    url::Url::parse("about:kitesurf-counter-style")
         .map(UrlExtraData::from)
-        .map_err(|_| "could not create CSS parser URL".to_string())?;
-    let context = ParserContext::new(
+        .map_err(|_| "could not create CSS parser URL".to_string())
+}
+
+fn counter_style_context(url_data: &UrlExtraData) -> ParserContext<'_> {
+    ParserContext::new(
         Origin::Author,
-        &url_data,
+        url_data,
         None,
         ParsingMode::DEFAULT,
         QuirksMode::NoQuirks,
@@ -447,11 +452,16 @@ fn parse_counter_style_rule(css: &str) -> Result<CounterStyleRule, String> {
         None,
         None,
         Default::default(),
-    );
+    )
+}
+
+fn parse_counter_style<T>(
+    css: &str,
+    parse_body: impl FnOnce(CustomIdent, &mut Parser) -> Result<T, ParseError>,
+) -> Result<T, String> {
     let mut input = Parser::new(css);
     input
         .parse_entirely(|input| {
-            let location = input.current_source_location();
             let is_counter_style = matches!(
                 input.next(),
                 Ok(Token::AtKeyword(name)) if name.eq_ignore_ascii_case("counter-style")
@@ -461,11 +471,88 @@ fn parse_counter_style_rule(css: &str) -> Result<CounterStyleRule, String> {
             }
             let name = parse_counter_style_name_definition(input)?;
             input.expect_curly_bracket_block()?;
-            input.parse_nested_block(|input| {
-                parse_counter_style_body(name, &context, input, location)
-            })
+            input.parse_nested_block(|input| parse_body(name, input))
         })
         .map_err(|_| "invalid @counter-style rule".to_string())
+}
+
+/// The rule, if it defines a counter style. One without symbols, for example, does not, and then
+/// only `parse_counter_style_parts` can read it.
+fn parse_counter_style_rule(
+    css: &str,
+    context: &ParserContext,
+) -> Result<CounterStyleRule, String> {
+    parse_counter_style(css, |name, input| {
+        let location = input.current_source_location();
+        parse_counter_style_body(name, context, input, location)
+    })
+}
+
+/// The parts of a rule that may define no counter style. Stylo makes no rule of that one, but the
+/// CSSOM lists it, and a script can still complete it.
+fn parse_counter_style_parts(
+    css: &str,
+    context: &ParserContext,
+) -> Result<(CustomIdent, CounterStyleDescriptors), String> {
+    parse_counter_style(css, |name, input| {
+        let mut descriptors = CounterStyleDescriptors::default();
+        let mut parser = CounterStyleDescriptorParser {
+            context,
+            descriptors: &mut descriptors,
+        };
+        // As in every declaration block, a descriptor that does not parse only drops itself. The
+        // others are what `cssText` shows.
+        RuleBodyParser::new(input, &mut parser).for_each(drop);
+        Ok((name, descriptors))
+    })
+}
+
+/// Set one descriptor of a rule that defines no counter style. A change of the symbols or of the
+/// system is only allowed if the rule defines one afterwards.
+fn set_incomplete_counter_style(
+    css: &str,
+    context: &ParserContext,
+    id: CounterStyleDescriptorId,
+    value: &str,
+) -> Result<CounterStyleRuleDto, String> {
+    let (name, mut descriptors) = parse_counter_style_parts(css, context)?;
+    descriptors
+        .set(id, context, &mut Parser::new(value))
+        .map_err(|_| "invalid counter style descriptor".to_string())?;
+    let dto = counter_style_dto(&name, &descriptors)?;
+    let decides_validity = matches!(
+        id,
+        CounterStyleDescriptorId::System
+            | CounterStyleDescriptorId::Symbols
+            | CounterStyleDescriptorId::AdditiveSymbols
+    );
+    if decides_validity {
+        parse_counter_style_rule(&dto.css_text(), context)?;
+    }
+    Ok(dto)
+}
+
+fn change_counter_style(
+    css: &str,
+    context: &ParserContext,
+    field: &str,
+    value: &str,
+) -> Result<CounterStyleRuleDto, String> {
+    if field == "name" {
+        let (_, descriptors) = parse_counter_style_parts(css, context)?;
+        let name = Parser::new(value)
+            .parse_entirely(parse_counter_style_name_definition)
+            .map_err(|_| "invalid counter style name".to_string())?;
+        return counter_style_dto(&name, &descriptors);
+    }
+    let id = counter_style_descriptor_id(field)
+        .ok_or_else(|| "unknown counter style descriptor".to_string())?;
+    let Ok(mut rule) = parse_counter_style_rule(css, context) else {
+        return set_incomplete_counter_style(css, context, id, value);
+    };
+    rule.set_descriptor(id, context, &mut Parser::new(value))
+        .map_err(|_| "invalid counter style descriptor".to_string())?;
+    counter_style_dto(rule.name(), rule.descriptors())
 }
 
 fn counter_style_descriptor_id(name: &str) -> Option<CounterStyleDescriptorId> {
@@ -484,12 +571,11 @@ fn counter_style_descriptor_id(name: &str) -> Option<CounterStyleDescriptorId> {
     }
 }
 
-fn counter_style_rule_to_dto(rule: &CounterStyleRule) -> Result<CounterStyleRuleDto, String> {
-    let mut name = String::new();
-    rule.name()
-        .to_css(&mut CssWriter::new(&mut name))
-        .map_err(|_| "could not serialize counter style name".to_string())?;
-    let values = rule.descriptors();
+fn counter_style_dto(
+    name: &CustomIdent,
+    values: &CounterStyleDescriptors,
+) -> Result<CounterStyleRuleDto, String> {
+    let name = name.to_css_string();
     let mut descriptors = Vec::with_capacity(values.len());
     for index in 0..values.len() {
         let Some(id) = values.at(index) else {
@@ -507,44 +593,31 @@ fn counter_style_rule_to_dto(rule: &CounterStyleRule) -> Result<CounterStyleRule
     Ok(CounterStyleRuleDto { name, descriptors })
 }
 
+impl CounterStyleRuleDto {
+    fn css_text(&self) -> String {
+        let descriptors = self.descriptors.iter();
+        let body: String = descriptors
+            .map(|descriptor| format!("{}: {}; ", descriptor.name, descriptor.value))
+            .collect();
+        format!("@counter-style {} {{ {body}}}", self.name)
+    }
+}
+
+fn counter_style_rule(css: &str, field: &str, value: &str) -> Result<CounterStyleRuleDto, String> {
+    let url_data = counter_style_url_data()?;
+    let context = counter_style_context(&url_data);
+    if field.is_empty() {
+        let (name, descriptors) = parse_counter_style_parts(css, &context)?;
+        return counter_style_dto(&name, &descriptors);
+    }
+    change_counter_style(css, &context, field, value)
+}
+
 #[wasm_bindgen]
 pub fn ks_counter_style_rule(css: &str, field: &str, value: &str) -> Result<JsValue, JsError> {
-    let parsed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let mut rule = parse_counter_style_rule(css)?;
-        if field.is_empty() {
-            return counter_style_rule_to_dto(&rule);
-        }
-
-        let url_data = url::Url::parse("about:kitesurf-counter-style")
-            .map(UrlExtraData::from)
-            .map_err(|_| "could not create CSS parser URL".to_string())?;
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_data,
-            None,
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            Default::default(),
-            None,
-            None,
-            Default::default(),
-        );
-        let mut input = Parser::new(value);
-        if field == "name" {
-            let name = input
-                .parse_entirely(parse_counter_style_name_definition)
-                .map_err(|_| "invalid counter style name".to_string())?;
-            rule.set_name(name);
-        } else {
-            let id = counter_style_descriptor_id(field)
-                .ok_or_else(|| "unknown counter style descriptor".to_string())?;
-            rule.set_descriptor(id, &context, &mut input)
-                .map_err(|_| "invalid counter style descriptor".to_string())?;
-        }
-        counter_style_rule_to_dto(&rule)
-    }))
-    .map_err(|_| JsError::new("counter style parsing panicked"))?
-    .map_err(|error| JsError::new(&error))?;
+    let parsed = panic::catch_unwind(|| counter_style_rule(css, field, value))
+        .map_err(|_| JsError::new("counter style parsing panicked"))?
+        .map_err(|error| JsError::new(&error))?;
     serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
 }
 
@@ -864,7 +937,7 @@ fn page_property_allowed(id: NonCustomPropertyId) -> bool {
     id.unaliased() != NonCustomPropertyId::from(LonghandId::Transform)
 }
 
-fn property_allowed_in_rule(rule_type: CssRuleType, id: &PropertyId) -> bool {
+pub(super) fn property_allowed_in_rule(rule_type: CssRuleType, id: &PropertyId) -> bool {
     if rule_type != CssRuleType::Page {
         return true;
     }
@@ -884,7 +957,7 @@ fn strip_disallowed_page_declarations(
     }
 }
 
-fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
+pub(super) fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
     ParserContext::new(
         Origin::Author,
         url_data,
@@ -903,6 +976,50 @@ fn parse_font_face_descriptors(css: &str, url_data: &UrlExtraData) -> Descriptor
     let mut parser = Parser::new(css);
     let location = parser.current_source_location();
     parse_font_face_block(&context, &mut parser, location).descriptors
+}
+
+/// `block` with `value` for the property `id`, or nothing if that is invalid or changes nothing.
+/// CSSOM parses the one value, so an `!important` in it is an error.
+pub(super) fn with_property(
+    block: &PropertyDeclarationBlock,
+    id: PropertyId,
+    value: &str,
+    importance: Importance,
+    url_data: &UrlExtraData,
+    rule_type: CssRuleType,
+) -> Option<PropertyDeclarationBlock> {
+    let mut declarations = SourcePropertyDeclaration::default();
+    parse_one_declaration_into(
+        &mut declarations,
+        id,
+        value,
+        Origin::Author,
+        url_data,
+        None,
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        rule_type,
+    )
+    .ok()?;
+    let mut updates = SourcePropertyDeclarationUpdate::default();
+    if !block.prepare_for_update(&declarations, importance, &mut updates) {
+        return None;
+    }
+    let mut changed = block.clone();
+    changed.update(declarations.drain(), importance, &mut updates);
+    Some(changed)
+}
+
+/// `block` without the property `id`, or nothing if it is not there. A caller that gets nothing has
+/// no change to announce.
+pub(super) fn without_property(
+    block: &PropertyDeclarationBlock,
+    id: &PropertyId,
+) -> Option<PropertyDeclarationBlock> {
+    let first = block.first_declaration_to_remove(id)?;
+    let mut changed = block.clone();
+    changed.remove_property(id, first);
+    Some(changed)
 }
 
 impl RuleStyleDeclarationStore {
@@ -1117,27 +1234,12 @@ impl RuleStyleDeclarationStore {
                 let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
                     return false;
                 };
-                let mut declarations = SourcePropertyDeclaration::default();
-                if parse_one_declaration_into(
-                    &mut declarations,
-                    id,
-                    value,
-                    Origin::Author,
-                    &self.url_data,
-                    None,
-                    ParsingMode::DEFAULT,
-                    QuirksMode::NoQuirks,
-                    *rule_type,
-                )
-                .is_err()
-                {
+                let url_data = &self.url_data;
+                let changed = with_property(block, id, value, importance, url_data, *rule_type);
+                let Some(changed) = changed else {
                     return false;
-                }
-                let mut updates = SourcePropertyDeclarationUpdate::default();
-                if !block.prepare_for_update(&declarations, importance, &mut updates) {
-                    return false;
-                }
-                block.update(declarations.drain(), importance, &mut updates);
+                };
+                *block = changed;
                 true
             }
             RuleStyleBacking::FontFace(descriptors) => {
@@ -1207,8 +1309,8 @@ impl RuleStyleDeclarationStore {
                 let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
                     return String::new();
                 };
-                if let Some(first) = block.first_declaration_to_remove(&id) {
-                    block.remove_property(&id, first);
+                if let Some(changed) = without_property(block, &id) {
+                    *block = changed;
                     removed = true;
                 }
             }
@@ -1291,29 +1393,6 @@ pub fn ks_parse_typed_numeric_value(css_text: &str) -> Result<JsValue, JsError> 
     .map_err(|_| JsError::new("typed numeric value parsing panicked"))?
     .map_err(|error| JsError::new(&error))?;
     serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
-}
-
-#[wasm_bindgen]
-pub fn ks_serialize_inline_style(css: &str) -> String {
-    let url_data = match url::Url::parse("about:kitesurf-inline-style") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(_) => return String::new(),
-    };
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let block = parse_style_attribute(
-            css,
-            &url_data,
-            None,
-            QuirksMode::NoQuirks,
-            CssRuleType::Style,
-        );
-        let mut out = String::new();
-        if block.to_css(&mut out).is_err() {
-            return String::new();
-        }
-        out
-    }));
-    result.unwrap_or_default()
 }
 
 #[wasm_bindgen]
@@ -1420,6 +1499,56 @@ pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
     }));
     let sheet = result.unwrap_or(CdpParsedSheet { rules: Vec::new() });
     serde_wasm_bindgen::to_value(&sheet).map_err(|e| JsError::new(&e.to_string()))
+}
+
+#[cfg(test)]
+mod counter_style_rule_tests {
+    use super::counter_style_rule;
+
+    fn text(css: &str, field: &str, value: &str) -> Option<String> {
+        let rule = counter_style_rule(css, field, value).ok()?;
+        Some(rule.css_text())
+    }
+
+    #[test]
+    fn a_rule_that_defines_no_style_is_still_a_rule() {
+        for (css, expected) in [
+            ("@counter-style a {}", "@counter-style a { }"),
+            (
+                "@counter-style a { nothing: 1; prefix: '(' }",
+                "@counter-style a { prefix: \"(\"; }",
+            ),
+            (
+                "@counter-style a { system: numeric; symbols: x }",
+                "@counter-style a { system: numeric; symbols: x; }",
+            ),
+        ] {
+            assert_eq!(text(css, "", "").as_deref(), Some(expected), "{css}");
+        }
+        for css in [
+            "@counter-style none {}",
+            "@counter-style {}",
+            "@counter-style a;",
+            "a {}",
+        ] {
+            assert_eq!(text(css, "", ""), None, "{css}");
+        }
+    }
+
+    #[test]
+    fn a_script_can_complete_a_rule_that_defines_no_style() {
+        let numeric = "@counter-style a { system: numeric }";
+        let two = text(numeric, "symbols", "x y").expect("two symbols are enough");
+        assert!(two.contains("symbols: x y;"), "{two}");
+        assert_eq!(text(numeric, "symbols", "x"), None);
+        assert_eq!(text(numeric, "system", "cyclic"), None);
+        let suffix = text(numeric, "suffix", "':'").expect("a suffix changes no algorithm");
+        assert!(suffix.contains("suffix: \":\";"), "{suffix}");
+        assert_eq!(
+            text(numeric, "name", "b").as_deref(),
+            Some("@counter-style b { system: numeric; }")
+        );
+    }
 }
 
 #[cfg(test)]

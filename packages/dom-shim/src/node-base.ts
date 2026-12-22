@@ -18,6 +18,7 @@ import {
   isElementNode,
   isShadowRootNode,
   makeNodeList,
+  runAdoptionStep,
   runCloneSteps,
   runCloneStepsDeep,
   nextSyntheticId,
@@ -29,6 +30,9 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   AttrCls,
+  DOCUMENT_ID,
+  activeElement,
+  setActiveElement,
 } from "./state.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
@@ -40,13 +44,17 @@ import {
   rangeBeforeReplaceData,
   rangeAfterSplitText,
 } from "./range.js";
-import { runIteratorPreRemove } from "./traversal.js";
+import { hasNodeIterators, runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
 import {
+  carryIsValue,
   deferReactions,
   queueAdopted,
   queueDisconnected,
   queueDisconnectedChildren,
+  queueParsedAdoption,
+  queueParsedRemoval,
+  upgradeCopied,
   withCustomElementReactions,
 } from "./custom-element-reactions.js";
 import {
@@ -62,7 +70,16 @@ import {
   elementOwnerIsHtml,
   hostIdToDoc,
   nodeOwnerDoc,
+  formBehindProxy,
   formPageProxy,
+  inputState,
+  optionSelected,
+  parsedInputState,
+  parsedOptionSelected,
+  customShapes,
+  tablesByNodeId,
+  liveWrapper,
+  weakWrappers,
   type NodeOwnerDocument,
   syntheticParent,
   fragmentIds,
@@ -70,8 +87,10 @@ import {
   templateOfContent,
   stampedPiIds,
   commentData,
+  attributesCache,
+  childrenCache,
   nodeListCache,
-  nodeListGetters,
+  nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
@@ -84,7 +103,7 @@ import {
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
 import type { DetachedDocument } from "./document.js";
-import type { ParsedElement } from "./parser.js";
+import type { ParsedElement, ParsedFragment } from "./parser.js";
 import type { Element } from "./element/element.js";
 import {
   ELEMENT_NODE,
@@ -110,8 +129,12 @@ import {
   notSupported,
 } from "./constants.js";
 import { XML_NS, XMLNS_NS } from "./util/validation.js";
-import { bumpMutationSeq } from "./mutations/seq.js";
+import { HAS_NAMES, HAS_RESOURCES } from "./mutations/attached.js";
+import { bumpMutationSeq, noteParsedChange } from "./mutations/seq.js";
 import {
+  adoptScript,
+  isCreatedScript,
+  mutationObserverCount,
   recordChildListMutation,
   recordCharacterDataMutation,
   suppressChildListMutations,
@@ -120,8 +143,11 @@ import {
   hasChildListObserver,
   hasSubtreeObserver,
   registerTransientObservers,
+  moveObservers,
+  releaseObservers,
+  releaseScript,
 } from "./mutations/observer.js";
-import { addListener, removeListener } from "./events/dispatch.js";
+import { addListener, noteAdoptedListeners, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
 import { maybeScheduleSlotchange } from "./events/slotchange.js";
 import { ksInternals } from "./internals.js";
@@ -143,13 +169,94 @@ function notifyConnectedCallbacks(child: NodeBase): void {
   }
 }
 
+// The HAS_NAMES and HAS_RESOURCES bits of a node. Most nodes that frameworks insert or remove have
+// neither, and then the steps for those would only search in vain.
+function contentOf(node: NodeBase, ifConnected: boolean): number {
+  return node.nodeType === ELEMENT_NODE ? dom.subtreeContent(node._id, ifConnected) : 0;
+}
+
+function notifyInserted(node: NodeBase, wasMoved: boolean): void {
+  const content = contentOf(node, !wasMoved);
+  if (content & HAS_NAMES) {
+    // A node that had a parent may have left the document with this insertion. A fresh one had no
+    // name to lose.
+    if (wasMoved) syncNamedGlobals(node._id);
+    else installConnectedNamedGlobals(node._id);
+  }
+  notifyConnectedCallbacks(node);
+  if (content & HAS_RESOURCES) notifySubtreeInserts(node);
+}
+
 // An inserted script runs at once and can move its siblings. Their callbacks for this insertion
 // have to be in the queue by then, ahead of those for the script's moves.
-function notifyFragmentInserted(nodes: readonly NodeBase[]): void {
+function notifyFragmentInserted(nodes: readonly NodeBase[], content: number): void {
   for (const node of nodes) notifyConnectedCallbacks(node);
+  if (content === 0) return;
   for (const node of nodes) {
     installConnectedNamedGlobals(node._id);
     notifySubtreeInserts(node);
+  }
+}
+
+// Only mutation records and CDP name the siblings around a change. Reading them costs wasm calls,
+// and wrappers for nodes that no script may ever see.
+function reportsSiblings(): boolean {
+  return mutationObserverCount() > 0 || !!ksInternals.cdpDomActive;
+}
+
+// Both insertion methods take the children of a fragment through here, as one change.
+// https://dom.spec.whatwg.org/#concept-node-insert
+function insertFragment(
+  parent: NodeBase,
+  fragment: NodeBase,
+  before: NodeBase | null,
+  op: string,
+): void {
+  const kids = Array.from(fragment.childNodes);
+  if (kids.length === 0) return;
+  // Validate every fragment child before moving any. A failure must leave both trees as they were,
+  // and not half of the children in each.
+  for (const k of kids) {
+    assertNotDocumentChild(k, op);
+    assertDoctypeOnlyInDocument(parent, k, op);
+    assertNotTextIntoDocument(parent, k, op);
+  }
+  adoptForInsertion(parent, fragment);
+  // While the children are together, one call answers for all. A parsed document's fragment keeps
+  // an id of its own handle, which says nothing here.
+  const isPageFragment = nodeHandle(fragment) === dom;
+  const content = isPageFragment
+    ? dom.subtreeContent(fragment._id, false)
+    : HAS_NAMES | HAS_RESOURCES;
+  let previous: NodeBase | null = null;
+  if (reportsSiblings()) previous = before ? before.previousSibling : parent.lastChild;
+  const referenceId = before && before._id >= 0 ? safeReferenceId(parent._id, before._id) : 0;
+  const moved = kids.filter((k) => typeof k._id === "number" && k._id >= 0);
+  for (const k of moved) {
+    try {
+      dom.removeNode(k._id);
+    } catch {}
+    if (referenceId === 0) dom.appendChildNode(parent._id, k._id);
+    else dom.insertBeforeNode(parent._id, k._id, referenceId);
+  }
+  bumpMutationSeq(undefined, true);
+  if (ksInternals.cdpDomActive) recordInsertedNodes(parent, moved, previous);
+  recordFragmentEmptied(fragment, kids);
+  recordChildListMutation(parent, kids, [], previous, before);
+  notifyFragmentInserted(kids, content);
+  ksInternals.documentRootChildrenChanged?.(parent);
+}
+
+function recordInsertedNodes(
+  parent: NodeBase,
+  nodes: readonly NodeBase[],
+  previous: NodeBase | null,
+): void {
+  let previousNodeId = previous ? previous._id : 0;
+  for (const { _id: nodeId } of nodes) {
+    const kind = "childNodeInserted";
+    recordCdpMutation({ kind, parentNodeId: parent._id, previousNodeId, nodeId });
+    previousNodeId = nodeId;
   }
 }
 
@@ -280,12 +387,12 @@ function adoptForInsertion(parent: NodeBase, node: NodeBase): void {
 }
 
 // Whether the tree has `child` under the page node `parent`. An adopted node's parser wrapper
-// names another wrapper of its parent, so the ids decide when the objects differ.
+// names another wrapper of its parent, so the ids decide where both are page nodes.
 function isChildOf(child: NodeBase, parent: NodeBase): boolean {
   try {
-    if (child.parentNode === parent) return true;
-    if (nodeHandle(child) !== dom || !(child._id >= 0) || !(parent._id >= 0)) return false;
-    return dom.parentId(child._id) === parent._id;
+    const hasIds = nodeHandle(child) === dom && child._id >= 0 && parent._id >= 0;
+    if (hasIds && dom.parentId(child._id) === parent._id) return true;
+    return child.parentNode === parent;
   } catch {
     return false;
   }
@@ -299,40 +406,11 @@ export function releaseAttr(attr: InstanceType<typeof AttrCls>): void {
   stampOwnerDocument(attr, el.ownerDocument);
 }
 
-// Above this many children, sibling walks reuse one built child list instead of rescanning ids.
-const MAX_UNLISTED_CHILD_SCAN = 32;
-
-// Repeated reads under one parent reuse the ids until a child list changes anywhere.
-let cachedChildIds: Uint32Array = new Uint32Array(0);
-let cachedChildIdsParent = -1;
-let cachedChildIdsSeq = -1;
-
-// Child ids of `parent` when one neighbour can be read without building and wrapping the whole
-// child list (prepend and insertBefore read ends and siblings of nodes never listed). Documents
-// keep their own list because it repositions the synthetic doctype.
-function unlistedChildIds(parent: NodeBase | DetachedDocument): Uint32Array | null {
-  if (
-    !(parent instanceof NodeBase) ||
-    parent._id < 0 ||
-    nodeListCache.has(parent) ||
-    parent.nodeType === DOCUMENT_NODE
-  ) {
-    return null;
-  }
-  const seq = ksState().childSeq | 0;
-  if (cachedChildIdsParent !== parent._id || cachedChildIdsSeq !== seq) {
-    cachedChildIds = dom.childIds(parent._id);
-    cachedChildIdsParent = parent._id;
-    cachedChildIdsSeq = seq;
-  }
-  return cachedChildIds.length <= MAX_UNLISTED_CHILD_SCAN ? cachedChildIds : null;
-}
-
-// The first wrapper found walking `ids` from `start` by `step`, skipping ids that cannot wrap,
-// exactly as the built list filters them.
-function wrapperFrom(ids: Uint32Array, start: number, step: number): NodeBase | null {
-  for (let i = start; i >= 0 && i < ids.length; i += step) {
-    const child = cache.get(ids[i]) || nodeFor(ids[i]);
+// The wrapper of the node `id`, or of the nearest sibling after or before it that can have one, as
+// the child list leaves out the others. Scripts walk long lists by siblings while they change.
+function wrapperFrom(id: number, forward: boolean): NodeBase | null {
+  for (let at = id; at >= 0; at = dom.adjacentSiblingId(at, forward)) {
+    const child = cache.get(at) || nodeFor(at);
     if (child) return child;
   }
   return null;
@@ -343,13 +421,7 @@ function wrapperFrom(ids: Uint32Array, start: number, step: number): NodeBase | 
 function ownChildNodes(node: NodeBase): NodeListCls<NodeBase> {
   const cached = nodeListCache.get(node);
   if (cached) return cached;
-  const id = node._id;
-  const list = makeNodeList(() => {
-    const ids = Array.from(dom.childIds(id));
-    return ids
-      .map((cid) => cache.get(cid) || nodeFor(cid))
-      .filter((n): n is NodeBase => n !== null);
-  }, "childSeq");
+  const list = makeNodeList(node._id);
   nodeListCache.set(node, list);
   return list;
 }
@@ -360,27 +432,14 @@ function ownChildArray(parent: NodeBase | DetachedDocument): ArrayLike<NodeBase>
     return childArray(parent);
   }
   const list = ownChildNodes(parent);
-  const get = nodeListGetters.get(list);
-  return get ? get() : list;
-}
-
-// The first wrapper among the children of `parentId` walking from `start` by `step`, read by index
-// so an edge read after a mutation does not rebuild the whole child list. Skips what it filters.
-function wrapperAt(parentId: number, start: number, step: number): NodeBase | null {
-  for (let i = start; i >= 0; i += step) {
-    const id = dom.childIdAt(parentId, i);
-    if (id < 0) return null;
-    const child = cache.get(id) || nodeFor(id);
-    if (child) return child;
-  }
-  return null;
+  return nodeListSources.get(list)?.items() ?? list;
 }
 
 function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   if (node instanceof NodeBase && node._id >= 0 && node.nodeType !== DOCUMENT_NODE) {
     return edge === "first"
-      ? wrapperAt(node._id, 0, 1)
-      : wrapperAt(node._id, dom.childCount(node._id) - 1, -1);
+      ? wrapperFrom(dom.childIdAt(node._id, 0), true)
+      : wrapperFrom(dom.lastChildId(node._id), false);
   }
   const kids = ownChildArray(node);
   if (kids.length === 0) return null;
@@ -391,17 +450,15 @@ function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | 
   const parent = node.parentNode;
   if (!parent) return null;
 
-  const step = side === "next" ? 1 : -1;
-  const ids = node._id < 0 ? null : unlistedChildIds(parent);
-  if (ids) {
-    const index = ids.indexOf(node._id);
-    return index < 0 ? null : wrapperFrom(ids, index + step, step);
+  const forward = side === "next";
+  if (node._id >= 0 && parent.nodeType !== DOCUMENT_NODE) {
+    return wrapperFrom(dom.adjacentSiblingId(node._id, forward), forward);
   }
 
   const kids = ownChildArray(parent);
   const index = indexById(kids, node._id);
   if (index < 0) return null;
-  return kids[index + step] ?? null;
+  return kids[index + (forward ? 1 : -1)] ?? null;
 }
 
 // _id and _dom as the tree checks read them off any node argument: a
@@ -409,6 +466,9 @@ function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | 
 // node has both.
 function treeId(n: object): unknown {
   return Reflect.get(n, "_id");
+}
+function isNodeId(id: unknown): id is number {
+  return typeof id === "number" && id >= 0;
 }
 
 // The parent side of the tree checks: a node wrapper, or a DetachedDocument.
@@ -455,6 +515,7 @@ function copyOneNodeAcross(
       const newId = exact
         ? destDom.createElementNS(exact[0], qualifiedName(exact))
         : destDom.createElement(name);
+      carryIsValue(sourceDom, sourceId, destDom, newId);
       if (exact && destDom === dom) recordElementName(newId, exact);
       if (!exact && name !== info.localName.toLowerCase()) noteWasmNameHoldsPrefix();
       for (const a of parsedAttrs(sourceDom, sourceId)) {
@@ -480,19 +541,23 @@ function copyOneNodeAcross(
 // A node type that cannot be copied is left out with its subtree.
 type CopiedNodes = Array<[sourceId: number, copyId: number]>;
 
-// Copies an XML element's subtree into the live document with each name's namespace and prefix.
+// Copies an XML element's subtree with each name's namespace and prefix.
 // Null for a node that is not an element.
-function importXmlSubtree(sourceDom: DomHandle, sourceId: number): CopiedNodes | null {
-  const ids = dom.importSubtree(sourceDom, sourceId);
+function importXmlSubtree(
+  sourceDom: DomHandle,
+  sourceId: number,
+  destDom: DomHandle,
+): CopiedNodes | null {
+  const ids = destDom.importSubtree(sourceDom, sourceId);
   if (ids.length === 0) return null;
-  for (const id of ids) {
+  for (const id of destDom === dom ? ids : []) {
     const name = dom.elementName(id);
     if (name) recordElementName(id, name);
   }
   // The core lists only the elements it copied. Both trees have the same order, so they pair up
   // unless a node was left out; then only the root's pair is certain.
   const sourceIds = sourceDom.descendantsOf(sourceId);
-  const copyIds = dom.descendantsOf(ids[0]);
+  const copyIds = destDom.descendantsOf(ids[0]);
   const copied: CopiedNodes = [[sourceId, ids[0]]];
   if (sourceIds.length === copyIds.length) {
     for (let i = 0; i < sourceIds.length; i++) copied.push([sourceIds[i], copyIds[i]]);
@@ -507,8 +572,8 @@ export function copyNodeAcross(
   sourceId: number,
   destDom: DomHandle,
 ): CopiedNodes | null {
-  if (destDom === dom && weakSetContains(parsedHandleExactNames, sourceDom)) {
-    const imported = importXmlSubtree(sourceDom, sourceId);
+  if (weakSetContains(parsedHandleExactNames, sourceDom)) {
+    const imported = importXmlSubtree(sourceDom, sourceId, destDom);
     if (imported !== null) return imported;
   }
   const rootId = copyOneNodeAcross(sourceDom, sourceId, destDom);
@@ -516,18 +581,23 @@ export function copyNodeAcross(
   const copied: CopiedNodes = [[sourceId, rootId]];
   for (let next = 0; next < copied.length; next++) {
     const [fromId, toId] = copied[next];
+    // Once a script has read a template's content, the page has that in a fragment of its own and
+    // nothing under the template. A parsed document has it in a node that the core makes.
+    const content = sourceDom === dom ? templateContentFragment.get(fromId) : undefined;
+    const contentsId = (destDom === dom ? undefined : destDom.templateContents(toId)) ?? toId;
+    if (content) copied.push([content._id, contentsId]);
     for (const childId of sourceDom.childIds(fromId)) {
       const copyId = copyOneNodeAcross(sourceDom, childId, destDom);
       if (copyId === null) continue;
-      destDom.appendChildNode(toId, copyId);
+      destDom.appendChildNode(content ? toId : contentsId, copyId);
       copied.push([childId, copyId]);
     }
   }
   return copied;
 }
 
-// DOMParser gives XML to the HTML parser, so the page has no exact names for its elements and only
-// their parser wrapper knows them. Every other parsed node can be an ordinary page node.
+// The XML document of a frame can come from the HTML parser, so the page has no exact names for its
+// nodes and only their parser wrappers know them. Every other parsed node can be a page node.
 function becomesLive(sourceDom: DomHandle): boolean {
   return (
     !weakSetContains(parsedHandleXml, sourceDom) ||
@@ -544,13 +614,16 @@ export function pageSource(): ParsedSource {
   return pageSourceMemo;
 }
 
-function parserWrapper(source: ParsedSource, id: number): ParsedElement | undefined {
+function parserWrapper(
+  source: ParsedSource,
+  id: number,
+): ParsedElement | ParsedFragment | undefined {
   return source.handle === dom ? liveAdoptedWrapper(id) : source.wrappers.get(id);
 }
 
 // Points a wrapper at the copy of its node in `dest`. The source must forget the wrapper, or the
 // adopted tree could not be freed before the parsed document.
-function rebindWrapper(
+export function rebindWrapper(
   wrapper: AdoptableNode,
   source: ParsedSource,
   sourceId: number,
@@ -558,14 +631,24 @@ function rebindWrapper(
   newId: number,
   destOwnerDoc?: NodeOwnerDocument | null,
 ): void {
-  registerParsedSource(wrapper, dest);
+  // Scripts have a proxy for a form, and some of its members work on the form behind that.
+  // Both have to know where the node is.
+  const behind = formBehindProxy(wrapper);
+  for (const node of [wrapper, behind]) registerParsedSource(node, dest);
   source.wrappers.delete(sourceId);
   if (source.handle === dom) {
     if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
     weakAdoptedWrappers.delete(sourceId);
   }
   wrapper._id = newId;
-  nodeListCache.delete(wrapper);
+  for (const lists of [nodeListCache, childrenCache, attributesCache]) {
+    lists.delete(wrapper);
+    lists.delete(behind);
+  }
+  if (source.custom?.delete(wrapper) && dest.handle !== dom) {
+    (dest.custom ??= new Set()).add(wrapper);
+  }
+  if (dest.handle === dom) moveObservers(wrapper, newId);
   if (dest.handle === dom && becomesLive(source.handle)) {
     becomeLiveWrapper(wrapper, newId);
     if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
@@ -590,17 +673,53 @@ export function adoptIntoDom(
   const sourceId = Number(wrapper._id);
   const copied = copyNodeAcross(source.handle, sourceId, dest.handle);
   if (copied === null) return;
+  queueParsedRemoval(source, sourceId);
+  if (destOwnerDoc) queueParsedAdoption(source, sourceId, wrapper.ownerDocument, destOwnerDoc);
   // Adoption moves the node out of its old tree. Leaving it there made
   // `while (src.firstChild) dest.appendChild(src.firstChild)` loop forever.
   try {
     source.handle.removeNode(sourceId);
   } catch {}
+  noteParsedChange();
+  const adopted: NodeBase[] = [];
   for (const [fromId, toId] of copied) {
     const moved = fromId === sourceId ? wrapper : parserWrapper(source, fromId);
-    if (moved) rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
+    if (!moved) continue;
+    rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
+    if (parsedHandle(moved) === undefined) adopted.push(moved as NodeBase);
+  }
+  // A select reads its options, so this waits until every one of them is a page node.
+  // Wrappers that adoption leaves to the parser keep their own state.
+  for (const node of adopted) {
+    adoptScript(node, node._id);
+    runAdoptionStep(node);
   }
   const [, newId] = copied[0];
   if (parsedHandle(wrapper) === dom && wrapper instanceof NodeBase) cache.set(newId, wrapper);
+}
+
+// Takes the wrapper of a page node out of the page, with what the page's tables have for the node.
+// What they have without a wrapper gets one here, as only that can take it along.
+export function releaseWrapper(id: number): NodeBase | null {
+  for (const table of tablesByNodeId) table.delete(id);
+  const [input, option] = [inputState.get(id), optionSelected.get(id)];
+  const isStored = input !== undefined || option !== undefined || isCreatedScript(id);
+  const wrapper = liveWrapper(id) ?? (isStored ? nodeFor(id) : null);
+  if (!wrapper) return null;
+  if (input) parsedInputState.set(wrapper, input);
+  if (option) parsedOptionSelected.set(wrapper, option);
+  releaseScript(wrapper, id);
+  releaseObservers(wrapper, id);
+  const templateId = templateOfContent.get(id);
+  if (templateId !== undefined) templateContentFragment.delete(templateId);
+  templateOfContent.delete(id);
+  if (activeElement === wrapper) setActiveElement(null);
+  for (const node of [wrapper, formBehindProxy(wrapper)]) {
+    for (const table of [nodeOwnerDoc, nodeListCache, childrenCache]) table.delete(node);
+  }
+  cache.delete(id);
+  weakWrappers.delete(id);
+  return wrapper;
 }
 
 // What a parser wrapper keeps as its own properties; the live classes have getters for them.
@@ -623,10 +742,14 @@ function becomeLiveWrapper(wrapper: object, id: number): void {
   if (Reflect.get(wrapper, "nodeType") === DOCUMENT_FRAGMENT_NODE) fragmentIds.add(id);
   const live = nodeFor(id);
   if (!live) return;
-  unregisterParsedSource(wrapper);
+  const behind = formBehindProxy(wrapper);
+  for (const node of [wrapper, behind]) unregisterParsedSource(node);
   for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
-  Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
+  const shape = customShapes.get(behind);
+  Object.setPrototypeOf(wrapper, shape?.page ?? Object.getPrototypeOf(live));
+  customShapes.delete(behind);
   Object.assign(wrapper, live);
+  noteAdoptedListeners(wrapper, id);
   cache.set(id, wrapper as NodeBase);
 }
 
@@ -641,7 +764,14 @@ export function cloneWrapper(node: NodeBase, deep: boolean): NodeBase {
   return clone as NodeBase;
 }
 
-export function parsedAttrs(handle: DomHandle, id: number): Array<{ name: string; value: string }> {
+interface ParsedAttr {
+  name: string;
+  value: string;
+  localName: string;
+  namespaceURI: string | null;
+}
+
+export function parsedAttrs(handle: DomHandle, id: number): ParsedAttr[] {
   let info;
   try {
     info = handle.nodeInfo(id);
@@ -649,12 +779,14 @@ export function parsedAttrs(handle: DomHandle, id: number): Array<{ name: string
     return [];
   }
   if (!info || !Array.isArray(info.attributes)) return [];
-  const out: Array<{ name: string; value: string }> = [];
+  const out: ParsedAttr[] = [];
   for (let i = 0; i < info.attributes.length - 1; i += 2) {
     const name = info.attributes[i];
     const value = info.attributes[i + 1];
     if (typeof name === "string" && typeof value === "string") {
-      out.push({ name, value });
+      const named = info.attributeNamespaces?.find((entry) => entry.qualifiedName === name);
+      const { localName = name, namespaceURI = null } = named ?? {};
+      out.push({ name, value, localName, namespaceURI });
     }
   }
   return out;
@@ -749,7 +881,7 @@ export function dropUnwrappedSubtree(nodeId: number): boolean {
   const droppedIds = unwrappedSubtreeIds(nodeId);
   if (!droppedIds) return false;
   // The drop frees the nodes, so the names their ids installed are read first.
-  const names = captureNamedGlobals(droppedIds);
+  const names = captureNamedGlobals(nodeId, droppedIds);
   if (!dom.dropNode(nodeId)) return false;
   forgetNodeIds(droppedIds);
   forgetCapturedNamedGlobals(names);
@@ -761,6 +893,16 @@ export function dropUnwrappedSubtrees(nodeIds: Iterable<number>): number {
   let dropped = 0;
   for (const nodeId of nodeIds) if (dropUnwrappedSubtree(nodeId)) dropped++;
   return dropped;
+}
+
+function dropUnseenChildren(parent: NodeBase): void {
+  const dropped = Array.from(dom.childIds(parent._id)).filter(dropUnwrappedSubtree);
+  if (dropped.length === 0) return;
+  maybeScheduleSlotchange(parent._id);
+  bumpMutationSeq(undefined, true);
+  for (const nodeId of dropped) {
+    recordCdpMutation({ kind: "childNodeRemoved", parentNodeId: parent._id, nodeId });
+  }
 }
 
 function collectTextContent(rootId: number): string {
@@ -1042,6 +1184,13 @@ function assertNotTextIntoDocument(
 
 function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined, op: string): void {
   if (!node) return;
+  // One call rules it out for page nodes, however deep they are. A template's content hides a step
+  // up from it, so with one of those the walk below has to look.
+  const [parentId, id] = [treeId(parent), treeId(node)];
+  const isPagePair = nodeHandle(parent) === dom && nodeHandle(node) === dom;
+  if (isPagePair && templateOfContent.size === 0 && isNodeId(parentId) && isNodeId(id)) {
+    if (!dom.isInclusiveAncestor(id, parentId)) return;
+  }
   let cur: TreeParent | null = parent;
   while (cur) {
     if (sameNode(cur, node)) {
@@ -1177,12 +1326,17 @@ function settleTemplateContent(parent: NodeBase): void {
   if (templateContentFragment.has(parent._id) || !isTemplateElement(parent._id)) return;
   ensureTemplateContent(parent._id);
 }
+// On the prototypes of parsed nodes, whose ids another page node can have, so they are their own
+// keys. A node that moves into the page gets another prototype, and its id counts again.
+export const KEYED_BY_OBJECT: unique symbol = Symbol("keyedByObject");
+
 function eventTargetKey(target: KsEventTarget): number | KsEventTarget {
   const id = target._id;
-  return typeof id === "number" ? id : target;
+  return typeof id === "number" && !target[KEYED_BY_OBJECT] ? id : target;
 }
 class KsEventTarget implements Idl.EventTarget {
   declare _id?: number;
+  declare readonly [KEYED_BY_OBJECT]?: true;
   addEventListener(
     type: string,
     listener: Idl.EventListener | null,
@@ -1338,6 +1492,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
             clone.setAttribute(attrs[i], attrs[i + 1]);
           } catch {}
         }
+        upgradeCopied(this, clone);
         cloneNode = clone;
       } else {
         const id = dom.deepCloneNode(this._id);
@@ -1397,11 +1552,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (!observed && dropUnwrappedSubtree(cid)) continue;
       keptIds.push(cid);
       if (transientlyObserved) registerTransientObservers(cid);
-      const c = nodeFor(cid);
-      if (!c) continue;
-      existing.push(c);
-      runIteratorPreRemove(c);
-      dom.removeNode(c._id);
+      const c = observed || hasNodeIterators() ? nodeFor(cid) : null;
+      if (c) {
+        existing.push(c);
+        runIteratorPreRemove(c);
+      }
+      dom.removeNode(cid);
     }
     if (observed) {
       for (const c of Array.from(this.childNodes)) {
@@ -1452,7 +1608,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return edgeChild(this, "last");
   }
   hasChildNodes() {
-    return this.childNodes.length > 0;
+    return edgeChild(this, "first") !== null;
   }
   contains(other: Idl.Node | null): boolean {
     if (other == null) return false;
@@ -1607,71 +1763,39 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       childNT = null;
     }
     if (childNT === DOCUMENT_FRAGMENT_NODE && typeof child._id === "number" && child._id >= 0) {
-      const kids = Array.from(child.childNodes);
-      if (kids.length === 0) return child;
-      // Validate every fragment child before moving any; failure must not partially consume it.
-      for (const k of kids) {
-        assertNotDocumentChild(k, "appendChild");
-        assertDoctypeOnlyInDocument(this, k, "appendChild");
-        assertNotTextIntoDocument(this, k, "appendChild");
-      }
-      adoptForInsertion(this, child);
-      const prevSiblingForAdd = this.lastChild || null;
-      for (const k of kids) {
-        if (typeof k._id !== "number" || k._id < 0) continue;
-        try {
-          dom.removeNode(k._id);
-        } catch {}
-        dom.appendChildNode(this._id, k._id);
-      }
-      bumpMutationSeq(undefined, true);
-      let prevForCdp = prevSiblingForAdd ? prevSiblingForAdd._id : 0;
-      for (const k of kids) {
-        if (typeof k._id !== "number" || k._id < 0) continue;
-        recordCdpMutation({
-          kind: "childNodeInserted",
-          parentNodeId: this._id,
-          previousNodeId: prevForCdp,
-          nodeId: k._id,
-        });
-        prevForCdp = k._id;
-      }
-      recordFragmentEmptied(child, kids);
-      recordChildListMutation(this, kids, [], prevSiblingForAdd, null);
-      notifyFragmentInserted(kids);
-      ksInternals.documentRootChildrenChanged?.(this);
+      insertFragment(this, child, null, "appendChild");
       return child;
     }
     if (typeof child._id === "number" && child._id >= 0) {
       adoptForInsertion(this, child);
-      const prevSiblingForAdd = this.lastChild || null;
+      const isReported = reportsSiblings();
+      const prevSiblingForAdd = isReported ? this.lastChild : null;
       let oldParent: NodeBase | null = null;
       let oldPrevSibling: NodeBase | null = null;
       let oldNextSibling: NodeBase | null = null;
       try {
         const opId = dom.parentId(child._id);
-        if (opId >= 0) {
-          oldParent = opId === this._id ? this : nodeFor(opId);
-          oldPrevSibling = child.previousSibling || null;
-          oldNextSibling = child.nextSibling || null;
+        if (opId >= 0) oldParent = opId === this._id ? this : nodeFor(opId);
+        if (oldParent && isReported) {
+          oldPrevSibling = child.previousSibling;
+          oldNextSibling = child.nextSibling;
         }
       } catch {}
       const intraParent = oldParent === this;
-      let oldIndex = -1;
-      if (oldParent) {
-        oldIndex = nodeIndexOf(child);
-      }
+      // Only live ranges read these indexes, and to find one the siblings are counted from the
+      // first child on.
+      const tracksRanges = hasLiveRanges();
+      const oldIndex = oldParent && tracksRanges ? nodeIndexOf(child) : -1;
       try {
-        const curParent = dom.parentId(child._id);
         // Blitz corrupts its child list if appendChildNode receives an attached same-parent child.
-        if (curParent === this._id) dom.removeNode(child._id);
+        if (intraParent) dom.removeNode(child._id);
       } catch {}
       if (oldParent && oldIndex >= 0) {
         rangeBeforeRemove(oldParent, oldIndex, child);
       }
       dom.appendChildNode(this._id, child._id);
       bumpMutationSeq(undefined, true);
-      {
+      if (tracksRanges) {
         const newIdx = dom.childCount(this._id) - 1;
         if (newIdx >= 0) rangeAfterInsert(this, newIdx, 1);
       }
@@ -1693,11 +1817,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         recordChildListMutation(oldParent, [], [child], oldPrevSibling, oldNextSibling);
       }
       recordChildListMutation(this, [child], [], prevSiblingForAdd, null);
-      // A child that had a parent may have left the document; a fresh one had no name to lose.
-      if (oldParent) syncNamedGlobals(child._id);
-      else installConnectedNamedGlobals(child._id);
-      notifyConnectedCallbacks(child);
-      notifySubtreeInserts(child);
+      notifyInserted(child, oldParent !== null);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
@@ -1747,45 +1867,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       typeof newChild._id === "number" &&
       newChild._id >= 0
     ) {
-      const kids = Array.from(newChild.childNodes);
-      if (kids.length === 0) return newChild;
-      // Validate every fragment child first so insertion failure cannot partially consume it.
-      for (const k of kids) {
-        assertNotDocumentChild(k, "insertBefore");
-        assertDoctypeOnlyInDocument(this, k, "insertBefore");
-        assertNotTextIntoDocument(this, k, "insertBefore");
-      }
-      adoptForInsertion(this, newChild);
-      const prevSiblingForAdd = refChild
-        ? refChild.previousSibling || null
-        : this.lastChild || null;
-      const nextSiblingForAdd = refChild || null;
-      let refIdForBatch =
-        refChild && typeof refChild._id === "number" && refChild._id >= 0 ? refChild._id : 0;
-      for (const k of kids) {
-        if (typeof k._id !== "number" || k._id < 0) continue;
-        try {
-          dom.removeNode(k._id);
-        } catch {}
-        const safeRefId = safeReferenceId(this._id, refIdForBatch);
-        dom.insertBeforeNode(this._id, k._id, safeRefId);
-      }
-      bumpMutationSeq(undefined, true);
-      let prevForCdp = prevSiblingForAdd ? prevSiblingForAdd._id : 0;
-      for (const k of kids) {
-        if (typeof k._id !== "number" || k._id < 0) continue;
-        recordCdpMutation({
-          kind: "childNodeInserted",
-          parentNodeId: this._id,
-          previousNodeId: prevForCdp,
-          nodeId: k._id,
-        });
-        prevForCdp = k._id;
-      }
-      recordFragmentEmptied(newChild, kids);
-      recordChildListMutation(this, kids, [], prevSiblingForAdd, nextSiblingForAdd);
-      notifyFragmentInserted(kids);
-      ksInternals.documentRootChildrenChanged?.(this);
+      insertFragment(this, newChild, refChild ?? null, "insertBefore");
       return newChild;
     }
     if (typeof newChild._id !== "number" || newChild._id < 0) {
@@ -1808,21 +1890,24 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     const refId =
       refChild && typeof refChild._id === "number" && refChild._id >= 0 ? refChild._id : 0;
-    const prevSiblingForAdd = refChild ? refChild.previousSibling || null : this.lastChild || null;
+    const isReported = reportsSiblings();
+    let prevSiblingForAdd: NodeBase | null = null;
+    if (isReported) prevSiblingForAdd = refChild ? refChild.previousSibling : this.lastChild;
     const nextSiblingForAdd = refChild || null;
     let oldParent: NodeBase | null = null;
     let oldPrevSibling: NodeBase | null = null;
     let oldNextSibling: NodeBase | null = null;
     try {
       const opId = dom.parentId(newId);
-      if (opId >= 0) {
-        oldParent = opId === this._id ? this : nodeFor(opId);
-        oldPrevSibling = newChild.previousSibling || null;
-        oldNextSibling = newChild.nextSibling || null;
+      if (opId >= 0) oldParent = opId === this._id ? this : nodeFor(opId);
+      if (oldParent && isReported) {
+        oldPrevSibling = newChild.previousSibling;
+        oldNextSibling = newChild.nextSibling;
       }
     } catch {}
     const intraParent = oldParent === this;
-    // Only live ranges read these indexes, and computing one wraps every sibling.
+    // Only live ranges read these indexes, and to find one the siblings are counted from the
+    // first child on.
     const tracksRanges = hasLiveRanges();
     const insertBeforeOldIndex = oldParent && tracksRanges ? nodeIndexOf(newChild) : -1;
     let refIndex = -1;
@@ -1830,11 +1915,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       refIndex = refChild ? nodeIndexOf(refChild) : dom.childCount(this._id);
     }
     try {
-      const curParent = dom.parentId(newId);
-      if (curParent === this._id) {
-        // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
-        dom.removeNode(newId);
-      }
+      // Detach before the wasm move, as a move of an attached child within its parent corrupts
+      // Blitz's child list.
+      if (intraParent) dom.removeNode(newId);
     } catch {}
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
@@ -1865,11 +1948,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       recordChildListMutation(oldParent, [], [newChild], oldPrevSibling, oldNextSibling);
     }
     recordChildListMutation(this, [newChild], [], prevSiblingForAdd, nextSiblingForAdd);
-    // A child that had a parent may have left the document; a fresh one had no name to lose.
-    if (oldParent) syncNamedGlobals(newChild._id);
-    else installConnectedNamedGlobals(newChild._id);
-    notifyConnectedCallbacks(newChild);
-    notifySubtreeInserts(newChild);
+    notifyInserted(newChild, oldParent !== null);
     if (oldParent && oldParent !== this) {
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
@@ -1893,12 +1972,14 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // Adjust iterators and ranges before detaching, while the old tree position is still available.
     runIteratorPreRemove(child);
     queueDisconnected(child);
-    const removedPrev = child.previousSibling || null;
-    const removedNext = child.nextSibling || null;
+    const isObserved = mutationObserverCount() > 0;
+    const removedPrev = isObserved ? child.previousSibling : null;
+    const removedNext = isObserved ? child.nextSibling : null;
     const removedNodeId = child._id;
-    const removedIndex = nodeIndexOf(child);
+    const removedIndex = hasLiveRanges() ? nodeIndexOf(child) : -1;
     if (removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
-    notifyIframeRemoves(child);
+    const content = contentOf(child, false);
+    if (content & HAS_RESOURCES) notifyIframeRemoves(child);
     dom.removeNode(child._id);
     bumpMutationSeq(undefined, true);
     recordCdpMutation({
@@ -1907,7 +1988,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       nodeId: removedNodeId,
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
-    syncNamedGlobals(removedNodeId);
+    if (content & HAS_NAMES) syncNamedGlobals(removedNodeId);
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
@@ -1942,27 +2023,29 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     queueDisconnected(oldChild);
     adoptForInsertion(this, newChild);
-    const swapPrev = oldChild.previousSibling || null;
-    let swapNext = oldChild.nextSibling || null;
+    const isReported = reportsSiblings();
+    const swapPrev = isReported ? oldChild.previousSibling : null;
+    let swapNext = isReported ? oldChild.nextSibling : null;
     if (swapNext === newChild) {
-      swapNext = newChild.nextSibling || null;
+      swapNext = newChild.nextSibling;
     }
     let movedFromParent: NodeBase | null = null;
     let movedFromPrev: NodeBase | null = null;
     let movedFromNext: NodeBase | null = null;
     try {
       const npid = dom.parentId(newChild._id);
-      if (npid >= 0) {
-        movedFromParent = npid === this._id ? this : nodeFor(npid);
-        movedFromPrev = newChild.previousSibling || null;
-        movedFromNext = newChild.nextSibling || null;
+      if (npid >= 0) movedFromParent = npid === this._id ? this : nodeFor(npid);
+      if (movedFromParent && isReported) {
+        movedFromPrev = newChild.previousSibling;
+        movedFromNext = newChild.nextSibling;
       }
     } catch {}
     const replaceIntraParent = movedFromParent === this;
     const isSelfReplace = newChild === oldChild;
     const cdpPrevId = swapPrev ? swapPrev._id : 0;
-    const oldChildIdx = nodeIndexOf(oldChild);
-    const newChildOldIdx = movedFromParent ? nodeIndexOf(newChild) : -1;
+    const tracksRanges = hasLiveRanges();
+    const oldChildIdx = tracksRanges ? nodeIndexOf(oldChild) : -1;
+    const newChildOldIdx = movedFromParent && tracksRanges ? nodeIndexOf(newChild) : -1;
     if (movedFromParent && newChildOldIdx >= 0 && !isSelfReplace) {
       rangeBeforeRemove(movedFromParent, newChildOldIdx, newChild);
     }
@@ -2086,16 +2169,18 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   replaceChildren(...nodes: Array<NodeBase | string>): void {
     settleTemplateContent(this);
     const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    const prospective: NodeBase[] = [];
+    // Each node counts once, at the last place it is given. A set finds an earlier one at once,
+    // where an array would be searched for every node.
+    const last = new Set<NodeBase>();
     for (const node of converted) {
       const children =
         node.nodeType === DOCUMENT_FRAGMENT_NODE ? Array.from(node.childNodes) : [node];
       for (const child of children) {
-        const previous = prospective.indexOf(child);
-        if (previous !== -1) prospective.splice(previous, 1);
-        prospective.push(child);
+        last.delete(child);
+        last.add(child);
       }
     }
+    const prospective = Array.from(last);
     assertCanHaveChildren(this, "replaceChildren");
     const isDocument = this.nodeType === DOCUMENT_NODE || hostIdToDoc.has(this._id);
     if (isDocument) {
@@ -2116,12 +2201,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       assertNotDocumentChild(node, "replaceChildren");
       if (!isDocument) assertDoctypeOnlyInDocument(this, node, "replaceChildren");
     }
+    const isObserved = mutationObserverCount() > 0;
+    // Without a record to name them or a range to move, children that no script has seen can go at
+    // once, and need no wrapper for that.
+    if (!isDocument && !isObserved && !hasLiveRanges()) dropUnseenChildren(this);
     const existing = Array.from(this.childNodes);
     suppressChildListMutations(this, () => {
       for (const c of existing) this.removeChild(c);
       for (const c of converted) this.appendChild(c);
     });
-    const added = Array.from(this.childNodes);
+    const added = isObserved ? Array.from(this.childNodes) : [];
     if (added.length > 0 || existing.length > 0) {
       recordChildListMutation(this, added, existing, null, null);
     }
@@ -2170,10 +2259,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     const parent = this.parentNode;
     if (!parent) return null;
-    const sibs = parent.childNodes;
-    const idx = sibs.findIndex((c) => c === this);
-    const next = idx >= 0 ? sibs[idx + 1] : null;
-    parent.insertBefore(element, next || null);
+    parent.insertBefore(element, this.nextSibling);
     return element;
   }
   insertAdjacentText(position: string, data: string): void {
@@ -2200,10 +2286,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     } else {
       const parent = this.parentNode;
       if (!parent) return;
-      const sibs = parent.childNodes;
-      const idx = sibs.findIndex((c) => c === this);
-      const next = idx >= 0 ? sibs[idx + 1] : null;
-      parent.insertBefore(text, next || null);
+      parent.insertBefore(text, this.nextSibling);
     }
   }
   insertAdjacentHTML(position: string, html: string | Idl.TrustedHTML): void {
@@ -2269,6 +2352,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   }
 
   get isConnected() {
+    // Most nodes a script asks about are in the page, which one call can tell. The walk also knows
+    // the documents that scripts create.
+    const isPageNode = this._id >= 0 && nodeHandle(this) === dom;
+    if (isPageNode && dom.isInclusiveAncestor(DOCUMENT_ID, this._id)) return true;
     let n: TreeParent | null = this;
     const seen = new Set<TreeParent>();
     for (let i = 0; i < MAX_CONNECTED_NODE_ANCESTOR_HOPS; i++) {
@@ -2487,7 +2574,7 @@ export function documentBaseURI(fallback: string): string {
   return value;
 }
 // A malformed href, or one Chrome ignores (data:, javascript:), falls back as the engine does.
-function usableBaseURL(href: string, fallback: string): string | null {
+export function usableBaseURL(href: string, fallback: string): string | null {
   try {
     const base = new URL(href, fallback);
     return UNUSABLE_BASE_SCHEMES.has(base.protocol) ? null : base.toString();
@@ -2511,24 +2598,54 @@ function resolveBaseURI(fallback: string): string {
 Object.defineProperty(NodeBase.prototype, "baseURI", {
   configurable: true,
   enumerable: true,
-  get: function () {
+  get: function (this: NodeBase): string {
+    // Only a document that a script created has a base of its own. Without one there is no need to
+    // look for the node's document.
+    const doc = hostIdToDoc.size > 0 ? this.ownerDocument : null;
+    if (doc && doc !== liveDocument()) return doc.baseURI;
     return documentBaseURI(pageUrl || "about:blank");
   },
 });
 
-// The members isEqualNode compares, by node type, read off any Node.
-type EqualityNode = Idl.Node & {
-  name?: string;
-  publicId?: string;
-  systemId?: string;
-  namespaceURI?: string | null;
-  prefix?: string | null;
-  localName?: string | null;
-  attributes?: ArrayLike<{ namespaceURI: string | null; localName: string; value: string }>;
-  value?: string;
-  target?: string;
-  data?: string;
-};
+// The members isEqualNode compares, by node type, read off any Node or parser wrapper.
+interface EqualityNode {
+  readonly nodeType: number;
+  readonly childNodes: EqualityNodes;
+  readonly name?: string;
+  readonly publicId?: string;
+  readonly systemId?: string;
+  readonly namespaceURI?: string | null;
+  readonly prefix?: string | null;
+  readonly localName?: string | null;
+  readonly attributes?: ArrayLike<{
+    readonly namespaceURI: string | null;
+    readonly localName: string;
+    readonly value: string;
+  }>;
+  readonly value?: string;
+  readonly target?: string;
+  readonly data?: string;
+  readonly doctype?: EqualityNode | null;
+}
+type EqualityNodes = ArrayLike<EqualityNode | null>;
+function equalChildren(a: EqualityNodes, b: EqualityNodes): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!isEqualNode(a[i], b[i])) return false;
+  }
+  return true;
+}
+// A parsed document has its doctype beside its child list and other documents have it there, so
+// it is compared by itself.
+function equalDocuments(a: EqualityNode, b: EqualityNode): boolean {
+  const [aType, bType] = [a.doctype ?? null, b.doctype ?? null];
+  if (aType !== bType && !isEqualNode(aType, bType)) return false;
+  const isContent = (node: EqualityNode | null) => node?.nodeType !== DOCTYPE_NODE;
+  return equalChildren(
+    Array.from(a.childNodes).filter(isContent),
+    Array.from(b.childNodes).filter(isContent),
+  );
+}
 function isEqualNode(
   a: EqualityNode | null | undefined,
   b: EqualityNode | null | undefined,
@@ -2582,14 +2699,10 @@ function isEqualNode(
       if ((a.data || "") !== (b.data || "")) return false;
       return true;
     }
+    case DOCUMENT_NODE:
+      return equalDocuments(a, b);
   }
-  const ac = a.childNodes;
-  const bc = b.childNodes;
-  if (ac.length !== bc.length) return false;
-  for (let i = 0; i < ac.length; i++) {
-    if (!isEqualNode(ac[i], bc[i])) return false;
-  }
-  return true;
+  return equalChildren(a.childNodes, b.childNodes);
 }
 
 const disconnectedRootOrder = new WeakMap<object, number>();

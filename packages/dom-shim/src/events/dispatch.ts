@@ -19,7 +19,7 @@ import {
 } from "../state.js";
 import type { ListenerEntry } from "../state.js";
 import type * as Idl from "../idl/types.generated.js";
-import { activationListenerIds, liveWrapper } from "../registries.js";
+import { activationListenerIds, hasParsedHandle, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
 import { ksSpan, safeEventType } from "../otel.js";
 import {
@@ -92,13 +92,13 @@ export function isEventListenerAllowed(): boolean {
   return !eventListenerGate || eventListenerGate();
 }
 
-const objectListenerRegistry = new WeakMap<object, Map<string, ListenerEntry[]>>();
+// The listeners of node wrappers and of all other targets but Window. A parsed node is its own key
+// until it moves into the page and has an id there, and it finds the same listeners after.
+const targetListeners = new WeakMap<object, Map<string, ListenerEntry[]>>();
 
 function isObjectKey(key: unknown): key is Idl.EventTarget {
   return typeof key === "object" && key !== null;
 }
-
-const nodeListenerRegistry = new WeakMap<object, Map<string, ListenerEntry[]>>();
 
 // The events a mouse click fires at its target: a listener for one makes its element clickable
 // in the accessibility tree, as Chrome's automation tree marks it.
@@ -122,49 +122,47 @@ export function activationListenerNodeIds(): number[] {
   const ids: number[] = [];
   for (const id of activationListenerIds) {
     const wrapper = liveWrapper(id);
-    const byType = wrapper ? nodeListenerRegistry.get(wrapper) : undefined;
+    const byType = wrapper ? targetListeners.get(wrapper) : undefined;
     if (byType && hasActivationListener(byType)) ids.push(id);
     else activationListenerIds.delete(id);
   }
   return ids;
 }
 
-export function listenersFor(
-  key: EventTargetKey,
-  type: string,
-  create: boolean,
-): ListenerEntry[] | null {
-  if (typeof key === "number") {
-    const wrapper = liveWrapper(key) ?? (create ? nodeFor(key) : undefined);
-    if (!wrapper) return null;
-    return listenersIn(nodeListenerRegistry, wrapper, type, create);
-  }
-  if (isObjectKey(key)) return listenersIn(objectListenerRegistry, key, type, create);
-  return listenersIn(listenerRegistry, key, type, create);
+// Only listeners that a page node takes are counted as they come.
+// One that arrives with its node has to be counted then.
+export function noteAdoptedListeners(node: object, nodeId: number): void {
+  const byType = targetListeners.get(node);
+  if (byType && hasActivationListener(byType)) activationListenerIds.add(nodeId);
 }
 
-function listenersIn<K>(
-  registry: {
-    get(k: K): Map<string, ListenerEntry[]> | undefined;
-    set(k: K, v: Map<string, ListenerEntry[]>): unknown;
-  },
-  key: K,
-  type: string,
-  create: boolean,
-): ListenerEntry[] | null {
-  let byType = registry.get(key);
+export function listenersFor(key: EventTargetKey, type: string): ListenerEntry[] | null {
+  if (typeof key === "number") {
+    const wrapper = liveWrapper(key);
+    return (wrapper && targetListeners.get(wrapper)?.get(type)) ?? null;
+  }
+  const byType = isObjectKey(key) ? targetListeners.get(key) : listenerRegistry.get(key);
+  return byType?.get(type) ?? null;
+}
+
+// Most elements with a listener have one for a type. An array that is made with it has room for one
+// entry, where the first push to an empty array makes room for 17.
+function storeListener(key: EventTargetKey, type: string, entry: ListenerEntry): void {
+  const list = listenersFor(key, type);
+  if (list) {
+    list.push(entry);
+    return;
+  }
+  const target = typeof key === "number" ? nodeFor(key) : key;
+  if (target === null) return;
+  const isObject = isObjectKey(target);
+  let byType = isObject ? targetListeners.get(target) : listenerRegistry.get(target);
   if (!byType) {
-    if (!create) return null;
     byType = new Map();
-    registry.set(key, byType);
+    if (isObject) targetListeners.set(target, byType);
+    else listenerRegistry.set(target, byType);
   }
-  let list = byType.get(type);
-  if (!list) {
-    if (!create) return null;
-    list = [];
-    byType.set(type, list);
-  }
-  return list;
+  byType.set(type, [entry]);
 }
 
 export interface NormalizedListenerOptions {
@@ -241,8 +239,7 @@ export function addListener(
   if (!listenerOptionsHadPassive(options)) {
     passive = defaultPassiveFor(key, type);
   }
-  const list = listenersFor(key, type, true)!;
-  for (const entry of list) {
+  for (const entry of listenersFor(key, type) ?? []) {
     if (entry.listener === listener && entry.capture === opts.capture) return;
   }
   const entry: ListenerEntry = {
@@ -257,7 +254,7 @@ export function addListener(
     signal.addEventListener("abort", onAbort, { once: true });
     entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
   }
-  list.push(entry);
+  storeListener(key, type, entry);
   if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
   noteListenerType(type);
 }
@@ -304,7 +301,7 @@ export function removeListener(
       capture = !!options;
     }
   }
-  const list = listenersFor(key, type, false);
+  const list = listenersFor(key, type);
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
@@ -399,6 +396,18 @@ function nonNodeEntry(key: EventTargetKey, origRelatedId: number): PropagationEn
   };
 }
 
+// A parsed document has no shadow trees to retarget for, and no window at the end of the path.
+// Its nodes are their own keys.
+function parsedPath(target: Idl.EventTarget, origRelatedId: number): PropagationEntry[] {
+  const path: PropagationEntry[] = [];
+  let node: unknown = target;
+  while (isObjectKey(node) && path.length < MAX_EVENT_PATH_HOPS) {
+    path.push({ ...nonNodeEntry(node, origRelatedId), target });
+    node = Reflect.get(node, "parentNode");
+  }
+  return path;
+}
+
 // Build the event path per DOM §2.9, with every shadow-adjusted value frozen here so the
 // rest of dispatch never has to consult a tree a listener may have changed.
 // https://dom.spec.whatwg.org/#concept-event-dispatch
@@ -409,7 +418,10 @@ export function propagationPath(
   origRelatedId = -1,
 ): PropagationEntry[] {
   if (targetKey === WINDOW_KEY) return [nonNodeEntry(WINDOW_KEY, origRelatedId)];
-  if (isObjectKey(targetKey)) return [nonNodeEntry(targetKey, origRelatedId)];
+  if (isObjectKey(targetKey)) {
+    if (hasParsedHandle(targetKey)) return parsedPath(targetKey, origRelatedId);
+    return [nonNodeEntry(targetKey, origRelatedId)];
+  }
   if (typeof targetKey !== "number") return [nonNodeEntry(WINDOW_KEY, origRelatedId)];
 
   const targetRootId = shadowRootOf(targetKey);
@@ -676,9 +688,10 @@ function dispatchLocked(
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
     relatedCaptured = true;
-    const relatedId: unknown = isDispatchObject(origRelated)
-      ? Reflect.get(origRelated, "_id")
-      : undefined;
+    const relatedId: unknown =
+      isDispatchObject(origRelated) && !hasParsedHandle(origRelated)
+        ? Reflect.get(origRelated, "_id")
+        : undefined;
     origRelatedId = typeof relatedId === "number" ? relatedId : -1;
     // The path, its retargeting, and the values dispatch leaves behind are all fixed here,
     // before any listener can move nodes. The spec's final steps clear target and
@@ -751,7 +764,10 @@ function dispatchOnKeyInnerUnsafe(
   } catch {}
   state.dispatched = true;
   setEventTarget(event, targetForKey(targetKey));
-  if (contentAttrHydrator) {
+  // A parsed document has no browsing context, so its handler attributes never run. The nodes of a
+  // path are all of one document.
+  const isParsed = isObjectKey(targetKey) && hasParsedHandle(targetKey);
+  if (contentAttrHydrator && !isParsed) {
     for (const entry of path) {
       const t = targetForKey(entry.key);
       if (t) {
@@ -773,7 +789,7 @@ function dispatchOnKeyInnerUnsafe(
     if (state.stopPropagation) break;
     const entry = path[i];
     state.eventPhase = entry.target === entry.key ? 2 : 1;
-    const list = listenersFor(entry.key, metadata.type, false);
+    const list = listenersFor(entry.key, metadata.type);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
     invokeEntryListeners(entry, list, event, state, true);
@@ -786,7 +802,7 @@ function dispatchOnKeyInnerUnsafe(
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;
-    const list = listenersFor(entry.key, metadata.type, false);
+    const list = listenersFor(entry.key, metadata.type);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
     invokeEntryListeners(entry, list, event, state, false);

@@ -4,6 +4,7 @@
 
 //! Floats and blocks between the pieces of inline content.
 
+use crate::layout::client_rects::element_rects;
 use crate::layout::geometry::bounding_rect_for_node;
 use crate::DomHandle;
 
@@ -207,6 +208,107 @@ fn floats_sit_beside_the_line_that_reaches_them() {
     ];
     for (case, content, expected) in cases {
         assert_rects(&Page::new(content).bounds("b, i, s, .d"), expected, case);
+    }
+}
+
+/// The box reaches 10px out of its formatting context on both sides, from -10 to 210. Its last line
+/// is below the floats, and as wide as the box.
+#[test]
+fn only_a_float_shortens_the_lines_of_a_box_that_sticks_out() {
+    let (left, right) = ("<i></i>", "<i style='float:right'></i>");
+    let both = format!("{left}{right}");
+    let below = [-10.0, 40.0, 220.0, 20.0];
+    for (floats, style, width, x, last_x) in [
+        (left, "", 160, 50.0, 50.0),
+        (right, "", 160, -10.0, -10.0),
+        (both.as_str(), "", 100, 50.0, 50.0),
+        (left, "direction:rtl", 160, 50.0, 190.0),
+        (right, "direction:rtl", 160, -10.0, 130.0),
+    ] {
+        let page = Page::new(&format!(
+            "{floats}<div style='margin:0 -10px;{style}'><b style='width:{width}px'></b><b></b>\
+             <b style='width:220px'></b></div>"
+        ));
+        let first = [x, 0.0, width as f32, 20.0];
+        let second = [last_x, 20.0, 20.0, 20.0];
+        let section = [0.0, 0.0, 200.0, 60.0];
+        let case = format!("{floats} {style}");
+        let wanted = [section, first, second, below];
+        assert_rects(&page.bounds("b"), &wanted, &case);
+    }
+}
+
+#[test]
+fn a_line_beside_a_float_as_wide_as_the_context_uses_what_sticks_out() {
+    let page = Page::new(
+        "<i style='width:200px'></i><div style='margin:0 -10px'><b style='width:5px'></b>\
+         <b style='width:220px'></b></div>",
+    );
+    let section = [0.0, 0.0, 200.0, 50.0];
+    let lines = [[200.0, 0.0, 5.0, 20.0], [-10.0, 30.0, 220.0, 20.0]];
+    let wanted = [section, lines[0], lines[1]];
+    assert_rects(&page.bounds("b"), &wanted, "a wide float");
+}
+
+/// The box reaches 10px out of its formatting context on both sides, and so do the floats in it.
+/// The block is a second way to get there, as its container places the float and not its lines.
+#[test]
+fn a_float_goes_to_the_edge_of_a_box_that_sticks_out() {
+    let (line, block) = ("<b></b>", "<p style='margin:0'><b></b></p>");
+    for (content, float, side, style, x, line_x) in [
+        (line, "left", 50, "", -10.0, 40.0),
+        (block, "left", 50, "", -10.0, 40.0),
+        (line, "right", 50, "", 160.0, -10.0),
+        (block, "right", 50, "", 160.0, -10.0),
+        (line, "left", 6, "", -10.0, -4.0),
+        (block, "left", 6, "", -10.0, -4.0),
+        (line, "left", 50, "direction:rtl", -10.0, 190.0),
+        (block, "right", 50, "direction:rtl", 160.0, 140.0),
+    ] {
+        let page = Page::new(&format!(
+            "<div style='margin:0 -10px;{style}'><i style='float:{float};width:{side}px'></i>\
+             {content}</div>"
+        ));
+        let case = format!("{float} {side} {style} {content}");
+        let bounds = page.bounds("i, b");
+        let float = [x, 0.0, side as f32, 30.0];
+        let line = [line_x, 0.0, 20.0, 20.0];
+        assert_rects(&bounds[1..].to_vec(), &[float, line], &case);
+    }
+}
+
+#[test]
+fn an_item_too_wide_for_the_space_beside_a_float_goes_below_it() {
+    let float = "<i style='width:100px'></i>";
+    for (style, width, x) in [
+        ("margin-right:50px", 80, 0.0),
+        ("margin-right:50px", 170, 0.0),
+        ("margin-left:20px;margin-right:50px", 80, 20.0),
+        ("margin-right:20px;text-indent:30px", 60, 30.0),
+    ] {
+        let page = Page::new(&format!(
+            "{float}<div style='{style}'><b style='width:{width}px'></b></div>"
+        ));
+        let below = [x, 30.0, width as f32, 20.0];
+        let case = format!("{style}, {width}px");
+        assert_rects(&page.bounds("b")[1..].to_vec(), &[below], &case);
+    }
+    let fits = Page::new(&format!(
+        "{float}<div style='margin-right:50px'><b style='width:50px'></b></div>"
+    ));
+    let beside = [[100.0, 0.0, 50.0, 20.0]];
+    assert_rects(&fits.bounds("b")[1..].to_vec(), &beside, "one that fits");
+}
+
+/// The margin of the paragraph moves the float after the line was laid out beside it, so there is a
+/// second layout of the line. What the first one made has to be gone.
+#[test]
+fn a_box_in_a_line_that_was_laid_out_again_has_one_rect() {
+    let page = Page::new("<div><i></i><p style='margin:21px 0'></p><b></b><b></b></div>");
+    for node in page.nodes("b") {
+        let rects = element_rects(&mut page.dom.doc_for_test().borrow_mut(), node);
+        assert_eq!(rects.len(), 1, "{node:?}");
+        assert_eq!(rects[0].y, 21.0, "{node:?}");
     }
 }
 

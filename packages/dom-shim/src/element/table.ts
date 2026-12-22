@@ -7,7 +7,7 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import type { Element } from "./element.js";
-import { makeHtmlCollection, elementDocument } from "../state.js";
+import { makeTreeCollection, elementDocument } from "../state.js";
 import { HTML_NS } from "../constants.js";
 import { deferReactions } from "../custom-element-reactions.js";
 import { getInternalState } from "../internal-state.js";
@@ -64,8 +64,8 @@ interface HTMLTableCellElement extends Pick<
 // The owner document's createElement makes the new section, row or cell: the
 // page document or a DetachedDocument, which wrap the HTML element with these
 // classes. Only a page that replaced createElement can fail the check.
-function created<T extends object>(cls: { prototype: T }, el: object, tag: string): T {
-  if (!cls.prototype.isPrototypeOf(el)) {
+function created<T extends object>(cls: Function & { prototype: T }, el: object, tag: string): T {
+  if (!(el instanceof cls)) {
     throw new TypeError(`createElement("${tag}") did not return a ${tag} element`);
   }
   return el as T;
@@ -120,13 +120,13 @@ function buildTableRows(table: Element): Element[] {
   }
   return [...head, ...body, ...foot];
 }
-// rowIndex and sectionRowIndex read these per row, so each list is kept for one mutation
-// sequence. Callers must not modify the returned array.
+// rowIndex and sectionRowIndex read these per row, so each list is kept until a child list
+// changes. Callers must not modify the returned array.
 type RowsMemo = WeakMap<object, { seq: number; list: Element[] }>;
 const tableRowsMemo: RowsMemo = new WeakMap();
 const sectionRowsMemo: RowsMemo = new WeakMap();
 function memoRows(memo: RowsMemo, owner: Element, build: (owner: Element) => Element[]) {
-  const seq = getInternalState().mutationSeq | 0;
+  const seq = getInternalState().childSeq | 0;
   const hit = memo.get(owner);
   if (hit && hit.seq === seq) return hit.list;
   const list = build(owner);
@@ -151,7 +151,7 @@ function sameCollection(
 ): Idl.HTMLCollection {
   let coll = cache.get(owner);
   if (!coll) {
-    coll = makeHtmlCollection(getList);
+    coll = makeTreeCollection(getList);
     cache.set(owner, coll);
   }
   return coll;
@@ -181,11 +181,11 @@ function insertChildAt<T extends Element>(
 // The caption, tHead and tFoot setters: null, or an element of the given interface.
 function checkSetterValue<T extends object>(
   attr: string,
-  cls: { prototype: T },
+  cls: Function & { prototype: T },
   value: unknown,
 ): T | null {
   if (value === null || value === undefined) return null;
-  if (!cls.prototype.isPrototypeOf(value)) {
+  if (!(value instanceof cls)) {
     throw new TypeError(
       `Failed to set the '${attr}' property on 'HTMLTableElement': the value is not of the right type.`,
     );
@@ -207,7 +207,7 @@ type Caption = InstanceType<typeof HTMLTableCaptionElement>;
 class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableElement");
+    checkInternalConstruct(token, "HTMLTableElement", new.target);
   }
   get caption(): Caption | null {
     return firstHtmlChild(this, "caption") as Caption | null;
@@ -329,7 +329,7 @@ deferReactions(HTMLTableElement.prototype, ["caption", "tHead", "tFoot"]);
 class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectionElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableSectionElement");
+    checkInternalConstruct(token, "HTMLTableSectionElement", new.target);
   }
   get rows(): Idl.HTMLCollection {
     return sameCollection(rowsCollections, this, () => sectionRows(this));
@@ -348,7 +348,7 @@ class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectio
 class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableRowElement");
+    checkInternalConstruct(token, "HTMLTableRowElement", new.target);
   }
   // The row's index in its table's rows, when the parent is the table or one
   // of its sections. https://html.spec.whatwg.org/#dom-tr-rowindex
@@ -390,7 +390,7 @@ class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement
 class HTMLTableCellElement extends HTMLElement implements Idl.HTMLTableCellElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableCellElement");
+    checkInternalConstruct(token, "HTMLTableCellElement", new.target);
   }
   get cellIndex(): number {
     // Only cells directly owned by an HTML tr have a cell index.

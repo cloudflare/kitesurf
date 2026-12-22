@@ -1735,6 +1735,39 @@ function multiplyMatrices(left: readonly number[], right: readonly number[]): nu
   return result;
 }
 
+// The inverse of `matrix(a, b, c, d, e, f)`, or `null` without one. The closed form is exact for
+// scales and translations, which elimination rounds.
+function invert2DMatrix([a, b, c, d, e, f]: readonly number[]): number[] | null {
+  const determinant = a * d - b * c;
+  if (!Number.isFinite(1 / determinant)) return null;
+  const inverse = [d, -b, -c, a, c * f - d * e, b * e - a * f];
+  return inverse.map((value) => value / determinant);
+}
+
+// Gauss-Jordan elimination, or `null` for a matrix without an inverse. Rows and columns are the
+// same to it, so the column order of the values does not matter.
+function invertMatrix(values: readonly number[]): number[] | null {
+  const sides = [0, 1, 2, 3];
+  const rows = sides.map((row) => [
+    ...values.slice(row * 4, row * 4 + 4),
+    ...sides.map((column) => Number(row === column)),
+  ]);
+  for (const i of sides) {
+    const size = (row: number) => Math.abs(rows[row][i]);
+    const pivot = sides.slice(i).reduce((best, row) => (size(row) > size(best) ? row : best));
+    if (!(size(pivot) > 0)) return null;
+    [rows[i], rows[pivot]] = [rows[pivot], rows[i]];
+    const divisor = rows[i][i];
+    rows[i] = rows[i].map((value) => value / divisor);
+    for (const row of sides) {
+      const factor = rows[row][i];
+      if (row === i || factor === 0) continue;
+      rows[row] = rows[row].map((value, column) => value - factor * rows[i][column]);
+    }
+  }
+  return rows.flatMap((row) => row.slice(4));
+}
+
 function matrixFrom4x4(values: number[], is2D: boolean): DOMMatrix {
   const matrix = new DOMMatrix(values);
   matrixState(matrix).is2D = is2D;
@@ -1744,6 +1777,34 @@ function matrixFrom4x4(values: number[], is2D: boolean): DOMMatrix {
 function twoDimensionalValues(values: readonly number[]): number[] {
   return [values[0], values[1], values[4], values[5], values[12], values[13]];
 }
+
+// SVG points and matrices are these too, since geometry-interfaces made `SVGPoint` and `SVGMatrix`
+// other names of them.
+export class DOMPointReadOnly {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  constructor(x: number = 0, y: number = 0, z: number = 0, w: number = 1) {
+    this.x = Number(x);
+    this.y = Number(y);
+    this.z = Number(z);
+    this.w = Number(w);
+  }
+  static fromPoint(point: Idl.DOMPointInit): DOMPointReadOnly {
+    return new this(point?.x, point?.y, point?.z, point?.w);
+  }
+  matrixTransform(matrix: Idl.DOMMatrixInit = {}): DOMPoint {
+    if (matrix instanceof DOMMatrixReadOnly) return matrix.transformPoint(this);
+    const { a = 1, b = 0, c = 0, d = 1, e = 0, f = 0 } = matrix;
+    return new DOMMatrix([a, b, c, d, e, f]).transformPoint(this);
+  }
+  toJSON(): object {
+    return { x: this.x, y: this.y, z: this.z, w: this.w };
+  }
+}
+
+export class DOMPoint extends DOMPointReadOnly {}
 
 export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
   constructor(values: string | Iterable<number> | ArrayLike<number> = [1, 0, 0, 1, 0, 0]) {
@@ -1846,8 +1907,38 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     );
   }
 
+  scaleNonUniform(scaleX = 1, scaleY = 1): DOMMatrix {
+    return this.scale(scaleX, scaleY);
+  }
+
+  flipX(): DOMMatrix {
+    return this.multiply(new DOMMatrix([-1, 0, 0, 1, 0, 0]));
+  }
+
+  flipY(): DOMMatrix {
+    return this.multiply(new DOMMatrix([1, 0, 0, -1, 0, 0]));
+  }
+
+  inverse(): DOMMatrix {
+    const { values, is2D } = matrixState(this);
+    const inverse = is2D ? invert2DMatrix(twoDimensionalValues(values)) : invertMatrix(values);
+    return new DOMMatrix(inverse ?? Array<number>(16).fill(NaN));
+  }
+
+  transformPoint(point: Idl.DOMPointInit = {}): DOMPoint {
+    const { x = 0, y = 0, z = 0, w = 1 } = point;
+    const { values } = matrixState(this);
+    const side = (row: number) =>
+      values[row] * x + values[row + 4] * y + values[row + 8] * z + values[row + 12] * w;
+    return new DOMPoint(side(0), side(1), side(2), side(3));
+  }
+
   rotate(angle = 0): DOMMatrix {
     return this.rotateAxisAngle(0, 0, 1, angle);
+  }
+
+  rotateFromVector(x = 0, y = 0): DOMMatrix {
+    return this.rotate((Math.atan2(Number(y), Number(x)) * 180) / Math.PI);
   }
 
   rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0): DOMMatrix {
@@ -3173,4 +3264,8 @@ export const CSS_TYPED_OM_GLOBALS = {
   CSSMatrixComponent,
   DOMMatrixReadOnly,
   DOMMatrix,
+  DOMPointReadOnly,
+  DOMPoint,
+  SVGMatrix: DOMMatrix,
+  SVGPoint: DOMPoint,
 };

@@ -33,8 +33,10 @@ export function openRegistry(fake: FakeDom): CustomElementRegistry {
   internals.upgradeParsedCustomElements = undefined;
   internals.queueDisconnected = undefined;
   internals.queueAdopted = undefined;
+  internals.isFormAssociated = undefined;
+  internals.isCustomizedBuiltin = undefined;
   return createCustomElementRegistry({
-    tagNames: new WeakMap(),
+    names: new WeakMap(),
     candidates: (...args) => fake.customElementCandidates(...args),
     elementFor: nodeFor,
   });

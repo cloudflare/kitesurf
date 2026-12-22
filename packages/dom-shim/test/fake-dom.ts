@@ -17,6 +17,7 @@ interface FakeNode {
   localName: string;
   nodeValue: string;
   attributes: string[];
+  is?: string;
   parent: number;
   children: number[];
 }
@@ -26,8 +27,48 @@ interface FakeNode {
 export const BODY_ID = 2;
 export const FIRST_ID = 3;
 
-// A wasm DOM of well-formed tags and text. Like the core, each document counts its ids from zero
-// and never reuses one, so nodes of two documents have equal ids.
+// What the fake core knows of CSS, with the bits of the rules that have a name. A value with a "["
+// is invalid, and what shorthands do is for the tests of the core.
+const STYLE_NAMES: Record<string, number> = {
+  color: 1,
+  float: 1,
+  height: 1,
+  left: 1,
+  "margin-top": 3,
+  size: 2,
+  src: 4,
+  top: 1,
+  transform: 1,
+  "-webkit-transform": 1,
+  width: 1,
+};
+const IMPORTANT = /\s*!important$/;
+type Declarations = Map<string, { value: string; important: boolean }>;
+
+const isValidDeclaration = (name: string, value: string): boolean =>
+  (name.startsWith("--") || (STYLE_NAMES[name] & 1) === 1) && value !== "" && !value.includes("[");
+
+function parseDeclarations(cssText: string): Declarations {
+  const found: Declarations = new Map();
+  for (const declaration of cssText.split(";")) {
+    const colon = declaration.indexOf(":");
+    const name = declaration.slice(0, colon).trim();
+    const text = declaration.slice(colon + 1).trim();
+    const important = IMPORTANT.test(text);
+    const value = text.replace(IMPORTANT, "");
+    if (colon > 0 && isValidDeclaration(name, value)) found.set(name, { value, important });
+  }
+  return found;
+}
+
+const serializeDeclarations = (declarations: Declarations): string =>
+  Array.from(
+    declarations,
+    ([name, { value, important }]) => `${name}: ${value}${important ? " !important" : ""};`,
+  ).join(" ");
+
+// A wasm DOM of well-formed tags and text, which drops a leading doctype. Like the core, each
+// document counts its ids from zero, so nodes of two documents have equal ids.
 export class FakeDom {
   static live = 0;
   nodes: FakeNode[] = [];
@@ -38,7 +79,7 @@ export class FakeDom {
     this.add(DOCUMENT_NODE, "#document");
     this.appendChildNode(0, this.createElement("html"));
     this.appendChildNode(1, this.createElement("body"));
-    this.parse(html, BODY_ID);
+    this.parse(html.replace(/^<!doctype[^>]*>/, ""), BODY_ID);
   }
   private parse(html: string, root: number): void {
     let parent = root;
@@ -70,6 +111,12 @@ export class FakeDom {
   documentNodeId(): number {
     return 0;
   }
+  baseEpoch(): number {
+    return 0;
+  }
+  templateContents(): undefined {
+    return undefined;
+  }
   startupScan(): { namedIds: string; shadowTemplates: number[] } {
     return { namedIds: "", shadowTemplates: [] };
   }
@@ -84,13 +131,71 @@ export class FakeDom {
     return this.nodeInfo(id);
   }
   attributeList(id: number): { attributes: string[]; attributeNamespaces: string[] } {
-    return { attributes: this.nodes[id]?.attributes ?? [], attributeNamespaces: [] };
+    return { attributes: this.nodes[id]?.attributes.slice() ?? [], attributeNamespaces: [] };
   }
   setAttribute(id: number, name: string, value: string): boolean {
+    this.removeAttribute(id, name);
     return this.nodes[id].attributes.push(name, value) > 0;
   }
-  removeAttribute(): boolean {
-    return false;
+  setNodeText(id: number, text: string): boolean {
+    this.nodes[id].nodeValue = text;
+    return true;
+  }
+  private attributeIndex(id: number, name: string): number {
+    return this.nodes[id].attributes.findIndex((entry, i) => i % 2 === 0 && entry === name);
+  }
+  removeAttribute(id: number, name: string): boolean {
+    const at = this.attributeIndex(id, name);
+    if (at >= 0) this.nodes[id].attributes.splice(at, 2);
+    return at >= 0;
+  }
+  styleNameKinds(name: string): number {
+    return STYLE_NAMES[name] ?? 0;
+  }
+  private declarations(id: number): Declarations {
+    const at = this.attributeIndex(id, "style");
+    return parseDeclarations(at < 0 ? "" : this.nodes[id].attributes[at + 1]);
+  }
+  private storeDeclarations(id: number, declarations: Declarations): boolean {
+    const text = serializeDeclarations(declarations);
+    const at = this.attributeIndex(id, "style");
+    if (at < 0) this.nodes[id].attributes.push("style", text);
+    else this.nodes[id].attributes[at + 1] = text;
+    return true;
+  }
+  inlineStyleText(id: number): string {
+    return serializeDeclarations(this.declarations(id));
+  }
+  inlineStyleLength(id: number): number {
+    return this.declarations(id).size;
+  }
+  inlineStyleItem(id: number, index: number): string {
+    return Array.from(this.declarations(id).keys())[index] ?? "";
+  }
+  inlineStyleValue(id: number, name: string): string {
+    return this.declarations(id).get(name)?.value ?? "";
+  }
+  inlineStyleIsImportant(id: number, name: string): boolean {
+    return this.declarations(id).get(name)?.important ?? false;
+  }
+  setInlineStyleProperty(id: number, name: string, value: string, important: boolean): boolean {
+    const declarations = this.declarations(id);
+    const old = declarations.get(name);
+    const isSame = old?.value === value && old.important === important;
+    if (isSame || !isValidDeclaration(name, value)) return false;
+    declarations.set(name, { value, important });
+    return this.storeDeclarations(id, declarations);
+  }
+  removeInlineStyleProperty(id: number, name: string): string | undefined {
+    const declarations = this.declarations(id);
+    const old = declarations.get(name);
+    if (!old) return undefined;
+    declarations.delete(name);
+    this.storeDeclarations(id, declarations);
+    return old.value;
+  }
+  setInlineStyleText(id: number, text: string): boolean {
+    return this.storeDeclarations(id, parseDeclarations(text));
   }
   textContent(id: number): string {
     const node = this.nodes[id];
@@ -102,11 +207,36 @@ export class FakeDom {
   childIds(id: number): number[] {
     return this.nodes[id]?.children.slice() ?? [];
   }
+  elementChildIds(id: number): number[] {
+    return this.childIds(id).filter((child) => this.nodes[child].nodeType === ELEMENT_NODE);
+  }
   childCount(id: number): number {
     return this.childIds(id).length;
   }
   childIdAt(id: number, index: number): number {
     return this.childIds(id)[index] ?? -1;
+  }
+  lastChildId(id: number): number {
+    return this.nodes[id]?.children.at(-1) ?? -1;
+  }
+  childElementCount(id: number): number {
+    return this.elementChildIds(id).length;
+  }
+  elementChildIdAt(id: number, index: number): number {
+    return this.elementChildIds(id)[index] ?? -1;
+  }
+  childIndex(id: number): number {
+    return this.nodes[this.parentId(id)]?.children.indexOf(id) ?? -1;
+  }
+  adjacentSiblingId(id: number, forward: boolean): number {
+    const index = this.childIndex(id);
+    if (index < 0) return -1;
+    return this.nodes[this.parentId(id)].children[index + (forward ? 1 : -1)] ?? -1;
+  }
+  isInclusiveAncestor(ancestor: number, id: number): boolean {
+    let current = id;
+    while (current >= 0 && current !== ancestor) current = this.parentId(current);
+    return current >= 0;
   }
   descendantsOf(id: number): number[] {
     return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
@@ -117,11 +247,22 @@ export class FakeDom {
     if (shadow !== undefined) below.unshift(shadow);
     return [id, ...below.flatMap((child) => this.withShadowTrees(child))];
   }
-  customElementCandidates(root: number, includeRoot: boolean, name: string): number[] {
+  customElementCandidates(root: number, includeRoot: boolean, name: string, is: string): number[] {
     return this.withShadowTrees(root).filter((id) => {
+      if (!includeRoot && id === root) return false;
       const { localName } = this.nodes[id];
-      return (includeRoot || id !== root) && (name ? localName === name : localName.includes("-"));
+      const value = this.isValue(id);
+      if (name === "") return localName.includes("-") || (is === "*" && value !== undefined);
+      return localName === name && (is === "" || value === is);
     });
+  }
+  setIsValue(id: number, is: string): boolean {
+    this.nodes[id].is = is;
+    return true;
+  }
+  isValue(id: number): string | undefined {
+    const at = this.attributeIndex(id, "is");
+    return this.nodes[id].is ?? (at >= 0 ? this.nodes[id].attributes[at + 1] : undefined);
   }
   attachShadow(host: number): number {
     const root = this.add(DOCUMENT_FRAGMENT_NODE, "#document-fragment");
@@ -129,12 +270,34 @@ export class FakeDom {
     this.shadowRoots.set(host, root);
     return root;
   }
+  shadowRootsIn(root: number): number[] {
+    return this.withShadowTrees(root).filter((id) => this.shadowHostId(id) >= 0);
+  }
   shadowRootId(host: number): number {
     return this.shadowRoots.get(host) ?? -1;
   }
   shadowHostId(root: number): number {
     const host = this.parentId(root);
     return this.shadowRoots.get(host) === root ? host : -1;
+  }
+  affectedShadowRootId(id: number): number {
+    if (this.shadowHostId(id) >= 0) return id;
+    const own = this.shadowRootId(id);
+    if (own >= 0) return own;
+    let root = this.parentId(id);
+    while (root >= 0 && this.shadowHostId(root) < 0) root = this.parentId(root);
+    return root;
+  }
+  // The bits of the core: 1 for an element with an id, and 2 for one that loads or runs something
+  // or has to hear that it left.
+  subtreeContent(root: number, ifConnected: boolean): number {
+    const isListed = !ifConnected || this.isInclusiveAncestor(0, root);
+    let content = 0;
+    for (const id of isListed ? this.withShadowTrees(root) : [root]) {
+      if (isListed && this.attributeIndex(id, "id") >= 0) content |= 1;
+      if (/^(?:iframe|script|link|track)$/.test(this.nodes[id].localName)) content |= 2;
+    }
+    return content;
   }
   applyOps(json: string): number {
     const ops: Array<{ node: number; html: string }> = JSON.parse(json);
@@ -147,11 +310,29 @@ export class FakeDom {
   insertedResourceDescendants(): number[] {
     return [];
   }
+  // The only selectors are a name and `*`. The shim's own queries need no more, and the core's
+  // selector matching has its tests there.
+  querySelectorAllInSubtree(root: number, name: string): number[] {
+    return this.descendantsOf(root).filter((id) => {
+      const { localName } = this.nodes[id];
+      return name === "*" ? localName !== "" : localName === name;
+    });
+  }
+  querySelectorInSubtree(root: number, name: string): number {
+    return this.querySelectorAllInSubtree(root, name)[0] ?? -1;
+  }
   querySelectorAll(name: string): number[] {
-    return this.descendantsOf(0).filter((id) => this.nodes[id].localName === name);
+    return this.querySelectorAllInSubtree(0, name);
   }
   querySelector(name: string): number {
-    return this.querySelectorAll(name)[0] ?? -1;
+    return this.querySelectorInSubtree(0, name);
+  }
+  deepCloneNode(id: number): number {
+    const node = this.nodes[id];
+    const copy = this.nodes.push({ ...node, parent: -1, children: [] }) - 1;
+    this.nodes[copy].attributes = node.attributes.slice();
+    for (const child of node.children) this.appendChildNode(copy, this.deepCloneNode(child));
+    return copy;
   }
   createElement(name: string): number {
     return this.add(ELEMENT_NODE, name.toUpperCase(), name);

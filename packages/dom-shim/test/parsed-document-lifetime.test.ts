@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { beforeEach, expect, it } from "vitest";
+import { KsEvent } from "../src/events/event.js";
 import { buildDocument } from "../src/index.js";
 import { DOMParser, type ParsedElement } from "../src/parser.js";
 import { parsedHandle } from "../src/registries.js";
@@ -25,10 +26,22 @@ function parsedParagraph(): ParsedElement {
   return paragraph;
 }
 
-it("frees parsed documents after their nodes were read", { timeout: 60_000 }, async () => {
+// Each use makes the shim keep something for a node outside of the wrapper. That must not hold the
+// node, or its document would stay.
+const uses: Array<[string, (paragraph: ParsedElement) => void]> = [
+  ["were read", (paragraph) => void paragraph.parentNode],
+  ["got listeners", (node) => node.addEventListener("click", () => void node.textContent)],
+  ["heard an event", (paragraph) => paragraph.dispatchEvent(new KsEvent("click"))],
+  ["got classes", (paragraph) => paragraph.classList.add("a")],
+  ["got a style", (paragraph) => paragraph.style.setProperty("color", "red")],
+  ["listed their children", (paragraph) => void paragraph.childNodes.length],
+  ["listed their attributes", (paragraph) => void paragraph.attributes.length],
+];
+
+it.each(uses)("frees documents after their nodes %s", { timeout: 60_000 }, async (_, use) => {
   const before = FakeDom.live;
   for (let round = 0; round < ROUNDS; round++) {
-    for (let i = 0; i < DOCUMENTS_PER_ROUND; i++) void parsedParagraph().parentNode;
+    for (let i = 0; i < DOCUMENTS_PER_ROUND; i++) use(parsedParagraph());
     await collectUntil(() => FakeDom.live <= before + SLACK);
     expect(FakeDom.live).toBeLessThanOrEqual(before + SLACK);
   }

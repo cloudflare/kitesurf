@@ -2644,23 +2644,6 @@ pub fn form_control_metrics(cv: &ComputedValues) -> (f32, f32) {
     )
 }
 
-/// Extract the visual bidi mode for a text form control.
-pub fn text_control_bidi(cv: &ComputedValues) -> crate::backgrounds_text::TextControlBidi {
-    use crate::backgrounds_text::TextControlBidi;
-    use style::values::computed::{DirectionProperty, UnicodeBidi};
-    if matches!(*cv.get_unicode_bidi(), UnicodeBidi::Plaintext) {
-        return TextControlBidi::Plaintext;
-    }
-    if matches!(
-        *cv.get_inherited_box().get_direction(),
-        DirectionProperty::Rtl
-    ) {
-        TextControlBidi::Rtl
-    } else {
-        TextControlBidi::Ltr
-    }
-}
-
 /// Return `(clip_x, clip_y)` indicating whether CSS `overflow` clips each axis.
 pub fn overflow_clips_axes(cv: &ComputedValues) -> (bool, bool) {
     use style::values::computed::Overflow;
@@ -3400,22 +3383,13 @@ mod tests {
 
     #[test]
     fn caret_color_and_form_metrics_extract_computed_values() {
-        let (doc, node) = style_of(
-            "color: transparent; caret-color: rgb(255, 0, 0); font: 16px/24px monospace; \
-             direction: rtl",
-        );
-        let (caret, metrics, bidi) = doc
-            .with_computed_style(node, |cv| {
-                (
-                    caret_color(cv),
-                    form_control_metrics(cv),
-                    text_control_bidi(cv),
-                )
-            })
+        let (doc, node) =
+            style_of("color: transparent; caret-color: rgb(255, 0, 0); font: 16px/24px monospace");
+        let (caret, metrics) = doc
+            .with_computed_style(node, |cv| (caret_color(cv), form_control_metrics(cv)))
             .expect("computed style");
         assert_eq!(caret, Rgba8::new(255, 0, 0, 255));
         assert_close(metrics.0, 16.0);
         assert_close(metrics.1, 24.0);
-        assert_eq!(bidi, crate::backgrounds_text::TextControlBidi::Rtl);
     }
 }

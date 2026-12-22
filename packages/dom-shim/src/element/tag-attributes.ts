@@ -4,6 +4,7 @@
 
 // Installs per-tag reflected attributes and event-handler properties on HTML prototypes.
 
+import { dom } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { WINDOW_EVENT_HANDLERS } from "../event-handler-names.js";
 import {
@@ -268,6 +269,19 @@ defineReflectedString(HTMLMetaElement.prototype, "media", "media");
 
 defineReflectedString(HTMLStyleElement.prototype, "media", "media");
 defineReflectedString(HTMLStyleElement.prototype, "type", "type");
+// The state of the sheet and not an attribute, unlike for a link. Without a sheet it is false,
+// and a write does nothing. https://html.spec.whatwg.org/#dom-style-disabled
+Object.defineProperty(HTMLStyleElement.prototype, "disabled", {
+  configurable: true,
+  enumerable: true,
+  get(this: Element) {
+    return dom.styleSheetDisabled(this._id) ?? false;
+  },
+  set(this: Element, value: boolean) {
+    const { sheet } = this;
+    if (sheet && dom.styleSheetDisabled(this._id) !== undefined) sheet.disabled = value;
+  },
+});
 
 defineReflectedString(HTMLBaseElement.prototype, "target", "target");
 

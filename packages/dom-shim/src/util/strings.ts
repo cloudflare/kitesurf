@@ -33,12 +33,6 @@ export function cssPropCamelToKebab(s: unknown): string {
   return kebab;
 }
 
-export function styleDeclKey(prop: string | symbol): string | symbol {
-  if (typeof prop !== "string") return prop;
-  if (prop === "cssFloat") return "float";
-  return prop.indexOf("-") >= 0 ? cssPropToCamel(prop) : prop;
-}
-
 export function cssPropToCamel(s: unknown): string {
   const str = String(s);
   if (str.startsWith("--")) return str;

@@ -5,19 +5,24 @@
 //! Geometry, sticky, scroll, and hit-test queries over the fragment tree.
 
 use wave_dom::NodeId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
+mod caret_lines;
+mod places;
 mod text_rects;
 
 pub use crate::query_ext::*;
-pub(crate) use text_rects::RunText;
+pub use caret_lines::{Caret, LinePart, LineStep};
+pub(crate) use places::{Places, Rows, EVERYWHERE};
+pub(crate) use text_rects::Run;
+pub use text_rects::RunText;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollState {
     offsets: FxHashMap<FragmentId, PhysicalPoint>,
 }
@@ -29,6 +34,27 @@ impl ScrollState {
 
     pub fn set(&mut self, fragment_id: FragmentId, offset: PhysicalPoint) {
         self.offsets.insert(fragment_id, offset);
+    }
+
+    pub(crate) fn forget(&mut self, freed: &FxHashSet<FragmentId>) {
+        self.offsets.retain(|id, _| !freed.contains(id));
+    }
+
+    pub(crate) fn offsets(&self) -> impl Iterator<Item = (FragmentId, PhysicalPoint)> + '_ {
+        self.offsets.iter().map(|(&id, &offset)| (id, offset))
+    }
+
+    /// The fragments that are scrolled to another place than in `before`. Only what was ever
+    /// scrolled has an entry, so this looks at no other fragment.
+    pub fn changed_since(&self, before: &Self) -> Vec<FragmentId> {
+        let has_moved = |id: &FragmentId| {
+            let (old, new) = (before.get(*id), self.get(*id));
+            (old.x - new.x).abs() > 0.001 || (old.y - new.y).abs() > 0.001
+        };
+        let gone = before.offsets.keys();
+        let gone = gone.filter(|id| !self.offsets.contains_key(id));
+        let ids = self.offsets.keys().chain(gone);
+        ids.copied().filter(has_moved).collect()
     }
 }
 
@@ -250,6 +276,19 @@ fn apply_fragment_transform(
 
 fn is_sticky(fragment: &crate::fragment::Fragment) -> bool {
     matches!(fragment.payload(), FragmentPayload::Sticky(_))
+}
+
+/// Offset of a sticky fragment itself, without the sticky boxes around it.
+pub(crate) fn own_sticky_shift(
+    tree: &FragmentTree,
+    id: FragmentId,
+    fragment: &crate::fragment::Fragment,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    if !is_sticky(fragment) {
+        return PhysicalPoint::default();
+    }
+    next_sticky_shift(tree, id, scroll, &mut None)
 }
 
 /// Offset of the next sticky box on a walk to the root. The innermost one resolves the whole

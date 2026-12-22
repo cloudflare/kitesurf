@@ -492,12 +492,12 @@ pub enum ContentPiece {
     String(String),
     Counter {
         name: String,
-        style: Atom,
+        style: CounterStyle,
     },
     Counters {
         name: String,
         separator: String,
-        style: Atom,
+        style: CounterStyle,
     },
     OpenQuote,
     CloseQuote,
@@ -635,6 +635,17 @@ pub struct AnchorRare {
     pub area: Option<AnchorArea>,
     pub justify_anchor_center: bool,
     pub align_anchor_center: bool,
+}
+
+impl AnchorRare {
+    /// Whether the box is placed or sized by an anchor. One that only is an anchor, or limits who
+    /// sees the ones in it, looks the same without that.
+    pub fn refers_to_anchor(&self) -> bool {
+        self.default_anchor.is_some()
+            || self.insets.iter().any(Option::is_some)
+            || self.margins.iter().any(Option::is_some)
+            || self.sizes.iter().any(Option::is_some)
+    }
 }
 
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
@@ -1382,6 +1393,23 @@ impl BoxStyle {
         self.position != PositionKind::Static || self.is_fixed_cb()
     }
 
+    /// Whether the rect of an inline box takes in the border boxes of its children, as long as it
+    /// paints nothing. Edges, a position or a stacking context of its own rule that out.
+    pub(crate) fn joins_children(&self) -> bool {
+        !self.has_inline_edges()
+            && self.position == PositionKind::Static
+            && !self.creates_stacking_context(false)
+    }
+
+    /// This style with the opacity of `new`. Opacity also counts as an inline edge, so the flag
+    /// for edges, which no other box looks at, has to follow it.
+    pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
+        let mut style = self.clone();
+        style.opacity = new.opacity;
+        style.flags = (self.flags & !FLAG_HAS_INLINE_EDGES) | (new.flags & FLAG_HAS_INLINE_EDGES);
+        style
+    }
+
     /// Canonical stacking-context predicate shared by every formatting context.
     #[inline]
     pub fn creates_stacking_context(&self, is_flex_or_grid_item: bool) -> bool {
@@ -1930,6 +1958,15 @@ impl StyleHasher {
         self.u8(tag);
     }
 
+    /// Styles made by `symbols()` share a hash. They are rare, and whoever finds two styles with
+    /// one hash compares them.
+    fn counter_style(&mut self, style: &CounterStyle) {
+        match style {
+            CounterStyle::Name(name) => self.str(&name.0),
+            _ => self.str(""),
+        }
+    }
+
     fn content_piece(&mut self, piece: &ContentPiece) {
         match piece {
             ContentPiece::String(value) => {
@@ -1939,7 +1976,7 @@ impl StyleHasher {
             ContentPiece::Counter { name, style } => {
                 self.u8(2);
                 self.str(name);
-                self.str(style);
+                self.counter_style(style);
             }
             ContentPiece::Counters {
                 name,
@@ -1949,7 +1986,7 @@ impl StyleHasher {
                 self.u8(3);
                 self.str(name);
                 self.str(separator);
-                self.str(style);
+                self.counter_style(style);
             }
             ContentPiece::OpenQuote => self.u8(4),
             ContentPiece::CloseQuote => self.u8(5),
@@ -2423,7 +2460,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if justify_self_flags.contains(AlignFlags::SAFE) {
         flags |= FLAG_SAFE_JUSTIFY_SELF;
     }
-    let white_space_value = white_space_mode(text.white_space_collapse, text.text_wrap_mode);
+    let white_space_value = text_white_space(cv);
     if text.text_transform.contains(TextTransform::UPPERCASE) {
         flags |= FLAG_TEXT_TRANSFORM_UPPERCASE;
     } else if text.text_transform.contains(TextTransform::LOWERCASE) {
@@ -2932,12 +2969,12 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
-                style: counter_style_name(style),
+                style: style.clone(),
             },
             ContentItem::Counters(name, separator, style) => ContentPiece::Counters {
                 name: name.0.to_string(),
                 separator: separator.to_string(),
-                style: counter_style_name(style),
+                style: style.clone(),
             },
             ContentItem::OpenQuote => ContentPiece::OpenQuote,
             ContentItem::CloseQuote => ContentPiece::CloseQuote,
@@ -2948,16 +2985,6 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
         pieces.push(piece);
     }
     pieces.into_boxed_slice()
-}
-
-/// The name to look up at box construction, when author rules are known. Forms that name no
-/// style format as decimal.
-fn counter_style_name(value: &CounterStyle) -> Atom {
-    match value {
-        CounterStyle::Name(name) => name.0.clone(),
-        CounterStyle::None => Atom::from("none"),
-        CounterStyle::String(_) | CounterStyle::Symbols { .. } => Atom::from("decimal"),
-    }
 }
 
 fn will_change_fixed_cb(value: &WillChange) -> bool {
@@ -4408,6 +4435,13 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
 
 map_fn!(grid_line(value: &StyloGridLine) -> GridLine; _ if value.is_auto() => GridLine::Auto, _ if value.is_span => GridLine::Span(value.line_num.clamp(0, u16::MAX as i32) as u16), _ if value.line_num != 0 => GridLine::Line(value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16), _ => GridLine::Auto);
 
+/// How the text of an element treats its white space. This is all that maps between the text of a
+/// node and its runs, and far cheaper to read than a whole `BoxStyle`.
+pub(crate) fn text_white_space(cv: &ComputedValues) -> WhiteSpaceMode {
+    let text = cv.get_inherited_text();
+    white_space_mode(text.white_space_collapse, text.text_wrap_mode)
+}
+
 fn white_space_mode(collapse: WhiteSpaceCollapse, wrap: TextWrapMode) -> WhiteSpaceMode {
     match (collapse, wrap) {
         (WhiteSpaceCollapse::Collapse, TextWrapMode::Wrap) => WhiteSpaceMode::Normal,
@@ -4762,7 +4796,7 @@ mod tests {
                 ContentPiece::String("a".to_string()),
                 ContentPiece::Counter {
                     name: "item".to_string(),
-                    style: Atom::from("upper-roman"),
+                    style: CounterStyle::Name(CustomIdent(Atom::from("upper-roman"))),
                 },
                 ContentPiece::String("b".to_string()),
             ]

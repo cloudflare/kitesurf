@@ -24,6 +24,7 @@ import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
 import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
 import { noteSyncOp } from "./lag-monitor.ts";
+import { keepSheetText, sheetText } from "./sheet-texts.ts";
 import {
   responseHeaderGet,
   responseArrayBuffer,
@@ -51,6 +52,13 @@ const FONT_CUSTODY_BUDGET = 8 * 1024 * 1024;
 const fontKeyUrls = new Map<string, string>();
 const NODE_ATTRIBUTE_PAIR_WIDTH = 2;
 const NODE_ATTRIBUTE_VALUE_OFFSET = 1;
+
+const imageKeyUrls = new Map<string, string>();
+const imageRefetches = new Map<string, Promise<string | null>>();
+const imageRetryAt = new Map<string, number>();
+// Every frame that shows an image without bytes asks for them, so a server that fails must not be
+// asked each time.
+const IMAGE_RETRY_MS = 10_000;
 
 export function fontUrlForKey(key: string): string {
   return fontKeyUrls.get(key) ?? "";
@@ -106,7 +114,27 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
   return fetchResult.ok ? fetchResult.bytes : null;
 }
 
-export const resourceCacheStyles = new Map<string, string>();
+async function refetchImageUrl(url: string): Promise<string | null> {
+  try {
+    const result = await doRealFetch(url, "Image");
+    const key = result.ok ? result.opaqueImage?.key : undefined;
+    if (key) return key;
+    mapSet(imageRetryAt, url, Date.now() + IMAGE_RETRY_MS);
+    return null;
+  } finally {
+    mapDelete(imageRefetches, url);
+  }
+}
+
+// Fetches the image that had `key` again, and gives the new key of its bytes.
+// Whoever asks for the same URL meanwhile gets the same answer.
+export async function refetchImage(key: string): Promise<string | null> {
+  const url = mapGet(imageKeyUrls, key);
+  if (!url || Date.now() < (mapGet(imageRetryAt, url) ?? 0)) return null;
+  const running = mapGet(imageRefetches, url) ?? refetchImageUrl(url);
+  mapSet(imageRefetches, url, running);
+  return await running;
+}
 
 export const stylesheetCors = new Map<string, "clean" | "opaque">();
 
@@ -126,12 +154,10 @@ export function externalSheetRulesForNode(
   const verdict = stylesheetCors.get(requested);
   if (verdict === undefined) return { state: "pending" };
   if (verdict !== "clean") return { state: "denied" };
-  const text = resourceCacheStyles.get(requested);
+  const text = sheetText(requested);
   if (text === undefined) return { state: "pending" };
   return { state: "clean", text };
 }
-
-const STYLESHEET_CACHE_MAX = 32;
 
 class InflightSet extends Set<string> {
   override delete(value: string): boolean {
@@ -280,17 +306,6 @@ export function snapshotFetchStats(): Record<string, number> {
 function recordDeliverMs(ms: number): void {
   fetchPhaseStats.deliverMs += ms;
   if (ms > fetchPhaseStats.maxDeliverMs) fetchPhaseStats.maxDeliverMs = ms;
-}
-
-function cacheStylesheet(url: string, bytes: Uint8Array): void {
-  try {
-    const css = new TextDecoder("utf-8").decode(bytes);
-    if (resourceCacheStyles.size >= STYLESHEET_CACHE_MAX) {
-      const oldest = resourceCacheStyles.keys().next().value;
-      if (oldest !== undefined) resourceCacheStyles.delete(oldest);
-    }
-    resourceCacheStyles.set(url, css);
-  } catch {}
 }
 
 function warnFontDelivery(id: number, ok: boolean, url: string): void {
@@ -954,17 +969,15 @@ export async function fetchResource(
     if (kind === "Font" && result.fontKey) {
       fontKeyUrls.set(result.fontKey, url);
     }
+    if (result.opaqueImage) mapSet(imageKeyUrls, result.opaqueImage.key, url);
 
     if (kind === "Stylesheet") {
       stylesheetCors.set(url, result.cors);
-    }
-    if (
-      kind === "Stylesheet" &&
-      result.cors === "clean" &&
-      bytes.length > 0 &&
-      !resourceCacheStyles.has(url)
-    ) {
-      cacheStylesheet(url, bytes);
+      // The page can replace what this uses. A sheet whose text is lost still has to apply, and
+      // then only has no rules to read.
+      try {
+        if (result.cors === "clean") keepSheetText(url, bytes);
+      } catch {}
     }
 
     const dom = state.dom as {

@@ -203,6 +203,8 @@ import {
   sessionStorageForTarget,
   announceOopifTarget,
   destroyOopifTarget,
+  pickTarget,
+  recycleRenderer,
 } from "./target.ts";
 import {
   ensureTargetDom,
@@ -214,6 +216,19 @@ import {
 } from "./dom-release.ts";
 import { clearStyleSheetsForNavigate, syncStyleSheetsFromEnumeration } from "./css.ts";
 import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "./debugger.ts";
+import {
+  currentDocument,
+  documentHistory,
+  joinDocument,
+  keepFrameDocument,
+  keepHistoryEntries,
+  keptFrameDocument,
+  liveHistory,
+  shareEntry,
+  sharesDocument,
+  sharesEntry,
+  startDocument,
+} from "./session-history.ts";
 import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
@@ -527,23 +542,27 @@ function assertScreenshotRasterLimits(
   }
 }
 
-async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const current = target.navigationHistory[target.navigationHistoryIndex];
-  if (!current) return;
+// For a reload as for a history navigation, and only when the entry's history.scrollRestoration is
+// "auto". https://html.spec.whatwg.org/#restore-persisted-state
+async function restoreHistoryScroll(target: TargetState): Promise<void> {
+  const entry = target.navigationHistory[target.navigationHistoryIndex];
+  if (!entry || !target.pageScript) return;
+  const saved = target.navigationHistoryScroll.get(entry.id);
+  if (!saved) return;
+  // A document starts at the top, so a position there needs no call. One whose URL has a fragment
+  // starts at that element instead.
+  if (saved.x <= 0 && saved.y <= 0 && !entry.url.includes("#")) return;
   try {
-    // The document being left can be stuck in script, so its metrics read is bounded like the
-    // pre-navigate drain: an unanswered read must not hold the navigation that replaces it.
-    const metrics = await withTimeout(
-      sessionOf(ctx, target).callIfLive.layoutMetrics({}),
+    // A restored document can be just as busy as the one left behind; the restore is a
+    // best-effort nicety and is bounded like the save.
+    await withTimeout(
+      target.pageScript.evaluate(
+        `if (typeof history === "undefined" || history.scrollRestoration !== "manual") { window.scrollTo(${saved.x}, ${saved.y}); }`,
+        {},
+      ),
       NAVIGATE_DRAIN_TIMEOUT_MS,
-      "save history scroll",
+      "restore history scroll",
     );
-    if (metrics) {
-      target.navigationHistoryScroll.set(current.id, {
-        x: metrics.scrollX,
-        y: metrics.scrollY,
-      });
-    }
   } catch {}
 }
 
@@ -552,26 +571,128 @@ async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): 
 function traverseNavigationHistory(target: TargetState, url: string, delta: unknown): void {
   if (typeof delta !== "number") return;
   const index = target.navigationHistoryIndex + delta;
-  if (target.navigationHistory[index]?.url !== url) return;
+  const dest = target.navigationHistory[index];
   const outgoing = target.navigationHistory[target.navigationHistoryIndex];
-  if (outgoing) outgoing.title = target.title;
+  if (dest?.url !== url || !outgoing || !sharesDocument(dest, outgoing)) return;
+  outgoing.title = target.title;
   target.navigationHistoryIndex = index;
 }
 
+// The page answers false when it no longer has the entry where the engine expects it. A document
+// that a navigation is replacing is not asked: its report of the move would be dropped.
+async function traverseInDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  index: number,
+): Promise<boolean> {
+  const dest = target.navigationHistory[index];
+  const current = target.navigationHistory[target.navigationHistoryIndex];
+  if (!dest || !current || !sharesDocument(dest, current)) return false;
+  if (target.pageScriptLoaderId !== target.loaderId) return false;
+  const delta = index - target.navigationHistoryIndex;
+  try {
+    const reply = await withTimeout(
+      sessionOf(ctx, target).callIfLive.traverseHistory({ delta, url: dest.url }),
+      NAVIGATE_DRAIN_TIMEOUT_MS,
+      "traverse history",
+    );
+    return reply?.moved === true;
+  } catch {
+    // The page reports the move before its listeners run, and those can outlast the bound:
+    // loading the entry then would throw away the page they are rendering.
+    return target.navigationHistory[target.navigationHistoryIndex] === dest;
+  }
+}
+
+// A new document commits. Only now does the history move, so a navigation that fails or is
+// replaced leaves it on the document that is still there.
 export function recordNavigationHistory(
   target: TargetState,
   url: string,
   transitionType: string,
 ): void {
-  if (transitionType === "back_forward") return;
-  if (transitionType === "reload") {
-    const live = target.navigationHistory[target.navigationHistoryIndex];
-    if (live) {
-      live.url = url;
-      live.userTypedURL = url;
-    }
+  target.leavingHistory ??= liveHistory(target);
+  const pending = target.pendingHistoryEntry;
+  target.pendingHistoryEntry = undefined;
+  target.historyNavigation = undefined;
+  const index =
+    typeof pending === "number"
+      ? target.navigationHistory.findIndex((entry) => entry.id === pending)
+      : target.navigationHistoryIndex;
+  const live = target.navigationHistory[index];
+  if (live && (transitionType === "reload" || transitionType === "back_forward")) {
+    target.navigationHistoryIndex = index;
+    target.historyNavigation = transitionType;
+    if (live.url === url) return;
+    startDocument(target, live);
+    live.url = url;
+    live.userTypedURL = url;
     return;
   }
+  if (live && pending === "replace") {
+    startDocument(target, live);
+    target.navigationHistory[index] = newHistoryEntry(target, url, transitionType);
+    return;
+  }
+  addHistoryEntry(target, url, transitionType);
+}
+
+// For a frame of the page that went to another document. The page stays where it is, and so does
+// its URL in the list.
+function recordFrameStep(target: TargetState): void {
+  const from = target.navigationHistory[target.navigationHistoryIndex];
+  if (!from) return;
+  addHistoryEntry(target, from.url, "manual_subframe");
+  const added = target.navigationHistory[target.navigationHistoryIndex];
+  if (added) shareEntry(added, from);
+}
+
+// What a frame may know of the tab's history: how many entries are around the current one. The
+// step that its own navigation adds is recorded only once it has loaded, and its scripts see it.
+function tabHistoryFor(target: TargetState, f: FrameState): { before: number; after: number } {
+  const { navigationHistory, navigationHistoryIndex: index } = target;
+  if (f.startedBy?.adds) {
+    return { before: Math.min(index + 1, MAX_SESSION_HISTORY_ENTRIES - 1), after: 0 };
+  }
+  return { before: index, after: navigationHistory.length - 1 - index };
+}
+
+// A frame cannot ask when a script reads history.length, because nothing in an isolate can wait
+// for another one. So each frame that has an isolate is told, and only when the number changes.
+function tellFramesHistoryLength(target: TargetState): void {
+  for (const f of target.frames.values()) {
+    const { before, after } = tabHistoryFor(target, f);
+    const length = before + 1 + after;
+    if (!f.pageScript || f.historyLength === length) continue;
+    f.historyLength = length;
+    void stubQueryDom(f.pageScript, "setHistoryLength", { length }).catch(() => {});
+  }
+}
+
+// For a pushState or a new fragment. Loading the entry later gives it back to its document, which
+// only an entry marked as the document's own can do.
+export function recordDocumentEntry(target: TargetState, url: string): void {
+  const from = target.navigationHistory[target.navigationHistoryIndex];
+  addHistoryEntry(target, url, "link");
+  const added = target.navigationHistory[target.navigationHistoryIndex];
+  if (from && added) joinDocument(added, from);
+}
+
+function newHistoryEntry(
+  target: TargetState,
+  url: string,
+  transitionType: string,
+): NavigationHistoryEntry {
+  return {
+    id: target.nextNavigationHistoryId++,
+    url,
+    userTypedURL: url,
+    title: "",
+    transitionType: isNavigationTransitionType(transitionType) ? transitionType : "other",
+  };
+}
+
+function addHistoryEntry(target: TargetState, url: string, transitionType: string): void {
   const outgoing = target.navigationHistory[target.navigationHistoryIndex];
   if (outgoing) outgoing.title = target.title;
 
@@ -581,14 +702,7 @@ export function recordNavigationHistory(
     }
     target.navigationHistory.length = target.navigationHistoryIndex + 1;
   }
-  const tt = isNavigationTransitionType(transitionType) ? transitionType : "other";
-  target.navigationHistory.push({
-    id: target.nextNavigationHistoryId++,
-    url,
-    userTypedURL: url,
-    title: "",
-    transitionType: tt,
-  });
+  target.navigationHistory.push(newHistoryEntry(target, url, transitionType));
   if (target.navigationHistory.length > MAX_SESSION_HISTORY_ENTRIES) {
     const oldest = target.navigationHistory.shift();
     if (oldest) target.navigationHistoryScroll.delete(oldest.id);
@@ -817,50 +931,12 @@ export const pageDomain = defineDomain("Page", {
       });
     },
 
-    "Page.navigateToHistoryEntry": async ({ ctx, target }, req) => {
+    "Page.navigateToHistoryEntry": async (page, req) => {
       const entryId: unknown = req.params?.entryId;
       if (typeof entryId !== "number") {
         throw new Error("Page.navigateToHistoryEntry: entryId (integer) is required");
       }
-      const indexOfEntry = () => {
-        const index = target.navigationHistory.findIndex((e) => e.id === entryId);
-        if (index < 0) throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
-        return index;
-      };
-      if (indexOfEntry() === target.navigationHistoryIndex) return {};
-      await saveCurrentHistoryScroll(ctx, target);
-      // Looked up again: the page can push while its scroll position is read, and a push at the
-      // limit shifts every index or drops this entry.
-      const newIndex = indexOfEntry();
-      const dest = target.navigationHistory[newIndex]!;
-      target.navigationHistoryIndex = newIndex;
-      const navReq = {
-        ...req,
-        method: "Page.navigate",
-        params: {
-          url: dest.url,
-          transitionType: "back_forward",
-          _kitesurfInternal: true,
-        },
-      } satisfies InternalHistoryNavigateRequest;
-      await navigatePage({ ctx, target }, navReq);
-      // Restore the saved scroll position when history.scrollRestoration is "auto".
-      // https://html.spec.whatwg.org/multipage/nav-history-apis.html#restore-persisted-state
-      const saved = target.navigationHistoryScroll.get(dest.id);
-      if (saved && (saved.x > 0 || saved.y > 0) && target.pageScript) {
-        try {
-          // A restored document can be just as busy as the one left behind; the restore is a
-          // best-effort nicety and is bounded like the save.
-          await withTimeout(
-            target.pageScript.evaluate(
-              `if (typeof history === "undefined" || history.scrollRestoration !== "manual") { window.scrollTo(${saved.x}, ${saved.y}); }`,
-              {},
-            ),
-            NAVIGATE_DRAIN_TIMEOUT_MS,
-            "restore history scroll",
-          );
-        } catch {}
-      }
+      await navigateToHistoryEntry(page, req, entryId);
       return {};
     },
 
@@ -920,13 +996,7 @@ export const pageDomain = defineDomain("Page", {
     },
 
     "Page.createIsolatedWorld": ({ ctx }, req) => {
-      const targetForIsoWorld = (() => {
-        try {
-          return resolveTarget(ctx, req.sessionId);
-        } catch {
-          return null;
-        }
-      })();
+      const targetForIsoWorld = pickTarget(ctx, req.sessionId);
       const worldName = req.params?.worldName ?? "";
       const frameId = req.params?.frameId ?? targetForIsoWorld?.frameId ?? "";
       const existing = targetForIsoWorld?.isolatedWorlds?.find(
@@ -990,6 +1060,7 @@ export const pageDomain = defineDomain("Page", {
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
       target.title = target.docScan.title;
+      target.historyNavigation = undefined;
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -1532,6 +1603,83 @@ function pageContext(ctx: DispatchCtx, req: CdpRequest): PageContext {
   return { ctx, target: resolveTarget(ctx, req.sessionId) };
 }
 
+async function navigateToHistoryEntry(
+  { ctx, target }: PageContext,
+  req: Pick<CdpRequest, "id" | "sessionId">,
+  entryId: number,
+): Promise<void> {
+  const indexOfEntry = () => {
+    const index = target.navigationHistory.findIndex((e) => e.id === entryId);
+    if (index < 0) throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
+    return index;
+  };
+  if (indexOfEntry() === target.navigationHistoryIndex) return;
+  if (await traverseInDocument(ctx, target, indexOfEntry())) return;
+  // Looked up again: the page can push while it answers, and a push at the limit shifts every
+  // index or drops this entry.
+  const dest = target.navigationHistory[indexOfEntry()]!;
+  const navReq = {
+    ...req,
+    method: "Page.navigate",
+    params: {
+      url: dest.url,
+      transitionType: "back_forward",
+      _kitesurfInternal: true,
+      _kitesurfHistoryEntry: entryId,
+    },
+  } satisfies InternalHistoryNavigateRequest;
+  await navigatePage({ ctx, target }, navReq);
+}
+
+// A script's history.back() out of its document, in the tab's page or in a frame of it.
+// `target` is the tab that script runs in, so it can move no other.
+function traverseFromScript(ctx: DispatchCtx, target: TargetState, delta: unknown): void {
+  if (typeof delta !== "number" || delta === 0) return;
+  const entry = target.navigationHistory[target.navigationHistoryIndex + delta];
+  if (!entry) return;
+  const req = { id: -1, sessionId: targetSessionsNetwork(target, undefined)[0] };
+  void settlePageNavigation(
+    ctx,
+    "script history",
+    navigateToHistoryEntry({ ctx, target }, req, entry.id),
+  );
+}
+
+// A navigation the page started. It takes the page's own target and never looks one up by
+// session: a tab whose session is gone, or that has none, would then navigate the first tab.
+export function navigateFromPage(
+  ctx: DispatchCtx,
+  target: TargetState,
+  what: string,
+  params: CdpParamsOf<"Page.navigate">,
+  sessionId = targetSessionsNetwork(target, undefined)[0],
+): Promise<void> {
+  const req = {
+    id: -1,
+    method: "Page.navigate",
+    params: { ...params, _kitesurfInternal: true },
+    sessionId,
+  } satisfies CdpRequestOf<"Page.navigate">;
+  return settlePageNavigation(ctx, what, navigatePage({ ctx, target }, req));
+}
+
+// No request answers for it: a failure goes to the log, and the last network events have no
+// reply to go out with.
+async function settlePageNavigation(
+  ctx: DispatchCtx,
+  what: string,
+  navigation: Promise<unknown>,
+): Promise<void> {
+  try {
+    await navigation;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`kitesurf: ${what} Page.navigate failed:`, message);
+  } finally {
+    ctx.browser.networkEvents.drain();
+  }
+}
+
 // The Page.navigate handler. A history navigation and a reload call it directly; a history
 // navigation's back_forward transition is Kitesurf's own, not a protocol TransitionType.
 async function navigatePage(
@@ -1576,9 +1724,14 @@ async function navigatePage(
   // Before this navigation takes over the target: a reopened document's lifecycle it may
   // replay belongs to the loader the old document still has.
   if (/^https?:/i.test(url)) await drainBeforeNavigate(ctx, target);
-  if (req.params?.transitionType !== "back_forward" && req.params?.transitionType !== "reload") {
-    await saveCurrentHistoryScroll(ctx, target);
+  // The tab can close while its page answers. Nothing would retire a document loaded into it.
+  // Page.closeTarget aborts what it finds pending, and this navigation is not pending yet.
+  if (ctx.browser.targets.get(target.targetId) !== target) {
+    return navigateReply(target.frameId, target.loaderId, "net::ERR_ABORTED");
   }
+  const traversal = req.params?.transitionType === "back_forward";
+  target.pendingHistoryEntry =
+    ksParams?._kitesurfInternal === true ? ksParams._kitesurfHistoryEntry : undefined;
   // Abort the previous signal so its redirect walk and egress request can stop.
   target.pendingNavAbort?.abort();
   const navAbort = new AbortController();
@@ -1642,6 +1795,7 @@ async function navigatePage(
       target.dom = null;
       return navigateReply(target.frameId, loaderId, `navigate: wasm trap during parse: ${msg}`);
     }
+    recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     // Page script treats an empty source as the unparsed blank document, which keeps
     // about:blank in CSS1Compat; the synthetic HTML above is only the fallback/layout tree.
     const {
@@ -1650,7 +1804,6 @@ async function navigatePage(
       exceptions,
       sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, "", blitzUrl);
-    recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, blitzUrl);
     emitExecutionContextCreated(ctx, target, req.sessionId);
@@ -1661,6 +1814,7 @@ async function navigatePage(
     return navigateReply(target.frameId, loaderId);
   }
 
+  if (traversal) emitHistoryNavigationStarted(ctx, target, url, req.sessionId);
   emitFrameStartedLoading(ctx, target, mainFrame(target), req.sessionId);
 
   try {
@@ -1985,6 +2139,9 @@ async function navigatePage(
     });
     // Drain Network completion before Page.frameNavigated for the main frame.
     ctx.browser.networkEvents.drain();
+    // The tab can close as the last bytes arrive, too late for its abort to fail the read. The
+    // frames found from here on would each start an isolate.
+    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
 
     {
       const mf = mainFrame(target);
@@ -2031,6 +2188,7 @@ async function navigatePage(
       exceptions,
       sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
+    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
@@ -2046,6 +2204,7 @@ async function navigatePage(
     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
     emitMutations(ctx, target, cdpMutations);
     if (target.pendingNavAbort === navAbort) target.pendingNavAbort = null;
+    if (target.historyNavigation) await restoreHistoryScroll(target);
     return navigateReply(target.frameId, loaderId);
   } catch (err) {
     const errorText = err instanceof Error ? err.message : String(err);
@@ -2177,6 +2336,8 @@ async function pushNavigateToPageScriptInner(
   target.wheelTeardownDepth += 1;
   const consoleAcc: ConsoleEntry[] = [];
   let pendingBlankRetire: Promise<void> | null = null;
+  const leavingHistory = target.leavingHistory ?? liveHistory(target);
+  target.leavingHistory = undefined;
   try {
     await cancelAndRemoveTargetWheelQueues(ctx.browser, target.targetId);
 
@@ -2227,12 +2388,16 @@ async function pushNavigateToPageScriptInner(
         for (const raw of harvest?.cookieWrites ?? []) {
           jarForTarget(ctx, target).setFromDocumentCookie(retiringUrl, raw);
         }
+        if (leavingHistory) keepHistoryEntries(target, leavingHistory, harvest?.history);
       }
     }
   } finally {
     target.wheelTeardownDepth -= 1;
   }
 
+  // The tab can close while the old document unloads. The checks below would miss it: they
+  // compare the generation, which the next line makes this navigation's own.
+  if (!isOpen(ctx, target)) return { console: consoleAcc };
   // Invalidate late-result checks before clearing per-document state.
   target.navigateGeneration += 1;
   const generation = target.navigateGeneration;
@@ -2246,6 +2411,7 @@ async function pushNavigateToPageScriptInner(
   }
   target.lastLoadAt = 0;
   dropTargetImages(ctx.connectionId, target.targetId);
+  recycleRenderer(ctx, true);
   target.compiledScripts.length = 0;
   clearStyleSheetsForNavigate(ctx, target);
   clearToolsForNavigate(ctx, target);
@@ -2829,6 +2995,7 @@ async function pushNavigateToPageScriptInner(
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
     const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
+    const history = documentHistory(target, url);
     const sentViewport = viewportNavigateOptions(target);
     const sentLayoutMode = target.layoutMode;
     const raNavStart = ctx.analytics.now();
@@ -2889,6 +3056,7 @@ async function pushNavigateToPageScriptInner(
             ? { resourceTimings: prefetchedResourceTimings }
             : {}),
           crossOriginIsolated: target.crossOriginIsolated,
+          ...(history ? { history, navigationType: target.historyNavigation } : {}),
           // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
           scriptPolicy: {
             cspHeaders: target.docCsp ? [target.docCsp] : [],
@@ -3260,6 +3428,12 @@ function navigateReply(
     : { frameId, loaderId, errorText, isDownload: false };
 }
 
+// Nothing ends what a closed tab starts: Target.closeTarget has been through it, and the end of
+// the connection only goes through the tabs that are open.
+function isOpen(ctx: DispatchCtx, target: TargetState): boolean {
+  return ctx.browser.targets.get(target.targetId) === target;
+}
+
 function navErrorText(err: unknown, aborted: boolean): string | null {
   if (aborted) return "net::ERR_ABORTED";
   const name = err instanceof Error ? err.name : "";
@@ -3323,6 +3497,22 @@ export function emitInputNavigationStarted(
   }
 }
 
+function emitHistoryNavigationStarted(
+  ctx: DispatchCtx,
+  target: TargetState,
+  url: string,
+  sessionId: string | undefined,
+): void {
+  const { frameId, loaderId } = target;
+  for (const s of targetSessions(target, sessionId)) {
+    ctx.emit({
+      method: "Page.frameStartedNavigating",
+      params: { frameId, url, loaderId, navigationType: "historyDifferentDocument" },
+      sessionId: s,
+    });
+  }
+}
+
 function emitFrameStartedLoading(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3360,6 +3550,17 @@ function emitFrameNavigated(
   }
 }
 
+// A client can still use an id it had just before a navigation. Older ones are no longer told
+// apart from ids that never were, which gives an error too.
+function retireContextId(target: TargetState, id: number): void {
+  const MAX_RETIRED_CONTEXT_IDS = 100;
+  if (id <= 0) return;
+  const retired = (target.retiredContextIds ??= new Set());
+  retired.add(id);
+  const [oldest] = retired;
+  if (oldest !== undefined && retired.size > MAX_RETIRED_CONTEXT_IDS) retired.delete(oldest);
+}
+
 function emitContextsCleared(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3368,9 +3569,12 @@ function emitContextsCleared(
   if (target.defaultContextId === 0) return;
   target.defaultContextId = 0;
   for (const w of target.isolatedWorlds ?? []) {
-    if (w.id > 0) (target.retiredContextIds ??= new Set()).add(w.id);
+    retireContextId(target, w.id);
     w.id = 0;
   }
+  // The child frames went with the document, and the next one's have other ids, so their worlds
+  // would only pile up in a tab that navigates often.
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => target.frames.has(w.frameId));
   for (const s of targetSessions(target, sessionId)) {
     ctx.emit({ method: "Runtime.executionContextsCleared", sessionId: s });
   }
@@ -3489,6 +3693,7 @@ function scheduleLoadCompleteEmit(
           .catch(() => {})
           .then(async () => {
             const ps = target.pageScript;
+            let removed = false;
             try {
               if (
                 browser.wsClosing ||
@@ -3513,7 +3718,7 @@ function scheduleLoadCompleteEmit(
                   } catch {}
                 }
                 try {
-                  await ps.installIframeContent({
+                  const installed = await ps.installIframeContent({
                     frameId: f.frameId,
                     ownerBackendNodeId: f.ownerBackendNodeId,
                     html,
@@ -3525,6 +3730,7 @@ function scheduleLoadCompleteEmit(
                     sandbox: f.sandbox,
                     doctype: childFrameDoctypes.get(f) ?? null,
                   });
+                  removed = installed?.ok === false;
                 } catch (err) {
                   console.warn(
                     "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
@@ -3535,6 +3741,10 @@ function scheduleLoadCompleteEmit(
               releaseFrameDom(f);
             } finally {
               markInstalled();
+            }
+            if (removed) {
+              if (target.frames.get(f.frameId) === f) detachFrame(ctx, target, f, sessionId);
+              return;
             }
             if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
               await spawnOopifPipeline(ctx, target, f);
@@ -4332,6 +4542,8 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     sandbox: f.sandbox,
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
+    startedBy: f.startedBy?.origin,
+    tabHistory: tabHistoryFor(target, f),
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -4342,7 +4554,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
       const sealedSandbox = f.sandbox;
       const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
         target,
-        f.frameId,
+        f,
         stub,
         url,
         f.loaderId,
@@ -4353,6 +4565,11 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
           routeChildFramePostMessage(target, f, params, url, sealedSandbox);
         } else if (isWorkerUpstreamEvent(event)) {
           ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
+        } else if (target.frames.get(f.frameId) === f && (f.pageScript ?? stub) === stub) {
+          // Not for a document the frame no longer has. One that still loads has no stub yet.
+          // It can start a navigation too, as a page that only redirects does.
+          const from = { url, sandbox: sealedSandbox };
+          handleFrameNavigationEvent(ctx, target, f, event, params, from);
         }
       };
     },
@@ -4519,7 +4736,7 @@ function announceParentHostedFrameContext(
   const nextId = ctx.browser.execContextSeq ?? 2;
   ctx.browser.execContextSeq = nextId + 1;
   frame.execContextId = nextId;
-  emitOopifExecutionContext(ctx, frame, target.url);
+  emitOopifExecutionContext(ctx, target, frame);
   drainPendingPostMessagesToFacade(target, frame);
 }
 
@@ -4552,6 +4769,10 @@ async function spawnOopifPipeline(
   const browser = ctx.browser;
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
+  const startedByAtStart = f.startedBy;
+  // A frame that reloads itself keeps its URL, and each time gets another startedBy.
+  // The embedder always sets another URL.
+  const movedOn = () => f.url !== urlAtStart || f.startedBy !== startedByAtStart;
   try {
     const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
       await import("../eval/oopif-render.ts");
@@ -4639,7 +4860,7 @@ async function spawnOopifPipeline(
       f.pageScriptLease = null;
       return;
     }
-    if (f.url !== urlAtStart) {
+    if (movedOn()) {
       await disposeStub(
         spawn.stub,
         { unload: "awaited", reason: "oopif spawn stale: src changed mid-spawn" },
@@ -4656,6 +4877,8 @@ async function spawnOopifPipeline(
     f.pageScriptUrl = spawn.finalUrl || urlAtStart;
     f.pageScript = spawn.stub;
     f.pageScriptSandbox = args.sandbox;
+    f.historyLength = args.tabHistory && args.tabHistory.before + 1 + args.tabHistory.after;
+    tellFramesHistoryLength(target);
     if (target.scriptExecutionDisabled !== Boolean(args.scriptExecutionDisabled)) {
       try {
         await stubQueryDom(spawn.stub, "setScriptExecutionDisabled", {
@@ -4673,7 +4896,7 @@ async function spawnOopifPipeline(
       for (const p of queued ?? []) deliverPostMessageToChild(f, p);
     }
     f.execContextId = ctx.browser.execContextSeq++;
-    emitOopifExecutionContext(ctx, f, target.url);
+    emitOopifExecutionContext(ctx, target, f);
     announceOopifTarget(ctx, f);
     if (ctx.browser.skipSpeculativeRaster) return;
     const manager = getRendererManager(ctx, target);
@@ -4721,12 +4944,14 @@ async function spawnOopifPipeline(
       !f.pageScript &&
       !browser.wsClosing &&
       target.navigateGeneration === generationAtStart &&
-      f.url !== urlAtStart &&
+      movedOn() &&
       f.url &&
       f.url !== "about:blank" &&
       frameNeedsIsolate(f)
     ) {
       ctx.ctx.waitUntil(spawnOopifPipeline(ctx, target, f).catch(() => {}));
+    } else {
+      await reportFrameLoad(ctx, target, f).catch(() => {});
     }
   }
 }
@@ -4739,6 +4964,8 @@ export function teardownOopifStubs(
   ctx?: DispatchCtx,
   atClose?: GenerationDeps,
 ): void {
+  const childIds = [...target.frames.keys()].filter((id) => id !== target.frameId);
+  ctx?.browser.networkEvents.dropFrameBodies(new Set(childIds));
   for (const f of target.frames.values()) {
     teardownOopifStubForFrame(target, f, reason, ctx, atClose);
     releaseFrameDom(f);
@@ -4754,7 +4981,7 @@ function teardownOopifStubForFrame(
 ): void {
   discardOopifPrespawn(f, reason, atClose);
   if (ctx && f.parentFrameId !== null) {
-    ctx.browser.dedicatedWorkers.terminateFrame(target.targetId, f.frameId, reason);
+    ctx.browser.dedicatedWorkers.terminateFrame(f, reason);
   }
   if (ctx && f.parentFrameId !== null) {
     if (ctx.client.connectionMode === "browser" || f.sessions.size > 0) {
@@ -4763,10 +4990,11 @@ function teardownOopifStubForFrame(
       ctx.browser.networkEvents.deleteTargetAttribution(f.frameId);
     }
   }
+  if (ctx) dropTargetImages(ctx.connectionId, f.frameId);
   const destroyedCtxId = f.execContextId;
   f.execContextId = 0;
   if (ctx && destroyedCtxId > 0) {
-    emitOopifExecutionContextDestroyed(ctx, destroyedCtxId);
+    emitOopifExecutionContextDestroyed(ctx, target, destroyedCtxId);
   }
   if (!f.pageScript) return;
   f.lastRenderSeq = -1;
@@ -4903,18 +5131,21 @@ export function installUpstreamEventHandler(
 ): void {
   if (target.navigateGeneration === generation) {
     target.pageScriptUrl = url;
+    target.pageScriptLoaderId = target.loaderId;
+    target.pageScriptDocument = currentDocument(target);
     target.committedDocument = { url, referrerPolicy: target.docReferrerPolicy ?? null };
   }
   if (typeof stub.setUpstreamEventHandler !== "function") return;
   const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
     target,
-    target.frameId,
+    null,
     stub,
     url,
     target.loaderId,
     originOf(url),
   );
   const loaderId = target.loaderId;
+  const document = currentDocument(target);
   stub.setUpstreamEventHandler((event, params) => {
     if (ctx.browser.wsClosing) return;
     // Before the generation check: a write the old document made just before a navigation still
@@ -4971,6 +5202,13 @@ export function installUpstreamEventHandler(
     }
     if (isWorkerUpstreamEvent(event)) {
       ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
+      return;
+    }
+    // Before the loader check, so going back also works while a navigation is pending. Once that
+    // one has moved the history, a second click must not count from there and go back twice.
+    if (event === "kitesurf.traverseHistory") {
+      applyReportedCookieWrites(ctx, target, params, url);
+      if (currentDocument(target) === document) traverseFromScript(ctx, target, params.delta);
       return;
     }
     // Page.navigate mints the next loader id and resets target.frames before it bumps the
@@ -5308,6 +5546,162 @@ export function formPostContentType(raw: unknown): string | null {
   return MULTIPART_CONTENT_TYPE.test(type) ? type : null;
 }
 
+// Counts the times in a row that a page, or a frame, takes itself to one URL without staying
+// there. Past the limit it stays where it is.
+function isReloadLoop(
+  page: Pick<FrameState, "autoReloadUrl" | "autoReloadCount" | "lastLoadAt">,
+  url: string,
+): boolean {
+  const { autoReloadUrl, autoReloadCount = 0, lastLoadAt = 0 } = page;
+  const settled = lastLoadAt > 0 && Date.now() - lastLoadAt > AUTO_RELOAD_SETTLED_MS;
+  const count = autoReloadUrl === url && !settled ? autoReloadCount + 1 : 1;
+  page.autoReloadCount = count;
+  page.autoReloadUrl = url;
+  if (count <= MAX_CONSECUTIVE_AUTO_RELOADS) return false;
+  console.warn(
+    `kitesurf: suppressing self-reload #${count} to ${url}; ` +
+      `${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
+      `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load: reload loop`,
+  );
+  return true;
+}
+
+// A sandbox without allow-top-navigation keeps a frame from moving the tab through its history
+// too. The frame may always navigate itself.
+function handleFrameNavigationEvent(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  event: UpstreamEventName,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): void {
+  if (event === "kitesurf.traverseHistory") {
+    if (from.sandbox.topNavigation) traverseFromScript(ctx, target, params.delta);
+  } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "navigate") {
+    const navigation = navigateFrameFromScript(ctx, target, frame, params, from);
+    ctx.ctx.waitUntil(navigation.catch(() => {}));
+  }
+}
+
+function setFrameUrl(target: TargetState, frame: FrameState, url: string): void {
+  frame.url = url;
+  frame.securityOrigin = originOf(url);
+  frame.isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
+}
+
+function detachFrame(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  sessionId: string | undefined,
+): void {
+  removeFrame(ctx, target, frame);
+  for (const s of targetSessions(target, sessionId)) {
+    ctx.emit({
+      method: "Page.frameDetached",
+      params: { frameId: frame.frameId, reason: "remove" },
+      sessionId: s,
+    });
+  }
+}
+
+// A frame that is gone takes its place in the tab with it, and what it holds elsewhere. A page can
+// go through any number of frames before it navigates.
+function removeFrame(ctx: DispatchCtx, target: TargetState, frame: FrameState): void {
+  removeChildFrames(ctx, target, frame);
+  frame.detached = true;
+  teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
+  releaseFrameDom(frame);
+  target.frames.delete(frame.frameId);
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => w.frameId !== frame.frameId);
+}
+
+// For a document that leaves a frame. The engine found the frames under it in its markup, and
+// clients drop them with their parent, so no event names them.
+function removeChildFrames(ctx: DispatchCtx, target: TargetState, parent: FrameState): void {
+  for (const frame of [...target.frames.values()]) {
+    if (frame.parentFrameId === parent.frameId) removeFrame(ctx, target, frame);
+  }
+}
+
+// A frame's script set its location. The new document always gets an isolate: a document read by
+// the embedder's page, as a new src can be, is requested with the embedder's cookies and origin.
+async function navigateFrameFromScript(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): Promise<void> {
+  const url = typeof params.url === "string" ? params.url : "";
+  if (frame.parentFrameId !== target.frameId || !/^(https?|data):/i.test(url)) return;
+  if (from.sandbox.sameOrigin) applyReportedCookieWrites(ctx, target, params, from.url);
+  if (isReloadLoop(frame, url)) return;
+  const origin = (from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null) ?? "null";
+  const document = { url, origin };
+  // The step that a redirecting document was to add is added by the one it goes to, under the
+  // same key. A reload of a document that the embedder chose has no key, and needs none.
+  let { key, adds } = frame.startedBy ?? {};
+  if (params.historyHandling === "replace") key = keepFrameDocument(target, document, key);
+  else if (params.historyHandling !== "reload") {
+    key = keepFrameDocument(target, document);
+    adds = true;
+  }
+  await loadFrameDocument(ctx, target, frame, url, { origin, key, adds });
+}
+
+async function loadFrameDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  url: string,
+  startedBy: NonNullable<FrameState["startedBy"]>,
+): Promise<void> {
+  removeChildFrames(ctx, target, frame);
+  teardownOopifStubForFrame(target, frame, "frame navigated itself", ctx);
+  frame.startedBy = { ...startedBy, loading: true };
+  frame.hasScript = true;
+  frame.framePolicyBlocked = false;
+  frame.lifecycle = "init";
+  setFrameUrl(target, frame, url);
+  emitFrameStartedLoading(ctx, target, frame, undefined);
+  emitFrameNavigated(ctx, target, frame, undefined);
+  emitFrameTarget(ctx, frame);
+  // A spawn that still runs starts over once it finds that the frame has moved on, and reports
+  // the load. One that could not start, as for a blocked URL, leaves that to this.
+  await spawnOopifPipeline(ctx, target, frame);
+  await reportFrameLoad(ctx, target, frame);
+}
+
+// Fires the iframe's load event for a document that the frame's own script went to. The page is
+// not told its URL, which another origin's document keeps to itself.
+async function reportFrameLoad(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+): Promise<void> {
+  if (!frame.startedBy?.loading || frame.oopifSpawning) return;
+  if (frame.detached || target.frames.get(frame.frameId) !== frame) return;
+  frame.lastLoadAt = Date.now();
+  const { key, adds = false } = frame.startedBy;
+  // Before the page reports the step: from then on the tab's list has it, and a document that
+  // this one goes to later must not add it again.
+  Object.assign(frame.startedBy, { loading: false, adds: false });
+  await target.pageScript?.installIframeContent({
+    frameId: frame.frameId,
+    ownerBackendNodeId: frame.ownerBackendNodeId,
+    html: "",
+    url: "",
+    failed: false,
+    crossOrigin: true,
+    sandbox: frame.sandbox,
+    ...(key ? { ownNavigation: { key, adds } } : {}),
+  });
+  tellFramesHistoryLength(target);
+  emitChildFrameDclLoad(ctx, target, frame, undefined);
+}
+
 function handleUpstreamFrameEvent(
   ctx: DispatchCtx,
   target: TargetState,
@@ -5346,32 +5740,13 @@ function handleUpstreamFrameEvent(
     const postData = typeof params.postData === "string" ? params.postData : null;
     const postContentType = formPostContentType(params.postContentType);
     if (postData !== null && postContentType === null) return;
-    (async () => {
-      try {
-        const { dispatch } = await import("./dispatch.ts");
-        const navParams: Protocol.Page.NavigateRequest = {
-          url,
-          _kitesurfInternal: true,
-          _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
-          _kitesurfStartedBy: "script",
-        };
-        if (postData !== null && postContentType !== null) {
-          navParams._kitesurfPostData = postData;
-          navParams._kitesurfPostContentType = postContentType;
-        }
-        await dispatch(ctx, {
-          id: -1,
-          method: "Page.navigate",
-          params: navParams,
-          sessionId: targetSessionsNetwork(target, sessionId)[0],
-        });
-      } catch (err) {
-        console.warn(
-          "kitesurf: form-submit Page.navigate failed:",
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    })();
+    void navigateFromPage(ctx, target, "form-submit", {
+      url,
+      _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
+      _kitesurfStartedBy: "script",
+      _kitesurfPostData: postData ?? undefined,
+      _kitesurfPostContentType: postContentType ?? undefined,
+    });
     return;
   }
 
@@ -5410,58 +5785,42 @@ function handleUpstreamFrameEvent(
 
     if (crossDocument) {
       applyReportedCookieWrites(ctx, target, params, isolateUrl);
-      const settled =
-        target.lastLoadAt > 0 && Date.now() - target.lastLoadAt > AUTO_RELOAD_SETTLED_MS;
-      const consecutive = target.autoReloadUrl === url && !settled;
-      target.autoReloadCount = consecutive ? target.autoReloadCount + 1 : 1;
-      target.autoReloadUrl = url;
-      if (target.autoReloadCount > MAX_CONSECUTIVE_AUTO_RELOADS) {
-        console.warn(
-          `kitesurf: suppressing self-reload #${target.autoReloadCount} to ` +
-            `${url}; ${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
-            `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load — reload loop`,
-        );
-        return;
-      }
+      if (isReloadLoop(target, url)) return;
     }
 
     if (refetchOnHistoryApi || crossDocument) {
-      (async () => {
-        try {
-          const { dispatch } = await import("./dispatch.ts");
-          await dispatch(ctx, {
-            id: -1,
-            method: "Page.navigate",
-            params: {
-              url,
-              _kitesurfInternal: true,
-              _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
-              _kitesurfStartedBy: "script",
-            },
-            sessionId: targetSessionsNetwork(target, sessionId)[0],
-          });
-        } catch (err) {
-          console.warn(
-            `kitesurf: escalated ${kind} Page.navigate failed:`,
-            err instanceof Error ? err.message : String(err),
-          );
-        }
-      })();
+      void navigateFromPage(ctx, target, `escalated ${kind}`, {
+        url,
+        _kitesurfInitiatorOrigin: initiatorOriginOf(isolateUrl) ?? "null",
+        _kitesurfStartedBy: "script",
+        transitionType: params.historyHandling === "reload" ? "reload" : undefined,
+        _kitesurfHistoryEntry: params.historyHandling === "replace" ? "replace" : undefined,
+      });
       return;
     }
 
+    // A step for a frame, or a move over one. The page has not navigated, so no event says so;
+    // the frame's own events do.
+    if (kind === "frameStep") {
+      if (params.historyDelta === undefined) recordFrameStep(target);
+      else traverseNavigationHistory(target, url, params.historyDelta);
+      tellFramesHistoryLength(target);
+      return;
+    }
     // Checked against the isolate's url because target.url is what this event would overwrite.
     if (!canRewriteDocumentUrl(isolateUrl, url)) return;
     target.url = url;
     if (target.committedDocument) target.committedDocument.url = url;
     if (kind === "replaceState" || kind === "hashReplace") {
       const live = target.navigationHistory[target.navigationHistoryIndex];
-      if (live) {
-        live.url = url;
-        live.userTypedURL = url;
+      for (const entry of target.navigationHistory) {
+        if (!live || !sharesEntry(entry, live)) continue;
+        entry.url = url;
+        entry.userTypedURL = url;
       }
     } else if (kind === "hash" || kind === "pushState") {
-      recordNavigationHistory(target, url, "link");
+      recordDocumentEntry(target, url);
+      tellFramesHistoryLength(target);
     } else if (kind === "traverse") {
       traverseNavigationHistory(target, url, params.historyDelta);
     }
@@ -5524,13 +5883,17 @@ function handleUpstreamFrameEvent(
     }
     return;
   }
+  // Unknown when a load of the page ends after its iframe was removed. The frame does not come
+  // back then: an iframe that is inserted again is another frame.
   const frame = target.frames.get(frameId);
   if (!frame || frame.parentFrameId === null) return;
-  const revived = frame.detached;
-  if (revived) {
-    if (event !== "kitesurf.frameNavigated") return;
-    frame.detached = false;
-    frame.lifecycle = "init";
+  if (event === "kitesurf.frameRestored") {
+    const document = keptFrameDocument(target, params.key);
+    if (!document) return;
+    const startedBy = { origin: document.origin, key: String(params.key) };
+    const load = loadFrameDocument(ctx, target, frame, document.url, startedBy);
+    ctx.ctx.waitUntil(load.catch(() => {}));
+    return;
   }
   if (event === "kitesurf.frameNavigated") {
     const url = typeof params.url === "string" && params.url ? params.url : frame.url;
@@ -5547,17 +5910,12 @@ function handleUpstreamFrameEvent(
         typeof params.sandbox === "string" ? params.sandbox : null,
       );
     }
-    if (urlChanged) {
-      frame.url = url;
-      frame.securityOrigin = originOf(url);
-      frame.isCrossOrigin =
-        !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
-    }
+    frame.startedBy = undefined;
+    if (urlChanged) setFrameUrl(target, frame, url);
     emitFrameNavigated(ctx, target, frame, sessionId);
-    if (urlChanged && !revived) {
+    if (urlChanged) {
+      removeChildFrames(ctx, target, frame);
       teardownOopifStubForFrame(target, frame, "iframe src changed", ctx);
-    }
-    if (urlChanged || revived) {
       emitFrameTarget(ctx, frame);
     }
     if (!frame.pageScript && !frame.oopifSpawning) {
@@ -5608,17 +5966,7 @@ function handleUpstreamFrameEvent(
     return;
   }
   if (event === "kitesurf.frameDetached") {
-    frame.detached = true;
-    teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
-    releaseFrameDom(frame);
-    const sessions = targetSessions(target, sessionId);
-    for (const s of sessions) {
-      ctx.emit({
-        method: "Page.frameDetached",
-        params: { frameId, reason: "remove" },
-        sessionId: s,
-      });
-    }
+    detachFrame(ctx, target, frame, sessionId);
     return;
   }
   console.warn(`[kitesurf-iframe] unknown upstream event: ${event}`);

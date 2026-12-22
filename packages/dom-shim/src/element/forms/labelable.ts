@@ -7,6 +7,7 @@
 import { makeNodeList } from "../../state.js";
 import type { NodeListCls } from "../../collections.js";
 import { inputTypeOf } from "./input-state.js";
+import { isFormAssociated } from "./listed.js";
 import { htmlTagOf, isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
 import type { HTMLElement } from "../html-element.js";
@@ -17,7 +18,7 @@ const LABELABLE_TAGS = new Set(["button", "meter", "output", "progress", "select
 function isLabelable(el: unknown): el is HTMLElement {
   if (isHtmlTag(el, "input")) return inputTypeOf(el) !== "hidden";
   const tag = htmlTagOf(el);
-  return tag !== null && LABELABLE_TAGS.has(tag);
+  return (tag !== null && LABELABLE_TAGS.has(tag)) || isFormAssociated(el);
 }
 
 const labelsNodeListCache = new WeakMap<Element, NodeListCls>();

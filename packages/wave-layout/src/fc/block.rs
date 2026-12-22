@@ -9,9 +9,11 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
+use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
-use crate::fc::LayoutCtx;
-use crate::fragment::{FragmentInit, FragmentMark, FragmentPayload};
+use crate::fc::waiting::{Waiting, MAX_WAITING};
+use crate::fc::{LayoutCtx, LayoutMark};
+use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -20,6 +22,8 @@ use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
+use std::rc::Rc;
+
 use wave_dom::{Document, NodeId};
 
 use crate::{BoxId, FragmentId};
@@ -565,7 +569,8 @@ mod inner {
             block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
         }, mode, cb_dir);
         let stacking = ctx.creates_stacking_context(box_id);
-        let fragment_id = ctx.fragments.alloc_fragment(
+        let (known_fragment, flow_start) = ctx.take_flow_start(box_id).unzip();
+        let fragment_id = known_fragment.unwrap_or_else(|| ctx.fragments.alloc_fragment(
             FragmentInit::new(
                 box_id,
                 node_id,
@@ -579,7 +584,13 @@ mod inner {
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
             .clips_overflow(clips_overflow_ctx(ctx, box_id, style)),
-        );
+        ));
+        if known_fragment.is_some() {
+            ctx.fragments.clear_collapsed_margin(fragment_id);
+            // What reads the block before it has its size must find what a new fragment has.
+            // Sticky boxes in it take the size of their scroll container like that.
+            if let Some(fragment) = ctx.fragments.get_mut(fragment_id) { fragment.border_rect = PhysicalRect::default(); }
+        }
         let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
         let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
         let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
@@ -655,13 +666,14 @@ mod inner {
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
+            waiting: Vec::new(),
             skip_child: None,
             fieldset_content: if is_fieldset { crate::fc::fieldset::content_container(boxes, box_id) } else { None },
             fieldset_limit: max_h,
             prev_border_bottom: None, prev_gap: 0.0,
         };
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], explicit_content, max_h));
-        walker.walk(box_id);
+        let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
@@ -813,7 +825,9 @@ mod inner {
         // Only now is the size known that these positions are converted with.
         resolve_static_positions(&mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
-        let ink_overflow = union_rect(border_local, ink);
+        // A scroll container shows nothing outside of its box, wherever its content ends. What gets
+        // out of it belongs to a containing block further up.
+        let ink_overflow = if is_scroll_container(ctx, box_id, style) { border_local } else { union_rect(border_local, ink) };
         let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
         let scroll_height = max_y.max(border_phys.height) - min_y.min(0.0);
         let scroll_overflow = PhysicalSize { width: scroll_width, height: scroll_height };
@@ -830,6 +844,11 @@ mod inner {
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         if style.position == PositionKind::Sticky {
             record_sticky(ctx, box_id, fragment_id, style, PhysicalSize { width: content_inline, height: content_block });
+        }
+        let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
+            && exclusions.is_empty();
+        if is_resumable {
+            ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
         ctx.last_block_is_solid = has_solid_child;
         (fragment_id, intrinsic)
@@ -900,6 +919,7 @@ mod inner {
         baseline_in_children: bool,
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
+        waiting: Vec<Waiting>,
         skip_child: Option<BoxId>,
         /// The box that fills the height a fieldset has below its legend.
         fieldset_content: Option<BoxId>,
@@ -911,13 +931,59 @@ mod inner {
     }
 
     impl Walker<'_, '_> {
-        fn walk(&mut self, box_id: BoxId) {
+        fn walk(&mut self, box_id: BoxId, start: Option<FlowStart>) -> FlowEnds {
             let boxes = self.ctx.boxes;
+            let mut ends = FlowEnds::default();
             let mut next = boxes.get(box_id).and_then(|node| node.first_child);
+            let mut count = 0;
+            if let Some(start) = start {
+                self.go_on_from(&start.state);
+                (next, count) = (start.next, FEW_CHILDREN);
+                ends.end = Some(start.state);
+            }
             while let Some(child) = next {
                 next = boxes.get(child).and_then(|node| node.next_sibling);
+                count += 1;
+                let is_end = next.is_none() && count > FEW_CHILDREN;
+                if is_end { ends.before_last = self.state(); }
+                let queued = self.ctx.oof_candidates.len();
                 self.visit(child);
+                self.note_waiting(child, queued);
+                if is_end { ends.end = self.state(); }
             }
+            ends
+        }
+
+        fn note_waiting(&mut self, child: BoxId, queued: usize) {
+            let Some(&first) = self.ctx.oof_candidates.get(queued) else { return };
+            if self.waiting.len() > MAX_WAITING { return; }
+            let is_own = first.box_id == child && first.origin.is_none();
+            self.waiting.push(if is_own { Waiting::Own(first) } else { Waiting::In(child) });
+        }
+
+        #[inline(never)]
+        fn state(&self) -> Option<Rc<FlowState>> {
+            (self.waiting.len() <= MAX_WAITING).then(|| Rc::new(FlowState {
+                cursor: self.cursor, pending: self.pending,
+                collapse_top_open: self.collapse_top_open, collapsed_top: self.collapsed_top, open_strut: self.open_strut,
+                bfc_block_offset: self.bfc_block_offset,
+                first_baseline: self.first_baseline, last_baseline: self.last_baseline, baseline_in_children: self.baseline_in_children,
+                ink: self.ink, max: (self.max_x, self.max_y), min: (self.min_x, self.min_y),
+                has_solid_child: self.has_solid_child, waiting: self.waiting.clone(),
+            }))
+        }
+
+        #[inline(never)]
+        fn go_on_from(&mut self, state: &FlowState) {
+            (self.cursor, self.pending) = (state.cursor, state.pending);
+            (self.collapse_top_open, self.collapsed_top, self.open_strut) = (state.collapse_top_open, state.collapsed_top, state.open_strut);
+            self.bfc_block_offset = state.bfc_block_offset;
+            (self.first_baseline, self.last_baseline, self.baseline_in_children) = (state.first_baseline, state.last_baseline, state.baseline_in_children);
+            self.ink = state.ink;
+            ((self.max_x, self.max_y), (self.min_x, self.min_y)) = (state.max, state.min);
+            self.has_solid_child = state.has_solid_child;
+            self.waiting.clone_from(&state.waiting);
+            self.ctx.queue_again(&state.waiting);
         }
 
         fn visit(&mut self, child: BoxId) {
@@ -1012,6 +1078,12 @@ mod inner {
             space.subgrid_gaps = None;
             space.fragmentainer_block_size = None;
             space.annotation_space = 0.0;
+            // Columns are cut from one long strip, and vertical text runs sideways, so the block
+            // position says nothing about how far down it shows. Keep all of it if the box is near.
+            let is_moved = self.span_inline.is_some() || self.mode.is_vertical();
+            if is_moved && self.space.abs_block_y <= self.space.keep_inline_band.1 {
+                space.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
+            }
             space.span_inline = self.span_inline;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
@@ -1029,21 +1101,21 @@ mod inner {
         /// Find where a box fits beside the floats, as its block position and local inline band.
         /// `margins` may overlap floats, so each only counts where it reaches past them.
         fn local_float_band(&self, start_block: f32, inline: f32, block: f32, margins: (f32, f32)) -> (f32, f32, f32) {
-            let container = self.own_band();
+            let within = self.own_band();
             let max_end = self.exclusions.max_float_block_end();
             let needed = block.max(1.0);
             let mut at = self.bfc_block_offset + start_block;
             loop {
-                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, needed, container);
+                let (y, gs, ge) = self.exclusions.find_band_for_box(at, inline, needed, within);
                 let (local_start, local_end) = self.margin_band(gs, ge, margins);
                 if local_end - local_start >= inline - FIT_SLACK || inline + margins.0 + margins.1 > self.content_inline || y >= max_end {
                     return (y, local_start, local_end);
                 }
                 let width = (ge - gs).max(0.0);
-                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, needed, container);
+                let (next_y, _, _) = self.exclusions.find_band_for_box(y + FIT_SLACK, width + FIT_SLACK, needed, within);
                 if next_y <= y + FIT_SLACK {
-                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, needed, container);
-                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, container);
+                    let (fallback, _, _) = self.exclusions.find_band_for_box(max_end, inline, needed, within);
+                    let (fg_s, fg_e) = self.exclusions.available_band(fallback, block, within);
                     let (fs, fe) = self.margin_band(fg_s, fg_e, margins);
                     return (fallback, fs, fe);
                 }
@@ -1076,7 +1148,11 @@ mod inner {
             let min_w = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
             let max_w = bound_content(max_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
             let explicit = bound_content(inline_style, Some(self.content_inline), pb_inline, style.box_sizing);
-            let space = self.child_space(style);
+            let mut space = self.child_space(style);
+            // No float starts above an earlier one. Taken to be at the start of the block instead,
+            // thousands of them would all count as near the screen and keep their lines.
+            let first_row = self.exclusions.max_float_block_start() - self.bfc_block_offset;
+            space.abs_block_y += (first_row - self.cursor - self.pending.sum()).max(0.0);
             let orthogonal = style.writing_mode.is_vertical() != self.mode.is_vertical();
             let content_width = match explicit {
                 Some(width) => width.max(min_w).min(max_w).max(0.0),
@@ -1206,20 +1282,19 @@ mod inner {
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
             let plan = self.plan_in_flow(child, style, kind);
-            let oof_mark = self.ctx.oof_candidates.len();
-            let fragment_mark = self.ctx.fragments.mark();
+            let mark = self.ctx.mark();
             if plan.mirrored {
                 self.exclusions.toggle_mirror(plan.space.bfc_container_inline);
             }
             let (mut fragment, mut intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
-                self.ctx.oof_candidates.truncate(oof_mark);
+                self.ctx.take_back(mark);
                 (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             }
             if plan.mirrored {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
-            self.place_in_flow(child, style, kind, &plan, fragment_mark, oof_mark, fragment, intrinsic);
+            self.place_in_flow(child, style, kind, &plan, mark, fragment, intrinsic);
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -1368,7 +1443,7 @@ mod inner {
 
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment_mark: FragmentMark, oof_mark: usize, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: LayoutMark, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
@@ -1477,8 +1552,7 @@ mod inner {
                         && band_y_bfc > self.bfc_block_offset + search_top + FIT_SLACK
                         && (band_available - child_inline).abs() > FIT_SLACK
                     {
-                        self.ctx.fragments.rollback(fragment_mark);
-                        self.ctx.oof_candidates.truncate(oof_mark);
+                        self.ctx.take_back(mark);
                         (fragment, intrinsic) = self.layout_in_band(child, &plan.space, band_available);
                         if let Some(f) = self.ctx.fragments.get(fragment) {
                             margin = f.margin(self.ctx.fragments);
@@ -1541,8 +1615,7 @@ mod inner {
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
                 let wanted = self.annotation_space_for(placed_border_top, edges);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
-                    self.ctx.fragments.rollback(fragment_mark);
-                    self.ctx.oof_candidates.truncate(oof_mark);
+                    self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
                     self.ctx.fragments.set_margin(fragment, margin);
                     if let Some(f) = self.ctx.fragments.get(fragment) {
@@ -1556,7 +1629,7 @@ mod inner {
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
-            self.ctx.fragments.append_child(self.container_frag, fragment);
+            if !self.ctx.is_linked(fragment) { self.ctx.fragments.append_child(self.container_frag, fragment); }
             if self.ctx.boxes.has_ruby() {
                 self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
                 self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);
@@ -1585,7 +1658,7 @@ mod inner {
                     self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
-            if style.position == PositionKind::Sticky {
+            if style.position == PositionKind::Sticky && !self.ctx.is_kept(fragment) {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
@@ -1733,7 +1806,7 @@ mod inner {
         space: &ConstraintSpace,
         exclusions: &mut ExclusionSpace,
     ) -> (FragmentId, IntrinsicSizes) {
-        let fragment = ctx.layout_child(box_id, space, exclusions);
+        let fragment = ctx.layout_among_floats(box_id, space, exclusions);
         let w = ctx
             .fragments
             .get(fragment)
@@ -1788,6 +1861,14 @@ mod inner {
         } else {
             clips_overflow(style)
         }
+    }
+
+    // The overflow of the root and of the body can belong to the viewport. That scrolls over all of
+    // it, so nothing is cut at their boxes.
+    fn is_scroll_container(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+        let scrolls = overflow_establishes_bfc(style.overflow_x) && overflow_establishes_bfc(style.overflow_y);
+        let node = ctx.boxes.get(box_id).and_then(|node| node.node_id);
+        scrolls && !is_root_element_box(ctx, box_id, node) && !body_overflow_propagates(ctx, box_id)
     }
 
     fn is_root_element_box(ctx: &LayoutCtx<'_>, box_id: BoxId, node_id: Option<wave_dom::NodeId>) -> bool {

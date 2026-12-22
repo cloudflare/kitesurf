@@ -644,7 +644,11 @@ export class NetworkEventTracker {
       const id = this.order.shift();
       if (id === undefined) continue;
       const rec = this.records.get(id);
-      if (rec) this.dropBody(rec);
+      if (!rec) continue;
+      // A stream that is still open: its end finds no record, and would leave the count up for
+      // good, so that no later page of the connection gets networkIdle in time.
+      if (!rec.completed) this.inFlightCount--;
+      this.dropBody(rec);
       this.records.delete(id);
     }
   }
@@ -702,6 +706,12 @@ export class NetworkEventTracker {
 
   retainedRequestCount(): number {
     return this.records.size;
+  }
+
+  // For frames whose tab closed or went to another document. No session of theirs is left to ask
+  // for a body, and only 12 MB of bodies are kept for all tabs.
+  dropFrameBodies(frameIds: ReadonlySet<Protocol.Page.FrameId>): void {
+    for (const rec of this.records.values()) if (frameIds.has(rec.frameId)) this.dropBody(rec);
   }
 
   dropStaleLoaderBodies(frameId: Protocol.Page.FrameId): void {

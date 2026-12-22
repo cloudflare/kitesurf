@@ -21,7 +21,7 @@ import {
   type InterceptAction,
   type InterceptScope,
 } from "./fetch-interception.ts";
-import { findSessionOwner } from "./target.ts";
+import { requireSessionOwner } from "./target.ts";
 
 export const fetchDomain = defineDomain("Fetch", {
   methods: {
@@ -108,9 +108,7 @@ function sessionPlacement(
   sessionId: string | undefined,
 ): { scope: InterceptScope; attachOrder: AttachOrder } {
   if (!sessionId) return { scope: () => INTERCEPT_SCOPE_CONNECTION, attachOrder: () => -1 };
-  const owner = findSessionOwner(ctx, sessionId);
-  if (!owner) throw new Error("Session with given id not found.");
-  const { target, frame } = owner;
+  const { target, frame } = requireSessionOwner(ctx, sessionId);
   const sessions = frame?.sessions ?? target.sessions;
   const attachOrder = () => indexOfSession(sessions, sessionId);
   if (target.type === "browser") return { scope: () => INTERCEPT_SCOPE_CONNECTION, attachOrder };

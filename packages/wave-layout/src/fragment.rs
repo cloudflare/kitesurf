@@ -2,9 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
+//! Immutable LayoutNG-style fragment tree. The cache of layouts names fragments of it, so it is in
+//! a module below this one.
 
-use std::num::NonZeroU32;
+#[cfg(test)]
+mod cold_data_tests;
+mod block_flows;
+mod compact;
+mod layout_cache;
+mod look;
+
 use std::rc::Rc;
 
 use wave_dom::arena::ChunkedArena;
@@ -13,14 +20,16 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::context::ConstraintSpace;
-use crate::fc::measure_cache::MeasureCache;
-use crate::fc::inline::PreparedInlines;
+use crate::context::{ConstraintSpace, OofCandidate, SharedSpaces};
+use crate::fc::block_flow::BlockFlow;
+use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
+use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::{BoxId, FragmentId, LayoutCacheEntry};
-pub const DEFAULT_CACHE_CAP: usize = 16_384;
+use crate::{BoxId, FragmentId};
 
-const _: () = assert!(std::mem::size_of::<LayoutCacheEntry>() <= 56);
+pub use layout_cache::LayoutCache;
+pub(crate) use look::Look;
+
 const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
@@ -164,6 +173,7 @@ const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
 const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const FLAG_BASELINE_IN_CHILDREN: u32 = 1 << 19;
 const FLAG_CONTENT_MOVED: u32 = 1 << 20;
+const FLAG_OWNS_RARE: u32 = 1 << 21;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -197,7 +207,7 @@ pub struct FragmentPerspective {
 }
 
 /// Cold fragment fields stored out of line so `Fragment` fits one cache line.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FragmentRare {
     pub padding: PhysicalEdges,
     pub border: PhysicalEdges,
@@ -245,7 +255,7 @@ impl Fragment {
     }
 
     #[inline]
-    fn border_local(&self) -> PhysicalRect {
+    pub(crate) fn border_local(&self) -> PhysicalRect {
         PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -255,7 +265,7 @@ impl Fragment {
     }
 
     #[inline]
-    fn border_size(&self) -> PhysicalSize {
+    pub(crate) fn border_size(&self) -> PhysicalSize {
         PhysicalSize {
             width: self.border_rect.width,
             height: self.border_rect.height,
@@ -737,6 +747,17 @@ enum InlineChange {
     SplitPart(NodeId, Option<FragmentId>),
 }
 
+fn follow(
+    replaced: &FxHashMap<FragmentId, Option<FragmentId>>,
+    id: FragmentId,
+) -> Option<FragmentId> {
+    let mut current = id;
+    while let Some(&moved) = replaced.get(&current) {
+        current = moved?;
+    }
+    Some(current)
+}
+
 fn restore_entry(
     entries: &mut FxHashMap<NodeId, FragmentId>,
     node: NodeId,
@@ -760,8 +781,8 @@ where
     }
 }
 
-/// What a container can no longer ask evicted text for, or give it again: the space it was laid out
-/// in, where its last line ends, and how far the container moved its lines since.
+/// What a container cannot ask text without lines for, or give it again: the space it was laid out
+/// in, where its last line ends (only set without them), and how far the container moved them.
 #[derive(Clone, Debug)]
 pub(crate) struct EvictedLayout {
     /// Text mostly has the same space as the text around it, so they share this one. A long page
@@ -771,14 +792,23 @@ pub(crate) struct EvictedLayout {
     pub(crate) shift: (f32, f32),
 }
 
-/// Spaces that new text is compared with. The cells of a table take turns with one for each
-/// column, so comparing with the last one alone would share nothing there.
-const RECENT_SPACES: usize = 32;
+/// A record of cold data that new fragments are compared with. Its owner may still change it, until
+/// another fragment shares it.
+#[derive(Clone, Copy, Debug)]
+struct RecentRare {
+    slot: u32,
+    owner: Option<FragmentId>,
+}
+
+/// The boxes in a row of a list mostly have a few styles that take turns, so this many records are
+/// enough to find nearly all that are the same.
+const RECENT_RARE: usize = 8;
 
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
     rare: Vec<FragmentRare>,
+    recent_rare: Vec<RecentRare>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<FragmentGlyph>,
@@ -788,6 +818,9 @@ pub struct FragmentTree {
     transforms: FxHashMap<FragmentId, FragmentTransform>,
     perspectives: FxHashMap<FragmentId, FragmentPerspective>,
     has_perspective: bool,
+    /// Inline elements with a child that reaches over their own box. Their rect takes it in only
+    /// while they paint nothing, so of all inline elements these need a layout when that changes.
+    wide_spans: rustc_hash::FxHashSet<NodeId>,
     /// The margins of boxes that collapse through, with and without the box's own end margin.
     collapsed_margins:
         FxHashMap<FragmentId, (crate::context::MarginStrut, crate::context::MarginStrut)>,
@@ -814,8 +847,17 @@ pub struct FragmentTree {
     checked_columns: FxHashSet<FragmentId>,
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
+    slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
     evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
-    recent_spaces: Vec<Rc<ConstraintSpace>>,
+    flows: FxHashMap<FragmentId, BlockFlow>,
+    spaces: SharedSpaces,
+    /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
+    /// static positions count from fragments in it, so they stay right wherever it goes.
+    pending_oofs: FxHashMap<FragmentId, Vec<OofCandidate>>,
+    left_floats: FxHashMap<FragmentId, LeftFloats>,
+    /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
+    /// because a long text would cost more to copy than the page around it.
+    field_texts: FxHashMap<FragmentId, Rc<FieldText>>,
 }
 
 impl FragmentTree {
@@ -824,6 +866,27 @@ impl FragmentTree {
     }
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+    /// Make room for a tree about as large as `other`. After a small change most of it is copied,
+    /// and growing in steps would move and hash each part of it several times.
+    pub(crate) fn reserve_like(&mut self, other: &Self) {
+        let room = |len: usize| len + len / 8;
+        self.rare.reserve(room(other.rare.len()));
+        self.lines.reserve(room(other.lines.len()));
+        self.line_items.reserve(room(other.line_items.len()));
+        self.shaped_glyphs.reserve(room(other.shaped_glyphs.len()));
+        self.alloc_order.reserve(room(other.len()));
+        self.inline_log
+            .reserve(room(other.inline_node_fragment.len()));
+        self.node_first_fragment
+            .reserve(other.node_first_fragment.len());
+        self.inline_node_fragment
+            .reserve(other.inline_node_fragment.len());
+    }
+    /// The number of fragment ids given out so far, with those of dropped fragments. Every id is
+    /// below it, so it is the length of a table by fragment.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.fragments.len()
     }
     #[inline]
     pub fn alloc_fragment(&mut self, init: FragmentInit) -> FragmentId {
@@ -852,20 +915,70 @@ impl FragmentTree {
             || init.z_index.is_some()
             || custom_ink
             || custom_scroll;
+        let id = self.push_fragment(fragment);
         if needs_rare {
-            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
-            assert!(slot != NO_RARE, "fragment rare storage exhausted");
-            self.rare.push(FragmentRare {
+            // An overflow that is only the size of the box would make every record a different one.
+            // Nothing reads it, as the flags say that the box has none of its own.
+            let rare = FragmentRare {
                 padding: init.padding,
                 border: init.border,
                 margin: init.margin,
-                ink_overflow: ink,
-                scroll_overflow: scroll,
+                ink_overflow: if custom_ink {
+                    ink
+                } else {
+                    PhysicalRect::default()
+                },
+                scroll_overflow: if custom_scroll {
+                    scroll
+                } else {
+                    PhysicalSize::default()
+                },
                 z_index: init.z_index,
-            });
+            };
+            self.put_rare(id, rare);
+        }
+        id
+    }
+    /// Give a new fragment its cold data. Boxes of one style mostly have the same, and then they
+    /// share the record, which nothing may change from there on.
+    fn put_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+        let mut recent = self.recent_rare.iter_mut().rev();
+        let same = recent.find(|recent| self.rare.get(recent.slot as usize) == Some(&rare));
+        let Some((slot, owner)) = same.map(|same| (same.slot, same.owner.take())) else {
+            self.push_rare(id, rare);
+            return;
+        };
+        if let Some(owner) = owner.and_then(|owner| self.get_mut(owner)) {
+            owner.set_flag(FLAG_OWNS_RARE, false);
+        }
+        if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
         }
-        self.push_fragment(fragment)
+    }
+    fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+        let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
+        assert!(slot != NO_RARE, "fragment rare storage exhausted");
+        self.rare.push(rare);
+        if self.recent_rare.len() == RECENT_RARE {
+            self.recent_rare.remove(0);
+        }
+        let owner = Some(id);
+        self.recent_rare.push(RecentRare { slot, owner });
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.rare_idx = slot;
+            fragment.set_flag(FLAG_OWNS_RARE, true);
+        }
+    }
+    /// The cold data of a fragment to write to. A record that others have too stays as it is, and
+    /// the fragment gets one of its own.
+    fn own_rare(&mut self, id: FragmentId) -> Option<&mut FragmentRare> {
+        let fragment = self.get(id)?;
+        if fragment.flags & FLAG_OWNS_RARE == 0 {
+            let rare = fragment.rare(self).copied().unwrap_or_default();
+            self.push_rare(id, rare);
+        }
+        let slot = self.get(id)?.rare_idx;
+        self.rare.get_mut(slot as usize)
     }
     fn push_fragment(&mut self, fragment: Fragment) -> FragmentId {
         let node_id = fragment.node_id;
@@ -913,70 +1026,37 @@ impl FragmentTree {
         }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if padding == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.padding = padding;
-            }
+        if self.get(id).map(|fragment| fragment.padding(self)) == Some(padding) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.padding = padding;
         }
     }
 
     pub fn set_border(&mut self, id: FragmentId, border: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if border == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.border = border;
-            }
+        if self.get(id).map(|fragment| fragment.border(self)) == Some(border) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.border = border;
         }
     }
 
     pub fn set_margin(&mut self, id: FragmentId, margin: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if margin == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.margin = margin;
-            }
+        if self.get(id).map(|fragment| fragment.margin(self)) == Some(margin) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.margin = margin;
         }
     }
 
     pub fn set_z_index(&mut self, id: FragmentId, z_index: Option<i32>) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if rare_idx == NO_RARE && z_index.is_none() {
+        if self.get(id).map(|fragment| fragment.z_index(self)) == Some(z_index) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.z_index = z_index;
         }
     }
@@ -992,6 +1072,10 @@ impl FragmentTree {
             return;
         }
         self.collapsed_margins.insert(id, (strut, before_end));
+    }
+
+    pub(crate) fn clear_collapsed_margin(&mut self, id: FragmentId) {
+        self.collapsed_margins.remove(&id);
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
@@ -1169,8 +1253,8 @@ impl FragmentTree {
         self.has_evicted
     }
 
-    /// Keep the space of evicted text, or of columns around some. Only the container knows it: a
-    /// cell is as wide as its column, and a float as its text.
+    /// Keep the space of text that is or can be evicted, or of columns around some. Only the
+    /// container knows it: a cell is as wide as its column, and a float as its text.
     pub(crate) fn keep_evicted_layout(
         &mut self,
         id: FragmentId,
@@ -1178,24 +1262,11 @@ impl FragmentTree {
         lines_end: f32,
     ) {
         let layout = EvictedLayout {
-            space: self.share_space(space.without_position()),
+            space: self.spaces.share(space.without_position()),
             lines_end,
             shift: (0.0, 0.0),
         };
         self.evicted_layouts.insert(id, layout);
-    }
-
-    fn share_space(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
-        let mut recent = self.recent_spaces.iter().rev();
-        if let Some(known) = recent.find(|known| ***known == space) {
-            return Rc::clone(known);
-        }
-        if self.recent_spaces.len() == RECENT_SPACES {
-            self.recent_spaces.remove(0);
-        }
-        let space = Rc::new(space);
-        self.recent_spaces.push(Rc::clone(&space));
-        space
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
@@ -1208,8 +1279,8 @@ impl FragmentTree {
         }
     }
 
-    /// Returns whether `columns` were not noted before. No text gets evicted between two layouts,
-    /// so one look at the text in them is enough for all reads until the next one.
+    /// Returns whether `columns` were not noted before. Text in columns loses its lines only in a
+    /// layout, so one look at the text in them is enough for all reads until the next one.
     pub(crate) fn note_checked_columns(&mut self, columns: FragmentId) -> bool {
         self.checked_columns.insert(columns)
     }
@@ -1244,11 +1315,7 @@ impl FragmentTree {
     /// The fragment that holds what layout put in `id`, which reshaping may have moved. There is
     /// none once `id` left the tree, because its box was laid out again into another fragment.
     fn current(&self, id: FragmentId) -> Option<FragmentId> {
-        let mut current = id;
-        while let Some(&moved) = self.replaced.get(&current) {
-            current = moved?;
-        }
-        Some(current)
+        follow(&self.replaced, id)
     }
 
     /// Whether reshaping the text around `id` took it out of the tree. Its box was laid out again
@@ -1287,19 +1354,28 @@ impl FragmentTree {
         owner.unwrap_or(id)
     }
 
-    /// Unregister the stand-ins of all text that got its lines since `before`. The lines place the
+    /// Take out the stand-ins of all text that got its lines since `before`. The lines place the
     /// same inline elements, so a read would find each of those twice.
     pub(crate) fn drop_stand_ins(&mut self, before: &FragmentMark) {
+        self.drop_inline_boxes(before, Self::is_outdated_stand_in);
+    }
+
+    fn drop_inline_boxes(
+        &mut self,
+        before: &FragmentMark,
+        is_outdated: impl Fn(&Self, FragmentId) -> bool,
+    ) {
         for index in before.inline_log..self.inline_log.len() {
             let InlineChange::Line(node, _) = self.inline_log[index] else {
                 continue;
             };
-            let fragments = self.fragments_for_node(node).iter().copied();
-            let outdated: SmallVec<[FragmentId; 2]> = fragments
-                .filter(|&id| self.is_outdated_stand_in(id))
-                .collect();
+            let tree: &Self = self;
+            let fragments = tree.fragments_for_node(node).iter().copied();
+            let outdated: SmallVec<[FragmentId; 2]> =
+                fragments.filter(|&id| is_outdated(tree, id)).collect();
             for id in outdated {
                 self.unregister_node(Some(node), id);
+                self.replaced.insert(id, None);
             }
         }
     }
@@ -1423,6 +1499,16 @@ impl FragmentTree {
         }
     }
 
+    pub(crate) fn has_sticky_since(&self, mark: FragmentMark) -> bool {
+        self.sticky_constraints.len() > mark.sticky
+    }
+
+    /// Release what only a rollback needs. No mark outlives its layout, and the log has an entry
+    /// for every inline element and every text of the page.
+    pub(crate) fn drop_undo_log(&mut self) {
+        self.inline_log = Vec::new();
+    }
+
     pub fn rollback(&mut self, mark: FragmentMark) {
         // Undoing each registration, and not only dropping those of freed fragments, keeps a node
         // that was laid out before the probe findable without a search through the whole tree.
@@ -1443,10 +1529,16 @@ impl FragmentTree {
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
                 self.evicted_layouts.remove(&id);
+                self.flows.remove(&id);
+                self.pending_oofs.remove(&id);
+                self.left_floats.remove(&id);
+                self.field_texts.remove(&id);
                 self.fragments.free(id.index());
             }
         }
         self.rare.truncate(mark.rare);
+        self.recent_rare
+            .retain(|recent| (recent.slot as usize) < mark.rare);
         self.lines.truncate(mark.lines);
         self.line_items.truncate(mark.line_items);
         self.shaped_glyphs.truncate(mark.glyphs);
@@ -1487,18 +1579,112 @@ impl FragmentTree {
                 self.inline_bottom_gaps.insert(*new, value);
             }
         }
+        self.copy_left_behind(src, &mapping);
         Some((root, mapping))
     }
 
-    /// Find what a copy of evicted text needs. Only the tree of the last pass is copied from, so
-    /// one call per pass is enough and no layout has to keep the index up to date.
-    pub(crate) fn index_evicted_text(&mut self) {
+    /// Copy what each of the boxes left to those around it, so that the next layout can reuse any
+    /// of them. A list that lost a fragment has no copy, and its box is laid out again.
+    fn copy_left_behind(&mut self, src: &FragmentTree, mapping: &[(FragmentId, FragmentId)]) {
+        if src.pending_oofs.is_empty() && src.left_floats.is_empty() {
+            return;
+        }
+        let mut copies = FxHashMap::default();
+        for &(old, new) in mapping {
+            if let Some(floats) = src.left_floats.get(&old) {
+                self.left_floats.insert(new, floats.clone());
+            }
+            let Some(pending) = src.pending_oofs.get(&old) else {
+                continue;
+            };
+            if copies.is_empty() {
+                copies.extend(mapping.iter().copied());
+            }
+            if let Some(pending) = copy_pending(pending, &copies) {
+                self.pending_oofs.insert(new, pending);
+            }
+        }
+    }
+
+    pub(crate) fn keep_pending(&mut self, id: FragmentId, pending: Vec<OofCandidate>) {
+        self.pending_oofs.insert(id, pending);
+    }
+
+    pub(crate) fn pending(&self, id: FragmentId) -> Option<&[OofCandidate]> {
+        self.pending_oofs.get(&id).map(Vec::as_slice)
+    }
+
+    pub(crate) fn keep_left_floats(&mut self, id: FragmentId, floats: LeftFloats) {
+        self.left_floats.insert(id, floats);
+    }
+
+    pub(crate) fn left_floats(&self, id: FragmentId) -> Option<&LeftFloats> {
+        self.left_floats.get(&id)
+    }
+
+    pub(crate) fn set_field_text(&mut self, id: FragmentId, text: Rc<FieldText>) {
+        self.field_texts.insert(id, text);
+    }
+
+    pub fn field_text(&self, id: FragmentId) -> Option<&Rc<FieldText>> {
+        self.field_texts.get(&id)
+    }
+
+    pub(crate) fn field_text_mut(&mut self, id: FragmentId) -> Option<&mut Rc<FieldText>> {
+        self.field_texts.get_mut(&id)
+    }
+
+    /// The fields that can scroll down. A page has few of them, however many inputs it has.
+    /// Nothing else has lines that a scroll offset can miss.
+    pub(crate) fn textareas(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        let fields = self.field_texts.iter();
+        fields.filter_map(|(&id, text)| text.is_multiline().then_some(id))
+    }
+
+    /// The fragment of the text field `node` and the text in it.
+    /// This is `None` for every other node.
+    pub fn field_of(&self, node: NodeId) -> Option<(FragmentId, &Rc<FieldText>)> {
+        let mut ids = self.fragments_for_node(node).iter();
+        ids.find_map(|&id| Some((id, self.field_texts.get(&id)?)))
+    }
+
+    pub(crate) fn has_left_floats(&self) -> bool {
+        !self.left_floats.is_empty()
+    }
+
+    /// Find what the copy of a fragment needs. Only the tree of the last pass is copied from, so
+    /// one call per pass is enough and no layout has to keep the indexes up to date.
+    pub(crate) fn index_for_copies(&mut self) {
+        self.index_evicted_text();
+        self.index_slices();
+    }
+
+    /// Columns can cut every text of a page, and a box must not look at all of those to be copied.
+    /// The place of a slice in its text goes with it, as the copies have to be in the same order.
+    fn index_slices(&mut self) {
+        let mut slices = std::mem::take(&mut self.slices);
+        slices.clear();
+        for (&node, ids) in &self.inline_node_extra {
+            for (place, &id) in ids.iter().enumerate() {
+                if let Some(id) = self.current(id) {
+                    slices.entry(id).or_default().push((place, node));
+                }
+            }
+        }
+        self.slices = slices;
+    }
+
+    fn index_evicted_text(&mut self) {
         let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
+        // Until its text has lines, everything in a sticky box is linked to the box itself, and not
+        // to the child that says the text is evicted.
         let evicted = |id: FragmentId| {
-            let payload = self.get(id)?.payload();
+            let payload = self.get(self.text_fragment(id)?)?.payload();
             matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
         };
         for &id in &self.alloc_order {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             let Some(fragment) = self.get(id) else {
                 continue;
             };
@@ -1515,6 +1701,8 @@ impl FragmentTree {
         let parts = self.split_parts.iter();
         let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
         for (node, id) in nodes.chain(parts) {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             if let Some(text) = self.current(id).and_then(evicted) {
                 index.entry(text).or_default().nodes.push(node);
             }
@@ -1557,6 +1745,9 @@ impl FragmentTree {
                 LineItem::AtomicBox { .. } => {}
             }
         }
+        self.pending_oofs
+            .retain(|_, pending| renumber_pending(pending, &new_id));
+        self.flows.retain(|_, flow| flow.renumber(&new_id));
     }
 
     fn copy_inline_extra_mappings(
@@ -1564,12 +1755,19 @@ impl FragmentTree {
         src: &FragmentTree,
         mapping: &[(FragmentId, FragmentId)],
     ) {
-        for (&node, list) in &src.inline_node_extra {
-            for old in list.iter().filter_map(|&id| src.current(id)) {
-                if let Some(new) = map_fragment(mapping, old) {
-                    self.register_inline_node_extra(node, new);
-                }
-            }
+        if src.slices.is_empty() {
+            return;
+        }
+        let mut copies = Vec::new();
+        for (old, new) in mapping {
+            #[cfg(test)]
+            crate::lookup_steps::record();
+            let slices = src.slices.get(old).into_iter().flatten();
+            copies.extend(slices.map(|&(place, node)| (place, node, *new)));
+        }
+        copies.sort_unstable_by_key(|&(place, ..)| place);
+        for (_, node, new) in copies {
+            self.register_inline_node_extra(node, new);
         }
     }
 
@@ -1579,6 +1777,8 @@ impl FragmentTree {
         src_id: FragmentId,
         mapping: &mut Vec<(FragmentId, FragmentId)>,
     ) -> Option<FragmentId> {
+        #[cfg(test)]
+        crate::fragment_visits::copy();
         let source = *src.get(src_id)?;
         let rare = if source.rare_idx == NO_RARE {
             None
@@ -1592,6 +1792,7 @@ impl FragmentTree {
         fragment.first_child = None;
         fragment.last_child = None;
         fragment.rare_idx = NO_RARE;
+        fragment.set_flag(FLAG_OWNS_RARE, false);
         fragment.set_payload(FragmentPayload::None);
         let new_id = self.push_fragment(fragment);
         if let Some(transform) = src.transforms.get(&src_id).copied() {
@@ -1604,15 +1805,13 @@ impl FragmentTree {
         if let Some(&margin) = src.collapsed_margins.get(&src_id) {
             self.collapsed_margins.insert(new_id, margin);
         }
+        if let Some(text) = src.field_texts.get(&src_id) {
+            self.field_texts.insert(new_id, Rc::clone(text));
+        }
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
         if let Some(rare) = rare {
-            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
-            assert!(slot != NO_RARE, "fragment rare storage exhausted");
-            self.rare.push(rare);
-            if let Some(slot_frag) = self.get_mut(new_id) {
-                slot_frag.rare_idx = slot;
-            }
+            self.put_rare(new_id, rare);
         }
         let mut child = source.first_child;
         while let Some(child_id) = child {
@@ -1661,6 +1860,8 @@ impl FragmentTree {
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::Sticky(new_index));
                 }
+                self.copy_evicted_text(src, src_id, new_id);
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::Grid(index) => {
                 let Some(info) = src.grid_info(index).cloned() else {
@@ -1906,6 +2107,7 @@ impl FragmentTree {
         self.remove_perspective(new_id);
         self.split_blocks.remove(&new_id);
         self.evicted_layouts.remove(&new_id);
+        self.left_floats.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
     }
 
@@ -1931,6 +2133,8 @@ impl FragmentTree {
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(&id);
+            self.flows.remove(&id);
+            self.field_texts.remove(&id);
             self.replaced.insert(id, None);
         }
     }
@@ -1945,10 +2149,10 @@ impl FragmentTree {
             }
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
+        if self.get(id).map(|fragment| fragment.ink_overflow(self)) == Some(rect) {
             return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        }
+        if let Some(rare) = self.own_rare(id) {
             rare.ink_overflow = rect;
         }
         if let Some(fragment) = self.fragments.get_mut(id.index()) {
@@ -1966,43 +2170,15 @@ impl FragmentTree {
             }
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
+        if self.get(id).map(|fragment| fragment.scroll_overflow(self)) == Some(size) {
             return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        }
+        if let Some(rare) = self.own_rare(id) {
             rare.scroll_overflow = size;
         }
         if let Some(fragment) = self.fragments.get_mut(id.index()) {
             fragment.set_flag(FLAG_CUSTOM_SCROLL, true);
         }
-    }
-
-    fn ensure_rare_index(&mut self, id: FragmentId) -> Option<usize> {
-        let (rare_idx, border_local, border_size) = {
-            let fragment = self.get(id)?;
-            (
-                fragment.rare_idx,
-                fragment.border_local(),
-                fragment.border_size(),
-            )
-        };
-        if rare_idx != NO_RARE {
-            return usize::try_from(rare_idx).ok();
-        }
-        let index = self.rare.len();
-        let slot = u32::try_from(index).ok().filter(|&slot| slot != NO_RARE)?;
-        self.rare.push(FragmentRare {
-            padding: PhysicalEdges::default(),
-            border: PhysicalEdges::default(),
-            margin: PhysicalEdges::default(),
-            ink_overflow: border_local,
-            scroll_overflow: border_size,
-            z_index: None,
-        });
-        if let Some(fragment) = self.get_mut(id) {
-            fragment.rare_idx = slot;
-        }
-        Some(index)
     }
 
     pub fn append_child(&mut self, parent: FragmentId, child: FragmentId) {
@@ -2131,6 +2307,11 @@ impl FragmentTree {
     pub fn sticky(&self, idx: u32) -> Option<&StickyConstraint> {
         self.sticky_constraints.get(idx as usize)
     }
+    pub(crate) fn set_sticky(&mut self, idx: u32, constraint: StickyConstraint) {
+        if let Some(slot) = self.sticky_constraints.get_mut(idx as usize) {
+            *slot = constraint;
+        }
+    }
     pub fn push_grid_info(&mut self, info: DetailedGridInfo) -> u32 {
         let index = u32_len(self.grid_infos.len());
         self.grid_infos.push(info);
@@ -2168,6 +2349,18 @@ impl FragmentTree {
         self.node_first_fragment
             .get(&node)
             .map_or(&[], std::slice::from_ref)
+    }
+    pub(crate) fn note_wide_spans(&mut self, nodes: &[NodeId]) {
+        self.wide_spans.extend(nodes);
+    }
+    pub(crate) fn is_wide_span(&self, node: NodeId) -> bool {
+        self.wide_spans.contains(&node)
+    }
+    /// Take over the wide spans of the tree that this one copied fragments from. One that is no
+    /// longer wide can be among them, which costs a layout but never leaves a wrong rect.
+    pub(crate) fn keep_wide_spans(&mut self, old: &Self, is_live: impl Fn(NodeId) -> bool) {
+        let kept = old.wide_spans.iter().copied();
+        self.wide_spans.extend(kept.filter(|&node| is_live(node)));
     }
     pub fn set_root(&mut self, id: FragmentId) {
         self.root = Some(id);
@@ -2247,208 +2440,14 @@ pub struct FragmentMark {
     inline_log: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CachedRare {
-    pub content_rect: PhysicalRect,
-    pub positioning_area: PhysicalRect,
-}
-
-#[derive(Debug, Default)]
-pub struct LayoutCache {
-    entries: ChunkedArena<LayoutCacheEntry>,
-    /// Slots without an entry. The arena's own free list gives up on a slot after 255 uses, which
-    /// a box restyled on every frame would turn into steady growth.
-    entry_free: Vec<u32>,
-    rare: Vec<CachedRare>,
-    rare_free: Vec<u32>,
-    index: FxHashMap<(BoxId, u64), u32>,
-    by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
-    pub(crate) measures: MeasureCache,
-    pub(crate) prepared: PreparedInlines,
-    pass: u32,
-}
-impl LayoutCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn lookup(
-        &self,
-        box_id: BoxId,
-        constraint_hash: u64,
-    ) -> Option<(&LayoutCacheEntry, Option<&CachedRare>)> {
-        let &entry_index = self.index.get(&(box_id, constraint_hash))?;
-        let entry = self.entries.get(entry_index)?;
-        let rare = entry
-            .rare_idx
-            .and_then(|slot| self.rare.get((slot.get() - 1) as usize));
-        Some((entry, rare))
-    }
-    /// Start a layout pass, which only has the fragments of the pass before it. An older entry has
-    /// a fragment id that belongs to nothing or to another box by now.
-    pub(crate) fn begin_pass(&mut self) {
-        self.pass = self.pass.wrapping_add(1);
-    }
-    pub(crate) fn is_from_last_pass(&self, entry: &LayoutCacheEntry) -> bool {
-        entry.pass == self.pass.wrapping_sub(1)
-    }
-    /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
-    /// which would add up: a flex item gets another width each time that its list grows.
-    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
-        self.measures.keep_boxes(&new_id);
-        self.prepared = PreparedInlines::default();
-        self.by_box.clear();
-        for ((box_id, hash), entry_index) in std::mem::take(&mut self.index) {
-            let entry = self.entries.get(entry_index);
-            let is_usable = entry.is_some_and(|entry| self.is_from_last_pass(entry));
-            let Some(box_id) = new_id(box_id).filter(|_| is_usable) else {
-                self.free_entry(entry_index);
-                continue;
-            };
-            self.index.insert((box_id, hash), entry_index);
-            self.by_box.entry(box_id).or_default().push(hash);
-        }
-    }
-    pub fn insert(&mut self, box_id: BoxId, mut entry: LayoutCacheEntry, rare: Option<CachedRare>) {
-        entry.pass = self.pass;
-        let hash = entry.constraint_hash;
-        let key = (box_id, hash);
-        if let Some(&entry_index) = self.index.get(&key) {
-            let old_rare = self
-                .entries
-                .get(entry_index)
-                .and_then(|cached| cached.rare_idx);
-            entry.rare_idx = self.resolve_rare(old_rare, rare);
-            if let Some(cached) = self.entries.get_mut(entry_index) {
-                *cached = entry;
-            }
-            return;
-        }
-        if self.index.len() >= DEFAULT_CACHE_CAP {
-            if let Some(&evict) = self.index.keys().next() {
-                self.remove_key(evict);
-            }
-        }
-        entry.rare_idx = rare.and_then(|value| self.alloc_rare(value));
-        let entry_index = self.alloc_entry(entry);
-        self.index.insert(key, entry_index);
-        self.by_box.entry(box_id).or_default().push(hash);
-    }
-    pub fn remap_fragment(&mut self, box_id: BoxId, old: FragmentId, new: FragmentId) {
-        let Some(hashes) = self.by_box.get(&box_id).cloned() else {
-            return;
-        };
-        let last_pass = self.pass.wrapping_sub(1);
-        for hash in hashes {
-            let Some(&entry_index) = self.index.get(&(box_id, hash)) else {
-                continue;
-            };
-            if let Some(entry) = self.entries.get_mut(entry_index) {
-                if entry.prev_frag_id == Some(old) && entry.pass == last_pass {
-                    entry.prev_frag_id = Some(new);
-                    entry.pass = self.pass;
-                }
-            }
-        }
-    }
-    pub fn invalidate_box(&mut self, box_id: BoxId) {
-        self.measures.invalidate(box_id);
-        let Some(hashes) = self.by_box.remove(&box_id) else {
-            return;
-        };
-        for hash in hashes {
-            self.remove_entry(box_id, hash);
-        }
-    }
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    fn resolve_rare(
-        &mut self,
-        old_slot: Option<NonZeroU32>,
-        rare: Option<CachedRare>,
-    ) -> Option<NonZeroU32> {
-        match (old_slot, rare) {
-            (Some(slot), Some(value)) => {
-                let index = (slot.get() - 1) as usize;
-                if let Some(existing) = self.rare.get_mut(index) {
-                    *existing = value;
-                    return Some(slot);
-                }
-                self.alloc_rare(value)
-            }
-            (Some(slot), None) => {
-                self.release_rare(slot);
-                None
-            }
-            (None, Some(value)) => self.alloc_rare(value),
-            (None, None) => None,
-        }
-    }
-    // Rare payloads live in a free-listed side vec so entries stay <= 56 bytes.
-    fn alloc_rare(&mut self, value: CachedRare) -> Option<NonZeroU32> {
-        if let Some(index) = self.rare_free.pop() {
-            self.rare[index as usize] = value;
-            return NonZeroU32::new(index.checked_add(1)?);
-        }
-        let index = u32::try_from(self.rare.len()).ok()?;
-        self.rare.push(value);
-        NonZeroU32::new(index.checked_add(1)?)
-    }
-    fn release_rare(&mut self, slot: NonZeroU32) {
-        let index = slot.get() - 1;
-        if self.rare.get(index as usize).is_some() {
-            self.rare_free.push(index);
-        }
-    }
-    fn remove_entry(&mut self, box_id: BoxId, hash: u64) {
-        if let Some(entry_index) = self.index.remove(&(box_id, hash)) {
-            self.free_entry(entry_index);
-        }
-    }
-    fn free_entry(&mut self, entry_index: u32) {
-        let entry = self.entries.get_mut(entry_index);
-        if let Some(slot) = entry.and_then(|entry| entry.rare_idx.take()) {
-            self.release_rare(slot);
-        }
-        self.entry_free.push(entry_index);
-    }
-    fn alloc_entry(&mut self, entry: LayoutCacheEntry) -> u32 {
-        let Some(index) = self.entry_free.pop() else {
-            return self.entries.alloc(entry);
-        };
-        if let Some(slot) = self.entries.get_mut(index) {
-            *slot = entry;
-        }
-        index
-    }
-    fn remove_key(&mut self, key: (BoxId, u64)) {
-        let (box_id, hash) = key;
-        let Some(hashes) = self.by_box.get_mut(&box_id) else {
-            return;
-        };
-        hashes.retain(|cached_hash| *cached_hash != hash);
-        let empty = hashes.is_empty();
-        if empty {
-            self.by_box.remove(&box_id);
-        }
-        self.remove_entry(box_id, hash);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedRare, DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-        FragmentTree, LayoutCache, LineBox, LineItem, StickyConstraint, DEFAULT_CACHE_CAP,
+        DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree,
+        LineBox, LineItem, StickyConstraint,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
-    use crate::{BoxId, FragmentId, LayoutCacheEntry};
+    use crate::{BoxId, FragmentId};
     use wave_dom::NodeId;
     use wave_text::shape::ShapedGlyph;
     use std::mem::size_of;
@@ -2472,19 +2471,6 @@ mod tests {
             left,
         }
     }
-    fn entry(constraint_hash: u64, width: f32) -> LayoutCacheEntry {
-        LayoutCacheEntry {
-            constraint_hash,
-            width,
-            ..Default::default()
-        }
-    }
-    fn rare(content_width: f32) -> CachedRare {
-        CachedRare {
-            content_rect: rect(0.0, 0.0, content_width, 0.0),
-            positioning_area: PhysicalRect::default(),
-        }
-    }
     fn empty_fragment(box_index: u32, node_index: Option<u32>) -> FragmentInit {
         FragmentInit::new(
             box_id(box_index),
@@ -2494,7 +2480,6 @@ mod tests {
     }
     #[test]
     fn size_budgets_hold() {
-        assert!(size_of::<LayoutCacheEntry>() <= 56);
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
@@ -2502,7 +2487,6 @@ mod tests {
         assert_eq!(size_of::<LineBox>(), 40);
         assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
-        assert_eq!(size_of::<CachedRare>(), 32);
     }
     #[test]
     fn parent_child_links_and_node_index() {
@@ -2591,96 +2575,6 @@ mod tests {
         assert!(tree.sticky(sticky_idx).is_some());
         let grid_idx = tree.push_grid_info(DetailedGridInfo::default());
         assert!(tree.grid_info(grid_idx).is_some());
-    }
-    #[test]
-    fn layout_cache_hits_updates_and_invalidates() {
-        let mut cache = LayoutCache::new();
-        let (box_a, box_b) = (box_id(1), box_id(2));
-        let mut cached_entry = entry(7, 100.0);
-        let first_rare = rare(90.0);
-        assert!(cache.lookup(box_a, 7).is_none());
-        cache.insert(box_a, cached_entry, Some(first_rare));
-        let (cached, cached_rare) = cache.lookup(box_a, 7).expect("cache hit");
-        assert_eq!(cached.width, 100.0);
-        assert_eq!(cached_rare, Some(&first_rare));
-        cached_entry.width = 120.0;
-        let updated_rare = rare(110.0);
-        cache.insert(box_a, cached_entry, Some(updated_rare));
-        assert_eq!(cache.len(), 1);
-        let (cached, cached_rare) = cache.lookup(box_a, 7).expect("cache hit");
-        assert_eq!(cached.width, 120.0);
-        assert_eq!(cached_rare, Some(&updated_rare));
-        cache.insert(box_a, entry(8, 0.0), None);
-        cache.insert(box_b, entry(7, 0.0), None);
-        cache.invalidate_box(box_a);
-        assert!(cache.lookup(box_a, 7).is_none());
-        assert!(cache.lookup(box_a, 8).is_none());
-        assert!(cache.lookup(box_b, 7).is_some());
-        assert_eq!(cache.len(), 1);
-        cache.clear();
-        assert_eq!(cache.len(), 0);
-        assert!(cache.lookup(box_b, 7).is_none());
-    }
-    #[test]
-    fn layout_cache_reuses_the_slot_of_a_forgotten_layout_every_time() {
-        let mut cache = LayoutCache::new();
-        for hash in 0..1000 {
-            cache.insert(box_id(1), entry(hash, 0.0), Some(rare(90.0)));
-            assert!(cache.lookup(box_id(1), hash).is_some());
-            cache.invalidate_box(box_id(1));
-            assert!(cache.lookup(box_id(1), hash).is_none());
-        }
-        assert_eq!((cache.entries.len(), cache.rare.len()), (1, 1));
-    }
-    #[test]
-    fn layout_cache_forgets_fragments_of_older_passes() {
-        let mut cache = LayoutCache::new();
-        let fragment = |index| FragmentId::from_index(index).expect("fragment id");
-        let old = |hash| LayoutCacheEntry {
-            prev_frag_id: Some(fragment(3)),
-            ..entry(hash, 0.0)
-        };
-        let is_usable = |cache: &LayoutCache, id, hash| {
-            let entry = cache.lookup(box_id(id), hash).map(|(entry, _)| *entry);
-            entry.is_some_and(|entry| cache.is_from_last_pass(&entry))
-        };
-        cache.insert(box_id(1), old(7), None);
-        cache.begin_pass();
-        assert!(is_usable(&cache, 1, 7));
-        cache.insert(box_id(1), old(8), None);
-        cache.begin_pass();
-        assert!(!is_usable(&cache, 1, 7));
-        assert!(is_usable(&cache, 1, 8));
-
-        cache.remap_fragment(box_id(1), fragment(3), fragment(4));
-        let named = |hash| cache.lookup(box_id(1), hash).map(|(e, _)| e.prev_frag_id);
-        assert_eq!(
-            named(7),
-            Some(Some(fragment(3))),
-            "fragment 3 of an older tree"
-        );
-        assert_eq!(named(8), Some(Some(fragment(4))));
-        cache.begin_pass();
-        cache.insert(box_id(2), old(8), None);
-        cache.begin_pass();
-        cache.insert(box_id(3), old(8), None);
-        cache.keep_boxes(|id| (id != box_id(3)).then(|| box_id(id.index() + 1)));
-        assert_eq!(cache.len(), 1);
-        assert!(is_usable(&cache, 3, 8));
-        cache.invalidate_box(box_id(3));
-        assert!(cache.is_empty());
-    }
-    #[test]
-    fn layout_cache_capacity_stays_bounded() {
-        let mut cache = LayoutCache::new();
-        let total = DEFAULT_CACHE_CAP + 16;
-        for index in 0..total {
-            let index = u32::try_from(index).expect("index fits");
-            cache.insert(box_id(index), entry(u64::from(index), 0.0), None);
-        }
-        assert_eq!(cache.len(), DEFAULT_CACHE_CAP);
-        let last = u32::try_from(total - 1).expect("index fits");
-        assert!(cache.lookup(box_id(last), u64::from(last)).is_some());
     }
     #[test]
     fn fragment_rare_and_flags_fit_budgets() {

@@ -6,9 +6,11 @@
 
 pub(crate) mod anchor;
 pub mod block;
+pub(crate) mod block_flow;
 pub mod fieldset;
 pub mod flex;
 pub mod fragmentation;
+pub(crate) mod given_height;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
@@ -16,17 +18,19 @@ pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;
+pub(crate) mod replay;
 pub mod ruby;
 mod split_inline;
 pub mod table;
+pub(crate) mod waiting;
 
 use wave_dom::Document;
 use wave_text::TextContext;
 
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
-use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
+use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OuterHeights};
 use crate::fragment::{
-    Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
+    Fragment, FragmentInit, FragmentMark, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
 };
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, WritingMode,
@@ -36,14 +40,29 @@ use crate::style_extract::{
     BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
+use measure_cache::Question;
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+
+/// Tells the key of what a table measures in a cell apart from the one of the intrinsic sizes of
+/// the cell. The two have the same constraints.
+const CELL_SIZES: u64 = 0x9e37_79b9_7f4a_7c15;
 const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
 const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
 pub(crate) const CACHE_FLAG_SOLID: u32 = 8;
+
+/// How far a pass had got before a layout that its caller may have to take back, because the box
+/// turns out to need other constraints.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayoutMark {
+    fragments: FragmentMark,
+    copied: usize,
+    cached: usize,
+    waiting: usize,
+}
 
 /// Shared layout pass state threaded through every formatting context.
 pub struct LayoutCtx<'a> {
@@ -54,11 +73,20 @@ pub struct LayoutCtx<'a> {
     pub cache: &'a mut LayoutCache,
     pub prev_fragments: Option<&'a FragmentTree>,
     pub suppress_cache: bool,
+    pub(crate) is_trying: bool, // The layout is a trial that can still be the one on the page.
+    /// Whether this is for a box that is on the page already. Nothing around the box reads what
+    /// comes out, so there is nothing to note.
+    pub(crate) is_rerun: bool,
+    pub(crate) in_place: Option<Box<block_flow::InPlace>>,
     pub cache_enabled: bool,
     pub invalidate_descendant_cache: bool,
     pub cache_hits: u32,
     pub cache_misses: u32,
+    /// Fragments of the last pass and their copies. The cache follows them once, after the pass,
+    /// because looking up the entries of each one costs more than the copy.
+    pub(crate) copied: Vec<(FragmentId, FragmentId)>,
     pub oof_candidates: Vec<OofCandidate>,
+    float_replay: replay::FloatReplay,
     pub first_line_sources:
         rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
     pub last_block_is_solid: bool,
@@ -91,11 +119,16 @@ impl<'a> LayoutCtx<'a> {
             cache,
             prev_fragments: None,
             suppress_cache: false,
+            is_trying: false,
+            is_rerun: false,
+            in_place: None,
             cache_enabled: true,
             invalidate_descendant_cache: false,
             cache_hits: 0,
             cache_misses: 0,
+            copied: Vec::new(),
             oof_candidates: Vec::new(),
+            float_replay: replay::FloatReplay::default(),
             first_line_sources: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
@@ -112,6 +145,40 @@ impl<'a> LayoutCtx<'a> {
     pub fn with_prev_fragments(mut self, prev: &'a FragmentTree) -> Self {
         self.prev_fragments = Some(prev);
         self
+    }
+
+    pub(crate) fn mark(&self) -> LayoutMark {
+        LayoutMark {
+            fragments: self.fragments.mark(),
+            copied: self.copied.len(),
+            cached: self.cache.mark(),
+            waiting: self.oof_candidates.len(),
+        }
+    }
+
+    /// Free the fragments of all layouts since `mark`, and forget everything that names one. Other
+    /// boxes get their ids next.
+    pub(crate) fn take_back(&mut self, mark: LayoutMark) {
+        for (from, _) in &self.copied[mark.copied..] {
+            if let Some(copied) = self.prev_fragments.and_then(|prev| prev.get(*from)) {
+                self.cache.measures.lose_requests(copied.box_id);
+            }
+        }
+        self.free_since(mark);
+    }
+
+    fn has_sticky_since(&self, mark: LayoutMark) -> bool {
+        self.fragments.has_sticky_since(mark.fragments)
+    }
+
+    fn free_since(&mut self, mark: LayoutMark) {
+        for fragment in self.cache.fragments_since(mark.cached) {
+            self.note_layout(fragment);
+        }
+        self.cache.take_back(mark.cached);
+        self.copied.truncate(mark.copied);
+        self.oof_candidates.truncate(mark.waiting);
+        self.fragments.rollback(mark.fragments);
     }
 
     /// Borrow a cleared flex scratch set from the pool, or allocate a fresh one.
@@ -150,10 +217,25 @@ impl<'a> LayoutCtx<'a> {
         let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
             (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
         });
-        combine_cache_hash(
-            combine_cache_hash(space.layout_cache_hash(), style_hash),
-            first_line_hash,
-        )
+        let space_hash = space.layout_cache_hash(self.outer_heights(box_id, space));
+        combine_cache_hash(combine_cache_hash(space_hash, style_hash), first_line_hash)
+    }
+
+    /// Lines of vertical text are as long as the room below them, and in quirks mode heights go
+    /// through any box. Otherwise a block only passes on a height that it has itself.
+    fn outer_heights(&self, box_id: BoxId, space: &ConstraintSpace) -> OuterHeights {
+        if self.reads_free_height(space) {
+            return OuterHeights::All;
+        }
+        let is_plain_block = self.boxes.get(box_id).is_some_and(|node| {
+            let style = self.boxes.style_by_id(node.style_id);
+            node.kind == BoxKind::Block && !given_height::follows_container(style)
+        });
+        if is_plain_block && !space.definite_block {
+            OuterHeights::None
+        } else {
+            OuterHeights::Percentages
+        }
     }
 
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
@@ -174,8 +256,49 @@ impl<'a> LayoutCtx<'a> {
             self.cache.measures.misses += 1;
         }
         let sizes = self.measure_intrinsic_uncached(box_id, space);
-        self.cache.measures.insert_intrinsic(box_id, hash, sizes);
+        self.note_sizes(box_id, Question::Sizes(hash), space, sizes);
         sizes
+    }
+
+    /// Measure the content of a table cell. Every layout of the table does that again, but an edit
+    /// in the cell compares its new content with what the last one found.
+    pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let sizes = table::measure_cell_content(self, id, space);
+        let style = self.boxes.get(id).map(|node| node.style_id);
+        let hash = self.cache_hash(id, style.unwrap_or_default(), space) ^ CELL_SIZES;
+        self.note_sizes(id, Question::CellSizes(hash), space, sizes);
+        sizes
+    }
+
+    fn note_sizes(
+        &mut self,
+        id: BoxId,
+        question: Question,
+        space: &ConstraintSpace,
+        sizes: IntrinsicSizes,
+    ) {
+        if let Question::Sizes(hash) | Question::CellSizes(hash) = question {
+            self.cache.measures.insert_intrinsic(id, hash, sizes);
+        }
+        let space = space.without_place();
+        self.cache.measures.note(id, question, space);
+    }
+
+    /// Note what a text looked like in a layout that is not going to be on the page. What is around
+    /// it has read that, and an edit has to come to the same.
+    fn note_layout(&mut self, id: FragmentId) {
+        let (Some(fragment), Some(look)) = (self.fragments.get(id), self.fragments.look_of(id))
+        else {
+            return;
+        };
+        let box_id = fragment.box_id;
+        let layout = self.fragments.evicted_layout(id);
+        let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
+        let measures = &mut self.cache.measures;
+        match space {
+            Some(space) => measures.note(box_id, Question::Layout(Box::new(look)), space),
+            None => measures.lose_requests(box_id),
+        }
     }
 
     /// Measure `box_id` without consulting the cross-pass measurement cache.
@@ -237,6 +360,10 @@ impl<'a> LayoutCtx<'a> {
         let exclusions_before = exclusions.len();
         let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
         let cache_hash = self.cache_hash(box_id, style_id, space);
+        if let Some(kept) = self.kept_child(box_id, cache_hash, space) {
+            return kept;
+        }
+        self.note_trial(box_id, style_id, space);
         let style_changed = self.cache_enabled && self.box_style_changed(node_id);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
         let clean = clear_of_floats
@@ -251,6 +378,8 @@ impl<'a> LayoutCtx<'a> {
                 self.cache_misses += 1;
             }
         }
+        #[cfg(test)]
+        LAID_OUT.with(|count| count.set(count.get() + 1));
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
             let style = self.boxes.style_by_id(b.style_id);
             let is_split_block = self.boxes.split_block_node(box_id).is_some();
@@ -322,7 +451,7 @@ impl<'a> LayoutCtx<'a> {
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
-            let mut flags = self.subtree_flags(frag_id);
+            let mut flags = self.flags_of_layout(box_id, frag_id);
             if added_uncontained_floats {
                 flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
             }
@@ -332,36 +461,33 @@ impl<'a> LayoutCtx<'a> {
             if block_solid {
                 flags |= CACHE_FLAG_SOLID;
             }
-            let (width, height, content_width, content_height, first_baseline, last_baseline) =
-                self.fragments
-                    .get(frag_id)
-                    .map_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), |f| {
-                        let content = f.content_rect(self.fragments);
-                        (
-                            f.border_rect.width,
-                            f.border_rect.height,
-                            content.width,
-                            content.height,
-                            f.first_baseline().unwrap_or(0.0),
-                            f.last_baseline().unwrap_or(0.0),
-                        )
-                    });
+            if let Some(first) = self.cache.other_fragment(box_id, cache_hash) {
+                self.note_layout(first);
+            }
+            // The container keeps what it found in a trial. If the box gets another layout later,
+            // nothing on the page tells what that was.
+            if self.is_trying && !self.is_rerun {
+                self.note_layout(frag_id);
+            }
+            let (width, height) = self.fragments.get(frag_id).map_or((0.0, 0.0), |fragment| {
+                (fragment.border_rect.width, fragment.border_rect.height)
+            });
             self.cache.insert(
                 box_id,
                 LayoutCacheEntry {
                     constraint_hash: cache_hash,
                     width,
                     height,
-                    content_width,
-                    content_height,
-                    first_baseline,
-                    last_baseline,
                     flags,
                     prev_frag_id: Some(frag_id),
-                    ..LayoutCacheEntry::default()
                 },
-                None,
             );
+        } else if self.suppress_cache && !self.is_rerun {
+            self.note_layout(frag_id);
+        } else if !self.suppress_cache && self.fragments.look_of(frag_id).is_some() {
+            // The next layout of this text in the same pass would not know that there was one.
+            // Floats beside the text decide about it, which no question covers either.
+            self.cache.measures.lose_requests(box_id);
         }
         self.invalidate_descendant_cache = prev_invalidate;
         frag_id
@@ -383,13 +509,7 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
         let prev = self.prev_fragments?;
-        let entry = self
-            .cache
-            .lookup(box_id, cache_hash)
-            .map(|(entry, _)| *entry)?;
-        if !self.cache.is_from_last_pass(&entry) {
-            return None;
-        }
+        let entry = self.cache.lookup(box_id, cache_hash)?;
         self.try_reuse_cached(prev, entry, space)
     }
 
@@ -433,26 +553,30 @@ impl<'a> LayoutCtx<'a> {
     ) -> Option<FragmentId> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
-                && space.keeps_inline_block(space.abs_block_y, entry.height);
+                && space.keeps_inline_block(space.abs_block_y, entry.height)
+                && has_evicted_in_band(prev, prev_id, space);
             is_as_laid_out(prev, prev_id, &entry)
                 && !evicted_in_band
-                && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
-                && entry.flags
-                    & (SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT | SubtreeFlags::CONTAINS_STICKY)
-                    == 0
+                && self.can_replay(prev, prev_id, entry.flags)
         });
         if !reuse {
             return None;
         }
         let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
-        let (root, mapping) = self.fragments.copy_subtree_from(prev, prev_id)?;
-        // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
+        let mark = self.fragments.mark();
+        let (root, copied) = self.fragments.copy_subtree_from(prev, prev_id)?;
+        if !self.replay(root, entry.flags, &copied) {
+            self.fragments.rollback(mark);
+            return None;
+        }
+        if self.suppress_cache || self.is_trying {
+            let box_id = prev.get(prev_id).map(|fragment| fragment.box_id);
+            self.cache.note_trial_copy(box_id, entry.constraint_hash);
+        }
+        // The copy that a probe makes is thrown away, so the entries keep the old fragments. If a
+        // trial does not stay either, its copies are forgotten with it.
         if !self.suppress_cache {
-            for (old, new) in &mapping {
-                if let Some(src) = prev.get(*old) {
-                    self.cache.remap_fragment(src.box_id, *old, *new);
-                }
-            }
+            self.copied.extend(copied);
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
         self.cache_hits += 1;
@@ -511,19 +635,20 @@ impl<'a> LayoutCtx<'a> {
             .set_inline_level(frag_id, is_inline_level_box(node.kind, style.display));
     }
 
+    /// What to check before the layout of `root` is reused. A float in it only matters if it grew
+    /// the exclusions around it, which the caller knows. This also keeps the boxes that wait.
     fn subtree_flags(&mut self, root: FragmentId) -> u32 {
+        self.keep_pending(root);
         let mut flags = 0u32;
         self.flag_scratch.clear();
         self.flag_scratch.push(root);
         while let Some(id) = self.flag_scratch.pop() {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let (payload, is_float, mut child) = (
-                fragment.payload(),
-                fragment.is_float(),
-                fragment.first_child,
-            );
+            let (payload, mut child) = (fragment.payload(), fragment.first_child);
             match payload {
                 crate::fragment::FragmentPayload::EvictedInline { .. } => {
                     flags |= CACHE_FLAG_EVICTED;
@@ -535,9 +660,6 @@ impl<'a> LayoutCtx<'a> {
                     flags |= SubtreeFlags::CONTAINS_STICKY;
                 }
                 _ => {}
-            }
-            if is_float {
-                flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
             }
             while let Some(child_id) = child {
                 let next = self.fragments.get(child_id).and_then(|f| f.next_sibling);
@@ -1001,6 +1123,7 @@ struct MarkerStrut {
 #[cfg(test)]
 thread_local! {
     pub(crate) static MARKER_STRUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAID_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn border_size(fragment: &Fragment) -> PhysicalSize {
@@ -1057,9 +1180,34 @@ fn is_as_laid_out(prev: &FragmentTree, id: FragmentId, entry: &LayoutCacheEntry)
     let is_close = |a: f32, b: f32| (a - b).abs() < LAYOUT_UNIT.0;
     !is_sliced
         && !fragment.has_moved_content()
-        && !matches!(fragment.payload(), FragmentPayload::Sticky(_))
         && is_close(fragment.border_rect.width, entry.width)
         && is_close(fragment.border_rect.height, entry.height)
+}
+
+/// Whether text without lines in `root` is now where text keeps them. A tall box or a scroller
+/// reaches in there with other text on every layout, and can be reused all the same.
+fn has_evicted_in_band(prev: &FragmentTree, root: FragmentId, space: &ConstraintSpace) -> bool {
+    // The position of the box is along its block axis, and the ones below count down the page.
+    // They cannot be added up in vertical text.
+    if space.writing_mode.is_vertical() {
+        return true;
+    }
+    let mut stack = vec![(root, space.abs_block_y)];
+    while let Some((id, y)) = stack.pop() {
+        let Some(fragment) = prev.get(id) else {
+            continue;
+        };
+        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+        if is_evicted && space.keeps_inline_block(y, fragment.border_rect.height) {
+            return true;
+        }
+        let children = prev.children(id).filter_map(|child| {
+            let top = prev.get(child)?.border_rect.y;
+            Some((child, y + top))
+        });
+        stack.extend(children);
+    }
+    false
 }
 
 fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {

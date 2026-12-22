@@ -25,7 +25,7 @@ test("repeated multi-iframe navigates keep engine wasm bounded", async ({ page, 
   ).toBeLessThan(24 * 1024 * 1024);
 });
 
-test("a detached iframe keeps its frame entry", async ({ page, cdpSession }) => {
+test("a removed iframe leaves the frame tree", async ({ page, cdpSession }) => {
   await page.goto("http://localhost:8787/__fixtures/iframe-reinsert.html", {
     waitUntil: "load",
     timeout: 120000,
@@ -43,17 +43,34 @@ test("a detached iframe keeps its frame entry", async ({ page, cdpSession }) => 
 
   expect(
     await readChildFrameCount(cdpSession),
-    "the detached child remains in Page.getFrameTree",
-  ).toBe(1);
+    "the removed child is not in Page.getFrameTree",
+  ).toBe(0);
 });
 
-test.skip("a reinserted detached iframe remains in the frame tree", async ({ page }) => {
+test("an iframe that a script removes while the page loads is no frame", async ({
+  page,
+  cdpSession,
+}) => {
+  const body = `<iframe src="/__fixtures/iframe-churn-child.html?seed=1"></iframe>
+    <script>document.querySelector("iframe").remove()</script>`;
+  await page.goto(
+    `https://ks.invalid/__fixtures/policy-doc.html?body=${encodeURIComponent(body)}`,
+    { waitUntil: "load", timeout: 30_000 },
+  );
+  await expect.poll(() => readChildFrameCount(cdpSession), { timeout: 10_000 }).toBe(0);
+});
+
+test("a reinserted iframe is one frame, and a new one", async ({ page, cdpSession }) => {
   await page.goto("http://localhost:8787/__fixtures/iframe-reinsert.html", {
     waitUntil: "load",
     timeout: 120000,
   });
-  expect(page.frames().length).toBe(2);
+  const childIds = async () => {
+    const { frameTree } = await cdpSession.send("Page.getFrameTree");
+    return (frameTree.childFrames ?? []).map(({ frame }) => frame.id);
+  };
+  const [first] = await childIds();
   expect(await page.evaluate("window.__reinsert()")).toBe("reinserted");
-  await new Promise((r) => setTimeout(r, 1000));
-  expect(page.frames().length).toBe(2);
+  await expect.poll(childIds, { timeout: 10_000 }).toEqual([expect.not.stringMatching(first!)]);
+  await expect.poll(() => page.frames().length, { timeout: 10_000 }).toBe(2);
 });

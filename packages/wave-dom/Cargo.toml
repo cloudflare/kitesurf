@@ -22,7 +22,6 @@ stylo_static_prefs = "0.25"
 stylo_traits = "0.25"
 tendril = "0.5"
 url = "2"
-usvg = { version = "0.51.0", default-features = false }
 xml5ever = "0.40"
 
 [lints]

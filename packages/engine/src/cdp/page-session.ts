@@ -7,6 +7,7 @@
 import type { Protocol } from "devtools-protocol";
 import type { DispatchCtx } from "./dispatch.ts";
 import { RawJsonResult, type TargetState } from "./types.ts";
+import { pickTarget } from "./target.ts";
 import { withDeadline } from "../read-capped.ts";
 import type { PageScriptStub } from "../eval/page-script.ts";
 import type { PageScriptSession } from "@kitesurf/jsrpc-types/page-script";
@@ -203,15 +204,9 @@ export function resolveTarget(
   sessionId: string | undefined,
   noTargetMessage = "No page target attached to session",
 ): TargetState {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  throw new Error(noTargetMessage);
+  const target = pickTarget(ctx, sessionId);
+  if (!target) throw new Error(noTargetMessage);
+  return target;
 }
 
 /** The page target a session's pre-nav script belongs to: its target, or the page that owns its

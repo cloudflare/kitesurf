@@ -19,8 +19,14 @@ const MARKUP =
     )
     .join("");
 
-type TargetPage = typeof globalThis & { __red: () => string; __redAtHashchange: string[] };
+type TargetPage = typeof globalThis & {
+  __red: () => string;
+  __redAtHashchange: string[];
+  __moved: (move: () => void) => Promise<void>;
+};
 
+// __moved waits for the URL of a history move, which comes in a later task. Its popstate would
+// not do: fragment navigations before the move have popstate events of their own.
 async function openPage(page: Page): Promise<void> {
   await setContent(page, MARKUP);
   await page.evaluate(() => {
@@ -32,6 +38,11 @@ async function openPage(page: Page): Promise<void> {
           return color === "rgb(255, 0, 0)";
         })
         .join(",");
+    own.__moved = async (move) => {
+      const from = location.hash;
+      move();
+      while (location.hash === from) await new Promise((resolve) => setTimeout(resolve));
+    };
     own.__redAtHashchange = [];
     addEventListener("hashchange", () => own.__redAtHashchange.push(own.__red()));
   });
@@ -54,23 +65,26 @@ test("clicking a fragment link moves :target to the element it names", async ({ 
 
 test("scripted navigations move :target at once and pushState leaves it", async ({ page }) => {
   await openPage(page);
-  const seen = await page.evaluate(() => {
-    const { __red } = globalThis as TargetPage;
-    const steps: Array<[string, () => void]> = [
+  const seen = await page.evaluate(async () => {
+    const { __red, __moved } = globalThis as TargetPage;
+    const steps: Array<[string, () => unknown]> = [
       ["hash", () => (location.hash = "#a")],
       ["assign", () => location.assign("#b")],
       ["pushState", () => history.pushState(null, "", "#c")],
       ["replaceState", () => history.replaceState(null, "", "#a")],
       ["push again", () => history.pushState(null, "", "#c")],
-      ["back", () => history.back()],
-      ["forward", () => history.forward()],
+      ["back", () => __moved(() => history.back())],
+      ["forward", () => __moved(() => history.forward())],
       ["click()", () => document.getElementById("to-b")!.click()],
       ["empty", () => (location.hash = "")],
     ];
-    return steps.map(([name, run]) => {
-      run();
-      return `${name}: ${__red()}`;
-    });
+    const after: string[] = [];
+    for (const [name, run] of steps) {
+      const moving = run();
+      if (moving instanceof Promise) await moving;
+      after.push(`${name}: ${__red()}`);
+    }
+    return after;
   });
   expect(seen).toEqual([
     "hash: a",
@@ -100,22 +114,22 @@ test("back and forward move between link, script and pushState entries", async (
   await page.click("#to-a");
   await expect.poll(() => redAtHashchange(page)).toEqual(["a"]);
 
-  const seen = await page.evaluate(() => {
-    const { __red } = globalThis as TargetPage;
+  const seen = await page.evaluate(async () => {
+    const { __red, __moved } = globalThis as TargetPage;
     location.hash = "#b";
     history.pushState({ step: 3 }, "", "#c");
-    const visit = (move: () => void) => {
-      move();
+    const visit = async (move: () => void) => {
+      await __moved(move);
       return [location.hash, __red(), history.state?.step ?? null];
     };
     return {
       length: history.length,
       visits: [
-        visit(() => history.back()),
-        visit(() => history.back()),
-        visit(() => history.back()),
-        visit(() => history.forward()),
-        visit(() => history.go(2)),
+        await visit(() => history.back()),
+        await visit(() => history.back()),
+        await visit(() => history.back()),
+        await visit(() => history.forward()),
+        await visit(() => history.go(2)),
       ],
     };
   });
@@ -138,15 +152,15 @@ test("back and forward move between link, script and pushState entries", async (
 
 test("the page and the engine keep the same 50 newest entries", async ({ page, cdpSession }) => {
   await openPage(page);
-  const seen = await page.evaluate(() => {
+  const seen = await page.evaluate(async () => {
+    const { __moved } = globalThis as TargetPage;
     for (let step = 1; step <= 70; step++) history.pushState({ step }, "", `#${step}`);
     const { length } = history;
     let moves = 0;
-    for (let last = ""; last !== location.hash; moves++) {
-      last = location.hash;
-      history.back();
-    }
-    return { length, moves: moves - 1, hash: location.hash, step: history.state.step };
+    for (; location.hash !== "#21"; moves++) await __moved(() => history.back());
+    history.back();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return { length, moves, hash: location.hash, step: history.state.step };
   });
   expect(seen).toEqual({ length: 50, moves: 49, hash: "#21", step: 21 });
   await expect

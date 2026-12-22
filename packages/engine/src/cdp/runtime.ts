@@ -17,7 +17,7 @@ import type { ConsoleEntry } from "@kitesurf/jsrpc-types/shared";
 import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "./debugger.ts";
 import { emitMutations } from "./dom.ts";
 import { sessionOf } from "./page-session.ts";
-import { heapUsage, jarForTarget } from "./target.ts";
+import { heapUsage, jarForTarget, pickTarget } from "./target.ts";
 import { emitFrameDclComplete, emitFrameLoadComplete } from "./page.ts";
 import { traceSpan } from "../tracing.ts";
 import type { Protocol } from "devtools-protocol";
@@ -156,17 +156,24 @@ function throwIfContextDestroyed(
   }
 }
 
+// Who hears of the contexts of a tab's frames: the sessions of the tab, and the root session,
+// which stands for no tab in particular. A client takes every context for one of its own page.
+function runtimeSessions(ctx: DispatchCtx, target: TargetState): Array<string | undefined> {
+  const enabled = ctx.browser.runtimeEnabledSessions ?? new Set<string>();
+  const frames = [...target.frames.values()];
+  const own = [target, ...frames].flatMap(({ sessions }) => [...sessions]);
+  return ["", ...own].filter((id) => enabled.has(id)).map((id) => id || undefined);
+}
+
 export function emitOopifExecutionContext(
   ctx: DispatchCtx,
+  target: TargetState,
   frame: FrameState,
-  parentUrl?: string,
 ): void {
   if (frame.execContextId <= 0 || frame.detached) return;
   if (!frame.pageScript && !isParentHostedSameOriginFrame(frame)) return;
-  const origin = frame.sandbox.sameOrigin
-    ? originOf(frame.url) || (parentUrl ? originOf(parentUrl) : "")
-    : "://";
-  for (const sid of ctx.browser.runtimeEnabledSessions ?? []) {
+  const origin = frame.sandbox.sameOrigin ? originOf(frame.url) || originOf(target.url) : "://";
+  for (const sessionId of runtimeSessions(ctx, target)) {
     ctx.emit({
       method: "Runtime.executionContextCreated",
       params: {
@@ -184,21 +191,25 @@ export function emitOopifExecutionContext(
           },
         },
       },
-      sessionId: sid || undefined,
+      sessionId,
     });
   }
 }
 
-export function emitOopifExecutionContextDestroyed(ctx: DispatchCtx, execContextId: number): void {
+export function emitOopifExecutionContextDestroyed(
+  ctx: DispatchCtx,
+  target: TargetState,
+  execContextId: number,
+): void {
   if (execContextId <= 0) return;
-  for (const sid of ctx.browser.runtimeEnabledSessions ?? []) {
+  for (const sessionId of runtimeSessions(ctx, target)) {
     ctx.emit({
       method: "Runtime.executionContextDestroyed",
       params: {
         executionContextId: execContextId,
         executionContextUniqueId: `ctx-oopif-${execContextId}`,
       },
-      sessionId: sid || undefined,
+      sessionId,
     });
   }
 }
@@ -311,20 +322,11 @@ export const runtimeDomain = defineDomain("Runtime", {
 
     "Runtime.evaluate": async (ctx, req) => {
       const expression = req.params!.expression;
-      assertLiveContextId(
-        (() => {
-          try {
-            return pickTarget(ctx, req.sessionId);
-          } catch {
-            return null;
-          }
-        })(),
-        req.params?.contextId,
-      );
+      const target = pickTarget(ctx, req.sessionId);
+      assertLiveContextId(target, req.params?.contextId);
       const returnByValue = Boolean(req.params?.returnByValue);
       const awaitPromise = Boolean(req.params?.awaitPromise);
 
-      const target = pickTarget(ctx, req.sessionId);
       const requestedCtx = (req.params as { contextId?: number } | undefined)?.contextId;
       const resolved = resolveExecutionContextTarget(target, requestedCtx);
       if (resolved === false) {
@@ -356,7 +358,7 @@ export const runtimeDomain = defineDomain("Runtime", {
             }),
           { exprBytes: expression.length, returnByValue, awaitPromise },
         );
-        emitCapturedConsole(ctx, result.console, req.sessionId);
+        emitCapturedConsole(ctx, target, result.console, req.sessionId);
         if (!oopifStub) {
           replayReopenedLifecycle(ctx, target, result, req.sessionId);
         }
@@ -446,7 +448,7 @@ export const runtimeDomain = defineDomain("Runtime", {
             awaitPromise,
           },
         );
-        emitCapturedConsole(ctx, result.console, req.sessionId);
+        emitCapturedConsole(ctx, target, result.console, req.sessionId);
         if (!childFrame) {
           replayReopenedLifecycle(ctx, target, result, req.sessionId);
         }
@@ -608,7 +610,7 @@ export const runtimeDomain = defineDomain("Runtime", {
           awaitPromise,
           ...(parentHostedFrameId ? { frameId: parentHostedFrameId } : {}),
         });
-        emitCapturedConsole(ctx, result.console, req.sessionId);
+        emitCapturedConsole(ctx, target, result.console, req.sessionId);
         if (!childFrame) replayReopenedLifecycle(ctx, target, result, req.sessionId);
         applyCookieWrites(ctx, target, result.cookieWrites, ps, childFrame);
         if (!childFrame && target) emitMutations(ctx, target, result.cdpMutations);
@@ -647,28 +649,16 @@ export function applyCookieWrites(
 
 function emitCapturedConsole(
   ctx: DispatchCtx,
+  target: TargetState | undefined,
   entries: ConsoleEntry[] | undefined,
   sessionId: string | undefined,
 ): void {
   if (!entries || entries.length === 0) return;
-  const target = pickTarget(ctx, sessionId);
   const ctxId = target?.defaultContextId || 1;
   for (const e of entries) {
     const ev = consoleEntryToCdpEvent(e, ctxId);
     ctx.emit({ method: ev.method, params: ev.params, sessionId });
   }
-}
-
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined) {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
 }
 
 function originOf(url: string): string {

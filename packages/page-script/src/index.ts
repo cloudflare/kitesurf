@@ -115,10 +115,10 @@ import {
   fontsInflightCount,
   resolveFontUrlData,
   fontUrlForKey,
+  refetchImage,
   getStylesheetDeliverySeq,
   inflightStartedAt,
   externalSheetRulesForNode,
-  resourceCacheStyles,
   blockingInflightCount,
   imageInflightUrls,
   reevaluateDeferredUrls,
@@ -130,6 +130,7 @@ import {
   snapshotFetchStats,
   stylesheetCors,
 } from "./resource-fetch.ts";
+import { sheetText } from "./sheet-texts.ts";
 import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.ts";
 import {
   drainWrittenScripts,
@@ -145,6 +146,21 @@ import {
   editingHostOf,
   type EditInputType,
 } from "./contenteditable-input.ts";
+import {
+  deletionInputType,
+  dragInField,
+  fieldCommands,
+  fieldSelection,
+  isTextField,
+  moveInField,
+  pressInField,
+  revealCaret,
+  selectInField,
+  steppedCaret,
+  type DeletionInputType,
+  type FieldDeletion,
+  type FieldDrag,
+} from "./field-editing.ts";
 import {
   inlineHandlerAllowed,
   inlineHandlersRun,
@@ -194,6 +210,7 @@ import {
   takePaintPrep,
   paintPrepStats,
   layoutResolveStats,
+  readGeometry,
   readViewportRects,
   rectWithScrollOffset,
   renderSceneRawPooled,
@@ -262,10 +279,11 @@ const sessionClosingSignal = new NativePromise<void>((resolve) => {
 const frameBitmapDeliveryGate = createFrameBitmapDeliveryGate(applyFrameBitmap);
 
 // A navigation's request must carry the cookies its document stored first, and a document still
-// being navigated to has no published stub for the engine to drain them from.
+// being navigated to has no published stub to drain. A frame that moves the tab keeps its own.
 function withNavigationCookies(message: UpstreamMessage): UpstreamMessage {
   const navigates =
     message.event === "kitesurf.formSubmitNavigate" ||
+    (message.event === "kitesurf.traverseHistory" && !getInternalState().frameContext) ||
     (message.event === "kitesurf.navigatedWithinDocument" && message.params.kind === "navigate");
   if (!navigates) return message;
   const cookieWrites = state.drainCookieWrites();
@@ -440,7 +458,6 @@ import {
   ks_parse_typed_numeric_value,
   ks_parse_typed_style_value,
   ks_parse_stylesheet_structured,
-  ks_serialize_inline_style,
   ks_get_property_value,
   ks_canonicalize_page_selectors,
   ks_encoding_name,
@@ -469,6 +486,7 @@ import {
   stopModelContextToolWatch,
   setControlValueAsUser,
   decodeHtmlBytes,
+  parseFrameDocument,
   parseUrlForNode,
   detachedWrapperStats,
   resetInlineHandlerHydration,
@@ -558,7 +576,7 @@ let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 let __ksMouseDownTarget: any = null;
 let __ksPointerDownCanceled = false;
 let __ksCaretDragActive = false;
-let __ksControlCaretAnchor: { el: any; offset: number } | null = null;
+let __ksFieldDrag: FieldDrag | null = null;
 let __ksCaretDragOrigin: { x: number; y: number } | null = null;
 
 function caretX(clientX: number, clientY: number, eventType: string): number {
@@ -1168,8 +1186,48 @@ function warnIframeFailure(error: unknown, context: Record<string, unknown>): vo
   } catch {}
 }
 
+// The document each frame of the page is at, or that a history move or location.replace is taking
+// it to: its URL, or the engine's key for one that the frame's own script went to.
+const frameDocuments = new WeakMap<object, string>();
+const framesReplacing = new WeakSet<object>();
+
+// A frame that goes from one document to another after its first adds a step to the history.
+// Nothing is known of a document that the engine names neither by URL nor by key.
+function noteFrameDocument(iframeEl: object, url: string): void {
+  const replaces = framesReplacing.delete(iframeEl);
+  if (!url || Reflect.get(iframeEl, "isConnected") !== true) return;
+  const from = frameDocuments.get(iframeEl);
+  frameDocuments.set(iframeEl, url);
+  if (replaces || from === undefined || from === url) return;
+  // The blank document a frame starts with is replaced, and one from srcdoc has no URL to go to.
+  // Leaving either adds no step.
+  if (isAboutBlankUrl(from) || from === SRCDOC_URL || url === SRCDOC_URL) return;
+  ksInternals.enterFrameStep?.(iframeEl, from, url);
+}
+
+// Takes a frame to a document without adding a step, also when a redirect ends at another URL. A
+// step can name a frame that has left the page since. Only URLs have a colon, never keys.
+function replaceFrameDocument(iframeEl: object, url: string): void {
+  if (Reflect.get(iframeEl, "isConnected") !== true) return;
+  if (frameDocuments.has(iframeEl)) frameDocuments.set(iframeEl, url);
+  if (url.includes(":")) handleIframeSrcChange(iframeEl, url);
+  else restoreFrameDocument(iframeEl, url);
+  framesReplacing.add(iframeEl);
+}
+
+// The engine loads the document and fires the iframe's load event, as when the frame's script
+// went there first. No URL is left for the page to read meanwhile.
+function restoreFrameDocument(iframeEl: object, key: string): void {
+  const frameId: unknown = Reflect.get(iframeEl, "__ks_iframeFrameId");
+  if (typeof frameId !== "string") return;
+  pendingDocumentLoads.delete(iframeEl);
+  installCrossOriginFacade(iframeEl, "");
+  sendUpstreamEvent({ event: "kitesurf.frameRestored", params: { frameId, key } });
+}
+
 function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: object) {
   let current = url;
+  let goTo: (iframeEl: object, url: string) => void = handleIframeSrcChange;
   const loc: FacadeLocation = {
     get href() {
       return current;
@@ -1194,7 +1252,7 @@ function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: obje
       }
       current = resolved;
       try {
-        handleIframeSrcChange(iframeEl, resolved);
+        goTo(iframeEl, resolved);
       } catch (error) {
         warnIframeFailure(error, { operation: "navigate location", url: resolved });
       }
@@ -1214,7 +1272,12 @@ function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: obje
       loc.href = locationInputString(v);
     },
     replace(v: unknown) {
-      loc.href = locationInputString(v);
+      goTo = replaceFrameDocument;
+      try {
+        loc.href = locationInputString(v);
+      } finally {
+        goTo = handleIframeSrcChange;
+      }
     },
     reload() {
       loc.href = current;
@@ -1527,6 +1590,7 @@ function preinstallStaticIframes(preScannedIframeIds: readonly number[]) {
   const DOMParserConstructor = ksGlobal.DOMParser;
   if (!DOMParserConstructor || preScannedIframeIds.length === 0) return;
   const iframeElements = wrapStartupElements(preScannedIframeIds);
+  ksInternals.adoptFrames?.(iframeElements);
   const win = ksGlobal.window ?? globalThis;
   for (const iframeElement of iframeElements as any) {
     if (!iframeElement) continue;
@@ -1679,7 +1743,6 @@ function queueSrcdocLoad(
   iframeEl: object,
   srcdoc: string,
   win: unknown,
-  DOMParserConstructor: unknown,
   sandbox: string | null,
 ): void {
   const pendingLoad = {};
@@ -1687,21 +1750,15 @@ function queueSrcdocLoad(
   Promise.resolve().then(() => {
     if (pendingDocumentLoads.get(iframeEl) !== pendingLoad) return;
     pendingDocumentLoads.delete(iframeEl);
-    void loadDynamicIframe(
-      iframeEl,
-      SRCDOC_URL,
-      win,
-      DOMParserConstructor,
-      srcdoc,
-      undefined,
-      sandbox,
-    );
+    void loadDynamicIframe(iframeEl, SRCDOC_URL, win, srcdoc, undefined, sandbox);
   });
 }
 
 function handleDynamicIframeInsert(iframeEl: any) {
   if (!iframeEl) return;
-  if (iframeEl.__ks_iframeContentWindow) {
+  // Null once the frame was removed: inserting the iframe again makes another frame.
+  // The engine has forgotten the first one, and clients have dropped it.
+  if (iframeEl.__ks_iframeContentWindow && iframeEl.__ks_iframeFrameId !== null) {
     handleIframeSrcChange(iframeEl);
     return;
   }
@@ -1774,7 +1831,7 @@ function handleDynamicIframeInsert(iframeEl: any) {
       });
       return;
     }
-    queueSrcdocLoad(iframeEl, srcdoc, win, DOMParserConstructor, sandboxAttr);
+    queueSrcdocLoad(iframeEl, srcdoc, win, sandboxAttr);
     return;
   }
   if (isAboutBlankUrl(resolvedUrl) || !src) {
@@ -1790,21 +1847,14 @@ function handleDynamicIframeInsert(iframeEl: any) {
     });
     return;
   }
-  loadDynamicIframe(
-    iframeEl,
-    resolvedUrl,
-    win,
-    DOMParserConstructor,
-    undefined,
-    undefined,
-    sandboxAttr,
-  );
+  loadDynamicIframe(iframeEl, resolvedUrl, win, undefined, undefined, sandboxAttr);
 }
 
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
   if (!iframeEl) return;
   if (!iframeEl.__ks_iframeContentWindow) return;
   pendingDocumentLoads.delete(iframeEl);
+  framesReplacing.delete(iframeEl);
   const win = ksGlobal.window ?? globalThis;
   const DOMParserConstructor = ksGlobal.DOMParser;
   if (!DOMParserConstructor) return;
@@ -1825,7 +1875,7 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
       });
       return;
     }
-    queueSrcdocLoad(iframeEl, srcdoc, win, DOMParserConstructor, sandboxAttr);
+    queueSrcdocLoad(iframeEl, srcdoc, win, sandboxAttr);
     return;
   }
   let src = "";
@@ -1875,7 +1925,7 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
     });
     return;
   }
-  loadDynamicIframe(iframeEl, resolvedUrl, win, DOMParserConstructor, undefined, post, sandboxAttr);
+  loadDynamicIframe(iframeEl, resolvedUrl, win, undefined, post, sandboxAttr);
 }
 
 // The referrer a frame navigation from this document to `url` carries,
@@ -2033,7 +2083,6 @@ async function loadDynamicIframe(
   iframeEl: any,
   url: string,
   win: any,
-  DOMParserConstructor: any,
   srcdoc?: string,
   post?: IframePost,
   sandboxAttr?: string | null,
@@ -2085,9 +2134,7 @@ async function loadDynamicIframe(
   let newDoc: Record<string, unknown> | null = null;
   if (decodedResponse) {
     try {
-      const parser = new DOMParserConstructor();
-      const parserMime = pickDomParserMime(contentType);
-      const parsedDocument: unknown = parser.parseFromString(html, parserMime);
+      const parsedDocument: unknown = parseFrameDocument(html, pickDomParserMime(contentType));
       if (isObjectRecord(parsedDocument)) {
         parsedDocument._mutable = true;
         parsedDocument._characterSet = characterSet;
@@ -2253,27 +2300,11 @@ function leadingDoctypeInfo(
   };
 }
 
-// Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
-// position is cleared. A node with no recorded rect forces one full frame.
-const inkRects = new Map<number, number[]>();
-const MAX_TRACKED_INK_RECTS = 64;
-const MAX_PARTIAL_DAMAGE_CANDIDATES = 256;
 const MAX_PARTIAL_DAMAGE_COVERAGE = 0.6;
 const MAX_SCENE_CLIP_DIMENSION_PX = 2_560;
 
-function readInkRect(paint: DomHandle, id: number): number[] | undefined {
-  let rect: Float64Array | undefined;
-  try {
-    rect = paint.inkRect(id);
-  } catch {
-    return undefined;
-  }
-  return rect && rect.length === 4 ? Array.from(rect) : undefined;
-}
-
-// Partial clips pad damaged border boxes (or ink rects for transform-only damage) by this much.
-// It is a heuristic: a large box-shadow, outline or filter can paint past it and leave stale
-// pixels until the next full frame, because blitz exposes no ink-overflow rects.
+// Partial clips pad the damaged area by this much. Its rects already have shadows, outlines and
+// glyphs in them, so the padding is only for antialiased edges and whole pixels.
 const DAMAGE_INK_PADDING_PX = 8;
 const MAX_PINNED_SCROLL_RECTS = 8;
 
@@ -2311,6 +2342,7 @@ function scrollPatches(
   viewportWidth: number,
   viewportHeight: number,
   pinnedRects: Map<number, number[]> | undefined,
+  damageClip: SceneClip | null,
 ): number[][] | string {
   if (Math.abs(scrollDeltaX) >= viewportWidth || Math.abs(scrollDeltaY) >= viewportHeight)
     return "scrollFar";
@@ -2351,6 +2383,10 @@ function scrollPatches(
       viewportHeight,
       0,
     );
+  }
+  if (damageClip) {
+    const { x, y, w, h } = damageClip;
+    addRect(x - state.scrollX, y - state.scrollY, w, h, 0);
   }
   for (const [id, [x, y, width, height]] of pinnedRects) {
     const previousRect = pinnedAtRecord.get(id);
@@ -2413,15 +2449,17 @@ function isNumberArray(value: unknown): value is number[] {
 
 interface PartialDamageRead {
   skipReason: string;
-  candidates: Set<number> | null;
-  inkIds: number[];
+  hasNodes: boolean;
+  // What changed on the screen, as [x, y, width, height] in document coordinates. It is empty if
+  // the damage is all out of sight.
+  area: number[];
 }
 
 function partialDamageFailure(skipReason: string): PartialDamageRead {
-  return { skipReason, candidates: null, inkIds: [] };
+  return { skipReason, hasNodes: false, area: [] };
 }
 
-function readPartialDamageSummary(paint: DomHandle, epochDamage: Set<number>): PartialDamageRead {
+function readPartialDamageSummary(paint: DomHandle): PartialDamageRead {
   try {
     if (typeof paint.takeDamageSummary !== "function") return partialDamageFailure("noWasmEntry");
     try {
@@ -2431,50 +2469,20 @@ function readPartialDamageSummary(paint: DomHandle, epochDamage: Set<number>): P
     const summaryValue: unknown = raw ? JSON.parse(raw) : null;
     if (!summaryValue) return partialDamageFailure("noSummary");
     if (!isObjectRecord(summaryValue)) return partialDamageFailure("layoutDamage:");
-    if (summaryValue.layoutOverflow || summaryValue.paintOverflow) {
-      return partialDamageFailure("overflow");
+    const { layout, paint: painted, area } = summaryValue;
+    if (!isUnknownArray(layout) || !isUnknownArray(painted)) {
+      return partialDamageFailure("summaryThrew");
     }
-    const layout = summaryValue.layout;
-    if (!isUnknownArray(layout) || layout.length > 0) {
-      const names: unknown = layout || [];
-      if (!isUnknownArray(names)) return partialDamageFailure("summaryThrew");
-      const MAX_LAYOUT_DAMAGE_NAMES_LOGGED = 6;
-      return partialDamageFailure(
-        "layoutDamage:" + names.slice(0, MAX_LAYOUT_DAMAGE_NAMES_LOGGED).join(","),
-      );
-    }
-    const paintNodes = summaryValue.paint;
-    if (!isUnknownArray(paintNodes)) {
-      return { skipReason: "", candidates: null, inkIds: [] };
-    }
-    const candidates = new Set<number>();
-    for (const id of paintNodes) candidates.add(Number(id) | 0);
-    for (const id of epochDamage) candidates.add(id | 0);
-    const inkIds: number[] = [];
-    if (isUnknownArray(summaryValue.ink)) {
-      for (const id of summaryValue.ink) inkIds.push(Number(id) | 0);
-    }
-    return { skipReason: "", candidates, inkIds };
+    if (isNumberArray(area)) return { skipReason: "", hasNodes: painted.length > 0, area };
+    if (summaryValue.layoutOverflow) return partialDamageFailure("overflow");
+    if (layout.length === 0) return partialDamageFailure("wholePage");
+    const MAX_LAYOUT_DAMAGE_NAMES_LOGGED = 6;
+    return partialDamageFailure(
+      "layoutDamage:" + layout.slice(0, MAX_LAYOUT_DAMAGE_NAMES_LOGGED).join(","),
+    );
   } catch {
     return partialDamageFailure("summaryThrew");
   }
-}
-
-interface PartialDamageRectOptions {
-  paint: DomHandle;
-  candidates: Set<number>;
-  inkIds: number[];
-  inkNow: Map<number, number[]>;
-  viewportWidth: number;
-  viewportHeight: number;
-  sinceSeq: number | null;
-  hasClip: boolean;
-}
-
-interface PartialDamageRectResult {
-  clip: SceneClip | null;
-  offscreen: boolean;
-  skipReason: string;
 }
 
 // wasm-bindgen exposes this `JsValue` as `any`; validate the Rust `Rect` fields at the boundary.
@@ -2522,87 +2530,37 @@ function toViewportRect(rect: { x: number; y: number; width: number; height: num
   };
 }
 
-function readPartialDamageRect(
-  value: unknown,
-): { x: number; y: number; width: number; height: number } | null {
-  if (!value || !isObjectRecord(value)) return null;
-  const width = Number(value.width);
-  const height = Number(value.height);
-  if (!(width > 0) || !(height > 0)) return null;
-  return { x: Number(value.x) || 0, y: Number(value.y) || 0, width, height };
+// The part of the screen to draw again for `area`, or null if there is none. The renderer keeps no
+// pixels around the screen, so a larger clip would only cost more.
+function damageClipOnScreen(
+  area: number[],
+  viewportWidth: number,
+  viewportHeight: number,
+): SceneClip | null {
+  if (area.length !== 4) return null;
+  const [x, y, width, height] = area;
+  const x0 = Math.max(state.scrollX, Math.floor(x - DAMAGE_INK_PADDING_PX));
+  const y0 = Math.max(state.scrollY, Math.floor(y - DAMAGE_INK_PADDING_PX));
+  const x1 = Math.min(state.scrollX + viewportWidth, Math.ceil(x + width + DAMAGE_INK_PADDING_PX));
+  const y1 = Math.min(
+    state.scrollY + viewportHeight,
+    Math.ceil(y + height + DAMAGE_INK_PADDING_PX),
+  );
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }
 
-function partialDamageClip(options: PartialDamageRectOptions): PartialDamageRectResult {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let ok = true;
-  const addRect = (x: number, y: number, width: number, height: number): void => {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x + width > maxX) maxX = x + width;
-    if (y + height > maxY) maxY = y + height;
-  };
-  for (const id of options.candidates) {
-    let rawRect: unknown;
-    try {
-      rawRect = options.paint.getBoundingClientRect(id);
-    } catch {
-      ok = false;
-      break;
-    }
-    const rect = readPartialDamageRect(rawRect);
-    if (!rect) {
-      ok = false;
-      break;
-    }
-    addRect(rect.x, rect.y, rect.width, rect.height);
-  }
-  let skipReason = "";
-  for (const id of ok ? options.inkIds : []) {
-    const previousInkRect = inkRects.get(id);
-    const currentInkRect = readInkRect(options.paint, id);
-    if (currentInkRect) options.inkNow.set(id, currentInkRect);
-    if (!previousInkRect) skipReason = "inkFirst";
-    if (!previousInkRect || !currentInkRect) {
-      ok = false;
-      break;
-    }
-    addRect(previousInkRect[0], previousInkRect[1], previousInkRect[2], previousInkRect[3]);
-    addRect(currentInkRect[0], currentInkRect[1], currentInkRect[2], currentInkRect[3]);
-  }
-  if (!ok || maxX <= minX || maxY <= minY) {
-    return { clip: null, offscreen: false, skipReason: skipReason || "rectFail" };
-  }
-  const clipX = Math.max(0, Math.floor(minX - DAMAGE_INK_PADDING_PX));
-  const clipY = Math.max(0, Math.floor(minY - DAMAGE_INK_PADDING_PX));
-  const clipWidth = Math.ceil(maxX + DAMAGE_INK_PADDING_PX) - clipX;
-  const clipHeight = Math.ceil(maxY + DAMAGE_INK_PADDING_PX) - clipY;
-  if (
-    options.sinceSeq !== null &&
-    !options.hasClip &&
-    options.viewportWidth > 0 &&
-    options.viewportHeight > 0 &&
-    (clipX >= state.scrollX + options.viewportWidth ||
-      clipY >= state.scrollY + options.viewportHeight ||
-      clipX + clipWidth <= state.scrollX ||
-      clipY + clipHeight <= state.scrollY)
-  ) {
-    return { clip: null, offscreen: true, skipReason: "" };
-  }
-  const coverage =
-    options.viewportWidth > 0 && options.viewportHeight > 0
-      ? (clipWidth * clipHeight) / (options.viewportWidth * options.viewportHeight)
-      : 1;
-  if (clipWidth > 0 && clipHeight > 0 && coverage <= MAX_PARTIAL_DAMAGE_COVERAGE) {
-    return {
-      clip: { x: clipX, y: clipY, w: clipWidth, h: clipHeight },
-      offscreen: false,
-      skipReason: "",
-    };
-  }
-  return { clip: null, offscreen: false, skipReason: "cutoff" };
+// Whether a clip costs less than a full frame. The renderer cuts longer ones off, which would leave
+// the rest of the damage on the screen.
+function isWorthPartialFrame(
+  clip: SceneClip,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  return (
+    clip.w <= MAX_SCENE_CLIP_DIMENSION_PX &&
+    clip.h <= MAX_SCENE_CLIP_DIMENSION_PX &&
+    clip.w * clip.h <= MAX_PARTIAL_DAMAGE_COVERAGE * viewportWidth * viewportHeight
+  );
 }
 
 interface PartialSceneOptions {
@@ -2627,8 +2585,6 @@ interface PartialScenePlan {
   skipReason: string;
   scrollClips: number[][];
   pinnedNow: Map<number, number[]> | undefined;
-  inkIds: number[];
-  inkNow: Map<number, number[]>;
   partialClip: SceneClip | null;
   unchangedReason: "noDamage" | "offscreen" | null;
 }
@@ -2650,71 +2606,47 @@ function planPartialScene(options: PartialSceneOptions): PartialScenePlan {
   }
   let scrollClips: number[][] = [];
   let pinnedNow: Map<number, number[]> | undefined;
-  let inkIds: number[] = [];
-  const inkNow = new Map<number, number[]>();
   let partialClip: SceneClip | null = null;
   let unchangedReason: PartialScenePlan["unchangedReason"] = null;
   const plan = (): PartialScenePlan => ({
     skipReason,
     scrollClips,
     pinnedNow,
-    inkIds,
-    inkNow,
     partialClip,
     unchangedReason,
   });
   if (skipReason !== "") return plan();
 
-  const damage = readPartialDamageSummary(options.paint, options.epochDamage);
+  const damage = readPartialDamageSummary(options.paint);
   skipReason = damage.skipReason;
-  inkIds = damage.inkIds;
   if (skipReason !== "") return plan();
-  let candidates = damage.candidates;
-  if (options.scrolled && candidates) {
-    if (candidates.size > 0 || inkIds.length > 0) {
-      skipReason = "scrollDamage";
-    } else {
-      pinnedNow = readPinnedRects(options.paint);
-      const patchResult = scrollPatches(
-        options.scrollDeltaX,
-        options.scrollDeltaY,
-        options.viewportWidth,
-        options.viewportHeight,
-        pinnedNow,
-      );
-      if (typeof patchResult === "string") skipReason = patchResult;
-      else scrollClips = patchResult;
-    }
-    candidates = null;
-  }
-  if (
-    options.sinceSeq !== null &&
-    candidates &&
-    candidates.size === 0 &&
-    inkIds.length === 0 &&
-    !isAnimating()
-  ) {
-    unchangedReason = "noDamage";
+  const { viewportWidth, viewportHeight } = options;
+  const damageClip = damageClipOnScreen(damage.area, viewportWidth, viewportHeight);
+  if (options.scrolled) {
+    pinnedNow = readPinnedRects(options.paint);
+    const patchResult = scrollPatches(
+      options.scrollDeltaX,
+      options.scrollDeltaY,
+      viewportWidth,
+      viewportHeight,
+      pinnedNow,
+      damageClip,
+    );
+    if (typeof patchResult === "string") skipReason = patchResult;
+    else scrollClips = patchResult;
     return plan();
   }
-  const damageCount = candidates ? candidates.size + inkIds.length : 0;
-  if (candidates && damageCount === 0) skipReason = "noCandidates";
-  if (damageCount > MAX_PARTIAL_DAMAGE_CANDIDATES) skipReason = "tooMany";
-  if (candidates && damageCount > 0 && damageCount <= MAX_PARTIAL_DAMAGE_CANDIDATES) {
-    const rectPlan = partialDamageClip({
-      paint: options.paint,
-      candidates,
-      inkIds,
-      inkNow,
-      viewportWidth: options.viewportWidth,
-      viewportHeight: options.viewportHeight,
-      sinceSeq: options.sinceSeq,
-      hasClip: options.hasClip,
-    });
-    if (rectPlan.offscreen) unchangedReason = "offscreen";
-    else if (rectPlan.clip) partialClip = rectPlan.clip;
-    else if (skipReason === "") skipReason = rectPlan.skipReason;
+  if (!damageClip && options.sinceSeq !== null) {
+    const hasDamage = damage.hasNodes || options.epochDamage.size > 0;
+    if (!hasDamage && !isAnimating()) unchangedReason = "noDamage";
+    else if (!options.hasClip && viewportWidth > 0 && viewportHeight > 0) {
+      unchangedReason = "offscreen";
+    }
+    if (unchangedReason) return plan();
   }
+  if (!damageClip) skipReason = "noCandidates";
+  else if (isWorthPartialFrame(damageClip, viewportWidth, viewportHeight)) partialClip = damageClip;
+  else skipReason = "cutoff";
   return plan();
 }
 
@@ -2780,6 +2712,7 @@ function markFramePerformanceLoad(iframeElement: any): void {
 }
 
 function fireIframeLoad(iframeElement: any) {
+  noteFrameDocument(iframeElement, iframeFacadeUrl(iframeElement));
   markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
@@ -3024,45 +2957,9 @@ function updateCaretSelection(
   clientX: number,
   clientY: number,
 ): void {
-  if (isTextControl(caretNode)) {
-    const valueLength = String(caretNode.value || "").length;
-    const safeOffset = Math.max(0, Math.min(Number(offset) || 0, valueLength));
-    const start =
-      typeof caretNode.selectionStart === "number" ? caretNode.selectionStart : safeOffset;
-    const end = typeof caretNode.selectionEnd === "number" ? caretNode.selectionEnd : start;
-    if (eventType === "mousemove") {
-      const anchor = __ksControlCaretAnchor;
-      if (anchor?.el === caretNode) {
-        const direction = safeOffset < anchor.offset ? "backward" : "forward";
-        caretNode.setSelectionRange(
-          Math.min(anchor.offset, safeOffset),
-          Math.max(anchor.offset, safeOffset),
-          direction,
-        );
-      }
-      return;
-    }
-    if (event.shiftKey) {
-      const anchor = caretNode.selectionDirection === "backward" ? end : start;
-      caretNode.setSelectionRange(
-        Math.min(anchor, safeOffset),
-        Math.max(anchor, safeOffset),
-        safeOffset < anchor ? "backward" : "forward",
-      );
-      __ksControlCaretAnchor = { el: caretNode, offset: anchor };
-    } else if (typeof caretNode.__ksCollapseSelectionTo === "function") {
-      caretNode.__ksCollapseSelectionTo(safeOffset);
-      __ksControlCaretAnchor = { el: caretNode, offset: safeOffset };
-    } else {
-      caretNode.setSelectionRange(safeOffset, safeOffset);
-      __ksControlCaretAnchor = { el: caretNode, offset: safeOffset };
-    }
-    if (event.button === 0) {
-      __ksCaretDragActive = true;
-      __ksCaretDragOrigin = { x: clientX, y: clientY };
-    }
-    return;
-  }
+  // A drag that started in the text of the page passes over a field without a selection in it.
+  // The document cannot select there, as a field has no text node.
+  if (isTextControl(caretNode)) return;
 
   const documentNode = state.document;
   const selection =
@@ -3094,15 +2991,25 @@ function updateCaretFromMouse(
   clientY: number,
 ): void {
   try {
+    const x = caretX(clientX, clientY, eventType) + state.scrollX;
+    const y = clientY + state.scrollY;
+    if (eventType === "mousemove" && __ksFieldDrag) {
+      dragInField(__ksFieldDrag, x, y);
+      return;
+    }
+    if (eventType === "mousedown" && isTextField(targetEl)) {
+      const press = pressInField(targetEl, event, x, y);
+      if (press && event.button === 0) {
+        __ksFieldDrag = press;
+        __ksCaretDragActive = true;
+        __ksCaretDragOrigin = { x: clientX, y: clientY };
+      }
+      return;
+    }
     const paint = ensurePaintDom();
     if (!paint || typeof paint.caretFromPoint !== "function") return;
     // wasm-bindgen types this result as `any`; Rust returns null or [node id, offset].
-    const caretPosition = readCaretPosition(
-      paint.caretFromPoint(
-        caretX(clientX, clientY, eventType) + state.scrollX,
-        clientY + state.scrollY,
-      ),
-    );
+    const caretPosition = readCaretPosition(paint.caretFromPoint(x, y));
     if (!caretPosition) return;
     updateCaretSelection(
       state.resolveNodeId(caretPosition.nodeId),
@@ -3301,7 +3208,7 @@ function activateAnchorNavigation(
   }
 }
 
-type ControlInputType = Exclude<EditInputType, "insertParagraph">;
+type ControlInputType = Exclude<EditInputType, "insertParagraph"> | DeletionInputType;
 
 function dispatchBeforeInput(
   control: ShimElement,
@@ -3339,11 +3246,8 @@ function notifyControlValueMutation(
     if (typeof control.__ksMarkUserEdited === "function") control.__ksMarkUserEdited();
   } catch {}
   try {
-    if (typeof control.__ksCollapseSelectionTo === "function") {
-      control.__ksCollapseSelectionTo(cursor);
-    } else if (typeof control.setSelectionRange === "function") {
-      control.setSelectionRange(cursor, cursor);
-    }
+    selectInField(control, cursor, cursor);
+    revealCaret(control);
   } catch {}
   try {
     __ks_dispatchTrusted(
@@ -3353,25 +3257,8 @@ function notifyControlValueMutation(
   } catch {}
 }
 
-const NON_TEXT_INPUT_TYPES = new Set([
-  "button",
-  "checkbox",
-  "color",
-  "file",
-  "hidden",
-  "image",
-  "radio",
-  "range",
-  "reset",
-  "submit",
-]);
-
 function isTextEntryControl(element: ShimElement | null | undefined): element is ShimElement {
-  if (!element || (element.tagName !== "INPUT" && element.tagName !== "TEXTAREA")) return false;
-  if (element.tagName === "INPUT" && NON_TEXT_INPUT_TYPES.has(String(element.type || ""))) {
-    return false;
-  }
-  return !element.hasAttribute?.("readonly") && !element.hasAttribute?.("disabled");
+  return isTextField(element) && !element.hasAttribute?.("readonly");
 }
 
 // Chrome enters line breaks and tabs as text, while other control characters a key may carry
@@ -3407,11 +3294,8 @@ function singleLineText(text: string): string {
 }
 
 function controlSelection(control: ShimElement, value: string): { start: number; end: number } {
-  const rawStart =
-    typeof control.selectionStart === "number" ? control.selectionStart : value.length;
-  const rawEnd = typeof control.selectionEnd === "number" ? control.selectionEnd : rawStart;
-  const start = Math.max(0, Math.min(rawStart, value.length));
-  return { start, end: Math.max(start, Math.min(rawEnd, value.length)) };
+  const [anchor, caret] = fieldSelection(control).map((end) => Math.min(end, value.length));
+  return { start: Math.min(anchor, caret), end: Math.max(anchor, caret) };
 }
 
 function hasSelectedText(control: ShimElement): boolean {
@@ -3445,9 +3329,14 @@ function insertIntoTextControl(control: ShimElement, rawText: string, lineBreak:
 
 // What a Backspace or Delete removes: the selection, else the character beside the caret, which
 // is two code units for a surrogate pair. Empty at the edge of the field.
-function deletionRange(control: ShimElement, forward: boolean): [string, number, number] {
+function deletionRange(control: ShimElement, deletion: FieldDeletion): [string, number, number] {
+  const forward = deletion.way === "forward";
   const oldValue = getValueRawOnControl(control);
   const { start, end } = controlSelection(control, oldValue);
+  if (start === end && deletion.unit !== "character") {
+    const caret = steppedCaret(control, deletion, true) ?? start;
+    return [oldValue, Math.min(start, caret), Math.max(start, caret)];
+  }
   const HIGH_SURROGATE_START_CODE_UNIT = 0xd800;
   const HIGH_SURROGATE_END_CODE_UNIT = 0xdbff;
   const LOW_SURROGATE_START_CODE_UNIT = 0xdc00;
@@ -3480,15 +3369,30 @@ function deletionRange(control: ShimElement, forward: boolean): [string, number,
 
 // A key with nothing to delete fires nothing, so beforeinput never goes without its input. The
 // range is read again after beforeinput, whose handlers may have moved the caret.
-function deleteInTextControl(control: ShimElement, forward: boolean): void {
-  const inputType = forward ? "deleteContentForward" : "deleteContentBackward";
-  const [, startBefore, endBefore] = deletionRange(control, forward);
+function deleteInTextControl(control: ShimElement, deletion: FieldDeletion): void {
+  const unit = hasSelectedText(control) ? "character" : deletion.unit;
+  const inputType = deletionInputType(unit, deletion.way);
+  const [, startBefore, endBefore] = deletionRange(control, deletion);
   if (startBefore === endBefore) return;
   if (!dispatchBeforeInput(control, inputType, null)) return;
-  const [oldValue, deleteStart, deleteEnd] = deletionRange(control, forward);
+  const [oldValue, deleteStart, deleteEnd] = deletionRange(control, deletion);
   if (deleteStart === deleteEnd) return;
   setValueRawOnControl(control, oldValue.slice(0, deleteStart) + oldValue.slice(deleteEnd));
   notifyControlValueMutation(control, deleteStart, inputType, null);
+}
+
+// The caret moves in a read-only field too, where only the edits do nothing.
+// A user copies text from there with the keyboard.
+function pressKeyInField(field: ShimElement, init: KeyEventInit): void {
+  for (const command of fieldCommands(init)) {
+    if (command.kind === "all") {
+      selectInField(field, 0, getValueRawOnControl(field).length);
+    } else if (command.kind === "move") {
+      moveInField(field, command.step, command.extend);
+    } else if (isTextEntryControl(field)) {
+      deleteInTextControl(field, command.deletion);
+    }
+  }
 }
 
 // A field inside an editable region inherits isContentEditable, but text typed into it is its
@@ -4381,13 +4285,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             return null;
           }
         },
-        serializeInlineStyle: (css: string) => {
-          try {
-            return ks_serialize_inline_style(css);
-          } catch {
-            return "";
-          }
-        },
         getInlinePropertyValue: (css: string, property: string) => {
           try {
             return ks_get_property_value(css, property);
@@ -4418,7 +4315,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         // History and origin checks use the committed document URL, not the
         // page URL a cross-document navigation may already have advanced.
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
-        setCurrentUrl: (newUrl, kind, historyDelta) => {
+        history: navigateOptions?.history,
+        // The document asked for can replace this one, so ask after the running script, as for
+        // a navigation below.
+        traverseHistory: (delta) => {
+          const request = { event: "kitesurf.traverseHistory", params: { delta } } as const;
+          nativeSetTimeout(() => runAfterPendingReply(() => sendUpstreamEvent(request)), 0);
+        },
+        navigateFrame: replaceFrameDocument,
+        setCurrentUrl: (newUrl, kind, history) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
           const previous = state.pageUrl;
           if (startupCdpDebug) {
@@ -4434,38 +4339,28 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               );
             } catch {}
           }
-          state.pageUrl = newUrl;
+          if (kind !== "frameStep") state.pageUrl = newUrl;
           // A same-document change, including a history traversal, commits now;
           // a cross-document one waits for the new document, so the current one
           // keeps its URL until then.
-          if (kind !== "navigate") {
+          if (kind !== "navigate" && kind !== "frameStep") {
             state.documentUrl = newUrl;
             commitDocumentUrl(newUrl, kind);
           }
           if (kind === "hash" || kind === "hashReplace") scrollToFragment(newUrl);
           // The engine's list of entries mirrors the page's, so it hears of each push and each
           // traversal, even between entries that share a URL.
-          const movesHistory = kind === "pushState" || kind === "traverse";
+          const movesHistory = kind === "pushState" || kind === "traverse" || kind === "frameStep";
           if (previous !== newUrl || kind === "navigate" || movesHistory) {
-            const samePage = previous.split("#")[0] === newUrl.split("#")[0];
             const navigationType =
-              kind === "hash" || kind === "hashReplace" || (kind === "traverse" && samePage)
+              kind === "hash" || kind === "hashReplace" || kind === "traverse"
                 ? "fragment"
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
                   : "other";
             const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
               try {
-                sendUpstreamEvent({
-                  event: "kitesurf.navigatedWithinDocument",
-                  params: {
-                    url: nav.url,
-                    navigationType: nav.navigationType,
-                    kind: nav.kind,
-                    previousUrl: nav.previousUrl,
-                    ...(nav.historyDelta ? { historyDelta: nav.historyDelta } : {}),
-                  },
-                });
+                sendUpstreamEvent({ event: "kitesurf.navigatedWithinDocument", params: nav });
               } catch {}
             };
             const navEvent: SameDocumentNavigationEvent = {
@@ -4473,7 +4368,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               navigationType,
               kind,
               previousUrl: previous,
-              ...(historyDelta ? { historyDelta } : {}),
+              ...(typeof history === "number" ? { historyDelta: history } : {}),
+              ...(typeof history === "string" ? { historyHandling: history } : {}),
             };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.
@@ -4510,6 +4406,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           readViewportRects((dom) => dom.clientRects(authId)),
         getRangeRects: (startId: number, startOffset: number, endId: number, endOffset: number) =>
           readViewportRects((dom) => dom.rangeRects(startId, startOffset, endId, endOffset)),
+        readGeometry,
+        getCaretFromPoint: (x: number, y: number) =>
+          readGeometry((dom) => {
+            const caret: unknown = dom.caretFromPoint(x + state.scrollX, y + state.scrollY);
+            return Array.isArray(caret) ? caret.map(Number) : null;
+          }),
+        getCaretRect: (id: number, offset: number) =>
+          readViewportRects((dom) => dom.caretRect(id, offset)),
+        getCaretLine: (id: number, offset: number) =>
+          readGeometry((dom) => Array.from(dom.caretLine(id, offset) ?? [])),
+        getCaretBeside: (id: number, offset: number, lines: number, goal: number) =>
+          readGeometry((dom) => {
+            const caret = dom.caretBeside(id, offset, lines, goal);
+            return caret ? Array.from(caret) : null;
+          }),
         getScrollInfoByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
           const paint = geometryDom();
@@ -4614,6 +4525,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     installGlobals(state.document, state.window, built, {
       resourceTimings,
       crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
+      navigationType: navigateOptions?.navigationType,
     });
     startParserStylePreloads(startupScan.preloadLinks);
     preinstallStaticIframes(startupScan.iframes);
@@ -4636,9 +4548,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
     };
     getInternalState().afterIframeRemove = (iframeEl: unknown) => {
+      if (isObjectRecord(iframeEl)) frameDocuments.delete(iframeEl);
       try {
         const frameId = (iframeEl as { __ks_iframeFrameId?: unknown } | null)?.__ks_iframeFrameId;
         if (typeof frameId !== "string" || frameId.length === 0) return;
+        // A load that ends later must not enter the frame again, here or in the engine.
+        // It would keep the element and its document for as long as the page lives.
+        (iframeEl as { __ks_iframeFrameId: unknown }).__ks_iframeFrameId = null;
         unregisterIframe(frameId);
         sendUpstreamEvent({ event: "kitesurf.frameDetached", params: { frameId } });
       } catch {}
@@ -5020,7 +4936,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
-    scrollToFragment(state.pageUrl);
+    const historyEntry = navigateOptions?.history?.entries[navigateOptions.history.index];
+    if (historyEntry?.scrollRestoration !== "manual") scrollToFragment(state.pageUrl);
     markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
@@ -5218,6 +5135,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ];
       const settleBaseline = getSettleState();
 
+      // The markup names each frame's first document. Before the page's load listeners run, so
+      // that one which navigates a frame to where it already is adds no step.
+      const restored = navigateOptions?.navigationType ? ksInternals.currentFrames?.() : undefined;
+      for (const [frame, url] of restored ?? []) {
+        if (frameDocuments.get(frame) !== url) replaceFrameDocument(frame, url);
+      }
       state.loadEventFired = true;
       state.setReadyState("complete");
       markDocumentPerformanceTiming("domComplete");
@@ -5342,6 +5265,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       getFontUrlData(args: QueryDomArgs<"getFontUrlData">) {
         return host.queryDom("getFontUrlData", args || {});
       }
+      refetchImage(args: QueryDomArgs<"refetchImage">) {
+        return host.queryDom("refetchImage", args || {});
+      }
       recordPdfScenes(args: QueryDomArgs<"recordPdfScenes">) {
         return host.queryDom("recordPdfScenes", args || {});
       }
@@ -5421,6 +5347,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
+    const history = ksInternals.historyEntries?.();
     if (state.dom) {
       try {
         state.dom.free();
@@ -5437,7 +5364,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.drainCookieWrites = () => [];
     state.setCookieString = () => {};
     installGlobals(null, null, {});
-    return { ok: true, console: drainConsole(), cookieWrites };
+    return { ok: true, console: drainConsole(), cookieWrites, history };
   }
 
   async drainConsole(): Promise<DrainConsoleReply> {
@@ -5556,7 +5483,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     return { ok: true };
   }
 
-  async installIframeContent(params: IframeContentParams): Promise<OkReply> {
+  async installIframeContent(params: IframeContentParams): Promise<{ ok: boolean }> {
     const {
       ownerBackendNodeId,
       html,
@@ -5568,15 +5495,23 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       crossOrigin,
       sandbox,
       doctype,
+      ownNavigation,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
       return { ok: true };
     }
+    // A script removed the iframe before the page learned the frame's id, with which it reports
+    // a removal.
+    if (Reflect.get(iframeElement, "isConnected") === false) return { ok: false };
     if (crossOrigin === true) {
       installCrossOriginFacade(iframeElement, typeof url === "string" ? url : "");
       (iframeElement as any).__ks_iframeFrameId = frameId;
       unregisterIframe(frameId);
+      if (ownNavigation) {
+        if (!ownNavigation.adds) framesReplacing.add(iframeElement);
+        noteFrameDocument(iframeElement, ownNavigation.key);
+      }
       fireIframeLoad(iframeElement);
       return { ok: true };
     }
@@ -5606,9 +5541,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             ? "<html><head></head><body></body></html>"
             : "<!doctype html><html><head></head><body></body></html>";
       if (DOMParserConstructor) {
-        const parser = new DOMParserConstructor();
-        const parserMime = pickDomParserMime(mimeType);
-        contentDoc = parser.parseFromString(sourceHtml, parserMime);
+        contentDoc = parseFrameDocument(sourceHtml, pickDomParserMime(mimeType));
         if (contentDoc) (contentDoc as any)._mutable = true;
         // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
         // arrives separately for isEqualNode to compare.
@@ -6046,6 +5979,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       if (eventType === "mousedown") {
         __ksMouseDownTarget = targetEl;
+        __ksFieldDrag = null;
       } else if (
         (eventType === "click" || eventType === "dblclick" || eventType === "auxclick") &&
         __ksMouseDownTarget &&
@@ -6201,8 +6135,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (eventType === "mousedown" && !defaultPrevented) {
         const focusable = findFocusableAncestor(targetEl);
         if (focusable && typeof focusable.focus === "function") {
+          // The press comes next, and has to land on the letters that the user saw. Had the field
+          // scrolled to its old caret by then, others would be there.
           try {
-            focusable.focus();
+            focusable.focus({ preventScroll: true });
           } catch {}
         } else if (
           state.document &&
@@ -6223,7 +6159,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (eventType === "mouseup") {
         __ksCaretDragActive = false;
-        __ksControlCaretAnchor = null;
+        __ksFieldDrag = null;
         __ksCaretDragOrigin = null;
       }
 
@@ -6446,12 +6382,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const key = typeof init?.key === "string" ? init.key : "";
       const shortcut = !!init?.metaKey || (!!init?.ctrlKey && !init?.altKey);
       const typesText = text !== "" && !shortcut && !tabNavigated && !activated;
-      if (
-        eventType === "keydown" &&
-        !defaultPrevented &&
-        (key === "Backspace" || key === "Delete")
-      ) {
-        const editHost = typingHostOf(focused);
+      // One-letter boxes move the focus back on a Backspace, which then deletes in the box that has
+      // the focus now.
+      const edited = eventType === "keydown" && !defaultPrevented ? state.getActiveElement() : null;
+      if (isTextField(edited)) {
+        pressKeyInField(edited, init);
+      } else if (key === "Backspace" || key === "Delete") {
+        const editHost = typingHostOf(edited);
         if (editHost) {
           editContentEditable(
             editHost,
@@ -6459,8 +6396,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             null,
             __ks_dispatchTrusted,
           );
-        } else if (isTextEntryControl(focused)) {
-          deleteInTextControl(focused, key === "Delete");
         }
       }
       // A keydown that carries text gets its keypress at whatever its handlers left focused.
@@ -6574,6 +6509,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomRecordScene(state, queryArgs);
       case "getFontUrlData":
         return queryDomGetFontUrlData(queryArgs);
+      case "refetchImage":
+        return {
+          key: await refetchImage(String(queryArgs.key || "")),
+        } satisfies QueryDomResult<"refetchImage">;
       case "getPaintResources":
         return queryDomGetPaintResources(state, queryArgs);
       case "recordPdfScenes":
@@ -6628,6 +6567,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           contentHeight: content.height,
         } satisfies QueryDomResult<"layoutMetrics">;
       }
+      case "traverseHistory":
+        return await queryDomTraverseHistory(queryArgs);
+      case "setHistoryLength":
+        ksInternals.setHistoryLength?.(Number(queryArgs.length));
+        return { ok: true } satisfies QueryDomResult<"setHistoryLength">;
       case "describeNode":
       case "resolveNode":
       case "getAttributes":
@@ -7046,7 +6990,7 @@ function appendLinkedStyleSheets(
         continue;
       }
     }
-    const cached = resourceCacheStyles.get(resolvedUrl) ?? "";
+    const cached = sheetText(resolvedUrl) ?? "";
     sheets.push({
       ownerNodeId: id,
       text: cached,
@@ -7377,8 +7321,11 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
   try {
     const memory = coreWasmMemory;
     const renderScene = rawImages
-      ? (...args: Parameters<typeof paint.renderSceneRaw>) =>
-          renderSceneRawPooled(paint, memory, ...args)
+      ? (...args: Parameters<typeof paint.renderSceneRaw>): Uint8Array => {
+          const copied = renderSceneRawPooled(paint, memory, ...args);
+          paint.releaseStagedScene();
+          return copied;
+        }
       : paint.renderScene.bind(paint);
     const renderClip = (rawImages ? paint.renderSceneClipRaw : paint.renderSceneClip).bind(paint);
     if (context.partialPlan.scrollClips.length > 0 && !hasClip) {
@@ -7454,19 +7401,10 @@ function finishQueryDomRecordScene(
 ): QueryDomResult<"recordScene"> {
   const { internalState, paint } = context;
   const { scene, seq: outSeq } = rendered;
-  const { inkIds, inkNow, pinnedNow } = context.partialPlan;
+  const { pinnedNow } = context.partialPlan;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
-  for (const id of inkIds) {
-    if (inkRects.size >= MAX_TRACKED_INK_RECTS) break;
-    if (!inkRects.has(id)) inkRects.set(id, []);
-  }
-  for (const id of inkRects.keys()) {
-    const rect = inkNow.get(id) ?? readInkRect(paint, id);
-    if (rect) inkRects.set(id, rect);
-    else inkRects.delete(id);
-  }
   pinnedAtRecord =
     !context.hasClip && context.allowPartial && context.allowScrollShift
       ? (pinnedNow ?? readPinnedRects(paint))
@@ -9019,6 +8957,18 @@ function queryDomWebMcpRead(
       } satisfies QueryDomResult<"webmcpCancelTool">;
     }
   }
+}
+
+// The reply waits for popstate and hashchange, a task each, so what a client reads next is the
+// page after its listeners ran.
+async function queryDomTraverseHistory(
+  queryArgs: Record<string, unknown>,
+): Promise<QueryDomResult<"traverseHistory">> {
+  const { delta, url } = queryArgs;
+  if (typeof delta !== "number" || typeof url !== "string") return { moved: false };
+  const moved = ksInternals.traverseHistory?.(delta, url) === true;
+  if (moved) await yieldToDuePageTasks(2);
+  return { moved };
 }
 
 async function queryDomWebMcpCall(

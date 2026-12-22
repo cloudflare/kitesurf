@@ -102,6 +102,66 @@ fn a_caret_counts_in_the_text_of_the_node() {
     assert_eq!(page.caret(1.0, 45.0), Some((texts[1], 0)));
 }
 
+/// Several offsets share a place where white space collapsed or directions meet, so a click there
+/// has to find one of them and not always the same.
+#[test]
+fn a_click_on_a_caret_finds_its_place_again() {
+    let cases = [
+        ("", "\n    one\n    two <b>\n  three</b>\n  four\n"),
+        ("white-space:pre", "a\n  b   c\n\n d "),
+        ("", "  a&nbsp;&nbsp; b  &nbsp;c"),
+        ("width:84px", "  aa&shy;bb&shy;cccc   dd"),
+        ("text-transform:uppercase", "   stra\u{df}e   \u{df}a"),
+        ("", "  ab   \u{5d0}\u{5d1}   \u{5d2} cd"),
+        ("direction:rtl", "  \u{5d0}\u{5d1}   ab \u{5d2}"),
+        ("", "  \u{e9}   \u{6f22}\u{5b57} \u{1f600}a\u{301}b"),
+        ("width:100px", "   one   two   three   four"),
+        (
+            "writing-mode:vertical-rl;width:auto;height:60px",
+            "  ab   cd ef  gh",
+        ),
+        ("width:auto;display:inline-block", "   one   two"),
+    ];
+    let letter = "#x::first-letter{font-size:40px}";
+    let mut pages: Vec<Page> = cases
+        .iter()
+        .map(|(style, body)| Page::new("", &format!("<p id=x style='{style}'>{body}</p>")))
+        .collect();
+    pages.push(Page::new(letter, "<p id=x>\n   abc   def</p>"));
+    for (index, page) in pages.iter().enumerate() {
+        for node in page.texts() {
+            let length = page.doc.text(node).expect("text").encode_utf16().count();
+            for offset in 0..=length {
+                let label = format!("page {index}, {node:?} at {offset}");
+                let Some(&[x, y, width, height]) = page.rects(node, offset..offset).first() else {
+                    continue;
+                };
+                let caret = page.caret(x + width / 2.0, y + height / 2.0);
+                let (found, at) = caret.unwrap_or_else(|| panic!("no caret for {label}"));
+                let again = page.rects(found, at..at);
+                let again = again.first().expect("the caret has a rect");
+                let moved = [again[0] - x, again[1] - y].map(|by| by.abs().round());
+                let is_letter = again[3] != height;
+                assert!(moved == [0.0; 2] || is_letter, "{label}: {again:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_caret_goes_to_the_box_that_the_point_is_in() {
+    let css = "#x{display:flex}#x>*{width:100px}b{display:inline-block}";
+    let page = Page::new(css, "<div id=x><p>one</p><p>two <b>in</b> end</p></div>");
+    let texts = page.texts();
+    let offset = |x, y| page.caret(x, y).expect("caret");
+    assert_eq!(offset(13.0, 15.0), (texts[0], 1));
+    assert_eq!(offset(90.0, 15.0), (texts[0], 3));
+    assert_eq!(offset(113.0, 15.0), (texts[1], 1));
+    assert_eq!(offset(161.0, 15.0), (texts[2], 1));
+    assert_eq!(offset(113.0, 45.0), (texts[3], 2));
+    assert_eq!(offset(13.0, 45.0), (texts[0], 1), "below its only line");
+}
+
 #[test]
 fn each_line_has_a_rect_and_a_caret_only_one() {
     let read = |offsets| rects("width:120px", "aaaa bbbb cccc", offsets);
@@ -232,8 +292,10 @@ fn styles_that_change_the_text_keep_its_offsets() {
     let read = |offsets| rects("text-transform:uppercase", "stra\u{df}e", offsets);
     assert_eq!(read(4..5), [[48.0, 5.0, 24.0, 20.0]]);
     assert_eq!(read(5..6), [[72.0, 5.0, 12.0, 20.0]]);
-    let hyphen = rects("", "a\u{ad}b", 0..3);
-    assert_eq!(hyphen, [[0.0, 5.0, 24.0, 20.0]]);
+    let hyphen = |offsets| rects("", "a\u{ad}b", offsets);
+    assert_eq!(hyphen(0..3), [[0.0, 5.0, 24.0, 20.0]]);
+    assert_eq!(hyphen(0..1), [[0.0, 5.0, 12.0, 20.0]]);
+    assert_eq!(hyphen(1..2), [[12.0, 5.0, 0.0, 20.0]]);
 }
 
 #[test]

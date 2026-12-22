@@ -9,6 +9,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fc::anchor;
 use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
+use crate::field_text::Field;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
@@ -346,30 +347,6 @@ fn is_percent_length(value: LengthPctAuto) -> bool {
         || matches!(value, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
 }
 
-fn text_input_value(doc: &wave_dom::Document, id: wave_dom::NodeId) -> Option<&str> {
-    if &*doc.element(id)?.local_name != "input" {
-        return None;
-    }
-    let kind = doc
-        .attr(id, &markup5ever::local_name!("type"))
-        .unwrap_or("");
-    if !["", "text", "search", "tel", "url", "email"]
-        .iter()
-        .any(|ty| kind.eq_ignore_ascii_case(ty))
-    {
-        return None;
-    }
-    if let Some(wave_dom::element::FormControlState::TextInput {
-        value,
-        value_dirty: true,
-        ..
-    }) = doc.form_control_state(id)
-    {
-        return Some(value);
-    }
-    doc.attr(id, &markup5ever::local_name!("value"))
-}
-
 /// Lay out a replaced element as a leaf fragment at the resolved border-box size.
 pub fn layout_replaced(
     ctx: &mut LayoutCtx<'_>,
@@ -405,31 +382,34 @@ pub fn layout_replaced(
     let m = style
         .margin
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
-    let mut scroll = size;
-    if meta.is_form_control {
-        if let Some(value) = ctx
-            .doc
-            .zip(node.node_id)
-            .and_then(|(doc, id)| text_input_value(doc, id))
-            .filter(|text| !text.is_empty())
-        {
-            let advance = super::inline::control_text_size(ctx.text, style, value).width;
-            let (extra, _) = padding_border_extents(style, space.pct_inline);
-            scroll.width = size.width.max(advance + extra);
-        }
-    }
+    let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
+    let width = (size.width - extra_w).max(0.0);
+    let height = (size.height - extra_h).max(0.0);
+    let control = node.node_id.filter(|_| meta.is_form_control);
+    let text = control.zip(ctx.doc).and_then(|(node, doc)| {
+        let field = Field {
+            doc,
+            node,
+            style,
+            width,
+            height,
+        };
+        let last = ctx.prev_fragments.and_then(|tree| tree.field_of(node));
+        field.lay_out(ctx.text, last.map(|(_, text)| text), None)
+    });
     let (edge, pad) = (
         resolved_border(style),
         resolved_padding(style, space.pct_inline),
     );
-    let content = size.height - edge.top - edge.bottom - pad.top - pad.bottom;
-    let baseline =
-        super::inline::control_baseline(ctx, box_id, edge.top + pad.top, content.max(0.0), style)
-            .map_or(size.height, |baseline| baseline.min(size.height));
-    ctx.fragments.alloc_fragment(
+    let baseline = super::inline::control_baseline(ctx, box_id, edge.top + pad.top, height, style)
+        .map_or(size.height, |baseline| baseline.min(size.height));
+    let scroll = text
+        .as_ref()
+        .map_or(size, |text| text.scroll_size(size, height, edge.bottom));
+    let fragment = ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node.node_id, border_rect)
             .scroll_overflow(scroll)
-            .clips_overflow(scroll.width > size.width)
+            .clips_overflow(scroll != size)
             .padding(resolved_padding(style, space.pct_inline))
             .border(resolved_border(style))
             .margin(edges(m[0], m[1], m[2], m[3]))
@@ -438,7 +418,11 @@ pub fn layout_replaced(
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None),
-    )
+    );
+    if let Some(text) = text {
+        ctx.fragments.set_field_text(fragment, text);
+    }
+    fragment
 }
 
 fn used_replaced_size(
@@ -486,8 +470,12 @@ pub fn layout_oof_candidates(
     viewport: PhysicalSize,
     candidates: Vec<OofCandidate>,
 ) {
-    let placed = place_oof_candidates(ctx, cb_fragment, cb_padding_rect, viewport, candidates);
-    attach_in_tree_order(ctx, cb_fragment, &placed);
+    let placed = ctx.place_for_block(cb_fragment, cb_padding_rect, viewport, candidates);
+    if !ctx.is_in_place(cb_fragment) {
+        attach_in_tree_order(ctx, cb_fragment, &placed);
+    } else if let Some(in_place) = ctx.in_place.as_mut() {
+        in_place.placed = placed;
+    }
 }
 
 /// Lay out candidates without linking them, for a caller that resolves several containing
@@ -886,7 +874,7 @@ fn set_oof_local_ink(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, width: f32, h
     );
 }
 
-fn expand_cb_scroll_overflow(
+pub(super) fn expand_cb_scroll_overflow(
     ctx: &mut LayoutCtx<'_>,
     cb_fragment: FragmentId,
     child_frag: FragmentId,
@@ -1064,27 +1052,44 @@ pub fn record_sticky_constraint_in(
         style.transform_perspective(),
         style.transform_origin_pct(),
     );
-    let kind = ctx.boxes.get(box_id).map(|node| node.kind);
-    let table_part = matches!(
-        kind,
-        Some(
-            BoxKind::TableCell
-                | BoxKind::Table
-                | BoxKind::TableRow
-                | BoxKind::TableRowGroup
-                | BoxKind::TableHeaderGroup
-                | BoxKind::TableFooterGroup
-        )
-    );
+    let constraint = sticky_constraint(ctx, frag_id, style, cb_rect, cb_fragment, scroll_container);
+    preserve_sticky_inline_payload(ctx, frag_id, box_id);
+    let idx = ctx.fragments.push_sticky(constraint);
+    if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
+        fragment.set_payload(FragmentPayload::Sticky(idx));
+        fragment.set_positioned(true);
+    }
+}
+
+/// Resolve the insets of a sticky box against its scrollports. It reads the fragments around the
+/// box as they are at this point of the layout, which may not have their sizes yet.
+pub(crate) fn sticky_constraint(
+    ctx: &LayoutCtx<'_>,
+    frag_id: FragmentId,
+    style: &BoxStyle,
+    cb_rect: PhysicalRect,
+    cb_fragment: Option<FragmentId>,
+    scroll_container: Option<FragmentId>,
+) -> StickyConstraint {
+    let fragment = ctx.fragments.get(frag_id);
+    let box_id = fragment.map(|fragment| fragment.box_id);
+    let size = fragment.map_or((0.0, 0.0), |fragment| {
+        (fragment.border_rect.width, fragment.border_rect.height)
+    });
+    let port = |horizontal| ancestor_scroll_container_box(ctx, box_id?, horizontal);
+    let kind = box_id
+        .and_then(|id| ctx.boxes.get(id))
+        .map(|node| node.kind);
+    let table_part = kind.is_some_and(super::replay::is_table_part);
     let fallback_scroll = scroll_container.filter(|&sc| Some(sc) != ctx.fragments.root());
-    let vertical_box = ancestor_scroll_container_box(ctx, box_id, false);
+    let vertical_box = port(false);
     let vertical = vertical_box
         .and_then(|(_, frag)| frag)
         .or_else(|| vertical_box.is_none().then_some(fallback_scroll).flatten());
     let horizontal_box = if table_part {
         vertical_box
     } else {
-        ancestor_scroll_container_box(ctx, box_id, true).or(vertical_box)
+        port(true).or(vertical_box)
     };
     let horizontal = if table_part {
         vertical
@@ -1118,8 +1123,7 @@ pub fn record_sticky_constraint_in(
     if horizontal_box.is_some() || horizontal.is_some() {
         adjust_overconstrained_axis(&mut left, &mut right, port_w, size.0, cb_mode, cb_dir, true);
     }
-    preserve_sticky_inline_payload(ctx, frag_id, box_id);
-    let constraint = StickyConstraint {
+    StickyConstraint {
         top,
         right,
         bottom,
@@ -1127,12 +1131,17 @@ pub fn record_sticky_constraint_in(
         containing_block: cb_rect,
         containing_block_fragment: if table_part { cb_fragment } else { horizontal },
         scroll_container_fragment: vertical,
-    };
-    let idx = ctx.fragments.push_sticky(constraint);
-    if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
-        fragment.set_payload(FragmentPayload::Sticky(idx));
-        fragment.set_positioned(true);
     }
+}
+
+/// The box that `sticky` sticks to on an axis, if it is not the viewport. Which box that is does
+/// not depend on how far the layout has got.
+pub(super) fn scroll_container_box(
+    ctx: &LayoutCtx<'_>,
+    sticky: BoxId,
+    horizontal: bool,
+) -> Option<BoxId> {
+    ancestor_scroll_container_box(ctx, sticky, horizontal).map(|(container, _)| container)
 }
 
 fn preserve_sticky_inline_payload(ctx: &mut LayoutCtx<'_>, frag_id: FragmentId, box_id: BoxId) {
@@ -1790,7 +1799,7 @@ fn local_padding_rect(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<Physi
     })
 }
 
-fn containing_block_for(
+pub(super) fn containing_block_for(
     ctx: &LayoutCtx<'_>,
     candidate: OofCandidate,
     cb_box: BoxId,

@@ -4,6 +4,7 @@
 
 //! Single-container owner for the wave DOM, text, layout, and paint state.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -11,21 +12,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod font_demand;
+mod font_needs;
 
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
+use style::data::ElementStyles;
 use style::font_face::{
     Descriptors as FontFaceDescriptorsRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword,
     FontStyleRange, Source, SourceList,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::properties::ComputedValues;
-use crate::style_change::{classify_style_change, StyleChange};
+use crate::style_change::{classify_style_change, compare_styles, StyleChange};
 use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::query::ScrollState;
+use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
@@ -34,7 +40,14 @@ use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
+use font_needs::FontNeeds;
+use crate::paint::damage::{damage_area, fills_screen, filter_reach, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
+use crate::layout::svg_geometry::SvgMeasurements;
+use crate::svg_snapshot::{
+    choose_id_prefix, inline_svg_root, is_inline_svg_root, natural_size, serialize_inline_svg,
+    serialize_root, InlineSvgs, SvgImages, SYNTHETIC_ID_PREFIX,
+};
 use crate::paint::wave_sink::{WaveRecordingSink, WaveResourceProvider};
 use crate::resources::net::{
     Bytes, Delivery, KitesurfNetProvider, NetHandler, Request, take_pending_image,
@@ -155,12 +168,6 @@ impl PendingFontFace {
     }
 }
 
-struct ScrollWatchEntry {
-    node: NodeId,
-    fragment: wave_layout::FragmentId,
-    offset: PhysicalPoint,
-}
-
 /// Distinct nodes in the order they were added. Damage piles up until a frame reads it, and a
 /// theme switch adds every element, so a membership test must not search the list.
 #[derive(Default)]
@@ -176,6 +183,10 @@ impl NodeLog {
                 self.order.push(node);
             }
         }
+    }
+
+    fn has(&self, node: NodeId) -> bool {
+        self.seen.contains(&node)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -201,21 +212,26 @@ pub struct WaveDoc {
     pub images: FxHashMap<NodeId, CoreImageData>,
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
-    pub image_cache: FxHashMap<String, CoreImageData>,
-    pub image_cache_urls: FxHashSet<String>,
+    pub image_cache: FxHashMap<Arc<str>, CoreImageData>,
+    pub(crate) image_costs: ImageCosts,
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
-    pub svg_snapshots: FxHashMap<NodeId, Arc<usvg::Tree>>,
-    pub svg_snapshot_hashes: FxHashMap<NodeId, u64>,
-    pub svg_id_prefixes: FxHashMap<NodeId, String>,
-    pub pending_images: FxHashMap<String, Vec<NodeId>>,
-    pub image_node_urls: FxHashMap<NodeId, String>,
+    pub(crate) svgs: InlineSvgs,
+    /// The nodes that wait for each URL. `image_node_urls` has the URL of a node, so that none of
+    /// the others is looked at when it goes.
+    pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
+    pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
     image_densities: FxHashMap<NodeId, f32>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
-    pub svg_image_refs: FxHashMap<String, Vec<(NodeId, String)>>,
-    pub svg_image_cached_hrefs: FxHashSet<String>,
+    pub(crate) svg_images: FxHashMap<String, SvgImage>,
+    svg_viewport: Option<(f32, f32)>,
+    /// Nodes in inline SVGs that changed after the snapshots of those were made. Scripts change
+    /// hundreds in a row, and a snapshot costs as much as the whole SVG.
+    svg_changes: FxHashSet<NodeId>,
+    pub(crate) svg_measurements: SvgMeasurements,
+    marker_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
@@ -229,16 +245,33 @@ pub struct WaveDoc {
     pub last_resolve_ink_nodes: NodeLog,
     pub last_resolve_now: f64,
     pub replaced_layout_dirty: bool,
-    pub scroll_damage_nodes: Vec<NodeId>,
-    scroll_watch: Vec<ScrollWatchEntry>,
+    /// Nodes that look different without a new style, because what is in them scrolled or is
+    /// another picture.
+    pub repainted_nodes: Vec<NodeId>,
+    /// What was drawn before it changed, of the nodes in `last_resolve_ink_nodes` and of a text
+    /// selection. New ink does not cover the old if something moves or loses a shadow.
+    pub(crate) moved_ink: DamageArea,
+    /// Elements with a filter that carries a change of what is under or in them to pixels around
+    /// it, and how far.
+    filter_reaches: FxHashMap<NodeId, f64>,
+    seen_scroll: ScrollState,
+    /// Counts the restyles that cut or move something without a layout, as a new `clip-path` does.
+    /// Together with the layouts and the scroll offsets they tell whether a rect can be another.
+    pub(crate) moves_without_layout: u32,
+    /// The text field that has to scroll to its caret. A caret that just moved has no place until
+    /// the next layout, so that one does it.
+    pub field_to_reveal: Option<NodeId>,
     pub background_attachment_changed: bool,
+    restyled: Restyled,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
     pub pending_critical_resources: usize,
     pub pending_font_faces: Vec<PendingFontFace>,
     pub declared_font_faces: Vec<PendingFontFace>,
     pub seen_font_faces: FxHashSet<(String, String, u16, u16, u8)>,
+    /// `None` until a flush with faces on hold reads the page, and after a change that no restyle
+    /// told about.
+    font_needs: Option<FontNeeds>,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
-    pub loaded_stylesheet_css: FxHashMap<NodeId, String>,
     pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
     pub last_font_face_style_epoch: u32,
@@ -262,6 +295,123 @@ impl DerefMut for WaveDoc {
     fn deref_mut(&mut self) -> &mut Document {
         &mut self.dom
     }
+}
+
+/// What style resolution found since the last layout. The nodes in `faded` only have another
+/// opacity, which `LayoutEngine::restyle` can update in place unless `needs_layout` is set.
+#[derive(Default)]
+struct Restyled {
+    is_resolved: bool,
+    needs_layout: bool,
+    faded: Vec<NodeId>,
+}
+
+/// An image that inline SVGs show, by the root of each with the `href` that it has there.
+/// Its bytes go with the last of them.
+#[derive(Default)]
+pub(crate) struct SvgImage {
+    refs: Vec<(NodeId, String)>,
+    pub(crate) bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// Images that nothing names any more stay up to this many bytes. Carousels and galleries take
+/// one out and soon want it back.
+const UNUSED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+const MIN_IMAGE_SWEEP_BYTES: usize = 2 * UNUSED_IMAGE_BYTES;
+
+/// What an entry costs besides its bytes and its URL.
+/// Of an image from another origin, the page only has the size.
+const IMAGE_ENTRY_BYTES: usize = 256;
+
+/// A parsed SVG takes about this many times the room of its source.
+/// Its numbers are short as text.
+const SVG_TREE_FACTOR: usize = 4;
+
+/// What the images in `image_cache` cost, oldest first. Looking for those that nobody names reads
+/// all styles, so it waits until the cache has twice what the last search left.
+pub(crate) struct ImageCosts {
+    entries: Vec<(Arc<str>, usize)>,
+    pub(crate) total: usize,
+    sweep_at: usize,
+}
+
+impl Default for ImageCosts {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+            sweep_at: MIN_IMAGE_SWEEP_BYTES,
+        }
+    }
+}
+
+impl ImageCosts {
+    fn add(&mut self, url: Arc<str>, cost: usize) {
+        self.total += cost;
+        self.entries.push((url, cost));
+    }
+
+    fn remove(&mut self, url: &str) {
+        let Some(index) = self.entries.iter().position(|(known, _)| **known == *url) else {
+            return;
+        };
+        let (_, cost) = self.entries.remove(index);
+        self.total -= cost;
+    }
+
+    /// Drop the oldest entries that are not `used`, and return them. The rest of those fits into
+    /// `UNUSED_IMAGE_BYTES`.
+    fn sweep(&mut self, used: &FxHashSet<&str>) -> Vec<Arc<str>> {
+        let mut room = UNUSED_IMAGE_BYTES;
+        let mut dropped = Vec::new();
+        for (url, cost) in std::mem::take(&mut self.entries).into_iter().rev() {
+            if used.contains(&*url) {
+                self.entries.push((url, cost));
+            } else if cost <= room {
+                room -= cost;
+                self.entries.push((url, cost));
+            } else {
+                self.total -= cost;
+                dropped.push(url);
+            }
+        }
+        self.entries.reverse();
+        self.sweep_at = (2 * self.total).max(MIN_IMAGE_SWEEP_BYTES);
+        dropped
+    }
+}
+
+/// What a flush does about inline SVGs that changed. A picture costs as much as the whole SVG, so
+/// a script that changes a chart in small steps must not have it made for each of them.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SvgUpdate {
+    /// Nothing, as only styles are read.
+    /// The next flush of another kind makes up for it.
+    None,
+    /// Only the natural sizes, which are all that boxes need. The pictures stay outdated until a
+    /// flush draws them.
+    Size,
+    Draw,
+}
+
+enum SvgChange {
+    None,
+    Paint,
+    Layout,
+}
+
+/// What new snapshots ask for. The box of an SVG only depends on its natural size, so those that
+/// kept it are in `repainted` and need no layout.
+#[derive(Default)]
+struct SvgChanges {
+    needs_layout: bool,
+    repainted: Vec<NodeId>,
+}
+
+fn is_form_control(dom: &Document, node: NodeId) -> bool {
+    dom.element(node)
+        .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
 }
 
 struct DeliveryHandler {
@@ -315,7 +465,8 @@ impl WaveDoc {
     }
 
     /// Wrap an existing document and font registry.
-    pub fn from_document(dom: Document, fonts: FontRegistry) -> Self {
+    pub fn from_document(mut dom: Document, fonts: FontRegistry) -> Self {
+        dom.keep_replaced_styles();
         let mut text = TextContext::new();
         text.fonts = fonts;
         let style_epoch = dom.style_text_epoch();
@@ -326,19 +477,20 @@ impl WaveDoc {
             paint: DisplayListBuilder::new(),
             images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
-            image_cache_urls: FxHashSet::default(),
+            image_costs: ImageCosts::default(),
             canvas_images: FxHashMap::default(),
             iframe_images: FxHashMap::default(),
-            svg_snapshots: FxHashMap::default(),
-            svg_snapshot_hashes: FxHashMap::default(),
-            svg_id_prefixes: FxHashMap::default(),
+            svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
             image_node_urls: FxHashMap::default(),
             image_densities: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
             pending_svg_images: FxHashSet::default(),
-            svg_image_refs: FxHashMap::default(),
-            svg_image_cached_hrefs: FxHashSet::default(),
+            svg_images: FxHashMap::default(),
+            svg_viewport: None,
+            svg_changes: FxHashSet::default(),
+            svg_measurements: SvgMeasurements::default(),
+            marker_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
@@ -352,16 +504,21 @@ impl WaveDoc {
             last_resolve_ink_nodes: NodeLog::default(),
             last_resolve_now: 0.0,
             replaced_layout_dirty: false,
-            scroll_damage_nodes: Vec::new(),
-            scroll_watch: Vec::new(),
+            repainted_nodes: Vec::new(),
+            moved_ink: DamageArea::Nothing,
+            filter_reaches: FxHashMap::default(),
+            seen_scroll: ScrollState::default(),
+            moves_without_layout: 0,
+            field_to_reveal: None,
             background_attachment_changed: false,
+            restyled: Restyled::default(),
             net_provider: None,
             pending_critical_resources: 0,
             pending_font_faces: Vec::new(),
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
+            font_needs: None,
             loaded_stylesheets: FxHashMap::default(),
-            loaded_stylesheet_css: FxHashMap::default(),
             loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
             last_font_face_style_epoch: style_epoch,
@@ -430,18 +587,21 @@ impl WaveDoc {
 
     /// Replace a node's text and record non-Latin writes for on-demand faces.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
+        self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
+        let changes = self.dom.hold_child_changes();
         let prior = if detached {
             self.dom.take_damage()
         } else {
             Damage::NONE
         };
         let ok = self.dom.set_text(node, text);
+        if ok && detached {
+            let _ = self.dom.take_damage();
+            self.dom.restore_damage(prior);
+        }
+        self.dom.put_back_child_changes(changes);
         if ok {
-            if detached {
-                let _ = self.dom.take_damage();
-                self.dom.mark_damage(prior);
-            }
             self.note_non_latin_text_if_needed(node, text);
         }
         ok
@@ -449,18 +609,21 @@ impl WaveDoc {
 
     /// Append text to a text node and record non-Latin writes.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
+        self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
+        let changes = self.dom.hold_child_changes();
         let prior = if detached {
             self.dom.take_damage()
         } else {
             Damage::NONE
         };
         let ok = self.dom.append_text_in_place(node, extra);
+        if ok && detached {
+            let _ = self.dom.take_damage();
+            self.dom.restore_damage(prior);
+        }
+        self.dom.put_back_child_changes(changes);
         if ok {
-            if detached {
-                let _ = self.dom.take_damage();
-                self.dom.mark_damage(prior);
-            }
             self.note_non_latin_text_if_needed(node, extra);
         }
         ok
@@ -490,12 +653,11 @@ impl WaveDoc {
     fn subtree_has_active_style_sheet(&self, root: NodeId) -> bool {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let active = self.dom.element(id).is_some_and(|el| {
-                el.ns.is_html()
-                    && &*el.local_name == "style"
-                    && el.flags & wave_dom::element::EL_HAS_STYLESHEET != 0
-            });
-            if active {
+            let is_style = self
+                .dom
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+            if is_style && self.dom.owns_stylesheet(id) {
                 return true;
             }
             stack.extend(self.child_nodes(id));
@@ -505,6 +667,13 @@ impl WaveDoc {
 
     fn flush_style_invalidations(&mut self) {
         let _ = self.dom.resolve_styles_at(self.last_resolve_now);
+        self.dom.mark_preserve_damage();
+        // The next resolution replaces this list, and nothing else names the markers that changed
+        // here. New boxes and a full paint need no names.
+        if !self.dom.restyled_markers().is_empty() {
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -588,8 +757,9 @@ impl WaveDoc {
     }
 
     /// Nodes waiting on an image URL.
-    pub fn pending_image_nodes(&self, url: &str) -> &[NodeId] {
-        self.pending_images.get(url).map_or(&[], Vec::as_slice)
+    pub fn pending_image_nodes(&self, url: &str) -> Vec<NodeId> {
+        let waiting = self.pending_images.get(url);
+        in_id_order(waiting.into_iter().flatten().copied())
     }
 
     /// Number of image URLs currently pending.
@@ -612,14 +782,14 @@ impl WaveDoc {
 
     /// Whether `url` already has a decoded image cached.
     pub fn image_cache_has(&self, url: &str) -> bool {
-        self.image_cache_urls.contains(url)
+        self.image_cache.contains_key(url)
     }
 
     /// Whether `node` is waiting on an in-flight image.
     pub fn node_has_pending_image(&self, node: NodeId) -> bool {
-        self.pending_images
-            .values()
-            .any(|waiting| waiting.contains(&node))
+        let url = self.image_node_urls.get(&node);
+        let waiting = url.and_then(|url| self.pending_images.get(&**url));
+        waiting.is_some_and(|waiting| waiting.contains(&node))
     }
 
     /// Natural dimensions for a loaded image node.
@@ -656,6 +826,7 @@ impl WaveDoc {
 
     /// Restyle the whole tree after a cascade panic.
     pub fn recover_from_layout_panic(&mut self) {
+        self.font_needs = None;
         let root = self.dom.root();
         self.dom
             .set_restyle_hint(root, RestyleHint::restyle_subtree());
@@ -671,93 +842,81 @@ impl WaveDoc {
         self.dom.mark_damage(damage);
     }
 
-    fn record_changed_scrolls(&mut self) {
-        if self.scroll_watch.is_empty() {
-            return;
+    /// Record that `node` shows other pixels in the same box, such as a canvas that a script drew
+    /// on.
+    pub(crate) fn mark_repainted(&mut self, node: NodeId) {
+        if !self.repainted_nodes.contains(&node) {
+            self.repainted_nodes.push(node);
         }
-        let scroll = self.layout.scroll();
-        for entry in &mut self.scroll_watch {
-            let current = scroll.get(entry.fragment);
-            if (current.x - entry.offset.x).abs() <= 0.001
-                && (current.y - entry.offset.y).abs() <= 0.001
-            {
-                continue;
-            }
-            entry.offset = current;
-            if !self.scroll_damage_nodes.contains(&entry.node) {
-                self.scroll_damage_nodes.push(entry.node);
-            }
+        self.mark_damage(Damage::PAINT);
+    }
+
+    pub(crate) fn filters(&self) -> impl Iterator<Item = (NodeId, f64)> + '_ {
+        let reaches = self.filter_reaches.iter();
+        reaches.map(|(&node, &reach)| (node, reach))
+    }
+
+    /// Whether something can reach further out than in the last frame. A new color cannot, but
+    /// damage that names no element can be anything, and a list that scrolled moves its rows.
+    pub(crate) fn may_reach_further(&self) -> bool {
+        let is_unnamed =
+            !self.last_resolve_damage.is_empty() && self.last_resolve_paint_nodes.is_empty();
+        is_unnamed || !self.last_resolve_ink_nodes.is_empty() || !self.repainted_nodes.is_empty()
+    }
+
+    /// Add what `nodes` drew before the restyle that replaced the styles in `restyled`. Those that
+    /// are listed already were added when they first changed after the frame on screen.
+    fn note_moved_ink(&mut self, nodes: &[NodeId], restyled: &[(NodeId, ElementStyles)]) {
+        let is_new = |node: &NodeId| !self.last_resolve_ink_nodes.has(*node);
+        let nodes: Vec<NodeId> = nodes.iter().copied().filter(is_new).collect();
+        if !nodes.is_empty() {
+            let area = damage_area(self, &nodes, restyled);
+            self.moved_ink.add(area);
         }
     }
 
-    fn refresh_scroll_watch(&mut self) {
-        let mut watch = Vec::new();
-        let root = self.layout.fragments().root();
-        let Some(root) = root else {
-            self.scroll_watch = watch;
+    fn record_changed_scrolls(&mut self) {
+        let scroll = self.layout.scroll();
+        let moved = scroll.changed_since(&self.seen_scroll);
+        if moved.is_empty() {
             return;
-        };
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let Some(fragment) = self.layout.fragments().get(id) else {
-                continue;
-            };
-            let mut child = fragment.first_child;
-            while let Some(child_id) = child {
-                child = self
-                    .layout
-                    .fragments()
-                    .get(child_id)
-                    .and_then(|node| node.next_sibling);
-                stack.push(child_id);
-            }
-            if id == root || !fragment.clips_overflow() {
-                continue;
-            }
-            let Some(node) = fragment.node_id else {
-                continue;
-            };
-            let offset = self.layout.scroll().get(id);
-            watch.push(ScrollWatchEntry {
-                node,
-                fragment: id,
-                offset,
-            });
         }
-        self.scroll_watch = watch;
+        self.seen_scroll = scroll.clone();
+        let tree = self.layout.fragments();
+        for id in moved {
+            let fragment = tree.get(id).filter(|fragment| fragment.clips_overflow());
+            let Some(node) = fragment.and_then(|fragment| fragment.node_id) else {
+                continue;
+            };
+            if tree.root() != Some(id) && !self.repainted_nodes.contains(&node) {
+                self.repainted_nodes.push(node);
+            }
+        }
     }
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn resolve_style(&mut self, now: f64) -> bool {
+        self.resolve_style_and_svgs(now, SvgUpdate::Draw)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.last_resolve_now = now;
+        self.dom.settle_child_lists();
         let had_font_invalidation = self.pending_font_invalidation;
-        let previous_had_damage = !self.pending_summary_damage.is_empty();
         let replaced_dirty = self.replaced_layout_dirty;
-        let style_dirty =
-            collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
-        let layout_dirty_nodes =
-            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
-        let mut old_styles = Vec::new();
-        let mut has_untracked_mutation = false;
-        for &id in &style_dirty {
-            if self.dom.element(id).is_none() {
-                has_untracked_mutation = true;
-                continue;
-            }
-            if let Some(style) = self.dom.computed_style(id) {
-                old_styles.push((id, style, box_pseudo_styles(&self.dom, id)));
-            } else {
-                has_untracked_mutation = true;
-            }
-        }
+        let (style_dirty, layout_dirty_nodes) =
+            collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS | LAYOUT_DIRTY_BITS);
         self.reconcile_link_stylesheets();
         let font_generation = crate::resources::fonts::stylo_font_metrics_generation();
+        self.stylo_font_metrics_used |= crate::resources::fonts::take_stylo_font_metrics_used();
         if self.stylo_font_metrics_used && self.stylo_font_metrics_generation != font_generation {
             self.dom.request_full_restyle();
         }
         self.dom.resolve_styles_at(now);
-        self.stylo_font_metrics_used = crate::resources::fonts::take_stylo_font_metrics_used();
+        let restyled = self.dom.take_replaced_styles();
+        count_visits(restyled.len());
+        self.stylo_font_metrics_used |= crate::resources::fonts::take_stylo_font_metrics_used();
         self.stylo_font_metrics_generation = font_generation;
         if replaced_dirty {
             self.dom
@@ -769,8 +928,18 @@ impl WaveDoc {
             self.last_font_face_style_epoch = epoch;
             self.queue_font_faces_from_document();
         }
-        let svg_changed = self.refresh_inline_svg_snapshots();
-        let marker_images_changed = self.discover_css_images();
+        let needs = self.font_needs.take();
+        self.font_needs = needs.filter(|needs| !needs.has_outdated_markers(&self.dom));
+        if let Some(needs) = &mut self.font_needs {
+            let pending = &self.pending_font_faces;
+            needs.read_changes(&self.dom, pending, &restyled, &layout_dirty_nodes);
+        }
+        let redrawn = match had_font_invalidation {
+            true => self.redrawn_in_svgs(&restyled).into(),
+            false => Cow::Borrowed(&*restyled),
+        };
+        let svgs = self.refresh_changed_svgs(&redrawn, &layout_dirty_nodes, &style_dirty, update);
+        let marker_images_changed = self.discover_css_images(&restyled);
         let mut damage = self.dom.damage();
         if replaced_dirty {
             damage.insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -778,22 +947,97 @@ impl WaveDoc {
         let mut changed_nodes = Vec::new();
         let mut paint_nodes = Vec::new();
         let mut ink_nodes = Vec::new();
-        let mut layout_style_changed = svg_changed || marker_images_changed;
-        for (id, old, old_pseudos) in old_styles {
-            let Some(new) = self.dom.computed_style(id) else {
+        let mut layout_style_changed = svgs.needs_layout || marker_images_changed;
+        let mut effects_need_layout = false;
+        let mut paints_outside_boxes = false;
+        let mut has_untracked_mutation = false;
+        let mut moves = !svgs.repainted.is_empty();
+        let shows_selection =
+            self.dom.text_selection().is_some() || self.dom.get_focussed_node_id().is_some();
+        let mut has_new_highlight = false;
+        // Only the changed element itself is dirty. Those that match, follow or inherit from it
+        // get new styles as well, and the oldest style of each is the one on screen.
+        let mut compared = FxHashSet::default();
+        for (id, old_all) in &restyled {
+            let id = *id;
+            if !compared.insert(id) {
+                continue;
+            }
+            // What an inline SVG holds has no boxes, and only shows in the snapshot of its root.
+            // `svgs` has those that changed.
+            let svg = inline_svg_root(&self.dom, id);
+            if svg.is_some_and(|root| root != id) {
+                continue;
+            }
+            let Some(new_all) = element_styles(&self.dom, id) else {
                 continue;
             };
-            let new_pseudos = box_pseudo_styles(&self.dom, id);
-            if old_pseudos
+            let Some(new) = new_all.get_primary() else {
+                continue;
+            };
+            has_new_highlight |= shows_selection && highlight_changed(old_all, &new_all);
+            let filter_reach = filter_reach(&new_all);
+            if filter_reach > 0.0 {
+                self.filter_reaches.insert(id, filter_reach);
+            } else if !self.filter_reaches.is_empty() {
+                self.filter_reaches.remove(&id);
+            }
+            let Some(old) = old_all.get_primary() else {
+                has_untracked_mutation = true;
+                continue;
+            };
+            let pseudo = BOX_PSEUDOS
                 .iter()
-                .zip(&new_pseudos)
-                .any(|(old, new)| pseudo_style_changed(old.as_deref(), new.as_deref()))
-            {
+                .chain([&PseudoElement::FirstLine])
+                .map(|pseudo| {
+                    let old = old_all.pseudos.get(pseudo).map(|style| &**style);
+                    let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
+                    pseudo_change(new, old, restyled)
+                })
+                .max()
+                .unwrap_or(PseudoChange::None);
+            if pseudo == PseudoChange::Layout {
                 changed_nodes.push(id);
+                self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
                 continue;
             }
-            match classify_style_change(&old, &new) {
+            if pseudo != PseudoChange::None {
+                changed_nodes.push(id);
+                paint_nodes.push(id);
+                ink_nodes.push(id);
+            }
+            paints_outside_boxes |= pseudo == PseudoChange::Far;
+            moves |= old.get_svg().clip_path != new.get_svg().clip_path;
+            let RestyledLook {
+                change,
+                mut effect,
+                changes_effects,
+            } = style_change(old, new);
+            if self.layout.is_resized_by_paint(id, old, new) {
+                effect = RestyleEffect::Layout;
+            }
+            match effect {
+                RestyleEffect::None => {}
+                RestyleEffect::Opacity => self.restyled.faded.push(id),
+                RestyleEffect::Layout => {
+                    // Stylo leaves the element unmarked if it takes this for a repaint, and
+                    // layout would then keep the old style.
+                    self.dom.mark_layout_dirty(id);
+                    effects_need_layout = true;
+                }
+            }
+            if changes_effects {
+                let is_full_frame = fills_screen(self, id);
+                let outside = (!is_full_frame).then(|| placed_outside(&self.dom, id));
+                let outside = outside.flatten();
+                paints_outside_boxes |= outside.is_none();
+                let outside = outside.unwrap_or_default();
+                changed_nodes.extend(&outside);
+                ink_nodes.extend(&outside);
+                paint_nodes.extend(outside);
+            }
+            match change {
                 StyleChange::None => {}
                 StyleChange::Paint => {
                     changed_nodes.push(id);
@@ -821,37 +1065,64 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
         }
-        let style_dirty_set: FxHashSet<NodeId> = style_dirty.into_iter().collect();
-        let post_layout_dirty =
-            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
-        let layout_from_style_only = (!layout_dirty_nodes.is_empty()
-            || !post_layout_dirty.is_empty())
+        self.moves_without_layout = self.moves_without_layout.wrapping_add(u32::from(moves));
+        if has_new_highlight {
+            // Selected text inherits its colours from here, and no list of nodes names it.
+            // Stylo does not count the style of a highlight as a change of the element.
+            damage.insert(Damage::PAINT);
+            self.dom.mark_damage(Damage::PAINT);
+            paints_outside_boxes = true;
+        }
+        for root in svgs.repainted {
+            changed_nodes.push(root);
+            paint_nodes.push(root);
+            paints_outside_boxes |= !clips_to_box(&self.dom, root);
+        }
+        if paints_outside_boxes {
+            // The rects of the listed nodes do not cover such paint. The root is never in the
+            // paint list, which makes that list incomplete and the whole page damage.
+            changed_nodes.push(self.dom.root());
+        }
+        let mut explained = compared;
+        explained.extend(style_dirty);
+        let (_, post_layout_dirty) = collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS);
+        let mut marked = layout_dirty_nodes.iter().chain(&post_layout_dirty);
+        // A layout mark on something that has no style is not about one: a text has other content,
+        // or the document other style sheets.
+        has_untracked_mutation |= self.dom.has_unstyled_change()
+            || marked.clone().any(|&id| self.dom.element(id).is_none());
+        // Some effects, such as a transform, move what scripts measure without any new box. They
+        // have to count as a layout, or whoever polls the layout epoch misses them.
+        let layout_from_style_only = marked.clone().next().is_some()
             && !has_untracked_mutation
-            && layout_dirty_nodes
-                .iter()
-                .all(|id| style_dirty_set.contains(id))
-            && post_layout_dirty
-                .iter()
-                .all(|id| style_dirty_set.contains(id))
+            && !effects_need_layout
+            && marked.all(|id| explained.contains(id))
             && !damage.contains(Damage::COUNTERS)
             && !damage.contains(Damage::SLOTS)
             && !layout_style_changed
             && !replaced_dirty
             && !had_font_invalidation;
         let mut refined = damage;
-        if layout_from_style_only {
+        // Marks alone are no damage. The tick of an animation leaves none, even when it marks a box
+        // that gets or loses a stacking context.
+        if layout_from_style_only && !damage.is_empty() {
             refined
                 .remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
             refined.insert(Damage::PAINT);
         }
-        // A control's checked state paints without a style change, so name the marked nodes.
-        if refined == Damage::PAINT && paint_nodes.is_empty() && ink_nodes.is_empty() {
-            paint_nodes = layout_dirty_nodes
-                .iter()
-                .copied()
-                .filter(|&id| self.dom.element(id).is_some())
-                .collect();
-            changed_nodes = paint_nodes.clone();
+        if refined == Damage::PAINT {
+            // A control's checked state paints without a style change, whatever else changes. With
+            // no change to name, any marked node may be the one that looks different.
+            let is_named = !changed_nodes.is_empty();
+            let marked = layout_dirty_nodes.iter().copied().filter(|&id| {
+                is_form_control(&self.dom, id) || (!is_named && self.dom.element(id).is_some())
+            });
+            let marked: Vec<NodeId> = marked.collect();
+            changed_nodes.extend(&marked);
+            paint_nodes.extend(marked);
+        }
+        if refined | Damage::PAINT == Damage::PAINT {
+            self.note_moved_ink(&ink_nodes, &restyled);
         }
         if replaced_dirty {
             self.layout.release_scratch();
@@ -866,42 +1137,112 @@ impl WaveDoc {
         self.pending_summary_damage.insert(refined);
         if refined != damage {
             let _ = self.dom.take_damage();
-            self.dom.mark_damage(refined);
+            self.dom.restore_damage(refined);
         }
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
         self.last_resolve_layout_changed = layout_changed;
-        if !refined.is_empty() || !previous_had_damage {
-            self.last_resolve_changed_nodes.extend(changed_nodes);
-            self.last_resolve_paint_nodes.extend(paint_nodes);
-            self.last_resolve_ink_nodes.extend(ink_nodes);
-        }
+        self.restyled.is_resolved = true;
+        self.restyled.needs_layout |= layout_changed
+            || construct
+            || layout_style_changed
+            || effects_need_layout
+            || has_untracked_mutation
+            || replaced_dirty
+            || had_font_invalidation
+            || layout_dirty_nodes
+                .iter()
+                .chain(&post_layout_dirty)
+                .any(|&id| is_form_control(&self.dom, id));
+        self.last_resolve_changed_nodes.extend(changed_nodes);
+        self.last_resolve_paint_nodes.extend(paint_nodes);
+        self.last_resolve_ink_nodes.extend(ink_nodes);
         layout_changed || construct
     }
 
     /// Run a style-only resolve pass and start demanded font faces.
     pub fn resolve_style_only(&mut self, now: f64) -> bool {
+        self.flush_style(now, SvgUpdate::Draw)
+    }
+
+    /// Like `resolve_style_only`, for readers that can do without the pictures or the sizes of
+    /// the inline SVGs that changed.
+    pub(crate) fn flush_style(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.handle_messages();
-        if self.has_pending_critical_resources() {
-            return false;
-        }
-        if self.dom.node_count() <= 1 {
+        if self.has_pending_critical_resources() || self.dom.node_count() <= 1 {
+            // The layout can go on without new styles, and takes the marks of the changed texts.
+            // So nothing tells the next flush about them.
+            self.font_needs = None;
             return false;
         }
         self.dom.flush_slot_assignments();
-        self.resolve_style(now);
-        self.flush_needed_font_faces();
+        self.resolve_style_and_svgs(now, update);
+        self.start_needed_font_faces();
         true
     }
 
-    /// Run incremental layout without resolving styles again.
+    /// Run incremental layout without resolving styles again, or only finish the restyles since
+    /// the last layout if none of them can change it.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
+        let restyled = std::mem::take(&mut self.restyled);
+        if restyled.is_resolved
+            && !restyled.needs_layout
+            && self
+                .layout
+                .restyle(&mut self.dom, &self.text, &restyled.faded)
+        {
+            self.lay_out_fields();
+            self.reveal_caret();
+            return;
+        }
+        for node in restyled.faded {
+            self.dom.mark_layout_dirty(node);
+        }
+        #[cfg(test)]
+        LAYOUT_PASSES.set(LAYOUT_PASSES.get() + 1);
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
         self.note_generated_text();
         self.replaced_layout_dirty = false;
-        self.refresh_scroll_watch();
+        self.seen_scroll = self.layout.scroll().clone();
+        self.lay_out_fields();
+        self.reveal_caret();
+    }
+
+    /// Lay out what the user or a script put into text fields. Their boxes stay, so a letter costs
+    /// no layout of the page, and only the fields are drawn again.
+    fn lay_out_fields(&mut self) {
+        let (dom, text) = (&mut self.dom, &mut self.text);
+        let changed = self.layout.lay_out_changed_fields(dom, text);
+        if !changed.is_empty() {
+            self.repaint_fields(changed);
+        }
+    }
+
+    fn reveal_caret(&mut self) {
+        let focused = self.dom.get_focussed_node_id();
+        let field = self.field_to_reveal.take();
+        let Some(field) = field.filter(|_| field == focused) else {
+            return;
+        };
+        if self.layout.reveal_caret(&self.dom, &mut self.text, field) {
+            self.repaint_scrolled_field(field);
+        }
+    }
+
+    /// Paint a text field again that scrolled to or from its caret. As the damage of a scroll it
+    /// would hide the nodes that a new focus restyles in the same frame.
+    pub(crate) fn repaint_scrolled_field(&mut self, field: NodeId) {
+        self.seen_scroll = self.layout.scroll().clone();
+        self.repaint_fields(vec![field]);
+    }
+
+    fn repaint_fields(&mut self, fields: Vec<NodeId>) {
+        self.last_resolve_changed_nodes.extend(fields.clone());
+        self.last_resolve_paint_nodes.extend(fields);
+        self.pending_summary_damage.insert(Damage::PAINT);
+        self.dom.mark_damage(Damage::PAINT);
     }
 
     /// Resolve styles and run incremental layout.
@@ -933,12 +1274,8 @@ impl WaveDoc {
                 }
             }
             let changed = self.dom.set_container_sizes(&entries);
-            if changed.is_empty() {
+            if !self.dom.restyle_for_container_sizes(&changed) {
                 break;
-            }
-            for node in changed {
-                self.dom
-                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
             }
             let _ = self.resolve_style(now);
             self.layout_only();
@@ -948,6 +1285,7 @@ impl WaveDoc {
     /// Resolve styles and force a full layout pass without cached subtrees.
     pub fn resolve_layout_full(&mut self, now: f64) {
         let _ = self.resolve_style(now);
+        self.restyled.needs_layout = true;
         self.dom.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
         self.layout.release_scratch();
         self.layout_only();
@@ -1045,20 +1383,6 @@ impl WaveDoc {
         self.iframe_images.remove(&node);
     }
 
-    /// Store an inline SVG snapshot keyed by its DOM node.
-    pub fn set_svg_snapshot(&mut self, node: NodeId, tree: Arc<usvg::Tree>) {
-        self.svg_snapshots.insert(node, tree);
-    }
-
-    /// Synthetic id stamped on `node` inside the inline SVG rooted at `host`.
-    pub fn svg_synthetic_id(&self, host: NodeId, node: NodeId) -> String {
-        let prefix = self
-            .svg_id_prefixes
-            .get(&host)
-            .map_or(crate::svg_snapshot::SYNTHETIC_ID_PREFIX, String::as_str);
-        crate::svg_snapshot::synthetic_id(prefix, node)
-    }
-
     /// Request a stylesheet for a link node (or `None` for an `@import`).
     pub fn request_stylesheet(&mut self, node_id: Option<NodeId>, url: &str) {
         if self.net_provider.is_none() {
@@ -1074,7 +1398,7 @@ impl WaveDoc {
             {
                 return;
             }
-            let critical = self.link_media_matches(node);
+            let critical = self.is_critical_link(node);
             self.dom.set_linked_stylesheet_url(node, &resolved);
             self.pending_link_stylesheets
                 .insert(node, (resolved.clone(), critical));
@@ -1109,7 +1433,7 @@ impl WaveDoc {
             self.pending_background_images.insert(resolved);
             return;
         }
-        if self.image_cache_urls.contains(&resolved)
+        if self.image_cache.contains_key(&*resolved)
             || self.pending_background_images.contains(&resolved)
         {
             return;
@@ -1132,11 +1456,9 @@ impl WaveDoc {
         let Some(resolved) = self.resolve_url(trimmed) else {
             return;
         };
-        self.svg_image_refs
-            .entry(resolved.clone())
-            .or_default()
-            .push((root, raw.to_string()));
-        if self.svg_image_cached_hrefs.contains(raw) {
+        let image = self.svg_images.entry(resolved.clone()).or_default();
+        image.refs.push((root, raw.to_string()));
+        if image.bytes.is_some() {
             return;
         }
         if self.pending_svg_images.contains(&resolved)
@@ -1150,15 +1472,29 @@ impl WaveDoc {
     }
 
     fn refresh_svg_image_refs(&mut self, svg_root: NodeId) {
-        if !self.dom.is_in_document(svg_root)
-            || !crate::svg_snapshot::is_inline_svg_root(&self.dom, svg_root)
-        {
-            return;
+        for image in self.svg_images.values_mut() {
+            image.refs.retain(|(root, _)| *root != svg_root);
         }
-        self.svg_image_refs.retain(|_, refs| {
-            refs.retain(|(root, _)| *root != svg_root);
-            !refs.is_empty()
-        });
+        self.request_svg_images(svg_root);
+    }
+
+    /// The images that arrived for the inline SVG at `svg_root`.
+    /// Its picture shares their bytes.
+    fn images_in_svg(&self, svg_root: NodeId) -> SvgImages {
+        let mut images = SvgImages::default();
+        for image in self.svg_images.values() {
+            let Some(bytes) = &image.bytes else {
+                continue;
+            };
+            let refs = image.refs.iter().filter(|(root, _)| *root == svg_root);
+            images.extend(refs.map(|(_, href)| (href.clone(), bytes.clone())));
+        }
+        images
+    }
+
+    /// Request the images in an inline SVG. The page asks for them as soon as it has the SVG, which
+    /// is long before anything draws it.
+    fn request_svg_images(&mut self, svg_root: NodeId) {
         let mut hrefs = Vec::new();
         let mut stack = vec![svg_root];
         while let Some(id) = stack.pop() {
@@ -1204,7 +1540,7 @@ impl WaveDoc {
             self.clear_image_for_node(node);
             return;
         };
-        let same_url = self.image_node_urls.get(&node) == Some(&resolved)
+        let same_url = self.image_node_urls.get(&node).map(|url| &**url) == Some(&*resolved)
             && self.image_density(node) == density;
         let already_loaded = self.images.contains_key(&node);
         let already_pending = self
@@ -1220,21 +1556,22 @@ impl WaveDoc {
         } else {
             self.image_densities.insert(node, density);
         }
-        if let Some(cached) = self.image_cache.get(&resolved).cloned() {
-            self.image_node_urls.insert(node, resolved.clone());
-            self.apply_image_to_node(&resolved, node, cached, 0);
+        if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
+            let (url, cached) = (url.clone(), cached.clone());
+            self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
         let pending_exists = self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
             || self.pending_svg_images.contains(&resolved);
-        self.image_node_urls.insert(node, resolved.clone());
+        let url: Arc<str> = resolved.as_str().into();
+        self.image_node_urls.insert(node, url.clone());
         self.images.remove(&node);
         self.pending_images
             .entry(resolved.clone())
             .or_default()
-            .push(node);
-        self.set_image_placeholder(node, &resolved);
+            .insert(node);
+        self.set_image_placeholder(node, url);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
         }
@@ -1267,10 +1604,16 @@ impl WaveDoc {
     }
 
     fn remove_pending_image_node(&mut self, node: NodeId) {
-        self.pending_images.retain(|_, waiting| {
-            waiting.retain(|&id| id != node);
-            !waiting.is_empty()
-        });
+        let Some(url) = self.image_node_urls.get(&node) else {
+            return;
+        };
+        let Some(waiting) = self.pending_images.get_mut(&**url) else {
+            return;
+        };
+        waiting.remove(&node);
+        if waiting.is_empty() {
+            self.pending_images.remove(&**url);
+        }
     }
 
     fn image_density(&self, node: NodeId) -> f32 {
@@ -1341,7 +1684,7 @@ impl WaveDoc {
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
                 || self
                     .resolve_url(url)
-                    .is_some_and(|url| self.image_cache.contains_key(&url))
+                    .is_some_and(|url| self.image_cache.contains_key(&*url))
         };
         let (url, density) = candidates[picked + 1..]
             .iter()
@@ -1465,30 +1808,48 @@ impl WaveDoc {
     ) {
         #[cfg(test)]
         FONT_DEMANDS.set(FONT_DEMANDS.get() + 1);
+        let keys = self.wanted_faces(families, style, weight, text, load_all);
+        self.fetch_pending_keys(&keys);
+    }
+
+    /// The faces on hold that `text` in these families starts. The families after the first one
+    /// that covers the text, or has a face left on hold, only count with `load_all`.
+    fn wanted_faces(
+        &self,
+        families: &[String],
+        style: FontStyle,
+        weight: u16,
+        text: &str,
+        load_all: bool,
+    ) -> Vec<FaceKey> {
+        let mut wanted = Vec::new();
         let mut first = true;
         for family in families {
             let family_lc = family.to_ascii_lowercase();
-            let outcome = self.demand_font_family(family, &family_lc, style, weight, text, first);
+            let (outcome, keys) =
+                self.wanted_faces_of(family, &family_lc, style, weight, text, first);
+            wanted.extend(keys);
             if outcome != FamilyDemandOutcome::Absent && !load_all {
                 break;
             }
             first = false;
         }
+        wanted
     }
 
-    fn demand_font_family(
-        &mut self,
+    fn wanted_faces_of(
+        &self,
         family: &str,
         family_lc: &str,
         style: FontStyle,
         weight: u16,
         text: &str,
         allow_empty: bool,
-    ) -> FamilyDemandOutcome {
+    ) -> (FamilyDemandOutcome, Vec<FaceKey>) {
         let italic = matches!(style, FontStyle::Italic | FontStyle::Oblique(_));
         let family_declared = self.declared_styles(family_lc);
+        let mut keys = Vec::new();
         if !family_declared.is_empty() {
-            let mut keys = Vec::new();
             let mut pending_selected = false;
             for face in &self.pending_font_faces {
                 if face.family_lc != family_lc {
@@ -1514,23 +1875,16 @@ impl WaveDoc {
                     keys.push(face.key());
                 }
             }
-            self.fetch_pending_keys(&keys);
             if pending_selected {
-                return FamilyDemandOutcome::Pending;
+                return (FamilyDemandOutcome::Pending, keys);
             }
-            if self.family_registered(family)
-                && self.registered_family_covers(family, weight, style, text)
-            {
-                return FamilyDemandOutcome::Covered;
-            }
-            return FamilyDemandOutcome::Absent;
         }
         if self.family_registered(family)
             && self.registered_family_covers(family, weight, style, text)
         {
-            return FamilyDemandOutcome::Covered;
+            return (FamilyDemandOutcome::Covered, keys);
         }
-        FamilyDemandOutcome::Absent
+        (FamilyDemandOutcome::Absent, keys)
     }
 
     fn declared_styles(&self, family_lc: &str) -> Vec<(bool, (u16, u16))> {
@@ -1557,6 +1911,7 @@ impl WaveDoc {
         for face in ready {
             self.start_pending_font_face_fetch(face);
         }
+        self.recheck_font_needs();
     }
 
     fn family_registered(&self, family: &str) -> bool {
@@ -1606,25 +1961,19 @@ impl WaveDoc {
         self.pending_font_invalidation
     }
 
-    /// Mark font-relative styles and SVG snapshots dirty after font changes.
+    /// Lay the page out again with other fonts. A style only depends on them through lengths such
+    /// as `ch`, for which the next flush restyles the page if any style ever used one.
     pub fn fonts_upgraded(&mut self) {
         self.pending_font_invalidation = true;
+        self.recheck_font_needs();
+        self.svg_measurements.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
-        let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
-        for node in nodes {
-            if self.dom.element(node).is_some() {
-                self.dom
-                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
-            } else {
-                self.dom.mark_node_dirty(node, false, true);
-            }
-        }
+        self.dom.mark_preserve_damage();
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        let svg_nodes: Vec<NodeId> = self.svg_snapshots.keys().copied().collect();
-        self.refresh_svg_snapshots(svg_nodes, true);
+        self.svgs.outdate_text();
     }
 
     /// Count of non-Latin text writes observed so far.
@@ -1687,73 +2036,238 @@ impl WaveDoc {
         false
     }
 
-    /// Serialize and re-parse an inline `<svg>` snapshot.
-    pub fn refresh_svg_snapshot(&mut self, node: NodeId) {
-        self.refresh_svg_snapshots(vec![node], true);
+    /// Note that `node` changes, comes or goes. In an inline SVG this outdates the snapshot, which
+    /// the next flush renews, and some of what was measured.
+    pub(crate) fn note_svg_change(&mut self, node: NodeId) {
+        let Some(root) = inline_svg_root(&self.dom, node) else {
+            return;
+        };
+        self.svg_measurements.forget(&self.dom, root, node);
+        let parent = self.dom.links(node).and_then(|links| links.parent);
+        self.svg_changes.extend(parent.into_iter().chain([node]));
     }
 
-    /// Choosing the id prefix reads the whole document and refreshing a snapshot adds no ids to
-    /// it, so a page full of icons chooses one prefix for all of them on each resolve.
-    fn refresh_svg_snapshots(&mut self, nodes: Vec<NodeId>, force: bool) -> bool {
-        if nodes.is_empty() {
-            return false;
-        }
-        let prefix = crate::svg_snapshot::choose_id_prefix(&self.dom);
-        let mut changed = false;
+    /// Choosing another id prefix reads the whole document and refreshing a snapshot adds no ids
+    /// to it, so all SVGs that cannot take the usual prefix share one choice.
+    fn refresh_svg_snapshots(&mut self, nodes: Vec<NodeId>, force: bool) -> SvgChanges {
+        let mut document_prefix = None;
+        let mut changes = SvgChanges::default();
         for node in nodes {
-            changed |= self.refresh_svg_snapshot_inner(node, force, &prefix);
+            match self.refresh_svg_snapshot_inner(node, force, &mut document_prefix) {
+                SvgChange::None => {}
+                SvgChange::Paint => changes.repainted.push(node),
+                SvgChange::Layout => changes.needs_layout = true,
+            }
         }
-        changed
+        changes
     }
 
-    fn refresh_svg_snapshot_inner(&mut self, node: NodeId, force: bool, prefix: &str) -> bool {
-        let Some(element) = self.dom.element(node) else {
-            return false;
+    fn refresh_svg_snapshot_inner(
+        &mut self,
+        node: NodeId,
+        force: bool,
+        document_prefix: &mut Option<String>,
+    ) -> SvgChange {
+        if !self.is_svg_shown(node) {
+            self.svgs.leave(node);
+            return SvgChange::None;
+        }
+        let mut prefix = SYNTHETIC_ID_PREFIX;
+        let mut source = serialize_inline_svg(&self.dom, node, prefix);
+        if source.has_reserved_id {
+            prefix = document_prefix.get_or_insert_with(|| choose_id_prefix(&self.dom));
+            source = serialize_inline_svg(&self.dom, node, prefix);
+        }
+        let had_images = self.svgs.get(node).is_some_and(|svg| svg.has_images());
+        let images = match source.text.contains("<image") {
+            true => self.images_in_svg(node),
+            false => SvgImages::default(),
         };
-        if !element.ns.is_svg() || &*element.local_name != "svg" {
+        let Some(svg) = self.svgs.show(node, source, prefix, &images) else {
+            return SvgChange::None;
+        };
+        if had_images || svg.has_images() {
+            self.refresh_svg_image_refs(node);
+        }
+        let Some(size) = svg.size() else {
+            return SvgChange::None;
+        };
+        let is_resized = self.set_svg_size(node, size);
+        if !is_resized && !force {
+            self.dom.mark_damage(Damage::PAINT);
+            return SvgChange::Paint;
+        }
+        if is_resized && force {
+            // The box takes its size from here and from no style, so the next cascade finds no
+            // reason for a new one and would drop this damage.
+            self.dom.mark_preserve_damage();
+        }
+        self.mark_svg_box(node);
+        SvgChange::Layout
+    }
+
+    /// Whether the inline SVG at `root` can have a box. The sprite sheets of a page are hidden, and
+    /// an SVG that borrows from one reads its elements.
+    fn is_svg_shown(&self, root: NodeId) -> bool {
+        let element = self.dom.element(root);
+        let is_svg = element.is_some_and(|el| el.ns.is_svg() && &*el.local_name == "svg");
+        let style = self.dom.primary_styles(root);
+        is_svg && style.is_some_and(|style| !style.get_box().get_display().is_none())
+    }
+
+    /// Give the box of an inline SVG its natural size.
+    /// The result says whether that is another one than before.
+    fn set_svg_size(&mut self, root: NodeId, size: SvgSnapshot) -> bool {
+        let old = self.dom.element(root).and_then(|el| el.replaced());
+        if matches!(old, Some(ReplacedData::Svg(old)) if **old == size) {
             return false;
         }
-        let source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, prefix);
-        let hash = crate::paint::scene_record::fx_hash_u64(source.as_bytes());
-        if !force && self.svg_snapshot_hashes.get(&node).copied() == Some(hash) {
-            return false;
+        if let Some(slot) = self.dom.replaced_mut(root) {
+            *slot = Some(Box::new(ReplacedData::Svg(Box::new(size))));
         }
-        let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes(), None) else {
-            return false;
-        };
-        self.svg_id_prefixes.insert(node, prefix.to_string());
-        self.svg_snapshot_hashes.insert(node, hash);
-        let tree = parsed.tree;
-        self.svg_snapshots.insert(node, tree.clone());
-        let snapshot = SvgSnapshot {
-            tree: Some((*tree).clone()),
-            natural_width: parsed.natural_width,
-            natural_height: parsed.natural_height,
-            aspect_ratio: parsed.aspect_ratio,
-            source_hash: hash,
-        };
-        if let Some(slot) = self.dom.replaced_mut(node) {
-            *slot = Some(Box::new(ReplacedData::Svg(Box::new(snapshot))));
-        }
-        self.dom.mark_node_dirty(node, false, true);
-        self.dom
-            .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.refresh_svg_image_refs(node);
         true
     }
 
-    fn refresh_inline_svg_snapshots(&mut self) -> bool {
-        let roots: Vec<NodeId> = self
-            .dom
+    fn mark_svg_box(&mut self, root: NodeId) {
+        self.dom.mark_node_dirty(root, false, true);
+        self.dom
+            .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    /// Renew only the natural sizes of `roots`, and say whether one changed.
+    /// A size costs the same however large the SVG is.
+    fn resize_svgs(&mut self, roots: &[NodeId]) -> bool {
+        let mut is_resized = false;
+        for &root in roots {
+            if !self.is_svg_shown(root) {
+                continue;
+            }
+            let source = serialize_root(&self.dom, root);
+            let size = source.and_then(|source| natural_size(&source));
+            if size.is_some_and(|size| self.set_svg_size(root, size)) {
+                self.mark_svg_box(root);
+                is_resized = true;
+            }
+        }
+        is_resized
+    }
+
+    /// Whether a flush that did without them left pictures of inline SVGs outdated.
+    /// No node is dirty for these any more.
+    pub(crate) fn has_outdated_svgs(&self) -> bool {
+        self.svgs.has_outdated()
+    }
+
+    /// Renew the snapshots of the inline SVGs that changed since the last resolve. Lengths in
+    /// their attributes can follow the viewport, which makes a new one change any of them.
+    fn refresh_changed_svgs(
+        &mut self,
+        restyled: &[(NodeId, ElementStyles)],
+        mutated: &[NodeId],
+        style_dirty: &[NodeId],
+        update: SvgUpdate,
+    ) -> SvgChanges {
+        self.forget_restyled_svg_elements(restyled);
+        if update == SvgUpdate::None {
+            // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
+            // the next layout.
+            let restyled = restyled.iter().map(|&(node, _)| node);
+            let changed = restyled.chain(style_dirty.iter().copied());
+            let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
+            self.svg_changes.extend(changed.filter(in_svg));
+            return SvgChanges::default();
+        }
+        let noted = std::mem::take(&mut self.svg_changes).into_iter();
+        let noted = noted.filter(|&node| self.dom.is_in_document(node));
+        let mutated: Vec<NodeId> = mutated.iter().copied().chain(noted).collect();
+        let viewport = self.dom.viewport();
+        let viewport = (viewport.width, viewport.height);
+        let roots = if self.svg_viewport.replace(viewport) == Some(viewport) {
+            self.changed_svg_roots(restyled, &mutated, style_dirty)
+        } else {
+            self.all_svg_roots()
+        };
+        let needs_layout = update == SvgUpdate::Size && self.resize_svgs(&roots);
+        self.svgs.outdate(roots);
+        if update == SvgUpdate::Size {
+            return SvgChanges {
+                needs_layout,
+                ..SvgChanges::default()
+            };
+        }
+        let outdated = self.svgs.take_outdated();
+        let changes = self.refresh_svg_snapshots(outdated, false);
+        self.svg_images.retain(|_, image| !image.refs.is_empty());
+        changes
+    }
+
+    fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
+        if self.svg_measurements.is_empty() {
+            return;
+        }
+        for &(node, _) in restyled {
+            if let Some(root) = inline_svg_root(&self.dom, node) {
+                self.svg_measurements.forget_around(&self.dom, root, node);
+            }
+        }
+    }
+
+    /// Those of `restyled` that make an inline SVG look different. A new font can restyle all of
+    /// the page, mostly to equal styles, and pictures with text are made again without this.
+    fn redrawn_in_svgs(
+        &self,
+        restyled: &[(NodeId, ElementStyles)],
+    ) -> Vec<(NodeId, ElementStyles)> {
+        let is_redrawn = |(node, old): &&(NodeId, ElementStyles)| {
+            inline_svg_root(&self.dom, *node).is_some()
+                && element_styles(&self.dom, *node).is_none_or(|new| !draws_alike(old, &new))
+        };
+        restyled.iter().filter(is_redrawn).cloned().collect()
+    }
+
+    fn all_svg_roots(&self) -> Vec<NodeId> {
+        count_visits(self.dom.node_count());
+        self.dom
             .iter_nodes()
             .filter_map(|(id, links)| {
                 if links.kind != NodeKind::Element {
                     return None;
                 }
-                crate::svg_snapshot::is_inline_svg_root(&self.dom, id).then_some(id)
+                is_inline_svg_root(&self.dom, id).then_some(id)
             })
+            .collect()
+    }
+
+    /// The inline SVGs around everything that has another style, attribute, text or child list,
+    /// and those that borrow such content. What an SVG inherits restyles its own elements.
+    fn changed_svg_roots(
+        &self,
+        restyled: &[(NodeId, ElementStyles)],
+        mutated: &[NodeId],
+        style_dirty: &[NodeId],
+    ) -> Vec<NodeId> {
+        let restyled = restyled.iter().map(|&(node, _)| node);
+        let changed = restyled.chain(mutated.iter().copied());
+        let mut roots: FxHashSet<NodeId> = changed
+            .filter_map(|node| inline_svg_root(&self.dom, node))
             .collect();
-        self.refresh_svg_snapshots(roots, false)
+        if self.svgs.borrows() {
+            // The parent of a removed node only counts as style dirty.
+            // Nothing else tells that a borrowed shape is gone.
+            roots.extend(self.svgs_borrowing(mutated.iter().chain(style_dirty)));
+        }
+        roots.into_iter().collect()
+    }
+
+    fn svgs_borrowing<'a>(&self, changed: impl Iterator<Item = &'a NodeId>) -> Vec<NodeId> {
+        let mut around = FxHashSet::default();
+        for &node in changed {
+            let mut current = Some(node);
+            while let Some(id) = current.filter(|&id| around.insert(id)) {
+                current = self.dom.links(id).and_then(|links| links.parent);
+            }
+        }
+        self.svgs.borrowing(&self.dom, &around)
     }
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
@@ -1767,13 +2281,16 @@ impl WaveDoc {
             self.dom.add_linked_stylesheet(node, css, media.as_deref());
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
-            self.loaded_stylesheet_css.insert(node, css.to_string());
             self.loaded_stylesheet_media.insert(node, media);
         } else {
             self.dom.add_author_stylesheet(css);
         }
         self.queue_font_faces_from_document();
-        self.request_css_imports(url, css);
+        // An imported sheet applies on its own, whatever the state of the one that imports it.
+        // So one that is not in use must not bring any.
+        if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
+            self.request_css_imports(url, css);
+        }
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
@@ -1792,13 +2309,13 @@ impl WaveDoc {
         resource_key: u64,
         dims: Option<(u32, u32)>,
     ) {
-        let waiting = self.pending_images.remove(url).unwrap_or_default();
+        let waiting = in_id_order(self.pending_images.remove(url).into_iter().flatten());
         let background = self.pending_background_images.remove(url);
         self.pending_svg_images.remove(url);
-        let svg_refs = self.svg_image_refs.get(url).cloned().unwrap_or_default();
-        if !svg_refs.is_empty() {
+        let in_svg = self.svg_images.get(url);
+        if in_svg.is_some_and(|image| !image.refs.is_empty()) {
             if !bytes.is_empty() {
-                self.cache_svg_image_delivery(url, &svg_refs, bytes);
+                self.deliver_svg_image(url, bytes);
             }
             let svg_only = !background && waiting.is_empty() && node_id.is_none();
             if svg_only {
@@ -1815,33 +2332,57 @@ impl WaveDoc {
             self.mark_image_nodes_failed(url, &targets);
             return;
         };
-        self.image_cache_urls.insert(url.to_string());
-        self.image_cache.insert(url.to_string(), data.clone());
+        let url: Arc<str> = url.into();
+        let factor = match data {
+            CoreImageData::Svg { .. } => SVG_TREE_FACTOR,
+            CoreImageData::Raster { .. } => 1,
+        };
+        if self.image_cache.insert(url.clone(), data.clone()).is_some() {
+            self.image_costs.remove(&url);
+        }
+        let cost = IMAGE_ENTRY_BYTES + url.len() + bytes.len() * factor;
+        self.image_costs.add(url.clone(), cost);
         if background || node_id.is_none() {
             self.dom
                 .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
         for node in waiting {
-            self.apply_image_to_node(url, node, data.clone(), resource_key);
+            self.apply_image_to_node(&url, node, data.clone(), resource_key);
+        }
+        if self.image_costs.total > self.image_costs.sweep_at {
+            self.forget_unused_images();
         }
     }
 
-    fn cache_svg_image_delivery(&mut self, url: &str, refs: &[(NodeId, String)], bytes: &[u8]) {
-        crate::svg_snapshot::cache_svg_image_bytes(url, bytes);
-        self.svg_image_cached_hrefs.insert(url.to_string());
-        let mut roots = Vec::new();
-        for (root, raw) in refs {
-            crate::svg_snapshot::cache_svg_image_bytes(raw, bytes);
-            self.svg_image_cached_hrefs.insert(raw.clone());
-            if !roots.contains(root) {
-                roots.push(*root);
+    /// Forget images that no element and no style names. A page that makes a new `data:` URL for
+    /// each state would keep all of them otherwise.
+    fn forget_unused_images(&mut self) {
+        let mut in_styles = Vec::new();
+        for (id, _) in self.dom.iter_nodes() {
+            if let Some(styles) = element_styles(&self.dom, id) {
+                collect_css_image_urls(&styles, &mut in_styles);
             }
         }
-        for root in roots {
-            if self.dom.is_in_document(root) {
-                self.refresh_svg_snapshot(root);
-            }
+        let in_elements = self.image_node_urls.values().map(|url| &**url);
+        let used = in_elements.chain(in_styles.iter().map(String::as_str));
+        for url in self.image_costs.sweep(&used.collect()) {
+            self.image_cache.remove(&url);
         }
+    }
+
+    fn deliver_svg_image(&mut self, url: &str, bytes: &[u8]) {
+        let Some(image) = self.svg_images.get_mut(url) else {
+            return;
+        };
+        image.bytes = Some(Arc::new(bytes.to_vec()));
+        let mut roots: Vec<NodeId> = image.refs.iter().map(|&(root, _)| root).collect();
+        roots.sort_unstable_by_key(|root| root.raw());
+        roots.dedup();
+        roots.retain(|&root| self.dom.is_in_document(root));
+        for &root in &roots {
+            self.svgs.evict(root);
+        }
+        self.refresh_svg_snapshots(roots, true);
     }
 
     fn decode_image_data(
@@ -1947,6 +2488,7 @@ impl WaveDoc {
             let family_lc = family.to_ascii_lowercase();
             self.declared_font_faces
                 .retain(|face| face.family_lc != family_lc);
+            self.recheck_font_needs();
             if self.family_registered(family) {
                 self.pending_font_invalidation = true;
             }
@@ -1991,7 +2533,7 @@ impl WaveDoc {
                     self.pending_critical_resources =
                         self.pending_critical_resources.saturating_sub(1);
                 }
-                let css = String::from_utf8_lossy(&delivery.bytes).into_owned();
+                let css = String::from_utf8_lossy(&delivery.bytes);
                 self.deliver_stylesheet(delivery.node_id, &delivery.url, &css);
             }
             "Image" => {
@@ -2093,7 +2635,9 @@ impl WaveDoc {
     /// Scan initial link, image, and inline SVG nodes and queue their resources.
     pub fn scan_initial_resources(&mut self) {
         self.dom.refresh_base_url();
-        let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
+        let nodes = self.dom.iter_nodes().map(|(id, _)| id);
+        let nodes: Vec<NodeId> = nodes.filter(|&id| may_load(&self.dom, id)).collect();
+        count_visits(nodes.len());
         for node in nodes {
             if !self.dom.is_in_document(node) {
                 continue;
@@ -2107,9 +2651,9 @@ impl WaveDoc {
                 self.scan_img_node(node);
             } else if element.ns.is_svg()
                 && &*element.local_name == "svg"
-                && crate::svg_snapshot::is_inline_svg_root(&self.dom, node)
+                && is_inline_svg_root(&self.dom, node)
             {
-                self.refresh_svg_snapshot(node);
+                self.request_svg_images(node);
             }
         }
         self.queue_font_faces_from_document();
@@ -2133,6 +2677,12 @@ impl WaveDoc {
             rel.split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("stylesheet"))
         })
+    }
+
+    /// Whether the page waits for the sheet of a link before it shows anything. It does not wait
+    /// for a sheet that it does not use.
+    fn is_critical_link(&mut self, node: NodeId) -> bool {
+        self.link_media_matches(node) && !self.dom.starts_disabled(node)
     }
 
     fn link_media_matches(&self, node: NodeId) -> bool {
@@ -2167,7 +2717,6 @@ impl WaveDoc {
 
     fn clear_loaded_link(&mut self, node: NodeId) {
         self.loaded_stylesheets.remove(&node);
-        self.loaded_stylesheet_css.remove(&node);
         self.loaded_stylesheet_media.remove(&node);
         self.dom.remove_stylesheet_for_node(node);
     }
@@ -2182,6 +2731,7 @@ impl WaveDoc {
 
     /// Remove resource state for a subtree leaving the document tree.
     pub fn on_subtree_detached(&mut self, root: NodeId) {
+        self.note_svg_change(root);
         let mut stack = vec![root];
         let mut detached = FxHashSet::default();
         while let Some(id) = stack.pop() {
@@ -2191,28 +2741,31 @@ impl WaveDoc {
             self.clear_loaded_link(id);
             detached.insert(id);
         }
+        let mut holds_svg = false;
         for &id in &detached {
+            holds_svg |= self.dom.element(id).is_some_and(|el| el.ns.is_svg());
+            self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
             self.image_densities.remove(&id);
             self.canvas_images.remove(&id);
+            self.filter_reaches.remove(&id);
             self.iframe_images.remove(&id);
-            self.svg_snapshots.remove(&id);
-            self.svg_snapshot_hashes.remove(&id);
-            self.svg_id_prefixes.remove(&id);
+            self.svgs.leave(id);
+            self.svg_measurements.drop_svg(id);
         }
-        self.pending_images.retain(|_, waiting| {
-            waiting.retain(|id| !detached.contains(id));
-            !waiting.is_empty()
-        });
-        self.svg_image_refs.retain(|_, refs| {
-            refs.retain(|(root, _)| !detached.contains(root));
-            !refs.is_empty()
-        });
+        if holds_svg {
+            // The next flush drops the images without any. An SVG that moves is gone only until
+            // then, and must not load them again.
+            for image in self.svg_images.values_mut() {
+                image.refs.retain(|(root, _)| !detached.contains(root));
+            }
+        }
     }
 
     /// Scan link, image, SVG, and text nodes in a subtree that just entered the document.
     pub fn scan_inserted_subtree(&mut self, root: NodeId) {
+        self.note_svg_change(root);
         if !self.dom.is_in_document(root) {
             return;
         }
@@ -2249,11 +2802,9 @@ impl WaveDoc {
                     self.reload_picture_for_source(id);
                 } else if html && &*name == "style" {
                     saw_style = true;
-                } else if svg
-                    && &*name == "svg"
-                    && crate::svg_snapshot::is_inline_svg_root(&self.dom, id)
-                {
-                    self.refresh_svg_snapshot(id);
+                } else if svg && &*name == "svg" && is_inline_svg_root(&self.dom, id) {
+                    self.svg_changes.insert(id);
+                    self.request_svg_images(id);
                 }
             }
             stack.extend(children.into_iter().map(|child| (child, in_svg)));
@@ -2340,13 +2891,14 @@ impl WaveDoc {
             .attr(node, &local_name!("media"))
             .map(str::to_string);
         if self.loaded_stylesheets.contains_key(&node) {
-            if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str()) {
-                self.refresh_loaded_link_media(node, media);
+            if self.dom.linked_stylesheet_url(node) == Some(resolved.as_str())
+                && self.refresh_loaded_link_media(node, media)
+            {
                 return;
             }
             self.clear_loaded_link(node);
         }
-        let critical = self.link_media_matches(node);
+        let critical = self.is_critical_link(node);
         if let Some((pending_url, pending_critical)) = self.pending_link_stylesheets.get_mut(&node)
         {
             if pending_url.as_str() == resolved.as_str() {
@@ -2366,54 +2918,44 @@ impl WaveDoc {
         self.request_stylesheet(Some(node), &href);
     }
 
-    fn refresh_loaded_link_media(&mut self, node: NodeId, media: Option<String>) {
+    /// Returns whether the link's sheet has `media` now. The text of a loaded sheet is not kept,
+    /// so when the cascade no longer has the sheet the caller must request it again.
+    fn refresh_loaded_link_media(&mut self, node: NodeId, media: Option<String>) -> bool {
         if self.loaded_stylesheet_media.get(&node) == Some(&media) {
-            return;
+            return true;
         }
-        let Some(css) = self.loaded_stylesheet_css.get(&node).cloned() else {
-            return;
-        };
-        self.dom.add_linked_stylesheet(node, &css, media.as_deref());
-        let index = self.dom.author_stylesheets().count().saturating_sub(1);
-        self.loaded_stylesheets.insert(node, index);
+        if !self.dom.set_linked_stylesheet_media(node, media.as_deref()) {
+            return false;
+        }
         self.loaded_stylesheet_media.insert(node, media);
+        true
     }
 
-    /// Request the images that styles name. Returns whether a list marker gained its image: that
-    /// changes boxes, so it has to happen here, between the cascade and layout.
-    fn discover_css_images(&mut self) -> bool {
+    /// Request the images that new styles name. Returns whether a list marker gained its image:
+    /// that changes boxes, so it has to happen here, between the cascade and layout.
+    fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
         let mut urls = Vec::new();
-        let mut marker_urls: Vec<String> = Vec::new();
-        for (id, links) in self.dom.iter_nodes() {
-            if links.kind != NodeKind::Element {
-                continue;
-            }
-            if let Some(styles) = self.dom.primary_styles(id) {
-                collect_background_urls(&styles, &mut urls);
-                if let Some(url) = marker_image_url(&styles) {
-                    if marker_urls.last().is_none_or(|last| last != url) {
-                        marker_urls.push(url.to_string());
-                    }
-                }
-            }
-            let Some(el) = self.dom.element(id) else {
+        for &(id, _) in restyled {
+            let Some(styles) = element_styles(&self.dom, id) else {
                 continue;
             };
-            let data = el.stylo_data.borrow();
-            for pseudo in BOX_PSEUDOS {
-                if let Some(styles) = data.styles.pseudos.get(&pseudo) {
-                    collect_background_urls(styles, &mut urls);
-                }
+            collect_css_image_urls(&styles, &mut urls);
+            let marker = styles
+                .get_primary()
+                .and_then(|primary| marker_image_url(primary));
+            if let Some(url) = marker.filter(|&url| !self.marker_image_urls.contains(url)) {
+                self.marker_image_urls.insert(url.to_string());
             }
         }
         for url in urls {
             self.request_image_url(&url);
         }
+        // An image can arrive long after the style that names it, and restyles nothing then.
+        // Pages have few marker images, so asking for each of them costs less than a mark.
         let mut markers_changed = false;
-        for url in marker_urls {
-            self.request_image_url(&url);
-            if let Some(image) = self.image_cache.get(&url) {
-                markers_changed |= self.dom.set_marker_image_size(&url, image.natural_size());
+        for url in &self.marker_image_urls {
+            if let Some(image) = self.image_cache.get(url.as_str()) {
+                markers_changed |= self.dom.set_marker_image_size(url, image.natural_size());
             }
         }
         markers_changed
@@ -2488,21 +3030,26 @@ impl WaveDoc {
             }
         }
         drop(guard);
+        let mut has_new = false;
         for face in faces {
             let key = face.key();
             if self.seen_font_faces.insert(key.clone()) {
                 self.pending_font_faces.push(face.clone());
                 self.declared_font_faces.push(face);
+                has_new = true;
                 continue;
             }
-            merge_face_ranges(&mut self.pending_font_faces, &key, &face.unicode_ranges);
+            has_new |= merge_face_ranges(&mut self.pending_font_faces, &key, &face.unicode_ranges);
             merge_face_ranges(&mut self.declared_font_faces, &key, &face.unicode_ranges);
+        }
+        if has_new {
+            self.recheck_font_needs();
         }
     }
 
-    fn set_image_placeholder(&mut self, node: NodeId, url: &str) {
+    fn set_image_placeholder(&mut self, node: NodeId, url: Arc<str>) {
         let state = ImageResourceState {
-            src: url.to_string(),
+            src: url,
             natural_width: 0.0,
             natural_height: 0.0,
             loaded: false,
@@ -2519,11 +3066,12 @@ impl WaveDoc {
 
     fn apply_image_to_node(
         &mut self,
-        url: &str,
+        url: &Arc<str>,
         node: NodeId,
         data: CoreImageData,
         resource_key: u64,
     ) {
+        self.image_node_urls.insert(node, url.clone());
         let density = self.image_density(node);
         let (natural_w, natural_h) = match &data {
             CoreImageData::Raster { width, height, .. } => (*width as f32, *height as f32),
@@ -2533,17 +3081,14 @@ impl WaveDoc {
         };
         let svg_snapshot = match &data {
             CoreImageData::Svg {
-                hash,
                 natural_width,
                 natural_height,
                 aspect_ratio,
                 ..
             } => Some(SvgSnapshot {
-                tree: None,
                 natural_width: natural_width.map(|width| width / density),
                 natural_height: natural_height.map(|height| height / density),
                 aspect_ratio: *aspect_ratio,
-                source_hash: *hash,
             }),
             CoreImageData::Raster { .. } => None,
         };
@@ -2554,7 +3099,7 @@ impl WaveDoc {
             }
         } else {
             let state = ImageResourceState {
-                src: url.to_string(),
+                src: url.clone(),
                 natural_width: natural_w / density,
                 natural_height: natural_h / density,
                 loaded: true,
@@ -2573,7 +3118,7 @@ impl WaveDoc {
     }
 
     fn fail_image_delivery(&mut self, url: &str, node_id: Option<NodeId>) {
-        let mut targets = self.pending_images.remove(url).unwrap_or_default();
+        let mut targets = in_id_order(self.pending_images.remove(url).into_iter().flatten());
         self.pending_background_images.remove(url);
         self.pending_svg_images.remove(url);
         if let Some(node) = node_id {
@@ -2586,9 +3131,10 @@ impl WaveDoc {
 
     fn mark_image_nodes_failed(&mut self, url: &str, targets: &[NodeId]) {
         for &node in targets {
-            if self.image_node_urls.get(&node).map(String::as_str) != Some(url) {
+            let known = self.image_node_urls.get(&node);
+            let Some(known) = known.filter(|known| ***known == *url).cloned() else {
                 continue;
-            }
+            };
             let is_img = self
                 .dom
                 .element(node)
@@ -2597,7 +3143,7 @@ impl WaveDoc {
                 continue;
             }
             let state = ImageResourceState {
-                src: url.to_string(),
+                src: known,
                 natural_width: 0.0,
                 natural_height: 0.0,
                 loaded: false,
@@ -2623,6 +3169,7 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
+        self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
         let root_scroll = self
             .layout
@@ -2641,11 +3188,7 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::new_at_origin(
-                scene,
-                self,
-                [f64::from(clip.x), f64::from(clip.y)],
-            );
+            let mut sink = WaveRecordingSink::for_frame(scene, self, clip);
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),
@@ -2670,11 +3213,52 @@ enum FamilyDemandOutcome {
 /// stop at the first that a pending or registered face provides.
 type FontDemand = (Vec<String>, FontStyle, u16, bool);
 
+/// Family, address, weights and style of a declared face, which `PendingFontFace::key` returns.
+/// Faces that only differ in their characters share one.
+type FaceKey = (String, String, u16, u16, u8);
+
+// A layout costs as much for one restyled element as for the whole page, so tests count the
+// passes to show which changes do without.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BOX_STYLE_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+// A flush looks at nodes in several steps, and any that looks at all of them makes one new color
+// cost as much as the page is long.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FLUSH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn count_visits(nodes: usize) {
+    #[cfg(test)]
+    FLUSH_VISITS.set(FLUSH_VISITS.get() + nodes);
+    let _ = nodes;
+}
+
 // Every demand reads its whole text, so tests count them to bound the work that a long page
 // makes of one font.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The images that the styles of an element and its pseudo-elements name.
+/// The page loads these, and keeps them for as long as a style names them.
+fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
+    if let Some(primary) = styles.get_primary() {
+        collect_background_urls(primary, urls);
+        urls.extend(marker_image_url(primary).map(str::to_string));
+    }
+    for pseudo in BOX_PSEUDOS {
+        if let Some(styles) = styles.pseudos.get(&pseudo) {
+            collect_background_urls(styles, urls);
+        }
+    }
 }
 
 fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
@@ -2747,24 +3331,28 @@ fn pseudo_content_text(style: &BoxStyle) -> String {
     text
 }
 
+/// Add the characters of a rule for a face that another rule declared. This returns whether the
+/// face has more of them than before.
 fn merge_face_ranges(
     faces: &mut [PendingFontFace],
     key: &(String, String, u16, u16, u8),
     ranges: &Option<Vec<(u32, u32)>>,
-) {
+) -> bool {
     let Some(face) = faces.iter_mut().find(|face| &face.key() == key) else {
-        return;
+        return false;
     };
     match (&mut face.unicode_ranges, ranges) {
         (Some(current), Some(added)) => {
+            let known = current.len();
             for &range in added {
                 if !current.contains(&range) {
                     current.push(range);
                 }
             }
+            current.len() > known
         }
-        (slot, None) => *slot = None,
-        (None, _) => {}
+        (slot, None) => slot.take().is_some(),
+        (None, _) => false,
     }
 }
 
@@ -3451,16 +4039,23 @@ const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY
     | wave_dom::NODE_STYLE_SUBTREE_DIRTY;
 const LAYOUT_DIRTY_BITS: u8 = wave_dom::NODE_LAYOUT_DIRTY | wave_dom::NODE_LAYOUT_DESCENDANT_DIRTY;
 
-fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
+/// The nodes of a set, lowest id first. The order in a hash set depends on what it held before,
+/// and nothing that a page can see should.
+fn in_id_order(nodes: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut nodes: Vec<NodeId> = nodes.collect();
+    nodes.sort_unstable_by_key(|node| node.raw());
+    nodes
+}
+
+/// The nodes whose style is dirty and those whose layout is, as far as `bits` asks for them. One
+/// walk finds both, because it reads all siblings of each marked node.
+fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
     let root = dom.root();
-    let Some(root_links) = dom.links(root) else {
-        return Vec::new();
-    };
-    if root_links.flags & bits == 0 {
-        return Vec::new();
+    let (mut style, mut layout) = (Vec::new(), Vec::new());
+    if dom.links(root).is_none_or(|links| links.flags & bits == 0) {
+        return (style, layout);
     }
     let has_shadow_roots = dom.has_shadow_roots();
-    let mut out = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((id, forced)) = stack.pop() {
         let Some(links) = dom.links(id) else {
@@ -3472,8 +4067,12 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
         let descend_all = forced
             || (bits & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0
                 && links.flags & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0);
-        if links.flags & self_bit != 0 || (descend_all && dom.element(id).is_some()) {
-            out.push(id);
+        let marks = links.flags & bits;
+        if marks & wave_dom::NODE_STYLE_DIRTY != 0 || (descend_all && dom.element(id).is_some()) {
+            style.push(id);
+        }
+        if marks & wave_dom::NODE_LAYOUT_DIRTY != 0 {
+            layout.push(id);
         }
         // Inherited values reach slotted nodes through their slot, so a restyled subtree takes
         // them from there. Taking them from the host as well would double the walk per host.
@@ -3502,34 +4101,132 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
             }
         }
     }
-    out
+    count_visits(style.len() + layout.len());
+    (style, layout)
 }
 
-type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len() + 1];
+/// Whether an element can name a resource that the page loads. Few do, and to find out whether an
+/// element is in the document takes a climb to the root.
+fn may_load(dom: &Document, id: NodeId) -> bool {
+    dom.element(id).is_some_and(|element| {
+        let name = &*element.local_name;
+        (element.ns.is_html() && matches!(name, "link" | "img"))
+            || (element.ns.is_svg() && name == "svg")
+    })
+}
 
-fn box_pseudo_styles(dom: &Document, id: NodeId) -> PseudoStyles {
-    let Some(el) = dom.element(id) else {
-        return PseudoStyles::default();
+fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
+    let element = dom.element(id)?;
+    let data = element.stylo_data.borrow();
+    Some(data.styles.clone())
+}
+
+/// Whether `::selection` rules give an element other colours than before. Matching the same rules
+/// again makes a new style each time, so the styles themselves do not tell.
+fn highlight_changed(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let colors = |styles: &ElementStyles| {
+        let style = styles.pseudos.get(&PseudoElement::Selection)?;
+        let background = style.get_background().background_color.clone();
+        Some((background, style.get_inherited_text().color))
     };
-    let data = el.stylo_data.borrow();
-    let mut styles = PseudoStyles::default();
-    for (slot, pseudo) in BOX_PSEUDOS
-        .iter()
-        .chain([&PseudoElement::FirstLine])
-        .enumerate()
-    {
-        styles[slot] = data.styles.pseudos.get(pseudo).cloned();
-    }
-    drop(data);
-    styles
+    colors(old) != colors(new)
 }
 
-fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {
-    match (old, new) {
-        (None, None) => false,
-        (Some(old), Some(new)) => !matches!(classify_style_change(old, new), StyleChange::None),
-        _ => true,
+/// Whether nothing that a replaced element draws can be outside of its box. Damage rects are
+/// boxes, so they do not cover the rest.
+pub(crate) fn clips_to_box(dom: &Document, node: NodeId) -> bool {
+    use style::values::computed::Overflow;
+    dom.with_computed_style(node, |styles| {
+        let style = styles.get_box();
+        style.overflow_x != Overflow::Visible && style.overflow_y != Overflow::Visible
+    })
+    .unwrap_or(false)
+}
+
+/// What a restyled pseudo-element asks for, from least to most. The ink of its element covers a
+/// `Near` box, but may not cover a `Far` one, whose containing block can be further out.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum PseudoChange {
+    None,
+    Near,
+    Far,
+    Layout,
+}
+
+fn pseudo_change(
+    origin: &ComputedValues,
+    old: Option<&ComputedValues>,
+    new: Option<&ComputedValues>,
+) -> PseudoChange {
+    let (old, new) = match (old, new) {
+        (None, None) => return PseudoChange::None,
+        (Some(old), Some(new)) => (old, new),
+        _ => return PseudoChange::Layout,
+    };
+    let RestyledLook { change, effect, .. } = style_change(old, new);
+    match (change, effect) {
+        (StyleChange::None, _) => PseudoChange::None,
+        (StyleChange::Paint | StyleChange::Ink, RestyleEffect::None) => {
+            if is_near_pseudo(origin, new) {
+                PseudoChange::Near
+            } else {
+                PseudoChange::Far
+            }
+        }
+        _ => PseudoChange::Layout,
     }
+}
+
+/// Whether the box of a pseudo-element is in that of its element. One that is placed can be in any
+/// box further out.
+pub(crate) fn is_near_pseudo(origin: &ComputedValues, pseudo: &ComputedValues) -> bool {
+    match *pseudo.get_box().get_position() {
+        Position::Absolute => *origin.get_box().get_position() != Position::Static,
+        Position::Fixed => false,
+        _ => !origin.get_box().display.is_contents(),
+    }
+}
+
+/// Whether an element of an inline SVG goes into its source the same way with either style.
+/// Attributes there can use custom properties, which no other property shows.
+fn draws_alike(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let (Some(old), Some(new)) = (old.get_primary(), new.get_primary()) else {
+        return false;
+    };
+    classify_style_change(old, new) == StyleChange::None
+        && old.custom_properties() == new.custom_properties()
+}
+
+/// How a restyle shows, and what it changes in boxes and fragments. One that counts as a layout
+/// is not compared any further.
+fn style_change(old: &ComputedValues, new: &ComputedValues) -> RestyledLook {
+    let (change, structs) = compare_styles(old, new);
+    let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
+    let changes_effects = is_repaint && structs.effects;
+    // Everything in a recolored element inherits the color, and extracting all their box styles
+    // takes long.
+    if !is_repaint || !structs.box_values {
+        let effect = RestyleEffect::None;
+        return RestyledLook {
+            change,
+            effect,
+            changes_effects,
+        };
+    }
+    #[cfg(test)]
+    BOX_STYLE_COMPARISONS.set(BOX_STYLE_COMPARISONS.get() + 1);
+    let effect = RestyleEffect::between(old, new);
+    RestyledLook {
+        change,
+        effect,
+        changes_effects,
+    }
+}
+
+struct RestyledLook {
+    change: StyleChange,
+    effect: RestyleEffect,
+    changes_effects: bool,
 }
 
 fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {

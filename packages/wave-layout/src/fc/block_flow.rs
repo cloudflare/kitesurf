@@ -1,0 +1,338 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! What a block keeps of its layout, so that it can be laid out again without its container, and
+//! without the children in front of the first one that changed.
+
+use std::rc::Rc;
+
+use super::replaced_oof::PlacedOof;
+use super::waiting::{PlacedBefore, PlacedBox, Waiting};
+use super::{
+    has_evicted_in_band, is_as_laid_out, LayoutCtx, CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED,
+    CACHE_FLAG_SOLID, CACHE_FLAG_UNRESOLVED_OOF,
+};
+use crate::box_tree::{BoxKind, BoxNode, StyleId};
+use crate::context::{ConstraintSpace, MarginStrut};
+use crate::fragment::{FragmentTree, SubtreeFlags};
+use crate::geometry::PhysicalRect;
+use crate::style_extract::{BoxStyle, DisplayMode, LengthPctAuto, PositionKind};
+use crate::{BoxId, FragmentId, LayoutCacheEntry};
+
+/// Placing this many children again costs less than the memory for the state between them, which a
+/// page would have for every block.
+pub(super) const FEW_CHILDREN: usize = 8;
+
+/// What a layout in place can deal with in a child that stays. Only floats do something to the
+/// boxes around them that it would have to do again.
+pub(crate) const KNOWN_FLAGS: u32 = CACHE_FLAG_EVICTED
+    | CACHE_FLAG_SHAPED
+    | CACHE_FLAG_SOLID
+    | CACHE_FLAG_UNRESOLVED_OOF
+    | SubtreeFlags::CONTAINS_STICKY;
+
+/// What stays true of a block for the children that it keeps, wherever they go. All other flags
+/// depend on how its layout ends.
+pub(crate) const KEPT_FLAGS: u32 =
+    CACHE_FLAG_EVICTED | CACHE_FLAG_SHAPED | SubtreeFlags::CONTAINS_STICKY;
+
+/// Everything that the place of the next child of a block depends on, and what the children so far
+/// add up to. Floats are not part of it, so a block beside or with some cannot go on from here.
+#[derive(Clone, Debug)]
+pub(crate) struct FlowState {
+    pub(super) cursor: f32,
+    pub(super) pending: MarginStrut,
+    pub(super) collapse_top_open: bool,
+    pub(super) collapsed_top: MarginStrut,
+    pub(super) open_strut: MarginStrut,
+    pub(super) bfc_block_offset: f32,
+    pub(super) first_baseline: Option<f32>,
+    pub(super) last_baseline: Option<f32>,
+    pub(super) baseline_in_children: bool,
+    pub(super) ink: PhysicalRect,
+    pub(super) max: (f32, f32),
+    pub(super) min: (f32, f32),
+    pub(super) has_solid_child: bool,
+    pub(crate) waiting: Vec<Waiting>,
+}
+
+/// The state in front of the last child and after it, where most changes are.
+/// A block with few children has neither.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FlowEnds {
+    pub(crate) before_last: Option<Rc<FlowState>>,
+    pub(crate) end: Option<Rc<FlowState>>,
+}
+
+impl FlowEnds {
+    /// The child that a block ends its baselines with got another one. The state in front of that
+    /// child stays, and any other place in front of the last one is not known any more.
+    pub(crate) fn set_last_baseline(&mut self, baseline: Option<f32>, is_last_child: bool) {
+        if !is_last_child {
+            self.before_last = None;
+        }
+        if let Some(end) = self.end.as_mut() {
+            Rc::make_mut(end).last_baseline = baseline;
+        }
+    }
+
+    fn renumber(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) -> bool {
+        let states = [self.before_last.as_mut(), self.end.as_mut()];
+        let mut states = states.into_iter().flatten();
+        states.all(|state| {
+            state.waiting.is_empty() || {
+                let mut waiting = Rc::make_mut(state).waiting.iter_mut();
+                waiting.all(|waiting| waiting.renumber(&new_id))
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BlockFlow {
+    pub(crate) space: Rc<ConstraintSpace>,
+    pub(crate) offset: f32,
+    pub(crate) top_strut: MarginStrut,
+    pub(crate) ends: FlowEnds,
+    pub(crate) placed: Box<[PlacedBox]>, // The boxes that waited for this block.
+}
+
+impl BlockFlow {
+    /// Give all boxes that it names their ids in a new tree. Returns false if one of them is gone,
+    /// since the block then has other content.
+    pub(crate) fn renumber(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) -> bool {
+        let mut placed = self.placed.iter_mut();
+        let are_there = placed.all(|placed| {
+            let id = new_id(placed.box_id);
+            *placed = placed.with_box(id.unwrap_or(placed.box_id));
+            id.is_some()
+        });
+        are_there && self.ends.renumber(&new_id)
+    }
+
+    /// The space of the last layout. Text far from the screen gets no lines, and only the caller
+    /// knows where the block is by now.
+    pub(crate) fn space_at(&self, abs_block_y: f32) -> ConstraintSpace {
+        ConstraintSpace {
+            fragmentainer_offset: self.offset,
+            top_strut: self.top_strut,
+            abs_block_y,
+            ..ConstraintSpace::clone(&self.space)
+        }
+    }
+}
+
+/// Where the layout of a block goes on. Without a next child, only the block itself is left, which
+/// is the case after the last one was taken out.
+#[derive(Clone, Debug)]
+pub(crate) struct FlowStart {
+    pub(crate) state: Rc<FlowState>,
+    pub(crate) next: Option<BoxId>,
+}
+
+/// A block that is laid out in the fragment it has, around the fragments of its children. Only the
+/// `fresh` ones get another layout, because nothing in the others changed.
+#[derive(Debug)]
+pub(crate) struct InPlace {
+    pub(crate) block: BoxId,
+    pub(crate) fragment: FragmentId,
+    pub(crate) start: Option<FlowStart>,
+    pub(crate) is_resumed: bool,
+    pub(crate) fresh: Vec<BoxId>,
+    pub(crate) flags: u32,
+    pub(crate) needs_pass: bool,
+    pub(crate) first_moved: Option<BoxId>, // The first child behind the one that changed.
+    pub(crate) has_moved: bool,
+    pub(crate) last_kept: Option<FragmentId>,
+    pub(crate) before: PlacedBefore,
+    pub(crate) placed: Vec<PlacedOof>,
+}
+
+/// Fragments in a child that is laid out once more because its old layout does not fit any more.
+/// For a larger one a pass is better, as that can reuse what is in it.
+const MAX_SMALL_CHILD: usize = 256;
+
+/// Whether the last layout of a child is the one that it would get now. Text without lines is only
+/// missing them if the child `can_move`, and looking for some takes a walk through all of it.
+fn fits_in_place(
+    tree: &FragmentTree,
+    id: FragmentId,
+    entry: &LayoutCacheEntry,
+    space: &ConstraintSpace,
+    can_move: bool,
+) -> bool {
+    let is_missing_lines = can_move
+        && entry.flags & CACHE_FLAG_EVICTED != 0
+        && space.keeps_inline_block(space.abs_block_y, entry.height)
+        && has_evicted_in_band(tree, id, space);
+    let has_waiting = entry.flags & CACHE_FLAG_UNRESOLVED_OOF != 0;
+    entry.flags & !KNOWN_FLAGS == 0
+        && (!has_waiting || tree.pending(id).is_some())
+        && !is_missing_lines
+        && is_as_laid_out(tree, id, entry)
+}
+
+/// Whether the block is as high in this space whatever is in it. A trial layout that comes to such
+/// a height has not read the content.
+pub(crate) fn has_given_height(node: &BoxNode, style: &BoxStyle, space: &ConstraintSpace) -> bool {
+    let is_fixed = |height: LengthPctAuto| matches!(height, LengthPctAuto::Px(_));
+    let limits = [style.min_height, style.max_height];
+    let has_own_height = is_fixed(style.height)
+        && limits
+            .into_iter()
+            .all(|limit| limit.is_auto() || is_fixed(limit));
+    matches!(node.kind, BoxKind::Block | BoxKind::Flex | BoxKind::Grid)
+        && (space.used_block.is_some() || has_own_height)
+}
+
+impl LayoutCtx<'_> {
+    /// The fragment in which `box_id` is laid out in place, and where to go on in it. All other
+    /// boxes get a new one.
+    pub(super) fn take_flow_start(
+        &mut self,
+        box_id: BoxId,
+    ) -> Option<(FragmentId, Option<FlowStart>)> {
+        let in_place = self.in_place.as_mut()?;
+        (in_place.block == box_id).then(|| (in_place.fragment, in_place.start.take()))
+    }
+
+    /// Keep what another layout of the block needs. The caller has seen that no float or column has
+    /// a part in this one.
+    #[inline(never)]
+    pub(super) fn keep_flow(
+        &mut self,
+        box_id: BoxId,
+        fragment: FragmentId,
+        space: &ConstraintSpace,
+        ends: FlowEnds,
+    ) {
+        let Some(node) = self.boxes.get(box_id) else {
+            return;
+        };
+        let style = self.boxes.style_by_id(node.style_id);
+        let is_plain = node.kind == BoxKind::Block
+            && style.display != DisplayMode::ListItem
+            && style.position != PositionKind::Sticky
+            && !space.orthogonal
+            && space.fragmentainer_block_size.is_none();
+        if is_plain && self.cache_enabled && !self.suppress_cache && !self.boxes.has_ruby() {
+            self.fragments.keep_flow(fragment, space, ends);
+        }
+    }
+
+    /// A child of the block that is laid out in place, or a box that waited for that, if it is
+    /// already as it should be. A trial layout must not get it, since that would throw it away.
+    pub(super) fn kept_child(
+        &mut self,
+        box_id: BoxId,
+        cache_hash: u64,
+        space: &ConstraintSpace,
+    ) -> Option<FragmentId> {
+        let in_place = self.in_place.as_ref()?;
+        let is_child = self.boxes.get(box_id)?.parent == Some(in_place.block);
+        let is_waiting = in_place.before.boxes.contains_key(&box_id);
+        let is_known = is_child || is_waiting;
+        if !is_known || self.suppress_cache || in_place.fresh.contains(&box_id) {
+            return None;
+        }
+        #[cfg(test)]
+        crate::fragment_visits::visit();
+        let id = self.cache.last_fragment(box_id);
+        let mut entry = self.cache.lookup(box_id, cache_hash);
+        if is_waiting && entry.is_none() {
+            entry = self.waiting_entry(box_id, cache_hash, space);
+        }
+        let in_place = self.in_place.as_mut()?;
+        in_place.has_moved |= in_place.first_moved == Some(box_id);
+        // A waiting box is laid out before its place is known, so a pass finds the same lines in it
+        // wherever it goes.
+        let can_move = in_place.has_moved && !is_waiting;
+        let fits = |entry: &LayoutCacheEntry| {
+            let id = entry.prev_frag_id;
+            id.is_some_and(|id| fits_in_place(self.fragments, id, entry, space, can_move))
+        };
+        let entry = entry.filter(fits);
+        in_place.last_kept = id;
+        if let Some(entry) = entry {
+            self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
+            self.cache_hits += 1;
+            in_place.flags |= entry.flags & KEPT_FLAGS;
+            if entry.flags & CACHE_FLAG_UNRESOLVED_OOF != 0 {
+                let pending = id.and_then(|id| self.fragments.pending(id));
+                self.oof_candidates
+                    .extend_from_slice(pending.unwrap_or_default());
+            }
+            return id;
+        }
+        // A new fragment would go behind the old one, which is still linked in a block that goes on
+        // from near its end.
+        let is_linked = in_place.is_resumed && !is_waiting;
+        let is_small = id.is_some_and(|id| self.fragments.has_at_most(id, MAX_SMALL_CHILD));
+        if is_small && !is_linked {
+            return None;
+        }
+        in_place.needs_pass = true;
+        id
+    }
+
+    /// The layout of a waiting box that was made while the block around it had another height. It
+    /// gets the key that a pass would look for from now on.
+    fn waiting_entry(
+        &mut self,
+        box_id: BoxId,
+        cache_hash: u64,
+        space: &ConstraintSpace,
+    ) -> Option<LayoutCacheEntry> {
+        let style = self.boxes.get(box_id)?.style_id;
+        let before = self.cache_hash(box_id, style, &self.space_before(space)?);
+        self.cache.lookup(box_id, before)?;
+        self.cache.rekey_layout(box_id, cache_hash);
+        self.cache.lookup(box_id, cache_hash)
+    }
+
+    /// Whether `fragment` is a child that was there before, and that nothing was done to but give
+    /// it its place. What it noted about the boxes around it is still right.
+    pub(super) fn is_kept(&self, fragment: FragmentId) -> bool {
+        let in_place = self.in_place.as_ref();
+        in_place.is_some_and(|in_place| in_place.last_kept == Some(fragment))
+    }
+
+    /// Whether `fragment` is in the list of children already. A block that goes on from near its
+    /// end does not take that apart.
+    pub(super) fn is_linked(&self, fragment: FragmentId) -> bool {
+        let in_place = self.in_place.as_ref();
+        self.is_kept(fragment) && in_place.is_some_and(|in_place| in_place.is_resumed)
+    }
+
+    /// The flags for the cached layout of `box_id`. A block that is laid out in place adds those of
+    /// its new children to the ones it had, as a look at all fragments in it would take too long.
+    pub(super) fn flags_of_layout(&mut self, box_id: BoxId, fragment: FragmentId) -> u32 {
+        let own = self.in_place.as_ref();
+        let own = own.filter(|in_place| in_place.block == box_id);
+        if let Some(flags) = own.map(|in_place| in_place.flags) {
+            self.keep_pending(fragment);
+            return flags;
+        }
+        let flags = self.subtree_flags(fragment);
+        if let Some(in_place) = self.in_place.as_mut() {
+            in_place.flags |= flags;
+        }
+        flags
+    }
+
+    /// Note that a trial layout read this box, whose height can follow from what is in it. A layout
+    /// in place does not repeat trials, so it has to stay away from such a box.
+    pub(super) fn note_trial(&mut self, box_id: BoxId, style: StyleId, space: &ConstraintSpace) {
+        let is_trial = self.suppress_cache || self.is_trying;
+        if !is_trial || self.is_rerun {
+            return;
+        }
+        let Some(node) = self.boxes.get(box_id) else {
+            return;
+        };
+        if !has_given_height(node, self.boxes.style_by_id(style), space) {
+            self.cache.measures.note_open_trial(box_id);
+        }
+    }
+}

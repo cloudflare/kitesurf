@@ -12,7 +12,7 @@ import type {
 } from "@kitesurf/jsrpc-types/dedicated-worker";
 import type { ReceivedUpstreamParams, UpstreamEventName } from "@kitesurf/jsrpc-types/page-script";
 import type { DispatchCtx } from "./dispatch.ts";
-import type { TargetState } from "./types.ts";
+import type { FrameState, TargetState } from "./types.ts";
 import type { PageScriptStub } from "../eval/page-script.ts";
 import type { DynamicWorkerBudget, WorkerLease } from "../eval/worker-budget.ts";
 import type { DedicatedWorkerHandle } from "../eval/dedicated-worker.ts";
@@ -39,6 +39,7 @@ export const MAX_LEASED_PENDING_WORKER_MESSAGES = MAX_TOTAL_PENDING_WORKER_MESSA
 
 export interface WorkerOwner {
   target: TargetState;
+  frame: FrameState | null; // null for the page's own document
   frameId: string;
   documentKey: string;
   url: string;
@@ -133,7 +134,6 @@ function readNavigator(raw: unknown): WorkerNavigatorInfo {
 export class DedicatedWorkers {
   private workers = new Map<string, WorkerEntry>();
   private targetEpochs = new Map<string, number>();
-  private frameEpochs = new Map<string, number>();
   // Buffered messages across every unstarted worker on this connection.
   private totalPendingMessages = 0;
 
@@ -148,7 +148,7 @@ export class DedicatedWorkers {
 
   ownerFor(
     target: TargetState,
-    frameId: string,
+    frame: FrameState | null,
     stub: PageScriptStub,
     url: string,
     loaderId: string,
@@ -156,14 +156,15 @@ export class DedicatedWorkers {
   ): WorkerOwner {
     return {
       target,
-      frameId,
+      frame,
+      frameId: frame?.frameId ?? target.frameId,
       documentKey: String(nextDocumentSerial++),
       url,
       origin,
       loaderId,
       stub,
       targetEpoch: this.targetEpochs.get(target.targetId) ?? 0,
-      frameEpoch: this.frameEpochs.get(`${target.targetId}|${frameId}`) ?? 0,
+      frameEpoch: frame?.workerEpoch ?? 0,
     };
   }
 
@@ -219,13 +220,16 @@ export class DedicatedWorkers {
     }
   }
 
-  terminateFrame(targetId: string, frameId: string, reason: string): void {
-    const frameKey = `${targetId}|${frameId}`;
-    this.frameEpochs.set(frameKey, (this.frameEpochs.get(frameKey) ?? 0) + 1);
+  // For a tab that closes. Its documents can start no worker then, whatever their count: the tab
+  // is no longer in the connection's list.
+  forgetTarget(targetId: string): void {
+    this.targetEpochs.delete(targetId);
+  }
+
+  terminateFrame(frame: FrameState, reason: string): void {
+    frame.workerEpoch = (frame.workerEpoch ?? 0) + 1;
     for (const entry of [...this.workers.values()]) {
-      if (entry.owner.target.targetId === targetId && entry.owner.frameId === frameId) {
-        this.retire(entry, reason);
-      }
+      if (entry.owner.frame === frame) this.retire(entry, reason);
     }
   }
 
@@ -234,11 +238,11 @@ export class DedicatedWorkers {
   }
 
   private ownerAlive(ctx: DispatchCtx, owner: WorkerOwner): boolean {
-    const targetId = owner.target.targetId;
+    const { target, frame } = owner;
     return (
-      ctx.browser.targets.get(targetId) === owner.target &&
-      (this.targetEpochs.get(targetId) ?? 0) === owner.targetEpoch &&
-      (this.frameEpochs.get(`${targetId}|${owner.frameId}`) ?? 0) === owner.frameEpoch
+      ctx.browser.targets.get(target.targetId) === target &&
+      (this.targetEpochs.get(target.targetId) ?? 0) === owner.targetEpoch &&
+      (frame?.workerEpoch ?? 0) === owner.frameEpoch
     );
   }
 

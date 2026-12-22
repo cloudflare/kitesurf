@@ -13,6 +13,16 @@ use wave_dom::element::{NamespaceId, ShadowRootMode};
 use wave_dom::Document;
 use wave_text::TextContext;
 
+mod anchors;
+mod counted_blocks;
+mod grown_blocks;
+mod in_place;
+mod left_behind;
+mod shells;
+mod text_edits;
+mod trials;
+mod waiting_boxes;
+
 const BASE_CSS: &str =
     "body{margin:0;font:10px/12px Arimo} p,ul,ol{margin:0} ol{padding:0 0 0 30px}";
 
@@ -134,8 +144,10 @@ fn text_with_font() -> TextContext {
     text
 }
 
+/// Box ids stay out of this, as they only follow the order in which the boxes were built. That is
+/// not the order of the tree once a list got new boxes.
 fn describe(engine: &LayoutEngine) -> Vec<String> {
-    let tree = engine.fragments();
+    let (tree, boxes) = (engine.fragments(), engine.boxes());
     let mut out = Vec::new();
     let mut stack = vec![(tree.root().expect("root"), 0)];
     while let Some((id, depth)) = stack.pop() {
@@ -160,14 +172,17 @@ fn describe(engine: &LayoutEngine) -> Vec<String> {
             near(ink.width, rect.width),
             near(ink.height, rect.height),
         ];
+        let kind = boxes.get(fragment.box_id).map(|node| node.kind);
+        let baselines = [fragment.first_baseline(), fragment.last_baseline()];
         out.push(format!(
-            "{depth}: {:?} {:?} {rect:?} {margin:?} {overflow:?}",
-            fragment.box_id, fragment.node_id
+            "{depth}: {kind:?} {:?} {rect:?} {margin:?} {overflow:?} {baselines:?}",
+            fragment.node_id
         ));
         out.extend(describe_sticky(tree, fragment));
         for line in tree.lines_for(fragment) {
             out.push(format!("line {:?}", line.rect));
-            out.extend(tree.line_items(line).iter().map(describe_item));
+            let items = tree.line_items(line).iter();
+            out.extend(items.map(|item| describe_item(boxes, item)));
         }
         stack.extend(tree.children(id).map(|child| (child, depth + 1)));
     }
@@ -184,12 +199,13 @@ fn describe_sticky(tree: &FragmentTree, fragment: &Fragment) -> Option<String> {
         sticky.containing_block_fragment,
         sticky.scroll_container_fragment,
     ];
-    let around = around.map(|id| tree.get(id?).map(|fragment| fragment.box_id));
+    let around = around.map(|id| tree.get(id?).map(|fragment| fragment.node_id));
     let area = sticky.containing_block;
     Some(format!("sticky {insets:?} {area:?} {around:?}"))
 }
 
-fn describe_item(item: &LineItem) -> String {
+fn describe_item(boxes: &BoxTree, item: &LineItem) -> String {
+    let source = |id: &Option<BoxId>| id.and_then(|id| boxes.generating_pseudo(id));
     match item {
         LineItem::TextRun {
             node_id,
@@ -201,8 +217,8 @@ fn describe_item(item: &LineItem) -> String {
             width,
             ..
         } => {
-            let source = source_start..source_end;
-            format!("text {node_id:?} {generated_by:?} {source:?} {x} {y} {width}")
+            let (range, by) = (source_start..source_end, source(generated_by));
+            format!("text {node_id:?} {by:?} {range:?} {x} {y} {width}")
         }
         LineItem::AtomicBox { x, y, .. } => format!("box {x} {y}"),
         LineItem::InlineBoxDecoration {
@@ -210,7 +226,7 @@ fn describe_item(item: &LineItem) -> String {
             generated_by,
             rect,
             ..
-        } => format!("inline {node_id:?} {generated_by:?} {rect:?}"),
+        } => format!("inline {node_id:?} {:?} {rect:?}", source(generated_by)),
     }
 }
 
@@ -242,8 +258,9 @@ fn a_new_row_leaves_the_layouts_of_the_others_alone() {
                 None => page.doc.append_child(list, row),
             });
             let before = page.shaper_work();
-            page.layout();
-            assert_eq!(page.reused(), (count, 0), "{count} rows, at {place:?}");
+            let (builds, laid_out) = page.work_of_layout();
+            assert_eq!(builds, 0, "{count} rows, at {place:?}");
+            assert!(laid_out <= 4, "{laid_out} boxes at {place:?}");
             page.shaper_work() - before
         });
         assert!(small > 0, "no text was shaped");
@@ -258,8 +275,9 @@ fn a_removed_row_leaves_the_layouts_of_the_others_alone() {
         let mut page = Page::new("", &thin_rows(count));
         let row = page.select(".row")[index];
         page.doc.remove_node(row);
-        page.layout();
-        assert_eq!(page.reused(), (count - 1, 0), "row {index}");
+        let (builds, laid_out) = page.work_of_layout();
+        assert_eq!(builds, 0, "row {index}");
+        assert!(laid_out <= 3, "{laid_out} boxes without row {index}");
         page.assert_fresh("a removed row");
     }
 }
@@ -273,8 +291,9 @@ fn changes_far_apart_leave_the_rows_between_them_alone() {
     let row = page.create("p", "row", "another");
     assert!(page.doc.append_child(list, row));
     page.doc.remove_node(rows[1]);
-    page.layout();
-    assert_eq!(page.reused(), (count - 1, 0));
+    let (builds, laid_out) = page.work_of_layout();
+    assert_eq!(builds, 0);
+    assert!(laid_out <= 7, "{laid_out} boxes for two changes");
     page.assert_fresh("two changes");
 }
 
@@ -287,8 +306,9 @@ fn a_growing_list_leaves_what_follows_it_alone() {
     let list = page.select("#list")[0];
     let row = page.create("p", "", "another");
     assert!(page.doc.append_child(list, row));
-    page.layout();
-    assert_eq!(page.reused(), (2, 0), "the row and the whole next block");
+    let (builds, laid_out) = page.work_of_layout();
+    assert_eq!(builds, 0);
+    assert!(laid_out <= 4, "{laid_out} boxes, none after the list");
     page.assert_fresh("content after the list");
 }
 
@@ -302,8 +322,7 @@ fn text_out_of_sight_keeps_the_boxes_of_its_inline_elements() {
     let (list, last) = (page.parent(rows[0]), rows[count - 1]);
     let new = page.create("p", "row", "<b>another</b> row");
     assert!(page.doc.append_child(list, new));
-    page.layout();
-    assert_eq!(page.reused(), (count, 0));
+    assert_eq!(page.work_of_layout().0, 0);
     let tree = page.engine.fragments();
     let last = tree.get(tree.fragments_for_node(last)[0]);
     let payload = last.map(Fragment::payload);

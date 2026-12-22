@@ -57,7 +57,7 @@ interface HTMLImageElement extends Pick<Idl.HTMLImageElement, ReflectedImageMemb
 class HTMLImageElement extends HTMLElement implements Idl.HTMLImageElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLImageElement");
+    checkInternalConstruct(token, "HTMLImageElement", new.target);
   }
   get width() {
     return imageDimension(this, "width", 0);

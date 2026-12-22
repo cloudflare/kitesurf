@@ -50,9 +50,9 @@ export function setWrapperSweepScheduler(scheduler: Scheduler): void {
 }
 
 postMutationHooks.push((hint) => {
-  // Attribute writes, character data and Web Animations style changes cannot detach
-  // a node, so none of them needs a wrapper sweep.
-  if (typeof hint === "object" || hint === "data" || hint === "style") return;
+  // Attribute writes, character data, style changes and what only asks for a repaint cannot
+  // detach a node, so none of them needs a wrapper sweep.
+  if (typeof hint === "object" || hint === "data" || hint === "style" || hint === "paint") return;
   if (!registry || !schedule || sweepArmed) return;
   sweepArmed = true;
   try {

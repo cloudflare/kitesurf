@@ -222,6 +222,7 @@ textarea {
     border: 1px solid #767676;
     overflow: auto;
     white-space: pre-wrap;
+    overflow-wrap: break-word;
 }
 select {
     appearance: auto;

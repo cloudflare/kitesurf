@@ -16,6 +16,7 @@ import {
   DOCTYPE_NODE,
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
+  SVG_NS,
 } from "./constants.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
@@ -45,8 +46,11 @@ import {
   setMakeNodeList,
   setMakeHtmlCollection,
   setMakeChildrenCollection,
+  setMakeTreeCollection,
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
+  setAdoptionStep,
+  setNamedAccess,
   setCloneSteps,
   setParseFragmentInContext,
   setDocumentId,
@@ -82,8 +86,10 @@ import {
   Element,
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
+  SVG_INTERFACES,
   ValidityStateImpl,
   resolveElementClass,
+  adoptControlState,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -105,10 +111,12 @@ import {
   getSelection,
 } from "./range.js";
 import { DocumentImpl, DOMImplementationCls, DetachedDocument, XMLDocument } from "./document.js";
+import { CaretPosition } from "./caret-position.js";
 import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 import { XMLSerializer } from "./xml-serializer.js";
 import { NodeFilter, TreeWalker, NodeIterator } from "./traversal.js";
 import { XPathEvaluator, XPathExpression, XPathResult } from "./xpath.js";
+import { ElementInternalsImpl } from "./element-internals.js";
 import { FormData } from "./form-data.js";
 import "./record.js";
 // UA <select> dropdown overlay — installs ksInternals.toggleSelectDropdown
@@ -133,6 +141,7 @@ import {
   makeNodeList,
   makeHtmlCollection,
   makeChildrenCollection,
+  makeTreeCollection,
   makeDOMTokenList,
   makeNamedNodeMap,
   scopedQuerySelector,
@@ -187,6 +196,7 @@ import {
   customValidity,
   elemNs,
   fragmentIds,
+  hasParsedHandle,
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
@@ -216,6 +226,10 @@ const peekMapGet = Map.prototype.get;
 const peekHasOwn = Object.prototype.hasOwnProperty;
 const peekApply = Reflect.apply;
 const peekGopd = Object.getOwnPropertyDescriptor;
+
+// SVG elements that keep the HTML interface of their name when they come from markup. Following
+// links and running scripts relies on the members of that.
+const SHARED_SVG_TAGS = new Set(["a", "script", "style", "title"]);
 
 // Members a form's named controls never override, though HTML lets them: the engine walks trees
 // and reads attributes through these, so a control named parentNode would loop every ancestor
@@ -272,6 +286,21 @@ const ELEMENT_TREE_MEMBERS = [
   "replaceWith",
   "remove",
 ];
+// A sanitizer reads these of a form in two ways, and drops the form if a control has the name of
+// one. In a parsed document the control comes first, as walks go by parents and siblings only.
+const CHECKED_MEMBERS = new Set([
+  "attributes",
+  "childNodes",
+  "getAttributeNode",
+  "hasChildNodes",
+  "insertBefore",
+  "nodeName",
+  "removeAttribute",
+  "removeAttributeNode",
+  "removeChild",
+  "setAttribute",
+  "textContent",
+]);
 let formOwnMembers: Set<string> | null = null;
 const isFormOwnMember = (name: string): boolean => {
   if (!formOwnMembers) {
@@ -308,15 +337,16 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       const seq = ksState().mutationSeq | 0;
       if (seq === namesSeq) return names;
       const next = new Set<string>();
+      const isParsed = hasParsedHandle(t);
       const list: unknown = Reflect.get(t, "elements", receiver);
       const len = Number(Reflect.get(Object(list), "length")) || 0;
       for (let i = 0; i < len; i++) {
         const el: unknown = Reflect.get(Object(list), i);
         if (!(el instanceof Element)) continue;
-        const id = elementAttributes.get.call(el, "id");
-        if (id) next.add(id);
-        const name = elementAttributes.get.call(el, "name");
-        if (name) next.add(name);
+        for (const key of ["id", "name"]) {
+          const name = isParsed ? el.getAttribute(key) : elementAttributes.get.call(el, key);
+          if (name) next.add(name);
+        }
       }
       names = next;
       namesSeq = seq;
@@ -325,7 +355,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     // The control or RadioNodeList a supported name reads, else undefined.
     const namedOverride = (t: Element, prop: string, receiver: unknown): unknown => {
       if (resolving || prop === "" || prop[0] === "_") return undefined;
-      if (isArrayIndex(prop) || isFormOwnMember(prop)) return undefined;
+      if (isArrayIndex(prop)) return undefined;
+      if (isFormOwnMember(prop) && !(CHECKED_MEMBERS.has(prop) && hasParsedHandle(t))) {
+        return undefined;
+      }
       resolving = true;
       try {
         if (!supportedNames(t, receiver).has(prop)) return undefined;
@@ -339,7 +372,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         resolving = false;
       }
     };
-    if (isForm) fastpathMarkSpecial(node._id);
+    if (isForm && !hasParsedHandle(node)) fastpathMarkSpecial(node._id);
     const proxy = new Proxy(node, {
       get(t, prop, receiver) {
         if (isForm && typeof prop === "string") {
@@ -422,7 +455,20 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return info;
   };
 
-  function nodeFor(nodeId: number): NodeBase | null {
+  const readIdentity = (nodeId: number): KsNodeIdentity | null => {
+    let info;
+    try {
+      info = dom.nodeIdentity(nodeId);
+    } catch {
+      return null;
+    }
+    if (!info) return null;
+    info.nodeName = internName(info.nodeName);
+    info.localName = internName(info.localName);
+    return info.nodeType === ELEMENT_NODE ? sharedElementIdentity(info) : info;
+  };
+
+  function nodeFor(nodeId: number, identity?: KsNodeIdentity): NodeBase | null {
     if (nodeId == null || nodeId < 0) return null;
     const cached = liveWrapper(nodeId);
     if (cached) {
@@ -435,20 +481,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         if (dom.parentId(nodeId) >= 0) return cached;
       } catch {}
     }
-    let info;
-    try {
-      info = dom.nodeIdentity(nodeId);
-    } catch {
-      evictCachedNode(nodeId);
-      return null;
-    }
+    const info = identity ?? readIdentity(nodeId);
     if (!info) {
       evictCachedNode(nodeId);
       return null;
     }
-    info.nodeName = internName(info.nodeName);
-    info.localName = internName(info.localName);
-    if (info.nodeType === ELEMENT_NODE) info = sharedElementIdentity(info);
     if (cached) {
       const cachedType = cached._info && cached._info.nodeType;
       const tagStable =
@@ -469,7 +506,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
         const elemNsEntry = elemNs.get(nodeId);
-        const elemNsValue = elemNsEntry ? elemNsEntry.ns : HTML_NS;
+        const isSvgMarkup = info.namespaceURI === SVG_NS && !SHARED_SVG_TAGS.has(info.localName);
+        const markupNs = isSvgMarkup ? SVG_NS : HTML_NS;
+        const elemNsValue = elemNsEntry ? elemNsEntry.ns : markupNs;
         const Cls = resolveElementClass(info.localName, elemNsValue);
         node = new Cls(nodeId, info, InternalElementCtorToken);
         if (elemNsValue === HTML_NS && (info.localName === "form" || info.localName === "select")) {
@@ -492,6 +531,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return node;
   }
   setNodeFor(nodeFor);
+  setNamedAccess(makeNamedAccessProxy);
   // nodeFor's first branch only. The stamp is read as an own data property so a
   // page-defined _typeCheckSeq accessor (or Object.prototype.value) never runs.
   setNodePeek((nodeId) => {
@@ -515,9 +555,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeChildrenCollection(makeChildrenCollection);
+  setMakeTreeCollection(makeTreeCollection);
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
   setCloneSteps(runCloneSteps, runCloneStepsDeep);
+  setAdoptionStep(adoptControlState);
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
@@ -668,10 +710,18 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(XMLSerializer, idlInterfaceMeta("XMLSerializer", { brandOps: true }));
   finalizeInterface(ValidityStateImpl, idlInterfaceMeta("ValidityState", { brandAttrs: true }));
   finalizeInterface(
+    ElementInternalsImpl,
+    idlInterfaceMeta("ElementInternals", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
     DOMRectReadOnly,
     idlInterfaceMeta("DOMRectReadOnly", { brandOps: true, brandAttrs: true }),
   );
   finalizeInterface(DOMRect, idlInterfaceMeta("DOMRect", { brandOps: true, brandAttrs: true }));
+  finalizeInterface(
+    CaretPosition,
+    idlInterfaceMeta("CaretPosition", { brandOps: true, brandAttrs: true }),
+  );
   finalizeInterface(
     DOMRectList,
     idlInterfaceMeta("DOMRectList", { brandOps: true, brandAttrs: true }),
@@ -760,6 +810,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    svgInterfaces: SVG_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
     Observable,
@@ -799,6 +850,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DOMRect,
     DOMRectReadOnly,
     DOMRectList,
+    SVGRect: DOMRect,
+    CaretPosition,
     AbstractRange: AbstractRangeImpl,
     Range: RangeImpl,
     StaticRange: StaticRangeImpl,
@@ -806,6 +859,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     getSelection: getSelection,
     Attr: AttrCls,
     ValidityState: ValidityStateImpl,
+    ElementInternals: ElementInternalsImpl,
     NodeFilter,
     TreeWalker,
     NodeIterator,
@@ -904,7 +958,8 @@ export {
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
-export { xmlDocumentFromHandle } from "./parser.js";
+export { parseFrameDocument, wrapXmlDocument } from "./parser.js";
+export { pageNodeId } from "./registries.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,

@@ -5,12 +5,13 @@
 // Converts image and stylesheet resource results into DOM load and error events.
 
 import { dom, pageUrl, elementFor, liveDocument } from "../state.js";
-import { linkLoadFired } from "../registries.js";
+import { linkLoadFired, tablesByNodeId } from "../registries.js";
 import { KsEvent } from "../events/event.js";
 import { installAttrEventHandler } from "./event-handlers.js";
 import type { Element } from "./element.js";
 import type { HTMLImageElement } from "./image.js";
 import { isElementWrapper } from "./html-tag.js";
+import { documentBaseURI } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 
 // PageScript reports fetched image results here. Cache hits bypass that path,
@@ -24,6 +25,7 @@ const pendingImageReloads = new Set<number>();
 
 // Advancing on every src/srcset write rejects queued results from older requests.
 const imageRequestGen = new Map<number, number>();
+tablesByNodeId.push(imageLoadResults, pendingImageReloads, imageRequestGen);
 function bumpImageRequestGen(id: number) {
   const next = (imageRequestGen.get(id) || 0) + 1;
   imageRequestGen.set(id, next);
@@ -46,9 +48,11 @@ function queueImageTerminalEvent(id: number, gen: number, pumpDecodes = false) {
   } catch {}
 }
 
-function resolveImageUrl(raw: string, el: Element) {
+// Against the page's base also for an image of a document that a script created. Its own base makes
+// a URL unusable, and an error event would follow, which no image without a page has.
+function resolveImageUrl(raw: string): string | null {
   try {
-    return new URL(raw, el.baseURI || pageUrl).href;
+    return new URL(raw, documentBaseURI(pageUrl)).href;
   } catch {
     return null;
   }
@@ -61,13 +65,13 @@ function isFetchableImageUrl(resolved: string | null): resolved is string {
       resolved.startsWith("data:"))
   );
 }
-function srcsetHasNoFetchableCandidate(srcset: string, el: Element) {
+function srcsetHasNoFetchableCandidate(srcset: string): boolean {
   let seen = 0;
   for (const part of String(srcset).split(",")) {
     const raw = part.trim().split(/\s+/)[0];
     if (!raw) continue;
     seen++;
-    if (isFetchableImageUrl(resolveImageUrl(raw, el))) return false;
+    if (isFetchableImageUrl(resolveImageUrl(raw))) return false;
   }
   return seen > 0;
 }
@@ -90,7 +94,7 @@ function invalidateImageLoadStateFor(el: HTMLImageElement): void {
       return;
     }
     if (src !== null && src !== "" && (srcset === null || srcset === "")) {
-      const resolved = resolveImageUrl(src, el);
+      const resolved = resolveImageUrl(src);
       if (!isFetchableImageUrl(resolved)) {
         pendingImageReloads.delete(id);
         try {
@@ -123,14 +127,8 @@ function invalidateImageLoadStateFor(el: HTMLImageElement): void {
         return;
       }
     } catch {}
-    const srcUnusable =
-      src === null || src === "" || !isFetchableImageUrl(resolveImageUrl(src, el));
-    if (
-      srcUnusable &&
-      srcset !== null &&
-      srcset !== "" &&
-      srcsetHasNoFetchableCandidate(srcset, el)
-    ) {
+    const srcUnusable = src === null || src === "" || !isFetchableImageUrl(resolveImageUrl(src));
+    if (srcUnusable && srcset !== null && srcset !== "" && srcsetHasNoFetchableCandidate(srcset)) {
       pendingImageReloads.delete(id);
       queueImageTerminalEvent(id, gen);
       return;
@@ -181,6 +179,10 @@ export function notifyImageResults(
   }
 }
 
+function linkedSheetLoad(id: number): number {
+  return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
+}
+
 export function notifyStylesheetResults(url: unknown, ok: boolean): void {
   if (!url) return;
   let links: Idl.NodeList | null = null;
@@ -197,7 +199,7 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     try {
       rel = String(el.getAttribute("rel") || "");
     } catch {}
-    if (!rel.split(/\s+/).includes("stylesheet")) continue;
+    if (!rel.split(/\s+/).includes("stylesheet") || el.hasAttribute("disabled")) continue;
     let href = "";
     try {
       href = String(el.href || "");
@@ -205,8 +207,10 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     if (href !== String(url)) continue;
     const id = Number(el._id);
     if (!Number.isFinite(id)) continue;
-    if (linkLoadFired.get(id) === href) continue;
-    linkLoadFired.set(id, href);
+    const load = linkedSheetLoad(id);
+    const fired = linkLoadFired.get(id);
+    linkLoadFired.set(id, { href, load });
+    if (fired?.href === href && (fired.load === load || fired.load === 0)) continue;
     const type = ok ? "load" : "error";
     const attrName = ok ? "onload" : "onerror";
     try {

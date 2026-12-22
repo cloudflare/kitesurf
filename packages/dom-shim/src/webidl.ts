@@ -6,6 +6,8 @@
 
 import type { WebIdlRuntimeInterface } from "./idl/model.js";
 import { WEBIDL_RUNTIME } from "./idl/runtime.generated.js";
+import { notSupported } from "./constants.js";
+import { customShapes, detachedDocuments, formBehindProxy, hasParsedHandle } from "./registries.js";
 
 // A class or interface object: a constructor, so its prototype is an object.
 type InterfaceObject = Function & { readonly prototype: object };
@@ -38,17 +40,68 @@ const FINALIZED_NAME = Symbol("ks-finalized-name");
 const isProtoOf = Object.prototype.isPrototypeOf;
 const hasOwn = Object.prototype.hasOwnProperty;
 
-function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
-  // isPrototypeOf answers false for a primitive, so `v != null` keeps
-  // the result and gives the call its Object.
-  if (!duck) return (v) => v != null && isProtoOf.call(proto, v);
-  return (v) =>
-    (v != null && isProtoOf.call(proto, v)) ||
-    (v !== null &&
-      typeof v === "object" &&
-      !hasOwn.call(v, "constructor") &&
-      typeof Reflect.get(v, "nodeType") === "number");
+// Whether a receiver has the interface's prototype, and what else a member accepts.
+// Pages call members of one prototype on nodes of another class.
+interface BrandCheck {
+  own(v: unknown): boolean;
+  other(v: unknown): v is object;
 }
+
+const isNodeLike = (v: unknown): v is object =>
+  v !== null &&
+  typeof v === "object" &&
+  !hasOwn.call(v, "constructor") &&
+  typeof Reflect.get(v, "nodeType") === "number";
+
+function makeBrandCheck(proto: object, duck: boolean | undefined): BrandCheck {
+  return {
+    // isPrototypeOf answers false for a primitive, so `v != null` keeps
+    // the result and gives the call its Object.
+    own: (v) => v != null && isProtoOf.call(proto, v),
+    other: duck ? isNodeLike : (_v): _v is object => false,
+  };
+}
+
+// The object that has the shim's own member of a parsed node. For a form a control can come before
+// it by its name, and for a custom element a member of its class.
+function memberHolder(node: object, name: string): object {
+  const plain = formBehindProxy(node);
+  return hasOwn.call(plain, name) ? plain : (customShapes.get(plain)?.members ?? plain);
+}
+
+// A node of a parsed document answers with its own member. The page's would look its id up in the
+// page, where another node has it, and a sanitizer calls members of Element.prototype like that.
+function parsedOperation(receiver: object, name: string): Function {
+  const member: unknown = Reflect.get(memberHolder(receiver, name), name, receiver);
+  if (typeof member !== "function") throw notSupported(`${name} on a node of a parsed document`);
+  return member;
+}
+
+// Other documents of the page have methods of their own too, where those of `document` would
+// answer for the page. What they lack, they take from it.
+function ownOperation(receiver: object, name: string): Function | null {
+  if (hasParsedHandle(receiver)) return parsedOperation(receiver, name);
+  const member: unknown = detachedDocuments.has(receiver) ? Reflect.get(receiver, name) : null;
+  return typeof member === "function" ? member : null;
+}
+
+// Accessors of the page that parsed nodes have as their own. On such a node one has to run, where
+// another would look for the node's own accessor and find itself again.
+const sharedAccessors = new WeakSet<object>();
+
+export function shareMember(source: object, name: string, target: object): void {
+  const member = Object.getOwnPropertyDescriptor(source, name);
+  if (!member) return;
+  for (const accessor of [member.get, member.set]) if (accessor) sharedAccessors.add(accessor);
+  Object.defineProperty(target, name, member);
+}
+
+function setParsedMember(receiver: object, name: string, value: unknown): void {
+  if (!(name in receiver)) throw notSupported(`${name} on a node of a parsed document`);
+  Reflect.set(memberHolder(receiver, name), name, value, receiver);
+}
+
+const ANY_RECEIVER: BrandCheck = { own: () => true, other: isNodeLike };
 
 export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true } as const;
 
@@ -56,14 +109,16 @@ export const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true 
 // could be called with new, which tells a page that an operation is not native.
 function brandWrapOp(
   fn: Function,
+  key: string,
   required: number | undefined,
-  check: (v: unknown) => boolean,
+  check: BrandCheck,
   promiseReturning?: boolean,
 ): Function {
   if (isBrandWrapped(fn)) return fn;
   const { wrapped } = {
     wrapped(this: unknown): unknown {
-      if (!check(this)) {
+      const isOwn = check.own(this);
+      if (!isOwn && !check.other(this)) {
         const err = new TypeError("Illegal invocation");
         if (promiseReturning) return Promise.reject(err);
         throw err;
@@ -77,8 +132,9 @@ function brandWrapOp(
         if (promiseReturning) return Promise.reject(err);
         throw err;
       }
+      const own = isOwn ? null : ownOperation(this as object, key);
       // eslint-disable-next-line prefer-rest-params
-      return fn.apply(this, arguments);
+      return (own && own !== wrapped ? own : fn).apply(this, arguments);
     },
   };
   Object.defineProperty(wrapped, "name", {
@@ -99,17 +155,21 @@ function brandWrapOp(
 
 function brandWrapAccessor(
   fn: Function,
-  name: string,
-  check: (v: unknown) => boolean,
+  kind: "get" | "set",
+  key: string,
+  check: BrandCheck,
 ): (this: unknown, v?: unknown) => unknown {
   const { wrapped } = {
     wrapped(this: unknown, v?: unknown): unknown {
-      if (!check(this)) throw new TypeError("Illegal invocation");
-      return fn.call(this, v);
+      if (check.own(this)) return fn.call(this, v);
+      if (!check.other(this)) throw new TypeError("Illegal invocation");
+      if (!hasParsedHandle(this) || sharedAccessors.has(wrapped)) return fn.call(this, v);
+      if (kind === "set") return setParsedMember(this, key, v);
+      return Reflect.get(memberHolder(this, key), key, this);
     },
   };
   Object.defineProperty(wrapped, "name", {
-    value: name,
+    value: `${kind} ${key}`,
     writable: false,
     enumerable: false,
     configurable: true,
@@ -188,6 +248,7 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
     if (meta.brandOps && typeof d.value === "function" && !isBrandWrapped(d.value)) {
       d.value = brandWrapOp(
         d.value,
+        key,
         meta.methodLengths ? meta.methodLengths[key] : undefined,
         check,
         meta.promiseOps ? meta.promiseOps.includes(key) : false,
@@ -196,11 +257,11 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
     }
     if (meta.brandAttrs) {
       if (d.get && !isBrandWrapped(d.get)) {
-        d.get = brandWrapAccessor(d.get, `get ${key}`, check);
+        d.get = brandWrapAccessor(d.get, "get", key, check);
         changed = true;
       }
       if (d.set && !isBrandWrapped(d.set)) {
-        d.set = brandWrapAccessor(d.set, `set ${key}`, check);
+        d.set = brandWrapAccessor(d.set, "set", key, check);
         changed = true;
       }
     }
@@ -247,7 +308,8 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
       const d = Object.getOwnPropertyDescriptor(C, name);
       if (!d || typeof d.value !== "function" || !d.configurable) continue;
       if (!isBrandWrapped(d.value)) {
-        d.value = brandWrapOp(d.value, meta.staticMethodLengths[name], () => true, false);
+        const required = meta.staticMethodLengths[name];
+        d.value = brandWrapOp(d.value, name, required, ANY_RECEIVER, false);
       }
       d.enumerable = true;
       Object.defineProperty(C, name, d);

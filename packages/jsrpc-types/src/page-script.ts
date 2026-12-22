@@ -6,7 +6,9 @@
 
 import type {
   ConsoleEntry,
+  DocumentHistory,
   ExceptionEntry,
+  HistoryEntryRecord,
   JsWindowDrain,
   PackedException,
   PackedResult,
@@ -93,6 +95,10 @@ export interface NavigateOptions {
   // The tab's sessionStorage area for the document's origin (engine target.ts), absent whenever
   // localStorage is: its storage then stays in the isolate too.
   sessionStorage?: Array<[string, string]>;
+  // What this document may know of the tab's session history. A child frame gets the counts and
+  // only its own entry.
+  history?: DocumentHistory;
+  navigationType?: "reload" | "back_forward"; // absent for any other navigation
   // The effective iframe sandbox restrictions for this document, already intersected with its
   // ancestors. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
@@ -142,12 +148,17 @@ export interface ModuleLoadError {
   readonly message: string;
 }
 
+export type HistoryHandling = "replace" | "reload";
+
 export interface SameDocumentNavigationEvent {
   url: string;
   navigationType: "fragment" | "historyApi" | "other";
   kind: string;
   previousUrl: string;
-  historyDelta?: number; // how many entries a traversal (kind "traverse") moved
+  historyDelta?: number; // how many entries a move ("traverse" or "frameStep") went
+  // What a cross-document navigation (kind "navigate") does to the current entry. It adds an
+  // entry when absent.
+  historyHandling?: HistoryHandling;
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -178,6 +189,9 @@ export interface OkReply {
 export interface UnloadReply extends OkReply {
   console?: ConsoleEntry[];
   cookieWrites?: string[];
+  // The document's own history entries, read after its pagehide listeners. The engine keeps them
+  // for the next document that has them.
+  history?: HistoryEntryRecord[];
 }
 
 export interface DrainConsoleReply extends JsWindowDrain {
@@ -237,6 +251,9 @@ export interface IframeContentParams {
   // The doctype of the child's own parse input. The HTML snapshot in `html` drops it, so the
   // identifiers a document type needs arrive here; null when the document declares none.
   doctype?: IframeDoctype | null;
+  // Set when the frame's own script went to the document: the engine's key for it, which the
+  // page's history keeps instead of the URL. `adds` when the navigation adds a step.
+  ownNavigation?: { key: string; adds: boolean };
 }
 
 /** A leading doctype's identifiers, as a DocumentType reports them: absent ids are "". */
@@ -308,6 +325,8 @@ export interface KeyEventInit extends ModifierKeys {
   location?: number;
   repeat?: boolean;
   ttyKeyboard?: boolean;
+  /** Editing commands such as "moveWordLeft" that the client sent along with the key. */
+  commands?: string[];
 }
 
 export interface NavigatePost {
@@ -346,7 +365,9 @@ export interface PageScriptSession {
   syncCookies(cookies: string): Promise<OkReply>;
   webStorage(params: WebStorageParams): Promise<WebStorageReply>;
   installBindings(names: string[]): Promise<OkReply>;
-  installIframeContent(params: IframeContentParams): Promise<OkReply>;
+  // Not ok when the iframe is no longer in the document.
+  // The frame is then gone, and the engine drops it.
+  installIframeContent(params: IframeContentParams): Promise<{ ok: boolean }>;
   iframeInstallsSettled(): Promise<OkReply>;
   setFrameBitmap(params: FrameBitmapParams): Promise<FrameBitmapReply>;
   /** Clears a previously displayed child bitmap, e.g. when its next document is refused. */
@@ -473,6 +494,9 @@ export interface UpstreamEvents {
   "kitesurf.frameDetached": { frameId: string };
   "kitesurf.frameLifecycle": { frameId: string; name: "DOMContentLoaded" | "load" };
   "kitesurf.frameNavigated": { frameId: string; url: string; sandbox?: string | null };
+  // The page's history moves a frame back to a document its own script went to.
+  // `key` is the ownNavigation.key that the engine gave for it.
+  "kitesurf.frameRestored": { frameId: string; key: string };
   "kitesurf.frameStoppedLoading": { frameId: string };
   "kitesurf.insertedScriptRan": { url: string; bytes: number; run: "baked" | "stale" | "boa" };
   // localStorage changes on a page with a seeded area, batched per microtask. The engine applies
@@ -486,6 +510,9 @@ export interface UpstreamEvents {
   "kitesurf.navigatedWithinDocument": SameDocumentNavigationEvent & {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
+  // A script's history.go to an entry of another document, which only the engine can load.
+  // `cookieWrites` as for a navigation.
+  "kitesurf.traverseHistory": { delta: number; cookieWrites?: string[] };
   "kitesurf.paintDirty": Record<never, never>;
   // The scene NavigateOptions.earlyScene asks for. The engine streams it as the document's first
   // frame, since the navigation does not return until the document's scripts have run.
