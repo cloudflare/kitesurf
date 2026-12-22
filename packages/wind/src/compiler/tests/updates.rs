@@ -54,6 +54,35 @@ fn bigint_property_names_use_exact_decimal_strings() {
 }
 
 #[test]
+fn numeric_property_names_print_like_numbers() {
+    for (source, expected) in [
+        (
+            "[...[]]; Object.keys({ 1e21: 0, 1e-7: 0, 0.0000001: 0, .5: 0, 0x10: 0, 1_000: 0, \
+             1n: 0, 09: 0, 010: 0 }).join()",
+            "1,8,9,16,1000,1e+21,1e-7,0.5",
+        ),
+        (
+            "const { 1e21: a, 0.0000001: b, 09: c, ...rest } = { 1e21: 1, 1e-7: 2, 9: 3, 7: 4 }; \
+             [a, b, c, Object.keys(rest)].join()",
+            "1,2,3,7",
+        ),
+        (
+            "let a, b; ({ 1e21: a, 1e-7: b = 5 } = { 1e21: 1 }); [a, b].join()",
+            "1,5",
+        ),
+        ("(function ({ 1e21: a }) { return a; })({ 1e21: 6 })", "6"),
+        (
+            "class C { static 1e21 = () => 1; static 1e-7() {} static get 2e21() { return 1; } } \
+             const { get } = Object.getOwnPropertyDescriptor(C, 2e21); \
+             [C[1e21].name, C[1e-7].name, get.name].join()",
+            "1e+21,1e-7,get 2e+21",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
 fn large_numeric_keys_keep_their_unsigned_names_on_element_misses() {
     let source = r#"
         var o = { "2147483648": 11, "-2147483648": 22, "4294967295": 33, "-1": 44 };
