@@ -241,7 +241,8 @@ fn live_bytes_tracks_payloads_through_flatten_and_sweep() {
     let rope = heap.strings.rope(kept, big);
     heap.strings.flatten(rope);
     assert_eq!(heap.strings.live_bytes(), 4 + 30_000 + 30_004);
-    assert_eq!(heap.live_bytes(), heap.strings.live_bytes());
+    let slots = 3 * size_of::<Option<JsStringData>>();
+    assert_eq!(heap.live_bytes(), heap.strings.live_bytes() + slots);
     while heap.roots.pop().is_some() {}
     let mut hooks = NoopHostHooks;
     collect(&mut heap, &[], &mut hooks);

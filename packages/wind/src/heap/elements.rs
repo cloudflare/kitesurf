@@ -449,6 +449,12 @@ impl ElementsArena {
         self.slots.buffer_bytes()
     }
 
+    /// Returns what the live elements buffers take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.slots.held_bytes()
+    }
+
     /// Recomputes the buffer bytes by scanning live buffers. The accounting check compares
     /// them with the tracked total.
     pub fn recompute_bytes(&self) -> usize {
