@@ -241,6 +241,7 @@ pub(super) fn take_ephemeron_visits() -> usize {
 
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
+    heap.key_strings.clear();
     let mut marks = Marks::new(heap);
     let mut work: Vec<Value> = Vec::new();
     work.extend_from_slice(heap.roots.values());

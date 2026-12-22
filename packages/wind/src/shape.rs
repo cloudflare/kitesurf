@@ -564,7 +564,7 @@ impl DictObject {
     }
 
     /// Iterates entries in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = &DictEntry> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DictEntry> {
         self.entries.iter()
     }
 

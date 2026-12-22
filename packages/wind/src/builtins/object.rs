@@ -156,7 +156,7 @@ pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
 pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
     match key {
         KeyKind::Index(index) => sval(vm, &index.to_string()),
-        KeyKind::Atom(atom) => if let Some(symbol) = atom.symbol_id() { Value::from_symbol(symbol) } else { let text = vm.atoms.resolve(atom).unwrap_or("").to_owned(); let id = if text.is_ascii() { vm.heap.strings.intern_latin1(text.as_bytes()) } else { vm.heap.strings.intern_str(&text) }; Value::from_string(id) }
+        KeyKind::Atom(atom) => crate::vm::atom_key_value(vm, atom),
     }
 }
 /// Returns all own keys in spec order: indices, string names, then symbols.
@@ -542,6 +542,9 @@ fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Val
     let target = nn(arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(target);
+        if let Some(id) = target.as_object() && let Some(out) = collect_plain(vm, id, mode)? {
+            return make_array_owned(vm, out);
+        }
         let host_object = is_host_object(vm, target);
         let mut out = Vec::with_capacity(0);
         for key in keys_of(vm, host, target, false)? {
@@ -555,6 +558,30 @@ fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Val
         }
         make_array_owned(vm, out)
     })
+}
+/// Lists a plain object at once, unless a getter could change it in between.
+fn collect_plain(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Vec<Value>>> {
+    let Some(properties) = crate::vm::plain_object::enumerable_properties(vm, id) else {
+        return Ok(None);
+    };
+    if mode != 0 && properties.iter().any(|property| property.flags.is_accessor()) {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(properties.len());
+    for property in properties {
+        let item = match mode {
+            0 => crate::vm::atom_key_value(vm, property.name),
+            1 => property.value,
+            _ => {
+                let key = crate::vm::atom_key_value(vm, property.name);
+                vm.root_temp(key);
+                super::make_array(vm, &[key, property.value])?
+            }
+        };
+        vm.root_temp(item);
+        out.push(item);
+    }
+    Ok(Some(out))
 }
 fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 0) }
 fn object_values(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 1) }

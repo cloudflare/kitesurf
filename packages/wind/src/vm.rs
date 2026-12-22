@@ -24,6 +24,7 @@ mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) mod ops;
+pub(crate) mod plain_object;
 pub(crate) mod arguments;
 mod private_ops;
 mod property;
@@ -46,7 +47,7 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
-pub(crate) use property::typed_array_get;
+pub(crate) use property::{atom_key_value, typed_array_get};
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
