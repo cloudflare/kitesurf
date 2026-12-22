@@ -15,6 +15,7 @@ import {
   renameSync,
 } from "node:fs";
 import { copyFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BRIDGE_GLUE } from "./bridge-glue.mjs";
@@ -516,11 +517,17 @@ console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
 }
 // REFLECT-INTRINSICS-PASS-END
 
-console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
-copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
+console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
+{
+  // V8 parses this file again for each page, so its comments and long names cost time.
+  const { transformSync } = createRequire(resolve(ROOT, "packages/page-script/package.json"))("esbuild");
+  const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
+  const options = { minify: true, keepNames: true, target: "esnext", format: "esm" };
+  writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), transformSync(glue, options).code);
+}
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
-const glueDts = `// Companion declaration for kitesurf_core.glue.js (verbatim copy of
+const glueDts = `// Companion declaration for kitesurf_core.glue.js (minified copy of
 // the wasm-bindgen JS glue). The Wrangler "Text" rule on **/*.glue.js
 // makes the import yield the file's contents as a string, which we
 // embed in the eval sandbox's module bundle.
