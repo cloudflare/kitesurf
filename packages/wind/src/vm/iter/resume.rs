@@ -11,7 +11,7 @@ use super::builtin::array_item;
 use super::gen_impl::*;
 use super::*;
 use crate::compiler::bytecode::decode_bx;
-use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator};
+use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
 use crate::vm::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use crate::vm::{
@@ -100,6 +100,14 @@ pub(super) fn iterates_itself(vm: &mut Vm, source: Value) -> Option<Value> {
     unchanged.then_some(next)
 }
 
+/// Gives a frame back the registers that its function saved. It saves all of them again later,
+/// and one left out here would keep an old value alive until then.
+pub(super) fn restore(registers: &mut [Value], saved: &[Value]) {
+    let count = saved.len().min(registers.len());
+    registers[..count].copy_from_slice(&saved[..count]);
+    registers[count..].fill(Value::UNDEFINED);
+}
+
 /// Makes room for a suspended generator above all registers that are in use, and moves it there.
 /// The generator itself gets the first register, which belongs to no function.
 fn enter(
@@ -115,17 +123,14 @@ fn enter(
         flags: FRAME_IS_GENERATOR | consumer.flags,
         ..Place::new(base, usize::from(position.argc))
     };
-    let frame = push_generator(vm, position.closure, place)?;
-    // Pushing the frame can cut or overwrite what is above the caller, so this comes after it.
-    // The generator saves all of these later, and one left out would keep an old value alive.
+    let frame = push_suspended(vm, position.closure, place)?;
+    // Pushing the frame can cut or overwrite what is above the caller.
+    // So nothing gets its registers before that.
     vm.regs[base - 1] = Value::from_object(generator);
     let data = vm.heap.generators.get_raw(position.payload);
     let saved = data.and_then(|data| data.saved.get(GEN_META..));
-    let saved = saved.unwrap_or_default();
     let registers = &mut vm.regs[base..frame.reg_end as usize];
-    let count = saved.len().min(registers.len());
-    registers[..count].copy_from_slice(&saved[..count]);
-    registers[count..].fill(Value::UNDEFINED);
+    restore(registers, saved.unwrap_or_default());
     Some(base)
 }
 
@@ -190,7 +195,7 @@ fn resume(
 }
 
 #[inline(never)]
-fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
+pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
     let data = vm.heap.generators.get_raw_mut(payload);
     let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
     let mut list = list.unwrap_or_default();
@@ -201,10 +206,10 @@ fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
     }
 }
 
-/// Closures that share variables with a suspended generator use the cells. The copies of those
-/// variables would only keep values alive that a closure has replaced since.
+/// Closures that share variables with a suspended function use the cells. The copies of those in
+/// `saved`, from `first` on, would only keep values alive that a closure has replaced since.
 #[inline(never)]
-fn close_captured(vm: &mut Vm, payload: u32, reg_base: u32) {
+pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: u32) {
     let data = vm.heap.generators.get_raw_mut(payload);
     let list = data.map(|mut data| core::mem::take(&mut data.saved_upvalues));
     let mut list = list.unwrap_or_default();
@@ -213,7 +218,7 @@ fn close_captured(vm: &mut Vm, payload: u32, reg_base: u32) {
         return;
     };
     for &(offset, _) in &list {
-        if let Some(copy) = data.saved.get_mut(GEN_META + usize::from(offset)) {
+        if let Some(copy) = data.saved.get_mut(first + usize::from(offset)) {
             *copy = Value::UNDEFINED;
         }
     }
@@ -253,7 +258,7 @@ fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
     loop {
         let payload = payload_of(vm, frame);
         if vm.open_upvals_top > frame.reg_base {
-            close_captured(vm, payload, frame.reg_base);
+            close_captured(vm, payload, GEN_META, frame.reg_base);
         }
         if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
             data.state = GeneratorState::SuspendedYield;

@@ -51,12 +51,15 @@ pub(super) fn yield_op(
     instr_pc: u32,
     base: usize,
 ) -> ExtOutcome {
+    if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
+        return iter::await_in_async_fn(vm, host, base + usize::from(args.b0()), instr_pc);
+    }
     let value = read_reg(vm, base, args.b0());
     let dest = base + usize::from(args.reg0());
     if op == ExtOp::Await && iter::is_async_gen_frame(vm) {
         return iter::handle_await(vm, host, value, dest, args.arg0, instr_pc);
     }
-    if op == ExtOp::Await && !iter::is_async_fn_frame(vm) {
+    if op == ExtOp::Await {
         return match await_value(vm, host, value) {
             Ok(value) => {
                 set_dest(vm, dest, value);
