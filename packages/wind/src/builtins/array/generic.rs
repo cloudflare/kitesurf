@@ -6,7 +6,9 @@
 //! index-aware `[[HasProperty]]`, strict `[[Set]]`/`[[Delete]]`, and species.
 
 use crate::atom::Atom;
-use crate::builtins::object::{Desc, KeyKind, define_data, define_own, get_global, own_entry};
+use crate::builtins::object::{
+    Desc, KeyKind, define_data, define_own, element_value, get_global, own_entry,
+};
 use crate::builtins::proxy;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err, fresh_object};
@@ -19,52 +21,6 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
-
-/// Applies the sloppy-mode `this` coercion of `OrdinaryCallBindThis` to a
-/// callback invoked by an Array builtin.
-pub(super) fn coerce_callback_this(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callback: Value,
-    this_arg: Value,
-) -> R<Value> {
-    let Some(id) = callback.as_object() else {
-        return Ok(this_arg);
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure {
-        return Ok(this_arg);
-    }
-    let strict = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-        .and_then(|chunk| {
-            vm.chunks
-                .get(chunk)
-                .and_then(|entry| entry.as_resident())
-                .map(|body| body.flags.has(ChunkFlags::STRICT))
-        })
-        .unwrap_or(false);
-    if strict {
-        return Ok(this_arg);
-    }
-    if this_arg.is_nullish() {
-        return Ok(vm
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object));
-    }
-    if this_arg.is_object() {
-        return Ok(this_arg);
-    }
-    let boxed = crate::builtins::number::box_primitive(vm, host, this_arg)?;
-    Ok(if boxed.is_undefined() {
-        this_arg
-    } else {
-        boxed
-    })
-}
 
 /// Returns true when `value` is callable, unwrapping live proxies.
 /// Mirrors `vm::property::is_callable`, which is not reachable from builtins.
@@ -288,6 +244,69 @@ pub(super) fn has_at(
         cursor = header.proto;
     }
     Ok(false)
+}
+
+/// Reads an own element of an array. Any step of a loop over the array may change it, so this
+/// decides anew each time, but with one lookup where `has_at` and `get_at` need two.
+#[inline]
+fn own_element(vm: &Vm, target: Value, index: u64) -> Option<Value> {
+    let id = target.as_object()?;
+    if vm.heap.kind_of(id) != ObjectKind::Array {
+        return None;
+    }
+    element_value(vm, id, u32::try_from(index).ok()?)
+}
+
+/// Reads an element that `HasProperty` finds, and returns `None` for a hole. Both ways spend
+/// the same fuel, so the limit does not depend on how an array is stored.
+#[inline]
+pub(super) fn present_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<Option<Value>> {
+    if let Some(value) = own_element(vm, target, index) {
+        vm.charge_work(2 * ELEMENT_ACCESS_WORK)?;
+        return Ok(Some(value));
+    }
+    if !has_at(vm, host, target, index)? {
+        return Ok(None);
+    }
+    super::get_at(vm, host, target, index).map(Some)
+}
+
+/// Reads an element for a method that treats a hole as `undefined`. The object `{ length: n }`
+/// only tells `Array.from` how often to call its function, and has nothing to look up.
+#[inline]
+pub(super) fn value_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    index: u64,
+) -> R<Value> {
+    let known = match own_element(vm, target, index) {
+        None if is_only_length(vm, target) => Some(Value::UNDEFINED),
+        element => element,
+    };
+    match known {
+        Some(value) => vm.charge_work(ELEMENT_ACCESS_WORK).map(|()| value),
+        None => super::get_at(vm, host, target, index),
+    }
+}
+
+fn is_only_length(vm: &mut Vm, target: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let shape = vm.heap.shapes.shape(header.shape);
+    header.kind == ObjectKind::Ordinary
+        && shape.is_some_and(|shape| shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH)
+        && header
+            .elements
+            .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
+        && crate::vm::inherits_no_index(vm, header.proto)
 }
 
 const NOT_WRITABLE: &str = "inherited property is not writable";
@@ -661,21 +680,24 @@ pub(super) fn create_data_property_or_throw(
     let Some(id) = target.as_object() else {
         return Err(err(ErrorKind::TypeError, "result is not an object"));
     };
-    let atom = index_atom(vm, index);
     let header = vm.heap.header(id);
+    // An array without named properties has no index among them. Most results are such arrays,
+    // and turning every index into a name costs more than the write.
+    let atom = (header.shape != ShapeId::DENSE_ARRAY).then(|| index_atom(vm, index));
     if !is_proxy_header(header)
         && header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
         && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
         && header.is_extensible()
         && index < u64::from(u32::MAX)
-        && !own_has_atom(vm, header, atom)
+        && !atom.is_some_and(|atom| own_has_atom(vm, header, atom))
         && let Ok(slot) = u32::try_from(index)
         && let Some(elements) = ensure_elements(vm, id)
     {
         vm.heap.elements.set_elem(elements, slot, value);
         return Ok(());
     }
+    let atom = atom.unwrap_or_else(|| index_atom(vm, index));
     let defined = if is_proxy_header(header) {
         normalize_proxy(vm, id, header);
         let desc = PropDesc::data(value, true, true, true);

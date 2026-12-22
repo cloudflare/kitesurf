@@ -58,6 +58,13 @@ impl RootStack {
         self.values.pop()
     }
 
+    /// Drops the values rooted since there were `len`. A loop can do this in every step, where
+    /// opening and closing a frame would cost more than the step itself.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
     /// Records a new root frame and returns its base depth.
     pub fn push_frame(&mut self) -> usize {
         let base = self.values.len();

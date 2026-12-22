@@ -15,6 +15,8 @@ mod ops;
 pub(crate) use ops::{iterator_at, iterator_step};
 mod sort_host;
 #[cfg(test)]
+mod callback_tests;
+#[cfg(test)]
 mod extra_tests;
 #[cfg(test)]
 mod host_tests;
@@ -38,13 +40,14 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property};
+use crate::vm::{
+    Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback,
+};
 use from::{array_from, array_of};
 use generic::{
-    array_length_writable, charged_dense, coerce_callback_this, construct_species,
-    create_data_property_or_throw, define_values, delete_at, dense_mutable, elements_have_holes,
-    has_at, index_atom, is_callable, is_constructor, proto_range_clear, put_at, species_info,
-    to_object,
+    array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
+    define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
+    is_constructor, present_at, proto_range_clear, put_at, species_info, to_object, value_at,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
