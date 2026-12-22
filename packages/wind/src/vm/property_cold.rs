@@ -140,7 +140,7 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         return Ok(());
     }
     let props = shape_chain_props(vm, header.shape);
-    let mut dict = DictObject::new();
+    let mut dict = DictObject::with_capacity(props.len() + 1);
     for (atom, offset, flags) in props {
         let value = read_own_slot(vm, id, header, offset);
         dict.insert(atom, flags, value, Value::UNDEFINED);
@@ -223,21 +223,7 @@ pub(crate) fn define_data_property(
     if header.flags & FLAG_EXTENSIBLE == 0 {
         return Ok(false);
     }
-    let next_shape = vm.heap.shapes.transition(header.shape, atom, flags);
-    if next_shape == ShapeId::DICT {
-        return dict_define(vm, id, atom, flags, value, Value::UNDEFINED);
-    }
-    let offset = vm
-        .heap
-        .shapes
-        .shape(next_shape)
-        .map(|shape| shape.prop_count().saturating_sub(1))
-        .unwrap_or(0);
-    let mut next_header = header;
-    next_header.shape = next_shape;
-    vm.heap.set_header(id, &next_header);
-    write_own_slot(vm, id, offset, value)?;
-    bump_proto_if_needed(vm, id);
+    super::property::add_property(vm, id, atom, flags, value)?;
     Ok(true)
 }
 /// Defines or merges an own accessor property, storing it in dictionary storage.
@@ -695,6 +681,9 @@ fn delete_property_raw(
     let Some(id) = value.as_object() else {
         return Ok(true);
     };
+    if let Some(deleted) = super::plain_object::delete(vm, id, atom) {
+        return Ok(deleted);
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let base = vm.enter_roots();

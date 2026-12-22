@@ -766,7 +766,7 @@ pub(super) fn make_array_iterator(
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
-            SlabClass::Class0,
+            SlabClass::Class2,
             ShapeId::EMPTY,
             proto_value.as_object(),
         );

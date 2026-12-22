@@ -277,3 +277,94 @@ fn repeated_bind_reuses_trampoline_and_chunk() {
         "0,bound f"
     );
 }
+
+#[test]
+fn bound_functions_describe_their_target() {
+    for (source, expected) in [
+        (
+            "function f(a, b) {} const b = f.bind(null, 1); \
+             [b.name, b.length, Object.getOwnPropertyNames(b), f.name, f.length, \
+             f.prototype.constructor === f].join()",
+            "bound f,1,length,name,f,2,true",
+        ),
+        (
+            "const d = Object.getOwnPropertyDescriptors((function f() {}).bind()); \
+             JSON.stringify([d.length, d.name])",
+            "[{\"value\":0,\"writable\":false,\"enumerable\":false,\"configurable\":true},\
+              {\"value\":\"bound \
+              f\",\"writable\":false,\"enumerable\":false,\"configurable\":true}]",
+        ),
+        (
+            "(() => {}).bind().name + '|' + ((a, b) => {}).bind(1, 2, 3, 4).length",
+            "bound |0",
+        ),
+        (
+            "(function f(a, b, c) {}).bind(0, 1).bind(0, 1).name",
+            "bound bound f",
+        ),
+        (
+            "({ '\u{e9}\u{4f60}'() {} })['\u{e9}\u{4f60}'].bind().name",
+            "bound \u{e9}\u{4f60}",
+        ),
+        (
+            "Math.max.bind(null, 1).name + Math.max.bind(null, 1).length",
+            "bound max1",
+        ),
+        (
+            "const p = new Proxy(function p(a) {}, {}); p.bind(null).name + p.bind(null).length",
+            "bound p1",
+        ),
+        (
+            "class C { static name() {} static length = 2.7 } const b = C.bind(); [b.name, \
+                 b.length].join()",
+            "bound ,2",
+        ),
+        (
+            "function f(a) {} delete f.name; delete f.length; [f.bind().name, \
+                 f.bind().length].join()",
+            "bound ,0",
+        ),
+        (
+            "function f(a) {} f.extra = 1; const reads = []; \
+             Object.defineProperty(f, 'name', { get() { reads.push('name'); return 'got' } }); \
+             [f.bind().name, f.bind().length, reads.length].join()",
+            "bound got,1,2",
+        ),
+        (
+            "[Infinity, -Infinity, NaN, '3', -2].map((value) => Object.defineProperty( \
+                 function () {}, 'length', { value }).bind(null, 1).length).join()",
+            "Infinity,0,0,0,0",
+        ),
+        (
+            "class A {} class B extends A {} const alone = Object.setPrototypeOf(function () {}, \
+                 null); \
+             [B.bind(), Function.prototype.bind.call(alone)] \
+                 .map((bound) => [A, null].indexOf(Object.getPrototypeOf(bound))).join()",
+            "0,1",
+        ),
+        (
+            "const one = (function () { return arguments.length }).bind(), two = \
+                 Math.max.bind(null); \
+             one.extra = 1; [one(), one(1, 2), two(3, 9), two(), 'extra' in two].join()",
+            "0,2,9,-Infinity,false",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn binding_a_new_function_creates_only_the_bound_one() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var make = () => function f(a) { return a }; make().bind(null)(1); 0")
+        .expect("setup");
+    let mut objects = |source: &str| {
+        let before = engine.realm_mut().vm.heap.alloc_count();
+        engine.eval_script(source).expect("script");
+        engine.realm_mut().vm.heap.alloc_count() - before
+    };
+    let base = objects("make(); 0");
+    assert_eq!(objects("make().bind(null); 0") - base, 1);
+    assert_eq!(objects("make().bind(null, 1); 0") - base, 2);
+}

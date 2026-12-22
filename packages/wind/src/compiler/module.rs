@@ -616,10 +616,13 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let entries = self.arena.prop_items(props);
-        let key_count = entries
-            .iter()
-            .filter(|id| !matches!(self.arena.props[id.0 as usize], PropAst::Spread { .. }))
-            .count();
+        // How many properties a spread adds is unknown. Assuming a few keeps the most common
+        // copies in one allocation.
+        let expected = |id: &PropId| match self.arena.props[id.0 as usize] {
+            PropAst::Spread { .. } => 3,
+            _ => 1,
+        };
+        let key_count: usize = entries.iter().map(expected).sum();
         let class = if key_count == 0 {
             2u16
         } else if key_count <= 2 {

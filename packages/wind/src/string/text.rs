@@ -66,6 +66,36 @@ impl StringArena {
         }
     }
 
+    /// Returns the string as ASCII text, copied to `buffer` when it is a short rope. A script
+    /// often joins a key right before its use, and to flatten that takes three allocations.
+    pub(crate) fn short_ascii<'a>(&'a self, id: StringId, buffer: &'a mut [u8]) -> Option<&'a str> {
+        let kind = self.get(id).map(|data| &data.kind);
+        if !matches!(kind, Some(StringKind::Rope { .. })) {
+            return self.ascii_text(id);
+        }
+        let copy = buffer.get_mut(..self.len(id) as usize)?;
+        self.copy_ascii(id, copy)?;
+        std::str::from_utf8(copy).ok()
+    }
+
+    /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
+    /// cannot call itself more often than there are characters.
+    fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
+        if let Some(text) = self.ascii_text(id) {
+            if text.len() != out.len() {
+                return None;
+            }
+            out.copy_from_slice(text.as_bytes());
+            return Some(());
+        }
+        let StringKind::Rope { left, right, .. } = self.get(id)?.kind else {
+            return None;
+        };
+        let (start, end) = out.split_at_mut_checked(self.len(left) as usize)?;
+        self.copy_ascii(left, start)?;
+        self.copy_ascii(right, end)
+    }
+
     pub(crate) fn same_text(&self, left: StringId, right: StringId) -> bool {
         left == right
             || self.len(left) == self.len(right) && self.compare(left, right) == Ordering::Equal
@@ -134,6 +164,31 @@ mod tests {
             }
             if let Some(text) = arena.ascii_text(a) {
                 assert_eq!(text, arena.to_rust_string_lossy(a));
+            }
+        }
+    }
+
+    #[test]
+    fn short_ropes_are_read_through_a_buffer() {
+        let (mut arena, samples) = arena_with_samples();
+        let key = arena.intern_latin1(b"key");
+        let digits = arena.intern_latin1(b"123");
+        let mut rope = arena.rope(key, digits);
+        let mut buffer = [0; 16];
+        assert_eq!(arena.short_ascii(rope, &mut buffer), Some("key123"));
+        assert_eq!(arena.ascii_text(rope), None);
+        rope = arena.rope(digits, rope);
+        rope = arena.rope(rope, rope);
+        assert_eq!(arena.short_ascii(rope, &mut buffer), None);
+        let mut buffer = [0; 18];
+        let text = arena.short_ascii(rope, &mut buffer);
+        assert_eq!(text, Some("123key123123key123"));
+        for id in samples {
+            let mut buffer = [0; 32];
+            let copied = arena.to_rust_string_lossy(id);
+            match arena.short_ascii(id, &mut buffer) {
+                Some(text) => assert_eq!(text, copied),
+                None => assert_eq!(arena.ascii_text(id), None, "{copied}"),
             }
         }
     }

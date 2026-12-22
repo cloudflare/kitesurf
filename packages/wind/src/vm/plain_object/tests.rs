@@ -1,0 +1,294 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Every shortcut has to give what the general path gives, so most cases run on an object with a
+//! shape and on one without.
+
+use crate::Engine;
+use crate::value::ShapeId;
+
+fn eval(source: &str) -> String {
+    crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn has_shape(engine: &mut Engine, expression: &str) -> bool {
+    let source = format!("globalThis.probe = {expression}; 0");
+    engine.eval_script(&source).expect(&source);
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.atoms.intern("probe");
+    let value = vm.global_binding(atom).expect("probe").value;
+    vm.heap.shape_of(value.as_object().expect("object")) != ShapeId::DICT
+}
+
+#[test]
+fn definitions_that_a_shape_can_describe_keep_it() {
+    let mut engine = Engine::new().expect("engine");
+    for expression in [
+        "Object.defineProperty({}, 'a', { value: 1 })",
+        "Object.defineProperty({ a: 1, b: 2 }, 'a', { enumerable: false })",
+        "Object.defineProperties({ a: 1 }, { a: { writable: false }, b: { value: 1 } })",
+        "Object.defineProperty(function () {}, 'prototype', { writable: false })",
+        "Object.defineProperty([1], 'tag', { value: 1 })",
+        "Object.create({}, { a: { value: 1 } })",
+        "Object.freeze({ a: 1, b: 2 })",
+        "Object.seal(Object.freeze({ a: 1 }))",
+        "Object.assign({}, { a: 1, b: 2 })",
+        "Object.getOwnPropertyDescriptor({ a: 1 }, 'a')",
+        "Object.fromEntries([['a', 1]])",
+        "(function f(a) {}).bind(null, 1)",
+        "Object.keys",
+        "Math",
+    ] {
+        assert!(has_shape(&mut engine, expression), "{expression}");
+    }
+    for expression in [
+        "Object.defineProperty({}, 'a', { get() {} })",
+        "Object.defineProperty({}, '5', { value: 1 })",
+        "Object.freeze({ get a() { return 1 } })",
+        "Object.defineProperty([1], 'length', { writable: false })",
+    ] {
+        assert!(!has_shape(&mut engine, expression), "{expression}");
+    }
+}
+
+const COMPARE: &str = "
+    const log = [];
+    const attempt = (f) => { try { f() } catch (error) { log.push(error.name) } };
+    const show = (o) => Reflect.ownKeys(o).map((key) => {
+        const { value, get, ...flags } = Object.getOwnPropertyDescriptor(o, key);
+        const bits = Object.values(flags).map((flag) => flag === true ? 1 : 0).join('');
+        return String(key) + (get ? 'get' : value) + ':' + bits;
+    }).join();
+    const makers = [
+        () => ({ a: 1, b: 2, c: 3 }),
+        () => { const o = { x: 0, a: 1, b: 2, c: 3 }; delete o.x; return o },
+    ];
+    const run = (change) => makers.map((make) => {
+        log.length = 0; const o = make(); change(o); return [show(o), ...log].join('|') });
+";
+
+#[test]
+fn changes_do_the_same_with_and_without_a_shape() {
+    for (change, expected) in [
+        ("o.d = 4; o.a = 5", "a5:111,b2:111,c3:111,d4:111"),
+        ("delete o.b; o.b = 7", "a1:111,c3:111,b7:111"),
+        (
+            "o['d' + 1] = 4; delete o['d' + 1]; o['a' + ''] = 9",
+            "a9:111,b2:111,c3:111",
+        ),
+        (
+            "Object.defineProperty(o, 'd', { value: 4 })",
+            "a1:111,b2:111,c3:111,d4:000",
+        ),
+        (
+            "Object.defineProperty(o, 'b', { enumerable: false }); o.b = 3",
+            "a1:111,b3:101,c3:111",
+        ),
+        (
+            "Object.defineProperty(o, 'b', { writable: false }); attempt(() => { o.b = 3 })",
+            "a1:111,b2:011,c3:111|TypeError",
+        ),
+        (
+            "Object.defineProperty(o, 'b', { configurable: false }); \
+             attempt(() => delete o.b); attempt(() => delete o.none); \
+             attempt(() => Object.defineProperty(o, 'b', { enumerable: false }))",
+            "a1:111,b2:110,c3:111|TypeError|TypeError",
+        ),
+        (
+            "Object.freeze(o); attempt(() => { o.a = 2 }); attempt(() => { o.z = 2 }); \
+             attempt(() => delete o.a); log.push(Object.isFrozen(o))",
+            "a1:010,b2:010,c3:010|TypeError|TypeError|TypeError|true",
+        ),
+        (
+            "Object.seal(o); o.a = 2; attempt(() => delete o.a); attempt(() => { o.z = 2 }); \
+             log.push(Object.isSealed(o), Object.isFrozen(o))",
+            "a2:110,b2:110,c3:110|TypeError|TypeError|true|false",
+        ),
+        (
+            "Object.preventExtensions(o); attempt(() => { o.z = 1 }); delete o.c",
+            "a1:111,b2:111|TypeError",
+        ),
+        (
+            "o[Symbol.for('s')] = 1; o[5] = 2; o['x' + 1] = 3; log.push(5 in o, 'x1' in o)",
+            "52:111,a1:111,b2:111,c3:111,x13:111,Symbol(s)1:111|true|true",
+        ),
+        (
+            "Object.assign(o, { b: 5, d: 6 }, null, { d: 7 }, 'z')",
+            "0z:111,a1:111,b5:111,c3:111,d7:111",
+        ),
+        (
+            "log.push(...['a', 'z', 'toString', 'a' + 1, 5, Symbol.iterator] \
+                .map((key) => o.hasOwnProperty(key) && Object.hasOwn(o, key)))",
+            "a1:111,b2:111,c3:111|true|false|false|false|false|false",
+        ),
+        (
+            "log.push(Object.keys(o).join(''), Object.values(o).join(''), \
+                 Object.entries(o).join(';'))",
+            "a1:111,b2:111,c3:111|abc|123|a,1;b,2;c,3",
+        ),
+    ] {
+        let source = format!(
+            "(() => {{ 'use strict'; {COMPARE} \
+             const seen = run((o) => {{ {change} }}); \
+             return seen[0] === seen[1] ? seen[0] : seen.join(' differs from ') }})()"
+        );
+        assert_eq!(eval(&source), expected, "{change}");
+    }
+}
+
+#[test]
+fn assigning_runs_what_setters_getters_and_prototypes_ask_for() {
+    for (source, expected) in [
+        (
+            "const source = { get a() { delete source.b; \
+                 Object.defineProperty(source, 'c', { enumerable: false }); return 1 }, b: 2, c: \
+                 3, d: 4 }; \
+             Object.keys(Object.assign({}, source)).join()",
+            "a,d",
+        ),
+        (
+            "const source = { get a() { Object.defineProperty(source, 'h', { enumerable: true }); \
+                 return 1 } }; \
+             Object.defineProperty(source, 'h', { value: 2, configurable: true }); \
+             Object.keys(Object.assign({}, source)).join()",
+            "a,h",
+        ),
+        (
+            "const source = { a: 1, b: 2 }, target = { set a(v) { source.b = v + 10 } }; \
+             Object.assign(target, source).b",
+            "11",
+        ),
+        (
+            "const source = JSON.parse('{\"__proto__\":{\"x\":5},\"y\":1}'); \
+             const target = Object.assign({}, source), copy = { z: 0, ...source }; \
+             [target.x, Object.keys(target), copy.x, Object.keys(copy)].join()",
+            "5,y,,z,__proto__,y",
+        ),
+        (
+            "let seen; Object.defineProperty(Object.prototype, 'late', { set(v) { seen = v }, \
+                 configurable: true }); \
+             const target = Object.assign({}, { late: 3 }), copy = { a: 1, ...{ late: 4 } }; \
+             delete Object.prototype.late; [seen, Object.keys(target).length, copy.late].join()",
+            "3,0,4",
+        ),
+        (
+            "const parent = Object.defineProperty({}, 'fixed', { value: 1 }), child = \
+                 Object.create(parent); \
+             let name; try { Object.assign(child, { free: 1, fixed: 2 }) } catch (e) { name = \
+             e.name } \
+             child.fixed = 3; child['fix' + 'ed'] = 4; [name, child.free, child.fixed, \
+             Object.keys(child)].join()",
+            "TypeError,1,1,free",
+        ),
+        (
+            "const s = Symbol('s'), target = Object.assign({}, { [s]: 1, a: 2 }); [target[s], \
+                 target.a].join()",
+            "1,2",
+        ),
+        (
+            "Object.keys(Object.assign({ z: 1 }, { 2: 'b', 1: 'a', c: 0 })).join()",
+            "1,2,z,c",
+        ),
+        (
+            "class P { #hidden = 1; shown = 2; read() { return this.#hidden } } \
+             const p = new P(), copy = Object.assign({}, p), more = { a: 0, ...p }; \
+             [Object.keys(copy), Object.keys(more), p.read()].join()",
+            "shown,a,shown,1",
+        ),
+        (
+            "const { a, ...rest } = { a: 1, b: 2, c: 3 }; const all = { b: 0, ...rest, ...null, \
+                 d: 4 }; \
+             JSON.stringify([rest, all])",
+            "[{\"b\":2,\"c\":3},{\"b\":2,\"c\":3,\"d\":4}]",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn descriptors_are_read_and_created_as_specified() {
+    for (source, expected) in [
+        (
+            "const d = Object.create({ value: 1, enumerable: 'yes' }, { writable: { get: () => 0 \
+                 } }); \
+             JSON.stringify(Object.getOwnPropertyDescriptor(Object.defineProperty({}, 'a', d), \
+             'a'))",
+            "{\"value\":1,\"writable\":false,\"enumerable\":true,\"configurable\":false}",
+        ),
+        (
+            "const seen = []; Object.defineProperty({}, 'a', new Proxy({ value: 1 }, { \
+                 has(t, k) { seen.push('has ' + k); return k in t }, \
+                 get(t, k) { seen.push('get ' + k); return t[k] } })); seen.join()",
+            "has enumerable,has configurable,has value,get value,has writable,has get,has set",
+        ),
+        (
+            "Object.prototype.get = () => 1; let name; \
+             try { Object.defineProperty({}, 'a', { value: 1 }) } catch (e) { name = e.name } \
+             delete Object.prototype.get; name",
+            "TypeError",
+        ),
+        (
+            "let hits = 0; Object.defineProperty(Object.prototype, 'value', { set() { hits++ }, \
+                 configurable: true }); \
+             const d = Object.getOwnPropertyDescriptor({ a: 1 }, 'a'); delete \
+             Object.prototype.value; \
+             [d.value, Object.keys(d), hits].join()",
+            "1,value,writable,enumerable,configurable,0",
+        ),
+        (
+            "const get = () => 1, o = Object.defineProperty({}, 'a', { get }); \
+             const d = Object.getOwnPropertyDescriptor(o, 'a'); \
+             [d.get === get, 'set' in d, d.set, Object.keys(d)].join()",
+            "true,true,,get,set,enumerable,configurable",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn readers_notice_a_definition_on_a_prototype() {
+    let source = "class A {} class B extends A {} const b = new B(), seen = []; \
+        const read = () => { for (let i = 0; i < 3; i++) b.v; seen.push(b.v) }; read(); \
+        const define = (o, d) => { Object.defineProperty(o, 'v', { configurable: true, ...d }); \
+        read() }; \
+        define(A.prototype, { value: 1 }); define(A.prototype, { value: 2 }); \
+        define(B.prototype, { value: 3 }); define(B.prototype, { get: () => 4 }); \
+        delete B.prototype.v; read(); define(A.prototype, { writable: true }); \
+        A.prototype.v = 5; read(); b.v = 6; read(); Object.freeze(A.prototype); \
+        const c = new B(); c.v = 7; seen.push(c.v); seen.join()";
+    assert_eq!(eval(source), ",1,2,3,4,2,2,5,6,5");
+}
+
+#[test]
+fn asking_for_unknown_names_does_not_store_them() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var o = { a: 1, k7: 2 }; function ask(n) { let found = 0; \
+             for (let i = 0; i < n; i++) found += o.hasOwnProperty('k' + i) + Object.hasOwn(o, \
+             'q' + i); \
+             return found } ask(3)",
+        )
+        .expect("setup");
+    let before = engine.realm().vm.atoms.live_len();
+    assert_eq!(engine.eval_script("ask(200)").expect("ask"), "1");
+    let stored = engine.realm().vm.atoms.live_len() - before;
+    assert!(stored < 5, "{stored} names");
+}
+
+#[test]
+fn large_maps_keep_their_order_while_keys_come_and_go() {
+    let source = "const map = {}, model = new Map(); let seed = 7; \
+        for (let i = 0; i < 5000; i++) { seed = seed * 48271 % 2147483647; \
+            const key = 'key' + seed % 150; \
+            if ((seed >> 8) % 5 < 2) { delete map[key]; model.delete(key) } else { map[key] = i; \
+            model.set(key, i) } } \
+        let wrong = 0; for (let i = 0; i < 150; i++) wrong += map['key' + i] !== model.get('key' \
+        + i); \
+        const same = Object.keys(map).join() === [...model.keys()].join(); [wrong, same, \
+        model.size > 50].join()";
+    assert_eq!(eval(source), "0,true,true");
+}

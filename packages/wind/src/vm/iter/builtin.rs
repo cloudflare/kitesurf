@@ -57,7 +57,7 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
 
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
-fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
+pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;
@@ -98,17 +98,9 @@ fn step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regs: BuiltinIter) -> Result<
         write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
         array_item(vm, host, next, position)?
     } else {
-        let intrinsics = &vm.intrinsics;
-        match next.as_object() {
+        match advance_builtin(vm, host, iterator, next)? {
+            Some(item) => item,
             None => return Ok(false),
-            id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
-            id if id == intrinsics.map_iterator.next => {
-                collections::map_iterator_step(vm, iterator)?
-            }
-            id if id == intrinsics.set_iterator.next => {
-                collections::set_iterator_step(vm, iterator)?
-            }
-            Some(_) => return Ok(false),
         }
     };
     write(vm, regs.value, item.unwrap_or(Value::UNDEFINED));
@@ -116,6 +108,25 @@ fn step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regs: BuiltinIter) -> Result<
         write(vm, regs.iter + 2, Value::TRUE);
     }
     Ok(true)
+}
+
+/// Advances a built-in iterator without a result object. Returns `None` when `next` is not one
+/// of the original methods, which has to be called then.
+pub(crate) fn advance_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> Result<Option<Option<Value>>, JsError> {
+    let intrinsics = &vm.intrinsics;
+    let item = match next.as_object() {
+        None => return Ok(None),
+        id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
+        id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
+        id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(item))
 }
 
 fn array_item(

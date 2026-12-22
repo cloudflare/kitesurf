@@ -281,10 +281,15 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
     let Some(id) = key.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
-    if let Some(text) = vm.heap.strings.ascii_text(id) {
-        return Ok(vm.atoms.intern(text));
+    Ok(string_to_atom(vm, id))
+}
+
+pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
+    let mut buffer = [0; 40];
+    if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
+        return vm.atoms.intern(text);
     }
-    Ok(vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id)))
+    vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {

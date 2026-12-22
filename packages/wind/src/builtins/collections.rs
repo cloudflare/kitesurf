@@ -29,13 +29,12 @@ use crate::error::ErrorKind;
 use crate::heap::{Entry, FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
+use crate::vm::{NativeFnPtr, Vm, array_from_values, get_element, get_property, set_element};
 use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
-    ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
-    MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto,
-    current_iterator_symbol, define_method, get_dict_value, global_proto, hidden_slot_atom,
-    is_callable_value, require_new, set_dict_entry, this_payload, update_dict_value,
+    ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
+    SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto, current_iterator_symbol, define_method,
+    global_proto, hidden_slot_atom, is_callable_value, require_new, set_dict_entry, this_payload,
     weak_map_store,
 };
 
@@ -292,49 +291,52 @@ fn set_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
     collection_for_each(vm, host, this, args, false, "Set method on non-Set")
 }
 
-#[rustfmt::skip]
-fn create_iterator(vm: &mut Vm, host: Host<'_>, target: Value, ctor_name: &str, kind: u32) -> R<Value> {
-    let proto = global_proto(vm, host, ctor_name)?;
-    let hidden_atom = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
-    let iter_proto = get_property(vm, host, Value::from_object(proto), hidden_atom)?;
-    let Some(iter_proto) = iter_proto.as_object() else { return Err(err(ErrorKind::TypeError, "iterator prototype missing")); };
-    let mut dict = DictObject::new();
-    let target_atom = hidden_slot_atom(vm, HIDDEN_TARGET);
-    let index_atom = hidden_slot_atom(vm, HIDDEN_INDEX);
-    dict.insert(target_atom, PropertyFlags::NONE, target, Value::UNDEFINED);
-    dict.insert(index_atom, PropertyFlags::NONE, Value::from_i32(0), Value::UNDEFINED);
-    let raw = vm.heap.dicts.alloc_raw(dict);
+const ITERATOR_TARGET: u8 = 0;
+const ITERATOR_POSITION: u8 = 1;
+
+/// Creates an iterator over `target`. It has no shape, so the slots of the object itself are
+/// free for its state, and no other object has `kind` in its header.
+fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
+    let ids = if kind <= MAP_ENTRIES {
+        vm.intrinsics.map_iterator
+    } else {
+        vm.intrinsics.set_iterator
+    };
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;
-    header.aux = raw;
-    header.proto = Some(iter_proto);
+    header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
+    header.proto = ids.proto;
     header.aux_u32 = kind;
-    Ok(Value::from_object(vm.rooted_alloc_object(SlabClass::Class3, header)))
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_value(id, ITERATOR_TARGET, target);
+    let start = Value::from_i32(0);
+    vm.heap.set_inline_value(id, ITERATOR_POSITION, start);
+    Value::from_object(id)
 }
 
-fn map_keys(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    create_iterator(vm, host, this, "Map", MAP_KEYS)
+    Ok(create_iterator(vm, this, MAP_KEYS))
 }
 
-fn map_values(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    create_iterator(vm, host, this, "Map", MAP_VALUES)
+    Ok(create_iterator(vm, this, MAP_VALUES))
 }
 
-fn map_entries(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn map_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
-    create_iterator(vm, host, this, "Map", MAP_ENTRIES)
+    Ok(create_iterator(vm, this, MAP_ENTRIES))
 }
 
-fn set_values(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn set_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
-    create_iterator(vm, host, this, "Set", SET_VALUES)
+    Ok(create_iterator(vm, this, SET_VALUES))
 }
 
-fn set_entries(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
-    create_iterator(vm, host, this, "Set", SET_ENTRIES)
+    Ok(create_iterator(vm, this, SET_ENTRIES))
 }
 
 fn collection_step(
@@ -344,54 +346,48 @@ fn collection_step(
     message: &'static str,
     is_map: bool,
 ) -> R<Option<Value>> {
-    let Some(id) = this.as_object() else {
-        return Err(err(ErrorKind::TypeError, message));
-    };
+    let incompatible = || err(ErrorKind::TypeError, message);
+    let id = this.as_object().ok_or_else(incompatible)?;
     let header = vm.heap.header(id);
-    if vm.heap.kind_of(id) != ObjectKind::Ordinary || !range.contains(&header.aux_u32) {
-        return Err(err(ErrorKind::TypeError, message));
-    }
     let kind = header.aux_u32;
-    let target_atom = hidden_slot_atom(vm, HIDDEN_TARGET);
-    let index_atom = hidden_slot_atom(vm, HIDDEN_INDEX);
-    let target =
-        get_dict_value(vm, id, target_atom).ok_or_else(|| err(ErrorKind::TypeError, message))?;
-    let target_kind = if is_map {
-        ObjectKind::Map
-    } else {
-        ObjectKind::Set
-    };
-    let target_id = target
-        .as_object()
-        .filter(|&tid| vm.heap.kind_of(tid) == target_kind)
-        .ok_or_else(|| err(ErrorKind::TypeError, message))?;
-    let payload = vm.heap.header(target_id).payload as u32;
-    let Some(position) = get_dict_value(vm, id, index_atom).and_then(Value::as_f64) else {
+    if header.kind != ObjectKind::Ordinary || !range.contains(&kind) {
+        return Err(incompatible());
+    }
+    let position = vm.heap.inline_value(id, ITERATOR_POSITION);
+    let Some(position) = position.as_f64() else {
         return Ok(None);
     };
+    let target = vm.heap.inline_value(id, ITERATOR_TARGET);
+    let target = target.as_object().ok_or_else(incompatible)?;
+    let payload = vm.heap.header(target).payload as u32;
     let mut cursor = position as u64;
     let item = if is_map {
-        next_map_item(vm, payload, &mut cursor, kind)?
+        next_map_item(vm, payload, &mut cursor, kind)
     } else {
-        next_set_item(vm, payload, &mut cursor, kind)?
+        next_set_item(vm, payload, &mut cursor, kind)
     };
     // An exhausted iterator stays done even when the collection grows again afterwards,
     // so it keeps no position at all.
     let position = item.map_or(Value::UNDEFINED, |_| Value::from_number(cursor as f64));
-    update_dict_value(vm, id, index_atom, position);
+    vm.heap.set_inline_value(id, ITERATOR_POSITION, position);
     Ok(item)
 }
 
-#[rustfmt::skip]
-fn next_map_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> R<Option<Value>> {
-    let Some((key, value)) = next_entry(vm, payload, cursor) else { return Ok(None); };
-    Ok(Some(match kind { MAP_KEYS => key, MAP_VALUES => value, _ => make_array_owned(vm, vec![key, value])? }))
+fn next_map_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> Option<Value> {
+    let (key, value) = next_entry(vm, payload, cursor)?;
+    Some(match kind {
+        MAP_KEYS => key,
+        MAP_VALUES => value,
+        _ => array_from_values(vm, &[key, value]),
+    })
 }
 
-#[rustfmt::skip]
-fn next_set_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> R<Option<Value>> {
-    let Some(value) = next_entry(vm, payload, cursor) else { return Ok(None); };
-    Ok(Some(if kind == SET_VALUES { value } else { make_array_owned(vm, vec![value, value])? }))
+fn next_set_item(vm: &mut Vm, payload: u32, cursor: &mut u64, kind: u32) -> Option<Value> {
+    let value = next_entry(vm, payload, cursor)?;
+    if kind == SET_VALUES {
+        return Some(value);
+    }
+    Some(array_from_values(vm, &[value, value]))
 }
 
 /// Advances a Map iterator and returns its next value, or `None` at the end.

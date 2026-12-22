@@ -190,14 +190,7 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
 }
 
 fn ensure_dict(vm: &mut Vm, id: Oid) {
-    if vm.heap.header(id).shape == ShapeId::DICT {
-        return;
-    }
-    let raw = vm.heap.alloc_dict(DictObject::new()).raw();
-    let mut header = vm.heap.header(id);
-    header.shape = ShapeId::DICT;
-    header.aux = raw;
-    vm.heap.set_header(id, &header);
+    let _ = crate::builtins::reflect::ensure_dict(vm, id);
 }
 
 fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
