@@ -16,7 +16,7 @@ use crate::compiler::bytecode::{
     decode_bx, encode_abx,
 };
 use crate::compiler::private_atom;
-use crate::error::JsError;
+use crate::error::{JsError, Span};
 use crate::heap::Heap;
 use crate::value::{ChunkId, Value};
 use crate::vm::Vm;
@@ -77,10 +77,21 @@ struct Script {
     literals: Vec<Value>,
 }
 
+/// The stubs of functions next to each other were made together and are next to each other too.
+#[derive(Clone, Copy, Debug)]
+struct Family {
+    first_chunk: u32,
+    first_function: u32,
+    count: u32,
+    script: u32,
+}
+
 /// The stored scripts of one VM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StoredScripts {
     scripts: Vec<Script>,
+    /// Sorted, because chunk ids only grow.
+    families: Vec<Family>,
     counts: StoredCounts,
 }
 
@@ -328,6 +339,12 @@ fn load_children(vm: &mut Vm, script_id: u32, parent: &Record) -> Vec<ChunkId> {
     let Some(first) = records.first() else {
         return Vec::new();
     };
+    vm.stored.families.push(Family {
+        first_chunk: vm.chunks.len() as u32 + 1,
+        first_function: parent.first_child,
+        count: parent.children,
+        script: script_id,
+    });
     let count: u32 = records.iter().map(|record| record.upvalues).sum();
     let at = script.layout.upvalues + first.upvalues_at as usize * 4;
     let upvalues: Vec<u32> = script.file.read(at, count as usize);
@@ -366,6 +383,33 @@ fn compile_again(text: &Arc<str>, proposals: bool) -> Result<Script, JsError> {
     };
     let file = StoredFile::from_bytes(write(&source, options)?);
     Ok(Script::open(file, Arc::clone(text)).expect("`write` returns a stored script"))
+}
+
+/// The source span of the code word at `pc`. Stored functions leave their spans in the file,
+/// because only errors need them.
+pub(crate) fn span_at(vm: &Vm, chunk: ChunkId, pc: usize) -> Option<Span> {
+    let body = vm.chunks.get(chunk)?.as_resident()?;
+    if !body.spans.is_empty() {
+        return body.spans.get(pc).copied();
+    }
+    let id = chunk.0.get();
+    let families = &vm.stored.families;
+    let next = families.partition_point(|family| family.first_chunk <= id);
+    let family = families.get(next.checked_sub(1)?)?;
+    let offset = id - family.first_chunk;
+    if offset >= family.count {
+        return None;
+    }
+    let script = &vm.stored.scripts[family.script as usize];
+    let record = script.records(family.first_function + offset, 1)[0];
+    let packed = script.packed_spans(&record);
+    let mut end = 0;
+    let mut runs = span_runs(&packed, record.source_span.start);
+    let run = runs.find(|(count, _)| {
+        end += count;
+        pc < end
+    });
+    run.map(|(_, span)| span)
 }
 
 impl Vm {
@@ -416,6 +460,12 @@ impl Vm {
     }
 
     fn load_root(&mut self, mut script: Script, script_id: u32) -> Result<ChunkId, JsError> {
+        self.stored.families.push(Family {
+            first_chunk: self.chunks.len() as u32 + 1,
+            first_function: 0,
+            count: 1,
+            script: script_id,
+        });
         let record = script.records(0, 1)[0];
         let root = script.make_stub(
             &record,

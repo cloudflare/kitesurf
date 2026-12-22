@@ -11,10 +11,8 @@ pub(super) fn source_offset(vm: &Vm, frame: &CallFrame) -> u32 {
     let Some(chunk) = vm.chunks.get(frame.chunk) else {
         return 0;
     };
-    let Some(body) = chunk.as_resident() else {
-        return 0;
-    };
-    let Some(span) = body.spans.get(frame.pc.saturating_sub(1) as usize) else {
+    let pc = frame.pc.saturating_sub(1) as usize;
+    let Some(span) = crate::stored::span_at(vm, frame.chunk, pc) else {
         return 0;
     };
     let text = chunk.text.as_ref().and_then(|(source, _)| {

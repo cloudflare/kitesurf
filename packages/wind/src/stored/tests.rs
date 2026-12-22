@@ -323,6 +323,14 @@ fn compare(a: &Vm, left: ChunkId, b: &Vm, right: ChunkId, what: &str) {
     );
     assert_eq!(x.body_start, y.body_start, "{what}: start of the body");
     assert!(y.spans.is_empty() || x.spans == y.spans, "{what}: spans");
+    for (pc, &span) in x.spans.iter().enumerate() {
+        assert_eq!(span_at(b, right, pc), Some(span), "{what}: span {pc}");
+    }
+    assert_eq!(
+        span_at(b, right, x.spans.len()),
+        None,
+        "{what}: no more spans"
+    );
 }
 
 #[test]
@@ -376,6 +384,75 @@ fn functions_names_and_strings_arrive_at_the_first_call() {
     assert!(known(&mut vm, "qInner"));
     assert!(!known(&mut vm, "onlyInInner"));
     assert!(!known(&mut vm, "unusedName"));
+}
+
+/// Messages quote the source, stacks have positions, and a page can read both at once.
+#[test]
+fn errors_have_their_words_and_positions() {
+    let mut catching = String::from("var out = []; var o = { p: {} }, list = [1];\n");
+    for body in [
+        "o.p.q()",
+        "o . missing\n.deep",
+        "new (o.p)",
+        "for (const x of o.p) ;",
+        "const { a: { b } } = o",
+        "[...o.p]",
+        "(0, function named() { throw new Error('é') })()",
+        "list.map(() => { undefinedName })",
+        "new class A { x = o.q.r }",
+        "class B extends Object { constructor() { this.x } } new B",
+        "[...(function* g({ a } = null) {})()]",
+        "[...(function* g(a = 1) { yield a; a() })()]",
+        "JSON.parse('{')",
+        "let t = u; let u",
+    ] {
+        catching += &format!("try {{ {body} }} catch (e) {{ out.push(e.stack) }}\n");
+    }
+    catching += "out.join('\\n')";
+    let usual = run_usual(&catching).expect("usual");
+    assert!(usual.contains("o.p.q is not a function"), "{usual}");
+    assert_eq!(run_stored(&catching).expect("stored"), usual);
+    let part = run(&mut fresh_vm(), top_level_only(&catching), &catching);
+    assert_eq!(part.expect("part"), usual);
+    for text in [
+        "null.x",
+        "'é'; function f() { return [1].map(() => { null.z }) } f()",
+        "let a = 1; a();",
+        "function f() { throw new Error('thrown by the page') } f()",
+    ] {
+        let usual = run_usual(text).expect_err("throws");
+        assert_eq!(run_stored(text).expect_err("throws"), usual, "{text}");
+    }
+}
+
+/// A long script without functions does not keep its text, and then its lines are not known.
+#[test]
+fn texts_are_kept_as_usual() {
+    for text in [
+        format!("'{}'; new Error('x').stack", "\\n".repeat(40_000)),
+        format!(
+            "'{}';\nclass A {{ x = new Error('x').stack }} new A().x",
+            "-".repeat(70_000)
+        ),
+        format!(
+            "'{}';\nfunction f() {{ return new Error('x').stack }} f()",
+            "-".repeat(70_000)
+        ),
+    ] {
+        assert_eq!(
+            run_stored(&text).expect("run"),
+            run_usual(&text).expect("run")
+        );
+    }
+}
+
+#[test]
+fn stacks_name_the_functions_and_the_url() {
+    let source = "function a() { return function b() { return (() => new Error('m'))() } } \
+                  a()().stack";
+    let stack = run_stored(source).expect("stack");
+    assert_eq!(stack, run_usual(source).expect("stack"));
+    assert_eq!(stack.matches(URL).count(), 3, "{stack}");
 }
 
 /// Two pages take turns with one file. A template object, a cached lookup or a loaded function

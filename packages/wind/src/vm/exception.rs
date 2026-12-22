@@ -163,14 +163,8 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         return propagate(vm, instruction_pc);
     }
     if error.span.is_none() {
-        error.span = vm.frames.last().and_then(|frame| {
-            let chunk = vm.chunks.get(frame.chunk)?;
-            chunk
-                .as_resident()?
-                .spans
-                .get(instruction_pc as usize)
-                .copied()
-        });
+        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        error.span = chunk.and_then(|id| crate::stored::span_at(vm, id, instruction_pc as usize));
     }
     super::call::store_pc(vm, instruction_pc + 1);
     vm.pending_thrown_error = Some(error.clone());

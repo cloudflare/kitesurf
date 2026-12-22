@@ -98,9 +98,9 @@ pub(super) fn with_site<T>(
 }
 
 fn site_source(vm: &Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
-    let chunk = vm.chunks.get(vm.frames.last()?.chunk)?;
-    let span = *chunk.as_resident()?.spans.get(instr_pc as usize)?;
-    let (source, _) = chunk.text.clone()?;
+    let id = vm.frames.last()?.chunk;
+    let span = crate::stored::span_at(vm, id, instr_pc as usize)?;
+    let (source, _) = vm.chunks.get(id)?.text.clone()?;
     Some((source, span))
 }
 
