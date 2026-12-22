@@ -265,6 +265,12 @@ fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsErro
         // Behind an octal one, a dot starts a property access.
         i = lex_decimal(lexer, start)?;
     }
+    if bytes.get(i) == Some(&b'n') {
+        return Err(JsError::syntax(
+            "Invalid or unexpected token",
+            Span::new(start as u32, (i + 1) as u32),
+        ));
+    }
     check_numeric_follow(lexer.source, i, start)?;
     lexer.pos = i as u32;
     let digits = &bytes[start..i];
