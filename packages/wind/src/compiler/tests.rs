@@ -17,6 +17,7 @@ mod eval_slots;
 mod features;
 mod function_names;
 mod global_tdz;
+mod loop_lexical;
 mod new_target;
 mod private_names;
 mod register_reuse;

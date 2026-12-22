@@ -425,6 +425,12 @@ impl<'a> SinglePass<'a> {
                 self.expect_p(P::Semicolon)?;
             }
         }
+        if let Some((scope_idx, start_reg)) = lexical_scope {
+            let func_idx = self.cur_func;
+            if self.scope_captured(func_idx, scope_idx) {
+                self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
+            }
+        }
         let test_label = self.new_label();
         let update_label = self.new_label();
         let end = self.new_label();
@@ -447,18 +453,33 @@ impl<'a> SinglePass<'a> {
         let after_body = self.checkpoint();
         self.restore(update_cp);
         self.bind_label(update_label);
+        let mut update_closed = false;
         if captured_loop && let Some((_, start_reg)) = lexical_scope {
             self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
+            update_closed = true;
         }
+        let update_start = self.ctx().code.len();
         if !self.at_p(P::RParen) {
             self.parse_expr_to(None)?;
         }
         self.expect_p(P::RParen)?;
+        if !update_closed && let Some((scope_idx, start_reg)) = lexical_scope {
+            let func_idx = self.cur_func;
+            if self.scope_captured(func_idx, scope_idx) {
+                let header =
+                    encode_abx(Opcode::Ext, ExtOp::CloseUpvals as u8, u16::from(start_reg));
+                let f = &mut self.funcs[self.cur_func];
+                f.insert_word(update_start, 0, span);
+                f.insert_word(update_start, header, span);
+                f.labels[update_label] = Some(update_start);
+            }
+        }
         self.restore(after_body);
         self.emit_jmp_label(test_label, span);
         self.bind_label(end);
-        if let Some((_, start_reg)) = lexical_scope {
-            if captured_loop {
+        if let Some((scope_idx, start_reg)) = lexical_scope {
+            let func_idx = self.cur_func;
+            if self.scope_captured(func_idx, scope_idx) {
                 self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), 0, span);
             }
             self.exit_scope();

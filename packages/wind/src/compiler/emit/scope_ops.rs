@@ -5,7 +5,7 @@
 //! Scope closing, break-target tracking, label binding, and local allocator helpers.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::ExtOp;
+use crate::compiler::bytecode::{ExtOp, Opcode, encode_abx};
 use crate::compiler::emit::Compiler;
 use crate::error::Span;
 
@@ -21,6 +21,24 @@ impl<'a> Compiler<'a> {
         {
             let wide_start = u32::from(frame.wide_start);
             self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), wide_start, span);
+        }
+    }
+
+    /// Inserts a `CloseUpvals` at `at` and points `label` at the inserted instruction.
+    pub(crate) fn insert_close_upvals_at(
+        &mut self,
+        at: usize,
+        label: usize,
+        start_reg: u8,
+        wide_start: u16,
+        span: Span,
+    ) {
+        let header = encode_abx(Opcode::Ext, ExtOp::CloseUpvals as u8, u16::from(start_reg));
+        let f = self.ctx_mut();
+        f.insert_word(at, u32::from(wide_start), span);
+        f.insert_word(at, header, span);
+        if let Some(slot) = f.labels.get_mut(label) {
+            *slot = Some(at);
         }
     }
 

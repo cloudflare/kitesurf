@@ -8,8 +8,8 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::scope::{
-    analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, pattern_names,
-    BindingKind, LexDecl, LexDecls, NameList, Resolved,
+    analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, expr_references_any,
+    pattern_names, BindingKind, LexDecl, LexDecls, NameList, Resolved,
 };
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -638,6 +638,9 @@ impl<'a> Compiler<'a> {
             ForInit::Var(kind, decls) => self.compile_var_decl(*kind, *decls, span, ctx)?,
             ForInit::None => {}
         }
+        if let Some((scope_idx, start_reg)) = per_iteration {
+            self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+        }
         let test_label = self.new_label();
         let update_label = self.new_label();
         let end = self.new_label();
@@ -649,12 +652,28 @@ impl<'a> Compiler<'a> {
         let result = self.compile_stmt_with(body, ctx);
         self.pop_loop_targets(labels);
         result?;
-        self.bind_label(update_label);
-        if let Some((scope_idx, start_reg)) = per_iteration {
+        let update_start = self.bind_label(update_label);
+        let mut update_closed = false;
+        if let Some((scope_idx, start_reg)) = per_iteration
+            && self
+                .ctx()
+                .scopes
+                .get(scope_idx)
+                .is_some_and(|frame| frame.bindings.iter().any(|binding| binding.captured))
+        {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+            update_closed = true;
         }
         if !update.is_none() {
             self.emit_discard_expr(update)?;
+        }
+        if !update_closed
+            && let Some((scope_idx, start_reg)) = per_iteration
+            && let Some(frame) = self.ctx().scopes.get(scope_idx)
+            && frame.bindings.iter().any(|binding| binding.captured)
+        {
+            let wide_start = frame.wide_start;
+            self.insert_close_upvals_at(update_start, update_label, start_reg, wide_start, span);
         }
         self.emit_jmp_label(test_label, span);
         self.bind_label(end);
@@ -670,11 +689,45 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
+        let needs_tdz_scope = match left {
+            ForHead::Var(
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                decls,
+            ) => {
+                let mut names = NameList::new();
+                for decl in self.arena.declarators(*decls) {
+                    pattern_names(self.arena, decl.pat, &mut names);
+                }
+                let atoms: Vec<Atom> = names.iter().map(|&(atom, _)| atom).collect();
+                expr_references_any(self.arena, right, &atoms, self.atom_eval)
+            }
+            _ => false,
+        };
+        let obj = if needs_tdz_scope {
+            Some(self.alloc_hidden_local(span)?)
+        } else {
+            None
+        };
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
+        if let Some(reg) = obj {
+            let tdz_exit = self.enter_tdz_head_scope(left, span)?;
+            let compiled = self.compile_expr_to(right, reg);
+            if let Some(exit) = tdz_exit {
+                self.leave_lexical_scope(exit, span);
+            }
+            self.restore_locals(saved_locals, saved_wide);
+            compiled?;
+        }
         let (scope_exit, resets) = match self.enter_for_head_scope(left, span)? {
             Some((exit, resets)) => (Some(exit), resets),
-            None => (None, smallvec::SmallVec::new()),
+            None => (None, smallvec::SmallVec::<[(u8, Option<u16>); 4]>::new()),
         };
-        let result = self.compile_for_in_body(left, right, body, labels, span, ctx, &resets);
+        let close = scope_exit
+            .as_ref()
+            .map(|exit| (exit.scope_idx, exit.start_reg));
+        let result =
+            self.compile_for_in_body(left, obj, right, body, labels, span, ctx, &resets, close);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -709,19 +762,28 @@ impl<'a> Compiler<'a> {
     fn compile_for_in_body(
         &mut self,
         left: &ForHead,
+        obj: Option<u8>,
         right: ExprId,
         body: StmtId,
         labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
         resets: &LoopResets,
+        close: Option<(usize, u8)>,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let obj = self.alloc_temp(span)?;
-        self.compile_expr_to(right, obj)?;
+        let obj = match obj {
+            Some(reg) => reg,
+            None => {
+                let reg = self.alloc_temp(span)?;
+                self.compile_expr_to(right, reg)?;
+                reg
+            }
+        };
         let iter = self.alloc_hidden_local(span)?;
         self.emit_ext(ExtOp::ForInStart, iter as u16, obj as u32, span);
         let loop_label = self.new_label();
+        let cont_label = self.new_label();
         let done = self.new_label();
         self.bind_label(loop_label);
         let iter_mark = self.temp_mark();
@@ -739,7 +801,7 @@ impl<'a> Compiler<'a> {
         }
         let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
-            self.push_loop_targets(labels, done, loop_label);
+            self.push_loop_targets(labels, done, cont_label);
             let body_result = self.compile_stmt_with(body, ctx);
             self.pop_loop_targets(labels);
             if let Err(err) = body_result {
@@ -750,6 +812,10 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(iter_mark);
         assigned?;
+        self.bind_label(cont_label);
+        if let Some((scope_idx, start_reg)) = close {
+            self.emit_scope_close_if_captured(scope_idx, start_reg, span);
+        }
         self.emit_jmp_label(loop_label, span);
         self.bind_label(done);
         self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);

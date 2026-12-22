@@ -95,7 +95,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Creates the TDZ environment used to evaluate the RHS of a lexical head.
-    fn enter_tdz_head_scope(
+    pub(super) fn enter_tdz_head_scope(
         &mut self,
         left: &ForHead,
         span: Span,

@@ -407,6 +407,29 @@ impl BodyScanner<'_> {
     }
 }
 
+/// Returns true when `expr` reads any of `atoms` or performs a direct eval.
+pub(crate) fn expr_references_any(
+    arena: &AstArena,
+    expr: ExprId,
+    atoms: &[Atom],
+    eval_atom: Atom,
+) -> bool {
+    if atoms.is_empty() {
+        return false;
+    }
+    let tracker = RefTracker::new(atoms.iter().copied());
+    let mut scanner = BodyScanner {
+        arena,
+        tracker,
+        max_pos: u32::MAX,
+        eval_atom,
+    };
+    scanner.expr(expr);
+    atoms
+        .iter()
+        .any(|&atom| scanner.tracker.min_start(atom) != u32::MAX)
+}
+
 /// Sets TDZ flags for lexical declarations from one statement list.
 pub(crate) fn analyze_lexicals(
     arena: &AstArena,
