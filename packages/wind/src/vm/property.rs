@@ -151,6 +151,8 @@ pub(super) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
     proto.is_some_and(|proto| vm.heap.header(proto).kind == ObjectKind::Host)
         && own_private(vm, global, atom).is_none()
 }
+/// Tells whether an assignment to an own property has to fail. That includes accessors without a
+/// setter, because `Reflect.set` reports the failure even where sloppy code ignores it.
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
@@ -159,7 +161,13 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
             .dicts
             .get_raw(header.aux)
             .and_then(|dict| dict.get(atom).copied())
-            .is_some_and(|entry| !entry.flags.is_accessor() && !entry.flags.is_writable());
+            .is_some_and(|entry| {
+                if entry.flags.is_accessor() {
+                    !is_callable(vm, entry.setter)
+                } else {
+                    !entry.flags.is_writable()
+                }
+            });
     }
     vm.heap
         .shapes
