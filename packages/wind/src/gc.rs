@@ -20,6 +20,8 @@ mod check;
 pub(crate) use check::is_old;
 mod gray;
 mod mark;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod pace_tests;
 mod sweep;
 mod weak;
 #[cfg(test)]
@@ -234,8 +236,9 @@ fn run<V>(
     mark::add_roots(heap, &mut work, extra_roots);
     weak::mark_all(heap, &mut work);
     weak::forget_dead(heap, &work);
+    let young_died = full && heap.enough_young_died();
     let stats = sweep::sweep(heap, &work, host);
-    heap.finish_collection(full, bytes_before);
+    heap.finish_collection(full, bytes_before, young_died);
     stats
 }
 
