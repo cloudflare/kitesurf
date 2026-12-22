@@ -171,6 +171,9 @@ fn source_escaping_and_tostring_constructor_order() {
     check(r#"var log=''; var f={toString(){log+='flags,';return 'g'}}; var nt=Object.defineProperty(function(){}.bind(null),'prototype',{get(){log+='proto,';return RegExp.prototype}}); Reflect.construct(RegExp,[/a/,f],nt); log"#, "proto,flags,");
     check(r#"RegExp("\\\n").source === "\\n" && eval("/"+RegExp("\\\n").source+"/").source === "\\n""#, "true");
     check(r#"RegExp("\\[/\\]").source === "\\[\\/\\]""#, "true");
+    check(r#"var re=/a/; Reflect.construct(RegExp,[re],Object.defineProperty(function(){}.bind(null),'prototype',{get(){re.compile('b');return RegExp.prototype}})).source"#, "a");
+    check(r#"var log=''; var pat={get source(){log+='getsrc,';return {toString(){log+='str,';return 'x'}}},get flags(){log+='getflags,';return {toString(){log+='strf,';return 'g'}}}}; Object.defineProperty(pat,Symbol.match,{value:true}); Reflect.construct(RegExp,[pat],Object.defineProperty(function(){}.bind(null),'prototype',{get(){log+='proto,';return RegExp.prototype}})); log"#, "getsrc,getflags,proto,str,strf,");
+    check(r#"var log=''; Reflect.construct(RegExp,[{toString(){log+='str,';return 'x'}},{toString(){log+='strf,';return 'g'}}],Object.defineProperty(function(){}.bind(null),'prototype',{get(){log+='proto,';return RegExp.prototype}})); log"#, "proto,str,strf,");
 }
 #[test]
 #[rustfmt::skip]

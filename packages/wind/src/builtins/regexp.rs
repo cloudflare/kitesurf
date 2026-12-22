@@ -349,32 +349,50 @@ fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oi
 fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let (pattern, flags_arg) = (arg(args, 0), arg(args, 1));
     let constructing = is_construct_call(vm, this, regexp_ctor);
-    let proto = if constructing { new_target_prototype(vm, host, this, vm.intrinsics.regexp_proto)? } else { vm.intrinsics.regexp_proto };
     let pattern_is_regexp = is_regexp(vm, host, pattern)?;
     if !constructing && pattern_is_regexp && flags_arg.is_undefined() {
         let ctor = prop(vm, host, pattern, "constructor")?;
         if same_object(ctor, regexp_ctor_value(vm)) { return Ok(pattern); }
     }
-    let (source, bits) = match regexp_id(vm, pattern) {
-        Some(id) => {
-            let (_, data, flags) = regexp_data(vm, V::from_object(id))?;
-            (data.source, if flags_arg.is_undefined() { flags } else { parse_flags(vm, flags_arg)? })
+    with_roots(vm, |vm| {
+        let mut source_sid = None;
+        let mut source_value = None;
+        let mut bits = Flags(0);
+        let mut flags_value = None;
+        match regexp_id(vm, pattern) {
+            Some(id) => {
+                let (_, data, flags) = regexp_data(vm, V::from_object(id))?;
+                source_sid = Some(data.source);
+                if flags_arg.is_undefined() { bits = flags; } else { flags_value = Some(flags_arg); }
+            }
+            None if pattern_is_regexp => {
+                let src = prop(vm, host, pattern, "source")?;
+                vm.root_temp(src);
+                source_value = Some(src);
+                if flags_arg.is_undefined() {
+                    let flags = prop(vm, host, pattern, "flags")?;
+                    vm.root_temp(flags);
+                    flags_value = Some(flags);
+                } else { flags_value = Some(flags_arg); }
+            }
+            None => {
+                if pattern.is_undefined() { source_sid = Some(Sid::EMPTY); }
+                else { vm.root_temp(pattern); source_value = Some(pattern); }
+                if !flags_arg.is_undefined() { vm.root_temp(flags_arg); flags_value = Some(flags_arg); }
+            }
         }
-        None if pattern_is_regexp => {
-            let src = prop(vm, host, pattern, "source")?;
-            let source = to_str(vm, src)?;
-            let flags = if flags_arg.is_undefined() { prop(vm, host, pattern, "flags")? } else { flags_arg };
-            (source, parse_flags(vm, flags)?)
-        }
-        None => {
-            let source = if pattern.is_undefined() { Sid::EMPTY } else { to_str(vm, pattern)? };
-            (source, if flags_arg.is_undefined() { Flags(0) } else { parse_flags(vm, flags_arg)? })
-        }
-    };
-    let _ = compiled_for(vm, source, bits)?;
-    let canonical = regexp_flags_to_string(bits);
-    let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
-    alloc_regexp(vm, source, canonical_id, bits, proto)
+        let proto = if constructing { new_target_prototype(vm, host, this, vm.intrinsics.regexp_proto)? } else { vm.intrinsics.regexp_proto };
+        let source = match (source_sid, source_value) {
+            (Some(id), _) => id,
+            (None, Some(value)) => to_str(vm, value)?,
+            (None, None) => Sid::EMPTY,
+        };
+        if let Some(value) = flags_value { bits = parse_flags(vm, value)?; }
+        let _ = compiled_for(vm, source, bits)?;
+        let canonical = regexp_flags_to_string(bits);
+        let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
+        alloc_regexp(vm, source, canonical_id, bits, proto)
+    })
 }
 
 #[rustfmt::skip]
