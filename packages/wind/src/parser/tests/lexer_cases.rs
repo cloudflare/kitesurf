@@ -53,6 +53,10 @@ fn numeric_literals_and_values() {
     assert_eq!(number_value("1_2.3_4e1_0"), 12.34e10);
     assert_eq!(number_value("010"), 8.0);
     assert_eq!(number_value("08"), 8.0);
+    assert_eq!(number_value("08.5"), 8.5);
+    assert_eq!(number_value("09e1"), 90.0);
+    assert_eq!(number_value("019."), 19.0);
+    parse_ok("010.toString();");
     assert_eq!(number_value("0"), 0.0);
     assert_eq!(
         number_value("0x1fffffffffffff1"),
@@ -69,9 +73,9 @@ fn numeric_literals_and_values() {
 fn numeric_literal_errors() {
     for source in [
         "010", "08", "09", "0o9", "0b2", "0x", "0x_1", "1__2", "1_", "0_1", "1e", "1e+", ".e2",
-        "1abc", "1.0n", "1e2n", "01n", "00n", "0x1__2", "0x1_",
+        "1abc", "1.0n", "1e2n", "01n", "00n", "08n", "010.5", "010e1", "0x1__2", "0x1_", "08.5",
     ] {
-        let strict = matches!(source, "010" | "08" | "09");
+        let strict = matches!(source, "010" | "08" | "09" | "08.5");
         if strict {
             if parse_program(source, true).is_ok() {
                 panic!("expected strict error for {source:?}");
