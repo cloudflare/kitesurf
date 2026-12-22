@@ -182,11 +182,11 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     Err(type_error("cannot convert an object value to a number"))
 }
 
-fn bigint_value(vm: &Vm, value: Value) -> Option<BigInt> {
-    value.as_bigint().and_then(|id| vm.heap.bigint(id).cloned())
+fn bigint_value(vm: &Vm, value: Value) -> Option<&BigInt> {
+    value.as_bigint().and_then(|id| vm.heap.bigint(id))
 }
 
-fn bigint_pair(vm: &Vm, left: Value, right: Value) -> Option<(BigInt, BigInt)> {
+fn bigint_pair(vm: &Vm, left: Value, right: Value) -> Option<(&BigInt, &BigInt)> {
     Some((bigint_value(vm, left)?, bigint_value(vm, right)?))
 }
 
@@ -290,17 +290,16 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
     } else {
         (right, left)
     };
-    let Some(big) = bigint_value(vm, big) else {
-        return Err(type_error("invalid BigInt operand"));
-    };
+    let invalid = || type_error("invalid BigInt operand");
     let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        let parsed = bigint_ops::from_str_ecma(&text);
-        parsed.map(|parsed| big.cmp(&parsed))
+        let big = bigint_value(vm, big).ok_or_else(invalid)?;
+        bigint_ops::from_str_ecma(&text).map(|parsed| big.cmp(&parsed))
     } else if let Some(other) = bigint_value(vm, other) {
-        Some(big.cmp(&other))
+        Some(bigint_value(vm, big).ok_or_else(invalid)?.cmp(other))
     } else {
-        bigint_ops::cmp_f64(&big, to_number(vm, host, other)?)
+        let number = to_number(vm, host, other)?;
+        bigint_ops::cmp_f64(bigint_value(vm, big).ok_or_else(invalid)?, number)
     };
     if left.is_bigint() {
         return Ok(order);
@@ -490,7 +489,8 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a + b));
+        let result = a + b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -508,7 +508,8 @@ pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a - b));
+        let result = a - b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -571,7 +572,8 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return OpResult::Value(store_bigint(vm, a * b));
+        let result = a * b;
+        return OpResult::Value(store_bigint(vm, result));
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -589,7 +591,8 @@ pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::div(&a, &b));
+        let result = bigint_ops::div(a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -607,7 +610,8 @@ pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::rem(&a, &b));
+        let result = bigint_ops::rem(a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -634,11 +638,11 @@ pub(crate) fn bitwise_slow(
             return bigint_mix_error(vm, pc);
         };
         let result = match op {
-            Opcode::BitAnd => Ok(bigint_ops::and(&a, &b)),
-            Opcode::BitOr => Ok(bigint_ops::or(&a, &b)),
-            Opcode::BitXor => Ok(bigint_ops::xor(&a, &b)),
-            Opcode::Shl => bigint_ops::shl(&a, &b),
-            Opcode::Shr => bigint_ops::shr(&a, &b),
+            Opcode::BitAnd => Ok(bigint_ops::and(a, b)),
+            Opcode::BitOr => Ok(bigint_ops::or(a, b)),
+            Opcode::BitXor => Ok(bigint_ops::xor(a, b)),
+            Opcode::Shl => bigint_ops::shl(a, b),
+            Opcode::Shr => bigint_ops::shr(a, b),
             _ => Err(type_error("unsigned shift is not supported for BigInt")),
         };
         return bigint_result(vm, pc, result);
@@ -693,7 +697,8 @@ pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::pow(&a, &b));
+        let result = bigint_ops::pow(a, b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
