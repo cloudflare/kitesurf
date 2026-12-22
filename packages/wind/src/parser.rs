@@ -28,8 +28,30 @@ use smallvec::SmallVec;
 /// Base of a private-use range that carries lone surrogates through parser input.
 const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
 
-/// Converts UTF-16 source units into UTF-8 parser input without losing lone surrogates.
-pub(crate) fn parser_source(units: &[u16]) -> String {
+fn has_lone_surrogate(units: &[u16]) -> bool {
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
+pub(crate) fn parser_source(units: &[u16]) -> (String, bool) {
+    if !has_lone_surrogate(units) {
+        return (String::from_utf16_lossy(units), false);
+    }
     let mut out = String::with_capacity(units.len());
     let mut index = 0usize;
     while index < units.len() {
@@ -55,16 +77,23 @@ pub(crate) fn parser_source(units: &[u16]) -> String {
         }
         index += 1;
     }
-    out
+    (out, true)
+}
+
+/// Returns the lone surrogate carrying code unit for a placeholder character.
+pub(crate) fn surrogate_placeholder_unit(ch: char) -> Option<u16> {
+    let cp = ch as u32;
+    (SURROGATE_PLACEHOLDER_BASE..SURROGATE_PLACEHOLDER_BASE + 0x800)
+        .contains(&cp)
+        .then(|| 0xD800 + (cp - SURROGATE_PLACEHOLDER_BASE) as u16)
 }
 
 /// Decodes parser text back to UTF-16, restoring lone surrogates from placeholders.
 pub(crate) fn parser_units(text: &str) -> Vec<u16> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        let cp = ch as u32;
-        if (SURROGATE_PLACEHOLDER_BASE..SURROGATE_PLACEHOLDER_BASE + 0x800).contains(&cp) {
-            out.push(0xD800 + (cp - SURROGATE_PLACEHOLDER_BASE) as u16);
+        if let Some(unit) = surrogate_placeholder_unit(ch) {
+            out.push(unit);
         } else {
             let mut buf = [0u16; 2];
             out.extend_from_slice(ch.encode_utf16(&mut buf));
@@ -190,11 +219,26 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: FxHashSet<u64>,
+    pub(crate) decode_surrogates: bool,
 }
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
     parse_script_inner(source, atoms, strict, EvalRules::default()).map_err(PError::into_inner)
+}
+
+/// Parses a script whose parser input may carry lone-surrogate placeholders.
+pub(crate) fn parse_script_with_placeholders(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    decode_surrogates: bool,
+) -> Result<Program, JsError> {
+    let rules = EvalRules {
+        decode_surrogates,
+        ..EvalRules::default()
+    };
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
 /// What direct eval source may name, taken from the code that calls it.
@@ -204,6 +248,7 @@ pub(crate) struct EvalRules {
     pub(crate) allow_new_target: bool,
     pub(crate) class_init: bool,
     pub(crate) privates: Vec<Atom>,
+    pub(crate) decode_surrogates: bool,
 }
 
 pub(crate) fn parse_direct_eval(
@@ -226,6 +271,7 @@ fn parse_script_inner(
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
     parser.ctx.class_init = rules.class_init;
     parser.eval_privates = rules.privates;
+    parser.decode_surrogates = rules.decode_surrogates;
     parser.parse_script_program()
 }
 
@@ -335,6 +381,7 @@ impl<'a> Parser<'a> {
             has_var: false,
             eval_privates: Vec::new(),
             failed_arrows: FxHashSet::default(),
+            decode_surrogates: false,
         })
     }
 

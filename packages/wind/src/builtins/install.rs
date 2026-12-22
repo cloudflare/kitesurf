@@ -27,8 +27,9 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    let source = crate::parser::parser_source(&vm.heap.strings.code_units(string));
-    evaluate_script_source(vm, host, &source)
+    let (source, decode_surrogates) =
+        crate::parser::parser_source(&vm.heap.strings.code_units(string));
+    evaluate_script_source_with_placeholders(vm, host, &source, decode_surrogates)
 }
 
 /// Compiles and runs a script while caller frames may still be active.
@@ -37,15 +38,31 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
-    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
-        &mut vm.heap,
-        &mut vm.atoms,
-        &mut vm.chunks,
-    ) {
+    evaluate_script_source_with_placeholders(vm, host, source, false)
+}
+
+fn evaluate_script_source_with_placeholders(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+    decode_surrogates: bool,
+) -> R<Value> {
+    let chunk = if let Some(result) =
+        crate::compiler::single_pass::try_compile_script_single_pass_with_placeholders(
+            source,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            decode_surrogates,
+        ) {
         result?
     } else {
-        let program = crate::parser::parse_script(source, &mut vm.atoms, false)?;
+        let program = crate::parser::parse_script_with_placeholders(
+            source,
+            &mut vm.atoms,
+            false,
+            decode_surrogates,
+        )?;
         crate::compiler::compile_script(
             &program,
             &mut vm.heap,

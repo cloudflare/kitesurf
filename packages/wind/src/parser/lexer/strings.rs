@@ -30,7 +30,11 @@ fn push_cp(out: &mut SmallVec<[u16; 32]>, cp: u32) {
     }
 }
 
-fn push_char(out: &mut SmallVec<[u16; 32]>, ch: char) {
+fn push_char(out: &mut SmallVec<[u16; 32]>, ch: char, decode_surrogates: bool) {
+    if decode_surrogates && let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
+        out.push(unit);
+        return;
+    }
     if ch.len_utf16() == 1 {
         out.push(ch as u32 as u16);
     } else {
@@ -123,6 +127,7 @@ pub(crate) fn decode_string(
     source: &str,
     span: Span,
     strict: bool,
+    decode_surrogates: bool,
 ) -> Result<StrId, JsError> {
     let bytes = source.as_bytes();
     let start = span.start as usize;
@@ -136,10 +141,18 @@ pub(crate) fn decode_string(
     while i < inner_end {
         let b = bytes[i];
         if b == b'\\' {
-            i = decode_escape(bytes, source, i, inner_end, strict, &mut out)?;
+            i = decode_escape(
+                bytes,
+                source,
+                i,
+                inner_end,
+                strict,
+                decode_surrogates,
+                &mut out,
+            )?;
         } else if b >= 0x80 {
             let ch = char_at(source, i);
-            push_char(&mut out, ch);
+            push_char(&mut out, ch, decode_surrogates);
             i += ch.len_utf8();
         } else {
             out.push(u16::from(b));
@@ -155,6 +168,7 @@ fn decode_escape(
     slash: usize,
     limit: usize,
     strict: bool,
+    decode_surrogates: bool,
     out: &mut SmallVec<[u16; 32]>,
 ) -> Result<usize, JsError> {
     let i = slash + 1;
@@ -179,7 +193,7 @@ fn decode_escape(
         if is_line_terminator_char(ch) {
             return Ok(i + ch.len_utf8());
         }
-        push_char(out, ch);
+        push_char(out, ch, decode_surrogates);
         return Ok(i + ch.len_utf8());
     }
     match b {
@@ -432,12 +446,13 @@ pub(crate) fn decode_template_quasi(
     source: &str,
     span: Span,
     tagged: bool,
+    decode_surrogates: bool,
 ) -> Result<TemplateQuasi, JsError> {
     let bytes = source.as_bytes();
     let start = span.start as usize;
     let end = span.end as usize;
-    let raw = build_template_raw(arena, bytes, source, start, end);
-    let cooked = decode_template_cooked(bytes, source, span, tagged)?;
+    let raw = build_template_raw(arena, bytes, source, start, end, decode_surrogates);
+    let cooked = decode_template_cooked(bytes, source, span, tagged, decode_surrogates)?;
     let cooked_id = match cooked {
         Some(units) => Some(arena.strings.push_utf16(&units)),
         None => None,
@@ -454,6 +469,7 @@ fn build_template_raw(
     source: &str,
     start: usize,
     end: usize,
+    decode_surrogates: bool,
 ) -> StrId {
     let mut out: SmallVec<[u16; 32]> = SmallVec::new();
     let mut i = start;
@@ -469,7 +485,7 @@ fn build_template_raw(
         }
         if b >= 0x80 {
             let ch = char_at(source, i);
-            push_char(&mut out, ch);
+            push_char(&mut out, ch, decode_surrogates);
             i += ch.len_utf8();
             continue;
         }
@@ -484,6 +500,7 @@ fn decode_template_cooked(
     source: &str,
     span: Span,
     tagged: bool,
+    decode_surrogates: bool,
 ) -> Result<Option<SmallVec<[u16; 32]>>, JsError> {
     let start = span.start as usize;
     let end = span.end as usize;
@@ -492,7 +509,7 @@ fn decode_template_cooked(
     while i < end {
         let b = bytes[i];
         if b == b'\\' {
-            let next = decode_template_escape(bytes, source, i, end, &mut out);
+            let next = decode_template_escape(bytes, source, i, end, decode_surrogates, &mut out);
             match next {
                 Ok(n) => i = n,
                 Err(err) => {
@@ -514,7 +531,7 @@ fn decode_template_cooked(
         }
         if b >= 0x80 {
             let ch = char_at(source, i);
-            push_char(&mut out, ch);
+            push_char(&mut out, ch, decode_surrogates);
             i += ch.len_utf8();
             continue;
         }
@@ -529,6 +546,7 @@ fn decode_template_escape(
     source: &str,
     slash: usize,
     limit: usize,
+    decode_surrogates: bool,
     out: &mut SmallVec<[u16; 32]>,
 ) -> Result<usize, JsError> {
     let i = slash + 1;
@@ -553,7 +571,7 @@ fn decode_template_escape(
         if is_line_terminator_char(ch) {
             return Ok(i + ch.len_utf8());
         }
-        push_char(out, ch);
+        push_char(out, ch, decode_surrogates);
         return Ok(i + ch.len_utf8());
     }
     match b {

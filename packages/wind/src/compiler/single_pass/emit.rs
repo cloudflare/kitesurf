@@ -261,14 +261,17 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn decode_string_token(&self, tok: Token) -> R<SmallVec<[u16; 32]>> {
-        decode_string_units(self.lex.src, tok.start, tok.end)
+        decode_string_units(self.lex.src, tok.start, tok.end, self.decode_surrogates)
     }
 
     pub(super) fn emit_regexp(&mut self, dst: u8, pattern: &str, flags: u16, span: Span) -> R<()> {
-        let pattern_id = self
-            .heap
-            .strings
-            .intern_utf16(&crate::parser::parser_units(pattern));
+        let pattern_id = if self.decode_surrogates {
+            self.heap
+                .strings
+                .intern_utf16(&crate::parser::parser_units(pattern))
+        } else {
+            self.heap.strings.intern_str(pattern)
+        };
         let flag_units = regexp_flag_units(flags);
         let flag_id = self.heap.strings.intern_utf16(&flag_units);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;

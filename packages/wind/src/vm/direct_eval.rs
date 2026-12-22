@@ -409,7 +409,8 @@ pub(super) fn direct_eval(
         set_dest(vm, base + window, arg);
         return ExtOutcome::Continue;
     };
-    let source = crate::parser::parser_source(&vm.heap.strings.code_units(source_id));
+    let (source, decode_surrogates) =
+        crate::parser::parser_source(&vm.heap.strings.code_units(source_id));
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };
@@ -446,6 +447,7 @@ pub(super) fn direct_eval(
             allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
             class_init,
             privates,
+            decode_surrogates,
         };
         let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
         if !program.strict && eval_scope.script {
@@ -582,6 +584,49 @@ mod tests {
         assert_eq!(
             eval_fresh("with ({}) { w = 8; } w").expect("with sloppy global"),
             "8"
+        );
+    }
+
+    #[test]
+    fn eval_preserves_placeholders_and_lone_surrogates() {
+        let high = "\u{10F800}";
+        let placeholder = "\u{10F000}";
+        assert_eq!(
+            eval_fresh(&format!(
+                "'{high}'.length + ':' + ('{high}' === String.fromCodePoint(0x10F800))"
+            ))
+            .expect("string literal"),
+            "2:true"
+        );
+        assert_eq!(
+            eval_fresh(&format!("/{high}/.source === '{high}'")).expect("regexp literal"),
+            "true"
+        );
+        assert_eq!(
+            eval_fresh(&format!(
+                "'{placeholder}' === String.fromCodePoint(0x10F000)"
+            ))
+            .expect("placeholder string"),
+            "true"
+        );
+        assert_eq!(
+            eval_fresh(&format!("/{placeholder}/.source === '{placeholder}'"))
+                .expect("placeholder regexp"),
+            "true"
+        );
+        assert_eq!(
+            eval_fresh(
+                r#"var c=String.fromCodePoint(0x10F800); [eval("'"+c+"'")===c, eval("/"+c+"/").source===c].join("|")"#
+            )
+            .expect("eval placeholder text"),
+            "true|true"
+        );
+        assert_eq!(
+            eval_fresh(
+                r#"var s=String.fromCharCode(0xD800); [eval("'"+s+"'").charCodeAt(0), eval("'"+s+"'")===s, eval("`"+s+"`")===s, eval("((x)=>x.raw[0])`"+s+"`")===s].join("|")"#
+            )
+            .expect("eval lone surrogate"),
+            "55296|true|true|true"
         );
     }
 

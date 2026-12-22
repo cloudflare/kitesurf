@@ -94,7 +94,13 @@ impl Parser<'_> {
         }
         for &span in directives {
             let mut scratch = AstArena::new();
-            let _ = decode_string(&mut scratch, self.source, span, true)?;
+            let _ = decode_string(
+                &mut scratch,
+                self.source,
+                span,
+                true,
+                self.decode_surrogates,
+            )?;
         }
         self.strict = true;
         Ok(())

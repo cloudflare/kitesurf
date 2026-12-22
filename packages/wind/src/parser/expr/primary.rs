@@ -162,7 +162,13 @@ impl Parser<'_> {
             return Err(JsError::syntax("Expected string literal", token.span));
         }
         self.bump()?;
-        let id = decode_string(&mut self.arena, self.source, token.span, self.strict)?;
+        let id = decode_string(
+            &mut self.arena,
+            self.source,
+            token.span,
+            self.strict,
+            self.decode_surrogates,
+        )?;
         Ok((id, token.span))
     }
 
@@ -180,9 +186,12 @@ impl Parser<'_> {
             ));
         };
         let pattern_text = self.slice(Span::new(start + 1, pattern_end));
-        let pattern = self
-            .arena
-            .intern_units(&crate::parser::parser_units(pattern_text));
+        let pattern = if self.decode_surrogates {
+            self.arena
+                .intern_units(&crate::parser::parser_units(pattern_text))
+        } else {
+            self.arena.intern_str(pattern_text)
+        };
         Ok(self
             .arena
             .push_expr(ExprKind::RegExp { pattern, flags }, consumed.span))
@@ -246,7 +255,13 @@ impl Parser<'_> {
         let literal_start = first.span.start.saturating_sub(1);
         if matches!(first.kind, TokenKind::TemplateNoSub) {
             self.bump()?;
-            let quasi = decode_template_quasi(&mut self.arena, self.source, first.span, tagged)?;
+            let quasi = decode_template_quasi(
+                &mut self.arena,
+                self.source,
+                first.span,
+                tagged,
+                self.decode_surrogates,
+            )?;
             let range = self
                 .arena
                 .append_template_parts([TemplatePart::Quasi(quasi)]);
@@ -255,7 +270,13 @@ impl Parser<'_> {
         }
         let head = self.bump()?;
         let mut parts: SmallVec<[TemplatePart; 4]> = SmallVec::new();
-        let quasi = decode_template_quasi(&mut self.arena, self.source, head, tagged)?;
+        let quasi = decode_template_quasi(
+            &mut self.arena,
+            self.source,
+            head,
+            tagged,
+            self.decode_surrogates,
+        )?;
         parts.push(TemplatePart::Quasi(quasi));
         loop {
             let expr = self.with_in_allowed(|p| p.parse_expression())?;
@@ -272,7 +293,13 @@ impl Parser<'_> {
                 .lex_template_continuation(brace.span.end as usize)?;
             self.prev_end = brace.span.end;
             self.cur = cont;
-            let quasi = decode_template_quasi(&mut self.arena, self.source, cont.span, tagged)?;
+            let quasi = decode_template_quasi(
+                &mut self.arena,
+                self.source,
+                cont.span,
+                tagged,
+                self.decode_surrogates,
+            )?;
             parts.push(TemplatePart::Quasi(quasi));
             match cont.kind {
                 TokenKind::TemplateTail => {

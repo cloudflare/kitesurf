@@ -50,10 +50,21 @@ pub fn try_compile_script_single_pass(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Option<Result<ChunkId, JsError>> {
+    try_compile_script_single_pass_with_placeholders(source, heap, atoms, chunks, false)
+}
+
+/// Compiles a sloppy script whose parser input may carry lone-surrogate placeholders.
+pub fn try_compile_script_single_pass_with_placeholders(
+    source: &str,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    decode_surrogates: bool,
+) -> Option<Result<ChunkId, JsError>> {
     if source.len() >= 4096 && reject::fast_reject(source) {
         return None;
     }
-    let mut compiler = SinglePass::new(source, heap, atoms, chunks).ok()?;
+    let mut compiler = SinglePass::new(source, heap, atoms, chunks, decode_surrogates).ok()?;
     match compiler.compile_script() {
         Ok(id) => Some(Ok(id)),
         Err(()) => None,
@@ -101,6 +112,7 @@ pub(super) struct SinglePass<'a> {
     depth: u16,
     last_closure: Option<(u32, u32)>,
     last_closure_chunk: Option<ChunkId>,
+    pub decode_surrogates: bool,
 }
 
 impl<'a> SinglePass<'a> {
@@ -109,6 +121,7 @@ impl<'a> SinglePass<'a> {
         heap: &'a mut Heap,
         atoms: &'a mut AtomTable,
         chunks: &'a mut ChunkArena,
+        decode_surrogates: bool,
     ) -> R<Self> {
         let atom_this = atoms.intern("this");
         let atom_eval = atoms.intern("eval");
@@ -156,6 +169,7 @@ impl<'a> SinglePass<'a> {
             depth: 0,
             last_closure: None,
             last_closure_chunk: None,
+            decode_surrogates,
         })
     }
 

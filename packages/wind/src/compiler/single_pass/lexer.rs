@@ -870,7 +870,12 @@ fn decode_unicode_escape(bytes: &[u8], i: &mut usize) -> R<SmallVec<[u16; 2]>> {
 }
 
 /// Decodes a quoted string token span into UTF-16 code units.
-pub(crate) fn decode_string_units(src: &str, start: u32, end: u32) -> R<SmallVec<[u16; 32]>> {
+pub(crate) fn decode_string_units(
+    src: &str,
+    start: u32,
+    end: u32,
+    decode_surrogates: bool,
+) -> R<SmallVec<[u16; 32]>> {
     let bytes = src.as_bytes();
     let (start, end) = (start as usize, end as usize);
     if end < start + 2 || bytes[start] != bytes[end - 1] {
@@ -888,8 +893,12 @@ pub(crate) fn decode_string_units(src: &str, start: u32, end: u32) -> R<SmallVec
         }
         if b >= 0x80 {
             let ch = src[i..].chars().next().ok_or(())?;
-            let mut buf = [0u16; 2];
-            out.extend_from_slice(ch.encode_utf16(&mut buf));
+            if decode_surrogates && let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
+                out.push(unit);
+            } else {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
             i += ch.len_utf8();
             continue;
         }
@@ -948,7 +957,11 @@ pub(crate) fn decode_string_units(src: &str, start: u32, end: u32) -> R<SmallVec
             b'\n' => i += 1,
             e if e >= 0x80 => {
                 let ch = src[i..].chars().next().ok_or(())?;
-                if !matches!(ch, '\u{2028}' | '\u{2029}') {
+                if decode_surrogates
+                    && let Some(unit) = crate::parser::surrogate_placeholder_unit(ch)
+                {
+                    out.push(unit);
+                } else if !matches!(ch, '\u{2028}' | '\u{2029}') {
                     let mut buf = [0u16; 2];
                     out.extend_from_slice(ch.encode_utf16(&mut buf));
                 }
