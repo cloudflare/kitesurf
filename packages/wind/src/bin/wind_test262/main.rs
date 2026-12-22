@@ -304,7 +304,7 @@ fn run_script_variant(
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
-    if install_host(&mut realm, &mut host, use_agent).is_err() {
+    if install_host(&mut realm, &mut host, use_agent, is_async).is_err() {
         return 'F';
     }
     realm.vm.fuel = FUEL_PER_TEST;
@@ -316,7 +316,15 @@ fn run_script_variant(
     combined.push_str(source);
     agent::begin_module_session(entry_url_for(path), combined.clone());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut result = realm.vm.eval_source(&combined, &mut host).map(|_| ());
+        if realm.vm.eval_source(prefix, &mut host).is_err() {
+            return None;
+        }
+        let mut test_source = String::with_capacity(source.len() + 16);
+        if strict {
+            test_source.push_str("\"use strict\";\n");
+        }
+        test_source.push_str(source);
+        let mut result = realm.vm.eval_source(&test_source, &mut host).map(|_| ());
         if result.is_ok() {
             result = agent::run_jobs(&mut realm.vm, &mut host).map(|_| ());
         }
@@ -332,13 +340,14 @@ fn run_script_variant(
         } else {
             true
         };
-        (result, async_ok)
+        Some((result, async_ok))
     }));
     agent::finish_test();
     agent::clear_module_session();
     match outcome {
         Err(_) => 'P',
-        Ok((result, async_ok)) => classify(&mut realm.vm, result, meta, async_ok),
+        Ok(None) => 'F',
+        Ok(Some((result, async_ok))) => classify(&mut realm.vm, result, meta, async_ok),
     }
 }
 
@@ -378,17 +387,17 @@ fn run_module_variant(
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
-    if install_host(&mut realm, &mut host, false).is_err() {
+    if install_host(&mut realm, &mut host, false, is_async).is_err() {
         return 'F';
     }
     realm.vm.fuel = FUEL_PER_TEST;
     let entry_url = entry_url_for(path);
-    let mut combined = String::with_capacity(prefix.len() + source.len() + 1);
-    combined.push_str(prefix);
-    combined.push_str(source);
-    let combined = rewrite_bytes_imports(&combined);
-    agent::begin_module_session(entry_url, combined);
+    let entry_source = rewrite_bytes_imports(source);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if realm.vm.eval_source(prefix, &mut host).is_err() {
+            return None;
+        }
+        agent::begin_module_session(entry_url, entry_source);
         let mut result = agent::start_module_entry(&mut realm.vm, &mut host).map(|_| ());
         if result.is_ok() {
             result = agent::run_jobs(&mut realm.vm, &mut host).map(|_| ());
@@ -408,13 +417,14 @@ fn run_module_variant(
         } else {
             true
         };
-        (result, async_ok)
+        Some((result, async_ok))
     }));
     agent::finish_test();
     agent::clear_module_session();
     match outcome {
         Err(_) => 'P',
-        Ok((result, async_ok)) => classify(&mut realm.vm, result, meta, async_ok),
+        Ok(None) => 'F',
+        Ok(Some((result, async_ok))) => classify(&mut realm.vm, result, meta, async_ok),
     }
 }
 

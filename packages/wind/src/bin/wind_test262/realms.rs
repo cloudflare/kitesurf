@@ -28,10 +28,40 @@ use wind::vm::{
 };
 use wind::{Atom, ShapeId, SlabClass};
 
-pub const SETUP_SCRIPT: &str = r#"
+pub const DONE_SCRIPT: &str = r#"
 function $DONE(error) {
   if (error) { __ks_report(false); } else { __ks_report(true); }
 }
+"#;
+
+pub const REALM_262_SCRIPT: &str = r#"
+var $262 = (function(ProxyCtor, getFn, setFn, hasFn, realm262, create) {
+  var id = __ks_active_realm_id();
+  function makeGlobal() {
+    return new ProxyCtor({}, {
+      get: function(t, key) { return getFn(id, key); },
+      set: function(t, key, value) { setFn(id, key, value); return true; },
+      defineProperty: function(t, key, desc) { if ("value" in desc) setFn(id, key, desc.value); return Reflect.defineProperty(t, key, desc); },
+      has: function(t, key) { return hasFn(id, key); },
+      getOwnPropertyDescriptor: function(t, key) {
+        if (!hasFn(id, key)) return undefined;
+        return { value: getFn(id, key), writable: true, enumerable: true, configurable: true };
+      }
+    });
+  }
+  var global = makeGlobal();
+  __ks_set_realm_globalThis(id, global);
+  var dollar = {};
+  dollar.global = global;
+  dollar.evalScript = function(source) { return __ks_realm_eval(id, source); };
+  dollar.createRealm = function() { return realm262(create()); };
+  dollar.detachArrayBuffer = __ks_detach_array_buffer;
+  dollar.gc = __ks_gc;
+  return dollar;
+})(Proxy, __ks_realm_global_get, __ks_realm_global_set, __ks_realm_global_has, __ks_realm_262, __ks_create_realm);
+"#;
+
+pub const SETUP_SCRIPT: &str = r#"
 function __ks_make_global() {
   return new Proxy({}, {
     get: function(target, key) { return __ks_global_get(key); },
@@ -47,25 +77,9 @@ function __ks_make_global() {
 var globalThis = __ks_make_global(); var $262 = {};
 $262.global = __ks_make_global(); $262.evalScript = __ks_eval_script;
 $262.createRealm = function() {
-  var id = __ks_create_realm(); var global = __ks_make_realm_global(id);
-  __ks_set_realm_globalThis(id, global);
-  return { global: global, evalScript: function(source) { return __ks_realm_eval(id, source); } };
+  return __ks_realm_262(__ks_create_realm());
 };
 $262.detachArrayBuffer = __ks_detach_array_buffer; $262.gc = __ks_gc;
-var __ks_make_realm_global = (function(ProxyCtor, getFn, setFn, hasFn) {
-  return function(id) {
-    return new ProxyCtor({}, {
-      get: function(t, key) { return getFn(id, key); },
-      set: function(t, key, value) { setFn(id, key, value); return true; },
-      defineProperty: function(t, key, desc) { if ("value" in desc) setFn(id, key, desc.value); return true; },
-      has: function(t, key) { return hasFn(id, key); },
-      getOwnPropertyDescriptor: function(t, key) {
-        if (!hasFn(id, key)) return undefined;
-        return { value: getFn(id, key), writable: true, enumerable: true, configurable: true };
-      }
-    });
-  };
-})(Proxy, __ks_realm_global_get, __ks_realm_global_set, __ks_realm_global_has);
 function __ks_throw_value(value) { throw value; }
 var __ks_call_factory = (function(call, construct, defineProperty, ownKeys, getDesc) {
   return function(rid, target) {
@@ -236,9 +250,9 @@ impl RealmState {
 #[derive(Clone, Copy)]
 struct WrapperEntry { realm: usize, target: Value, wrapper: ObjectId, constructible: bool }
 #[rustfmt::skip]
-struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Value>, factory: Option<Value>, own_keys: Option<Value>, define_prop: Option<Value>, set_proto: Option<Value>, reflect_construct: Option<Value>, wrappers: Vec<WrapperEntry> }
+struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Value>, factory: Option<Value>, own_keys: Option<Value>, define_prop: Option<Value>, set_proto: Option<Value>, reflect_construct: Option<Value>, wrappers: Vec<WrapperEntry>, agents: bool }
 #[rustfmt::skip]
-thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new() }) }; }
+thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new(), agents: false }) }; }
 
 #[rustfmt::skip]
 fn take_vm_realm(vm: &mut Vm) -> RealmState { RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take(), hidden_globals: vm.replace_hidden_globals(FxHashMap::default()) } }
@@ -265,12 +279,14 @@ fn restore_realm(vm: &mut Vm, prev: usize) {
 #[rustfmt::skip]
 fn global_value(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); let value = vm.global_binding(atom).filter(|b| b.defined).map(|b| b.value); if let Some(v) = value { vm.native_objects.push(v); } value }
 #[rustfmt::skip]
-fn reset_realms(vm: &mut Vm) {
+fn reset_realms(vm: &mut Vm, use_agent: bool) {
     let thrower = global_value(vm, "__ks_throw_value"); let factory = global_value(vm, "__ks_call_factory");
     let own_keys = global_value(vm, "__ks_own_keys"); let define_prop = global_value(vm, "__ks_define_prop");
     let set_proto = global_value(vm, "__ks_set_proto"); let reflect_construct = global_value(vm, "__ks_reflect_construct");
-    REALMS.with(|c| { *c.borrow_mut() = RealmTable { realms: vec![RealmState::empty()], active: 0, thrower, factory, own_keys, define_prop, set_proto, reflect_construct, wrappers: Vec::new() }; });
+    REALMS.with(|c| { *c.borrow_mut() = RealmTable { realms: vec![RealmState::empty()], active: 0, thrower, factory, own_keys, define_prop, set_proto, reflect_construct, wrappers: Vec::new(), agents: use_agent }; });
 }
+#[rustfmt::skip]
+fn agents_enabled() -> bool { REALMS.with(|c| c.borrow().agents) }
 #[rustfmt::skip]
 fn realm_id_arg(_vm: &mut Vm, args: &[Value], index: usize) -> Result<usize, JsError> {
     let id = arg(args, index).as_i32().filter(|id| *id >= 0).map(|id| id as usize).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid realm id"))?;
@@ -473,12 +489,38 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
         let own = ["Proxy", "Symbol"].map(|name| { let atom = vm.atoms.intern(name); vm.global_binding(atom) });
         vm.with_harness_globals(|vm| eval_script_value(vm, host, TRAVERSE_SCRIPT))?;
         for binding in own.into_iter().flatten() { vm.declare_global(binding.atom, binding.value, binding.defined); }
-        sync_global_bindings(vm, host, id)
+        sync_global_bindings(vm, host, id)?;
+        install_realm_262(vm, host)
     })();
     restore_realm(vm, previous); setup?; Ok(id)
 }
 #[rustfmt::skip]
+fn install_realm_262(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    install_native(vm, "__ks_active_realm_id", active_realm_native);
+    install_native(vm, "__ks_realm_262", realm_262_native);
+    install_native(vm, "__ks_realm_eval", realm_eval_native);
+    install_native(vm, "__ks_create_realm", create_realm_native);
+    install_native(vm, "__ks_realm_global_get", realm_global_get_native);
+    install_native(vm, "__ks_realm_global_set", realm_global_set_native);
+    install_native(vm, "__ks_realm_global_has", realm_global_has_native);
+    install_native(vm, "__ks_set_realm_globalThis", set_realm_global_native);
+    install_native(vm, "__ks_detach_array_buffer", detach_array_buffer_native);
+    install_native(vm, "__ks_gc", gc_native);
+    install_native(vm, "__ks_eval_script", eval_script_native);
+    vm.with_harness_globals(|vm| vm.eval_source(REALM_262_SCRIPT, host))?;
+    if agents_enabled() { crate::agent::install_agent(vm, host)?; }
+    Ok(())
+}
+#[rustfmt::skip]
 fn create_realm_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> { Ok(Value::from_i32(create_realm(vm, host)? as i32)) }
+#[rustfmt::skip]
+fn active_realm_native(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> { Ok(Value::from_i32(active_realm() as i32)) }
+#[rustfmt::skip]
+fn realm_262_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let id = realm_id_arg(vm, args, 0)?; let atom = vm.atoms.intern("$262");
+    let value = realm_binding(vm, id, atom).filter(|b| b.defined).map(|b| b.value).ok_or_else(|| JsError::new(ErrorKind::TypeError, "realm has no $262"))?;
+    vm.native_objects.push(value); Ok(value)
+}
 #[rustfmt::skip]
 fn wrap_value_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> { let id = active_realm(); wrap_value(vm, host, id, arg(args, 0)) }
 #[rustfmt::skip]
@@ -696,6 +738,7 @@ pub fn install_host(
     realm: &mut Realm,
     host: &mut dyn HostHooks<Vm>,
     use_agent: bool,
+    is_async: bool,
 ) -> Result<(), JsError> {
     let vm = &mut realm.vm;
     install_native(vm, "__ks_report", report_native);
@@ -708,6 +751,7 @@ pub fn install_host(
     install_native(vm, "__ks_detach_array_buffer", detach_array_buffer_native);
     install_native(vm, "__ks_gc", gc_native);
     install_native(vm, "__ks_create_realm", create_realm_native);
+    install_native(vm, "__ks_realm_262", realm_262_native);
     install_native(vm, "__ks_realm_eval", realm_eval_native);
     install_native(vm, "__ks_realm_call", realm_call_native);
     install_native(vm, "__ks_realm_construct", realm_construct_native);
@@ -718,6 +762,9 @@ pub fn install_host(
     install_native(vm, "__ks_function_realm", function_realm_native);
     install_native(vm, "__ks_cross_construct", cross_construct_native);
     vm.with_harness_globals(|vm| vm.eval_source(SETUP_SCRIPT, host))?;
+    if is_async {
+        vm.with_harness_globals(|vm| vm.eval_source(DONE_SCRIPT, host))?;
+    }
     let promise_atom = vm.atoms.intern("Promise");
     if let Some(binding) = vm.global_binding(promise_atom) {
         crate::agent::set_original_promise(binding.value);
@@ -726,6 +773,6 @@ pub fn install_host(
         crate::agent::begin_main_test();
         crate::agent::install_agent(vm, host)?;
     }
-    reset_realms(vm);
+    reset_realms(vm, use_agent);
     Ok(())
 }
