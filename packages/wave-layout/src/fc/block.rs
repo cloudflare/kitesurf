@@ -1796,8 +1796,12 @@ mod inner {
         InlinePlan { content, margin_inline_start, margin_inline_end }
     }
 
+    /// Whether the ratio relates the border box sides. `box-sizing` only decides that for a ratio
+    /// from `aspect-ratio`; the natural ratio of an image always relates the content box sides.
     pub(crate) fn ratio_border_box(style: &BoxStyle) -> bool {
-        style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto()
+        style.box_sizing == BoxSizing::BorderBox
+            && style.aspect_ratio.is_some()
+            && !style.aspect_ratio_auto()
     }
 
     pub(crate) fn ratio_inline_from_block(ratio: f32, block: f32, pb_inline: f32, pb_block: f32, vertical: bool, border_box: bool) -> f32 {
