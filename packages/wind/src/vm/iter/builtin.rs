@@ -57,7 +57,7 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
 
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
-fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
+pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;

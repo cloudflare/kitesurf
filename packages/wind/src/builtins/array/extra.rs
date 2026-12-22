@@ -724,6 +724,9 @@ fn array_concat(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
+        if let Some(joined) = super::concat::concat_plain(vm, this, args) {
+            return Ok(joined);
+        }
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {

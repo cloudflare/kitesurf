@@ -100,8 +100,10 @@ pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: 
 fn make_boolean_wrapper(vm: &mut Vm, proto: Option<ObjectId>, flag: bool) -> R<Value> {
     boxed_wrapper(vm, proto, BOX_TAG_BOOLEAN, if flag { TRUE } else { FALSE })
 }
-/// Tags an existing dictionary prototype object as a boxed wrapper value.
+/// Tags a prototype as a boxed value. The payload takes a slot of the object itself, so none
+/// of its properties may live there.
 pub(crate) fn mark_boxed_prototype(vm: &mut Vm, proto: ObjectId, tag: u32, payload: Value) {
+    let _ = crate::builtins::reflect::ensure_dict(vm, proto);
     let mut header = vm.heap.header(proto);
     header.aux_u32 = tag;
     vm.heap.set_header(proto, &header);
