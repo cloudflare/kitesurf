@@ -366,12 +366,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 cs.abs_block_y = base_abs;
                 if stretchable {
                     deferred_stretch = true;
-                    let height = probe_border_height(ctx, item.box_id, &cs);
-                    (height - item.cross_pb).max(0.0)
+                    let cross_border = probe_border_height(ctx, item.box_id, &cs);
+                    (cross_border - item.cross_pb).max(0.0)
                 } else {
                     let frag = ensure_frag(ctx, item, &cs, &mut exclusions);
-                    let height = ctx.fragments.get(frag).map_or(0.0, |f| f.border_rect.height);
-                    (height - item.cross_pb).max(0.0)
+                    let cross_border = ctx.fragments.get(frag).map_or(0.0, |f| {
+                        if mode.is_vertical() { f.border_rect.width } else { f.border_rect.height }
+                    });
+                    (cross_border - item.cross_pb).max(0.0)
                 }
             } else {
                 if stretchable { deferred_stretch = true; }
@@ -398,13 +400,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let total = item.border_cross + margin_sum(item.cross_margin);
             outer = outer.max(total);
             let align = effective_align(item.align_self, style.align_items);
+            if !aligns_by_baseline(item, align) { continue; }
             let margin_start = item.cross_margin[0].unwrap_or(0.0);
             if align == AlignValue::Baseline {
                 has_baseline = true;
                 let base = margin_start + item.baseline;
                 baseline = baseline.max(base);
                 descent = descent.max((total - base).max(0.0));
-            } else if align == AlignValue::LastBaseline {
+            } else {
                 has_last_baseline = true;
                 let base = margin_start + item.last_baseline;
                 last_baseline = last_baseline.max(base);
@@ -567,7 +570,9 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let raw = probed.block_baseline(mode, false);
             let base = offset + raw.unwrap_or(if mode.is_vertical() { fragment.border_rect.width } else { fragment.border_rect.height });
             fallback_baseline.get_or_insert(base);
-            if is_row && line_index == 0 && align == AlignValue::Baseline && first_baseline.is_none() {
+            if is_row && line_index == 0 && align == AlignValue::Baseline
+                && aligns_by_baseline(item, align) && first_baseline.is_none()
+            {
                 first_baseline = Some(base);
             }
             last_baseline = Some(base);
@@ -1021,6 +1026,11 @@ mod helpers {
         let value = match self_align { AlignValue::Auto => items_align, other => other };
         match value { AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch, other => other }
     }
+    pub(super) fn aligns_by_baseline(item: &Item, align: AlignValue) -> bool {
+        matches!(align, AlignValue::Baseline | AlignValue::LastBaseline)
+            && item.cross_margin[0].is_some()
+            && item.cross_margin[1].is_some()
+    }
     pub(super) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
 
     pub(super) fn take_flex_oof(
@@ -1110,7 +1120,8 @@ mod helpers {
         ctx.probe(child, &cs).size
     }
     pub(super) fn probe_border_height(ctx: &mut Ctx<'_>, child: BoxId, cs: &ConstraintSpace) -> f32 {
-        ctx.probe(child, cs).size.height
+        let size = ctx.probe(child, cs).size;
+        if cs.writing_mode.is_vertical() { size.width } else { size.height }
     }
     pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2]) -> OofStaticPosition {
         let style = cfg.style;

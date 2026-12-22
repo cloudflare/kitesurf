@@ -107,3 +107,62 @@ fn a_grid_item_may_shrink_to_its_content_below_its_width() {
         <i style=\"width:10px;flex:none\"></i></div>";
     assert_eq!(rects(html, "b")[0][2], 50.0);
 }
+
+#[test]
+fn a_vertical_flex_item_takes_its_block_size_from_its_width() {
+    let page = |align: &str| {
+        format!(
+            "<style>#f{{display:inline-flex;flex-direction:column;writing-mode:vertical-rl;\
+             border:5px solid;height:50px}}\
+             #o{{border:1px solid;overflow:auto;min-width:0;min-height:0}}\
+             #i{{width:20px;height:100px}}</style>\
+             <div id=f><div id=o style=\"{align}\"><div id=i></div></div></div>"
+        )
+    };
+    let baseline = page("align-self:baseline");
+    assert_eq!(rects(&baseline, "#f")[0][2], 32.0);
+    assert_eq!(rects(&baseline, "#f")[0][3], 60.0);
+    assert_eq!(rects(&baseline, "#o")[0][2], 22.0);
+    assert_eq!(rects(&baseline, "#o")[0][3], 102.0);
+    let stretched = page("");
+    assert_eq!(rects(&stretched, "#f")[0][2], 32.0);
+    assert_eq!(rects(&stretched, "#f")[0][3], 60.0);
+    assert_eq!(rects(&stretched, "#o")[0][2], 22.0);
+    assert_eq!(rects(&stretched, "#o")[0][3], 50.0);
+}
+
+#[test]
+fn a_vertical_row_flex_item_takes_its_cross_size_from_its_width() {
+    let page = |align: &str| {
+        format!(
+            "<style>#f{{display:inline-flex;flex-direction:row;writing-mode:vertical-rl;\
+             border:5px solid;width:50px}}\
+             #o{{border:1px solid;overflow:auto;min-width:0;min-height:0}}\
+             #i{{width:100px;height:20px}}</style>\
+             <div id=f><div id=o style=\"{align}\"><div id=i></div></div></div>"
+        )
+    };
+    let baseline = page("align-self:baseline");
+    assert_eq!(rects(&baseline, "#o")[0][2], 102.0);
+    assert_eq!(rects(&baseline, "#o")[0][3], 22.0);
+    let stretched = page("");
+    assert_eq!(rects(&stretched, "#o")[0][2], 50.0);
+    assert_eq!(rects(&stretched, "#o")[0][3], 22.0);
+}
+
+#[test]
+fn an_auto_cross_margin_takes_an_item_out_of_baseline_alignment() {
+    let marker_y = |margin: &str| {
+        let html = format!(
+            "<div id=w style=\"line-height:0\">\
+             <span style=\"display:inline-flex;height:40px\">\
+             <i style=\"width:10px;height:12px\"></i>\
+             <i id=b style=\"width:10px;height:20px;align-self:baseline;{margin}\"></i>\
+             </span>\
+             <b id=m style=\"display:inline-block;width:0;height:0\"></b></div>"
+        );
+        rects(&html, "#m")[0][1]
+    };
+    assert_eq!(marker_y("margin-top:auto"), 12.0);
+    assert_eq!(marker_y("margin-top:10px"), 30.0);
+}
