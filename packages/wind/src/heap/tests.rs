@@ -376,7 +376,7 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
                 }
             }
         }
-        assert!(heap.accounting_exact(), "step {step}");
+        assert_eq!(heap.miscounted(), [], "step {step}");
     }
 }
 
@@ -392,7 +392,7 @@ fn same_bytes_borrow_updates_values_and_keeps_accounting_exact() {
     if let Some(mut d) = heap.dicts.get_raw_mut_same_bytes(dict.raw()) {
         d.insert(atom, flags, Value::from_i32(2), Value::UNDEFINED);
     }
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
     assert_eq!(
         heap.dicts
             .get_raw(dict.raw())
@@ -422,7 +422,7 @@ fn element_buffers_count_toward_live_bytes_and_collect() {
     let with_elements = heap.live_bytes();
     assert!(with_elements >= 1000 * core::mem::size_of::<Value>());
     let stats = crate::gc::collect(&mut heap, &[Value::from_object(id)], &mut hooks);
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
     assert_eq!(stats.live_bytes, with_elements);
     let empty = crate::gc::collect(&mut heap, &[], &mut hooks);
     assert_eq!(empty.live_bytes, 0);
@@ -445,6 +445,22 @@ fn a_sweep_frees_what_is_not_kept_and_reuses_the_slots() {
 }
 
 #[test]
+fn a_copy_counts_the_room_that_its_own_buffers_have() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let mut roomy = Vec::with_capacity(64);
+    roomy.push(Value::TRUE);
+    let slot = arena.alloc_raw(roomy);
+    let mut copy = arena.clone();
+    assert!(arena.accounting_exact() && copy.accounting_exact());
+    copy.free_raw(slot);
+    assert_eq!(copy.buffer_bytes(), 0);
+    let built = crate::Realm::new_unshared().expect("built realm");
+    assert_eq!(built.vm.heap.miscounted(), []);
+    let copied = crate::Realm::new().expect("copied realm");
+    assert_eq!(copied.vm.heap.miscounted(), []);
+}
+
+#[test]
 fn closures_reuse_the_lists_of_dead_ones() {
     let mut heap = Heap::new();
     let mut hooks = crate::host::NoopHostHooks;
@@ -463,5 +479,5 @@ fn closures_reuse_the_lists_of_dead_ones() {
     let reused = heap.spare_lists.take(3);
     assert!(reused.is_empty());
     assert_eq!(reused.as_ptr(), list);
-    assert!(heap.accounting_exact());
+    assert_eq!(heap.miscounted(), []);
 }

@@ -859,7 +859,7 @@ fn wrappers_of_large_host_buffers_lead_to_a_collection() {
         );
     }
     assert!(made as usize <= (start >> 20) + 1);
-    assert!(vm.heap.accounting_exact());
+    assert_eq!(vm.heap.miscounted(), []);
     vm.collect_garbage(&mut host);
     assert_eq!(host.swept.borrow().len(), made as usize);
     assert_eq!(vm.heap.gc_threshold(), start);

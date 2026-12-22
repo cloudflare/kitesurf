@@ -100,10 +100,10 @@ impl ExternalBinary {
         }
     }
 
-    pub(super) fn accounting_exact(&self) -> bool {
+    pub(super) fn recompute_bytes(&self) -> usize {
         let buffers = self.buffers.values();
         let lengths: usize = buffers.map(|buffer| buffer.len as usize).sum();
         let entries = self.buffers.len() + self.views.len();
-        self.bytes == lengths + entries * ENTRY_BYTES
+        lengths + entries * ENTRY_BYTES
     }
 }
