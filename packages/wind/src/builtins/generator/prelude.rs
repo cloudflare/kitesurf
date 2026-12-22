@@ -19,7 +19,6 @@ var __ks_async_func_proto;
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
   var originalGetPrototypeOf = Object.getPrototypeOf;
-  var isProxy = __ks_is_proxy;
   var setFunctionSource = __ks_set_function_source;
   var originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var originalDefineProperty = Object.defineProperty;
@@ -27,12 +26,10 @@ var __ks_async_func_proto;
   var originalReflectSet = null;
   var originalReflectDelete = null;
   var originalReflectGetProto = null;
-  var originalToString = Object.prototype.toString;
   var globalEval = eval;
   var slotGet = __ks_slot_get;
   var slotSet = __ks_slot_set;
   var intrinsicsKind = 3;
-  function objectTag(v) { return originalToString.call(v); }
   function meta(fn, name, length) {
     originalDefineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
     originalDefineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true});
@@ -493,25 +490,6 @@ var __ks_async_func_proto;
   var generatorProto = Object.create(proto);
   originalDefineProperty(generatorProto, Symbol.toStringTag, {value: "Generator", writable: false, enumerable: false, configurable: true});
   function tryGet(obj, key) { try { return [true, obj[key]]; } catch (e) { return [false, e]; } }
-  function generatorKindTag(v) {
-    if (typeof v !== "function") { return 0; }
-    var t = objectTag(v);
-    if (t === "[object GeneratorFunction]") { return 1; }
-    if (t === "[object AsyncGeneratorFunction]") { return 2; }
-    if (t === "[object AsyncFunction]") { return 3; }
-    if (t !== "[object Function]") { return 0; }
-    var d = originalGetOwnPropertyDescriptor(v, "prototype");
-    if (d !== undefined && isObject(d.value)) {
-      var cd = originalGetOwnPropertyDescriptor(d.value, "constructor");
-      if (cd !== undefined && typeof cd.value === "function") {
-        var ct = objectTag(cd.value);
-        if (ct === "[object GeneratorFunction]") { return 1; }
-        if (ct === "[object AsyncGeneratorFunction]") { return 2; }
-        if (ct === "[object AsyncFunction]") { return 3; }
-      }
-    }
-    return 0;
-  }
   var generatorFuncProto = Object.create(Function.prototype);
   function GeneratorFunction() {
     return buildDynamicGeneratorFunction(1, arguments, new.target);
@@ -677,14 +655,6 @@ var __ks_async_func_proto;
     }
     return currentRecord;
   }
-  function prototypeCtorKind(value) {
-    if (!isObject(value) || typeof value === "function") { return null; }
-    var d = originalGetOwnPropertyDescriptor(value, "constructor");
-    if (d === undefined || typeof d.value !== "function") { return null; }
-    var kind = generatorKindTag(d.value);
-    if (kind === 0) { return null; }
-    return {ctor: d.value, kind: kind};
-  }
   function reflectSetValue(target, key, value) {
     if (originalReflectSet === null) { originalReflectSet = Reflect.set; }
     return originalReflectSet(target, key, value);
@@ -767,37 +737,5 @@ var __ks_async_func_proto;
   try {
     var arrayIter = Object.getPrototypeOf([][Symbol.iterator]());
     if (Object.getPrototypeOf(arrayIter) !== proto) { Object.setPrototypeOf(arrayIter, proto); }
-  } catch (e) {}
-  try {
-    var originalGetPrototypeOfRef = originalGetPrototypeOf;
-    var patchedGetPrototypeOf = function getPrototypeOf(value) {
-      if (isProxy(value)) { return originalGetPrototypeOfRef(value); }
-      if (typeof value === "function") {
-        var kind = generatorKindTag(value);
-        if (kind !== 0) {
-          var actual = originalGetPrototypeOfRef(value);
-          if (actual !== null && actual !== undefined) {
-            var rec = slotGet(actual, intrinsicsKind);
-            if (rec !== undefined) {
-              return kind === 2 ? rec.asyncGenFuncProto : kind === 3 ? rec.asyncFuncProto : rec.generatorFuncProto;
-            }
-          }
-          return actual;
-        }
-      } else if (isObject(value)) {
-        var info = prototypeCtorKind(value);
-        if (info !== null) {
-          var rec2 = realmRecordFor(info.ctor);
-          var actualProto = originalGetPrototypeOfRef(value);
-          if (actualProto === rec2.objectProto) {
-            return info.kind === 2 ? rec2.asyncGenProto : rec2.generatorProto;
-          }
-          return actualProto;
-        }
-      }
-      return originalGetPrototypeOfRef(value);
-    };
-    nonCtor(patchedGetPrototypeOf, "getPrototypeOf", 1);
-    originalDefineProperty(Object, "getPrototypeOf", {value: patchedGetPrototypeOf, writable: true, enumerable: false, configurable: true});
   } catch (e) {}
 "#;

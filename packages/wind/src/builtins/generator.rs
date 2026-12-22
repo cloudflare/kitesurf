@@ -12,7 +12,7 @@ pub(crate) mod slots;
 mod async_tests;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
+use crate::heap::FLAG_DYNAMIC_CTOR;
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -156,19 +156,6 @@ fn prelude_entry(
     value
 }
 
-fn native_is_proxy(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let is_proxy = args
-        .first()
-        .and_then(|value| value.as_object())
-        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy);
-    Ok(if is_proxy { Value::TRUE } else { Value::FALSE })
-}
-
 fn native_set_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -215,9 +202,6 @@ fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let is_proxy_atom = vm.atoms.intern("__ks_is_proxy");
-    let is_proxy_fn = vm.register_native(is_proxy_atom, native_is_proxy);
-    vm.declare_global(is_proxy_atom, is_proxy_fn, true);
     let mark_atom = vm.atoms.intern("__ks_mark_non_constructible");
     let mark_fn = vm.register_native(mark_atom, native_mark_non_constructible);
     vm.declare_global(mark_atom, mark_fn, true);
@@ -245,7 +229,6 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         .expect("iterator prelude compiles");
     let proposals_atom = vm.atoms.intern("__ks_proposals");
     vm.remove_global(proposals_atom);
-    vm.remove_global(is_proxy_atom);
     vm.remove_global(mark_atom);
     vm.remove_global(slot_get_atom);
     vm.remove_global(slot_set_atom);
@@ -318,6 +301,31 @@ mod tests {
         vm.installing_builtins = false;
         realm.vm = vm;
         realm
+    }
+
+    #[test]
+    fn get_prototype_of_reports_the_stored_prototype() {
+        let source = r#"
+            var functions = [function* () {}, async function* () {}, async function () {},
+                             { *m() {} }.m, class { static async *m() {} }.m, function () {},
+                             (function* () {}).constructor("yield 1")];
+            var values = functions.concat(functions.map(function (f) { return f.prototype || f; }), [
+                functions[0](), functions[1](), new Proxy(functions[0], {}),
+                Object.setPrototypeOf(function* () {}, null)]);
+            var agree = values.every(function (v) {
+                return Object.getPrototypeOf(v) === Reflect.getPrototypeOf(v);
+            });
+            // A generator as `constructor` says nothing about the prototype of the object.
+            var plain = [{ constructor: functions[0] }, { constructor: functions[1] }];
+            [agree, Object.getPrototypeOf(functions[0]) === functions[0].constructor.prototype,
+             plain.every(function (v) { return Object.getPrototypeOf(v) === Object.prototype; }),
+             Object.getPrototypeOf.name, Object.getPrototypeOf.length,
+             "prototype" in Object.getPrototypeOf].join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("prototypes"),
+            "true,true,true,getPrototypeOf,1,false"
+        );
     }
 
     fn eval_js(realm: &mut Realm, src: &str) -> R<String> {
