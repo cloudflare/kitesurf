@@ -415,6 +415,9 @@ pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
+    if proto_chain_clear(vm, id) {
+        return true;
+    }
     let atom = index_atom(vm, index);
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
@@ -432,9 +435,54 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
     true
 }
 
+/// Returns true when no prototype on `id`'s chain can intercept any dense index.
+fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
+    let mut cursor = vm.heap.header(id).proto;
+    while let Some(proto) = cursor {
+        let header = vm.heap.header(proto);
+        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+            || header.shape == ShapeId::PROXY
+        {
+            return false;
+        }
+        // Elements come before the dictionary scan: Array.prototype is a
+        // dictionary (about 40 methods) and can still hold elements.
+        if let Some(elements) = header.elements
+            && vm
+                .heap
+                .elements
+                .get(elements)
+                .is_some_and(|kind| !kind.is_empty())
+        {
+            return false;
+        }
+        if header.shape == ShapeId::DICT {
+            let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+                return false;
+            };
+            if dict.iter().any(|entry| {
+                vm.atoms
+                    .resolve(entry.atom)
+                    .and_then(crate::builtins::object::parse_index_string)
+                    .is_some()
+            }) {
+                return false;
+            }
+        }
+        cursor = header.proto;
+    }
+    true
+}
+
 /// Returns true when every index in `[start, start + count)` has no prototype
 /// property that would intercept a dense element creation.
 pub(super) fn proto_range_clear(vm: &mut Vm, id: ObjectId, start: u32, count: u32) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if proto_chain_clear(vm, id) {
+        return true;
+    }
     for offset in 0..count {
         let Some(index) = start.checked_add(offset) else {
             return false;

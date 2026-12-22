@@ -319,6 +319,11 @@ fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
         return define_mapped_index(vm, id, index, desc);
     }
     if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); }
+    if let Some(text) = vm.atoms.resolve(atom)
+        && parse_index_string(text).is_some()
+    {
+        convert_dict(vm, id)?;
+    }
     let entry = match own_entry(vm, id, atom) {
         Some(cur) => match merge_desc(vm, cur, desc) { Some(v) => v, None => return Ok(false) },
         None if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 => return Ok(false),

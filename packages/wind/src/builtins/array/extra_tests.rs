@@ -154,6 +154,27 @@ fn map_constructs_species_before_applying_materialize_cap() {
 }
 
 #[test]
+fn front_operations_respect_prototype_elements() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "Array.prototype[0]=99; var a=[1]; a.unshift(5); var b=[]; b.push(1); var r=[a.join(','), a.hasOwnProperty(0), b[0], b.hasOwnProperty(0)]; delete Array.prototype[0]; r.join('|')",
+            "5,1|true|1|true",
+        ),
+        (
+            "var a=[]; var p=[7]; Object.setPrototypeOf(a,p); a.push(1); [a[0],a[1],a.hasOwnProperty(0),p[0]].join(',')",
+            "1,,true,7",
+        ),
+        (
+            "var a=[1]; var p=[7]; Object.setPrototypeOf(a,p); a.push(2); [a[0],a[1],a.length,p[0]].join(',')",
+            "1,2,2,7",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
 fn large_and_sparse_arrays_keep_their_length() {
     let rows: &[(&str, &str)] = &[
         (
