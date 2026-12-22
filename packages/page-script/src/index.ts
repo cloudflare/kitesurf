@@ -250,7 +250,6 @@ import { navigateSourceOf, releaseNavigateSource } from "./source-scan.ts";
 // it never changes within an isolate.
 let uaStylesheetText: string | undefined;
 
-const SESSION_CLOSED_ERROR = new Error("PageScript session closed");
 let sessionClosing = false;
 let resolveSessionClosing = () => {};
 const sessionClosingSignal = new NativePromise<void>((resolve) => {
@@ -5144,7 +5143,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         let quietTurns = 0;
         let iframeGateExpired = false;
         while (true) {
-          if (sessionClosing) throw SESSION_CLOSED_ERROR;
+          if (sessionClosing) throw new Error("PageScript session closed");
           if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
           // Synchronous settles (non-HTTP or data URLs) queue ResourceLoad without a host fetch.
           try {
