@@ -5,7 +5,12 @@
 import { describe, expect, it } from "vitest";
 import type { HistoryEntryRecord } from "@kitesurf/jsrpc-types/shared";
 import { recordDocumentEntry, recordNavigationHistory } from "../src/cdp/page.ts";
-import { documentHistory, keepHistoryEntries } from "../src/cdp/session-history.ts";
+import {
+  currentDocument,
+  documentHistory,
+  keepHistoryEntries,
+  liveHistory,
+} from "../src/cdp/session-history.ts";
 import type { TargetState } from "../src/cdp/types.ts";
 
 const A = "https://a.test/";
@@ -32,9 +37,13 @@ const record = (url: string, state: string | null): HistoryEntryRecord => ({
   scrollRestoration: "manual",
 });
 
-function save(target: TargetState, entries: HistoryEntryRecord[], index = entries.length - 1) {
-  const current = target.navigationHistory[target.navigationHistoryIndex]!;
-  keepHistoryEntries(target, current, { entries, index });
+// The unload of the current document, with `next` committing before its reply as another
+// document does.
+function unload(target: TargetState, records: HistoryEntryRecord[], next = () => {}): void {
+  target.pageScriptDocument = currentDocument(target);
+  const leaving = liveHistory(target)!;
+  next();
+  keepHistoryEntries(target, leaving, records);
 }
 
 function load(target: TargetState, id: number, url: string): void {
@@ -49,7 +58,7 @@ describe("the history a document gets", () => {
   it("has its own entries as they were left, and counts the others", () => {
     const target = openTab(A);
     recordDocumentEntry(target, `${A}#x`);
-    save(target, [record(A, "one"), record(`${A}#x`, "two")]);
+    unload(target, [record(A, "one"), record(`${A}#x`, "two")]);
     recordNavigationHistory(target, B, "link");
     expect(documentHistory(target, B)).toEqual({
       before: 2,
@@ -69,7 +78,7 @@ describe("the history a document gets", () => {
 
   it("leaves out another document of the same URL", () => {
     const target = openTab(A);
-    save(target, [record(A, "one")]);
+    unload(target, [record(A, "one")]);
     recordNavigationHistory(target, A, "typed");
     expect(states(target, A)).toEqual([[A, null]]);
   });
@@ -77,7 +86,7 @@ describe("the history a document gets", () => {
   it.each(["reload", "back_forward"])("is empty when a %s ends at another URL", (transition) => {
     const target = openTab(A);
     recordDocumentEntry(target, `${A}account`);
-    save(target, [record(A, "one"), record(`${A}account`, "secret")]);
+    unload(target, [record(A, "one"), record(`${A}account`, "secret")]);
     target.pendingHistoryEntry = 2;
     recordNavigationHistory(target, B, transition);
     expect(states(target, B)).toEqual([[B, null]]);
@@ -94,29 +103,58 @@ describe("the history a document gets", () => {
 describe("what a page may leave in the history", () => {
   it("reaches only its own entries, whatever it answers", () => {
     const target = openTab(B);
-    save(target, [record(B, "b's own")]);
+    unload(target, [record(B, "b's own")]);
     recordNavigationHistory(target, A, "link");
-    save(target, [record(B, "forged"), record(A, "a's own"), record(B, "forged")], 1);
+    unload(target, [record(A, "a's own"), record(B, "forged"), record(B, "forged")]);
     expect(states(target, A)).toEqual([[A, "a's own"]]);
     load(target, 1, B);
     expect(states(target, B)).toEqual([[B, "b's own"]]);
   });
 
-  it("is dropped when it arrives after another document's commit", () => {
+  it("still reaches its own entries after another document has committed", () => {
     const target = openTab(A);
-    const from = target.navigationHistory[0]!;
-    recordNavigationHistory(target, B, "link");
-    keepHistoryEntries(target, from, { entries: [record(B, "forged")], index: 0 });
+    const next = () => recordNavigationHistory(target, B, "link");
+    unload(target, [record(A, "left"), record(B, "forged")], next);
     expect(states(target, B)).toEqual([[B, null]]);
+    load(target, 1, A);
+    expect(states(target, A)).toEqual([[A, "left"]]);
+  });
+
+  it("reaches the entries before the one that a redirect or a replacement took", () => {
+    for (const replaces of [true, false]) {
+      const target = openTab(A);
+      recordDocumentEntry(target, `${A}#x`);
+      const next = () => {
+        target.pendingHistoryEntry = replaces ? "replace" : undefined;
+        recordNavigationHistory(target, B, replaces ? "link" : "reload");
+      };
+      unload(target, [record(A, "left"), record(B, "forged")], next);
+      expect(states(target, B)).toEqual([[B, null]]);
+      load(target, 1, A);
+      expect(states(target, A)).toEqual([[A, "left"]]);
+    }
+  });
+
+  it("keeps the entries the engine knows when the page has added others since", () => {
+    const target = openTab(A);
+    unload(target, [record(A, "left"), record(`${A}#late`, "late")]);
+    expect(states(target, A)).toEqual([[A, "left"]]);
+  });
+
+  it("is not asked for once the current entry is another document's", () => {
+    const target = openTab(A);
+    target.pageScriptDocument = currentDocument(target);
+    recordNavigationHistory(target, B, "link");
+    expect(liveHistory(target)).toBe(undefined);
   });
 
   it("keeps the newest states of a tab within the limit", () => {
     const target = openTab(A);
-    save(target, [record(A, "x".repeat(2 * MIB))]);
+    unload(target, [record(A, "x".repeat(2 * MIB))]);
     recordNavigationHistory(target, B, "link");
     recordDocumentEntry(target, `${B}#x`);
     const large = "y".repeat(1.5 * MIB);
-    save(target, [record(B, large), record(`${B}#x`, large)]);
+    unload(target, [record(B, large), record(`${B}#x`, large)]);
     expect(states(target, B)?.map(([, state]) => state?.length ?? 0)).toEqual([0, 1.5 * MIB]);
   });
 });

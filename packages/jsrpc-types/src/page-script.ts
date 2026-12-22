@@ -8,6 +8,7 @@ import type {
   ConsoleEntry,
   DocumentHistory,
   ExceptionEntry,
+  HistoryEntryRecord,
   JsWindowDrain,
   PackedException,
   PackedResult,
@@ -188,6 +189,9 @@ export interface OkReply {
 export interface UnloadReply extends OkReply {
   console?: ConsoleEntry[];
   cookieWrites?: string[];
+  // The document's own history entries, read after its pagehide listeners. The engine keeps them
+  // for the next document that has them.
+  history?: HistoryEntryRecord[];
 }
 
 export interface DrainConsoleReply extends JsWindowDrain {

@@ -5,7 +5,6 @@
 // Defines typed arguments and results for PageScript DOM queries and renderer pulls.
 
 import type { Protocol } from "devtools-protocol";
-import type { HistoryEntryRecord } from "./shared.ts";
 
 // Each nested gauge group comes from one producer and is null when unavailable.
 
@@ -393,9 +392,6 @@ export interface QueryDomMethods {
       contentHeight: number;
     };
   };
-  // The document's own entries, for the engine to keep while another document is loaded.
-  // `index` is the current one.
-  historyEntries: { args: EmptyArgs; result: { entries?: HistoryEntryRecord[]; index?: number } };
   // Page.navigateToHistoryEntry: `moved` is false when the entry belongs to another document,
   // which the engine then loads.
   traverseHistory: { args: { delta: number; url: string }; result: { moved?: boolean } };

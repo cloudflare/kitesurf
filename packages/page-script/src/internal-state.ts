@@ -310,9 +310,9 @@ export interface KitesurfInternals {
   // Move `delta` entries as history.go does, for a client's back and forward. False when this
   // document has no entry with `url` there: another document's entry has to be loaded.
   traverseHistory?: (delta: number, url: string) => boolean;
-  // The document's own entries with their states as text, read before another document replaces
-  // it. The engine gives them back to the next document that has them.
-  historyEntries?: () => { entries: HistoryEntryRecord[]; index: number };
+  // The document's own entries with their states as text, read when it is unloaded. The engine
+  // gives them back to the next document that has them.
+  historyEntries?: () => HistoryEntryRecord[];
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;

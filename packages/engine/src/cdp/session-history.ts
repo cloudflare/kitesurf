@@ -6,7 +6,6 @@
 // so the engine keeps the states of the documents that left until one of them is loaded again.
 
 import type { DocumentHistory } from "@kitesurf/jsrpc-types/shared";
-import type { QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import { isRecord } from "../guards.ts";
 import { canRewriteDocumentUrl } from "./page.ts";
 import type { NavigationHistoryEntry, TargetState } from "./types.ts";
@@ -61,32 +60,51 @@ function documentRange(
   return { first, last };
 }
 
-// The reply is page data. It only reaches entries of the document that was asked, `from`, each
-// under the URL the engine checked when the page added it.
-export function keepHistoryEntries(
-  target: TargetState,
-  from: NavigationHistoryEntry,
-  reply: QueryDomResult<"historyEntries">,
-): void {
+// The mark that every entry of the current document carries. Comparing two of them tells whether
+// the tab is still in the document it was in.
+export function currentDocument(target: TargetState): object | undefined {
+  const current = target.navigationHistory[target.navigationHistoryIndex];
+  return current && keptFor(current).document;
+}
+
+export interface LeavingHistory {
+  document: object;
+  entries: NavigationHistoryEntry[];
+}
+
+// The entries of the document in the page isolate. None once another document has committed:
+// what the isolate then says must not be read as that document's.
+export function liveHistory(target: TargetState): LeavingHistory | undefined {
   const { navigationHistory: all, navigationHistoryIndex: index } = target;
   const current = all[index];
-  const records: unknown = reply.entries;
-  if (!current || !sharesDocument(from, current)) return;
-  if (!Array.isArray(records) || typeof reply.index !== "number") return;
+  const document = currentDocument(target);
+  if (!current || !document || document !== target.pageScriptDocument) return undefined;
   const { first, last } = documentRange(all, current);
+  return { document, entries: all.slice(first, last + 1) };
+}
+
+// `records` is page data from the document's unload. It only reaches entries that are still that
+// document's, each under its checked URL. Both lists start alike; the page's can have grown since.
+export function keepHistoryEntries(
+  target: TargetState,
+  leaving: LeavingHistory,
+  records: unknown,
+): void {
+  if (!Array.isArray(records)) return;
+  const listed = new Set(target.navigationHistory);
+  const own = (entry: NavigationHistoryEntry) =>
+    listed.has(entry) && kept.get(entry)?.document === leaving.document;
   let room = MAX_HISTORY_STATE_UNITS;
-  all.forEach((entry, i) => {
-    if (i < first || i > last) room -= kept.get(entry)?.state?.length ?? 0;
-  });
-  for (let i = last; i >= first; i--) {
-    const entry = all[i]!;
-    const record: unknown = records[i - index + reply.index];
-    if (!isRecord(record) || record.url !== entry.url) continue;
+  for (const entry of listed) if (!own(entry)) room -= kept.get(entry)?.state?.length ?? 0;
+  for (let i = leaving.entries.length - 1; i >= 0; i--) {
+    const entry = leaving.entries[i]!;
+    const record: unknown = records[i];
+    if (!own(entry) || !isRecord(record) || record.url !== entry.url) continue;
     const state = typeof record.state === "string" ? record.state : null;
     room -= state?.length ?? 0;
-    const own = keptFor(entry);
-    own.state = room < 0 ? null : state;
-    own.scrollRestoration = record.scrollRestoration === "manual" ? "manual" : "auto";
+    const keeping = keptFor(entry);
+    keeping.state = room < 0 ? null : state;
+    keeping.scrollRestoration = record.scrollRestoration === "manual" ? "manual" : "auto";
     const { scrollX: x, scrollY: y } = record;
     if (typeof x === "number" && typeof y === "number") {
       target.navigationHistoryScroll.set(entry.id, { x, y });

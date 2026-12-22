@@ -326,16 +326,88 @@ test("a document sees no URL or state of another origin's entries", async ({ pag
   await expect.poll(seen, { timeout: 15_000 }).toEqual([PAGE, 4, { secret: 1 }]);
 });
 
-test("a child frame's history.back() leaves the tab where it is", async ({ page }) => {
+test("a move inside a document comes in a later task, and two of them go two back", async ({
+  page,
+}) => {
+  await page.goto(PAGE, LOAD);
+  const seen = await page.evaluate(async () => {
+    history.pushState(1, "", "#1");
+    history.pushState(2, "", "#2");
+    const popped: unknown[] = [];
+    addEventListener("popstate", (event) => popped.push(event.state));
+    history.back();
+    history.back();
+    const atOnce = [location.hash, history.state];
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return { atOnce, popped, after: [location.hash, history.state] };
+  });
+  expect(seen).toEqual({ atOnce: ["#2", 2], popped: [1, null], after: ["", null] });
+});
+
+test("a state written in pagehide is kept", async ({ page }) => {
+  await page.goto(noting("a"), LOAD);
+  const leaveNote = (left: string) =>
+    page.evaluate((note: string) => {
+      addEventListener("pagehide", () => history.replaceState({ left: note }, ""));
+    }, left);
+  await leaveNote("for b");
+  await page.goto(noting("b"), LOAD);
+  await page.evaluate(() => history.back());
+  await lands(page).toMatchObject({ title: "a", state: { left: "for b" } });
+
+  await leaveNote("by a reload");
+  await page.reload(LOAD);
+  await lands(page).toMatchObject({ title: "a", state: { left: "by a reload" }, type: "reload" });
+});
+
+// A page with a frame of another origin that goes back when it is told to. The frame reports a
+// popstate of its own, and later that it has asked.
+const framing = (attributes: string) => {
   const child = doc(
-    '<script>history.back(); setTimeout(() => parent.postMessage("asked", "*"), 500)</script>',
+    `<script>
+      onpopstate = () => parent.postMessage("popped in the frame", "*");
+      onmessage = (event) => {
+        if (event.data === "push, then back") history.pushState(1, "", "#own");
+        history.back();
+        setTimeout(() => parent.postMessage("asked", "*"), 500);
+      };
+    </script>`,
     "https://ks-other.invalid",
   );
-  await page.goto(noting("a"), LOAD);
-  const parent = doc(`<script>
+  return doc(`<script>
     document.title = "parent";
-    addEventListener("message", (event) => (document.title = event.data));
-  </script><iframe src="${child}"></iframe>`);
-  await page.goto(parent, LOAD);
-  await lands(page).toMatchObject({ title: "asked", length: 3 });
+    onpopstate = () => (document.title = "popped in the page");
+    onmessage = (event) => (document.title += ", " + event.data);
+  </script><iframe ${attributes} src="${child}"></iframe>`);
+};
+
+async function tellFrame(page: Page, attributes: string, message: string): Promise<void> {
+  await page.goto(noting("a"), LOAD);
+  await page.goto(framing(attributes), LOAD);
+  if (message === "back, after a push of the page") {
+    await page.evaluate(() => history.pushState(1, "", "#page"));
+  }
+  await page.evaluate((data: string) => {
+    document.querySelector("iframe")!.contentWindow!.postMessage(data, "*");
+  }, message);
+}
+
+test("history.back() in a frame moves the tab when the frame has no entry there", async ({
+  page,
+}) => {
+  await tellFrame(page, "", "back");
+  await lands(page).toMatchObject({ title: "a", length: 3, type: "back_forward" });
 });
+
+const STAYS: Array<[name: string, attributes: string, message: string, title: string]> = [
+  ["a frame's own entry", "", "push, then back", "parent, popped in the frame, asked"],
+  ["an entry of the page", "", "back, after a push of the page", "popped in the page, asked"],
+  ["nothing from a sandbox", 'sandbox="allow-scripts"', "back", "parent, asked"],
+];
+
+for (const [name, attributes, message, title] of STAYS) {
+  test(`history.back() in a frame reaches ${name}, and the page stays`, async ({ page }) => {
+    await tellFrame(page, attributes, message);
+    await lands(page).toMatchObject({ title });
+  });
+}

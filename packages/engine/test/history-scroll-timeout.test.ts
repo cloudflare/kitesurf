@@ -2,10 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// The document a navigation leaves can be stuck in script. Saving its scroll position and
-// restoring the destination's are both best-effort, so neither may hold the navigation open
-// past the same bound the pre-navigate drain uses. Without the bound, Page.navigate waits for
-// the page isolate's CPU cap (300s) instead of NAVIGATE_DRAIN_TIMEOUT_MS (1s).
+// A document can be stuck in script, so what the history asks of it is best-effort. A navigation
+// waits at most NAVIGATE_DRAIN_TIMEOUT_MS (1s) for it, not for the isolate's CPU cap (300s).
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -69,12 +67,13 @@ function fakePageScript(
   opts: {
     scroll?: Scroll;
     state?: string;
-    hangEntries?: boolean;
+    failUnload?: boolean;
     evaluate?: "record" | "hang";
     traverse?: "move" | "move and hang" | "refuse" | "hang";
   } = {},
 ) {
   const evaluations: string[] = [];
+  const queries: string[] = [];
   const moves: HistoryMove[] = [];
   const navigations: Array<NavigateOptions | undefined> = [];
   let handler: UpstreamEventHandler | null = null;
@@ -89,19 +88,16 @@ function fakePageScript(
   const askToMove = (delta: number) => handler?.("kitesurf.traverseHistory", { delta });
   // The first document is the only one these tests give a scroll position or a state.
   // Any other document's reply names a URL its entry does not have, so nothing is kept for it.
-  const historyEntries = () => ({
-    index: 0,
-    entries: [
-      {
-        url: FIRST,
-        state: opts.state ?? null,
-        scrollX: 0,
-        scrollY: 0,
-        ...opts.scroll,
-        scrollRestoration: "auto",
-      },
-    ],
-  });
+  const historyEntries = () => [
+    {
+      url: FIRST,
+      state: opts.state ?? null,
+      scrollX: 0,
+      scrollY: 0,
+      ...opts.scroll,
+      scrollRestoration: "auto",
+    },
+  ];
   const traverse = async (move: HistoryMove) => {
     moves.push(move);
     const moved = opts.traverse?.startsWith("move") === true;
@@ -119,15 +115,14 @@ function fakePageScript(
     },
     unload: async () => {
       script.onUnload();
-      return { console: [], cookieWrites: [] };
+      if (opts.failUnload) throw new Error("the page is stuck in script");
+      return { console: [], cookieWrites: [], history: historyEntries() };
     },
     close: () => {},
     killIsolate: () => {},
     queryDom: async (method: string, args: HistoryMove) => {
-      if (method === "traverseHistory") return traverse(args);
-      if (method !== "historyEntries") return {};
-      if (opts.hangEntries) return new Promise<never>(() => {});
-      return historyEntries();
+      queries.push(method);
+      return method === "traverseHistory" ? traverse(args) : {};
     },
     evaluate: async (source: string) => {
       evaluations.push(source);
@@ -137,7 +132,7 @@ function fakePageScript(
   };
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only the RPC verbs this path calls.
   const pageScript = stub as unknown as PageScriptStub;
-  const calls = { evaluations, moves, navigations };
+  const calls = { evaluations, queries, moves, navigations };
   const script = { stub: pageScript, ...calls, report, askToMove, onUnload: () => {} };
   return script;
 }
@@ -217,18 +212,18 @@ function setup() {
   return { ctx, target, navigate, navigateToHistoryEntry, install };
 }
 
-describe("history scroll is saved within a bound", () => {
-  it("navigates away from a document that never answers historyEntries", async () => {
+describe("history scroll is saved by the unload of the leaving document", () => {
+  it("navigates away from a document that fails to unload, and asks it nothing else", async () => {
     const h = setup();
-    h.target.pageScript = fakePageScript({ hangEntries: true }).stub;
-    h.install(FIRST, fakePageScript());
-
-    const started = Date.now();
+    const page = h.install(FIRST, fakePageScript({ failUnload: true }));
     await h.navigate(FIRST);
+    h.install(NEXT, fakePageScript());
+    page.queries.length = 0;
 
-    expect(Date.now() - started).toBeLessThan(BOUNDED_WITHIN_MS);
-    expect(h.target.url).toBe(FIRST);
-    // The unanswered read saved nothing; the navigation still committed.
+    await h.navigate(NEXT);
+
+    expect(h.target.url).toBe(NEXT);
+    expect(page.queries).toEqual([]);
     expect(h.target.navigationHistoryScroll.size).toBe(0);
   });
 

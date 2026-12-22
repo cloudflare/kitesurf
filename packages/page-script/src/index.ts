@@ -262,11 +262,11 @@ const sessionClosingSignal = new NativePromise<void>((resolve) => {
 const frameBitmapDeliveryGate = createFrameBitmapDeliveryGate(applyFrameBitmap);
 
 // A navigation's request must carry the cookies its document stored first, and a document still
-// being navigated to has no published stub for the engine to drain them from.
+// being navigated to has no published stub to drain. A frame that moves the tab keeps its own.
 function withNavigationCookies(message: UpstreamMessage): UpstreamMessage {
   const navigates =
     message.event === "kitesurf.formSubmitNavigate" ||
-    message.event === "kitesurf.traverseHistory" ||
+    (message.event === "kitesurf.traverseHistory" && !getInternalState().frameContext) ||
     (message.event === "kitesurf.navigatedWithinDocument" && message.params.kind === "navigate");
   if (!navigates) return message;
   const cookieWrites = state.drainCookieWrites();
@@ -5289,6 +5289,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
+    const history = ksInternals.historyEntries?.();
     if (state.dom) {
       try {
         state.dom.free();
@@ -5305,7 +5306,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.drainCookieWrites = () => [];
     state.setCookieString = () => {};
     installGlobals(null, null, {});
-    return { ok: true, console: drainConsole(), cookieWrites };
+    return { ok: true, console: drainConsole(), cookieWrites, history };
   }
 
   async drainConsole(): Promise<DrainConsoleReply> {
@@ -6494,8 +6495,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           contentHeight: content.height,
         } satisfies QueryDomResult<"layoutMetrics">;
       }
-      case "historyEntries":
-        return ksInternals.historyEntries?.() ?? {};
       case "traverseHistory":
         return await queryDomTraverseHistory(queryArgs);
       case "describeNode":

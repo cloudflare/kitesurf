@@ -303,6 +303,7 @@ export interface StyleSheetEntry {
 }
 
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { LeavingHistory } from "./session-history.ts";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 export type { ParsedStyleSheet, SandboxRestrictions };
@@ -357,6 +358,9 @@ export interface TargetState {
   // The loader the page isolate belongs to. While loaderId names another one, a navigation is
   // replacing the document or has failed, and the engine drops what the isolate reports.
   pageScriptLoaderId?: string;
+  // The document of the page isolate, as the history marks its entries (session-history.ts).
+  // The current entry is another document's between a commit and the isolate's unload.
+  pageScriptDocument?: object;
   pageSession?: PageSession;
   pageScriptLease: WorkerLease | null;
   // Detached about:blank holder being retired concurrently with Page.navigate prefetches,
@@ -381,6 +385,9 @@ export interface TargetState {
   // Set when the live document came from a reload or from the history: it then gets its scroll
   // position back, and Navigation Timing names the reason.
   historyNavigation?: "reload" | "back_forward";
+  // The entries of the document that still runs, taken before another one commits. Its unload,
+  // which comes after, fills in their states.
+  leavingHistory?: LeavingHistory;
   viewportWidth: number | null;
   viewportHeight: number | null;
   viewportMobile: boolean;

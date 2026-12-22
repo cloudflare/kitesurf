@@ -73,6 +73,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  getInternalState().frameContext = null;
   vi.useRealTimers();
 });
 
@@ -82,6 +83,13 @@ function takeEvents(): unknown[][] {
     if (event instanceof KsHashChangeEvent) return ["hashchange", event.oldURL, event.newURL];
     return ["popstate", (event as KsPopStateEvent).state];
   });
+}
+
+// A move waits for a task of its own, which this runs. The events stay in current.events for
+// takeEvents.
+function move(delta: number): void {
+  history.go(delta);
+  vi.runAllTimers();
 }
 
 const NAVIGATIONS: Array<[string, () => void]> = [
@@ -96,7 +104,7 @@ it.each(NAVIGATIONS)("%s with a new fragment pushes an entry without a state", (
   run();
   expect(current.changes).toEqual([[`${PAGE}#a`, "hash"]]);
   expect([history.length, history.state]).toEqual([2, null]);
-  history.back();
+  move(-1);
   expect([current.url, history.state]).toEqual([PAGE, { step: 0 }]);
 });
 
@@ -105,7 +113,7 @@ it("a followed link pushes an entry, and following it again replaces that one", 
   current.url = `${PAGE}#a`;
   ksInternals.enterFragment?.(`${PAGE}#a`, true);
   expect(history.length).toBe(2);
-  history.back();
+  move(-1);
   expect(current.url).toBe(PAGE);
 });
 
@@ -120,7 +128,7 @@ it("location.replace replaces the current entry and its state", () => {
   location.replace("#b");
   expect(current.changes.at(-1)).toEqual([`${PAGE}#b`, "hashReplace"]);
   expect([history.length, history.state]).toEqual([2, null]);
-  history.back();
+  move(-1);
   expect(current.url).toBe(PAGE);
 });
 
@@ -187,13 +195,13 @@ it("traversal moves between fragment and pushState entries alike", () => {
   location.hash = "#b";
   history.pushState({ step: 3 }, "", "#c");
   current.changes = [];
-  history.back();
+  move(-1);
   expect(history.state).toBe(null);
-  history.back();
-  history.go(2);
+  move(-1);
+  move(2);
   expect(history.state).toEqual({ step: 3 });
-  history.forward();
-  history.go(-9);
+  move(1);
+  move(-9);
   expect(current.changes).toEqual([
     [`${PAGE}#b`, "traverse", -1],
     [`${PAGE}#a`, "traverse", -1],
@@ -205,10 +213,10 @@ it("traversal moves between fragment and pushState entries alike", () => {
 it("a new entry drops the ones ahead of it", () => {
   location.hash = "#a";
   location.hash = "#b";
-  history.go(-2);
+  move(-2);
   location.hash = "#c";
   expect(history.length).toBe(2);
-  history.forward();
+  move(1);
   expect(current.url).toBe(`${PAGE}#c`);
 });
 
@@ -216,12 +224,12 @@ it("only the 50 newest entries stay, and back reaches each of them", () => {
   for (let step = 1; step <= 70; step++) history.pushState({ step }, "", `#${step}`);
   expect(history.length).toBe(50);
   current.changes = [];
-  for (let moves = 0; moves < 60; moves++) history.back();
+  for (let moves = 0; moves < 60; moves++) move(-1);
   expect(current.changes.length).toBe(49);
   expect([current.url, history.state]).toEqual([`${PAGE}#21`, { step: 21 }]);
-  history.go(49);
+  move(49);
   expect([current.url, history.state]).toEqual([`${PAGE}#70`, { step: 70 }]);
-  history.back();
+  move(-1);
   location.hash = "#new";
   expect(history.length).toBe(50);
 });
@@ -235,9 +243,9 @@ it("popstate comes before hashchange, which needs another fragment", () => {
   history.pushState({ step: 2 }, "", "#b");
   history.pushState({ step: 3 }, "", "/other#b");
   expect(takeEvents()).toEqual([]);
-  history.back();
+  move(-1);
   expect(takeEvents()).toEqual([["popstate", { step: 2 }]]);
-  history.back();
+  move(-1);
   expect(takeEvents()).toEqual([
     ["popstate", null],
     ["hashchange", `${PAGE}#b`, `${PAGE}#a`],
@@ -248,14 +256,14 @@ it("traversal restores the scroll position unless the entry's page took it over"
   current.scroll = { x: 0, y: 420 };
   location.hash = "#a";
   current.scroll = { x: 0, y: 900 };
-  history.back();
+  move(-1);
   expect(current.scroll.y).toBe(420);
-  history.forward();
+  move(1);
   expect(current.scroll.y).toBe(900);
   history.scrollRestoration = "manual";
-  history.back();
+  move(-1);
   expect([current.scroll.y, history.scrollRestoration]).toEqual([420, "auto"]);
-  history.forward();
+  move(1);
   expect([current.scroll.y, history.scrollRestoration]).toEqual([420, "manual"]);
 });
 
@@ -265,7 +273,7 @@ it("a new entry starts with the scrollRestoration of the one it follows", () => 
   history.scrollRestoration = "auto";
   location.hash = "#a";
   expect(history.scrollRestoration).toBe("auto");
-  history.go(-2);
+  move(-2);
   expect(history.scrollRestoration).toBe("manual");
 });
 
@@ -299,17 +307,17 @@ it("a document gets its entries back and asks the engine for the others", () => 
   const asked = openWith({ before: 2, after: 1, index: 1, entries: own });
   expect([history.length, history.state]).toEqual([5, { step: 1 }]);
 
-  history.back();
+  move(-1);
   expect(takeEvents()).toEqual([
     ["popstate", { step: 0 }],
     ["hashchange", `${PAGE}#a`, PAGE],
   ]);
-  for (const delta of [-3, -2, 2, 3]) history.go(delta);
+  for (const delta of [-3, -2, 2, 3]) move(delta);
   expect([asked, current.url]).toEqual([[-2, 2], PAGE]);
 
   location.hash = "#b";
   expect(history.length).toBe(4);
-  history.forward();
+  move(1);
   expect(asked).toEqual([-2, 2]);
 });
 
@@ -317,10 +325,10 @@ it("entries of earlier documents go first when the list is full", () => {
   const asked = openWith({ before: 48, after: 0, index: 0, entries: [entry(PAGE, null)] });
   for (let step = 1; step <= 3; step++) history.pushState({ step }, "", `#${step}`);
   expect(history.length).toBe(50);
-  history.go(-3);
+  move(-3);
   expect(current.url).toBe(PAGE);
-  history.go(-46);
-  history.go(-47);
+  move(-46);
+  move(-47);
   expect(asked).toEqual([-46]);
 });
 
@@ -330,36 +338,62 @@ it("the engine reads every entry with the scroll position it was left at", () =>
   history.pushState({ step: 1 }, "", "#a");
   current.scroll = { x: 0, y: 7 };
   history.scrollRestoration = "manual";
-  expect(ksInternals.historyEntries?.()).toEqual({
-    index: 1,
-    entries: [
-      { ...entry(PAGE, { step: 0 }), scrollY: 420 },
-      { ...entry(`${PAGE}#a`, { step: 1 }), scrollY: 7, scrollRestoration: "manual" },
-    ],
-  });
+  expect(ksInternals.historyEntries?.()).toEqual([
+    { ...entry(PAGE, { step: 0 }), scrollY: 420 },
+    { ...entry(`${PAGE}#a`, { step: 1 }), scrollY: 7, scrollRestoration: "manual" },
+  ]);
 });
 
 it("the engine gets the newest states when they are too large together", () => {
   const large = "x".repeat(3 * 1024 * 1024);
   history.replaceState(large, "");
   history.pushState(large, "", "#a");
-  const states = ksInternals.historyEntries?.().entries.map(({ state }) => state?.length ?? 0);
+  const states = ksInternals.historyEntries?.().map(({ state }) => state?.length ?? 0);
   expect(states?.map((length) => length > 0)).toEqual([false, true]);
 });
 
-it("the scroll position is restored again between popstate and hashchange", () => {
+it("a move inside the document waits for a task of its own", () => {
+  history.pushState({ step: 1 }, "", "#a");
+  history.pushState({ step: 2 }, "", "#b");
+  history.back();
+  history.back();
+  expect([current.url, history.state]).toEqual([`${PAGE}#b`, { step: 2 }]);
+  expect(takeEvents()).toEqual([
+    ["popstate", { step: 1 }],
+    ["popstate", null],
+    ["hashchange", `${PAGE}#b`, `${PAGE}#a`],
+    ["hashchange", `${PAGE}#a`, PAGE],
+  ]);
+  expect(current.url).toBe(PAGE);
+});
+
+it("a frame asks for the steps past its own entries, without knowing the tab's", () => {
+  const asked = openWith({ before: 0, after: 0, index: 0, entries: [entry(PAGE, null)] });
+  getInternalState().frameContext = { parentOrigin: "" };
+  history.pushState(null, "", "#a");
+  move(-2);
+  expect(current.url).toBe(`${PAGE}#a`);
+  move(-1);
+  expect(current.url).toBe(PAGE);
+  move(-1);
+  move(3);
+  expect(asked).toEqual([-1, -1, 2]);
+});
+
+it("the scroll position is restored between popstate and hashchange", () => {
   current.scroll = { x: 0, y: 420 };
   location.hash = "#a";
   takeEvents();
+  current.scroll = { x: 0, y: 900 };
   const seen: number[] = [];
   current.listener = () => {
     seen.push(current.scroll.y);
     current.scroll = { x: 0, y: 7 };
     history.replaceState({ rendered: true }, "");
   };
-  history.back();
+  move(-1);
   expect(takeEvents().map(([type]) => type)).toEqual(["popstate", "hashchange"]);
-  expect(seen).toEqual([420, 420]);
+  expect(seen).toEqual([900, 420]);
 });
 
 it("a popstate listener that adds an entry keeps the scroll position it set", () => {
@@ -369,7 +403,7 @@ it("a popstate listener that adds an entry keeps the scroll position it set", ()
     history.pushState({ step: 2 }, "", "/next");
     current.scroll = { x: 0, y: 7 };
   };
-  history.back();
+  move(-1);
   expect(takeEvents()).toEqual([["popstate", null]]);
   expect(current.scroll.y).toBe(7);
 });
@@ -379,12 +413,12 @@ it("the engine moves the page only to an entry it holds, named by distance and U
   history.pushState({ step: 1 }, "", "#a");
   history.pushState({ step: 2 }, "", route);
   current.changes = [];
-  const move = (delta: number, url: string) => ksInternals.traverseHistory?.(delta, url);
-  const refused = [move(-3, PAGE), move(-1, PAGE), move(1, route), move(0, route)];
+  const ask = (delta: number, url: string) => ksInternals.traverseHistory?.(delta, url);
+  const refused = [ask(-3, PAGE), ask(-1, PAGE), ask(1, route), ask(0, route)];
   expect(refused).toEqual([false, false, false, false]);
   expect([current.changes, takeEvents()]).toEqual([[], []]);
 
-  expect(move(-1, `${PAGE}#a`)).toBe(true);
+  expect(ask(-1, `${PAGE}#a`)).toBe(true);
   expect(current.changes).toEqual([[`${PAGE}#a`, "traverse", -1]]);
   expect(history.state).toEqual({ step: 1 });
   expect(takeEvents()).toEqual([
