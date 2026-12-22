@@ -78,11 +78,21 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let node = &arena.classes[class_id.0 as usize];
         let (heritage, elems, class_name) = (node.heritage, node.elems, node.name);
+        let class_end = node.span.end;
         let derived = !heritage.is_none();
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
         let capture_base = self.ctx().capture_events;
         let mark = self.temp_mark();
+        let start_reg = self.ctx().locals_next as u8;
+        self.push_scope_frame(start_reg);
+        let mut class_name_reg = None;
+        if let Some(atom) = class_name {
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, BindingKind::Const, reg, wide, class_end, true, false)?;
+            self.emit_reset_local(reg, wide, span)?;
+            class_name_reg = Some((reg, wide));
+        }
         let mut computed_keys: Vec<Option<Atom>> = Vec::new();
         let mut ctor_func: Option<FnId> = None;
         let mut instance_fields: Vec<InstanceField> = Vec::new();
@@ -157,14 +167,6 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        let mut heritage_reg = 0xFFFFu16;
-        if derived {
-            let reg = self.alloc_temp(span)?;
-            self.compile_expr_to(heritage, reg)?;
-            heritage_reg = u16::from(reg);
-        }
-        let start_reg = self.ctx().locals_next as u8;
-        self.push_scope_frame(start_reg);
         for atom in computed_keys.iter().flatten().copied() {
             let (reg, wide) = self.alloc_local_slot(span)?;
             self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
@@ -184,11 +186,11 @@ impl<'a> Compiler<'a> {
             let binding = init.binding;
             self.bind_local_slot(binding, BindingKind::Var, reg, wide, 0, false, false)?;
         }
-        let mut class_name_reg = None;
-        if let Some(atom) = class_name {
-            let (reg, wide) = self.alloc_local_slot(span)?;
-            self.bind_local_slot(atom, BindingKind::Const, reg, wide, 0, false, false)?;
-            class_name_reg = Some((reg, wide));
+        let mut heritage_reg = 0xFFFFu16;
+        if derived {
+            let reg = self.alloc_temp(span)?;
+            self.compile_expr_to(heritage, reg)?;
+            heritage_reg = u16::from(reg);
         }
         self.declare_private_names(class_id, elems, span)?;
         let result = (|| {
@@ -218,12 +220,6 @@ impl<'a> Compiler<'a> {
             let ctor_idx = self.push_child_chunk(ctor_chunk)?;
             let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
             self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
-            if let Some((reg, wide)) = class_name_reg {
-                match wide {
-                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
-                    None => self.emit_mov(reg, dst, span),
-                }
-            }
             let proto_reg = self.alloc_temp(span)?;
             self.emit_class_prototype(proto_reg, dst, span)?;
             let is_module_root =
@@ -247,6 +243,12 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
             }
             self.emit_class_definition_ops(class_id, elems, &computed_keys, dst, proto_reg, span)?;
+            if let Some((reg, wide)) = class_name_reg {
+                match wide {
+                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
+                    None => self.emit_mov(reg, dst, span),
+                }
+            }
             self.emit_static_ops(&static_entries, dst, span)
         })();
         self.private_scopes.pop();
