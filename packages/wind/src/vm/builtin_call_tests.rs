@@ -61,6 +61,26 @@ fn typeof_results_survive_collections() {
 }
 
 #[test]
+fn appends_respect_the_array_itself() {
+    for source in [
+        "'use strict'; const f = (a) => { a[a.length] = 1 }; f([]); f([1]); f([1]); const out = [];
+            for (const lock of [Object.freeze, Object.seal, Object.preventExtensions, (a) => Object.defineProperty(a, 'length', { writable: false })])
+                { const a = [1, 2]; lock(a); try { f(a); out.push('added') } catch (e) { out.push(e.name + a.length) } }
+            return out.join() === 'TypeError2,TypeError2,TypeError2,TypeError2' || out.join()",
+        "const a = []; for (let i = 0; i < 9; i++) a[i] = i; a[9] = 1.5; a[10] = 'x'; a[12] = 1;
+            return a.length === 13 && !(11 in a) && a.slice(0, 11).join() === '0,1,2,3,4,5,6,7,8,1.5,x'",
+        "class L extends Array {} const l = new L; for (let i = 0; i < 9; i++) { l[i] = i; l.push(i) }
+            return l.length === 10 && l instanceof L && l[8] === 8 && l[9] === 8",
+        "const p = [1, 2, 3]; const a = Object.setPrototypeOf([], p); a[0] = 7; a.push(8); p.push(4); a.push(9);
+            return a.join() === '7,8,9' && p.join() === '1,2,3,4'",
+        "const a = Object.setPrototypeOf([], new Proxy([], { set(t, k, v, r) { return Reflect.defineProperty(r, k, { value: v + 1, configurable: true, writable: true }) } }));
+            a[0] = 1; a[1] = 2; return a[0] === 2 && a[1] === 3",
+    ] {
+        check(&format!("(() => {{ {source} }})()"));
+    }
+}
+
+#[test]
 fn own_property_checks_accept_every_kind_of_key() {
     check(
         "(() => { const o = { a: 1, 'é': 2, '取': 3, 7: 4, '07': 5, ab: 6, [Symbol.iterator]: 7 };
