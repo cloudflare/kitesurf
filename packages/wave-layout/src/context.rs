@@ -543,6 +543,7 @@ impl ConstraintSpace {
         hasher.write_f32(self.keep_inline_band.1);
         self.write_keep_extent(&mut hasher);
         hasher.write_bool(self.definite_block);
+        hasher.write_bool(self.top_strut.ignores_quirky);
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         self.write_border_override(&mut hasher);

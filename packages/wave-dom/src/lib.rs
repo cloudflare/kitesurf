@@ -1581,6 +1581,17 @@ impl Document {
         self.mark_node_dirty(node, false, true);
     }
 
+    /// Only the child list of `parent` changed, so its other content can keep its layouts. Children
+    /// of a shadow host show up anywhere in its shadow tree, so there all of it is laid out again.
+    fn mark_child_list_dirty(&mut self, parent: NodeId) {
+        let is_host = self
+            .element(parent)
+            .is_some_and(|el| el.shadow_root().is_some());
+        self.mark_node_dirty(parent, true, is_host);
+        self.set_node_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
+        self.propagate_descendant_flags(parent, NODE_LAYOUT_DESCENDANT_DIRTY);
+    }
+
     fn mark_style_subtree_dirty(&mut self, root: NodeId) {
         if self.links(root).is_none() {
             return;
@@ -5119,11 +5130,11 @@ impl Document {
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.mark_node_dirty(parent, true, true);
+        self.mark_child_list_dirty(parent);
         self.mark_inserted_dirty(child);
         self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
-            self.mark_node_dirty(old, true, true);
+            self.mark_child_list_dirty(old);
             self.mark_child_list_change(old, old_range.unwrap_or(0..0));
         }
         if self.element(child).is_some() {
@@ -5247,11 +5258,11 @@ impl Document {
         if !skip_option_refresh && self.element(child).is_some() {
             self.refresh_element_state(child);
         }
-        self.mark_node_dirty(parent, true, true);
+        self.mark_child_list_dirty(parent);
         self.mark_inserted_dirty(child);
         self.mark_child_list_change(parent, new_range);
         if let Some(old) = old_parent {
-            self.mark_node_dirty(old, true, true);
+            self.mark_child_list_dirty(old);
             self.mark_child_list_change(old, old_range.unwrap_or(0..0));
         }
         if self.element(child).is_some() {
@@ -5347,7 +5358,7 @@ impl Document {
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
-            self.mark_node_dirty(parent, true, true);
+            self.mark_child_list_dirty(parent);
             self.mark_child_list_change(parent, old_range.unwrap_or(0..0));
             if self.element(node).is_some() {
                 self.invalidate_keyframe_dependents(parent);
@@ -5393,7 +5404,7 @@ impl Document {
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
-            self.mark_node_dirty(parent, true, true);
+            self.mark_child_list_dirty(parent);
             self.mark_child_list_change(parent, old_range.unwrap_or(0..0));
             if self.element(node).is_some() {
                 self.invalidate_keyframe_dependents(parent);
@@ -7720,6 +7731,63 @@ mod tests {
         assert!(doc.is_layout_dirty(parent));
         doc.clear_all_layout_dirty();
         assert!(!doc.is_layout_dirty(parent));
+    }
+
+    #[test]
+    fn a_changed_child_list_flags_the_parent_without_making_it_dirty() {
+        let mut doc = Document::new();
+        let element = |doc: &mut Document, name: &str| {
+            doc.create_element(LocalName::from(name), NamespaceId::Html, None)
+        };
+        let body = element(&mut doc, "body");
+        let [old, new] = [(); 2].map(|()| element(&mut doc, "div"));
+        let [first, last, child] = [(); 3].map(|()| element(&mut doc, "p"));
+        doc.append_child(doc.root(), body);
+        for (parent, node) in [(body, old), (body, new), (old, first), (new, last)] {
+            doc.append_child(parent, node);
+        }
+        let mut change = |label: &str, parents: &[NodeId], run: &dyn Fn(&mut Document)| {
+            doc.clear_all_layout_dirty();
+            run(&mut doc);
+            for node in [body, old, new] {
+                let is_flagged = node == body || parents.contains(&node);
+                assert_eq!(
+                    doc.has_dirty_layout_descendants(node),
+                    is_flagged,
+                    "{label}"
+                );
+                assert!(!doc.is_layout_dirty(node), "{label}");
+            }
+            assert!(!doc.is_layout_dirty(first), "{label}");
+            assert!(!doc.is_layout_dirty(last), "{label}");
+        };
+        change("append", &[old], &|doc| {
+            doc.append_child(old, child);
+        });
+        change("move", &[old, new], &|doc| {
+            doc.insert_before(last, child);
+        });
+        change("detach", &[new], &|doc| doc.detach_node(child));
+        change("insert", &[old], &|doc| {
+            doc.insert_before(first, child);
+        });
+        change("remove", &[old], &|doc| doc.remove_node(child));
+    }
+
+    #[test]
+    fn a_changed_child_list_makes_a_shadow_host_dirty() {
+        let mut doc = Document::new();
+        let host = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), host);
+        doc.attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let child = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
+        doc.clear_all_layout_dirty();
+        doc.append_child(host, child);
+        assert!(doc.is_layout_dirty(host));
+        doc.clear_all_layout_dirty();
+        doc.remove_node(child);
+        assert!(doc.is_layout_dirty(host));
     }
 
     #[test]

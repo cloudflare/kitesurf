@@ -95,6 +95,22 @@ impl MeasureCache {
         self.valid_from[index] = self.pass + 1;
     }
 
+    /// Move the measurements of boxes to their new ids and drop the others.
+    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        let valid_from = std::mem::take(&mut self.valid_from);
+        let moved = |box_id: BoxId, measured: u32| {
+            new_id(box_id).filter(|_| measured >= valid_from_at(&valid_from, box_id))
+        };
+        self.intrinsic = std::mem::take(&mut self.intrinsic)
+            .into_iter()
+            .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))
+            .collect();
+        self.probed = std::mem::take(&mut self.probed)
+            .into_iter()
+            .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))
+            .collect();
+    }
+
     pub(crate) fn begin_pass(&mut self, boxes: &BoxTree, doc: &Document) {
         self.pass += 1;
         if self.intrinsic.is_empty() && self.probed.is_empty() {
