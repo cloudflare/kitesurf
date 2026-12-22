@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 19:43:36 +0000
+Subject: [PATCH] Skip the cascade for ::before and ::after without content or
+ display
+
+Resets such as '*::before { box-sizing: border-box }' match every element, so each eager pseudo gets a full cascade that eager_pseudo_is_definitely_not_generated then drops because content is still initial. Return early when the rule path declares neither content nor display; both are stored as longhands, including through all and var(), and display: inherit still needs its cascade.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ style_resolver.rs | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/style_resolver.rs b/style_resolver.rs
+index 636b14a..9878ff9 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -11,9 +11,12 @@ use crate::data::{EagerPseudoStyles, ElementStyles};
+ use crate::dom::{TElement, TNode};
+ use crate::matching::MatchMethods;
+ use crate::properties::longhands::display::computed_value::T as Display;
+-use crate::properties::{AnimationDeclarations, ComputedValues, FirstLineReparenting};
++use crate::properties::{
++    AnimationDeclarations, ComputedValues, FirstLineReparenting, LonghandId, PropertyDeclarationId,
++};
+ use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
+ use crate::selector_parser::{PseudoElement, SelectorImpl};
++use crate::shared_lock::StylesheetGuards;
+ use crate::stylist::RuleInclusion;
+ use log::Level::Trace;
+ use selectors::matching::{
+@@ -157,6 +160,24 @@ fn eager_pseudo_is_definitely_not_generated(
+     *style.get_box().get_display() == Display::None || style.ineffective_content_property()
+ }
+
++/// Whether any rule in the path declares `content` or `display`.
++///
++/// Both are stored under their longhand id, including through `all` and `var()`.
++/// Reading a block also materializes a lazily parsed one.
++fn pseudo_rules_declare_content_or_display(
++    rule_node: &StrongRuleNode,
++    guards: &StylesheetGuards,
++) -> bool {
++    rule_node.self_and_ancestors().any(|node| {
++        let Some(source) = node.style_source() else {
++            return false;
++        };
++        let block = source.read(node.cascade_level().guard(guards));
++        block.contains(PropertyDeclarationId::Longhand(LonghandId::Content))
++            || block.contains(PropertyDeclarationId::Longhand(LonghandId::Display))
++    })
++}
++
+ impl<'a, 'ctx, 'le, E> StyleResolverForElement<'a, 'ctx, 'le, E>
+ where
+     'ctx: 'a,
+@@ -621,6 +642,15 @@ where
+                 });
+         }
+
++        // Without `content` or `display` declared, `::before` and `::after` cannot
++        // generate a box, so the cascade is dead work.
++        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
++            && pseudo.is_before_or_after()
++            && !pseudo_rules_declare_content_or_display(&rule_node, &self.context.shared.guards)
++        {
++            return None;
++        }
++
+         Some(self.cascade_pseudo_style(
+             CascadeInputs {
+                 rules: Some(rule_node),
