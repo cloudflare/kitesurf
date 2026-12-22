@@ -338,21 +338,22 @@ fn collator_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value])
             "collation",
             config.get(3).map(String::as_str).unwrap_or("default"),
         )?;
-        if let Some(value) = config.get(5)
-            && !value.is_empty()
-        {
-            set_data_prop(
-                vm,
-                object,
-                "numeric",
-                if value == "true" { TRUE } else { FALSE },
-            )?;
-        }
-        if let Some(value) = config.get(7)
-            && !value.is_empty()
-        {
-            put(vm, "caseFirst", value)?;
-        }
+        set_data_prop(
+            vm,
+            object,
+            "numeric",
+            if config.get(5).map(String::as_str) == Some("true") {
+                TRUE
+            } else {
+                FALSE
+            },
+        )?;
+        let case_first = config
+            .get(7)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("false");
+        put(vm, "caseFirst", case_first)?;
         Ok(object)
     })
 }

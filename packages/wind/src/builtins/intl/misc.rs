@@ -415,4 +415,48 @@ mod tests {
             assert_eq!(eval(source), *expected, "{source}");
         }
     }
+    #[test]
+    fn collator_and_plural_resolved_options_match_v8() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "JSON.stringify(new Intl.Collator('en').resolvedOptions())",
+                r#"{"locale":"en","usage":"sort","sensitivity":"variant","ignorePunctuation":false,"collation":"default","numeric":false,"caseFirst":"false"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.Collator('en',{numeric:true,caseFirst:'upper'}).resolvedOptions())",
+                r#"{"locale":"en","usage":"sort","sensitivity":"variant","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"upper"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.Collator('en',{usage:'search',sensitivity:'base',ignorePunctuation:true,caseFirst:'lower'}).resolvedOptions())",
+                r#"{"locale":"en","usage":"search","sensitivity":"base","ignorePunctuation":true,"collation":"default","numeric":false,"caseFirst":"lower"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en').resolvedOptions())",
+                r#"{"locale":"en","type":"cardinal","notation":"standard","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"pluralCategories":["one","other"],"roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en',{type:'ordinal',minimumIntegerDigits:3,minimumFractionDigits:2,maximumFractionDigits:5,roundingMode:'ceil',trailingZeroDisplay:'stripIfInteger'}).resolvedOptions())",
+                r#"{"locale":"en","type":"ordinal","notation":"standard","minimumIntegerDigits":3,"minimumFractionDigits":2,"maximumFractionDigits":5,"pluralCategories":["one","two","few","other"],"roundingIncrement":1,"roundingMode":"ceil","roundingPriority":"auto","trailingZeroDisplay":"stripIfInteger"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en',{minimumSignificantDigits:2}).resolvedOptions())",
+                r#"{"locale":"en","type":"cardinal","notation":"standard","minimumIntegerDigits":1,"minimumSignificantDigits":2,"maximumSignificantDigits":21,"pluralCategories":["one","other"],"roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en',{roundingPriority:'morePrecision'}).resolvedOptions())",
+                r#"{"locale":"en","type":"cardinal","notation":"standard","minimumIntegerDigits":1,"minimumSignificantDigits":1,"maximumSignificantDigits":21,"pluralCategories":["one","other"],"roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en',{notation:'compact',compactDisplay:'long'}).resolvedOptions())",
+                r#"{"locale":"en","type":"cardinal","notation":"compact","compactDisplay":"long","minimumIntegerDigits":1,"minimumSignificantDigits":1,"maximumSignificantDigits":2,"pluralCategories":["one","other"],"roundingIncrement":1,"roundingMode":"halfExpand","roundingPriority":"morePrecision","trailingZeroDisplay":"auto"}"#,
+            ),
+            (
+                "JSON.stringify(new Intl.PluralRules('en',{roundingIncrement:5}).resolvedOptions())",
+                r#"{"locale":"en","type":"cardinal","notation":"standard","minimumIntegerDigits":1,"minimumFractionDigits":0,"maximumFractionDigits":3,"pluralCategories":["one","other"],"roundingIncrement":5,"roundingMode":"halfExpand","roundingPriority":"auto","trailingZeroDisplay":"auto"}"#,
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }

@@ -34,10 +34,12 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     let compact_display = get_option_enum(vm, host, options, "compactDisplay", &["short", "long"])?;
     let min_int = get_option_number(vm, host, options, "minimumIntegerDigits", 1.0, 21.0)?
         .map_or(1, |v| v as u32);
-    let min_frac = get_option_number(vm, host, options, "minimumFractionDigits", 0.0, 100.0)?
-        .map_or(0, |v| v as u32);
-    let max_frac = get_option_number(vm, host, options, "maximumFractionDigits", 0.0, 100.0)?
-        .map_or(3, |v| v as u32);
+    let min_frac_option =
+        get_option_number(vm, host, options, "minimumFractionDigits", 0.0, 100.0)?;
+    let max_frac_option =
+        get_option_number(vm, host, options, "maximumFractionDigits", 0.0, 100.0)?;
+    let min_frac = min_frac_option.map_or(0, |v| v as u32);
+    let max_frac = max_frac_option.map_or(3, |v| v as u32);
     let min_sig = get_option_number(vm, host, options, "minimumSignificantDigits", 1.0, 21.0)?;
     let max_sig = get_option_number(vm, host, options, "maximumSignificantDigits", 1.0, 21.0)?;
     let rounding_increment =
@@ -67,8 +69,7 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
         options,
         "roundingPriority",
         &["auto", "morePrecision", "lessPrecision"],
-    )?
-    .unwrap_or_else(|| "auto".to_owned());
+    )?;
     let trailing = get_option_enum(
         vm,
         host,
@@ -80,15 +81,44 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     if max_frac < min_frac {
         return Err(err(ErrorKind::RangeError, "invalid fraction digits"));
     }
-    let (min_sig, max_sig) = if min_sig.is_some() || max_sig.is_some() {
-        let lo = min_sig.unwrap_or(1.0) as u32;
-        let hi = max_sig.unwrap_or(21.0) as u32;
+    let has_fraction = min_frac_option.is_some() || max_frac_option.is_some();
+    let compact_rounding = notation == "compact"
+        && min_sig.is_none()
+        && max_sig.is_none()
+        && !has_fraction
+        && !matches!(
+            rounding_priority.as_deref(),
+            Some("morePrecision" | "lessPrecision")
+        );
+    let significant = min_sig.is_some()
+        || max_sig.is_some()
+        || matches!(
+            rounding_priority.as_deref(),
+            Some("morePrecision" | "lessPrecision")
+        )
+        || compact_rounding;
+    let (min_sig, max_sig) = if significant {
+        let (lo, hi) = if min_sig.is_some() || max_sig.is_some() {
+            (
+                min_sig.unwrap_or(1.0) as u32,
+                max_sig.unwrap_or(21.0) as u32,
+            )
+        } else if compact_rounding {
+            (1, 2)
+        } else {
+            (1, 21)
+        };
         if hi < lo {
             return Err(err(ErrorKind::RangeError, "invalid significant digits"));
         }
         (lo, hi)
     } else {
         (0, 0)
+    };
+    let rounding_priority = if compact_rounding {
+        "morePrecision".to_owned()
+    } else {
+        rounding_priority.unwrap_or_else(|| "auto".to_owned())
     };
     let requested = locales
         .first()
@@ -112,8 +142,16 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     ]);
     finish_instance(vm, receiver, BRAND_PLURAL_RULES, &state)
 }
-fn plural_categories(locale: &str) -> Vec<&'static str> {
-    match locale.split('-').next().unwrap_or("en") {
+fn plural_categories(locale: &str, kind: &str) -> Vec<&'static str> {
+    let language = locale.split('-').next().unwrap_or("en");
+    if kind == "ordinal" {
+        return match language {
+            "en" | "fa" => vec!["one", "two", "few", "other"],
+            "fr" => vec!["one", "other"],
+            _ => vec!["other"],
+        };
+    }
+    match language {
         "ar" => vec!["zero", "one", "two", "few", "many", "other"],
         "fr" => vec!["one", "many", "other"],
         "gv" => vec!["one", "two", "few", "many", "other"],
@@ -279,7 +317,10 @@ fn plural_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -
                 Value::from_i32(d.get(1).and_then(|v| v.parse().ok()).unwrap_or(3)),
             )?;
         }
-        let categories = plural_categories(fields.first().map(String::as_str).unwrap_or("en"));
+        let categories = plural_categories(
+            fields.first().map(String::as_str).unwrap_or("en"),
+            fields.get(1).map(String::as_str).unwrap_or("cardinal"),
+        );
         let mut values = Vec::with_capacity(categories.len());
         for category in categories {
             let value = sval(vm, category);
@@ -289,6 +330,28 @@ fn plural_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -
         let array = make_array_owned(vm, values)?;
         vm.root_temp(array);
         set_data_prop(vm, object, "pluralCategories", array)?;
+        let rounding = fields
+            .get(5)
+            .map(String::as_str)
+            .unwrap_or("1:halfExpand:auto:auto");
+        let r: Vec<&str> = rounding.split(':').collect();
+        set_data_prop(
+            vm,
+            object,
+            "roundingIncrement",
+            Value::from_i32(r.first().and_then(|v| v.parse().ok()).unwrap_or(1)),
+        )?;
+        put(
+            vm,
+            "roundingMode",
+            r.get(1).copied().unwrap_or("halfExpand"),
+        )?;
+        put(vm, "roundingPriority", r.get(2).copied().unwrap_or("auto"))?;
+        put(
+            vm,
+            "trailingZeroDisplay",
+            r.get(3).copied().unwrap_or("auto"),
+        )?;
         Ok(object)
     })
 }
