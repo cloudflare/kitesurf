@@ -21,6 +21,8 @@ mod proxy_traps;
 mod backend;
 #[path = "wind_v8_host/dom.rs"]
 mod dom;
+#[path = "wind_v8_host/locale.rs"]
+mod locale;
 #[path = "wind_v8_host/modules.rs"]
 mod modules;
 #[path = "wind_v8_host/error.rs"]
