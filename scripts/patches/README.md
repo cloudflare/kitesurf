@@ -104,6 +104,7 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
 | `ratatui-image`              | `8.1.1`        | `benjajaja/ratatui-image`                                 | registry tarball |
+| `regress`                    | `0.12.0`       | `ridiculousfish/regress`                                  | registry tarball |
 | `jpeg-encoder`               | `0.7.0`        | `vstroebel/jpeg-encoder`                                  | registry tarball |
 | `html5ever`                  | `0.40.1`       | `servo/html5ever`, path `html5ever/`                      | registry tarball |
 | `wasm-bindgen`               | `0.2.130`      | `wasm-bindgen/wasm-bindgen`                               | registry tarball |
@@ -192,6 +193,8 @@ One-line orientation (see each series' patches for the full why):
   (`query`, default-on) so the crate builds for wasm at all: rustix is
   declared unconditionally for `cfg(not(windows))`, and its errno dep
   hard-errors on `target_os = "unknown"`. Upstreamable as-is.
+- **regress** — takes an execution-step budget in its classical backtracker so regex
+  matching charges VM fuel and stops unbounded backtracking deterministically.
 - **stylo** — `@page` descriptors for the servo build, which omits Gecko-only longhands,
   unstyled-snapshot invalidation tolerance, and a finished
   animation keeping its `animation-fill-mode: forwards` contribution.

@@ -14,7 +14,6 @@ use crate::parser::RegExpFlags;
 use crate::value::StringId;
 
 const MAX_REPEAT: u32 = 64;
-const MAX_STEPS: usize = 2_000_000;
 const MAX_OWN_REGEX_INSTS: usize = 65_536;
 
 const FLAG_HAS_INDICES: u16 = RegExpFlags::HAS_INDICES;
@@ -112,24 +111,53 @@ impl OwnRegex {
     }
 
     /// Matches a heap string, returning UTF-16 indexed spans.
+    #[allow(dead_code)]
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        let units = heap.strings.code_units(input);
-        let start_index = usize::try_from(start).ok()?;
-        if start_index > units.len() {
-            return None;
-        }
-        if self.flags.0 & FLAG_STICKY != 0 {
-            return self.run_at(&units, start_index);
-        }
-        for candidate in start_index..=units.len() {
-            if let Some(matched) = self.run_at(&units, candidate) {
-                return Some(matched);
-            }
-        }
-        None
+        self.exec_heap_budget(heap, input, start, u64::MAX).0
     }
 
-    fn run_at(&self, input: &[u16], initial_pos: usize) -> Option<RegExpMatch> {
+    /// Matches within `budget` steps, returning the match, steps spent, and exhaustion.
+    pub fn exec_heap_budget(
+        &self,
+        heap: &mut Heap,
+        input: StringId,
+        start: u32,
+        budget: u64,
+    ) -> (Option<RegExpMatch>, u64, bool) {
+        let units = heap.strings.code_units(input);
+        let Ok(start_index) = usize::try_from(start) else {
+            return (None, 0, false);
+        };
+        if start_index > units.len() {
+            return (None, 0, false);
+        }
+        let mut remaining = budget;
+        let mut used = 0u64;
+        let end = if self.flags.0 & FLAG_STICKY != 0 {
+            start_index
+        } else {
+            units.len()
+        };
+        for candidate in start_index..=end {
+            let (matched, spent, exhausted) = self.run_at(&units, candidate, remaining);
+            used = used.saturating_add(spent);
+            remaining = remaining.saturating_sub(spent);
+            if let Some(matched) = matched {
+                return (Some(matched), used, false);
+            }
+            if exhausted {
+                return (None, used, true);
+            }
+        }
+        (None, used, false)
+    }
+
+    fn run_at(
+        &self,
+        input: &[u16],
+        initial_pos: usize,
+        budget: u64,
+    ) -> (Option<RegExpMatch>, u64, bool) {
         let len = input.len();
         let multiline = self.flags.0 & FLAG_MULTILINE != 0;
         let dot_all = self.flags.0 & FLAG_DOT_ALL != 0;
@@ -138,13 +166,18 @@ impl OwnRegex {
         let mut choices: Vec<Choice> = Vec::new();
         let mut pc = 0usize;
         let mut pos = initial_pos;
-        let mut steps = 0usize;
+        let mut remaining = budget;
+        let mut used = 0u64;
         loop {
-            steps += 1;
-            if steps > MAX_STEPS {
-                return None;
+            if remaining == 0 {
+                return (None, used, true);
             }
-            let inst = self.insts.get(pc)?.clone();
+            remaining -= 1;
+            used += 1;
+            let Some(inst) = self.insts.get(pc) else {
+                return (None, used, false);
+            };
+            let inst = inst.clone();
             let mut ok = true;
             match inst {
                 Inst::Char(expected) => {
@@ -193,6 +226,12 @@ impl OwnRegex {
                     pc += 1;
                 }
                 Inst::Clear(first, last) => {
+                    let extra = (last - first) as u64;
+                    if remaining < extra {
+                        return (None, used.saturating_add(remaining), true);
+                    }
+                    remaining -= extra;
+                    used += extra;
                     for group in first..=last {
                         let slot = group - 1;
                         if caps[slot].is_some() {
@@ -218,6 +257,12 @@ impl OwnRegex {
                     if let Some((begin, end)) = captured {
                         let end = if end == usize::MAX { begin } else { end };
                         let text = &input[begin.min(len)..end.min(len)];
+                        let extra = text.len() as u64 / 8;
+                        if remaining < extra {
+                            return (None, used.saturating_add(remaining), true);
+                        }
+                        remaining -= extra;
+                        used += extra;
                         if text.is_empty() {
                             pc += 1;
                         } else if pos + text.len() <= len && input[pos..pos + text.len()] == *text {
@@ -230,10 +275,21 @@ impl OwnRegex {
                         pc += 1;
                     }
                 }
-                Inst::Match => return Some(self.build_match(initial_pos, pos, caps)),
+                Inst::Match => {
+                    return (Some(self.build_match(initial_pos, pos, caps)), used, false);
+                }
             }
             if !ok {
-                let choice = choices.pop()?;
+                let Some(choice) = choices.pop() else {
+                    return (None, used, false);
+                };
+                let restored = trail.len().saturating_sub(choice.trail_len) as u64;
+                let cost = 1 + restored;
+                if remaining < cost {
+                    return (None, used.saturating_add(remaining), true);
+                }
+                remaining -= cost;
+                used += cost;
                 while trail.len() > choice.trail_len {
                     let (slot, old) = trail.pop().expect("trail length");
                     caps[slot] = old;

@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch};
+use super::super::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch, charge_fuel};
 use super::backtrack::OwnRegex;
 use crate::heap::Heap;
 use crate::parser::RegExpFlags;
@@ -31,11 +31,31 @@ pub struct CompiledPattern {
 
 impl CompiledPattern {
     /// Matches a heap string, using UTF-16 code unit offsets.
+    #[allow(dead_code)]
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
         if let Some(own) = &self.own {
             return own.exec_heap(heap, input, start);
         }
         self.regress.exec_heap(heap, input, start)
+    }
+
+    /// Matches a heap string while charging the VM's native fuel budget.
+    pub fn exec_heap_fuel(
+        &self,
+        vm: &mut crate::vm::Vm,
+        input: StringId,
+        start: u32,
+    ) -> R<Option<RegExpMatch>> {
+        let budget = vm.regex_work_budget();
+        let (matched, used, exhausted) = {
+            let heap = &mut vm.heap;
+            match &self.own {
+                Some(own) => own.exec_heap_budget(heap, input, start, budget),
+                None => self.regress.exec_heap_fuel(heap, input, start, budget),
+            }
+        };
+        charge_fuel(vm, used, exhausted)?;
+        Ok(matched)
     }
 }
 

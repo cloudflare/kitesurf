@@ -72,6 +72,13 @@ impl RegExpMatch {
     }
 }
 
+/// A match, the steps it took, and whether the steps ran out before it was decided.
+type Budgeted = (Option<RegExpMatch>, u64, bool);
+
+fn latin1_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
 /// A validated, compiled pattern with metadata for JS match results.
 #[derive(Debug)]
 pub struct CompiledRegExp {
@@ -107,45 +114,64 @@ impl CompiledRegExp {
 
     /// Matches against a Rust UTF-8 string; offsets are UTF-16 code units.
     pub fn exec_str(&self, text: &str, start: u32) -> Option<RegExpMatch> {
-        self.exec_str_with_ascii(text, start, text.is_ascii())
+        self.exec_text(text, start, text.is_ascii(), u64::MAX)?.0
     }
 
-    fn exec_str_with_ascii(&self, text: &str, start: u32, ascii: bool) -> Option<RegExpMatch> {
-        let start_byte = utf16_index_to_byte(text, start, ascii)?;
-        let raw = self.regex.find_from(text, start_byte).next()?;
-        if self.is_sticky() && raw.range.start != start_byte {
-            return None;
-        }
-        Some(self.build_from_raw(&raw, |range| byte_range_to_utf16(text, range, ascii)))
+    fn exec_text(&self, text: &str, start: u32, ascii: bool, budget: u64) -> Option<Budgeted> {
+        let at = utf16_index_to_byte(text, start, ascii)?;
+        let (raw, used, exhausted) = self.regex.find_from_with_budget(text, at, budget);
+        let matched = raw
+            .filter(|raw| !self.is_sticky() || raw.range.start == at)
+            .map(|raw| self.build_from_raw(&raw, |range| byte_range_to_utf16(text, range, ascii)));
+        Some((matched, used, exhausted))
     }
 
-    /// Matches against lossless UTF-16 code units; offsets are code units.
-    pub fn exec_utf16(&self, units: &[u16], start: u32) -> Option<RegExpMatch> {
-        let start_index = usize::try_from(start).ok()?;
-        if start_index > units.len() {
+    fn exec_units(&self, units: &[u16], start: u32, budget: u64) -> Option<Budgeted> {
+        let at = usize::try_from(start).ok()?;
+        if at > units.len() {
             return None;
         }
-        let raw = if self.unicode_input() {
-            self.regex.find_from_utf16(units, start_index).next()?
+        let (raw, used, exhausted) = if self.unicode_input() {
+            self.regex.find_from_utf16_with_budget(units, at, budget)
         } else {
-            self.regex.find_from_ucs2(units, start_index).next()?
+            self.regex.find_from_ucs2_with_budget(units, at, budget)
         };
-        if self.is_sticky() && raw.range.start != start_index {
-            return None;
-        }
-        Some(self.build_from_raw(&raw, |range| range.start as u32..range.end as u32))
+        let matched = raw
+            .filter(|raw| !self.is_sticky() || raw.range.start == at)
+            .map(|raw| self.build_from_raw(&raw, |range| range.start as u32..range.end as u32));
+        Some((matched, used, exhausted))
     }
 
     /// Matches a heap string without copying flat Latin-1 or UTF-16 input.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
+        self.exec_heap_fuel(heap, input, start, u64::MAX).0
+    }
+
+    /// Matches a heap string within `budget` backtracking steps. Returns the match, the steps
+    /// taken and whether they ran out.
+    pub fn exec_heap_fuel(
+        &self,
+        heap: &mut Heap,
+        input: StringId,
+        start: u32,
+        budget: u64,
+    ) -> Budgeted {
+        self.exec_stored(heap, input, start, budget)
+            .unwrap_or((None, 0, false))
+    }
+
+    fn exec_stored(
+        &self,
+        heap: &mut Heap,
+        input: StringId,
+        start: u32,
+        budget: u64,
+    ) -> Option<Budgeted> {
         if let Some(data) = heap.strings.get(input) {
             match &data.kind {
-                StringKind::Ascii(text) => {
-                    return self.exec_str_with_ascii(text, start, true);
-                }
+                StringKind::Ascii(text) => return self.exec_text(text, start, true, budget),
                 StringKind::Latin1(bytes) if !data.ascii => {
-                    let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
-                    return self.exec_str_with_ascii(&text, start, false);
+                    return self.exec_text(&latin1_text(bytes), start, false, budget);
                 }
                 _ => {}
             }
@@ -154,37 +180,36 @@ impl CompiledRegExp {
         if start > view_len {
             return None;
         }
-        if !root.is_gc_managed() {
-            let units = heap.strings.code_units(input);
-            return self.exec_utf16(&units, start);
-        }
+        let range = offset as usize..offset as usize + view_len as usize;
         let ascii = heap.strings.is_ascii(root);
-        let begin = offset as usize;
-        let end = begin.saturating_add(view_len as usize);
-        let data = heap.strings.get(root)?;
-        match &data.kind {
-            StringKind::Ascii(text) => {
-                let sliced = text.get(begin..end)?;
-                self.exec_str_with_ascii(sliced, start, true)
+        match heap.strings.get(root).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => self.exec_text(text.get(range)?, start, true, budget),
+            Some(StringKind::Latin1(bytes)) if ascii => {
+                let text = core::str::from_utf8(bytes.get(range)?).ok()?;
+                self.exec_text(text, start, true, budget)
             }
-            StringKind::Latin1(bytes) => {
-                let sliced = bytes.get(begin..end)?;
-                if ascii {
-                    let text = core::str::from_utf8(sliced).ok()?;
-                    return self.exec_str_with_ascii(text, start, true);
-                }
-                let text: String = sliced.iter().map(|&byte| char::from(byte)).collect();
-                self.exec_str_with_ascii(&text, start, false)
+            Some(StringKind::Latin1(bytes)) => {
+                self.exec_text(&latin1_text(bytes.get(range)?), start, false, budget)
             }
-            StringKind::Utf16(units) => {
-                let sliced = units.get(begin..end)?;
-                self.exec_utf16(sliced, start)
-            }
-            _ => {
-                let units = heap.strings.code_units(input);
-                self.exec_utf16(&units, start)
-            }
+            Some(StringKind::Utf16(units)) => self.exec_units(units.get(range)?, start, budget),
+            _ => self.exec_units(&heap.strings.code_units(input), start, budget),
         }
+    }
+
+    /// Matches a heap string while charging the VM's native fuel budget.
+    pub fn exec_heap_vm(
+        &self,
+        vm: &mut crate::vm::Vm,
+        input: StringId,
+        start: u32,
+    ) -> Result<Option<RegExpMatch>, JsError> {
+        let budget = vm.regex_work_budget();
+        let (matched, used, exhausted) = {
+            let heap = &mut vm.heap;
+            self.exec_heap_fuel(heap, input, start, budget)
+        };
+        charge_fuel(vm, used, exhausted)?;
+        Ok(matched)
     }
 
     fn unicode_input(&self) -> bool {
@@ -220,6 +245,20 @@ impl CompiledRegExp {
             indices,
         }
     }
+}
+
+pub(crate) fn charge_fuel(
+    vm: &mut crate::vm::Vm,
+    used: u64,
+    exhausted: bool,
+) -> Result<(), JsError> {
+    if vm.fuel == u64::MAX {
+        return Ok(());
+    }
+    if exhausted {
+        return Err(vm.exhaust_fuel());
+    }
+    vm.charge_regex_work(used)
 }
 
 #[derive(Debug)]
@@ -594,6 +633,7 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
         no_opt: false,
         unicode,
         unicode_sets: flags.0 & RegExpFlags::UNICODE_SETS != 0,
+        sticky: flags.0 & RegExpFlags::STICKY != 0,
     }
 }
 

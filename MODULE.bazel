@@ -150,6 +150,7 @@ cargo_workspaces.patched(
         "parley-0.14.0": "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73",
         "parley_engine-0.14.0": "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9",
         "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
+        "regress-0.12.0": "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1",
         "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
         "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
         "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",

@@ -205,3 +205,270 @@ fn regexp_string_iterator_prototype_and_astral_group_names() {
     check("var it=/./[Symbol.matchAll]('a');var o=Object.create(it);var ok=0,ok2=0;try{o.next()}catch(e){if(e instanceof TypeError)ok=1}try{Object.getPrototypeOf(it).next.call(null)}catch(e){if(e instanceof TypeError)ok2=1}[ok,ok2].join('|')", "1|1");
     check("var m=new RegExp('(?<𝑓𝑜𝑥>fox)(.*?)(\\\\k<𝑓𝑜𝑥>)').exec('fox and fox');[m.groups.𝑓𝑜𝑥,m[1],m[2],m[3]].join('|')", "fox|fox| and |fox");
 }
+
+const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
+
+fn fuel_for_units(units: u64) -> u64 {
+    let step = crate::vm::REGEX_WORK_PER_STEP;
+    assert!(step > 0);
+    units.div_ceil(step)
+}
+
+#[test]
+fn regexp_scan_and_failing_min_charge_fuel() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var a = 'a'.repeat(10000); var b = 'a'.repeat(4999);")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(500));
+    let error = engine.eval_script("/a*/.test(a)").expect_err("scan fuel");
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(2000));
+    assert_eq!(
+        engine.eval_script("/a*/.test(a)").expect("scan enough"),
+        "true"
+    );
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(300));
+    let error = engine
+        .eval_script("/^a{5000}b/.test(b)")
+        .expect_err("min fuel");
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(8000));
+    assert_eq!(
+        engine
+            .eval_script("/^a{5000}b/.test(b)")
+            .expect("min enough"),
+        "false"
+    );
+}
+
+#[test]
+fn regexp_backref_length_charges_fuel() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var a = 'a'.repeat(400);")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(60));
+    let error = engine
+        .eval_script("/^((a{400}))\\1$/.test(a)")
+        .expect_err("backref fuel");
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(600));
+    assert_eq!(
+        engine
+            .eval_script("/^((a{400}))\\1$/.test(a)")
+            .expect("backref enough"),
+        "false"
+    );
+    let pattern = format!("/^(?:(?<x>{})|(?<x>b))\\k<x>$/.test(a)", "a".repeat(400));
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(410));
+    let error = engine.eval_script(&pattern).expect_err("own backref fuel");
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(fuel_for_units(1200));
+    assert_eq!(
+        engine.eval_script(&pattern).expect("own backref enough"),
+        "false"
+    );
+}
+
+#[test]
+fn catastrophic_patterns_exhaust_fuel_promptly() {
+    for source in [
+        "/(a*)*$/.test('a'.repeat(5000)+'!')",
+        "/(?:a|a)*$/.test('a'.repeat(22)+'!')",
+        "/(a+)+b/.test('a'.repeat(30)+'!')",
+        "/^(?:(?<x>a)|(?<x>a))*\\k<x>$/.test('a'.repeat(40)+'!')",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(200_000);
+        let start = std::time::Instant::now();
+        let error = engine.eval_script(source).expect_err(source);
+        let elapsed = start.elapsed();
+        assert_eq!(
+            error.kind,
+            crate::error::ErrorKind::InternalError,
+            "{source}"
+        );
+        assert_eq!(error.message, LOOPS, "{source}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{source}");
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
+        assert!(elapsed < limit, "{source}: {elapsed:?}");
+    }
+}
+
+#[test]
+fn normal_patterns_keep_results() {
+    check("'abc123'.match(/\\d+/)[0]", "123");
+    check("/a(b|c)+d/.test('abcbcd')", "true");
+    check("'aaa'.replace(/(a)(a)/,'$2$1')", "aaa");
+    check("/(?<x>a)|(?<x>b)\\k<x>/.test('bb')", "true");
+    check("/(?:a|a)*$/.test('a'.repeat(20)+'!')", "true");
+    check("/(a+)+b/.test('a'.repeat(20)+'!')", "false");
+}
+
+#[test]
+fn own_regex_charges_fuel_instead_of_reporting_no_match() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var text = 'x'.repeat(100) + 'bb';")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(1);
+    let error = engine
+        .eval_script("/(?<x>a)|(?<x>b)\\k<x>/.test(text)")
+        .expect_err("small fuel");
+    assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(10_000);
+    assert_eq!(
+        engine
+            .eval_script("/(?<x>a)|(?<x>b)\\k<x>/.test(text)")
+            .expect("enough fuel"),
+        "true"
+    );
+}
+
+#[test]
+fn regexp_calls_charge_fuel_consistently_and_reset() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var re = /a(b|c)+d/; var text = 'a' + 'bc'.repeat(100) + 'd';")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(10_000);
+    assert_eq!(engine.eval_script("re.test(text)").expect("first"), "true");
+    let first_used = 10_000 - engine.realm().vm.fuel;
+    assert!(first_used > 0, "fuel {}", engine.realm().vm.fuel);
+    engine.realm_mut().vm.reset_fuel(10_000);
+    assert_eq!(engine.eval_script("re.test(text)").expect("second"), "true");
+    assert_eq!(10_000 - engine.realm().vm.fuel, first_used);
+    for (source, expected) in [
+        ("text.match(/a(b|c)+d/)[0].length", "202"),
+        ("text.replace(/a(b|c)+d/, 'x')", "x"),
+        ("re.exec(text)[0].length", "202"),
+    ] {
+        engine.realm_mut().vm.reset_fuel(10_000);
+        let result = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result, expected, "{source}");
+        assert!(engine.realm().vm.fuel < 10_000, "{source}");
+    }
+    engine.realm_mut().vm.reset_fuel(1);
+    let error = engine
+        .eval_script("/(?:a|a)*$/.test('a'.repeat(22)+'!')")
+        .expect_err("exhausted");
+    assert_eq!(error.message, LOOPS);
+    assert_eq!(engine.realm().vm.fuel, 0);
+    engine.realm_mut().vm.reset_fuel(200_000);
+    assert_eq!(
+        engine
+            .eval_script("'abc123'.match(/\\d+/)[0]")
+            .expect("reset budget"),
+        "123"
+    );
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    assert_eq!(
+        engine
+            .eval_script("'abc123'.match(/\\d+/)[0]")
+            .expect("unbounded"),
+        "123"
+    );
+}
+
+#[test]
+fn regexp_fuel_error_matches_loop_fuel_error() {
+    for source in ["while (true) {}", "/(?:a|a)*$/.test('a'.repeat(22)+'!')"] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(200_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(
+            error.kind,
+            crate::error::ErrorKind::InternalError,
+            "{source}"
+        );
+        assert_eq!(error.message, LOOPS, "{source}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{source}");
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(200_000);
+        let caught = engine
+            .eval_script(&format!(
+                "var caught = false; try {{ {source}; }} catch (e) {{ \
+                 caught = e instanceof Error && e.name === 'InternalError' && e.message === {LOOPS:?}; }} \
+                 caught"
+            ))
+            .expect("catch fuel error");
+        assert_eq!(caught, "true", "{source}");
+    }
+}
+
+#[test]
+fn production_fuel_skips_failed_leading_char_loop_run() {
+    const PRODUCTION_LOOP_FUEL: u64 = 50_000_000;
+    for (source, expected) in [
+        (r#"/\s+$/.test(" ".repeat(20000)+"x")"#, "false"),
+        (r#"/\s+$/.test(" ".repeat(100000)+"x")"#, "false"),
+        (r#"/\s+$/.test(" ".repeat(100000))"#, "true"),
+        (r#"("a  b"+" ".repeat(50000)).replace(/\s+$/,"")"#, "a  b"),
+        (
+            r#"var m=/x*y/.exec("x".repeat(100000)+"zxxy"); m.index+":"+m[0].length"#,
+            "100001:3",
+        ),
+        (r#"/x*y/.test("x".repeat(1000000))"#, "false"),
+        (r#"/a+b/.exec("aaacaab").index"#, "4"),
+        (r#"/a{2,}b/.exec("aaacabaab").index"#, "6"),
+        (r#"/a+?b/.exec("aacab").index"#, "3"),
+        (r#"/a+(?<=^aa)b/.exec("aab").index"#, "0"),
+        (r#"/(a+)b\1/.exec("aabab").index"#, "1"),
+        (r#"/a+|b/.exec("cb").index"#, "1"),
+        (
+            r#"var r=/\s+$/y; r.lastIndex=1; var m=r.exec("a  "); [m.index,m[0].length,r.lastIndex].join(":")"#,
+            "1:2:3",
+        ),
+        (r#""aab aac".replace(/a+b/g,"-")"#, "- aac"),
+        (r#"/a{2,}b/.test("a".repeat(100000))"#, "false"),
+        (r#"/a+?b/.test("a".repeat(100000))"#, "false"),
+        (r#"/😀+$/u.test("😀".repeat(50000)+"x")"#, "false"),
+        (r#"/😀+$/u.test("😀".repeat(50000))"#, "true"),
+        (r#"/😀+$/v.test("😀".repeat(50000)+"x")"#, "false"),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(PRODUCTION_LOOP_FUEL);
+        let result = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result, expected, "{source}");
+    }
+}
+
+#[test]
+fn production_fuel_finishes_d8_bounded_patterns() {
+    // Same value as DEFAULT_LOOP_FUEL in packages/core/src/js/wind_v8_host/handles.rs.
+    const PRODUCTION_LOOP_FUEL: u64 = 50_000_000;
+    for (source, expected) in [
+        ("/(?:a|a)*$/.test('a'.repeat(22)+'!')", "true"),
+        ("/(a+)+b/.test('a'.repeat(24)+'!')", "false"),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(PRODUCTION_LOOP_FUEL);
+        let start = std::time::Instant::now();
+        let result = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let elapsed = start.elapsed();
+        assert_eq!(result, expected, "{source}");
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(240)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert!(elapsed < limit, "{source}: {elapsed:?}");
+    }
+}

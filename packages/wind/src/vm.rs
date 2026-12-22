@@ -115,6 +115,8 @@ pub const FUEL_EXHAUSTED_MESSAGE: &str =
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
 /// element access through the property protocol (`ELEMENT_ACCESS_WORK`) is a quarter step.
 pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;
+/// Regex work units per fuel step: matching charges loops, backtracks, and scanned input.
+pub(crate) const REGEX_WORK_PER_STEP: u64 = 2;
 pub(crate) const ELEMENT_ACCESS_WORK: u64 = 8;
 
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
@@ -268,6 +270,7 @@ pub struct Vm {
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
     work_remainder: u64,
+    regex_work_remainder: u64,
     pub tier_up: TierUpState,
     pub active_frames: u32,
     pub(crate) native_depth: u32,
@@ -328,6 +331,7 @@ impl Vm {
             pending_thrown_error: None,
             fuel: u64::MAX,
             work_remainder: 0,
+            regex_work_remainder: 0,
             tier_up: TierUpState::default(),
             active_frames: 0,
             native_depth: 0,
@@ -473,6 +477,26 @@ impl Vm {
     pub fn reset_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
         self.work_remainder = 0;
+        self.regex_work_remainder = 0;
+    }
+
+    /// Remaining regex work units under the current fuel, or `u64::MAX` when unbounded.
+    pub(crate) fn regex_work_budget(&self) -> u64 {
+        if self.fuel == u64::MAX {
+            u64::MAX
+        } else {
+            self.fuel
+                .saturating_mul(REGEX_WORK_PER_STEP)
+                .saturating_sub(self.regex_work_remainder)
+        }
+    }
+
+    /// Marks the fuel budget exhausted and returns the loop-limit error.
+    pub(crate) fn exhaust_fuel(&mut self) -> JsError {
+        self.fuel = 0;
+        self.work_remainder = 0;
+        self.regex_work_remainder = 0;
+        exception::fuel_error()
     }
 
     /// Spends native work from the back-edge fuel and fails like an exhausted loop once it is
@@ -484,6 +508,20 @@ impl Vm {
         let total = self.work_remainder.saturating_add(units);
         self.work_remainder = total % NATIVE_WORK_PER_STEP;
         self.fuel = self.fuel.saturating_sub(total / NATIVE_WORK_PER_STEP);
+        if self.fuel == 0 {
+            return Err(exception::fuel_error());
+        }
+        Ok(())
+    }
+
+    /// Spends regex work from the back-edge fuel like native work, with its own unit scale.
+    pub(crate) fn charge_regex_work(&mut self, units: u64) -> Result<(), JsError> {
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        let total = self.regex_work_remainder.saturating_add(units);
+        self.regex_work_remainder = total % REGEX_WORK_PER_STEP;
+        self.fuel = self.fuel.saturating_sub(total / REGEX_WORK_PER_STEP);
         if self.fuel == 0 {
             return Err(exception::fuel_error());
         }

@@ -542,7 +542,7 @@ fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
         if tracked && start > u64::from(vm.heap.strings.len(input)) { set_li(vm, host, rx, 0)?; return Ok(V::NULL); }
         let search = if tracked { start } else { 0 };
         let compiled = compiled_for(vm, data.source, flags)?;
-        let Some(matched) = compiled.exec_heap(&mut vm.heap, input, clamp_u32(search)) else {
+        let Some(matched) = compiled.exec_heap_fuel(vm, input, clamp_u32(search))? else {
             if tracked { set_li(vm, host, rx, 0)?; }
             return Ok(V::NULL);
         };
