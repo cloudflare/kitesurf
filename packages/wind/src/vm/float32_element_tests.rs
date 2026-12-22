@@ -293,3 +293,19 @@ fn float32_hot_loops_keep_conversion_order_and_view_bounds() {
         "199.5,-200,undefined,undefined,true",
     );
 }
+
+/// Every kind has its own way in the interpreter loop. The last value of each row is the byte
+/// behind the view, which a write past its end must not reach.
+#[test]
+fn every_kind_of_view_reads_what_it_stores() {
+    let source = "[Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+            Uint32Array, Float32Array, Float64Array].map((View) => {
+        const a = new View(new ArrayBuffer(32), 8, 2);
+        a[0] = -1; a[1] = 300; a[2] = 7;
+        const end = 8 + 2 * View.BYTES_PER_ELEMENT;
+        return [a[0], a[1], a[2], new Uint8Array(a.buffer)[end]].join('/') }).join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "-1/44//0,255/44//0,0/255//0,-1/300//0,65535/300//0,-1/300//0,4294967295/300//0,-1/300//0,-1/300//0"
+    );
+}
