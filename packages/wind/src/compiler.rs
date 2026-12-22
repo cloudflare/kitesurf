@@ -145,8 +145,8 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     let mut new_spans = Vec::with_capacity(old_len + expansions.len());
     let mut remap = vec![0usize; old_len + 1];
     let mut next = 0usize;
-    for pc in 0..old_len {
-        remap[pc] = new_code.len();
+    for (pc, remap_slot) in remap.iter_mut().enumerate().take(old_len) {
+        *remap_slot = new_code.len();
         let span = f.spans.get(pc).copied().unwrap_or_default();
         while next < order.len() && expansions[order[next]].old_pc < pc {
             next += 1;

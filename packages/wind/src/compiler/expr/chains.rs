@@ -113,10 +113,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mut nodes: Vec<(BinaryOp, ExprId, Span)> = Vec::new();
         let mut cur = root;
-        loop {
-            let ExprKind::Binary { op, left, right } = self.arena.expr(cur).kind else {
-                break;
-            };
+        while let ExprKind::Binary { op, left, right } = self.arena.expr(cur).kind {
             if op == BinaryOp::In && matches!(self.arena.expr(left).kind, ExprKind::PrivateName(_))
             {
                 break;
@@ -165,10 +162,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mut nodes: Vec<(LogicalOp, ExprId, Span)> = Vec::new();
         let mut cur = root;
-        loop {
-            let ExprKind::Logical { op, left, right } = self.arena.expr(cur).kind else {
-                break;
-            };
+        while let ExprKind::Logical { op, left, right } = self.arena.expr(cur).kind {
             let node_span = self.arena.expr(cur).span;
             nodes.push((op, right, node_span));
             cur = left;
@@ -212,15 +206,12 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mut props: Vec<(MemberProp, Span)> = Vec::new();
         let mut cur = root;
-        loop {
-            let ExprKind::Member {
-                object,
-                property,
-                optional: false,
-            } = self.arena.expr(cur).kind
-            else {
-                break;
-            };
+        while let ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = self.arena.expr(cur).kind
+        {
             if matches!(self.arena.expr(object).kind, ExprKind::Super) {
                 break;
             }
