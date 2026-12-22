@@ -465,7 +465,7 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 #[allow(clippy::too_many_arguments)]
 /// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
 /// the loop continue there.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn read_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -774,7 +774,7 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
     existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
