@@ -43,6 +43,9 @@ impl ShapeId {
 
 /// Maximum number of properties tracked by the fast shape tree.
 pub const MAX_SHAPE_PROPS: u16 = 64;
+/// The same limit for names in the source, which are few. A computed key can take any number
+/// of values, and the shape made for each of them would never be freed.
+const MAX_NAMED_SHAPE_PROPS: u16 = 512;
 /// Property count above which a shape lazily caches its lookup map.
 pub const MAX_FAST_LOOKUP_PROPS: u16 = 8;
 /// Property count above which a shape caches a flat lookup slice.
@@ -158,8 +161,9 @@ enum Transitions {
 enum ShapeLookup {
     /// Small property sets stored contiguously for a single-line scan.
     Flat(Box<[(Atom, PropSlot)]>),
-    /// Larger property sets indexed by atom.
-    Hash(Box<HashMap<Atom, PropSlot, FxBuildHasher>>),
+    /// Index of the table of larger sets. A shape and the ones that extend it share a table,
+    /// so names at or past the property count of a shape are not its own.
+    Shared(u32),
 }
 
 /// One node of the hidden-class transition tree.
@@ -217,6 +221,7 @@ impl Shape {
 #[derive(Clone, Debug)]
 pub struct ShapeTable {
     shapes: Vec<Shape>,
+    names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
 }
@@ -236,6 +241,7 @@ impl ShapeTable {
         }
         Self {
             shapes,
+            names: Vec::new(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
         }
@@ -269,20 +275,6 @@ impl ShapeTable {
                 Transitions::Table(table) => {
                     for &(atom, _) in table.keys() {
                         f(atom);
-                    }
-                }
-            }
-            if let Some(lookup) = &shape.lookup {
-                match &**lookup {
-                    ShapeLookup::Flat(entries) => {
-                        for &(atom, _) in entries.iter() {
-                            f(atom);
-                        }
-                    }
-                    ShapeLookup::Hash(map) => {
-                        for &atom in map.keys() {
-                            f(atom);
-                        }
                     }
                 }
             }
@@ -344,12 +336,25 @@ impl ShapeTable {
     }
 
     fn build_lookup(
-        &self,
+        &mut self,
         parent: ShapeId,
         atom: Atom,
         slot: PropSlot,
         prop_count: u16,
     ) -> Box<ShapeLookup> {
+        let shared = match self.shape(parent).and_then(|shape| shape.lookup.as_deref()) {
+            Some(ShapeLookup::Shared(index)) => Some(*index),
+            _ => None,
+        };
+        // The names after those of the parent belong to another shape that extends it, and one
+        // table cannot hold two shapes that differ, so then this shape starts a new one.
+        if let Some(index) = shared
+            && let Some(names) = self.names.get_mut(index as usize)
+            && names.len() == usize::from(slot.offset)
+        {
+            names.insert(atom, slot);
+            return Box::new(ShapeLookup::Shared(index));
+        }
         let mut entries = Vec::with_capacity(usize::from(prop_count));
         let mut cursor = parent;
         while cursor.is_dynamic() {
@@ -363,11 +368,8 @@ impl ShapeTable {
         if prop_count <= MAX_FAST_LOOKUP_PROPS {
             return Box::new(ShapeLookup::Flat(entries.into_boxed_slice()));
         }
-        let mut map = HashMap::with_hasher(FxBuildHasher);
-        for (key, value) in entries {
-            map.insert(key, value);
-        }
-        Box::new(ShapeLookup::Hash(Box::new(map)))
+        self.names.push(entries.into_iter().collect());
+        Box::new(ShapeLookup::Shared(self.names.len() as u32 - 1))
     }
 
     /// Adds `atom` to `parent`, reusing an existing transition when possible.
@@ -378,20 +380,38 @@ impl ShapeTable {
         ) {
             return ShapeId::DICT;
         }
-        let Some(parent_shape) = self.shapes.get(parent.0 as usize) else {
-            return ShapeId::DICT;
-        };
-        if parent_shape.prop_count >= MAX_SHAPE_PROPS {
-            return ShapeId::DICT;
-        }
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let prop_count = parent_shape.prop_count + 1;
-        let slot = PropSlot {
-            offset: parent_shape.prop_count,
-            flags,
-        };
+        match self.shapes.get(parent.0 as usize) {
+            Some(shape) if shape.prop_count < MAX_SHAPE_PROPS => {
+                self.add_transition(parent, shape.prop_count, atom, flags)
+            }
+            _ => ShapeId::DICT,
+        }
+    }
+
+    /// Lets `transition` add a name from the source to a shape that is past the usual limit.
+    pub(crate) fn prepare_named(&mut self, parent: ShapeId, atom: Atom) {
+        let count = self.shape(parent).map_or(0, |shape| shape.prop_count);
+        let flags = PropertyFlags::DEFAULT;
+        if (MAX_SHAPE_PROPS..MAX_NAMED_SHAPE_PROPS).contains(&count)
+            && self.lookup(parent, atom).is_none()
+            && self.find_transition(parent, atom, flags).is_none()
+        {
+            self.add_transition(parent, count, atom, flags);
+        }
+    }
+
+    fn add_transition(
+        &mut self,
+        parent: ShapeId,
+        offset: u16,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        let prop_count = offset + 1;
+        let slot = PropSlot { offset, flags };
         let lookup = if prop_count >= FLAT_LOOKUP_MIN_PROPS {
             Some(self.build_lookup(parent, atom, slot, prop_count))
         } else {
@@ -427,7 +447,10 @@ impl ShapeTable {
                     }
                     None
                 }
-                ShapeLookup::Hash(map) => map.get(&atom).copied(),
+                ShapeLookup::Shared(index) => {
+                    let slot = self.names.get(*index as usize)?.get(&atom).copied()?;
+                    (slot.offset < data.prop_count).then_some(slot)
+                }
             };
         }
         let mut cursor = shape;
@@ -716,6 +739,61 @@ mod tests {
             table.shape(current).map(|shape| shape.prop_count()),
             Some(MAX_FAST_LOOKUP_PROPS + 1)
         );
+    }
+
+    fn chain(table: &mut ShapeTable, start: ShapeId, names: core::ops::Range<u32>) -> Vec<ShapeId> {
+        let mut shapes = vec![start];
+        for name in names {
+            let parent = shapes[shapes.len() - 1];
+            table.prepare_named(parent, atom(name));
+            shapes.push(table.transition(parent, atom(name), PropertyFlags::DEFAULT));
+        }
+        shapes
+    }
+
+    #[test]
+    fn shapes_that_share_a_table_see_only_their_own_names() {
+        let mut table = ShapeTable::new();
+        let shapes = chain(&mut table, ShapeId::EMPTY, 0..100);
+        for (count, &shape) in shapes.iter().enumerate() {
+            for name in 0..100u32 {
+                let own = (name < count as u32).then_some(name as u16);
+                let found = table.lookup(shape, atom(name)).map(|slot| slot.offset);
+                assert_eq!(found, own, "{name} in {count}");
+            }
+        }
+        let mut branch = chain(&mut table, shapes[50], 70..90);
+        branch.extend(chain(&mut table, shapes[100], 100..110));
+        for name in 0..110u32 {
+            let found = table.lookup(branch[20], atom(name)).map(|slot| slot.offset);
+            let own = match name {
+                0..50 => Some(name as u16),
+                70..90 => Some(name as u16 - 20),
+                _ => None,
+            };
+            assert_eq!(found, own, "{name} in the branch");
+            let first = table
+                .lookup(shapes[100], atom(name))
+                .map(|slot| slot.offset);
+            assert_eq!(
+                first,
+                (name < 100).then_some(name as u16),
+                "{name} in the first"
+            );
+        }
+    }
+
+    #[test]
+    fn many_names_need_one_entry_each() {
+        let mut table = ShapeTable::new();
+        let shapes = chain(&mut table, ShapeId::EMPTY, 0..600);
+        let last = usize::from(MAX_NAMED_SHAPE_PROPS);
+        assert!(shapes[last].is_dynamic());
+        assert_eq!(shapes[last + 1], ShapeId::DICT);
+        let entries: usize = table.names.iter().map(HashMap::len).sum();
+        assert_eq!(entries, last);
+        let other = table.transition(shapes[80], atom(1000), PropertyFlags::DEFAULT);
+        assert_eq!(other, ShapeId::DICT);
     }
 
     #[test]

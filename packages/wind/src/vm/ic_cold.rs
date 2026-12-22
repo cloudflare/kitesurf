@@ -615,6 +615,7 @@ pub(crate) fn set_prop_ic(
         }
         let before_shape = header.shape;
         let before_inline = header.inline_cap;
+        vm.heap.shapes.prepare_named(before_shape, cache.atom);
         let write = if defines {
             property::define_data_property(vm, host, id, cache.atom, value, PropertyFlags::DEFAULT)
         } else {
