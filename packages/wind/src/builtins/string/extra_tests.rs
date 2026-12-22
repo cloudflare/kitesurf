@@ -114,6 +114,19 @@ fn replace_rejects_lengths_past_the_cap() {
 }
 
 #[test]
+fn regexp_pattern_is_stringified_before_construction() {
+    let mut env = TestEnv::new();
+    env.cases(&[
+        ("(function(){var re=/a/;re[Symbol.match]=undefined;return String('abc'.match(re))})()", "null"),
+        ("(function(){var re=/a/;re[Symbol.match]=undefined;return 'x/a/y'.match(re)[0]})()", "/a/"),
+        ("(function(){var re=/a/;re[Symbol.search]=undefined;return String('x/a/y'.search(re))})()", "1"),
+        ("(function(){var re=/a/g;re[Symbol.matchAll]=undefined;return Array.from('x/a/g'.matchAll(re)).map(function(m){return m[0]}).join('|')})()", "/a/g"),
+        ("'abc'.match('b')[0]", "b"),
+        ("JSON.stringify('abc'.match()[0])", "\"\""),
+    ]);
+}
+
+#[test]
 fn annex_b_html_and_uri_edge_cases() {
     let mut env = TestEnv::new();
     env.cases(&[

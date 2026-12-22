@@ -200,6 +200,14 @@ fn regexp_create(
         vm.root_temp(ctor);
         vm.root_temp(pattern);
         vm.root_temp(flags);
+        let pattern = if pattern.is_undefined() {
+            pattern
+        } else {
+            let id = to_str_with_host(vm, host, pattern)?;
+            let value = sv(id);
+            vm.root_temp(value);
+            value
+        };
         crate::vm::construct_value_inner(vm, host, ctor, &[pattern, flags])
     })
 }
@@ -320,6 +328,8 @@ fn iterator_identity(
 }
 
 fn add_iterator_symbol(vm: &mut Vm, target: Value) {
+    let base = vm.enter_roots();
+    vm.root_temp(target);
     if let Some(id) = target.as_object() {
         define_symbol_method(
             vm,
@@ -330,6 +340,7 @@ fn add_iterator_symbol(vm: &mut Vm, target: Value) {
             0,
         );
     }
+    vm.exit_roots(base);
 }
 
 fn sym_method(
