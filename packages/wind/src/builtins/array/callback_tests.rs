@@ -443,6 +443,65 @@ fn array_from_reads_and_writes_like_the_generic_steps() {
     ]);
 }
 
+/// A comparison leaves its frame for the next one. That may not see anything of the last, and
+/// what runs in between or afterwards may not see the frame.
+#[test]
+fn comparisons_do_not_notice_each_other() {
+    check(&[
+        (
+            "let bad = 0;
+             const sorted = [5, 3, 1, 4, 2].sort((a, b, missing) => {
+                 let local; if (missing !== undefined || local !== undefined) bad++;
+                 missing = local = 1; return a - b;
+             });
+             sorted.join() + bad",
+            "1,2,3,4,50",
+        ),
+        (
+            "const seen = new Set;
+             function probe() { seen.add(probe.caller.name); return this.order }
+             function compare(a, b) { return { order: a - b, valueOf: probe } }
+             function outer() { return [3, 1, 2].sort(compare).join() }
+             outer() + [...seen].join()",
+            "1,2,3outer",
+        ),
+        (
+            "const kept = [];
+             const a = [3, 1, 2].sort((a, b) => { kept.push(() => a * 10 + b); return a - b });
+             a.join() + ' ' + kept.map((f) => f()).join()",
+            "1,2,3 13,23,21",
+        ),
+        (
+            "[4, 2, 3, 1].sort((a, b) => { try { return b } finally { return a - b } }).join()",
+            "1,2,3,4",
+        ),
+        (
+            "[4, 2, 3, 1].sort(function () { return arguments[0] - arguments[1] }).join()",
+            "1,2,3,4",
+        ),
+        (
+            "[[3, 1], [2, 5]].sort((a, b) => a.sort((x, y) => x - y)[0] - b.sort((x, y) => x - y)[0])
+                 .map((l) => l.join('')).join()",
+            "13,25",
+        ),
+        (
+            "const log = [];
+             for (const at of [1, 2, 5]) {
+                 let calls = 0;
+                 try { [5, 4, 3, 2, 1].sort((a, b) => { if (++calls === at) throw at; return a - b }) }
+                 catch (e) { log.push(e, calls) }
+             }
+             log.join() + [2, 1].map((v) => v).sort((a, b) => a - b).join()",
+            "1,1,2,2,5,51,2",
+        ),
+        (
+            "let calls = 0;
+             const a = [3, 1, 2].sort((a, b) => ++calls === 1 ? '-1' : a - b); a.join() + calls",
+            "1,2,33",
+        ),
+    ]);
+}
+
 fn collect(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

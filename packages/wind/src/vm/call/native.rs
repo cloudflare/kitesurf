@@ -19,6 +19,7 @@ use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::{CallOutcome, Vm, iter, ops, plain_object};
+use super::rounds::{self, Method};
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, store_pc};
 
 #[cfg(test)]
@@ -63,11 +64,17 @@ impl Shortcut {
     const WEAK_MAP_HAS: Self = Self(28);
     const WEAK_MAP_SET: Self = Self(29);
     const DATE_NOW: Self = Self(30);
-    /// The `next` of generators, which run in the current loop. Unlike all others it can push a
-    /// frame, and it has no name in `MARKS` because scripts reach it only through a generator.
+    /// The `next` of generators, which run in the current loop, so it can push a frame. It has no
+    /// name in `MARKS`, because scripts reach it only through a generator.
     const NEXT: Self = Self(31);
     const REFLECT_GET: Self = Self(32);
     const REFLECT_HAS: Self = Self(33);
+
+    /// Built-ins that call a function for each element. They push frames too, one after another,
+    /// and `call::rounds` numbers them after all others.
+    const fn round(method: Method) -> Self {
+        Self(method.number())
+    }
 }
 
 /// Where the realm keeps a built-in: on a global object, or on the prototype of a global
@@ -122,6 +129,14 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
             ("indexOf", Shortcut::INDEX_OF),
             ("includes", Shortcut::INCLUDES),
             ("join", Shortcut::JOIN),
+            ("forEach", Shortcut::round(Method::FOR_EACH)),
+            ("map", Shortcut::round(Method::MAP)),
+            ("filter", Shortcut::round(Method::FILTER)),
+            ("find", Shortcut::round(Method::FIND)),
+            ("findIndex", Shortcut::round(Method::FIND_INDEX)),
+            ("some", Shortcut::round(Method::SOME)),
+            ("every", Shortcut::round(Method::EVERY)),
+            ("reduce", Shortcut::round(Method::REDUCE)),
         ],
     ),
     (
@@ -130,11 +145,16 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
             ("get", Shortcut::MAP_GET),
             ("has", Shortcut::MAP_HAS),
             ("set", Shortcut::MAP_SET),
+            ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
         ],
     ),
     (
         Owner::Prototype("Set"),
-        &[("has", Shortcut::SET_HAS), ("add", Shortcut::SET_ADD)],
+        &[
+            ("has", Shortcut::SET_HAS),
+            ("add", Shortcut::SET_ADD),
+            ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
+        ],
     ),
     (
         Owner::Prototype("WeakMap"),
@@ -336,6 +356,9 @@ fn take_shortcut(
 ) -> Option<CallOutcome> {
     if shortcut == Shortcut::NEXT {
         return iter::call_next(vm, host, site.window(), site.argc, site.resume_pc);
+    }
+    if let Some(method) = Method::of(shortcut.0) {
+        return rounds::start(vm, host, method, site);
     }
     #[cfg(test)]
     let before = footprint(vm);

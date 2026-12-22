@@ -48,6 +48,10 @@ pub const FRAME_IS_TRAP: u16 = 1 << 13;
 /// the code that started the loop to put away.
 pub const FRAME_IS_ASYNC: u16 = 1 << 12;
 
+/// The function of a built-in that calls it once per element. When it returns, `call::rounds` goes
+/// on with the next one. Together with `FRAME_IS_INVOKE` the frame only stays for the next call.
+pub const FRAME_IS_ROUND: u16 = 1 << 14;
+
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
 pub const NO_RESULT: u16 = u16::MAX;
