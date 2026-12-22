@@ -1070,9 +1070,15 @@ mod inner {
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             if child_bfc && style.writing_mode == self.mode && !self.exclusions.is_empty() {
                 let margins = margin_inline_start + margin_inline_end;
-                let full = (self.content_inline - margins).max(0.0);
-                let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
-                let (band_start, band_end) = self.exclusions.available_band(self.bfc_block_offset + provisional_border_top, block, self.bfc_container_inline);
+                let band_top = self.bfc_block_offset + provisional_border_top;
+                let mut band = self.exclusions.available_band(band_top, 1.0, self.bfc_container_inline);
+                // A taller child only narrows its band, so equal ends mean its height is not needed.
+                if band != self.exclusions.available_band(band_top, f32::INFINITY, self.bfc_container_inline) {
+                    let full = (self.content_inline - margins).max(0.0);
+                    let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
+                    band = self.exclusions.available_band(band_top, block, self.bfc_container_inline);
+                }
+                let (band_start, band_end) = band;
                 let (local_start, local_end) = self.margin_band(band_start, band_end, (margin_inline_start, margin_inline_end));
                 // The child subtracts its own margins from the available size.
                 let available = local_end - local_start + margin_inline_start + margin_inline_end;
