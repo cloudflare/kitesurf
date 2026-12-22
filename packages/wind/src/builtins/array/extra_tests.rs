@@ -154,6 +154,28 @@ fn map_constructs_species_before_applying_materialize_cap() {
 }
 
 #[test]
+fn concat_dense_fast_path_matches_generic_semantics() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var holes=[1,,3]; var r=holes.concat([4,,6]); [r.length, r.hasOwnProperty(1), r[5], r.hasOwnProperty(4)].join(',')",
+            "6,false,6,false",
+        ),
+        ("[1,2].concat([3],4).join(',')", "1,2,3,4"),
+        (
+            "var a=[1,2]; a[Symbol.isConcatSpreadable]=false; a.concat([3]).length",
+            "2",
+        ),
+        (
+            "(function(){var a=[1]; a.constructor={ [Symbol.species]: function(n){ return {length:n, n:n} } }; var r=a.concat([2]); return [r.n,r.length].join(',')})()",
+            "0,2",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
 fn front_operations_respect_prototype_elements() {
     let rows: &[(&str, &str)] = &[
         (
