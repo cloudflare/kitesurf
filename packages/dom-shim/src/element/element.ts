@@ -34,6 +34,7 @@ import {
   windowObj,
   liveWindow,
   getStickyShiftByAuthId,
+  getClientRectsByAuthId,
   getOffsetMetricsByAuthId,
   opts,
   pageUrl,
@@ -145,7 +146,7 @@ import {
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
 import { StylePropertyMap, makeComputedStyleMap } from "../css-typed-om.js";
-import { makeDomRect, makeDomRectList } from "./rect.js";
+import { domRectListOf, makeDomRect, makeDomRectList } from "./rect.js";
 import { idlEventHandlerNameSet, installAttrEventHandler } from "./event-handlers.js";
 import { clearExplicitElement } from "./explicit-elements.js";
 import {
@@ -2221,6 +2222,8 @@ class Element extends NodeBase implements Idl.Element {
     runClickSteps(this, null);
   }
   getClientRects() {
+    const rects = this._id >= 0 ? getClientRectsByAuthId?.(this._id) : null;
+    if (rects) return domRectListOf(rects);
     if (!hasLayoutBox(this._id)) {
       return makeDomRectList([]);
     }

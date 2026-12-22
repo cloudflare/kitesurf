@@ -1,0 +1,334 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Rects of the part of a text node between two DOM offsets. They come from its shaped glyphs,
+//! because only those know kerning, ligatures and the order of mixed directions.
+
+use std::ops::Range;
+
+use wave_dom::flat_tree::flat_parent;
+use wave_dom::{Document, NodeId};
+use wave_text::bidi_segment::{
+    collapse_whitespace_into, grapheme_boundaries, utf16_to_utf8_offset, utf8_to_utf16_offset,
+    WhiteSpaceMode,
+};
+use wave_text::fonts::FontRegistry;
+use wave_text::TextContext;
+
+use super::{
+    fragment_to_viewport_for_rect, fragments_with_lines_for, rect, transform_client_rect,
+    union_rects,
+};
+use crate::fc::inline::run_font_box;
+use crate::fragment::{FragmentGlyph, LineBox, LineItem};
+use crate::geometry::PhysicalRect;
+use crate::style_extract::{extract_box_style, BoxStyle};
+use crate::{BoxId, LayoutEngine};
+
+#[cfg(test)]
+mod tests;
+
+/// The text of a node with its white space collapsed, which is what text runs count in, and the
+/// byte of the node that each byte of it comes from.
+pub(crate) struct RunText<'a> {
+    raw: &'a str,
+    text: String,
+    source_map: Vec<u32>,
+}
+
+impl<'a> RunText<'a> {
+    fn new(raw: &'a str, white_space: WhiteSpaceMode) -> Self {
+        let (mut text, mut source_map) = (String::new(), Vec::new());
+        collapse_whitespace_into(raw, white_space, false, &mut text, Some(&mut source_map));
+        Self {
+            raw,
+            text,
+            source_map,
+        }
+    }
+
+    pub(crate) fn of_node(doc: &'a Document, node: NodeId) -> Option<Self> {
+        let raw = doc.text(node)?;
+        let white_space = text_style(doc, node)?.white_space;
+        Some(Self::new(raw, white_space))
+    }
+
+    fn run_offset(&self, byte: usize) -> usize {
+        self.source_map
+            .partition_point(|&source| (source as usize) < byte)
+    }
+
+    /// The offsets in the runs for UTF-16 offsets in the node. A range that begins or ends inside
+    /// a surrogate pair covers all of it, as half a character has no width.
+    fn run_range(&self, offsets: Range<usize>) -> Range<usize> {
+        let start = utf16_to_utf8_offset(self.raw, offsets.start);
+        if offsets.end <= offsets.start {
+            let start = self.run_offset(start);
+            return start..start;
+        }
+        let last = utf16_to_utf8_offset(self.raw, offsets.end - 1);
+        let width = self.raw[last..].chars().next().map_or(0, char::len_utf8);
+        self.run_offset(start)..self.run_offset(last + width)
+    }
+
+    /// The UTF-16 offset in the node of a caret at `offset` in its runs. A zero-width mark starts
+    /// at the same x as the letter after it, so a caret inside a grapheme moves on to its end.
+    pub(crate) fn caret_offset(&self, offset: usize) -> usize {
+        let boundaries = grapheme_boundaries(&self.text);
+        let next = boundaries.partition_point(|&boundary| (boundary as usize) < offset);
+        let caret = boundaries.get(next).map(|&boundary| boundary as usize);
+        let byte = caret.and_then(|caret| self.source_map.get(caret));
+        let byte = byte.map_or(self.raw.len(), |&byte| byte as usize);
+        utf8_to_utf16_offset(self.raw, byte)
+    }
+}
+
+/// The style that the text of `node` takes its font from. A `<br>` is no text node, and its rect
+/// comes from its own font.
+fn text_style(doc: &Document, node: NodeId) -> Option<BoxStyle> {
+    let is_text = doc.text(node).is_some();
+    let styled = if is_text {
+        flat_parent(doc, node)?
+    } else {
+        node
+    };
+    doc.with_computed_style(styled, extract_box_style)
+}
+
+struct Run<'a> {
+    glyphs: &'a [FragmentGlyph],
+    source: Range<usize>,
+    font: Option<u32>,
+    font_size: f32,
+    styled_by: Option<BoxId>,
+    x: f32,
+    y: f32,
+    width: f32,
+    is_rtl: bool,
+}
+
+impl Run<'_> {
+    /// What a run has in common with the next one of the same rect. A kept newline shares its rect
+    /// with nothing, even beside the text it ends.
+    fn kind(&self) -> Option<(bool, Option<BoxId>)> {
+        self.font.map(|_| (self.is_rtl, self.styled_by))
+    }
+
+    fn glyph(&self, index: usize) -> Option<&FragmentGlyph> {
+        let index = if self.is_rtl {
+            self.glyphs.len().checked_sub(index + 1)?
+        } else {
+            index
+        };
+        self.glyphs.get(index)
+    }
+
+    /// The length of the clusters before `offset`, in reading order. Letters that share a glyph
+    /// share its length evenly, and `round_up` says which end of a letter an offset in it means.
+    fn length_before(&self, text: &str, offset: usize, round_up: bool) -> f32 {
+        let (mut length, mut index) = (0.0, 0);
+        while let Some(first) = self.glyph(index) {
+            let mut width = 0.0;
+            while let Some(glyph) = self.glyph(index).filter(|g| g.cluster == first.cluster) {
+                width += glyph.advance;
+                index += 1;
+            }
+            let next = self.glyph(index).map(|glyph| glyph.cluster as usize);
+            let cluster = first.cluster as usize..next.unwrap_or(self.source.end);
+            if offset < cluster.end {
+                return length + width * share_before(text, cluster, offset, round_up);
+            }
+            length += width;
+        }
+        length
+    }
+
+    /// The distance of `offset` from the left or top of the run. Offsets outside the run stop at
+    /// its ends, which no glyph has to be measured for.
+    fn position(&self, text: &str, offset: usize, round_up: bool) -> f32 {
+        let length = if offset <= self.source.start {
+            0.0
+        } else if offset >= self.source.end {
+            self.width
+        } else {
+            self.length_before(text, offset, round_up)
+        };
+        if self.is_rtl {
+            self.width - length
+        } else {
+            length
+        }
+    }
+}
+
+fn share_before(text: &str, cluster: Range<usize>, offset: usize, round_up: bool) -> f32 {
+    if offset <= cluster.start {
+        return 0.0;
+    }
+    let letters = grapheme_boundaries(text.get(cluster.clone()).unwrap_or_default());
+    let offset = offset - cluster.start;
+    let before = if round_up {
+        letters.partition_point(|&letter| (letter as usize) < offset)
+    } else {
+        letters.partition_point(|&letter| letter as usize <= offset) - 1
+    };
+    let count = letters.len().saturating_sub(1).max(1);
+    before.min(count) as f32 / count as f32
+}
+
+#[derive(Default)]
+struct Found {
+    rects: Vec<PhysicalRect>,
+    caret: Option<PhysicalRect>,
+}
+
+struct TextReader<'a> {
+    engine: &'a LayoutEngine,
+    fonts: &'a FontRegistry,
+    node: NodeId,
+    style: BoxStyle,
+    text: &'a str,
+    range: Range<usize>,
+}
+
+impl TextReader<'_> {
+    fn run(&self, item: &LineItem) -> Option<Run<'_>> {
+        let LineItem::TextRun {
+            node_id,
+            generated_by,
+            font_id,
+            font_size_px,
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            y,
+            width,
+            is_rtl,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        if *node_id != Some(self.node) {
+            return None;
+        }
+        let first = *glyph_start as usize;
+        let glyphs = self.engine.fragments.glyphs();
+        let glyphs = glyphs.get(first..first.saturating_add(*glyph_len as usize));
+        Some(Run {
+            glyphs: glyphs.unwrap_or_default(),
+            source: *source_start as usize..*source_end as usize,
+            font: (!item.is_newline()).then_some(*font_id),
+            font_size: *font_size_px,
+            styled_by: *generated_by,
+            x: *x,
+            y: *y,
+            width: *width,
+            is_rtl: *is_rtl,
+        })
+    }
+
+    fn run_rect(&self, line: &LineBox, run: &Run<'_>, range: &Range<usize>) -> PhysicalRect {
+        let from = run.position(self.text, range.start, false);
+        let to = if range.is_empty() {
+            from
+        } else {
+            run.position(self.text, range.end, true)
+        };
+        let (start, length) = (from.min(to), (to - from).abs());
+        // `::first-line` styles also text whose element has a font of its own, which then wins.
+        // The size tells, because the box of the pseudo-element is all that the run names.
+        let pseudo = run.styled_by.and_then(|id| self.engine.boxes.style(id));
+        let pseudo = pseudo.filter(|style| style.font_size.to_bits() == run.font_size.to_bits());
+        let style = pseudo.unwrap_or(&self.style);
+        let (before, size) = run_font_box(self.fonts, run.font, style, line.central_baseline);
+        let mode = style.writing_mode;
+        if !mode.is_vertical() {
+            return rect(run.x + start, run.y + before, length, size);
+        }
+        let x = if mode.starts_right() {
+            run.x + line.rect.width - before - size
+        } else {
+            run.x + before
+        };
+        rect(x, run.y + start, size, length)
+    }
+
+    /// The rects on one line, with one for each direction. The caret is for a range that only
+    /// touches text here, which counts if it covers none on any line.
+    fn read_line(&self, line: &LineBox) -> Found {
+        let mut caret = None;
+        let mut pieces: Vec<(Option<(bool, Option<BoxId>)>, PhysicalRect)> = Vec::new();
+        for item in self.engine.fragments.line_items(line) {
+            let Some(run) = self.run(item) else {
+                continue;
+            };
+            let start = self.range.start.max(run.source.start);
+            let end = self.range.end.min(run.source.end);
+            if start > end {
+                continue;
+            }
+            let next = self.run_rect(line, &run, &(start..end));
+            let kind = run.kind();
+            match pieces.last_mut() {
+                _ if start == end => caret = Some(next),
+                Some((last, bounds)) if kind.is_some() && *last == kind => {
+                    *bounds = union_rects([*bounds, next].into_iter()).unwrap_or(next);
+                }
+                _ => pieces.push((kind, next)),
+            }
+        }
+        Found {
+            rects: pieces.into_iter().map(|(_, bounds)| bounds).collect(),
+            caret,
+        }
+    }
+}
+
+impl LayoutEngine {
+    /// The viewport rects of a text node between two UTF-16 offsets, or of a `<br>`. A range that
+    /// covers no text has one empty rect, in the later place if it fits at two ends.
+    pub fn text_rects(
+        &self,
+        doc: &Document,
+        text: &TextContext,
+        node: NodeId,
+        offsets: Range<usize>,
+    ) -> Vec<PhysicalRect> {
+        let holders = fragments_with_lines_for(&self.fragments, node);
+        let style = (!holders.is_empty()).then(|| text_style(doc, node));
+        let Some(style) = style.flatten() else {
+            return Vec::new();
+        };
+        let source = RunText::new(doc.text(node).unwrap_or_default(), style.white_space);
+        let reader = TextReader {
+            engine: self,
+            fonts: &text.fonts,
+            node,
+            style,
+            range: source.run_range(offsets),
+            text: &source.text,
+        };
+        let (tree, scroll) = (&self.fragments, Some(&self.scroll));
+        let mut all = Found::default();
+        for id in holders {
+            let transform = fragment_to_viewport_for_rect(tree, id, scroll);
+            let (Some(fragment), Some(transform)) = (tree.get(id), transform) else {
+                continue;
+            };
+            let place = |local| transform_client_rect(tree, id, scroll, transform, local);
+            for line in tree.lines_for(fragment) {
+                let found = reader.read_line(line);
+                all.rects.extend(found.rects.into_iter().filter_map(&place));
+                all.caret = found.caret.and_then(&place).or(all.caret);
+            }
+        }
+        if all.rects.is_empty() {
+            all.rects.extend(all.caret);
+        }
+        all.rects
+    }
+}

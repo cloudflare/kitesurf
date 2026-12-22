@@ -13,7 +13,7 @@ use serde::Serialize;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::values::computed::basic_shape::ClipPath;
-use style::values::computed::{DirectionProperty, WritingModeProperty, CSSPixelLength};
+use style::values::computed::CSSPixelLength;
 use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
@@ -167,7 +167,7 @@ impl Rect {
     }
 }
 
-fn rect_from_viewport(rect: PhysicalRect, page: PhysicalPoint) -> Rect {
+pub(super) fn rect_from_viewport(rect: PhysicalRect, page: PhysicalPoint) -> Rect {
     Rect::resolved(rect.x + page.x, rect.y + page.y, rect.width, rect.height)
 }
 
@@ -277,25 +277,6 @@ fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState)
     Some(rect_from_viewport(rect, page))
 }
 
-pub(crate) fn text_range_rects(
-    doc: &WaveDoc,
-    node: NodeId,
-    start_byte: usize,
-    end_byte: usize,
-) -> Vec<Rect> {
-    let page = page_scroll(doc);
-    query::text_range_rects(
-        doc.layout.fragments(),
-        node,
-        start_byte,
-        end_byte,
-        doc.layout.scroll(),
-    )
-    .into_iter()
-    .map(|rect| rect_from_viewport(rect, page))
-    .collect()
-}
-
 pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
     let page = page_scroll(doc);
     query::client_rects(doc.layout.fragments(), node, doc.layout.scroll())
@@ -317,77 +298,9 @@ fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
     }
 }
 
-fn is_br_element(doc: &Document, node: NodeId) -> bool {
+pub(super) fn is_br_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
         .is_some_and(|element| &*element.local_name == "br")
-}
-
-fn br_line_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
-    let parent = flat_tree_parent(&doc.dom, node)?;
-    let tree = doc.layout.fragments();
-    let parent_fragment = tree
-        .fragments_for_node(parent)
-        .first()
-        .copied()
-        .or_else(|| tree.inline_fragment_for_node(parent))?;
-    if !tree.lines_for(tree.get(parent_fragment)?).is_empty() {
-        return Some(parent_fragment);
-    }
-    let candidates: Vec<FragmentId> = tree
-        .children(parent_fragment)
-        .filter(|&id| tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()))
-        .collect();
-    if candidates.len() <= 1 {
-        return candidates.first().copied();
-    }
-    let scroll = doc.layout.scroll();
-    let mut previous_bottom = f32::NEG_INFINITY;
-    for child in doc.children(parent) {
-        if child == node {
-            break;
-        }
-        let Some(fragment) = node_fragment(doc, child) else {
-            continue;
-        };
-        let Some(rect) = query::absolute_border_rect(tree, fragment, scroll) else {
-            continue;
-        };
-        previous_bottom = previous_bottom.max(rect.y + rect.height);
-    }
-    candidates
-        .iter()
-        .copied()
-        .filter_map(|id| {
-            let rect = query::absolute_border_rect(tree, id, scroll)?;
-            (rect.y >= previous_bottom - 0.5).then_some((rect.y, id))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, id)| id)
-        .or_else(|| candidates.first().copied())
-}
-
-fn br_rect_for_node(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<PhysicalRect> {
-    let tree = doc.layout.fragments();
-    let fragment_id = br_line_fragment(doc, node)?;
-    let origin = query::absolute_border_rect(tree, fragment_id, scroll)?;
-    let fragment = tree.get(fragment_id)?;
-    let line = tree.lines_for(fragment).first()?;
-    let (x, y) = (origin.x + line.rect.x, origin.y + line.rect.y);
-    let (width, height) = (line.rect.width, line.rect.height);
-    let styles = doc.primary_styles(node)?;
-    let inherited = styles.get_inherited_box();
-    let vertical = !matches!(
-        *inherited.get_writing_mode(),
-        WritingModeProperty::HorizontalTb
-    );
-    let rtl = matches!(*inherited.get_direction(), DirectionProperty::Rtl);
-    Some(if vertical {
-        let start_y = if rtl { y + height } else { y };
-        physical_rect(x, start_y, width, 0.0)
-    } else {
-        let start_x = if rtl { x + width } else { x };
-        physical_rect(start_x, y, 0.0, height)
-    })
 }
 
 fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
@@ -398,11 +311,16 @@ fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
 /// The evicted text that `node` is in, or else the nearest element around it. An element can be in
 /// several, because blocks in an inline element split it.
 fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
+    // The text of a sticky box is in a child that no node leads to. An element inside has the
+    // boxes of its lines without it, but nothing else places a part of the text.
+    let is_text = doc.text(node).is_some();
+    let holder = |id| tree.text_fragment(id).filter(|_| is_text).unwrap_or(id);
     let mut current = Some(node);
     let mut seen = HashSet::new();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {
         let own = tree.fragments_for_node(id).iter().copied();
         let evicted: Vec<FragmentId> = own
+            .map(holder)
             .chain(tree.inline_fragments_for_node(id))
             .filter(|&id| is_evicted_fragment(tree, id))
             .collect();
@@ -428,7 +346,10 @@ fn has_sized_box(tree: &FragmentTree, node: NodeId) -> bool {
 
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
 /// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
-fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
+pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
+    if !doc.layout.fragments().has_evicted() {
+        return;
+    }
     let nearest = node_fragment(doc, node);
     let WaveDoc {
         dom, layout, text, ..
@@ -497,8 +418,9 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
         return rect;
     }
     if is_br_element(&doc.dom, node) {
-        if let Some(rect) = br_rect_for_node(doc, node, scroll) {
-            return rect_from_viewport(rect, page);
+        let ends = doc.layout.text_rects(&doc.dom, &doc.text, node, 0..0);
+        if let Some(&end) = ends.first() {
+            return rect_from_viewport(end, page);
         }
     }
     let base = query::bounding_client_rect(tree, node, scroll);
@@ -531,13 +453,19 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
     if !is_non_replaced_inline_element(&doc.dom, node) {
         return None;
     }
-    let parent = flat_tree_parent(&doc.dom, node)?;
+    // An SVG element that is not drawn has no place, so its container must not lend it one.
+    // Other elements without a box take theirs from the lines they would be in.
+    let is_html = |id| doc.dom.element(id).is_some_and(|el| el.ns.is_html());
+    let is_boxless = |id| {
+        let is_inline = is_non_replaced_inline_element(&doc.dom, id);
+        is_html(id) && (is_inline || is_display_contents(&doc.dom, id))
+    };
+    let mut parent = flat_tree_parent(&doc.dom, node)?;
+    while node_fragment(doc, parent).is_none() && is_boxless(parent) {
+        parent = flat_tree_parent(&doc.dom, parent)?;
+    }
     let tree = doc.layout.fragments();
-    let frag_id = tree
-        .fragments_for_node(parent)
-        .first()
-        .copied()
-        .or_else(|| tree.inline_fragment_for_node(parent))?;
+    let frag_id = node_fragment(doc, parent)?;
     let fragment = tree.get(frag_id)?;
     let origin = layout_origin_untransformed(tree, frag_id)?;
     for line in tree.lines_for(fragment) {

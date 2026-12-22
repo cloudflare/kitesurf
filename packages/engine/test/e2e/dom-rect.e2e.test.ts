@@ -49,7 +49,7 @@ test("DOMRect is a spec-shaped global that layout rects are instances of", async
     ownKeys: [[], ["0"]],
     protoKeys: ["x", "y", "width", "height", "top", "right", "bottom", "left", "toJSON"],
     list: [true, 1, true, null, "[object DOMRectList]", 1],
-    range: [true, 1, true, true],
+    range: [true, 0, true, true],
     fromRect: [true, 0, true],
     illegal: ["TypeError", "TypeError", "TypeError"],
   });
