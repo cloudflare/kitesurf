@@ -31,7 +31,7 @@ pub(super) struct ContentKey {
 #[derive(Clone, Copy, Default)]
 pub(super) struct SizeUse {
     pub(super) basis: bool,
-    /// A word was split, or would be with no room given.
+    /// A word was split.
     pub(super) split: bool,
     /// The widest word that would be split in less room.
     pub(super) widest_word: f32,
@@ -52,6 +52,7 @@ struct Content {
     para_base: Box<[(u32, bool)]>,
     owners: FxHashMap<NodeId, RelativeOwner>,
     styles: Vec<BoxStyle>,
+    breakable: Box<[(u32, Clusters)]>,
 }
 
 impl Content {
@@ -122,6 +123,7 @@ pub(super) fn prepare(
         para_base: s.para_base.as_slice().into(),
         owners: s.relative_owners.clone(),
         styles: s.dom_styles.clone(),
+        breakable: s.breakable.as_slice().into(),
     };
     let prepared = &mut ctx.prepared;
     if prepared.bytes > MAX_BYTES {
@@ -145,5 +147,6 @@ fn restore(content: &Content, s: &mut InlineScratch) {
     s.para_base.extend_from_slice(&content.para_base);
     s.relative_owners.extend(content.owners.iter().map(|(node, owner)| (*node, owner.clone())));
     s.dom_styles.extend_from_slice(&content.styles);
+    s.breakable.extend_from_slice(&content.breakable);
     s.size_use = content.size_use;
 }

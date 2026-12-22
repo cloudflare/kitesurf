@@ -140,6 +140,8 @@ pub struct InlineScratch {
     dom_text_styles: Vec<(StyleId, StyleId)>,
     central_baseline: bool,
     size_use: SizeUse,
+    /// Words that `overflow-wrap: anywhere` may break inside, by item index, ascending.
+    breakable: Vec<(u32, Clusters)>,
     pub(super) first_line: Option<FirstLineRun>,
     pub(super) first_line_break_inserted: bool,
     pub(super) first_line_styles: FxHashMap<NodeId, StyleId>,
@@ -191,6 +193,7 @@ impl InlineScratch {
         self.dom_styles.clear();
         self.dom_text_styles.clear();
         self.size_use = SizeUse::default();
+        self.breakable.clear();
         self.first_line = None;
         self.first_line_break_inserted = false;
         self.first_line_styles.clear();
@@ -533,8 +536,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
-    // Words split without room given, so no layout could share them.
-    if ctx.first_line_sources.contains_key(&box_id) || style.overflow_wrap == OverflowWrap::Anywhere {
+    if ctx.first_line_sources.contains_key(&box_id) {
         collect(ctx, box_id, space, None, &mut s);
         shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
     } else {
@@ -584,7 +586,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         }
         s.items[idx] = Item::Atomic(atom);
     }
-    let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, indent, allow_wrap);
+    let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, &s.breakable, indent, allow_wrap);
     if style.has_inline_size_containment() {
         let intrinsic = style.contain_intrinsic_inline(mode);
         result.min_content = intrinsic;
@@ -2347,7 +2349,7 @@ fn shape_text(
     let font_key = style.font_choice_key();
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2461,14 +2463,17 @@ fn shape_text(
         let segment_chars = source[start..visible_end].chars().count();
         let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
         let split_overflow = match style.overflow_wrap {
-            OverflowWrap::Anywhere => available.is_none_or(|avail| total_advance > avail),
+            OverflowWrap::Anywhere => available.map_or(advance_only, |avail| total_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| total_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
             size_use.widest_word = size_use.widest_word.max(total_advance);
-            // Measured with no room given, `anywhere` splits every word.
-            size_use.split |= split_overflow || style.overflow_wrap == OverflowWrap::Anywhere;
+            size_use.split |= split_overflow;
+            if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
+                let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
+                breakable.push((u32::try_from(items.len()).unwrap_or(u32::MAX), clusters));
+            }
         }
         if split_overflow
             && segment_chars > 1
@@ -3126,11 +3131,31 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let baseline = logical.block + margin_logical.block_end;
     Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), annotation_over: 0.0, annotation_under: 0.0 }
 }
-fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], indent: f32, wrap: bool) -> IntrinsicSizes {
+/// Widths of the glyph clusters of a word: the pieces it can break into.
+#[derive(Clone, Copy, Default)]
+struct Clusters { first: f32, last: f32, widest: f32 }
+impl Clusters {
+    fn of(parts: &[Part], glyphs: &[ShapedGlyph]) -> Self {
+        let mut found: Option<Self> = None;
+        for part in parts {
+            let start = part.run.glyph_start as usize;
+            let run = glyphs.get(start..start + part.run.glyph_len as usize).unwrap_or(&[]);
+            for cluster in run.chunk_by(|a, b| a.cluster == b.cluster) {
+                let width = cluster.iter().map(|glyph| if part.run.is_vertical { glyph.y_advance } else { glyph.x_advance }).sum::<f32>();
+                let clusters = found.get_or_insert(Self { first: width, last: width, widest: width });
+                clusters.last = width;
+                clusters.widest = clusters.widest.max(width);
+            }
+        }
+        found.unwrap_or_default()
+    }
+}
+fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], breakable: &[(u32, Clusters)], indent: f32, wrap: bool) -> IntrinsicSizes {
+    let mut breakable = breakable.iter().peekable();
     let (mut min, mut max, mut segment, mut line, mut trailing) =
         (0.0f32, 0.0f32, 0.0f32, indent, 0.0f32);
     let (mut first, mut float_run) = (true, 0.0f32);
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         if let Item::Float(index) = item {
             let Some(sizes) = floats.get(*index as usize) else { continue };
             min = min.max(sizes.min_content);
@@ -3139,7 +3164,13 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], inden
         }
         let width = item.width(line, pool);
         line += width;
-        segment += width;
+        if let Some((_, clusters)) = breakable.next_if(|(at, _)| *at as usize == index) {
+            min = min.max(segment + clusters.first + (if first { indent } else { 0.0 })).max(clusters.widest);
+            segment = clusters.last;
+            first = false;
+        } else {
+            segment += width;
+        }
         if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(pool) {
             if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
                 trailing = item.trailing();
