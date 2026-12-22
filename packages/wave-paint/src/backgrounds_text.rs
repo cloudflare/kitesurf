@@ -1645,7 +1645,7 @@ fn paint_text_run<S: PaintSink>(
     let vert = *is_vertical;
     let (bx, by) = if vert {
         (
-            snap_to_pixel(ctx.abs_origin.x + *x + line.rect.width * 0.5),
+            snap_to_pixel(ctx.abs_origin.x + line.rect.x + line.rect.width - line.baseline),
             ctx.abs_origin.y + *y,
         )
     } else {
@@ -1695,14 +1695,8 @@ fn paint_text_run<S: PaintSink>(
                 &mut sel_hi,
             );
         }
-        // Vertical shaping places the origin at the top centre of the advance cell.
-        // Rotate around its centre, not the line's horizontal baseline.
-        let (ox, oy) = if vert {
-            let half = glyph.advance * 0.5;
-            (pen + half, -half)
-        } else {
-            (bx + pen, by)
-        };
+        // The transform of a vertical run puts its origin on the baseline.
+        let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
         glyph_scratch.push(PaintGlyph {
             glyph_id: glyph.glyph_id,
             x: ox + glyph.x_offset,
@@ -1717,7 +1711,11 @@ fn paint_text_run<S: PaintSink>(
         sink,
         bx,
         by,
-        ctx.abs_origin.y + line.rect.y,
+        if vert {
+            ctx.abs_origin.x + line.rect.x
+        } else {
+            ctx.abs_origin.y + line.rect.y
+        },
         positive_or(
             if vert {
                 line.rect.width
@@ -2144,7 +2142,7 @@ fn paint_text_run_selection<S: PaintSink>(
     sink: &mut S,
     bx: f32,
     by: f32,
-    line_top: f32,
+    line_start: f32,
     line_height: f32,
     vert: bool,
     sel_lo: f32,
@@ -2154,14 +2152,9 @@ fn paint_text_run_selection<S: PaintSink>(
         return;
     }
     let highlight = if vert {
-        rect(
-            bx - line_height * 0.5,
-            by + sel_lo,
-            line_height,
-            sel_hi - sel_lo,
-        )
+        rect(line_start, by + sel_lo, line_height, sel_hi - sel_lo)
     } else {
-        rect(bx + sel_lo, line_top, sel_hi - sel_lo, line_height)
+        rect(bx + sel_lo, line_start, sel_hi - sel_lo, line_height)
     };
     sink.fill_rect(highlight.pixel_snapped(), SELECTION_HIGHLIGHT_COLOR);
 }
@@ -2838,11 +2831,11 @@ mod tests {
         assert_rect_close(sink.fills[1].0, rect(105.0, 213.6, 15.0, 2.0));
         assert_eq!(sink.fills[1].1, spec.color.with_opacity(0.5));
         assert_rect_close(sink.fills[2].0, rect(105.0, 207.2, 15.0, 2.0));
-        assert_eq!(sink.transforms, [[0.0, 1.0, -1.0, 0.0, 113.0, 200.0]]);
+        assert_eq!(sink.transforms, [[0.0, 1.0, -1.0, 0.0, 109.0, 200.0]]);
         assert!(sink.glyph_runs[1].2);
         let glyph = &sink.glyph_runs[1].3[0];
-        assert_close(glyph.x, 2.0);
-        assert_close(glyph.y, 3.0);
+        assert_close(glyph.x, -3.0);
+        assert_close(glyph.y, 8.0);
         assert!(sink.events.iter().position(|e| *e == "fill").unwrap() < sink.events.iter().position(|e| *e == "glyph").unwrap());
     }
 

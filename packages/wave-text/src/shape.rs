@@ -626,7 +626,7 @@ impl Shaper {
         self.shape_unit_glyphs(&whole, &features, &mut joined);
         let split = u32::try_from(first.len()).unwrap_or(u32::MAX);
         let mut halves = [(first, 0), (second, split)];
-        if params.is_rtl && !params.is_vertical {
+        if params.is_rtl {
             halves.reverse();
         }
         let mut apart = ShapedBuffer::default();
@@ -1200,7 +1200,6 @@ impl Shaper {
             return shape_fallback_units(params, out);
         }
         let unit_scale = 1.0 / f32::from(units_per_em);
-        let metrics = font.glyph_metrics();
         let mut advance = 0.0;
         for (info, position) in self
             .buffer
@@ -1208,12 +1207,7 @@ impl Shaper {
             .iter()
             .zip(self.buffer.glyph_positions().iter())
         {
-            let mut glyph = build_unit_glyph(info, position, unit_scale, params);
-            if params.is_vertical {
-                // Rotated glyphs advance by their horizontal metric, not the font's vertical one.
-                glyph.y_advance =
-                    metrics.h_advance(harfrust::GlyphId::new(info.glyph_id)) * unit_scale;
-            }
+            let glyph = build_unit_glyph(info, position, unit_scale, params);
             advance += primary_advance(&glyph, params.is_vertical);
             out.glyphs.push(glyph);
         }
@@ -1298,9 +1292,8 @@ fn shape_with_cached_plan(
 ) -> bool {
     buffer.clear();
     buffer.push_str(params.text);
-    buffer.set_direction(if params.is_vertical {
-        Direction::TopToBottom
-    } else if params.is_rtl {
+    // Vertical text is shaped like horizontal text, and paint rotates the whole run.
+    buffer.set_direction(if params.is_rtl {
         Direction::RightToLeft
     } else {
         Direction::LeftToRight
@@ -1494,15 +1487,16 @@ fn build_unit_glyph(
     } else {
         0
     };
-    let y_advance = if params.is_vertical {
-        -(position.y_advance as f32) * unit_scale
+    let along = position.x_advance as f32 * unit_scale;
+    let (x_advance, y_advance) = if params.is_vertical {
+        (0.0, along)
     } else {
-        position.y_advance as f32 * unit_scale
+        (along, position.y_advance as f32 * unit_scale)
     };
     ShapedGlyph {
         glyph_id: info.glyph_id,
         cluster: params.source_offset.saturating_add(info.cluster),
-        x_advance: position.x_advance as f32 * unit_scale,
+        x_advance,
         y_advance,
         x_offset: position.x_offset as f32 * unit_scale,
         y_offset: -(position.y_offset as f32) * unit_scale,
@@ -2179,7 +2173,7 @@ mod tests {
     fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
         let candidates = [
             format!("packages/engine/public/fonts/{name}"),
-            format!("../../engine/public/fonts/{name}"),
+            format!("../engine/public/fonts/{name}"),
         ];
         candidates.iter().find_map(|path| std::fs::read(path).ok())
     }
@@ -2299,6 +2293,23 @@ mod tests {
     }
 
     #[test]
+    fn vertical_runs_have_the_metrics_of_horizontal_runs() {
+        let font_bytes = real_font_bytes("NotoSerif.ttf").expect("bundled font");
+        let mut shaper = Shaper::new();
+        let mut run = params("FAIL");
+        run.font_id = 7;
+        run.font_bytes = &font_bytes;
+        run.font_size_px = 16.0;
+        let across = shape_one(&mut shaper, run);
+        run.is_vertical = true;
+        let down = shape_one(&mut shaper, run);
+        assert_eq!(across.runs[0].advance, down.runs[0].advance);
+        for (a, d) in across.glyphs.iter().zip(&down.glyphs) {
+            assert_eq!((a.x_offset, a.y_offset), (d.x_offset, d.y_offset));
+        }
+    }
+
+    #[test]
     fn kerning_and_ligatures_can_be_disabled() {
         let Some(font_bytes) =
             real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
@@ -2406,21 +2417,22 @@ mod tests {
             let glyph = build_unit_glyph(&info, &position, 0.001, &p);
             assert!((glyph.x_offset - 0.1).abs() < 1e-5);
             assert!((glyph.y_offset + 0.25).abs() < 1e-5, "{is_vertical}");
-            let expected_advance = if is_vertical { 1.0 } else { -1.0 };
-            assert!((glyph.y_advance - expected_advance).abs() < 1e-5);
+            let expected = if is_vertical { [0.0, 0.5] } else { [0.5, -1.0] };
+            assert!((glyph.x_advance - expected[0]).abs() < 1e-5);
+            assert!((glyph.y_advance - expected[1]).abs() < 1e-5);
         }
     }
 
     #[test]
     fn combining_acute_shapes_above_baseline_with_negative_y_offset() {
         let Some(font_bytes) =
-            real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
+            real_font_bytes("NotoSans.ttf").or_else(|| real_font_bytes("Arimo.ttf"))
         else {
             return;
         };
         let mut shaper = Shaper::new();
         for is_vertical in [false, true] {
-            let mut p = params("a\u{0301}");
+            let mut p = params("Q\u{0301}");
             p.font_id = 7;
             p.font_bytes = &font_bytes;
             p.font_size_px = 16.0;
@@ -2429,8 +2441,8 @@ mod tests {
             let mark = out
                 .glyphs
                 .iter()
-                .find(|glyph| glyph.cluster == 1)
-                .expect("combining mark glyph");
+                .min_by(|a, b| a.y_offset.total_cmp(&b.y_offset))
+                .expect("glyphs");
             assert!(
                 mark.y_offset < 0.0,
                 "vertical={is_vertical} y_offset={}",

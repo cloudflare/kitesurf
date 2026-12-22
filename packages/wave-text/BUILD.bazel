@@ -37,6 +37,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "wave_text",
     crate_root = "src/lib.rs",
+    data = ["//packages/engine:fonts"],
     edition = "2021",
     exec_properties = RUST,
     deps = _DEPS,
