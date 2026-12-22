@@ -438,7 +438,30 @@ pub(super) fn cached_prologue_chunk(
 }
 
 /// Runs a generator parameter prologue to its marker yield or completion.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_prologue_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    closure: ObjectId,
+    chunk: ChunkId,
+    gen_id: Option<ObjectId>,
+    this: Value,
+    args: &[Value],
+    guarded: bool,
+) -> Result<(), JsError> {
+    if !guarded {
+        let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                crate::vm::call::ERR_MAX_STACK,
+            ));
+        };
+        let vm = &mut *guard.vm;
+        return run_prologue_frame_inner(vm, host, closure, chunk, gen_id, this, args);
+    }
+    run_prologue_frame_inner(vm, host, closure, chunk, gen_id, this, args)
+}
+fn run_prologue_frame_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     closure: ObjectId,

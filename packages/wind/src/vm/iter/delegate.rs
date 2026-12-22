@@ -216,6 +216,7 @@ fn inject_error(
         None,
         Some(error),
         false,
+        false,
     )
 }
 
@@ -238,6 +239,7 @@ fn resume_with_value(
         Some(value),
         None,
         true,
+        false,
     )
 }
 
@@ -265,6 +267,7 @@ fn finish_return(
         Some(value),
         None,
         true,
+        false,
     )
 }
 

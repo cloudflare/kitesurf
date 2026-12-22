@@ -11,14 +11,14 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_INVOKE,
-    FRAME_IS_STRICT, MAX_CALL_DEPTH,
+    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED,
+    FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH,
 };
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
 const ERR_NATIVE_MISSING: &str = "native function is missing";
-const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
+pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
@@ -392,10 +392,18 @@ fn push_js_frame(
         };
         let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
         let result = if generator {
-            super::iter::create_suspended_generator(vm, host, callee, this, &args, u16::from(argc))
+            super::iter::create_suspended_generator(
+                vm,
+                host,
+                callee,
+                this,
+                &args,
+                u16::from(argc),
+                false,
+            )
         } else {
             super::dispatch_cold::call_async_closure(
-                vm, host, callee, chunk, max_regs, strict, this, &args,
+                vm, host, callee, chunk, max_regs, strict, this, &args, false,
             )
         };
         let value = match result {
@@ -753,9 +761,9 @@ pub(super) fn push_invoke_frame(
         vm.regs[base + 1 + index] = arg;
     }
     let flags = if strict {
-        FRAME_IS_INVOKE | FRAME_IS_STRICT
+        FRAME_IS_INVOKE | FRAME_IS_STRICT | FRAME_IS_GUARDED
     } else {
-        FRAME_IS_INVOKE
+        FRAME_IS_INVOKE | FRAME_IS_GUARDED
     };
     pin_chunk(vm, chunk);
     vm.frames.push(CallFrame {
@@ -791,11 +799,11 @@ fn invoke_closure_frame(
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
-        return super::iter::create_suspended_generator(vm, host, callee, this, args, argc);
+        return super::iter::create_suspended_generator(vm, host, callee, this, args, argc, true);
     }
     if is_async {
         return super::dispatch_cold::call_async_closure(
-            vm, host, callee, chunk, max_regs, strict, this, args,
+            vm, host, callee, chunk, max_regs, strict, this, args, true,
         );
     }
     push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;
@@ -807,11 +815,12 @@ pub(crate) fn call_value_inner(
     callee: Value,
     this: Value,
     args: &[Value],
+    weight: u32,
 ) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
         return Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION));
     };
-    let Some(guard) = super::NativeCallGuard::enter(vm) else {
+    let Some(guard) = super::NativeCallGuard::enter_weighted(vm, weight) else {
         return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
     };
     let vm = &mut *guard.vm;

@@ -14,8 +14,8 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 use super::{
-    CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_STRICT, OpResult, RunStep, Vm, ops, property, property_cold,
+    CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
+    FRAME_IS_INVOKE, FRAME_IS_STRICT, OpResult, RunStep, Vm, ops, property, property_cold,
 };
 
 /// One live iterator record identified by an internal integer token.
@@ -471,7 +471,7 @@ fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure:
 fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false, awaiting: false, phase: DelegatePhase::None } }
 
 /// Creates a suspended-start generator object after evaluating its parameter prologue.
-pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16) -> Result<Value, JsError> {
+pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16, guarded: bool) -> Result<Value, JsError> {
     let header = vm.heap.header(closure);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
@@ -491,14 +491,14 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
             return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs);
         }
         if prologue_end >= code_len {
-            super::iter_gen::run_prologue_frame(vm, host, closure, chunk, None, this, args)?;
+            super::iter_gen::run_prologue_frame(vm, host, closure, chunk, None, this, args, guarded)?;
             return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::Completed, &regs);
         }
         let gen_value = create_generator(vm, closure, argc, empty_meta(prologue_end as u32), GeneratorState::SuspendedStart, &regs, None)?;
         let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
         vm.root_temp(gen_value);
         let prologue_chunk = super::iter_gen::cached_prologue_chunk(vm, host, chunk, prologue_end)?;
-        super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, Some(gen_id), this, args)?;
+        super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, Some(gen_id), this, args, guarded)?;
         if async_gen {
             let sync_proto = hidden_global(vm, GENERATOR_PROTO_GLOBAL).and_then(Value::as_object);
             patch_generator_proto(vm, gen_id, sync_proto);
@@ -809,7 +809,20 @@ fn delegate_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, meta: &GenMeta, op: Ge
     vm.exit_roots(base); outcome
 }
 
-fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun {
+fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, guarded: bool) -> GenRun {
+    if guarded { return run_generator_loop_inner(vm, host); }
+    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+        crate::vm::call::pop_frame_for_unwind(vm);
+        return GenRun::Error(JsError::new(
+            ErrorKind::RangeError,
+            crate::vm::call::ERR_MAX_STACK,
+        ));
+    };
+    let vm = &mut *guard.vm;
+    if let Some(frame) = vm.frames.last_mut() { frame.flags |= FRAME_IS_GUARDED; }
+    run_generator_loop_inner(vm, host)
+}
+fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun {
     loop {
         match vm.run_u32(host) {
             RunStep::TierUpYield => continue,
@@ -830,7 +843,7 @@ fn async_return_sentinel(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool) -> Result<Result<Value, Value>, JsError> {
+pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Result<Value, Value>, JsError> {
     let closure_id = saved_get(&saved, META_CLOSURE).as_object().ok_or_else(|| type_error("invalid generator closure"))?;
     let argc = saved_argc(&saved);
     let regs_slice = saved.get(GEN_META..).unwrap_or(&[]);
@@ -856,6 +869,7 @@ pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, g
     let mut cold = CallFrameCold::new(); cold.dynamic_env = Some(gen_id); vm.cold_frames.push(cold);
     let mut flags = FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_HAS_COLD;
     if strict { flags |= FRAME_IS_STRICT; }
+    if guarded { flags |= FRAME_IS_GUARDED; }
     vm.frames.push(CallFrame { chunk, closure: closure_id, pc: meta.pc, reg_base: base as u32, ret_dst: 0, argc, flags, cold_idx });
     vm.active_frames = vm.active_frames.saturating_add(1);
     if let Some(error) = inject {
@@ -871,7 +885,7 @@ pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, g
             return Ok(Err(Value::UNDEFINED));
         }
     }
-    match run_generator_loop(vm, host) {
+    match run_generator_loop(vm, host, guarded) {
         GenRun::Return(value) => {
             let state = vm.heap.generators.get_raw(payload).map(|d| d.state).unwrap_or(GeneratorState::Completed);
             if state == GeneratorState::SuspendedYield {
@@ -901,7 +915,7 @@ fn suspend_delegate(vm: &mut Vm, payload: u32, result: Value) -> Value {
     result
 }
 
-fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, op: GenOp, sent: Value) -> Result<Result<Value, Value>, JsError> {
+fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
     let gen_id = this.as_object().filter(|id| vm.heap.kind_of(*id) == ObjectKind::Generator).ok_or_else(|| type_error("Generator method called on incompatible receiver"))?;
     let payload = vm.heap.header(gen_id).payload as u32;
     let (state, saved) = match vm.heap.generators.get_raw(payload) {
@@ -954,7 +968,7 @@ fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, o
         if meta.reg & YIELD_RETURN_PATH == 0 { complete_generator(vm, payload); return gen_result(vm, value, true).map(Ok); }
         meta.pc += 1; deliver = Some(value);
     }
-    resume_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg)
+    resume_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg, guarded)
 }
 
 fn pack_result(vm: &mut Vm, outcome: Result<Result<Value, Value>, JsError>) -> Result<Value, JsError> {
@@ -968,8 +982,9 @@ fn pack_result(vm: &mut Vm, outcome: Result<Result<Value, Value>, JsError>) -> R
 fn generator_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value], op: GenOp) -> Result<Value, JsError> {
     let this = args.first().copied().unwrap_or(Value::UNDEFINED);
     let sent = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let guarded = vm.frames.last().is_some_and(|frame| frame.has_flag(FRAME_IS_GUARDED));
     let base = vm.enter_roots(); vm.root_temp(this); vm.root_temp(sent);
-    let outcome = generator_core_step(vm, host, this, op, sent);
+    let outcome = generator_core_step(vm, host, this, op, sent, guarded);
     let packed = pack_result(vm, outcome);
     vm.exit_roots(base); packed
 }

@@ -33,11 +33,14 @@ mod reflect_api;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
+mod stack_limit_tests;
+#[cfg(test)]
 mod tests;
 
 pub use frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
-    FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
+    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH,
+    PendingCompletion,
 };
 pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
@@ -106,6 +109,13 @@ pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
+/// Estimated Rust shadow stack plus V8 stack bytes before `RangeError`. Both are about 1 MiB in a
+/// Worker. Native frames are larger, and native threads have at least 2 MiB.
+pub(crate) const STACK_BUDGET: usize = if cfg!(target_arch = "wasm32") {
+    660 * 1024
+} else {
+    1536 * 1024
+};
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
     "RuntimeLimitError: reached the maximum number of iteration loops on this execution";
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
@@ -265,6 +275,8 @@ pub struct Vm {
     pub tier_up: TierUpState,
     pub active_frames: u32,
     pub(crate) native_depth: u32,
+    pub(crate) stack_base: usize,
+    pub(crate) stack_weight: u32,
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
@@ -321,6 +333,8 @@ impl Vm {
             tier_up: TierUpState::default(),
             active_frames: 0,
             native_depth: 0,
+            stack_base: 0,
+            stack_weight: 0,
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
@@ -758,6 +772,18 @@ impl Vm {
         args: &[Value],
         host: &mut dyn HostHooks<Vm>,
     ) -> Result<Value, JsError> {
+        self.call_value_weighted(callee, this, args, host, 1)
+    }
+
+    /// Calls a value from Rust with the stack weight of the entry it crosses.
+    pub(crate) fn call_value_weighted(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: &[Value],
+        host: &mut dyn HostHooks<Vm>,
+        weight: u32,
+    ) -> Result<Value, JsError> {
         self.clear_pending_thrown();
         let base = self.enter_roots();
         self.root_temp(callee);
@@ -765,7 +791,7 @@ impl Vm {
         for &arg in args {
             self.root_temp(arg);
         }
-        let outcome = call::call_value_inner(self, host, callee, this, args);
+        let outcome = call::call_value_inner(self, host, callee, this, args, weight);
         self.exit_roots(base);
         if outcome.is_ok() {
             self.clear_pending_thrown();
@@ -957,21 +983,43 @@ impl Vm {
 /// RAII guard counting one nested native or Rust-entry call on a VM.
 pub(crate) struct NativeCallGuard<'a> {
     pub(crate) vm: &'a mut Vm,
+    weight: u32,
 }
 
 impl<'a> NativeCallGuard<'a> {
     pub(crate) fn enter(vm: &'a mut Vm) -> Option<Self> {
+        Self::enter_weighted(vm, 1)
+    }
+
+    pub(crate) fn enter_weighted(vm: &'a mut Vm, weight: u32) -> Option<Self> {
         if vm.native_depth >= MAX_NATIVE_DEPTH {
             return None;
         }
+        let probe = 0u8;
+        let addr = core::hint::black_box(&probe as *const u8 as usize);
+        if vm.native_depth == 0 {
+            vm.stack_base = addr;
+        } else {
+            let estimate = vm.stack_base.abs_diff(addr)
+                + 512usize * (vm.stack_weight.saturating_add(weight) as usize);
+            if estimate > STACK_BUDGET {
+                return None;
+            }
+        }
         vm.native_depth = vm.native_depth.saturating_add(1);
-        Some(Self { vm })
+        vm.stack_weight = vm.stack_weight.saturating_add(weight);
+        Some(Self { vm, weight })
     }
 }
 
 impl Drop for NativeCallGuard<'_> {
     fn drop(&mut self) {
         self.vm.native_depth = self.vm.native_depth.saturating_sub(1);
+        self.vm.stack_weight = self.vm.stack_weight.saturating_sub(self.weight);
+        if self.vm.native_depth == 0 {
+            self.vm.stack_base = 0;
+            self.vm.stack_weight = 0;
+        }
     }
 }
 

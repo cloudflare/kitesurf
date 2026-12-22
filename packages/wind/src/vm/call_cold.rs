@@ -11,12 +11,12 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::call::{
-    body_of, caller_top, chunk_is_derived_ctor, closure_flags, fast_prototype,
+    ERR_MAX_STACK, body_of, caller_top, chunk_is_derived_ctor, closure_flags, fast_prototype,
     is_default_derived_ctor, is_host_callable, pin_chunk, pop_frame_cleanup, restore_regs,
 };
 use super::frame::{
-    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_INVOKE, FRAME_IS_STRICT,
-    MAX_CALL_DEPTH, PendingCompletion,
+    CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED,
+    FRAME_IS_INVOKE, FRAME_IS_STRICT, MAX_CALL_DEPTH, PendingCompletion,
 };
 use super::Vm;
 use super::property::{Entry, MISSING, find_private, own_private};
@@ -490,6 +490,10 @@ fn rooted_construct(
     new_target: Value,
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
+    let Some(guard) = super::NativeCallGuard::enter(vm) else {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    };
+    let vm = &mut *guard.vm;
     let base = vm.enter_roots();
     vm.root_temp(callee);
     vm.root_temp(new_target);
@@ -795,7 +799,7 @@ fn construct_closure(
             vm.regs[base + 1 + index] = arg;
         }
     }
-    let mut flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
+    let mut flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_GUARDED;
     if strict {
         flags |= FRAME_IS_STRICT;
     }

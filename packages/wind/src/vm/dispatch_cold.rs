@@ -935,10 +935,34 @@ pub(super) fn call_async_closure(
     strict: bool,
     this: Value,
     args: &[Value],
+    guarded: bool,
 ) -> Result<Value, JsError> {
     if let Some(res) = super::iter::call_async_fn(vm, host, callee, this, args) {
         return res;
     }
+    if !guarded {
+        let Some(guard) = super::NativeCallGuard::enter(vm) else {
+            return Err(JsError::new(
+                crate::error::ErrorKind::RangeError,
+                super::call::ERR_MAX_STACK,
+            ));
+        };
+        let vm = &mut *guard.vm;
+        return run_async_closure_body(vm, host, callee, chunk, max_regs, strict, this, args);
+    }
+    run_async_closure_body(vm, host, callee, chunk, max_regs, strict, this, args)
+}
+#[allow(clippy::too_many_arguments)]
+fn run_async_closure_body(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    chunk: ChunkId,
+    max_regs: usize,
+    strict: bool,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
     let frames_len = vm.frames.len();
     let handles_len = vm.handle_stack.len();
     super::call::push_invoke_frame(vm, callee, chunk, max_regs, strict, this, args)?;

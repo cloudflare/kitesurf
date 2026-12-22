@@ -22,6 +22,8 @@ pub const FRAME_IS_GENERATOR: u16 = 1 << 3;
 pub const FRAME_IS_ENTRY: u16 = 1 << 4;
 /// Frame flag: frame was invoked from Rust and returns directly to the caller.
 pub const FRAME_IS_INVOKE: u16 = 1 << 5;
+/// Frame flag: frame was entered under a native stack guard.
+pub const FRAME_IS_GUARDED: u16 = 1 << 6;
 
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
