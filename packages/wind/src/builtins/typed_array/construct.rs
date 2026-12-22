@@ -97,7 +97,10 @@ fn make_typed_array_with(
                 if !is_callable(vm, method) {
                     return Err(te("iterator is not callable"));
                 }
-                let values = collect_iterable_values(vm, host, source, method)?;
+                let values = match crate::builtins::collections::plain_array_values(vm, source) {
+                    Some(values) => values,
+                    None => collect_iterable_values(vm, host, source, method)?,
+                };
                 // The getter of the prototype can run a collection.
                 for &value in &values {
                     vm.root_temp(value);
