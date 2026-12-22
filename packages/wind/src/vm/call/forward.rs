@@ -24,42 +24,50 @@ use super::{CallSite, body_of, call_known, current_site, fail_call};
 
 type Args = SmallVec<[Value; 8]>;
 
-/// Returns the function that a call of `callee` ends up calling. `apply` can be given itself
-/// and its own arguments, so this stops early and leaves the rest to the native functions.
-pub(super) fn resolve(vm: &mut Vm, callee: ObjectId, site: CallSite) -> (ObjectId, CallSite) {
-    let mut call = (callee, site);
-    for _ in 0..8 {
-        match forwarded(vm, call.0, call.1) {
-            Some(next) => call = next,
-            None => break,
-        }
-    }
-    call
+fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
+    let register = site.window() + 2 + usize::from(index);
+    let value = vm.regs.get(register).filter(|_| index < site.argc);
+    value.copied().unwrap_or_default()
 }
 
-/// Undoes one step. `None` means that `callee` has to be called as it is.
-fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
-    let window = site.caller_base + usize::from(site.a);
+/// Undoes one step of a call that goes through another function. `None` means that `callee` has to
+/// be called as it is. `call` is by far the most frequent, so the others stay out of its way.
+#[inline(always)]
+pub(super) fn forwarded(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<(ObjectId, CallSite)> {
+    if Some(callee) != vm.intrinsics.function_call {
+        return forwarded_otherwise(vm, callee, site);
+    }
+    let this = argument(vm, site, 0);
+    let receiver = site.window() + 1;
+    let target = target_of(vm, *vm.regs.get(receiver)?)?;
+    vm.regs[receiver] = this;
+    let given = receiver + 1;
+    let argc = usize::from(site.argc);
+    // Most calls pass one argument, and a bulk copy in Wasm leaves the compiled code even for a
+    // single value.
+    match argc {
+        0 | 1 => {}
+        2 => vm.regs[given] = vm.regs[given + 1],
+        _ => vm.regs.copy_within(given + 1..given + argc, given),
+    }
+    Some(enter(vm, target, site, argc.saturating_sub(1)))
+}
+
+#[inline(never)]
+fn forwarded_otherwise(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<(ObjectId, CallSite)> {
+    let window = site.window();
     let given = window + 2;
     let argc = usize::from(site.argc);
-    let arg = |index| {
-        let value = vm.regs.get(given + index).copied().filter(|_| index < argc);
-        value.unwrap_or(Value::UNDEFINED)
-    };
-    let (this, list) = (arg(0), arg(1));
-    if Some(callee) == vm.intrinsics.function_call {
-        let target = target_of(vm, *vm.regs.get(window + 1)?)?;
-        vm.regs[window + 1] = this;
-        // Most calls pass one argument, and a bulk copy in Wasm leaves the compiled code even
-        // for a single value.
-        match argc {
-            0 | 1 => {}
-            2 => vm.regs[given] = vm.regs[given + 1],
-            _ => vm.regs.copy_within(given + 1..given + argc, given),
-        }
-        return Some(enter(vm, target, site, argc.saturating_sub(1)));
-    }
     if Some(callee) == vm.intrinsics.function_apply {
+        let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
         let target = target_of(vm, *vm.regs.get(window + 1)?)?;
         let items: Args = if list.is_nullish() {
             Args::new()
@@ -295,6 +303,11 @@ mod tests {
                 "5,1,2,2",
             ),
             ("strict.call.call(strict, 5, 1)", "5,1,,1"),
+            ("strict.call.call.call(strict.call, strict, 5, 1)", "5,1,,1"),
+            (
+                "strict.call.call(...Array(12).fill(strict.call), strict, 5, 1)",
+                "5,1,,1",
+            ),
             ("strict.call.apply(strict, [5, 1, 2])", "5,1,2,2"),
             ("strict.apply.call(strict, 5, [1, 2])", "5,1,2,2"),
             ("Function.prototype.call.bind(strict)(5, 1)", "5,1,,1"),
