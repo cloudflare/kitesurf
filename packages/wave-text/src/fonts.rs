@@ -4,6 +4,9 @@
 
 //! Thin, wasm32-first font registry backed by `skrifa` and `wuff`.
 
+mod face_memo;
+
+use std::cmp::Ordering;
 use std::fmt;
 use std::mem::size_of;
 use std::num::NonZeroU32;
@@ -18,6 +21,8 @@ use skrifa::metrics::{GlyphMetrics, Metrics};
 use skrifa::raw::{ReadError, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+
+use self::face_memo::{FaceQuery, SharedMemo};
 
 const _: () = assert!(size_of::<FontId>() == 4);
 const _: () = assert!(size_of::<Option<FontId>>() == 4);
@@ -204,25 +209,18 @@ pub struct RegisteredFont {
 }
 
 impl RegisteredFont {
-    fn covers_char(&self, ch: Option<char>) -> bool {
-        let Some(ch) = ch else { return true };
-        if !self.active {
-            return false;
-        }
+    /// Whether the `unicode-range` of the face lets it show `ch`.
+    fn accepts(&self, ch: char) -> bool {
         let code = ch as u32;
-        if !self.unicode_ranges.is_empty()
-            && !self
+        self.unicode_ranges.is_empty()
+            || self
                 .unicode_ranges
                 .iter()
                 .any(|&(start, end)| start <= code && code <= end)
-        {
-            return false;
-        }
-        if code < 128 {
-            return self.ascii_mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0;
-        }
-        FontRef::from_index(self.blob.data(), self.face_index)
-            .is_ok_and(|font| font.charmap().map(ch).is_some())
+    }
+
+    fn covers_ascii(&self, code: u32) -> bool {
+        self.ascii_mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0
     }
 }
 
@@ -275,6 +273,7 @@ pub struct FontRegistry {
     language_fallbacks: Vec<(String, String, Vec<String>)>,
     total_font_bytes: usize,
     generation: u32,
+    memo: SharedMemo,
 }
 
 impl FontRegistry {
@@ -997,7 +996,7 @@ impl FontRegistry {
             .iter()
             .enumerate()
             .find(|(_, face)| face.active)?;
-        if !face.covers_char(ch) {
+        if !self.covers(index, ch) {
             return None;
         }
         let id = FontId::from_index(index as u32)?;
@@ -1216,28 +1215,44 @@ impl FontRegistry {
         stretch: f32,
         ch: Option<char>,
     ) -> Option<FontId> {
+        let query = FaceQuery {
+            weight,
+            style,
+            stretch,
+        };
+        let mut memo = self.memo.lock();
+        let memo = memo.at_generation(self.generation);
+        let find = || self.best_faces(family, query);
+        let face = memo.best_face(&self.fonts, family, query, ch, find)?;
+        FontId::from_index(face)
+    }
+
+    /// The faces of a family that match a style equally well, the last registered one first.
+    fn best_faces(&self, family: &str, query: FaceQuery) -> Box<[u32]> {
         let family = self.resolve_family_alias(family).unwrap_or(family);
         let mut winning: Option<(f32, f32, f32)> = None;
-        for font in &self.fonts {
-            if !font.active || !font.family_lower.eq_ignore_ascii_case(family) {
-                continue;
-            }
-            let score = face_match_scores(font, weight, style, stretch);
-            if winning.is_none_or(|current| score_order(score, current).is_le()) {
-                winning = Some(score);
-            }
-        }
-        let winning = winning?;
+        let mut faces = Vec::new();
         for (index, font) in self.fonts.iter().enumerate().rev() {
             if !font.active || !font.family_lower.eq_ignore_ascii_case(family) {
                 continue;
             }
-            let score = face_match_scores(font, weight, style, stretch);
-            if score_order(score, winning).is_eq() && font.covers_char(ch) {
-                return FontId::from_index(index as u32);
+            let score = face_match_scores(font, query.weight, query.style, query.stretch);
+            let order = winning.map_or(Ordering::Less, |best| score_order(score, best));
+            if order.is_lt() {
+                faces.clear();
+                winning = Some(score);
+            }
+            if order.is_le() {
+                faces.push(index as u32);
             }
         }
-        None
+        faces.into_boxed_slice()
+    }
+
+    fn covers(&self, index: usize, ch: Option<char>) -> bool {
+        let mut memo = self.memo.lock();
+        let memo = memo.at_generation(self.generation);
+        memo.covers(&self.fonts, index as u32, ch)
     }
 
     fn best_across_registered(
@@ -1249,7 +1264,7 @@ impl FontRegistry {
     ) -> Option<FontId> {
         let mut best: Option<(usize, (f32, f32, f32))> = None;
         for (index, font) in self.fonts.iter().enumerate() {
-            if !font.active || !font.covers_char(ch) {
+            if !font.active || !self.covers(index, ch) {
                 continue;
             }
             let score = face_match_scores(font, weight, style, stretch);
@@ -1359,7 +1374,7 @@ fn synthetic_oblique_for(font: &RegisteredFont, requested: FontStyle) -> bool {
     }
 }
 
-fn score_order(a: (f32, f32, f32), b: (f32, f32, f32)) -> std::cmp::Ordering {
+fn score_order(a: (f32, f32, f32), b: (f32, f32, f32)) -> Ordering {
     a.0.total_cmp(&b.0)
         .then_with(|| a.1.total_cmp(&b.1))
         .then_with(|| a.2.total_cmp(&b.2))
@@ -2350,8 +2365,8 @@ mod tests {
             &registry.fonts[0].unicode_ranges,
             &registry.fonts[1].unicode_ranges
         ));
-        assert!(registry.fonts[0].covers_char(Some('A')));
-        assert!(!registry.fonts[0].covers_char(Some('a')));
+        assert!(registry.covers(0, Some('A')));
+        assert!(!registry.covers(0, Some('a')));
     }
 
     #[test]

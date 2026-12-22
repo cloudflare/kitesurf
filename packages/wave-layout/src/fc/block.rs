@@ -1013,6 +1013,12 @@ mod inner {
             space.border_override = None;
             space.fragmentainer_block_size = None;
             space.annotation_space = 0.0;
+            // Columns are cut from one long strip, and vertical text runs sideways, so the block
+            // position says nothing about how far down it shows. Keep all of it if the box is near.
+            let is_moved = self.span_inline.is_some() || self.mode.is_vertical();
+            if is_moved && self.space.abs_block_y <= self.space.keep_inline_band.1 {
+                space.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
+            }
             space.span_inline = self.span_inline;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {

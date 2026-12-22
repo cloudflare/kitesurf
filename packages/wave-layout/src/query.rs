@@ -278,6 +278,19 @@ fn is_sticky(fragment: &crate::fragment::Fragment) -> bool {
     matches!(fragment.payload(), FragmentPayload::Sticky(_))
 }
 
+/// Offset of a sticky fragment itself, without the sticky boxes around it.
+pub(crate) fn own_sticky_shift(
+    tree: &FragmentTree,
+    id: FragmentId,
+    fragment: &crate::fragment::Fragment,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    if !is_sticky(fragment) {
+        return PhysicalPoint::default();
+    }
+    next_sticky_shift(tree, id, scroll, &mut None)
+}
+
 /// Offset of the next sticky box on a walk to the root. The innermost one resolves the whole
 /// chain, and the walk then meets the others in the order the chain pops them.
 fn next_sticky_shift(
