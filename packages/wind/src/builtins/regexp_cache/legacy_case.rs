@@ -18,8 +18,13 @@ fn hex(digits: &[u32], length: usize) -> Option<(u32, usize)> {
     Some((value, length + 2))
 }
 
-/// Reads one member of a class: its character, if it is not a set such as `\w`, and its length.
-/// `None` stands for everything outside ASCII and for escapes that nobody writes in a class.
+/// The two characters outside ASCII that regress takes for a `s` and a `k`. Without `u` they have
+/// no other case, so they are members that stand for themselves.
+const LONG_S: u32 = 0x17F;
+const KELVIN: u32 = 0x212A;
+
+/// Reads one member of a class: its character, if it has another case, and its length. `None`
+/// stands for the rest outside ASCII and for escapes that nobody writes in a class.
 fn member(class: &[u32]) -> Option<(Option<u32>, usize)> {
     let first = *class.first()?;
     let (value, length) = if first != u32::from(b'\\') {
@@ -39,6 +44,9 @@ fn member(class: &[u32]) -> Option<(Option<u32>, usize)> {
             _ => return None,
         }
     };
+    if matches!(value, LONG_S | KELVIN) {
+        return Some((None, length));
+    }
     (value < 0x80).then_some((Some(value), length))
 }
 
@@ -81,9 +89,22 @@ fn class_length(class: &[u32]) -> Option<usize> {
     Some(index)
 }
 
+/// Whether a group such as `(?-i:` switches flags. A class inside of it can need both cases of its
+/// letters or not, and telling which would take a parser.
+fn has_modifiers(pattern: &[u32]) -> bool {
+    pattern.windows(3).any(|part| {
+        is(part.first(), b'(')
+            && is(part.get(1), b'?')
+            && b"ims-".iter().any(|&flag| is(part.get(2), flag))
+    })
+}
+
 /// Turns the flag off for ASCII classes and writes both cases of their letters instead. Nothing
 /// outside ASCII equals an ASCII letter here, so such a class then has all of its members.
 pub(super) fn spell_out_classes(mut pattern: &[u32]) -> Vec<u32> {
+    if has_modifiers(pattern) {
+        return pattern.to_vec();
+    }
     let mut out = Vec::with_capacity(pattern.len());
     let caseless = |out: &mut Vec<u32>, class: [&[u32]; 3]| {
         out.extend("(?-i:".bytes().map(u32::from));
