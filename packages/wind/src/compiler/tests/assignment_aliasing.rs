@@ -39,7 +39,7 @@ fn count_op(body: &ChunkBody, op: Opcode) -> usize {
     let mut pc = 0usize;
     while pc < body.code.len() {
         let word = body.code[pc];
-        if decode_op(word) == op {
+        if crate::compiler::pairs::single_op(word) == op {
             count += 1;
         }
         pc += instruction_words(word);

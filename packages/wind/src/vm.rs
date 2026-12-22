@@ -18,6 +18,7 @@ mod dispatch_cold;
 pub(crate) mod eval_scope;
 mod exception;
 mod fast_ops;
+mod pairs;
 mod frame;
 mod global_cache;
 mod host_class;

@@ -78,11 +78,15 @@ pub enum Opcode {
     CmpJmp = 57,
     CmpImmJmp = 58,
     CmpPrimJmp = 59,
+    /// These do what the name says and then the same for the next instruction, which is always
+    /// of that kind. It keeps its own place in the code, so jumps to it still work.
+    MovPair = 60,
+    GetPropPair = 61,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 60;
+    pub const COUNT: usize = 62;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -147,6 +151,8 @@ impl Opcode {
             57 => Self::CmpJmp,
             58 => Self::CmpImmJmp,
             59 => Self::CmpPrimJmp,
+            60 => Self::MovPair,
+            61 => Self::GetPropPair,
             _ => Self::Invalid,
         }
     }

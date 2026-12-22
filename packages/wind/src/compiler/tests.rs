@@ -23,6 +23,7 @@ mod limits;
 mod loop_lexical;
 mod new_class_expr;
 mod new_target;
+mod pairs;
 mod private_names;
 mod register_reuse;
 mod super_home;

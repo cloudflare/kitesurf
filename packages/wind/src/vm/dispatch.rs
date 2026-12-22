@@ -21,6 +21,7 @@ use super::dispatch_cold::{
 use super::compare_jumps::{compare_slow, compare_values, is_prim};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop};
+use super::pairs::{get_prop_pair, move_pair};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 impl Pin {
@@ -268,6 +269,9 @@ impl Vm {
                     let source = usize::from(decode_bx(word));
                     let value = pin.reg(reg_base + source);
                     pin.set_reg(reg_base + usize::from(a), value);
+                }
+                Opcode::MovPair => {
+                    move_pair(&pin, word, reg_base, &mut pc);
                 }
                 Opcode::LoadConst => {
                     let a = decode_a(word);
@@ -544,6 +548,20 @@ impl Vm {
                             continue;
                         }
                     } else if let Some(value) = fast_get_other(self, pin.raw(), cache, obj) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                        continue;
+                    }
+                    let result =
+                        super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::GetPropPair => {
+                    if get_prop_pair(&pin, word, reg_base, &mut pc) {
+                        continue;
+                    }
+                    let (a, c) = (decode_a(word), decode_c(word));
+                    let obj = pin.reg(reg_base + usize::from(decode_b(word)));
+                    if let Some(value) = fast_get_other(self, pin.raw(), pin.ic_at(c), obj) {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
