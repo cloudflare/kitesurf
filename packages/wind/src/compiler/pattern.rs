@@ -816,6 +816,7 @@ impl<'a> Compiler<'a> {
                         _ => crate::compiler::expr::ImmutableAssign::Mutable,
                     },
                 );
+                self.emit_global_lexical_tdz_check(atom, span)?;
                 if immutable == crate::compiler::expr::ImmutableAssign::Const
                     || (immutable == crate::compiler::expr::ImmutableAssign::FunctionName
                         && self.ctx().strict)
@@ -826,7 +827,6 @@ impl<'a> Compiler<'a> {
                     return Ok(());
                 }
                 let atom_idx = self.chunk_atom_idx(atom)?;
-                self.emit_global_lexical_tdz_check(atom, span)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, atom_idx as u32, span);
             }
             Resolved::Dynamic { .. } => {

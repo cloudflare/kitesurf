@@ -38,11 +38,6 @@ pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
     vm.global_index.contains_key(&lexical_marker(atom))
 }
 
-pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
-    let marker = vm.global_binding(lexical_marker(atom));
-    marker.is_some_and(|marker| marker.value.as_bool() == Some(true))
-}
-
 fn global_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("<global>").to_owned()
 }
@@ -108,7 +103,18 @@ pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
         format!("Identifier '{name}' has already been declared"),
     )
 }
+/// Whether `atom` is a global `const` that has its value. The write that gives it one looks like
+/// any other, so only the ones after it can be told to be wrong.
+pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
+    let marker = vm.global_binding(lexical_marker(atom));
+    marker.is_some_and(|marker| marker.value == Value::TRUE)
+        && vm
+            .global_binding(atom)
+            .is_some_and(|binding| binding.defined)
+}
+
 /// Creates a global lexical binding. `global_declarations::check` has found no conflict.
+/// The marker of a `const` is true, for scripts that were compiled without seeing it.
 pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
     if vm.global_binding(marker).is_none() {
