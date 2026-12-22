@@ -16,6 +16,9 @@ use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
 mod refscan;
+pub(crate) mod small_collections;
+
+pub(crate) use small_collections::UpvalueCache;
 
 pub(crate) use refscan::{analyze_lexicals, analyze_params, analyze_switch_lexicals};
 
@@ -586,7 +589,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         reg: u16,
     ) -> Result<u16, JsError> {
         if let Some(ctx) = self.funcs.get(func_idx)
-            && let Some(&(_, idx)) = ctx.upvalue_cache.iter().find(|(id, _)| *id == binding_id)
+            && let Some(idx) = ctx.upvalue_cache.get(binding_id)
         {
             return Ok(idx);
         }
@@ -624,7 +627,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         }
         let idx = ctx.upvalues.len() as u16;
         ctx.upvalues.push(desc);
-        ctx.upvalue_cache.push((binding_id, idx));
+        ctx.upvalue_cache.insert(binding_id, idx);
         Ok(idx)
     }
 
@@ -832,171 +835,4 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use core::num::NonZeroU32;
-
-    use crate::DefaultHost;
-    use crate::compiler::{compile_script, verify_chunk};
-    use crate::error::{ErrorKind, JsError};
-    use crate::parser::parse_script;
-    use crate::realm::Realm;
-    use crate::value::{ChunkId, Value};
-
-    fn eval_ast(source: &str) -> Result<Value, JsError> {
-        let mut realm = Realm::new().expect("realm");
-        let vm = &mut realm.vm;
-        let program = parse_script(source, &mut vm.atoms, false)?;
-        let id = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
-        for index in 1..=vm.chunks.len() {
-            let raw = NonZeroU32::new(index as u32).expect("nonzero chunk id");
-            let body = vm
-                .chunks
-                .get(ChunkId::new(raw))
-                .and_then(|chunk| chunk.as_resident())
-                .expect("resident chunk");
-            verify_chunk(body).expect("emitted chunk verifies");
-        }
-        let this = vm
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object);
-        let mut host = DefaultHost;
-        vm.execute_chunk(id, this, &[], &mut host)
-    }
-
-    fn is_undefined(source: &str) -> bool {
-        matches!(eval_ast(source), Ok(value) if value.is_undefined())
-    }
-
-    fn is_true(source: &str) -> bool {
-        matches!(eval_ast(source), Ok(value) if value.as_bool() == Some(true))
-    }
-
-    fn throws_reference_error(source: &str) -> bool {
-        matches!(eval_ast(source), Err(error) if error.kind == ErrorKind::ReferenceError)
-    }
-
-    fn with_wide_locals(body: &str) -> String {
-        let locals: String = (0..300)
-            .map(|index| format!("let v{index} = {index};"))
-            .collect();
-        format!("(() => {{ {locals} {body} }})()")
-    }
-
-    #[test]
-    fn uninitialized_let_initializes_to_undefined_at_declaration() {
-        assert!(is_undefined("let x; x"));
-        assert!(is_undefined("function f() { let x; return x; } f()"));
-        assert!(is_undefined("function f() { { let x; return x; } } f()"));
-        assert!(is_undefined(
-            "function f() { { if (false) x; let x; return x; } } f()"
-        ));
-        assert!(is_undefined(
-            "function f() { const g = () => x; let x; return g(); } f()"
-        ));
-        assert!(is_undefined("let g = () => x; let x; g()"));
-        assert!(is_true(
-            "function f() { let x, y; return x === undefined && y === undefined; } f()"
-        ));
-        assert!(is_true(
-            "function f() { var out = []; \
-             for (var i = 0; i < 2; i++) { let x; out.push(x === undefined); if (i === 0) x = 5; } \
-             return out[0] && out[1]; } f()"
-        ));
-    }
-
-    #[test]
-    fn uninitialized_let_keeps_tdz_before_declaration() {
-        assert!(throws_reference_error("x; let x;"));
-        assert!(throws_reference_error("{ x; let x; }"));
-        assert!(throws_reference_error(
-            "function f() { return x; } f(); let x;"
-        ));
-        assert!(throws_reference_error("function f() { x; let x; } f()"));
-        assert!(throws_reference_error("function f() { { x; let x; } } f()"));
-        assert!(throws_reference_error("function f() { let x = x; } f()"));
-        assert!(throws_reference_error(
-            "function f() { const g = () => x; g(); let x; } f()"
-        ));
-    }
-
-    #[test]
-    fn annex_b_block_functions_hoist_and_update_outer_var() {
-        assert!(is_true(
-            "var init, after; (function() { init = f; { function f() { return 1; } } \
-             after = typeof f; }()); init === undefined && after === 'function'"
-        ));
-        assert!(is_true(
-            "var seen; (function() { { function f() { return 1; } } \
-             if (true) function f() { return 2; } seen = f(); }()); seen === 2"
-        ));
-        assert!(is_true(
-            "(function() { if (true) function f() { return 3; } return f(); }()) === 3"
-        ));
-        assert!(is_true(
-            "(function() { if (false) function f() {} return typeof f; }()) === 'undefined'"
-        ));
-    }
-
-    #[test]
-    fn annex_b_block_functions_respect_strict_early_errors_and_params() {
-        assert!(throws_reference_error(
-            "\"use strict\"; { function f() {} } f;"
-        ));
-        assert!(is_true(
-            "(function() { let f = 1; { function f() {} } return f === 1; }())"
-        ));
-        assert!(is_true(
-            "(function() { { function f() { return 1; } { function f() { return 2; } } \
-             return f() === 1; } }())"
-        ));
-        assert!(is_true(
-            "(function(f) { { function f() {} } return f === 7; }(7))"
-        ));
-        assert!(is_true(
-            "(function() { try { throw 1; } catch ({ f }) { \
-             if (true) function f() {} } return typeof f === 'undefined'; }())"
-        ));
-        assert!(is_true(
-            "(function() { try { throw 1; } catch (f) { \
-             if (true) function f() {} } return typeof f === 'function'; }())"
-        ));
-        assert!(is_true(
-            "(function() { let f = 5; if (true) function f() {} return f === 5; }())"
-        ));
-        assert!(is_true(
-            "(function() { var after; if (true) function f() { return 1; } \
-             after = f(); var f = 2; return after === 1; }())"
-        ));
-    }
-
-    #[test]
-    fn wide_scope_close_leaves_outer_captured_wide_locals_open() {
-        assert!(is_true(&with_wide_locals(
-            "let x = 0, get = null, keep, n = 0; \
-             while (n < 2) { { let y = n; keep = () => y; } \
-             if (get === null) get = () => x; n = n + 1; x = n * 10; } \
-             return get() === 20 && keep() === 1;"
-        )));
-    }
-
-    #[test]
-    fn wide_loop_bindings_stay_per_iteration_beside_captured_wide_locals() {
-        assert!(is_true(&with_wide_locals(
-            "const g = () => v299, fs = []; \
-             for (let i = 0; i < 2; i = i + 1) fs.push(() => i); \
-             for (const k of ['a', 'b']) fs.push(() => k); \
-             return fs.map((f) => f()).join() + g() === '0,1,a,b299';"
-        )));
-    }
-
-    #[test]
-    fn wide_named_function_expressions_reuse_their_name_temps() {
-        let pushes: String = (0..64)
-            .map(|index| format!("out.push(function f{index}() {{ return f{index}; }});"))
-            .collect();
-        assert!(is_true(&with_wide_locals(&format!(
-            "const g = () => v299, out = []; {pushes} \
-             return out.length === 64 && out.every((f) => f() === f) && g() === 299;"
-        ))));
-    }
-}
+mod tests;

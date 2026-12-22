@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
-use crate::compiler::scope::{Binding, BindingKind, ScopeFrame};
+use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -70,7 +70,7 @@ pub(crate) struct FuncCtx {
     pub atom_map: FxHashMap<Atom, u16>,
     pub ics: Vec<InlineCache>,
     pub upvalues: Vec<UpvalueDesc>,
-    pub upvalue_cache: Vec<(u32, u16)>,
+    pub upvalue_cache: UpvalueCache,
     pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
@@ -120,7 +120,7 @@ impl FuncCtx {
             atom_map: FxHashMap::default(),
             ics: Vec::new(),
             upvalues: Vec::new(),
-            upvalue_cache: Vec::new(),
+            upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),

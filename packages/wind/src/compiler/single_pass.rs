@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::FuncCtx;
-use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame};
+use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame, UpvalueCache};
 use crate::error::{JsError, Span};
 use crate::heap::Heap;
 use crate::value::ChunkId;
@@ -296,7 +296,7 @@ impl<'a> SinglePass<'a> {
             atom_map: FxHashMap::default(),
             ics: Vec::new(),
             upvalues: Vec::new(),
-            upvalue_cache: Vec::new(),
+            upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
@@ -487,7 +487,7 @@ impl<'a> SinglePass<'a> {
         reg: u8,
     ) -> R<u16> {
         if let Some(ctx) = self.funcs.get(func_idx)
-            && let Some(&(_, idx)) = ctx.upvalue_cache.iter().find(|(id, _)| *id == binding_id)
+            && let Some(idx) = ctx.upvalue_cache.get(binding_id)
         {
             return Ok(idx);
         }
@@ -515,7 +515,7 @@ impl<'a> SinglePass<'a> {
         }
         let idx = ctx.upvalues.len() as u16;
         ctx.upvalues.push(desc);
-        ctx.upvalue_cache.push((binding_id, idx));
+        ctx.upvalue_cache.insert(binding_id, idx);
         Ok(idx)
     }
 

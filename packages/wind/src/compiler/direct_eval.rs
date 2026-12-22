@@ -65,7 +65,7 @@ fn push_eval_binding(
     };
     frame.push_binding(entry);
     if binding.upvalue {
-        c.funcs[0].upvalue_cache.push((id, binding.slot));
+        c.funcs[0].upvalue_cache.entry_or_insert(id, binding.slot);
     }
     Ok(())
 }
