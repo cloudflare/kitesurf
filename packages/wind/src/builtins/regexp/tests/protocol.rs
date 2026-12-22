@@ -223,6 +223,48 @@ fn more_live_patterns_than_the_cache_holds_stay_correct() {
 }
 
 #[test]
+fn legacy_statics_keep_the_subject_apart_from_input() {
+    check(
+        "/(b)(c)?/.exec('abd');RegExp.input='other';\
+         [RegExp.input,RegExp.lastMatch,RegExp.leftContext,RegExp.rightContext,RegExp.$1,RegExp.$2].join('|')",
+        "other|b|a|d|b|",
+    );
+    check(
+        "var seen=[];'a1b2'.replace(/([a-z])(\\d)/g,function(){seen.push(RegExp.$1+RegExp.$2)});seen.join()",
+        "b2,b2",
+    );
+}
+
+#[test]
+fn legacy_statics_survive_without_the_constructor() {
+    let mut realm = Realm::new().expect("realm");
+    eval(
+        &mut realm,
+        "/(b)/.exec('abc');delete RegExp.prototype.constructor;delete globalThis.RegExp",
+    );
+    realm.vm.collect_garbage(&mut crate::DefaultHost);
+    let length = eval(
+        &mut realm,
+        "var kept=[];for(var i=0;i<50;i++)kept.push(['x',i]);/(b)/.exec('abc').length",
+    );
+    assert_eq!(length.as_i32(), Some(2));
+    let intact = eval(
+        &mut realm,
+        "kept.every(function(k,i){return k[0]==='x'&&k[1]===i&&k.length===2})",
+    );
+    assert_eq!(intact.to_bits(), crate::value::Value::TRUE.to_bits());
+}
+
+#[test]
+fn legacy_state_is_hidden_from_scripts() {
+    check(
+        "var keys=Reflect.ownKeys(RegExp.prototype).concat(Reflect.ownKeys(RegExp)).map(String);\
+         [keys.length>20,keys.some(function(k){return /legacy/.test(k)})].join()",
+        "true,false",
+    );
+}
+
+#[test]
 fn a_loop_over_one_long_subject_sees_every_match() {
     check(
         "var s=new Array(200).join('k\u{e9}y=1; ');var r=/(\\w)=(\\d)/g,m,n=0,last=0;\
