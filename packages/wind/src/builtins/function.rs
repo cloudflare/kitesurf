@@ -682,7 +682,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(function_id) = function_value.as_object() else {
             return Ok(());
         };
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             function_id,
@@ -690,8 +690,8 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             proto_value,
             PropertyFlags::NONE,
         );
-        let length_atom = vm.atoms.intern("length");
-        let name_atom = vm.atoms.intern("name");
+        let length_atom = crate::atom::Atom::LENGTH;
+        let name_atom = crate::atom::Atom::NAME;
         let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, name_atom);
         let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, length_atom);
         let _ = define_data(vm, function_id, length_atom, Value::from_i32(1), META_FLAGS);
@@ -707,7 +707,7 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         );
         let empty = sval(vm, "");
         let _ = define_data(vm, function_proto, name_atom, empty, META_FLAGS);
-        let ctor_atom = vm.atoms.intern("constructor");
+        let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = define_data(vm, function_proto, ctor_atom, function_value, METHOD_FLAGS);
         add_method(vm, proto_value, "call", function_call, 1);
         add_method(vm, proto_value, "apply", function_apply, 2);
@@ -729,14 +729,14 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let thrower = if let Some(binding) = vm.global_binding(thrower_key) {
             binding.value
         } else {
-            let callee_atom = vm.atoms.intern("callee");
+            let callee_atom = crate::atom::Atom::CALLEE;
             let value = vm.register_native(callee_atom, throw_restricted_property);
             if let Some(thrower_id) = value.as_object() {
                 let mut header = vm.heap.header(thrower_id);
                 header.flags = (header.flags & !FLAG_CTOR) | FLAG_NON_CONSTRUCTIBLE;
                 vm.heap.set_header(thrower_id, &header);
-                let name_atom = vm.atoms.intern("name");
-                let length_atom = vm.atoms.intern("length");
+                let name_atom = crate::atom::Atom::NAME;
+                let length_atom = crate::atom::Atom::LENGTH;
                 let empty_name = sval(vm, "");
                 vm.root_temp(empty_name);
                 let _ = define_data(

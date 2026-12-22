@@ -46,7 +46,7 @@ fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     finish_instance(vm, receiver, BRAND_LIST_FORMAT, &state)
 }
 fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
-    let return_atom = vm.atoms.intern("return");
+    let return_atom = crate::atom::Atom::RETURN;
     if let Ok(method) = crate::vm::get_property(vm, host, iterator, return_atom)
         && crate::vm::is_callable(vm, method)
     {
@@ -79,9 +79,9 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
         if iterator.as_object().is_none() {
             return Err(err(ErrorKind::TypeError, "iterator is not an object"));
         }
-        let next_atom = vm.atoms.intern("next");
-        let done_atom = vm.atoms.intern("done");
-        let value_atom = vm.atoms.intern("value");
+        let next_atom = crate::atom::Atom::NEXT;
+        let done_atom = crate::atom::Atom::DONE;
+        let value_atom = crate::atom::Atom::VALUE;
         loop {
             let next = crate::vm::get_property(vm, host, iterator, next_atom)?;
             if !crate::vm::is_callable(vm, next) {
