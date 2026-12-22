@@ -5,11 +5,16 @@
 //! Instructions with their own number behind `Ext` that short loops run all the time. They stay
 //! in the running function, so the interpreter loop can go on without looking anything up.
 
-use super::{Vm, ops, upvalue};
+use super::{Vm, iter, ops, upvalue};
 use crate::compiler::bytecode::{ExtOp, decode_a, decode_bx};
 use crate::value::Value;
 
-const IN_LOOP: u64 = set_of(&[ExtOp::TypeOf, ExtOp::NewClosure, ExtOp::CloseUpvals]);
+const IN_LOOP: u64 = set_of(&[
+    ExtOp::TypeOf,
+    ExtOp::NewClosure,
+    ExtOp::CloseUpvals,
+    ExtOp::NewArray,
+]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
     let (mut set, mut index) = (0, 0);
@@ -32,12 +37,17 @@ pub(super) fn runs_in_loop(op: u8) -> bool {
 #[inline(never)]
 pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let op = decode_a(word);
-    if op != ExtOp::TypeOf as u8 {
+    if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
         return upvalue::run_in_loop(vm, word, payload);
     }
     let base = vm.top_reg_base();
-    let source = vm.regs.get(base + usize::from(payload as u8)).copied();
-    let result = ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED));
+    let (first, count) = (payload as u8, (payload >> 8) as u8);
+    let result = if op == ExtOp::NewArray as u8 {
+        iter::array_from_window(vm, base, first, count)
+    } else {
+        let source = vm.regs.get(base + usize::from(first)).copied();
+        ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED))
+    };
     if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
         *slot = result;
     }

@@ -623,7 +623,21 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
         let data = values.iter().map(|value| number_to_f64(*value)).collect();
         return ElementsKind::PackedF64(data);
     }
-    ElementsKind::PackedValues(values.to_vec())
+    ElementsKind::PackedValues(copy_values(values))
+}
+
+/// Most literals are short, and a bulk copy in Wasm leaves the compiled code even for a single
+/// value. Appending one after the other stays inside.
+fn copy_values(values: &[Value]) -> Vec<Value> {
+    const FEW: usize = 8;
+    if values.len() > FEW {
+        return values.to_vec();
+    }
+    let mut copy = Vec::with_capacity(values.len());
+    for &value in values {
+        copy.push(value);
+    }
+    copy
 }
 
 #[cfg(test)]
