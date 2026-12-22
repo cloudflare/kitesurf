@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 19:32:33 +0000
+Subject: [PATCH] Walk to the next sibling with one look at the parent
+
+Node::forward and Node::backward looked up the parent and its child list twice and converted each slot through a versioned NodeId and back. Selector matching and the style pass call them for every node, so this was hot.
+
+Fetch the parent and child slots once, find this node's index in the sibling list, and read the target slot directly. Keep the existing behavior when the node is not in its parent's child list (a shadow root on its host): the index falls back to 0, and a single-child list returns that child for n = 0 only. Add first_child_node and last_child_node for the style DOM to use in place of children().first()/last(), with one helper that debug-asserts the child slot is live.
+---
+ src/node/node.rs | 156 +++++++++++++++++++++++++++++++++++++++++++----
+ src/stylo/dom.rs |   4 +-
+ 2 files changed, 145 insertions(+), 15 deletions(-)
+
+diff --git a/src/node/node.rs b/src/node/node.rs
+index 629e27a..52db747 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -601,6 +601,84 @@ mod compact_node_tests {
+         assert_eq!(doc.nodes[element].parent_id(), Some(root));
+     }
+
++    #[test]
++    fn sibling_and_child_walks_match_children() {
++        let mut doc = crate::BaseDocument::new(Default::default());
++        let mut m = doc.mutate();
++        let container = m.create_element(crate::qual_name!("div"), vec![]);
++        let parent_empty = m.create_element(crate::qual_name!("div"), vec![]);
++        let parent_one = m.create_element(crate::qual_name!("div"), vec![]);
++        let parent_five = m.create_element(crate::qual_name!("div"), vec![]);
++        let only = m.create_element(crate::qual_name!("span"), vec![]);
++        let five: Vec<_> = (0..5)
++            .map(|_| m.create_element(crate::qual_name!("span"), vec![]))
++            .collect();
++        let host = m.create_element(crate::qual_name!("div"), vec![]);
++        let host_children = [
++            m.create_element(crate::qual_name!("span"), vec![]),
++            m.create_element(crate::qual_name!("span"), vec![]),
++        ];
++        m.append_children(parent_one, &[only]);
++        m.append_children(parent_five, &five);
++        m.append_children(host, &host_children);
++        let shadow_root = m.attach_shadow(host, ShadowRootMode::Open);
++        let shadow_child = m.create_element(crate::qual_name!("span"), vec![]);
++        m.append_children(shadow_root, &[shadow_child]);
++        m.append_children(container, &[parent_empty, parent_one, parent_five, host]);
++        drop(m);
++
++        let check = |id: NodeId| {
++            let node = &doc.nodes[id];
++            let own_children: Vec<NodeId> = node.children().iter().collect();
++            assert_eq!(
++                node.first_child_node().map(|child| child.id()),
++                own_children.first().copied(),
++                "first child of {id:?}"
++            );
++            assert_eq!(
++                node.last_child_node().map(|child| child.id()),
++                own_children.last().copied(),
++                "last child of {id:?}"
++            );
++            let index = node.child_index().unwrap_or(0);
++            let siblings: Vec<NodeId> = node
++                .parent_node()
++                .map(|parent| parent.children().iter().collect())
++                .unwrap_or_default();
++            for n in 0..=2 {
++                let forward = siblings.get(index + n).copied();
++                assert_eq!(
++                    node.forward(n).map(|sibling| sibling.id()),
++                    forward,
++                    "forward({n}) from {id:?}"
++                );
++                let backward = index
++                    .checked_sub(n)
++                    .and_then(|i| siblings.get(i).copied());
++                assert_eq!(
++                    node.backward(n).map(|sibling| sibling.id()),
++                    backward,
++                    "backward({n}) from {id:?}"
++                );
++            }
++        };
++
++        check(container);
++        check(parent_empty);
++        check(parent_one);
++        check(parent_five);
++        check(host);
++        check(only);
++        for &child in &five {
++            check(child);
++        }
++        for &child in &host_children {
++            check(child);
++        }
++        check(shadow_root);
++        check(shadow_child);
++    }
++
+     #[test]
+     fn dropping_a_wrapped_node_leaves_no_link_to_its_slot() {
+         use crate::{DocumentConfig, qual_name};
+@@ -2788,6 +2866,37 @@ impl Node {
+         self.tree().get_slot(slot)
+     }
+
++    #[inline]
++    fn live_child(tree: &crate::NodeTree, slot: u32) -> Option<&Node> {
++        let child = tree.get_slot(slot);
++        debug_assert!(child.is_some(), "child slot {slot} is not live");
++        child
++    }
++
++    /// The node's first DOM child.
++    #[inline]
++    pub fn first_child_node(&self) -> Option<&Node> {
++        let tree = self.tree();
++        match self.children_list()?.slots() {
++            ChildSlots::One(slot) => Self::live_child(tree, slot),
++            ChildSlots::Many(slots) => {
++                slots.first().and_then(|&slot| Self::live_child(tree, slot))
++            }
++        }
++    }
++
++    /// The node's last DOM child.
++    #[inline]
++    pub fn last_child_node(&self) -> Option<&Node> {
++        let tree = self.tree();
++        match self.children_list()?.slots() {
++            ChildSlots::One(slot) => Self::live_child(tree, slot),
++            ChildSlots::Many(slots) => {
++                slots.last().and_then(|&slot| Self::live_child(tree, slot))
++            }
++        }
++    }
++
+     /// The node's first DOM child that is an element.
+     #[inline]
+     pub fn first_element_child(&self) -> Option<&Node> {
+@@ -2970,23 +3079,44 @@ impl Node {
+
+     // Get the nth node in the parents child list
+     pub fn forward(&self, n: usize) -> Option<&Node> {
+-        let child_idx = self.child_index().unwrap_or(0);
+-        self.tree()[self.parent_id()?]
+-            .children()
+-            .get(child_idx + n)
+-            .map(|id| self.with(id))
++        let parent = self.parent_node()?;
++        let own_slot = self.flags.slot_index();
++        let tree = self.tree();
++        match parent.children_list()?.slots() {
++            ChildSlots::One(only) => (n == 0).then(|| Self::live_child(tree, only)).flatten(),
++            ChildSlots::Many(slots) => {
++                let idx = Self::child_index_in_siblings(
++                    own_slot,
++                    parent.flags.slot_index(),
++                    slots,
++                )
++                .unwrap_or(0);
++                slots
++                    .get(idx + n)
++                    .and_then(|&slot| Self::live_child(tree, slot))
++            }
++        }
+     }
+
+     pub fn backward(&self, n: usize) -> Option<&Node> {
+-        let child_idx = self.child_index().unwrap_or(0);
+-        if child_idx < n {
+-            return None;
++        let parent = self.parent_node()?;
++        let own_slot = self.flags.slot_index();
++        let tree = self.tree();
++        match parent.children_list()?.slots() {
++            ChildSlots::One(only) => (n == 0).then(|| Self::live_child(tree, only)).flatten(),
++            ChildSlots::Many(slots) => {
++                let idx = Self::child_index_in_siblings(
++                    own_slot,
++                    parent.flags.slot_index(),
++                    slots,
++                )
++                .unwrap_or(0);
++                let index = idx.checked_sub(n)?;
++                slots
++                    .get(index)
++                    .and_then(|&slot| Self::live_child(tree, slot))
++            }
+         }
+-
+-        self.tree()[self.parent_id()?]
+-            .children()
+-            .get(child_idx - n)
+-            .map(|id| self.with(id))
+     }
+
+     pub fn is_element(&self) -> bool {
+diff --git a/src/stylo/dom.rs b/src/stylo/dom.rs
+index 60eafde..87775a4 100644
+--- a/src/stylo/dom.rs
++++ b/src/stylo/dom.rs
+@@ -204,11 +204,11 @@ impl<'a> TNode for BlitzNode<'a> {
+     }
+
+     fn first_child(&self) -> Option<Self> {
+-        self.0.children().first().map(|id| BlitzNode(self.0.with(id)))
++        self.0.first_child_node().map(BlitzNode)
+     }
+
+     fn last_child(&self) -> Option<Self> {
+-        self.0.children().last().map(|id| BlitzNode(self.0.with(id)))
++        self.0.last_child_node().map(BlitzNode)
+     }
+
+     fn prev_sibling(&self) -> Option<Self> {
