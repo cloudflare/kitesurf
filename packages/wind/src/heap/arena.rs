@@ -115,6 +115,8 @@ pub struct Arena<T: BufferBytes> {
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
     // slot is twice as large as its cell, so without the slots a heap would look half empty.
     bytes: usize,
+    // The most values there were at the start of a collection since the last full one.
+    needed: usize,
 }
 
 /// The copy of a buffer has no room to spare, so the total of the original is too high for it.
@@ -129,6 +131,7 @@ impl<T: BufferBytes + Clone> Clone for Arena<T> {
             clean: self.clean.clone(),
             written: self.written.clone(),
             bytes: 0,
+            needed: 0,
         };
         copy.bytes = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
         copy
@@ -154,6 +157,7 @@ impl<T: BufferBytes> Arena<T> {
             clean: BitSet::default(),
             written: Vec::new(),
             bytes: 0,
+            needed: 0,
         }
     }
 
@@ -267,6 +271,7 @@ impl<T: BufferBytes> Arena<T> {
     /// Prepares for a collection and passes on what was written since the last one. A slot can
     /// have a new owner by now, but then it only refers to what was alive after that write.
     pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {
+        self.needed = self.needed.max(self.live_len());
         let written = core::mem::take(&mut self.written);
         self.clean.resize(self.slots.len());
         if full {
@@ -363,10 +368,14 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Gives back the slots behind the last live one when hardly any are in use. This also puts
     /// the free ones in order, so that the next values fill the gaps at the front.
-    pub(super) fn trim(&mut self) {
+    pub(super) fn trim(&mut self, at_once: bool) {
+        let mut needed = core::mem::take(&mut self.needed);
+        if at_once {
+            needed = self.live_len();
+        }
         let capacity = self.slots.capacity();
         let is_small = capacity * Self::SLOT_BYTES < MIN_TRIM_BYTES;
-        if is_small || (self.live_len() + 1) * 4 > capacity {
+        if is_small || (needed + 1) * 4 > capacity {
             return;
         }
         let last = self.slots.iter().rposition(Option::is_some);

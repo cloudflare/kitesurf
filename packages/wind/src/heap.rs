@@ -455,18 +455,13 @@ impl Heap {
     /// and sweeping. Old garbage does not count, however much there is.
     pub(crate) fn enough_young_died(&self) -> bool {
         let texts = &self.strings.dynamic;
-        let (mut made, mut kept) = (0, self.became_old);
+        let mut made: usize = self.allocs_since_gc.iter().map(|&n| n as usize).sum();
+        let mut kept = usize::try_from(self.became_old).unwrap_or(0);
         for raw in texts.candidates(false) {
             made += 1;
-            kept += i64::from(texts.is_clean(raw));
+            kept += usize::from(texts.is_clean(raw));
         }
-        made += self
-            .allocs_since_gc
-            .iter()
-            .copied()
-            .map(i64::from)
-            .sum::<i64>();
-        made > 0 && kept * 2 <= made
+        made > 0 && pace::is_worth_it(made.saturating_sub(kept), made)
     }
 
     pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
@@ -474,7 +469,6 @@ impl Heap {
         self.allocs_since_gc = [0; 4];
         let live = self.live_bytes();
         if full {
-            self.trim();
             self.pace
                 .after_full(live, self.external.bytes(), young_died);
         } else {

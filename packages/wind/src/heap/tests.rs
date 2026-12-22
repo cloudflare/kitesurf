@@ -447,7 +447,7 @@ fn an_arena_gives_back_the_slots_behind_the_last_live_one() {
         arena.begin_collection(true, |_, _| {});
         assert!(kept.iter().all(|&slot| arena.settle(slot).is_some()));
         arena.sweep(true, drop);
-        arena.trim();
+        arena.trim(true);
     };
     collect(&mut arena);
     assert!(arena.capacity_bytes() < 1000 && peak > 200_000, "{peak}");
@@ -466,8 +466,62 @@ fn an_arena_gives_back_the_slots_behind_the_last_live_one() {
         arena.alloc_raw(Vec::new());
     }
     let len = arena.slots_len();
-    arena.trim();
+    arena.trim(true);
     assert_eq!(arena.slots_len(), len);
+}
+
+/// A page that does the same again needs the same room again. Giving it back in between would
+/// make every list grow anew, and each step of that leaves a hole in Wasm memory.
+#[test]
+fn room_that_was_in_use_since_the_last_full_collection_stays() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let collect = |arena: &mut Arena<Vec<Value>>, full: bool| {
+        arena.begin_collection(full, |_, _| {});
+        arena.sweep(full, drop);
+        if full {
+            arena.trim(false);
+        }
+        arena.capacity_bytes()
+    };
+    let burst = |arena: &mut Arena<Vec<Value>>| {
+        for _ in 0..10_000 {
+            arena.alloc_raw(Vec::new());
+        }
+    };
+    burst(&mut arena);
+    let peak = collect(&mut arena, true);
+    assert!(peak > 200_000, "{peak}");
+    for young in 0..3 {
+        burst(&mut arena);
+        for _ in 0..young {
+            collect(&mut arena, false);
+        }
+        assert_eq!(collect(&mut arena, true), peak);
+    }
+    assert!(collect(&mut arena, true) < 1000);
+}
+
+#[test]
+fn a_heap_only_shrinks_at_once_when_the_embedder_asks() {
+    for asked in [false, true] {
+        let mut heap = Heap::new();
+        let hooks = &mut crate::host::NoopHostHooks;
+        for _ in 0..1500 {
+            let id = heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+        }
+        let peak = heap.capacity_bytes();
+        heap.roots.truncate(10);
+        if asked {
+            crate::gc::collect(&mut heap, &[], hooks);
+        } else {
+            crate::gc::collect_due(&mut heap, &[], hooks);
+            assert!(heap.capacity_bytes() >= peak, "{peak}");
+            crate::gc::collect_due(&mut heap, &[], hooks);
+        }
+        assert!(heap.capacity_bytes() * 3 < peak, "{asked} {peak}");
+        assert_eq!(heap.object_count(), 10);
+    }
 }
 
 #[test]

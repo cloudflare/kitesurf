@@ -48,11 +48,11 @@ macro_rules! for_arenas {
 }
 
 impl Heap {
-    /// Only for the end of a full collection. The marks say exactly what is alive then, and
-    /// nobody holds the address of a cell or slot.
-    pub(super) fn trim(&mut self) {
-        for_arenas!(self, |arena| arena.trim());
-        self.trim_pages();
+    /// Only for the end of a full collection, when nobody holds an address. Without `at_once`, room
+    /// that was in use since the last one stays, because growing again leaves holes in the memory.
+    pub(crate) fn trim(&mut self, at_once: bool) {
+        for_arenas!(self, |arena| arena.trim(at_once));
+        self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();
         self.roots.trim();

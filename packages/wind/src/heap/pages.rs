@@ -38,6 +38,8 @@ const fn cell_starts(class: SlabClass) -> [u64; PAGE_WORDS] {
 pub(crate) struct Pages {
     free: [Vec<u32>; 4],
     used: Vec<u32>,
+    /// The most bytes of cells there were at the start of a collection since the last full one.
+    pub(super) needed: usize,
 }
 
 /// What a sweep of one page looked at and freed.
@@ -135,11 +137,15 @@ impl Heap {
 
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
-    pub(super) fn trim_pages(&mut self) {
-        let capacity = self.cells.capacity();
+    pub(super) fn trim_pages(&mut self, at_once: bool) {
+        let needed = core::mem::take(&mut self.pages.needed);
+        let bytes = self.cells.capacity() * GRANULE_BYTES;
+        if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
+            return;
+        }
         let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
         let len = (last as usize + 1) * PAGE_GRANULES as usize;
-        if capacity * GRANULE_BYTES < MIN_TRIM_BYTES || len * 2 > capacity {
+        if len * 2 > self.cells.capacity() {
             return;
         }
         self.cells.truncate(len);

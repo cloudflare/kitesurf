@@ -664,9 +664,7 @@ impl Vm {
 
     /// Runs a full mark-sweep collection rooted at VM state.
     pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        host.before_gc(self);
-        let roots = self.collect_roots();
-        self.chunks.constants_are_marked();
+        let roots = self.roots_for_all(host);
         crate::gc::collect(&mut self.heap, &roots, host)
     }
 

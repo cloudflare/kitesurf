@@ -8,19 +8,29 @@
 use super::Vm;
 use crate::gc::GcStats;
 use crate::host::HostHooks;
+use crate::value::Value;
 
 impl Vm {
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        if self.heap.wants_full_collection() {
-            return self.collect_garbage(host);
+        if !self.heap.wants_full_collection() {
+            return self.collect_young(host);
         }
-        self.collect_young(host)
+        let roots = self.roots_for_all(host);
+        crate::gc::collect_due(&mut self.heap, &roots, host)
+    }
+
+    /// Prepares for a full collection. Every kind of collection has to do the same before it.
+    pub(super) fn roots_for_all(&mut self, host: &mut dyn HostHooks<Vm>) -> Vec<Value> {
+        host.before_gc(self);
+        let roots = self.collect_roots();
+        self.chunks.constants_are_marked();
+        roots
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
-        // Both kinds of collection must see the same roots. What `collect_garbage` does to them
+        // Both kinds of collection must see the same roots. What `roots_for_all` does to them
         // between these two steps, such as dropping unused registers, belongs here as well.
         let mut roots = Vec::new();
         let mut add = |value| {
