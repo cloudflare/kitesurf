@@ -19,9 +19,6 @@ use super::{
     ExtOutcome, OpResult, Vm,
 };
 
-#[path = "arguments.rs"]
-mod arguments;
-
 #[path = "direct_eval.rs"]
 mod direct_eval;
 
@@ -869,7 +866,7 @@ fn run_ext(
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            match arguments::create_arguments_object(vm, host, base, frame) {
+            match super::arguments::create(vm, host, base, frame, args.payload) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

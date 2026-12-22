@@ -98,7 +98,7 @@ fn function_tag(vm: &Vm, id: ObjectId) -> &'static str {
 // Arguments objects are dictionary objects with hidden length, callee
 // and Symbol.iterator own properties.
 fn is_arguments_object(vm: &mut Vm, id: ObjectId) -> bool {
-    let h = vm.heap.header(id); if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT || h.proto != vm.intrinsics.object_proto { return false; }
+    let h = vm.heap.header(id); if !matches!(h.kind, ObjectKind::Ordinary | ObjectKind::Arguments) || h.shape != ShapeId::DICT || h.proto != vm.intrinsics.object_proto { return false; }
     let (length_atom, callee_atom) = (vm.atoms.intern("length"), vm.atoms.intern("callee"));
     let Some(length) = own_entry(vm, id, length_atom) else { return false; }; let Some(callee) = own_entry(vm, id, callee_atom) else { return false; };
     let iter_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR); let Some(iterator) = own_entry(vm, id, iter_atom) else { return false; };
@@ -109,6 +109,7 @@ pub(crate) fn builtin_tag(vm: &mut Vm, value: Value) -> String {
     if let Some(id) = value.as_object() {
         let target = unwrap_target(vm, id); let h = vm.heap.header(target); let arguments = h.kind == ObjectKind::Ordinary && is_arguments_object(vm, target);
         let tag = match h.kind {
+            ObjectKind::Arguments => "Arguments",
             ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
             ObjectKind::RegExp => "RegExp", ObjectKind::Date => "Date", ObjectKind::ArrayBuffer => "ArrayBuffer", ObjectKind::TypedArray => "TypedArray",
             ObjectKind::Generator => if h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
@@ -169,6 +170,9 @@ pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
             ElementsKind::Empty => {}
         }
     }
+    if h.kind == ObjectKind::Arguments {
+        indices.extend(crate::vm::arguments::mapped_indices(vm, id));
+    }
     indices.extend(0..crate::builtins::reflect::own_index_count(vm, id).unwrap_or(0));
     let atoms: Vec<Atom> = if h.shape == ShapeId::DICT {
         vm.heap.dicts.get_raw(h.aux).map(|d| d.iter().map(|e| e.atom).collect()).unwrap_or_default()
@@ -208,6 +212,9 @@ fn own_key_entry(vm: &mut Vm, id: ObjectId, key: KeyKind) -> Option<OwnEntry> {
     match key {
         KeyKind::Index(index) => {
             let h = vm.heap.header(id);
+            if let Some((flags, value)) = crate::vm::arguments::mapped_props(vm, id, index) {
+                return Some(OwnEntry { flags, value, setter: Value::UNDEFINED });
+            }
             if let Some(value) = element_value(vm, id, index).or_else(|| crate::vm::typed_array_get(vm, id, index)) { return Some(OwnEntry { flags: index_flags(h), value, setter: Value::UNDEFINED }); }
             let atom = index_atom(vm, index);
             own_entry(vm, id, atom)
@@ -267,6 +274,32 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     bump_proto(vm, id);
     Ok(())
 }
+/// 10.4.4.3 [[DefineOwnProperty]] for a mapped `arguments` index.
+pub(crate) fn define_mapped_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
+    let atom = index_atom(vm, index);
+    let Some((flags, current)) = crate::vm::arguments::mapped_props(vm, id, index) else {
+        return Ok(false);
+    };
+    let cur = OwnEntry { flags, value: current, setter: Value::UNDEFINED };
+    let Some(merged) = merge_desc(vm, cur, desc) else { return Ok(false); };
+    if let Some(value) = desc.value {
+        crate::vm::arguments::write_mapped(vm, id, index, value);
+    }
+    if desc.accessor() || desc.writable == Some(false) {
+        crate::vm::arguments::clear_mapping(vm, id, index);
+        store_entry(vm, id, atom, merged)?;
+        return Ok(true);
+    }
+    if merged.flags == DATA_DEFAULT {
+        if let Some(dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
+            dict.remove(atom);
+        }
+        bump_proto(vm, id);
+    } else {
+        store_entry(vm, id, atom, merged)?;
+    }
+    Ok(true)
+}
 fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
     let atom = vm.atoms.intern("length");
     let h = vm.heap.header(id);
@@ -274,6 +307,11 @@ fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
     if let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
 }
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
+    if let Some(index) = crate::vm::property_cold::atom_index(vm, atom)
+        && crate::vm::arguments::is_mapped(vm, id, index)
+    {
+        return define_mapped_index(vm, id, index, desc);
+    }
     if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); }
     if vm.heap.header(id).kind == ObjectKind::Array && vm.atoms.resolve(atom).is_some_and(|t| t == "length") { return crate::builtins::object::array_length::define_array_length(vm, id, atom, desc); }
     let entry = match own_entry(vm, id, atom) {
@@ -285,6 +323,9 @@ fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     Ok(true)
 }
 fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
+    if crate::vm::arguments::is_mapped(vm, id, index) {
+        return define_mapped_index(vm, id, index, desc);
+    }
     let h = vm.heap.header(id);
     let is_array = h.kind == ObjectKind::Array;
     if is_array && index >= super::array_len(vm, id) { let len_atom = vm.atoms.intern("length"); if !crate::builtins::object::array_length::array_length_writable(vm, id, len_atom) { return Ok(false); } }
@@ -723,6 +764,21 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     (blocked, view.length > 0 && live)
 }
 pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool { typed_array_integrity(vm, id).0 }
+/// Moves mapped attributes into the dictionary before the seal/freeze flag sweep.
+fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
+    for index in crate::vm::arguments::mapped_indices(vm, id) {
+        let Some((flags, value)) = crate::vm::arguments::mapped_props(vm, id, index) else {
+            continue;
+        };
+        if freeze {
+            crate::vm::arguments::clear_mapping(vm, id, index);
+        }
+        let atom = index_atom(vm, index);
+        if let Some(dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
+            dict.insert(atom, flags, value, Value::UNDEFINED);
+        }
+    }
+}
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else { return Ok(target) };
     if vm.heap.header(id).kind == ObjectKind::TypedArray {
@@ -757,6 +813,9 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     if freeze || seal {
         if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let synthetic: &[&str] = match vm.heap.header(id).kind { ObjectKind::RegExp => &["lastIndex"], _ => &[] };
         for name in synthetic { let atom = vm.atoms.intern(name); let _ = define_own(vm, host, id, KeyKind::Atom(atom), &Desc { configurable: Some(false), writable: freeze.then_some(false), ..Desc::default() })?; }
+        if vm.heap.header(id).kind == ObjectKind::Arguments {
+            prepare_arguments_integrity(vm, id, freeze);
+        }
         convert_dict(vm, id)?;
         materialize_elements(vm, id);
         let raw = vm.heap.header(id).aux;
@@ -907,9 +966,10 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }}
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
-    Desc, KeyKind, add_accessor, add_method, define_data, define_own, get_global,
-    install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, parse_index_string,
-    property_key_atom, set_function_meta, str_idx, typed_array_prevent_extensions_blocked,
+    Desc, KeyKind, add_accessor, add_method, define_data, define_mapped_index, define_own,
+    get_global, install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys,
+    parse_index_string, property_key_atom, set_function_meta, str_idx,
+    typed_array_prevent_extensions_blocked,
 };
 #[path = "array_length.rs"]
 pub(crate) mod array_length;

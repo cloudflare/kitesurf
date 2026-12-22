@@ -13,9 +13,10 @@ mod tests;
 
 pub use arena::Arena;
 pub use data::{
-    ArrayBufferData, ClosureData, FinalizationRegistration, FinalizationRegistryData,
-    GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData, RegExpData,
-    StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    ArgumentsData, ArrayBufferData, ClosureData, FinalizationRegistration,
+    FinalizationRegistryData, GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData,
+    RegExpData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData,
+    WeakSetData,
 };
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
@@ -180,6 +181,8 @@ pub enum ObjectKind {
     ArrayBuffer,
     /// `TypedArray` or `DataView` instance.
     TypedArray,
+    /// Mapped `arguments` object with parameter cells.
+    Arguments,
 }
 
 impl ObjectKind {
@@ -211,6 +214,7 @@ impl ObjectKind {
             17 => Self::Generator,
             18 => Self::ArrayBuffer,
             19 => Self::TypedArray,
+            20 => Self::Arguments,
             _ => Self::Free,
         }
     }
@@ -307,6 +311,7 @@ pub struct Heap {
     pub(crate) regexps: Arena<RegExpData>,
     pub(crate) promises: Arena<PromiseData>,
     pub(crate) generators: Arena<GeneratorData>,
+    pub(crate) arguments: Arena<ArgumentsData>,
     pub(crate) stack_traces: Arena<StackTraceData>,
     pub(crate) roots: RootStack,
     pub(crate) keep_during_job: Vec<Value>,
@@ -354,6 +359,7 @@ impl Heap {
             regexps: Arena::new(),
             promises: Arena::new(),
             generators: Arena::new(),
+            arguments: Arena::new(),
             stack_traces: Arena::new(),
             roots: RootStack::new(),
             keep_during_job: Vec::new(),
@@ -750,6 +756,11 @@ impl Heap {
         UpvalId::new(self.upvalues.alloc_id(cell))
     }
 
+    /// Allocates mapping cells for a mapped `arguments` object.
+    pub fn alloc_arguments(&mut self, data: ArgumentsData) -> u32 {
+        self.arguments.alloc_raw(data)
+    }
+
     pub(crate) fn overflow_of(&self, header: &ObjHeader) -> Option<OverflowId> {
         if header.shape == ShapeId::DICT {
             return None;
@@ -855,6 +866,15 @@ impl Heap {
                 if let Some(generator) = self.generators.get_raw(index) {
                     for &value in &generator.saved {
                         visit(value);
+                    }
+                }
+            }
+            ObjectKind::Arguments => {
+                if let Some(data) = self.arguments.get_raw(index) {
+                    for upval in data.map.iter().flatten() {
+                        if let Some(cell) = self.upvalues.get_raw(upval.raw()) {
+                            visit(cell.value);
+                        }
                     }
                 }
             }

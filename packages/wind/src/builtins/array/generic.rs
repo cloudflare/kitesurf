@@ -254,7 +254,12 @@ fn own_has_atom(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     vm.heap.shapes.lookup(header.shape, atom).is_some()
 }
 
-fn own_has_element(vm: &Vm, header: ObjHeader, index: u64) -> bool {
+fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool {
+    if let Ok(index) = u32::try_from(index)
+        && crate::vm::arguments::is_mapped(vm, id, index)
+    {
+        return true;
+    }
     let Ok(index) = u32::try_from(index) else {
         return false;
     };
@@ -302,7 +307,7 @@ pub(super) fn has_at(
             cursor = header.proto;
             continue;
         }
-        if own_has_element(vm, header, index) {
+        if own_has_element(vm, id, header, index) {
             return Ok(true);
         }
         let atom = index_atom(vm, index);
@@ -347,7 +352,7 @@ fn proto_set_chain(
             }
             return Ok(false);
         }
-        if own_has_element(vm, header, index) {
+        if own_has_element(vm, proto, header, index) {
             if header.flags & FLAG_FROZEN != 0 {
                 return Err(err(
                     ErrorKind::TypeError,
@@ -448,7 +453,7 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
         {
             return false;
         }
-        if own_has_element(vm, header, index) || own_has_atom(vm, header, atom) {
+        if own_has_element(vm, proto, header, index) || own_has_atom(vm, header, atom) {
             return false;
         }
         cursor = header.proto;
@@ -489,6 +494,12 @@ pub(super) fn put_at(
             false => Err(err(ErrorKind::TypeError, "cannot set array element")),
         };
     }
+    if header.kind == ObjectKind::Arguments {
+        return match crate::vm::set_element(vm, host, target, index_key(index), value, true)? {
+            true => Ok(()),
+            false => Err(err(ErrorKind::TypeError, "cannot set array element")),
+        };
+    }
     let atom = index_atom(vm, index);
     let element_slot = u32::try_from(index)
         .ok()
@@ -505,7 +516,7 @@ pub(super) fn put_at(
         }
         return Ok(());
     }
-    if own_has_element(vm, header, index) {
+    if own_has_element(vm, id, header, index) {
         if header.flags & FLAG_FROZEN != 0 {
             return Err(err(ErrorKind::TypeError, "property is not writable"));
         }
@@ -589,6 +600,13 @@ pub(super) fn delete_at(
     if header.kind == ObjectKind::TypedArray {
         return Ok(());
     }
+    if header.kind == ObjectKind::Arguments {
+        let atom = index_atom(vm, index);
+        if crate::vm::delete_property(vm, host, target, atom)? {
+            return Ok(());
+        }
+        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+    }
     let atom = index_atom(vm, index);
     if own_entry(vm, id, atom).is_some() {
         if crate::vm::delete_property(vm, host, target, atom)? {
@@ -596,7 +614,7 @@ pub(super) fn delete_at(
         }
         return Err(err(ErrorKind::TypeError, "cannot delete property"));
     }
-    if own_has_element(vm, header, index) {
+    if own_has_element(vm, id, header, index) {
         if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
             return Err(err(ErrorKind::TypeError, "cannot delete property"));
         }

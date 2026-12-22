@@ -153,6 +153,17 @@ pub(crate) fn ordinary_own_descriptor(
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
         return reflect_ta::own_descriptor(vm, host, id, atom);
     }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((flags, value)) = crate::vm::arguments::mapped_props(vm, id, index)
+    {
+        return Ok(Some(PropDesc::data(
+            value,
+            flags.is_writable(),
+            flags.contains(PropertyFlags::ENUMERABLE),
+            flags.contains(PropertyFlags::CONFIGURABLE),
+        )));
+    }
     if let Some(index) = atom_index(vm, atom)
         && let Some(value) = dense_element(vm, header, index)
     {
@@ -319,6 +330,16 @@ pub(crate) fn object_delete(
     if is_proxy(vm, id) {
         return proxy::proxy_delete_property(vm, host, id, atom);
     }
+    if vm.heap.kind_of(id) == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((flags, _)) = crate::vm::arguments::mapped_props(vm, id, index)
+    {
+        if !flags.contains(PropertyFlags::CONFIGURABLE) {
+            return Ok(false);
+        }
+        crate::vm::arguments::clear_mapping(vm, id, index);
+        return delete_property(vm, host, target, atom);
+    }
     if let Some(desc) = ordinary_own_descriptor(vm, host, id, atom)?
         && !desc.configurable.unwrap_or(false)
     {
@@ -388,6 +409,20 @@ fn ordinary_define_own(
 ) -> R<bool> {
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
         return reflect_ta::define_own(vm, host, id, atom, desc);
+    }
+    if vm.heap.kind_of(id) == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && crate::vm::arguments::is_mapped(vm, id, index)
+    {
+        let desc = crate::builtins::object::Desc {
+            value: desc.value,
+            get: desc.get,
+            set: desc.set,
+            writable: desc.writable,
+            enumerable: desc.enumerable,
+            configurable: desc.configurable,
+        };
+        return crate::builtins::object::define_mapped_index(vm, id, index, &desc);
     }
     if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
         let desc = crate::builtins::object::Desc {
@@ -543,7 +578,7 @@ pub(crate) fn object_own_keys(
     // A typed array's keys cost fuel before its index list or key strings are allocated.
     // Holes count as scanned slots, and a sparse map counts its entries, not its length.
     vm.charge_work((slots + atoms.len() as u64) * ELEMENT_ACCESS_WORK)?;
-    let (dense_len, listed) = own_indices(vm, header, typed_count);
+    let (dense_len, listed) = own_indices(vm, id, header, typed_count);
     let mut strings: Vec<Atom> = Vec::new();
     if header.kind == ObjectKind::Array {
         strings.push(vm.atoms.intern("length"));
@@ -598,9 +633,48 @@ fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
 }
 /// Splits element indices into a `0..len` range and an ascending list, so dense storage
 /// needs no index buffer; only holey and sparse storage fill the list.
-fn own_indices(vm: &Vm, header: ObjHeader, typed_count: Option<u32>) -> (u32, Vec<u32>) {
+fn own_indices(
+    vm: &Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    typed_count: Option<u32>,
+) -> (u32, Vec<u32>) {
+    let mapped: Vec<u32> = if header.kind == ObjectKind::Arguments {
+        crate::vm::arguments::mapped_indices(vm, id)
+    } else {
+        Vec::new()
+    };
     if let Some(count) = typed_count {
-        return (count, Vec::new());
+        return (count, mapped);
+    }
+    if header.kind == ObjectKind::Arguments {
+        let mut present = mapped;
+        if let Some(elements) = header.elements
+            && let Some(kind) = vm.heap.elements.get(elements)
+        {
+            match kind {
+                ElementsKind::PackedI32(data) => present.extend(0..data.len() as u32),
+                ElementsKind::PackedF64(data) => present.extend(0..data.len() as u32),
+                ElementsKind::PackedValues(data) => {
+                    for (index, value) in data.iter().enumerate() {
+                        if !value.is_empty() {
+                            present.push(index as u32);
+                        }
+                    }
+                }
+                ElementsKind::Sparse(map) => {
+                    present.extend(
+                        map.iter()
+                            .filter(|(_, value)| !value.is_empty())
+                            .map(|(index, _)| *index),
+                    );
+                }
+                ElementsKind::Empty => {}
+            }
+        }
+        present.sort_unstable();
+        present.dedup();
+        return (0, present);
     }
     let Some(elements) = header.elements else {
         return (0, Vec::new());

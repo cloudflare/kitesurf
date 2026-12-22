@@ -412,6 +412,12 @@ pub(super) fn get_on_object(
         };
         return Ok(Some((Some(value), None)));
     }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((_, value)) = super::arguments::mapped_props(vm, id, index)
+    {
+        return Ok(Some((Some(value), None)));
+    }
     if let Some(value) = dense_element(vm, header, atom) {
         return Ok(Some((Some(value), None)));
     }
@@ -459,6 +465,12 @@ pub(super) fn try_set_own(
         if !allowed && strict {
             return Err(type_error("proxy set trap returned false"));
         }
+        return Ok(true);
+    }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && super::arguments::write_mapped(vm, id, index, value)
+    {
         return Ok(true);
     }
     if header.shape == ShapeId::DICT {
@@ -579,6 +591,15 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
         && let Some(index) = canonical_numeric_index(vm, atom)
     {
         return Ok(!typed_numeric_index_valid(vm, id, index));
+    }
+    if header.kind == ObjectKind::Arguments
+        && let Some(index) = atom_index(vm, atom)
+        && let Some((flags, _)) = super::arguments::mapped_props(vm, id, index)
+    {
+        if !flags.contains(PropertyFlags::CONFIGURABLE) {
+            return Ok(false);
+        }
+        super::arguments::clear_mapping(vm, id, index);
     }
     if named_own_configurable(vm, header, atom) == Some(false) {
         return Ok(false);
@@ -724,14 +745,31 @@ pub fn own_enumerable_keys(
             keys.push(Value::from_string(text));
         }
     }
-    let element_length = array_length(vm, id);
-    for index in 0..element_length {
-        let Some(elements_id) = header.elements else {
-            break;
+    let mapped = if header.kind == ObjectKind::Arguments {
+        super::arguments::mapped_indices(vm, id)
+    } else {
+        Vec::new()
+    };
+    let mut present: Vec<u32> = mapped;
+    if let Some(elements_id) = header.elements {
+        for index in 0..vm.heap.elements.len(elements_id) {
+            if let Some(value) = vm.heap.elements.get_elem(elements_id, index)
+                && !value.is_empty()
+            {
+                present.push(index);
+            }
+        }
+    }
+    present.sort_unstable();
+    present.dedup();
+    for index in present {
+        let enumerable = if header.kind == ObjectKind::Arguments {
+            super::arguments::mapped_props(vm, id, index)
+                .map_or(true, |(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
+        } else {
+            true
         };
-        if let Some(value) = vm.heap.elements.get_elem(elements_id, index)
-            && !value.is_empty()
-        {
+        if enumerable {
             let text = index.to_string();
             let id = vm.heap.strings.intern_latin1(text.as_bytes());
             keys.push(Value::from_string(id));
@@ -756,8 +794,15 @@ pub fn own_enumerable_keys(
             .collect()
     };
     for atom in props {
-        if !atom.is_symbol() && !super::call_cold::is_private_atom(atom) {
-            keys.push(atom_key_value(vm, atom));
+        if !atom.is_symbol() {
+            if let Some(index) = atom_index(vm, atom)
+                && super::arguments::is_mapped(vm, id, index)
+            {
+                continue;
+            }
+            if !super::call_cold::is_private_atom(atom) {
+                keys.push(atom_key_value(vm, atom));
+            }
         }
     }
     Ok(keys)
@@ -809,6 +854,9 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
     if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) && let Some(index) = canonical_numeric_index(vm, atom) {
         let value = if typed_numeric_index_valid(vm, id, index) { typed_array_get(vm, id, index as u32) } else { None };
         return Ok(value.map(|value| PropDesc::data(value, true, true, true)));
+    }
+    if header.kind == ObjectKind::Arguments && let Some(index) = atom_index(vm, atom) && let Some((flags, value)) = super::arguments::mapped_props(vm, id, index) {
+        return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE))));
     }
     if let Some(value) = dense_element(vm, header, atom) { let flags = element_flags(header); return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
     if header.shape == ShapeId::DICT {
@@ -881,6 +929,12 @@ pub(crate) fn has_property_full(
             && let Some(index) = canonical_numeric_index(vm, atom)
         {
             return Ok(typed_numeric_index_valid(vm, current, index));
+        }
+        if header.kind == ObjectKind::Arguments
+            && let Some(index) = atom_index(vm, atom)
+            && super::arguments::is_mapped(vm, current, index)
+        {
+            return Ok(true);
         }
         if let Some(elements) = header.elements
             && let Some(index) = atom_index(vm, atom)

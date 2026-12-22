@@ -356,6 +356,9 @@ fn mark_object(
     if header.kind == ObjectKind::Generator {
         mark_generator_upvalues(heap, marks, work, payload_index(&header));
     }
+    if header.kind == ObjectKind::Arguments {
+        mark_arguments_upvalues(heap, marks, work, payload_index(&header));
+    }
     if header.kind == ObjectKind::WeakMap {
         context.ephemerons.push(payload_index(&header));
     }
@@ -390,6 +393,15 @@ fn mark_generator_upvalues(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>
         return;
     };
     for &(_, upvalue) in &generator.saved_upvalues {
+        mark_upvalue(heap, marks, work, upvalue);
+    }
+}
+
+fn mark_arguments_upvalues(heap: &Heap, marks: &mut Marks, work: &mut Vec<Value>, index: u32) {
+    let Some(data) = heap.arguments.get_raw(index) else {
+        return;
+    };
+    for &upvalue in data.map.iter().flatten() {
         mark_upvalue(heap, marks, work, upvalue);
     }
 }
@@ -599,6 +611,9 @@ fn free_owned_resources(heap: &mut Heap, header: &ObjHeader) {
         }
         ObjectKind::Generator => {
             heap.generators.free_raw(index);
+        }
+        ObjectKind::Arguments => {
+            heap.arguments.free_raw(index);
         }
         ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
             heap.stack_traces.free_raw(index);

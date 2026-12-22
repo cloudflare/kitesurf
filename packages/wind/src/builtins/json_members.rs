@@ -71,7 +71,8 @@ impl Serializer<'_> {
 // A typed array keeps its elements outside the object, and dictionary arrays can hold elements
 // with getters or custom flags, so neither can be written from element storage alone.
 pub(crate) fn needs_lookup(header: &ObjHeader) -> bool {
-    header.kind == ObjectKind::TypedArray
+    header.kind == ObjectKind::Arguments
+        || header.kind == ObjectKind::TypedArray
         || (header.kind == ObjectKind::Array && header.shape == ShapeId::DICT)
 }
 

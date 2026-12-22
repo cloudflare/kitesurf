@@ -2,17 +2,96 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Construction of the per-call `arguments` object.
+//! Construction of the per-call `arguments` object and its parameter map.
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{ArgumentsData, ElementsKind, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
-use crate::value::{ShapeId, SymbolId, Value};
+use crate::value::{ObjectId, ShapeId, SymbolId, UpvalId, Value};
 
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
-use crate::vm::{iter, property, Vm};
+use crate::vm::{iter, property, upvalue, Vm};
+
+/// Payload bit 0 of `CreateArguments` requests a mapped object.
+pub(crate) const MAPPED_REQUEST: u32 = 1;
+
+fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Arguments {
+        return None;
+    }
+    vm.heap.arguments.get_raw(header.payload as u32)
+}
+
+/// The upvalue cell mapped to element `index`, if any.
+pub(crate) fn cell_of(vm: &Vm, id: ObjectId, index: u32) -> Option<UpvalId> {
+    data(vm, id)?.map.get(index as usize).copied().flatten()
+}
+
+pub(crate) fn is_mapped(vm: &Vm, id: ObjectId, index: u32) -> bool {
+    cell_of(vm, id, index).is_some()
+}
+
+/// Reads a mapped element, `None` when the index is not mapped.
+pub(crate) fn read_mapped(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+    Some(upvalue::read_cell(vm, cell_of(vm, id, index)?))
+}
+
+/// Writes a mapped element, `false` when the index is not mapped.
+pub(crate) fn write_mapped(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> bool {
+    let Some(cell) = cell_of(vm, id, index) else {
+        return false;
+    };
+    upvalue::write_cell(vm, cell, value)
+}
+
+/// Flags and live value of a mapped element. Attributes live in the dictionary when they
+/// differ from the default, otherwise they are the default data attributes.
+pub(crate) fn mapped_props(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+) -> Option<(PropertyFlags, Value)> {
+    let cell = cell_of(vm, id, index)?;
+    let value = upvalue::read_cell(vm, cell);
+    let atom = vm.atoms.intern(&index.to_string());
+    let header = vm.heap.header(id);
+    let flags = vm
+        .heap
+        .dicts
+        .get_raw(header.aux)
+        .and_then(|dict| dict.get(atom).map(|entry| entry.flags))
+        .unwrap_or(PropertyFlags::DEFAULT);
+    Some((flags, value))
+}
+
+/// Removes the mapping at `index`; the property keeps existing as an ordinary property.
+pub(crate) fn clear_mapping(vm: &mut Vm, id: ObjectId, index: u32) {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Arguments {
+        return;
+    }
+    if let Some(data) = vm.heap.arguments.get_raw_mut(header.payload as u32)
+        && let Some(slot) = data.map.get_mut(index as usize)
+    {
+        *slot = None;
+    }
+}
+
+/// All currently mapped indices, ascending.
+pub(crate) fn mapped_indices(vm: &Vm, id: ObjectId) -> Vec<u32> {
+    data(vm, id)
+        .map(|data| {
+            data.map
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| cell.map(|_| index as u32))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn arguments_thrower(
     _vm: &mut Vm,
@@ -52,19 +131,49 @@ fn symbol_iterator_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Atom {
     Atom::from_symbol(SymbolId(0))
 }
 
-pub(super) fn create_arguments_object(
+/// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
+pub(crate) fn create(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,
     frame: CallFrame,
+    payload: u32,
 ) -> Result<Value, JsError> {
     let argc = usize::from(frame.argc);
     let start = base.saturating_add(1);
     let end = start.saturating_add(argc).min(vm.regs.len());
-    let values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
     let root = vm.enter_roots();
     for &value in &values {
         vm.root_temp(value);
+    }
+    let mut mapping: Vec<Option<UpvalId>> = Vec::new();
+    if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
+        let const_index = (payload >> 1) as usize;
+        let units: Vec<u16> = vm
+            .chunks
+            .get(frame.chunk)
+            .and_then(|entry| entry.as_resident())
+            .and_then(|body| body.consts.get(const_index))
+            .and_then(|value| value.as_string())
+            .map(|id| vm.heap.strings.code_units(id))
+            .unwrap_or_default();
+        let mut slots: Vec<Option<UpvalId>> = vec![None; argc];
+        for (index, slot) in units.iter().enumerate().take(argc) {
+            if *slot == 0 {
+                continue;
+            }
+            let register = base.saturating_add(usize::from(*slot));
+            slots[index] = Some(upvalue::capture_upvalue(vm, register as u32));
+        }
+        if slots.iter().any(Option::is_some) {
+            for (index, cell) in slots.iter().enumerate() {
+                if cell.is_some() {
+                    values[index] = Value::EMPTY;
+                }
+            }
+            mapping = slots;
+        }
     }
     let empty = iter::array_from_values(vm, &[]);
     vm.root_temp(empty);
@@ -75,10 +184,7 @@ pub(super) fn create_arguments_object(
     let elements = if values.is_empty() {
         None
     } else {
-        Some(
-            vm.heap
-                .alloc_elements(ElementsKind::PackedValues(values.clone())),
-        )
+        Some(vm.heap.alloc_elements(ElementsKind::PackedValues(values)))
     };
     let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     dict.insert(
@@ -111,6 +217,10 @@ pub(super) fn create_arguments_object(
     header.aux = raw.raw();
     header.elements = elements;
     header.proto = vm.intrinsics.object_proto;
+    if !mapping.is_empty() {
+        header.kind = ObjectKind::Arguments;
+        header.payload = u64::from(vm.heap.alloc_arguments(ArgumentsData { map: mapping }));
+    }
     let id = vm.rooted_alloc_object(SlabClass::Class3, header);
     vm.exit_roots(root);
     Ok(Value::from_object(id))

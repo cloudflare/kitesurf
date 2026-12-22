@@ -227,12 +227,13 @@ pub(crate) fn iter_next(
                 let key = Value::from_i32(cursor as i32);
                 let value = property::get_element(vm, host, Value::from_object(target), key)?;
                 cursor += 1;
-                let is_hole = vm
-                    .heap
-                    .header(target)
-                    .elements
-                    .and_then(|elements| vm.heap.elements.get_elem(elements, cursor - 1))
-                    .is_some_and(|value| value.is_empty());
+                let is_hole = !crate::vm::arguments::is_mapped(vm, target, cursor - 1)
+                    && vm
+                        .heap
+                        .header(target)
+                        .elements
+                        .and_then(|elements| vm.heap.elements.get_elem(elements, cursor - 1))
+                        .is_some_and(|value| value.is_empty());
                 if is_hole {
                     continue;
                 }

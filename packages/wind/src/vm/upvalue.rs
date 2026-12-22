@@ -106,6 +106,39 @@ pub(crate) fn write_upval(vm: &mut Vm, frame_index: usize, index: usize, value: 
     false
 }
 
+/// Reads an upvalue cell through its open register slot or closed value.
+pub(crate) fn read_cell(vm: &Vm, upval: UpvalId) -> Value {
+    let raw = upval.raw();
+    if let Some(slot) = slot_for_raw(vm, raw) {
+        return vm
+            .regs
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+    }
+    vm.heap
+        .upvalues
+        .get_raw(raw)
+        .map_or(Value::UNDEFINED, |cell| cell.value)
+}
+
+/// Writes an upvalue cell, through its open register slot or closed value.
+pub(crate) fn write_cell(vm: &mut Vm, upval: UpvalId, value: Value) -> bool {
+    let raw = upval.raw();
+    if let Some(slot) = slot_for_raw(vm, raw) {
+        if let Some(reg) = vm.regs.get_mut(slot as usize) {
+            *reg = value;
+            return true;
+        }
+        return false;
+    }
+    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+        cell.value = value;
+        return true;
+    }
+    false
+}
+
 fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
     let frame = vm.frames.get(frame_index)?;
     let header = vm.heap.header(frame.closure);

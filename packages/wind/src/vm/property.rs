@@ -272,7 +272,9 @@ pub fn set_property(
         return Ok(wrote);
     }
     if header.kind != ObjectKind::TypedArray
-        && (header.kind == ObjectKind::Array || header.elements.is_some())
+        && (header.kind == ObjectKind::Array
+            || header.kind == ObjectKind::Arguments
+            || header.elements.is_some())
         && let Some(index) = atom_index(vm, atom)
     {
         return set_ordinary_index(vm, host, id, target, index, value, strict);
@@ -329,6 +331,12 @@ pub fn has_property(
             let result = host.host_has_prop(vm, header.host_handle(), key);
             vm.exit_roots(base);
             return result;
+        }
+        if header.kind == ObjectKind::Arguments
+            && let Some(index) = super::property_cold::atom_index(vm, atom)
+            && super::arguments::is_mapped(vm, current, index)
+        {
+            return Ok(true);
         }
         if header.kind == ObjectKind::TypedArray
             && is_integer_indexed(vm, current)
@@ -521,6 +529,9 @@ fn get_index(
     }
     if let Some(id) = recv.as_object() {
         let header = vm.heap.header(id);
+        if let Some(value) = super::arguments::read_mapped(vm, id, index) {
+            return Ok(value);
+        }
         if header.kind == ObjectKind::Host {
             return host.host_get_elem(vm, header.host_handle(), index);
         }
@@ -619,6 +630,9 @@ fn set_ordinary_index(
     strict: bool,
 ) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
+    if super::arguments::write_mapped(vm, id, index, value) {
+        return Ok(true);
+    }
     if let Some(elements_id) = header.elements
         && vm
             .heap

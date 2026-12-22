@@ -182,6 +182,13 @@ pub struct GeneratorData {
     pub saved_upvalues: Vec<(u16, UpvalId)>,
 }
 
+/// Mapping cells of a mapped `arguments` object, indexed by element index.
+#[derive(Clone, Debug, Default)]
+pub struct ArgumentsData {
+    /// `Some` only for indices linked to a parameter binding.
+    pub map: Vec<Option<UpvalId>>,
+}
+
 /// Stack of an error object: compact until something reads it, since most are never read.
 #[derive(Clone, Debug)]
 pub enum StackTraceData {
