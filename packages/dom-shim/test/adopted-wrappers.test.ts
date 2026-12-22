@@ -26,6 +26,9 @@ const fake = vi.hoisted(() => {
     children: number[];
   }
   class FakeHandle {
+    static parseXml(): undefined {
+      return undefined;
+    }
     nodes = new Map<number, FakeNode>();
     nextId = 0;
     constructor() {
@@ -116,8 +119,8 @@ beforeEach(() => {
   installDetachedWrapperHooks(dom);
 });
 
-// Replaces what the host shows with a tree moved out of a parsed XML document, whose nodes keep
-// parser wrappers in the page. Reading the body makes a wrapper that keeps that document.
+// Replaces what the host shows with a tree of XML that is not well-formed, whose nodes keep parser
+// wrappers in the page. Reading the body makes a wrapper that keeps that document.
 function swap(): ParsedElement {
   for (const id of dom.childIds(HOST)) dom.removeNode(id);
   const section = new DOMParser().parseFromString("", "text/xml").body?.firstChild;

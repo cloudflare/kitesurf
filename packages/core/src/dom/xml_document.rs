@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The document an XMLHttpRequest XML response parses into. The response's bytes are decoded,
+//! The document an XML string or an XMLHttpRequest XML response parses into. A response is decoded,
 //! parsed by roxmltree, which rejects markup that is not well-formed, and its tree is copied into
 //! a wave document with each name's namespace and prefix, so the page never holds the body.
 
@@ -50,29 +50,7 @@ impl XmlDocument {
     /// returns null.
     pub fn parse(bytes: &[u8], charset: Option<String>, base_url: &str) -> Option<XmlDocument> {
         let (encoding, text) = decode(bytes, charset.as_deref())?;
-        let doctype = leading_doctype(&text);
-        let (handle, exact_names) = match parse_tree(&text, doctype.as_ref())? {
-            Parsed::Tree(tree) => {
-                let handle = DomHandle::build_with(
-                    text.len(),
-                    base_url,
-                    false,
-                    1280,
-                    720,
-                    |resolved_base, scripting, viewport_w, viewport_h| {
-                        build_document(&tree, resolved_base, scripting, viewport_w, viewport_h)
-                    },
-                );
-                (handle, true)
-            }
-            Parsed::Unchecked => (DomHandle::new(&text, base_url), false),
-        };
-        Some(XmlDocument {
-            handle,
-            encoding,
-            doctype,
-            exact_names,
-        })
+        Self::from_text(&text, encoding, base_url)
     }
 
     /// Whether the document's elements and attributes carry the namespaces and prefixes the
@@ -107,6 +85,45 @@ impl XmlDocument {
     #[wasm_bindgen(js_name = "intoHandle")]
     pub fn into_handle(self) -> DomHandle {
         self.handle
+    }
+}
+
+impl XmlDocument {
+    fn from_text(text: &str, encoding: &'static Encoding, base_url: &str) -> Option<XmlDocument> {
+        let doctype = leading_doctype(text);
+        let (handle, exact_names) = match parse_tree(text, doctype.as_ref())? {
+            Parsed::Tree(tree) => {
+                let handle = DomHandle::build_with(
+                    text.len(),
+                    base_url,
+                    false,
+                    1280,
+                    720,
+                    |resolved_base, scripting, viewport_w, viewport_h| {
+                        build_document(&tree, resolved_base, scripting, viewport_w, viewport_h)
+                    },
+                );
+                (handle, true)
+            }
+            Parsed::Unchecked => (DomHandle::new(text, base_url), false),
+        };
+        Some(XmlDocument {
+            handle,
+            encoding,
+            doctype,
+            exact_names,
+        })
+    }
+}
+
+#[wasm_bindgen]
+impl DomHandle {
+    /// An XML string as a document, or `undefined` when it is not well-formed. The string is
+    /// decoded already, so an encoding that its declaration names does not count.
+    #[wasm_bindgen(js_name = "parseXml")]
+    pub fn parse_xml(text: &str, base_url: &str) -> Option<XmlDocument> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        XmlDocument::from_text(text, UTF_8, base_url)
     }
 }
 
