@@ -95,7 +95,7 @@ pub(super) fn keep_checks(
     }
 }
 
-impl BodyScanner<'_> {
+impl BodyScanner<'_, RefTracker> {
     fn names_in(&mut self, function: StmtId) -> Vec<Atom> {
         if let RefTracker::Found(names) = &mut self.tracker {
             names.piece += 1;

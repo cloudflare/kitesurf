@@ -9,7 +9,7 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::Resolved;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{AstArena, ExprId, ExprKind, MemberProp};
+use crate::parser::ast::{AstArena, BinaryOp, ExprId, ExprKind, MemberProp};
 
 impl Compiler<'_> {
     /// Whether evaluating `right` can change the local that `left` names. Any code that runs,
@@ -19,14 +19,14 @@ impl Compiler<'_> {
         left: ExprId,
         right: ExprId,
     ) -> Result<bool, JsError> {
-        let ExprKind::Identifier(atom) = self.arena.expr(unwrap_paren(self.arena, left)).kind
-        else {
+        let Some(atom) = named_result(self.arena, left) else {
             return Ok(false);
         };
-        if self.local_binding(atom).is_some_and(|b| b.captured) {
+        let shared = !self.locals_are_private();
+        if shared && self.local_binding(atom).is_some_and(|b| b.captured) {
             return Ok(self.const_expr_value(right).is_none() && !self.is_inert(right)?);
         }
-        Ok(may_assign(self.arena, right, atom))
+        Ok(may_assign(self.arena, right, atom, shared))
     }
 
     /// Whether evaluating `value` runs no user code and cannot throw: a global or `with` name may
@@ -55,16 +55,47 @@ impl Compiler<'_> {
     }
 }
 
+/// The local whose register can stand for the value of `expr`, because the value was just
+/// assigned to it or is the same.
+fn named_result(arena: &AstArena, expr: ExprId) -> Option<Atom> {
+    let mut expr = unwrap_paren(arena, expr);
+    if let ExprKind::Binary {
+        op: BinaryOp::BitOr,
+        left,
+        ..
+    } = arena.expr(expr).kind
+    {
+        expr = unwrap_paren(arena, left);
+    }
+    let target = match arena.expr(expr).kind {
+        ExprKind::Update {
+            prefix: true, arg, ..
+        } => arg,
+        ExprKind::Assign { target, .. } => target,
+        _ => expr,
+    };
+    match arena.expr(unwrap_paren(arena, target)).kind {
+        ExprKind::Identifier(atom) => Some(atom),
+        _ => None,
+    }
+}
+
 /// Whether `expr` may assign the local `name`, directly or through a call. A closure over the
-/// local can be created after this code is compiled, so a call counts for every local.
-fn may_assign(arena: &AstArena, expr: ExprId, name: Atom) -> bool {
+/// local can be created after this code is compiled, so a call counts for every `shared` local.
+fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> bool {
     if expr.is_none() {
         return false;
     }
-    let sub = |expr: ExprId| may_assign(arena, expr, name);
+    let sub = |expr: ExprId| may_assign(arena, expr, name, shared);
     match &arena.expr(expr).kind {
-        ExprKind::Assign { target, value, .. } => assigns(arena, *target, name) || sub(*value),
-        ExprKind::Update { arg, .. } => assigns(arena, *arg, name),
+        ExprKind::Assign { target, value, .. } => {
+            assigns(arena, *target, name, shared) || sub(*value)
+        }
+        ExprKind::Update { arg, .. } => assigns(arena, *arg, name, shared),
+        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } if !shared => {
+            sub(*callee) || arena.expr_items(*args).iter().any(|&arg| sub(arg))
+        }
+        ExprKind::Spread { arg } if !shared => sub(*arg),
         ExprKind::Member {
             object, property, ..
         } => sub(*object) || matches!(property, MemberProp::Expr(key) if sub(*key)),
@@ -93,10 +124,10 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom) -> bool {
     }
 }
 
-fn assigns(arena: &AstArena, target: ExprId, name: Atom) -> bool {
+fn assigns(arena: &AstArena, target: ExprId, name: Atom, shared: bool) -> bool {
     let target = unwrap_paren(arena, target);
     match arena.expr(target).kind {
         ExprKind::Identifier(atom) => atom == name,
-        _ => may_assign(arena, target, name),
+        _ => may_assign(arena, target, name, shared),
     }
 }

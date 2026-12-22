@@ -475,7 +475,6 @@ impl<'a> SinglePass<'a> {
                 let f = &mut self.funcs[self.cur_func];
                 f.insert_word(update_start, 0, span);
                 f.insert_word(update_start, header, span);
-                f.labels[update_label] = Some(update_start);
             }
         }
         self.restore(after_body);

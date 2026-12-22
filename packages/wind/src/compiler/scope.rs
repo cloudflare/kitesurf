@@ -21,8 +21,8 @@ pub(crate) mod small_collections;
 pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
 pub(crate) use refscan::{
-    analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
-    expr_references_any,
+    Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
+    expr_references_any, visit_expr, visit_function,
 };
 
 /// Bound name with its source span.

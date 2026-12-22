@@ -10,6 +10,7 @@ use crate::compiler::bytecode::{
     decode_sbx, decode_sjx,
 };
 use crate::host::HostHooks;
+use crate::tuning;
 use crate::value::{ObjectId, Value};
 
 use super::dispatch_cold::{
@@ -23,6 +24,7 @@ use super::call::fast_return;
 use super::compare_jumps::{compare_slow, compare_values, is_prim};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
+use super::indexed_ops::{self, Ran};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 macro_rules! reload_top {
@@ -530,6 +532,9 @@ impl Vm {
                         apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
                     }
                 }
+                Opcode::GetElemAt => get_at!(self, host, pin, word, ipc, pc, chunk_id, reg_base),
+                Opcode::SetElemAt => set_at!(self, host, pin, word, ipc, pc, chunk_id, reg_base),
+                Opcode::AddWrap => add_wrap!(self, host, pin, word, ipc, pc, chunk_id, reg_base),
                 Opcode::GetGlobalSlot => {
                     let a = decode_a(word);
                     let value = self.global_at(decode_bx(word));
