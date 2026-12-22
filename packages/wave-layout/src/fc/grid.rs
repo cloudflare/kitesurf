@@ -191,6 +191,20 @@ impl Laid {
         )
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DenseKey {
+    fixed_row: Option<usize>,
+    fixed_column: Option<usize>,
+    row_span: usize,
+    column_span: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LineKey {
+    line: usize,
+    row_span: usize,
+    column_span: usize,
+}
+#[derive(Clone, Copy)]
 struct SlotSearch {
     fixed_row: Option<usize>,
     fixed_column: Option<usize>,
@@ -2864,6 +2878,7 @@ fn place(
     let minor = minor_extent(items, &occ, column_flow, (base_rows, base_cols), (ro, co));
     // Automatic placement starts at the first implicit track, which may precede the explicit grid.
     let (mut cr, mut cc) = (0, 0);
+    let mut dense_last: FxHashMap<DenseKey, (usize, usize)> = FxHashMap::default();
     for i in items.iter_mut() {
         let (fixed_row, fixed_column) = match (i.row.start, i.col.start) {
             (None, None) => (None, None),
@@ -2872,25 +2887,45 @@ fn place(
             _ => continue,
         };
         // A fixed position before the cursor belongs to the next row, or the next column.
-        let start = match (fixed_row, fixed_column) {
+        let old_start = match (fixed_row, fixed_column) {
             _ if dense => (0, 0),
             (Some(r), _) => (0, cc + usize::from(r < cr)),
             (_, Some(c)) => (cr + usize::from(c < cc), 0),
             _ => (cr, cc),
         };
-        let (r, c) = find_slot(
-            &occ,
-            SlotSearch {
-                fixed_row,
-                fixed_column,
-                row_span: i.row.span,
-                column_span: i.col.span,
-                column_flow,
-                start,
-                origin: (0, 0),
-                minor,
-            },
-        );
+        let key = DenseKey {
+            fixed_row,
+            fixed_column,
+            row_span: i.row.span,
+            column_span: i.col.span,
+        };
+        let start = if dense {
+            dense_last.get(&key).copied().unwrap_or(old_start)
+        } else {
+            old_start
+        };
+        let search = SlotSearch {
+            fixed_row,
+            fixed_column,
+            row_span: i.row.span,
+            column_span: i.col.span,
+            column_flow,
+            start,
+            origin: (0, 0),
+            minor,
+        };
+        let (r, c) = match find_slot(&occ, search) {
+            Some(slot) => {
+                if dense {
+                    dense_last.insert(key, slot);
+                }
+                slot
+            }
+            None => fallback_slot(SlotSearch {
+                start: old_start,
+                ..search
+            }),
+        };
         i.y = r;
         i.x = c;
         occ.mark(r, c, i.row.span, i.col.span);
@@ -2978,6 +3013,7 @@ fn place_line_locked_items(
     }
     let mut next_free: FxHashMap<usize, usize> = FxHashMap::default();
     let mut overflow_next: Vec<(isize, usize)> = Vec::new();
+    let mut dense_last: FxHashMap<LineKey, (usize, usize)> = FxHashMap::default();
     for i in items.iter_mut() {
         let (fixed_row, fixed_column) = match (i.row.start, i.col.start) {
             (Some(r), None) if !column_flow => (Some(normalize(r, ro, i.row.span)), None),
@@ -3004,24 +3040,43 @@ fn place_line_locked_items(
             } else {
                 next_free.get(&line).copied().unwrap_or(0)
             };
-            let start = if column_flow {
+            let old_start = if column_flow {
                 (first, line)
             } else {
                 (line, first)
             };
-            find_slot(
-                occ,
-                SlotSearch {
-                    fixed_row,
-                    fixed_column,
-                    row_span: i.row.span,
-                    column_span: i.col.span,
-                    column_flow,
-                    start,
-                    origin: (0, 0),
-                    minor: MAX_TRACKS,
-                },
-            )
+            let key = LineKey {
+                line,
+                row_span: i.row.span,
+                column_span: i.col.span,
+            };
+            let start = if dense {
+                dense_last.get(&key).copied().unwrap_or(old_start)
+            } else {
+                old_start
+            };
+            let search = SlotSearch {
+                fixed_row,
+                fixed_column,
+                row_span: i.row.span,
+                column_span: i.col.span,
+                column_flow,
+                start,
+                origin: (0, 0),
+                minor: MAX_TRACKS,
+            };
+            match find_slot(occ, search) {
+                Some(slot) => {
+                    if dense {
+                        dense_last.insert(key, slot);
+                    }
+                    slot
+                }
+                None => fallback_slot(SlotSearch {
+                    start: old_start,
+                    ..search
+                }),
+            }
         };
         i.y = r;
         i.x = c;
@@ -3098,7 +3153,7 @@ impl Occupancy {
     }
 }
 
-fn find_slot(occ: &Occupancy, input: SlotSearch) -> (usize, usize) {
+fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
     let SlotSearch {
         fixed_row: fr,
         fixed_column: fc,
@@ -3117,19 +3172,19 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> (usize, usize) {
         let r = r.min(lr);
         for c in start.1.min(lc)..=lc {
             if occ.fits(r, c, rs, cs) {
-                return (r, c);
+                return Some((r, c));
             }
         }
-        return (r, start.1.min(lc));
+        return None;
     }
     if let Some(c) = fc {
         let c = c.min(lc);
         for r in start.0.min(lr)..=lr {
             if occ.fits(r, c, rs, cs) {
-                return (r, c);
+                return Some((r, c));
             }
         }
-        return (start.0.min(lr), c);
+        return None;
     }
     if col_flow {
         let end = minor.saturating_sub(rs).min(lr).max(origin.0.min(lr));
@@ -3137,7 +3192,7 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> (usize, usize) {
             let first = if c == start.1 { start.0 } else { origin.0 };
             for r in first.min(end)..=end {
                 if occ.fits(r, c, rs, cs) {
-                    return (r, c);
+                    return Some((r, c));
                 }
             }
         }
@@ -3147,12 +3202,18 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> (usize, usize) {
             let first = if r == start.0 { start.1 } else { origin.1 };
             for c in first.min(end)..=end {
                 if occ.fits(r, c, rs, cs) {
-                    return (r, c);
+                    return Some((r, c));
                 }
             }
         }
     }
-    (start.0.min(lr), start.1.min(lc))
+    None
+}
+
+fn fallback_slot(input: SlotSearch) -> (usize, usize) {
+    let lr = MAX_TRACKS.saturating_sub(input.row_span.min(MAX_TRACKS));
+    let lc = MAX_TRACKS.saturating_sub(input.column_span.min(MAX_TRACKS));
+    (input.start.0.min(lr), input.start.1.min(lc))
 }
 fn normalize(v: isize, offset: usize, span: usize) -> usize {
     (v.saturating_add(offset as isize).max(0) as usize)
