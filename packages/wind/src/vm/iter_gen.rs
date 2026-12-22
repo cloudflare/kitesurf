@@ -11,7 +11,9 @@ use smallvec::SmallVec;
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, encode_abx};
+use crate::compiler::bytecode::{
+    ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx,
+};
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 
@@ -276,10 +278,6 @@ pub(crate) fn template_concat_window(
     Ok(value)
 }
 
-fn span_at(spans: &[Span], index: usize) -> Span {
-    spans.get(index).copied().unwrap_or_default()
-}
-
 /// Where the body of a generator function starts, and the chunk for the code before it once a
 /// call has made that. `None` means that the code of the function is not in memory.
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
@@ -307,13 +305,9 @@ fn build_prologue_chunk(
     code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
     code.push(0);
     code.push(encode_abx(Opcode::Return, 0, 0));
-    let mut spans = Vec::with_capacity(end + 3);
-    for index in 0..end {
-        spans.push(span_at(&body.spans, index));
-    }
-    spans.push(body.source_span);
-    spans.push(body.source_span);
-    spans.push(body.source_span);
+    let mut spans = body.spans.unpack();
+    spans.resize(end, Span::default());
+    spans.resize(end + 3, body.source_span);
     let chunk = ChunkBody {
         name: body.name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
@@ -328,7 +322,7 @@ fn build_prologue_chunk(
         upvalues: body.upvalues.clone(),
         handlers: body.handlers.clone(),
         child_chunks: body.child_chunks.clone(),
-        spans,
+        spans: SpanTable::pack(&spans),
         source_span: body.source_span,
         text_span: Span::default(),
         body_start: 0,

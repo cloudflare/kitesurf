@@ -997,7 +997,7 @@ impl<'a> Compiler<'a> {
             upvalues: f.upvalues,
             handlers,
             child_chunks: f.child_chunks,
-            spans: f.spans,
+            spans: SpanTable::pack(&f.spans),
             source_span: f.source_span,
             text_span: f.text_span,
             body_start,
