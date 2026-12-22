@@ -5,9 +5,12 @@
 //! What refers to what. Every list of the kinds and arenas that can hold a reference is in this
 //! file, because the collector frees whatever it is not told about.
 
+use core::ops::Range;
+
 use num_bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
+use super::parts::clip;
 use super::{
     ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_TRACE,
     FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
@@ -33,6 +36,51 @@ pub(crate) trait Edges {
 /// It has no default, so that a new kind of slot cannot forget to say what it holds.
 pub(crate) trait Trace {
     fn trace(&self, edges: &mut impl Edges);
+}
+
+/// Content with all its references in one list, so that a part of it can be read alone. It has to
+/// be the content that `BufferBytes::entries` counts.
+pub(crate) trait TraceEntries: Trace {
+    fn trace_entries(&self, range: Range<usize>, edges: &mut impl Edges);
+}
+
+impl TraceEntries for ElementsKind {
+    /// The array can be sparse by now, and then a position says nothing.
+    fn trace_entries(&self, range: Range<usize>, edges: &mut impl Edges) {
+        match self {
+            Self::PackedValues(values) => {
+                let part = clip(values, range).iter();
+                part.for_each(|&value| edges.value(value));
+            }
+            _ => self.trace(edges),
+        }
+    }
+}
+
+impl TraceEntries for DictObject {
+    fn trace_entries(&self, range: Range<usize>, edges: &mut impl Edges) {
+        for entry in clip(self.slots(), range) {
+            edges.value(entry.value);
+            edges.value(entry.setter);
+        }
+    }
+}
+
+impl TraceEntries for MapData {
+    fn trace_entries(&self, range: Range<usize>, edges: &mut impl Edges) {
+        for &(key, value) in clip(self.entries(), range) {
+            edges.value(key);
+            edges.value(value);
+        }
+    }
+}
+
+impl TraceEntries for SetData {
+    fn trace_entries(&self, range: Range<usize>, edges: &mut impl Edges) {
+        for &value in clip(self.entries(), range) {
+            edges.value(value);
+        }
+    }
 }
 
 impl Trace for ElementsKind {
@@ -262,6 +310,16 @@ fn revisit<T: BufferBytes + Trace>(arena: &mut Arena<T>, work: &mut Work) {
     arena.begin_collection(work.full, |_, content| content.trace(work));
 }
 
+/// As `revisit`, for the arenas whose values are written to by the entry.
+fn revisit_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, work: &mut Work) {
+    arena.revisit_parts(|content, range| {
+        if !work.full {
+            content.trace_entries(range, work);
+        }
+    });
+    revisit(arena, work);
+}
+
 struct Through<'a> {
     heap: &'a Heap,
     visit: &'a mut dyn FnMut(Value),
@@ -430,15 +488,15 @@ impl Heap {
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);
         revisit(bigints, work);
-        revisit(&mut elements.slots, work);
+        revisit_large(&mut elements.slots, work);
         revisit(overflows, work);
-        revisit(dicts, work);
+        revisit_large(dicts, work);
         revisit(closures, work);
         revisit(upvalues, work);
         revisit(array_buffers, work);
         revisit(typed_arrays, work);
-        revisit(maps, work);
-        revisit(sets, work);
+        revisit_large(maps, work);
+        revisit_large(sets, work);
         revisit(finalization_registries, work);
         revisit(proxies, work);
         revisit(regexps, work);
@@ -490,16 +548,27 @@ impl Heap {
                 content.trace(edges);
             }
         }
+        fn clean_parts<T: BufferBytes + TraceEntries>(arena: &Arena<T>, edges: &mut impl Edges) {
+            for (raw, content) in arena.iter_live().filter(|&(raw, _)| arena.is_clean(raw)) {
+                if !arena.parts().is_noted(raw) {
+                    content.trace(edges);
+                    continue;
+                }
+                for range in arena.parts().others(raw, content.entries()) {
+                    content.trace_entries(range, edges);
+                }
+            }
+        }
         clean(&self.strings.dynamic, edges);
         clean(&self.symbols, edges);
-        clean(&self.elements.slots, edges);
+        clean_parts(&self.elements.slots, edges);
         clean(&self.overflows, edges);
-        clean(&self.dicts, edges);
+        clean_parts(&self.dicts, edges);
         clean(&self.closures, edges);
         clean(&self.upvalues, edges);
         clean(&self.typed_arrays, edges);
-        clean(&self.maps, edges);
-        clean(&self.sets, edges);
+        clean_parts(&self.maps, edges);
+        clean_parts(&self.sets, edges);
         clean(&self.finalization_registries, edges);
         clean(&self.proxies, edges);
         clean(&self.regexps, edges);

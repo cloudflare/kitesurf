@@ -93,6 +93,10 @@ pub(crate) struct OrderedTable<E> {
 }
 
 impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         let entries = self.entries.capacity() * core::mem::size_of::<E>();
@@ -171,12 +175,13 @@ impl<E: Entry> OrderedTable<E> {
         self.live += 1;
     }
 
-    pub(crate) fn remove(&mut self, at: usize, hash: Option<u32>) {
+    /// Returns whether other entries have moved.
+    pub(crate) fn remove(&mut self, at: usize, hash: Option<u32>) -> bool {
         self.entries[at] = E::HOLE;
         self.live -= 1;
         if self.live == 0 {
             self.clear();
-            return;
+            return false;
         }
         if let Some(hash) = hash
             && let Some(side) = &mut self.side
@@ -189,9 +194,11 @@ impl<E: Entry> OrderedTable<E> {
         while self.entries[self.first as usize].key().is_empty() {
             self.first += 1;
         }
-        if self.entries.len() - self.len() > self.len().max(SCAN_LIMIT) {
+        let is_sparse = self.entries.len() - self.len() > self.len().max(SCAN_LIMIT);
+        if is_sparse {
             self.compact();
         }
+        is_sparse
     }
 
     pub(crate) fn clear(&mut self) {

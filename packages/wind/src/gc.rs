@@ -22,6 +22,8 @@ mod gray;
 mod mark;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod pace_tests;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod part_tests;
 mod sweep;
 mod weak;
 #[cfg(test)]

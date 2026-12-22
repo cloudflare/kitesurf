@@ -11,9 +11,9 @@ use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
-use crate::vm::property_cold::{atom_index, convert_to_dict, private_dict_mut};
+use crate::vm::property_cold::{atom_index, convert_to_dict};
 
-use super::{bump_proto_if_needed, write_own_slot};
+use super::{bump_proto_if_needed, type_error, write_own_slot};
 
 /// Gives up the shape of an object that a script seems to use as a map. Every key of a map would
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
@@ -25,6 +25,29 @@ pub(super) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Resul
         && !vm.heap.shapes.expects_computed(header.shape, atom);
     if is_map {
         convert_to_dict(vm, id)?;
+    }
+    Ok(())
+}
+
+/// Objects that serve as a map get one key after the other. The collector then only has to look at
+/// the end of the dictionary, and not at everything that was stored before.
+fn add_to_dict(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    flags: PropertyFlags,
+    value: Value,
+) -> Result<(), JsError> {
+    convert_to_dict(vm, id)?;
+    let raw = vm.heap.header(id).aux;
+    let dicts = &mut vm.heap.dicts;
+    let end = dicts.get_raw(raw).map_or(0, |dict| dict.slots().len());
+    let dict = dicts.get_raw_mut_at(raw, end);
+    let mut dict = dict.ok_or_else(|| type_error("invalid dict"))?;
+    let replaced = dict.insert(atom, flags, value, Value::UNDEFINED);
+    drop(dict);
+    if replaced.is_some() {
+        dicts.note_write(raw);
     }
     Ok(())
 }
@@ -41,7 +64,7 @@ pub(crate) fn add_property(
     let mut header = vm.heap.header(id);
     header.shape = vm.heap.shapes.transition(header.shape, atom, flags);
     if header.shape == ShapeId::DICT {
-        private_dict_mut(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
+        add_to_dict(vm, id, atom, flags, value)?;
     } else {
         let shape = vm.heap.shapes.shape(header.shape);
         let offset = shape.map_or(0, |shape| shape.last_slot().offset);

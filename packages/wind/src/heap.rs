@@ -13,6 +13,7 @@ pub(crate) mod external;
 mod ordered;
 mod pace;
 mod pages;
+mod parts;
 pub mod promise;
 mod trace;
 mod trim;

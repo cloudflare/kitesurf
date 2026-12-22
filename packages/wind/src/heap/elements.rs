@@ -115,6 +115,13 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
 }
 
 impl super::arena::BufferBytes for ElementsKind {
+    fn entries(&self) -> usize {
+        match self {
+            Self::PackedValues(data) => data.len(),
+            _ => 0,
+        }
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         match self {
@@ -400,6 +407,26 @@ impl ElementsArena {
         self.slots.get_raw_mut(id.raw())
     }
 
+    /// As `get_mut`, for a change that stores nothing but the element at `index`, which may be
+    /// the one behind the last.
+    #[inline(always)]
+    pub(crate) fn get_mut_at(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+    ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.slots.get_raw_mut_at(id.raw(), index as usize)
+    }
+
+    /// As `get_mut_same_bytes`, for a change that only takes the last element away.
+    #[inline(always)]
+    pub(crate) fn get_mut_to_pop(
+        &mut self,
+        id: ElementsId,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
+    }
+
     /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
     #[inline(always)]
     pub fn get_mut_same_bytes(
@@ -424,7 +451,7 @@ impl ElementsArena {
                 }
                 *slot = value;
                 if value.is_gc_managed() {
-                    self.slots.note_write(id.raw());
+                    self.slots.note_write_at(id.raw(), position);
                 }
             }
             ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
@@ -469,7 +496,7 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(mut kind) = self.get_mut(id) else {
+        let Some(mut kind) = self.get_mut_at(id, index) else {
             return false;
         };
         kind.set(index, value);

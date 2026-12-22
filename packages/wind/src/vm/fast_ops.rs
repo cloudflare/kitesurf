@@ -50,7 +50,7 @@ pub(super) fn append_array_element(
     {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut(elements)?;
+    let mut kind = vm.heap.elements.get_mut_at(elements, index)?;
     if matches!(*kind, ElementsKind::Sparse(_)) {
         return None;
     }
