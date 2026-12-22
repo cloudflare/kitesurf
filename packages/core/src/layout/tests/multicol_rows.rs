@@ -1,0 +1,162 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Rows of columns (`column-height`, `column-wrap`) and column payloads across a split.
+
+use crate::DomHandle;
+use wave_layout::fragment::FragmentPayload;
+
+fn payloads(dom: &DomHandle, selector: &str) -> Vec<FragmentPayload> {
+    let id = dom.query_selector(selector).expect("query parses");
+    assert!(id > 0, "selector must match: {selector}");
+    let node = dom.resolve_node_id(id as u32).expect("live element");
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    tree.fragments_for_node(node)
+        .iter()
+        .filter_map(|&frag_id| tree.get(frag_id).map(|f| f.payload()))
+        .collect()
+}
+
+#[test]
+fn split_multicol_keeps_column_payload() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\">\
+        <div style=\"columns:2;column-gap:0;width:200px;height:100px;column-fill:auto\">\
+        <div id=i style=\"columns:2;column-gap:20px;column-rule:4px solid red;column-fill:auto;\
+        height:150px\"><div style=\"height:280px\"></div></div></div>";
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let found = payloads(&dom, "#i");
+    assert_eq!(found.len(), 2, "fragment count: {found:?}");
+    for payload in &found {
+        assert!(
+            matches!(payload, FragmentPayload::Columns(_)),
+            "payload: {payload:?}"
+        );
+    }
+}
+
+/// Container height, then the client rects of each child relative to the container.
+fn rows(style: &str, children: &str) -> (f32, Vec<Vec<[f32; 4]>>) {
+    let html = format!(
+        "<!DOCTYPE html><body style=\"margin:0\">\
+         <div id=m style=\"columns:2;column-gap:0;width:100px;{style}\">{children}</div>"
+    );
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let node = |selector: &str| {
+        let id = dom.query_selector(selector).expect("query parses");
+        (id > 0).then_some(id as u32)
+    };
+    let container = dom.test_get_inline_aware_rect(node("#m").expect("container"));
+    let rects = (1..)
+        .map_while(|index| node(&format!("#m > :nth-child({index})")))
+        .map(|child| {
+            let rects = dom.test_client_rects(child);
+            rects.iter().map(|r| [r.0, r.1, r.2, r.3]).collect()
+        })
+        .collect();
+    (container.3, rects)
+}
+
+fn assert_rows(style: &str, children: &str, height: f32, want: &[&[[f32; 4]]]) {
+    let (got_height, got) = rows(style, children);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+    let same = got.len() == want.len()
+        && got.iter().zip(want).all(|(got, want)| {
+            got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want.iter())
+                    .all(|(a, b)| a.iter().zip(b).all(|(a, b)| near(*a, *b)))
+        });
+    assert!(
+        near(got_height, height) && same,
+        "{style}: {got_height} {got:?}, want {height} {want:?}"
+    );
+}
+
+const TALL: &str = "<div style=\"height:60px\"></div>";
+
+#[test]
+fn a_column_height_puts_columns_in_rows() {
+    let balanced: &[[f32; 4]] = &[
+        [0.0, 0.0, 50.0, 25.0],
+        [50.0, 0.0, 50.0, 25.0],
+        [0.0, 41.0, 50.0, 5.0],
+        [50.0, 41.0, 50.0, 5.0],
+    ];
+    let filled: &[[f32; 4]] = &[
+        [0.0, 0.0, 50.0, 25.0],
+        [50.0, 0.0, 50.0, 25.0],
+        [0.0, 41.0, 50.0, 10.0],
+    ];
+    assert_rows("column-height:25px", TALL, 66.0, &[balanced]);
+    assert_rows("column-height:25px;column-fill:auto", TALL, 66.0, &[filled]);
+    assert_rows("column-height:25px;height:40px", TALL, 40.0, &[balanced]);
+    let low = "column-wrap:wrap;height:25px;column-fill:auto";
+    assert_rows(low, TALL, 25.0, &[filled]);
+}
+
+#[test]
+fn the_last_row_keeps_its_full_height() {
+    let small = "<div style=\"height:10px\"></div>";
+    let halves: &[[f32; 4]] = &[[0.0, 0.0, 50.0, 5.0], [50.0, 0.0, 50.0, 5.0]];
+    assert_rows("column-height:25px;row-gap:7px", small, 25.0, &[halves]);
+}
+
+#[test]
+fn columns_without_wrapping_stay_in_one_row() {
+    let nowrap: &[[f32; 4]] = &[
+        [0.0, 0.0, 50.0, 25.0],
+        [50.0, 0.0, 50.0, 25.0],
+        [100.0, 0.0, 50.0, 10.0],
+    ];
+    let style = "column-height:25px;column-wrap:nowrap";
+    assert_rows(style, TALL, 25.0, &[nowrap]);
+    let capped: &[[f32; 4]] = &[[0.0, 0.0, 50.0, 30.0], [50.0, 0.0, 50.0, 30.0]];
+    assert_rows("column-height:50px;height:40px", TALL, 40.0, &[capped]);
+}
+
+#[test]
+fn forced_breaks_fill_rows_of_their_own_height() {
+    let children = "<div style=\"break-after:column;height:20px\"></div>\
+        <div style=\"break-after:column;height:10px\"></div>\
+        <div style=\"break-after:column;height:50px\"></div>\
+        <div style=\"height:10px\"></div>";
+    assert_rows(
+        "column-wrap:wrap;row-gap:10px",
+        children,
+        80.0,
+        &[
+            &[[0.0, 0.0, 50.0, 20.0]],
+            &[[50.0, 0.0, 50.0, 10.0]],
+            &[[0.0, 30.0, 50.0, 50.0]],
+            &[[50.0, 30.0, 50.0, 10.0]],
+        ],
+    );
+}
+
+#[test]
+fn a_row_goes_on_after_a_spanner() {
+    let children = "<div style=\"height:10px\"></div>\
+        <div style=\"column-span:all;height:5px\"></div><div style=\"height:60px\"></div>";
+    assert_rows(
+        "column-height:25px",
+        children,
+        66.0,
+        &[
+            &[[0.0, 0.0, 50.0, 5.0], [50.0, 0.0, 50.0, 5.0]],
+            &[[0.0, 5.0, 100.0, 5.0]],
+            &[
+                [0.0, 10.0, 50.0, 15.0],
+                [50.0, 10.0, 50.0, 15.0],
+                [0.0, 41.0, 50.0, 15.0],
+                [50.0, 41.0, 50.0, 15.0],
+            ],
+        ],
+    );
+}

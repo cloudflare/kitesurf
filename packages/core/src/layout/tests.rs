@@ -136,5 +136,6 @@ mod word_shaping;
 mod zero_size_block_rect;
 mod multicol;
 mod multicol_evicted_text;
+mod multicol_rows;
 mod natural_sizes;
 mod percentage_heights;

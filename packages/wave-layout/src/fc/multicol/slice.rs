@@ -345,9 +345,23 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
     if breaks.end <= EPS {
         return 0;
     }
-    let mut start = 0.0f32;
+    let Some((_, count)) = fill_strict(breaks, 0.0, height, MAX_COLUMNS) else {
+        return MAX_COLUMNS + 1;
+    };
+    let ends_forced = breaks.forced.iter().any(|&f| (f - breaks.end).abs() <= EPS);
+    count + usize::from(ends_forced)
+}
+
+/// Fill up to `max_columns` columns of `height` from `start`. Returns where the last one ends and
+/// how many were used, or `None` when a box that may not be split does not fit.
+pub(super) fn fill_strict(
+    breaks: &Breaks,
+    mut start: f32,
+    height: f32,
+    max_columns: usize,
+) -> Option<(f32, usize)> {
     let mut count = 0usize;
-    while start < breaks.end - EPS && count < MAX_COLUMNS {
+    while start < breaks.end - EPS && count < max_columns {
         let bottom = start + height;
         let mut cut = if let Some(forced) = breaks
             .forced
@@ -368,7 +382,7 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
                 .min_by(|x, y| x.0.total_cmp(&y.0))
             {
                 if a <= start + EPS {
-                    return MAX_COLUMNS + 1;
+                    return None;
                 }
                 candidate = candidate.min(a);
             }
@@ -380,20 +394,20 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
                 .min_by(|x, y| x.0.total_cmp(&y.0))
             {
                 if a <= start + EPS {
-                    return MAX_COLUMNS + 1;
+                    return None;
                 }
                 candidate = candidate.min(a);
             }
             if is_avoided(breaks, candidate) {
                 match earlier_cut(breaks, start, candidate) {
                     Some(earlier) => candidate = earlier,
-                    None => return MAX_COLUMNS + 1,
+                    None => return None,
                 }
             }
             if candidate < breaks.end - EPS
                 && breaks.first_top.is_some_and(|top| candidate <= top + EPS)
             {
-                return MAX_COLUMNS + 1;
+                return None;
             }
             candidate
         };
@@ -401,10 +415,7 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
         start = cut;
         count += 1;
     }
-    if breaks.forced.iter().any(|&f| (f - breaks.end).abs() <= EPS) {
-        count += 1;
-    }
-    count
+    Some((start, count))
 }
 
 fn slice_edges(
@@ -631,14 +642,20 @@ pub(super) fn split_fragment(
     if let Some(perspective) = tree.perspective_transform(frag_id) {
         tree.set_perspective_transform(bottom_id, Some(perspective.matrix), perspective.origin_pct);
     }
-    let top_payload = match evicted {
+    let mut top_payload = match evicted {
         Some(line_count) => FragmentPayload::EvictedInline { line_count },
         None => push_lines(tree, &top_lines, 0.0, axis),
     };
-    let bottom_payload = match evicted {
+    let mut bottom_payload = match evicted {
         Some(line_count) => FragmentPayload::EvictedInline { line_count },
         None => push_lines(tree, &bottom_lines, -cut_local, axis),
     };
+    if let FragmentPayload::Columns(index) = fragment.payload() {
+        if top_lines.is_empty() && bottom_lines.is_empty() {
+            top_payload = FragmentPayload::Columns(index);
+            bottom_payload = FragmentPayload::Columns(index);
+        }
+    }
     if let Some(top) = tree.get_mut(frag_id) {
         if axis.vertical {
             if axis.reversed {
