@@ -40,6 +40,7 @@ mod layout;
 mod paint;
 mod resources;
 mod style;
+mod style_change;
 mod svg_snapshot;
 #[cfg(test)]
 mod test_assets;
