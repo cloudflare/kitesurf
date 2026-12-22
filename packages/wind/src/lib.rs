@@ -20,6 +20,7 @@ pub(crate) mod nesting;
 pub mod parser;
 pub mod realm;
 pub mod shape;
+pub mod stored;
 pub mod string;
 pub mod value;
 pub mod vm;
