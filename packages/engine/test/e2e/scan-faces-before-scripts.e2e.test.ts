@@ -24,7 +24,8 @@ test("a parser script measures scanned non-Latin text in its own faces", async (
 
   const parserWidths: unknown = await page.evaluate("window.parserWidths");
   expect(parserWidths).toEqual(await page.evaluate(MEASURE));
-  // Noto Sans KR draws these four syllables at 0.92em each, far wider than four .notdef boxes,
-  // so the parser script did not measure tofu.
+  // Noto Sans KR draws these four syllables at 0.92em each. Without a face each one takes a
+  // full 1em, so a narrower span shows that the parser script measured the face.
   expect(Array.isArray(parserWidths) && parserWidths[0]).toBeGreaterThanOrEqual(4 * 40 * 0.8);
+  expect(Array.isArray(parserWidths) && parserWidths[0]).toBeLessThan(4 * 40);
 });

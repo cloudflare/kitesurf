@@ -5,7 +5,7 @@
 //! Additional hit-test, caret, inline geometry, transform, scroll, and sticky queries.
 
 use wave_dom::NodeId;
-use wave_text::bidi_segment::{collapse_whitespace_into, WhiteSpaceMode};
+use wave_text::bidi_segment::{collapse_whitespace_into, grapheme_boundaries, WhiteSpaceMode};
 
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
@@ -378,6 +378,13 @@ fn node_utf16_offset(doc: &wave_dom::Document, node: NodeId, byte_offset: usize)
     while end > 0 && !collapsed.is_char_boundary(end) {
         end -= 1;
     }
+    // A zero-width mark starts at the same x as the letter after it, so the nearest glyph can
+    // be inside a grapheme, where a caret cannot stand. Its end is at that x too.
+    let boundaries = grapheme_boundaries(&collapsed);
+    let next = boundaries.partition_point(|&boundary| (boundary as usize) < end);
+    let end = boundaries
+        .get(next)
+        .map_or(end, |&boundary| boundary as usize);
     collapsed[..end].encode_utf16().count().min(max_utf16)
 }
 
@@ -957,6 +964,7 @@ mod tests {
     use crate::query::{absolute_border_rect, bounding_client_rect};
     use crate::{BoxId, LayoutEngine};
     use wave_dom::Document;
+    use wave_text::bidi_segment::utf8_to_utf16_offset;
     use wave_text::TextContext;
 
     fn node(index: u32) -> NodeId {
@@ -1215,6 +1223,59 @@ mod tests {
             engine.scroll(),
         );
         assert_eq!(end, Some((text, 4)));
+    }
+
+    #[test]
+    fn zero_width_characters_keep_ranges_and_carets_in_order() {
+        let ltr = "a\u{301}b\u{6f22}\u{200b}\u{5b57}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}z";
+        let rtl = "\u{5d0}\u{5b8}\u{5d1}\u{5d2}";
+        for (source, direction, width) in [(ltr, "ltr", 48.0), (rtl, "rtl", 18.0)] {
+            let (doc, engine) = layout_html(&format!(
+                "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
+                 <div id='root' style='width:300px;font-size:10px;direction:{direction}'>\
+                 {source}</div></body></html>"
+            ));
+            let text = first_text_child(&doc, query_node(&doc, "root"));
+            let (tree, scroll) = (engine.fragments(), engine.scroll());
+            let bounds = text_node_rect(tree, text, scroll).expect("text rect");
+            close(bounds.width, width);
+
+            let is_rtl = direction == "rtl";
+            let mut pen = 0.0;
+            for (start, ch) in source.char_indices() {
+                let end = start + ch.len_utf8();
+                let range = text_range_rects(tree, text, start, end, scroll)[0];
+                let near = if is_rtl {
+                    bounds.x + bounds.width - range.x - range.width
+                } else {
+                    range.x - bounds.x
+                };
+                close(near, pen);
+                pen += range.width;
+            }
+            close(pen, width);
+
+            let stops: Vec<usize> = grapheme_boundaries(source)
+                .into_iter()
+                .map(|boundary| utf8_to_utf16_offset(source, boundary as usize))
+                .collect();
+            let carets: Vec<usize> = (0..width as usize)
+                .map(|step| {
+                    let along = step as f32 + 0.5;
+                    let x = if is_rtl { width - along } else { along };
+                    let at = point(bounds.x + x, bounds.y + bounds.height * 0.5);
+                    caret_from_point(tree, &doc, at, scroll).expect("caret").1
+                })
+                .collect();
+            assert!(carets.is_sorted(), "{direction} {carets:?}");
+            assert!(
+                carets.iter().all(|caret| stops.contains(caret)),
+                "{direction} {carets:?} {stops:?}"
+            );
+            assert!(carets.contains(&stops[1]), "{direction} {carets:?}");
+            assert_eq!(carets.first(), stops.first(), "{direction}");
+            assert_eq!(carets.last(), stops.last(), "{direction}");
+        }
     }
 
     #[test]

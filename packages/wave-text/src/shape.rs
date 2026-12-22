@@ -12,11 +12,15 @@ use harfrust::{
     shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, Language, ShapeOptions,
     ShapePlan, ShaperFont, Tag,
 };
-use icu_properties::props::{DefaultIgnorableCodePoint, EmojiPresentation, GeneralCategory};
+use icu_properties::props::{
+    DefaultIgnorableCodePoint, EastAsianWidth, EmojiPresentation, ExtendedPictographic,
+    GeneralCategory,
+};
 use icu_properties::{CodePointMapData, CodePointSetData};
 use linebender_resource_handle::Blob;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Default cap on cached word shapes across all font buckets.
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
@@ -28,6 +32,8 @@ const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
 const PAIR_CACHE_MAX_ENTRIES: usize = 2048;
 const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
+const FALLBACK_WIDE_RATIO: f32 = 1.0;
+const FALLBACK_HALF_RATIO: f32 = 0.5;
 const WORD_KEY_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const DEFAULT_WEIGHT: f32 = 400.0;
 const KERN_TAG: Tag = Tag::new(b"kern");
@@ -2001,11 +2007,11 @@ fn sum_trailing_advance(glyphs: &[ShapedGlyph], trim_local: usize, is_vertical: 
     total
 }
 fn measure_fallback_advance(params: &ShapeRunParams<'_>, trim_local_offset: usize) -> (f32, f32) {
-    let base = FALLBACK_ADVANCE_RATIO * params.font_size_px;
     if params.text.is_ascii() {
+        let base = FALLBACK_ADVANCE_RATIO * params.font_size_px;
         return measure_ascii_fallback_advance(params, base, trim_local_offset);
     }
-    measure_unicode_fallback_advance(params, base, trim_local_offset)
+    measure_unicode_fallback_advance(params, trim_local_offset)
 }
 
 fn measure_ascii_fallback_advance(
@@ -2038,25 +2044,76 @@ fn measure_ascii_fallback_advance(
     (total, trailing)
 }
 
+/// One character of text that no font covers, with its advance in em.
+/// Measuring and shaping both read these, so a line is as wide as its words were measured.
+struct FallbackChar {
+    offset: usize,
+    ch: char,
+    ratio: f32,
+    starts_grapheme: bool,
+}
+
+fn fallback_chars(text: &str) -> impl Iterator<Item = FallbackChar> + '_ {
+    text.grapheme_indices(true).flat_map(|(start, grapheme)| {
+        let is_one_glyph = is_one_wide_glyph(grapheme);
+        grapheme.char_indices().map(move |(local, ch)| {
+            let ratio = match (is_one_glyph, local) {
+                (true, 0) => FALLBACK_WIDE_RATIO,
+                (true, _) => 0.0,
+                (false, _) => fallback_ratio(ch),
+            };
+            FallbackChar {
+                offset: start + local,
+                ch,
+                ratio,
+                starts_grapheme: local == 0,
+            }
+        })
+    })
+}
+
+/// Whether a grapheme of several characters draws as a single full-width glyph: an emoji
+/// sequence, a flag, or a wide letter with its marks or conjoining vowels.
+fn is_one_wide_glyph(grapheme: &str) -> bool {
+    let mut chars = grapheme.chars();
+    let (Some(base), Some(_)) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let is_joined_emoji = grapheme.contains('\u{200D}')
+        && CodePointSetData::new::<ExtendedPictographic>().contains(base);
+    is_joined_emoji
+        || emoji_presentation_for_text(grapheme)
+        || fallback_ratio(base) == FALLBACK_WIDE_RATIO
+}
+
+/// Advance in em of a character that no font covers, from its Unicode properties.
+/// Letters of other scripts vary too much between fonts, so they share a middle value.
+fn fallback_ratio(ch: char) -> f32 {
+    let is_mark = matches!(
+        CodePointMapData::<GeneralCategory>::new().get(ch),
+        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark
+    );
+    if is_mark || CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch) {
+        return 0.0;
+    }
+    match CodePointMapData::<EastAsianWidth>::new().get(ch) {
+        EastAsianWidth::Wide | EastAsianWidth::Fullwidth => FALLBACK_WIDE_RATIO,
+        EastAsianWidth::Halfwidth => FALLBACK_HALF_RATIO,
+        _ => FALLBACK_ADVANCE_RATIO,
+    }
+}
+
 fn measure_unicode_fallback_advance(
     params: &ShapeRunParams<'_>,
-    base: f32,
     trim_local_offset: usize,
 ) -> (f32, f32) {
-    let grapheme_starts = if params.letter_spacing != 0.0 {
-        Some(grapheme_boundaries(params.text))
-    } else {
-        None
-    };
+    let has_spacing = params.letter_spacing != 0.0 || params.word_spacing != 0.0;
     let mut total = 0.0;
     let mut trailing = 0.0;
-    for (offset, ch) in params.text.char_indices() {
-        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
-        let is_start = grapheme_starts
-            .as_ref()
-            .is_none_or(|starts| starts.binary_search(&offset_u32).is_ok());
-        let spacing = if is_start && !is_spacing_skippable(ch) {
-            let word = if is_word_space(Some(ch)) {
+    for unit in fallback_chars(params.text) {
+        let is_start = params.letter_spacing == 0.0 || unit.starts_grapheme;
+        let spacing = if has_spacing && is_start && !is_spacing_skippable(unit.ch) {
+            let word = if is_word_space(Some(unit.ch)) {
                 params.word_spacing
             } else {
                 0.0
@@ -2065,24 +2122,28 @@ fn measure_unicode_fallback_advance(
         } else {
             0.0
         };
-        let adv = base + spacing;
+        let adv = unit.ratio * params.font_size_px + spacing;
         total += adv;
-        if offset >= trim_local_offset {
+        if unit.offset >= trim_local_offset {
             trailing += adv;
         }
     }
     (total, trailing)
 }
 fn shape_fallback_units(params: &ShapeRunParams<'_>, out: &mut ShapedBuffer) -> f32 {
+    let mark = out.glyphs.len();
     let mut advance = 0.0;
-    if params.is_rtl {
-        for (offset, ch) in params.text.char_indices().rev() {
-            advance += push_fallback_unit_glyph(out, params, offset, ch);
+    if params.text.is_ascii() {
+        for (offset, ch) in params.text.char_indices() {
+            advance += push_fallback_unit_glyph(out, params, offset, ch, FALLBACK_ADVANCE_RATIO);
         }
     } else {
-        for (offset, ch) in params.text.char_indices() {
-            advance += push_fallback_unit_glyph(out, params, offset, ch);
+        for unit in fallback_chars(params.text) {
+            advance += push_fallback_unit_glyph(out, params, unit.offset, unit.ch, unit.ratio);
         }
+    }
+    if params.is_rtl {
+        out.glyphs[mark..].reverse();
     }
     advance
 }
@@ -2091,11 +2152,12 @@ fn push_fallback_unit_glyph(
     params: &ShapeRunParams<'_>,
     offset: usize,
     ch: char,
+    ratio: f32,
 ) -> f32 {
     let (x_advance, y_advance) = if params.is_vertical {
-        (0.0, FALLBACK_ADVANCE_RATIO)
+        (0.0, ratio)
     } else {
-        (FALLBACK_ADVANCE_RATIO, 0.0)
+        (ratio, 0.0)
     };
     let cluster = params
         .source_offset
@@ -2109,7 +2171,7 @@ fn push_fallback_unit_glyph(
         y_offset: 0.0,
         flags: 0,
     });
-    FALLBACK_ADVANCE_RATIO
+    ratio
 }
 
 /// Return the UTF-8 byte offset nearest `target_x` in a shaped run.
@@ -2373,6 +2435,96 @@ mod tests {
             measure_and_shape(&mut shaper, vertical, 2).0,
             measure_and_shape(&mut shaper, vertical, 2).1
         );
+    }
+    #[test]
+    fn fallback_width_follows_unicode_properties() {
+        let widths = [
+            ("a", 6.0),
+            ("\u{e9}", 6.0),
+            ("\u{5d0}", 6.0),
+            ("\u{e01}", 6.0),
+            ("\u{303f}", 6.0),
+            ("\u{2764}", 6.0),
+            ("\u{1f1f5}", 6.0),
+            ("\u{4e00}", 10.0),
+            ("\u{3042}", 10.0),
+            ("\u{3000}", 10.0),
+            ("\u{ff21}", 10.0),
+            ("\u{ff60}", 10.0),
+            ("\u{d55c}", 10.0),
+            ("\u{20000}", 10.0),
+            ("\u{1f600}", 10.0),
+            ("\u{ff61}", 5.0),
+            ("\u{ff71}", 5.0),
+            ("\u{ff76}\u{ff9e}", 10.0),
+            ("\u{ffa1}", 5.0),
+            ("\u{ad}", 0.0),
+            ("\u{200b}", 0.0),
+            ("\u{feff}", 0.0),
+            ("\u{301}", 0.0),
+            ("e\u{301}", 6.0),
+            ("a\u{20dd}", 6.0),
+            ("\u{e01}\u{e34}\u{e48}", 6.0),
+            ("\u{915}\u{941}", 6.0),
+            ("\u{915}\u{93f}", 12.0),
+            ("\u{4e00}\u{e0100}", 10.0),
+            ("\u{304b}\u{3099}", 10.0),
+            ("\u{1112}\u{1161}\u{11ab}", 10.0),
+            ("\u{2764}\u{fe0f}", 10.0),
+            ("1\u{fe0f}\u{20e3}", 10.0),
+            ("\u{261d}\u{1f3fd}", 10.0),
+            ("\u{1f44d}\u{1f3fd}", 10.0),
+            ("\u{26f9}\u{200d}\u{2642}", 10.0),
+            ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 10.0),
+            ("\u{1f1f5}\u{1f1f9}\u{1f1ef}\u{1f1f5}", 20.0),
+        ];
+        let mut shaper = Shaper::new();
+        for (text, width) in widths {
+            for (is_rtl, is_vertical) in [(false, false), (true, false), (false, true)] {
+                let mut p = params(text);
+                p.is_rtl = is_rtl;
+                p.is_vertical = is_vertical;
+                let out = shape_one(&mut shaper, p);
+                let x: f32 = out.glyphs.iter().map(|glyph| glyph.x_advance).sum();
+                let y: f32 = out.glyphs.iter().map(|glyph| glyph.y_advance).sum();
+                let expected = if is_vertical {
+                    (0.0, width)
+                } else {
+                    (width, 0.0)
+                };
+                assert_eq!((x, y), expected, "{text:?} rtl={is_rtl}");
+                assert_eq!(out.total_advance(), width, "{text:?} rtl={is_rtl}");
+            }
+        }
+    }
+    #[test]
+    fn fallback_measure_matches_shape_over_mixed_scripts() {
+        let texts = [
+            "ab \u{6f22}\u{5b57}\u{3000}\u{304b}\u{3099} \u{ff76}\u{ff9e} \u{d55c}z",
+            "e\u{301} \u{e01}\u{e34}\u{e48}\u{200b}\u{1112}\u{1161}\u{11ab} \u{915}\u{93f}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f1f5}\u{1f1f9} \u{2764}\u{fe0f}!",
+            "\u{5e9}\u{5b8}\u{5dc} \u{639}\u{64e}\u{631}\u{a0}\u{6f22}\u{200f} 12",
+        ];
+        let spacing = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.25), (-1.0, 0.25)];
+        let axes = [(false, false), (true, false), (false, true)];
+        let mut shaper = Shaper::with_cache_cap(0);
+        for text in texts {
+            for (letter_spacing, word_spacing) in spacing {
+                for (is_rtl, is_vertical) in axes {
+                    let p = ShapeRunParams {
+                        is_rtl,
+                        is_vertical,
+                        letter_spacing,
+                        word_spacing,
+                        ..params(text)
+                    };
+                    for trim_local in 0..=text.len() {
+                        let (measured, shaped) = measure_and_shape(&mut shaper, p, trim_local);
+                        assert_eq!(measured, shaped, "trim={trim_local} {p:?}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn contains_whitespace_matches_char_is_whitespace() {
@@ -2729,23 +2881,35 @@ mod tests {
         combining.font_size_px = 10.0;
         combining.letter_spacing = 1.0;
         let out = shape_one(&mut shaper, combining);
-        assert_eq!(out.runs[0].advance, 13.0);
+        assert_eq!(out.runs[0].advance, 7.0);
         assert_eq!(out.glyphs[0].x_advance, 7.0);
-        assert_eq!(out.glyphs[1].x_advance, 6.0);
+        assert_eq!(out.glyphs[1].x_advance, 0.0);
         let (measured, shaped) = measure_and_shape(&mut shaper, combining, 0);
         assert_eq!(measured, shaped);
+
+        for text in [
+            "\u{6f22}\u{e0100}",
+            "\u{1112}\u{1161}\u{11ab}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1f5}\u{1f1f9}",
+        ] {
+            let mut wide = params(text);
+            wide.letter_spacing = 1.0;
+            let out = shape_one(&mut shaper, wide);
+            assert_eq!(out.runs[0].advance, 11.0, "{text:?}");
+        }
 
         let mut ignorable = params("a\u{200e}b");
         ignorable.font_size_px = 10.0;
         ignorable.letter_spacing = 1.0;
         let out = shape_one(&mut shaper, ignorable);
-        assert_eq!(out.runs[0].advance, 20.0);
+        assert_eq!(out.runs[0].advance, 14.0);
         let marker = out
             .glyphs
             .iter()
             .find(|glyph| glyph.cluster == 1)
             .expect("format control glyph");
-        assert_eq!(marker.x_advance, 6.0);
+        assert_eq!(marker.x_advance, 0.0);
         let (measured, shaped) = measure_and_shape(&mut shaper, ignorable, 0);
         assert_eq!(measured, shaped);
     }
