@@ -9,13 +9,14 @@ use super::StringArena;
 use crate::atom::Atom;
 use crate::value::StringId;
 
-/// Whether a string is all ASCII, and its atom if it has been a key. String atoms leave the
-/// top bit free, so both fit into the space that the first one takes alone.
+/// Whether a string is all ASCII, whether a rope has UTF-16 parts, and the atom if it has been a
+/// key. No page has so many atoms that the top bits are needed for them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Traits(u32);
 
 const ASCII: u32 = 1 << 31;
-const NO_ATOM: u32 = ASCII - 1;
+const WIDE: u32 = 1 << 30;
+const NO_ATOM: u32 = WIDE - 1;
 
 impl Traits {
     pub(super) fn new(ascii: bool) -> Self {
@@ -30,13 +31,21 @@ impl Traits {
         Self((self.0 & !ASCII) | if ascii { ASCII } else { 0 })
     }
 
+    pub(super) fn is_wide(self) -> bool {
+        self.0 & WIDE != 0
+    }
+
+    pub(super) fn with_wide(self, wide: bool) -> Self {
+        Self((self.0 & !WIDE) | if wide { WIDE } else { 0 })
+    }
+
     fn atom(self) -> Option<Atom> {
-        let raw = self.0 & !ASCII;
+        let raw = self.0 & NO_ATOM;
         (raw != NO_ATOM).then_some(Atom(raw))
     }
 
     fn set_atom(&mut self, raw: u32) {
-        self.0 = (self.0 & ASCII) | raw;
+        self.0 = (self.0 & !NO_ATOM) | raw;
     }
 }
 
