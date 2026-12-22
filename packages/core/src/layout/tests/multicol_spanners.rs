@@ -49,6 +49,45 @@ fn content_follows_a_spanning_box_that_overflows_its_parent() {
     assert_eq!(client_rects(&dom, "#t"), columns);
 }
 
+/// Balanced columns, 400px wide, around columns that are filled one after the other.
+fn nested_columns(before: u32, wrapper: &str, height: &str) -> String {
+    format!(
+        "<div id=k style='height:{before}px'></div>\
+         <div style='columns:2;column-gap:0;width:400px'><u style='{wrapper}'>\
+         <u style='columns:2;column-gap:0;column-fill:auto;{height}'>\
+         <b style='height:40px'></b><b></b></u></u></div>"
+    )
+}
+
+#[test]
+fn uncut_columns_in_balanced_columns_keep_their_fill() {
+    let in_order = [[0.0, 0.0, 100.0, 40.0], [0.0, 40.0, 100.0, 20.0]];
+    for height in ["", "height:60px"] {
+        let dom = page(&nested_columns(0, "overflow:hidden", height));
+        assert_eq!(client_rects(&dom, "b"), in_order, "{height}");
+    }
+}
+
+#[test]
+fn nested_columns_stay_fresh_when_the_content_before_them_changes() {
+    for wrapper in ["", "overflow:hidden"] {
+        let dom = page(&nested_columns(10, wrapper, "height:60px"));
+        let before = dom.query_selector("#k").expect("query parses") as u32;
+        for height in [20, 30, 5] {
+            dom.set_attribute(before, "style", &format!("height:{height}px"));
+            dom.resolve_layout();
+            let fresh = page(&nested_columns(height, wrapper, "height:60px"));
+            for selector in ["b", "u"] {
+                assert_eq!(
+                    client_rects(&dom, selector),
+                    client_rects(&fresh, selector),
+                    "{wrapper} {height}"
+                );
+            }
+        }
+    }
+}
+
 /// Client rects of all boxes in three 50px columns, 60px high.
 fn assert_columns(style: &str, content: &str, want: &[Rect]) {
     let html = format!(

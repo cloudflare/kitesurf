@@ -70,6 +70,8 @@ pub struct LayoutCtx<'a> {
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
     /// A multi-column box laid out again, and the column height its content is laid out for.
     pub(crate) column_trial: Option<(BoxId, f32)>,
+    /// Whether that layout balanced columns that ask to be filled one after the other.
+    pub(crate) ignored_column_fill: bool,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -102,6 +104,7 @@ impl<'a> LayoutCtx<'a> {
             flex_scratch_pool: Vec::new(),
             anchors: std::cell::OnceCell::new(),
             column_trial: None,
+            ignored_column_fill: false,
         }
     }
 

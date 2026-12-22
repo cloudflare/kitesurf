@@ -324,28 +324,44 @@ mod inner {
 
     /// Lay out a balanced multi-column box. Columns inside it are as high as its own, which are
     /// only known once the content is balanced, so the content is laid out until they agree.
-    /// The first layout has no limit and balances the columns inside, whatever their fill.
+    /// The first layout has no limit and balances the columns inside, whatever their fill. When
+    /// none of them is cut, it is repeated with their own fill.
     #[inline(never)]
     fn layout_balanced_columns(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
         let mark = ctx.fragments.mark();
         let oof_mark = ctx.oof_candidates.len();
+        ctx.ignored_column_fill = false;
         ctx.column_trial = Some((box_id, f32::INFINITY));
         let mut fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
         ctx.column_trial = None;
         let mut tried = f32::INFINITY;
         for _ in 0..MAX_COLUMN_TRIALS {
-            let height = around_columns(ctx, fragment);
-            if height <= 0.0 || (height - tried).abs() < 1.0 / 32.0 {
+            let height = match around_columns(ctx, fragment) {
+                height if height > 0.0 => height,
+                _ if std::mem::take(&mut ctx.ignored_column_fill) => f32::NEG_INFINITY,
+                _ => break,
+            };
+            if (height - tried).abs() < 1.0 / 32.0 {
                 break;
             }
             tried = height;
             ctx.fragments.rollback(mark);
             ctx.oof_candidates.truncate(oof_mark);
+            forget_layouts(ctx, box_id);
             ctx.column_trial = Some((box_id, height));
             fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
             ctx.column_trial = None;
         }
         fragment
+    }
+
+    /// Drop the cached layouts inside a box whose fragments were rolled back.
+    fn forget_layouts(ctx: &mut LayoutCtx<'_>, box_id: BoxId) {
+        let mut stack = vec![box_id];
+        while let Some(id) = stack.pop() {
+            ctx.cache.invalidate_box(id);
+            stack.extend(ctx.boxes.children(id));
+        }
     }
 
     fn around_columns(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> f32 {
@@ -677,7 +693,9 @@ mod inner {
             let block = block.max(0.0);
             (block, space.fragmentainer_offset.rem_euclid(block.max(1.0)))
         });
-        let is_measured = ctx.column_trial.is_some_and(|(id, height)| id != box_id && height.is_infinite());
+        let is_measured = multicol_spec.is_some() && style.column_fill() != ColumnFill::Balance
+            && ctx.column_trial.is_some_and(|(id, height)| id != box_id && height == f32::INFINITY);
+        ctx.ignored_column_fill |= is_measured;
         let fill = if is_measured { ColumnFill::Balance } else { style.column_fill() };
         let multicol_height = multicol_spec.map(|spec| {
             let (height, _) = crate::fc::multicol::layout_columns(
