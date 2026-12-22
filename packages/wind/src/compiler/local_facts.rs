@@ -121,6 +121,11 @@ impl Compiler<'_> {
         let Some(owner) = self.ctx().locals.owner.filter(|_| kind != Kind::Int) else {
             return kind;
         };
+        // Looking at the whole function is not worth it for a value that no variable changes, such
+        // as the result of a call.
+        if self.ctx().locals.kinds.is_none() && kind_of(arena, expr, &|_, _| Kind::Int, 0) == kind {
+            return kind;
+        }
         if self.ctx().locals.kinds.is_none() {
             let kinds = collect(arena, owner, self.atom_eval, self.atom_arguments);
             self.ctx_mut().locals.kinds = Some(kinds);
