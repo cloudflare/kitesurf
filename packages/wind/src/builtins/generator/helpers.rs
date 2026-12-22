@@ -8,6 +8,8 @@ use crate::atom::Atom;
 use crate::builtins::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_ITERATOR,
 };
+use crate::builtins::install::evaluate_late_builtin;
+use crate::builtins::{array_get, array_len, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR};
 use crate::host::HostHooks;
@@ -17,6 +19,10 @@ use crate::vm::{
     GenOp, NativeFnPtr, Vm, async_generator_next, async_generator_return, async_generator_throw,
     generator_method,
 };
+use super::methods::ITERATOR_METHODS;
+
+/// The values that the prelude hands to `ITERATOR_METHODS`.
+pub(super) const SHARED_VALUES: &str = "\0ks_iterator_shared";
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -28,23 +34,50 @@ fn call_impl(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let atom = vm.atoms.intern(hidden_name);
-    let Some(binding) = vm.global_binding(atom) else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "iterator implementation missing",
-        ));
-    };
-    let func = binding.value;
-    let base = vm.enter_roots();
-    vm.root_temp(func);
-    vm.root_temp(this);
-    for &arg in args {
-        vm.root_temp(arg);
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        for &arg in args {
+            vm.root_temp(arg);
+        }
+        let atom = vm.atoms.intern(hidden_name);
+        if vm.global_binding(atom).is_none() {
+            compile_methods(vm, host)?;
+        }
+        let func = vm
+            .global_binding(atom)
+            .ok_or_else(|| missing("iterator implementation"))?
+            .value;
+        vm.root_temp(func);
+        vm.call_value(func, this, args, host)
+    })
+}
+
+fn missing(what: &str) -> JsError {
+    JsError::new(ErrorKind::InternalError, format!("{what} missing"))
+}
+
+/// Compiles the bodies of all `Iterator` methods and stores them where `call_impl` looks.
+fn compile_methods(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    let shared_atom = vm.atoms.intern(SHARED_VALUES);
+    let shared = vm
+        .global_binding(shared_atom)
+        .and_then(|binding| binding.value.as_object())
+        .ok_or_else(|| missing("iterator prelude"))?;
+    let values: Vec<Value> = (0..array_len(vm, shared))
+        .map(|index| array_get(vm, shared, index))
+        .collect();
+    let factory = evaluate_late_builtin(vm, host, ITERATOR_METHODS)?;
+    vm.root_temp(factory);
+    let methods = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
+    vm.root_temp(methods);
+    let proposals: &[MethodSpec] = if vm.proposals { &PROPOSAL_METHODS } else { &[] };
+    for &(name, _, _) in PROTO_METHODS.iter().chain(proposals).chain(&STATIC_METHODS) {
+        let key = vm.atoms.intern(name);
+        let body = crate::vm::get_property(vm, host, methods, key)?;
+        let atom = vm.atoms.intern(&format!("__ks_iter_impl_{name}"));
+        vm.declare_global(atom, body, true);
     }
-    let result = vm.call_value(func, this, args, host);
-    vm.exit_roots(base);
-    result
+    Ok(())
 }
 
 macro_rules! impl_wrapper {
@@ -114,6 +147,34 @@ impl_wrapper!(
     "__ks_async_generator_function_impl"
 );
 
+/// Name, native entry point and `length` of a method.
+type MethodSpec = (&'static str, NativeFnPtr, i32);
+
+const PROTO_METHODS: [MethodSpec; 13] = [
+    ("map", map, 1),
+    ("filter", filter, 1),
+    ("take", take, 1),
+    ("drop", drop, 1),
+    ("flatMap", flat_map, 1),
+    ("reduce", reduce, 1),
+    ("toArray", to_array, 0),
+    ("forEach", for_each, 1),
+    ("some", some, 1),
+    ("every", every, 1),
+    ("find", find, 1),
+    ("includes", includes, 1),
+    ("join", join, 1),
+];
+
+const PROPOSAL_METHODS: [MethodSpec; 2] = [("chunks", chunks, 1), ("windows", windows, 1)];
+
+const STATIC_METHODS: [MethodSpec; 4] = [
+    ("from", from, 1),
+    ("concat", concat, 0),
+    ("zip", zip, 1),
+    ("zipKeyed", zip_keyed, 1),
+];
+
 fn capture_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -131,7 +192,6 @@ fn define_method(
     vm: &mut Vm,
     target: Value,
     key: Atom,
-    hidden: &str,
     meta_name: &str,
     wrapper: NativeFnPtr,
     length: i32,
@@ -155,7 +215,6 @@ fn define_method(
         ));
     };
     crate::builtins::object::define_data(vm, target_id, key, native, METHOD_FLAGS)?;
-    let _ = hidden;
     Ok(())
 }
 
@@ -170,7 +229,7 @@ fn install_group(
         let key = vm.atoms.intern(name);
         let hidden = format!("__ks_iter_impl_{prefix}{name}");
         capture_impl(vm, host, target, key, &hidden)?;
-        define_method(vm, target, key, &hidden, name, wrapper, length)?;
+        define_method(vm, target, key, name, wrapper, length)?;
     }
     Ok(())
 }
@@ -184,7 +243,7 @@ fn install_symbol_group(
     for &(sym, hidden, meta_name, wrapper) in specs {
         let key = Atom::from_symbol(sym);
         capture_impl(vm, host, target, key, hidden)?;
-        define_method(vm, target, key, hidden, meta_name, wrapper, 0)?;
+        define_method(vm, target, key, meta_name, wrapper, 0)?;
     }
     Ok(())
 }
@@ -293,41 +352,10 @@ pub(super) fn install_iterator_natives(
     vm.root_temp(iterator);
     vm.root_temp(proto);
     let outcome = (|| -> Result<(), JsError> {
-        let mut proto_methods: Vec<(&str, NativeFnPtr, i32)> = vec![
-            ("map", map, 1),
-            ("filter", filter, 1),
-            ("take", take, 1),
-            ("drop", drop, 1),
-            ("flatMap", flat_map, 1),
-            ("reduce", reduce, 1),
-            ("toArray", to_array, 0),
-            ("forEach", for_each, 1),
-            ("some", some, 1),
-            ("every", every, 1),
-            ("find", find, 1),
-            ("includes", includes, 1),
-            ("join", join, 1),
-        ];
-        if vm.proposals {
-            proto_methods.push(("chunks", chunks, 1));
-            proto_methods.push(("windows", windows, 1));
-        }
-        let static_methods: [(&str, NativeFnPtr, i32); 4] = [
-            ("from", from, 1),
-            ("concat", concat, 0),
-            ("zip", zip, 1),
-            ("zipKeyed", zip_keyed, 1),
-        ];
-        for &(name, wrapper, length) in &proto_methods {
+        let proposals: &[MethodSpec] = if vm.proposals { &PROPOSAL_METHODS } else { &[] };
+        for &(name, wrapper, length) in PROTO_METHODS.iter().chain(proposals) {
             let key = vm.atoms.intern(name);
-            let hidden = format!("__ks_iter_impl_{name}");
-            capture_impl(vm, host, proto, key, &hidden)?;
-            define_method(vm, proto, key, &hidden, name, wrapper, length)?;
-        }
-        for &(name, _, _) in &static_methods {
-            let key = vm.atoms.intern(name);
-            let hidden = format!("__ks_iter_impl_{name}");
-            capture_impl(vm, host, iterator, key, &hidden)?;
+            define_method(vm, proto, key, name, wrapper, length)?;
         }
         install_symbol_group(
             vm,
@@ -358,7 +386,7 @@ pub(super) fn install_iterator_natives(
         ];
         for (name, method) in methods {
             let key = vm.atoms.intern(name);
-            define_method(vm, generator_proto, key, "", name, method, 1)?;
+            define_method(vm, generator_proto, key, name, method, 1)?;
         }
         let async_gen_proto = crate::builtins::object::get_global(vm, "__ks_async_gen_proto")
             .ok_or_else(|| {
@@ -372,7 +400,7 @@ pub(super) fn install_iterator_natives(
         ];
         for (name, method) in async_methods {
             let key = vm.atoms.intern(name);
-            define_method(vm, async_gen_proto, key, "", name, method, 1)?;
+            define_method(vm, async_gen_proto, key, name, method, 1)?;
         }
         let async_from_sync_proto =
             crate::builtins::object::get_global(vm, "__ks_async_from_sync_proto").ok_or_else(
@@ -466,10 +494,9 @@ pub(super) fn install_iterator_natives(
         let iter_native = create_iterator_ctor(vm, host, iterator)?;
         vm.root_temp(iter_native);
         crate::builtins::generator::record_intrinsic_iterator(vm, iter_native, proto);
-        for &(name, wrapper, length) in &static_methods {
+        for &(name, wrapper, length) in &STATIC_METHODS {
             let key = vm.atoms.intern(name);
-            let hidden = format!("__ks_iter_impl_{name}");
-            define_method(vm, iter_native, key, &hidden, name, wrapper, length)?;
+            define_method(vm, iter_native, key, name, wrapper, length)?;
         }
         if let Some(setter) = crate::builtins::object::get_global(vm, "__ks_set_iterator_ctor") {
             vm.root_temp(setter);
@@ -497,6 +524,45 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(source).expect("iterator ctor"),
             "true,true,true|true|true"
+        );
+    }
+
+    /// Runs `setup` before the first call of a method, which is when the bodies are compiled.
+    #[test]
+    fn methods_compiled_late_use_the_values_of_the_fresh_realm() {
+        for setup in [
+            "",
+            "Object.create = Object.defineProperty = function () { throw 1 };",
+            "globalThis.Iterator = null;",
+            "Object.defineProperty(Object.prototype, 'map', { set() { throw 1 }, configurable: true });",
+        ] {
+            let source = format!(
+                "{setup} function* g() {{ yield 1; yield 2; yield 3 }} \
+                 var helper = g().map(function (x) {{ return x * 2 }}); \
+                 var names = Object.getOwnPropertyNames(Object.getPrototypeOf(helper)); \
+                 [helper.toArray(), g().drop(1).take(1).toArray(), names].join('|')"
+            );
+            assert_eq!(
+                crate::eval_fresh(&source).expect(setup),
+                "2,4,6|2|next,return",
+                "{setup}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_bodies_are_not_visible_to_the_page() {
+        let source = r#"
+            var stack;
+            function* g() { yield 1 }
+            g().forEach(function callback() { stack = new Error("x").stack });
+            [stack.includes("callback"), /applyOrClose|callMethod|reflectApply/.test(stack),
+             Iterator.prototype.map.name, Iterator.prototype.map.length,
+             "prototype" in g().map(String).next, typeof __ks_iter_impl_map].join()
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("page view"),
+            "true,false,map,1,false,undefined"
         );
     }
 }
