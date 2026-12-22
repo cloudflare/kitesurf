@@ -225,6 +225,25 @@ impl<'a> Compiler<'a> {
         self.emit_super_member_get(dst, property, span)
     }
 
+    /// Puts `super[property]` into `base` and `this` into `base + 1`.
+    pub(crate) fn emit_super_callee(
+        &mut self,
+        base: u8,
+        property: MemberProp,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let MemberProp::Ident(_) = property {
+            self.emit_super_member_get(base, property, span)?;
+            return self.emit_super_receiver(base + 1, span);
+        }
+        let mark = self.temp_mark();
+        let (recv, super_base, key) = self.emit_super_lvalue(property, span)?;
+        self.emit_mov(base + 1, recv, span);
+        self.emit_super_get(base, super_base, key, base + 1, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(crate) fn emit_super_call_method(
         &mut self,
         dst: u8,
@@ -237,14 +256,7 @@ impl<'a> Compiler<'a> {
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
-        if let MemberProp::Ident(_) = property {
-            self.emit_super_member_get(base, property, span)?;
-            self.emit_super_receiver(base + 1, span)?;
-        } else {
-            let (recv, super_base, key) = self.emit_super_lvalue(property, span)?;
-            self.emit_mov(base + 1, recv, span);
-            self.emit_super_get(base, super_base, key, base + 1, span);
-        }
+        self.emit_super_callee(base, property, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {

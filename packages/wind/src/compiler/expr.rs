@@ -18,6 +18,7 @@ use crate::value::Value;
 mod call;
 mod chains;
 mod ops;
+mod optional;
 
 use ops::fused_jump_op;
 pub(crate) use ops::{ImmutableAssign, LValue, compound_binary, unwrap_paren};

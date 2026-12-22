@@ -166,13 +166,18 @@ impl<'a> Compiler<'a> {
 
     fn emit_tag_callee(&mut self, tag: ExprId, base: u8, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(tag);
+        if self.is_parenthesized_member(tag) {
+            return self.emit_parenthesized_callee(tag, base, span);
+        }
         if let ExprKind::Member {
             object,
             property,
             optional: false,
         } = node.kind
-            && !matches!(self.arena.expr(object).kind, ExprKind::Super)
         {
+            if matches!(self.arena.expr(object).kind, ExprKind::Super) {
+                return self.emit_super_callee(base, property, span);
+            }
             self.compile_expr_to(object, base + 1)?;
             match property {
                 MemberProp::Ident(atom) => {

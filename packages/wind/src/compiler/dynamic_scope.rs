@@ -256,26 +256,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn emit_chain_callee(
-        &mut self,
-        callee: ExprId,
-        inner: ExprId,
-        base: u8,
-        fail: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let dynamic = match self.arena.expr(inner).kind {
-            ExprKind::Identifier(atom) => {
-                matches!(self.resolve_name(atom)?, Resolved::Dynamic { .. })
-            }
-            _ => false,
+    /// Whether `expr` is a name that only a `with` or `eval` scope can resolve at run time.
+    pub(crate) fn is_dynamic_name(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let ExprKind::Identifier(atom) = self.arena.expr(expr).kind else {
+            return Ok(false);
         };
-        if dynamic {
-            return self.emit_callee(inner, base, span);
-        }
-        self.emit_chain_node(callee, base, fail)?;
-        self.emit_undefined(base + 1, span);
-        Ok(())
+        Ok(matches!(self.resolve_name(atom)?, Resolved::Dynamic { .. }))
     }
 
     pub(crate) fn emit_callee(

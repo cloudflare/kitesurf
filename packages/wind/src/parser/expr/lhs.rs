@@ -69,8 +69,9 @@ impl Parser<'_> {
                     }
                     let (parts, span) = self.parse_template_literal(true)?;
                     let start = self.arena.expr(expr).span.start;
+                    let tag = self.method_callee(expr);
                     expr = self.arena.push_expr(
-                        ExprKind::TaggedTemplate { tag: expr, parts },
+                        ExprKind::TaggedTemplate { tag, parts },
                         Span::new(start, span.end),
                     );
                     super_access = true;
@@ -155,6 +156,29 @@ impl Parser<'_> {
         )
     }
 
+    /// Drops the parentheses of `(o.m)`, which change nothing for a call, so that the compiler
+    /// sees a method call. They stay around an optional chain, because they end it.
+    fn method_callee(&self, callee: ExprId) -> ExprId {
+        let mut inner = callee;
+        while let ExprKind::Paren { inner: next } = self.arena.expr(inner).kind {
+            inner = next;
+        }
+        if inner == callee || !matches!(self.arena.expr(inner).kind, ExprKind::Member { .. }) {
+            return callee;
+        }
+        let mut link = inner;
+        loop {
+            link = match self.arena.expr(link).kind {
+                ExprKind::Member { optional: true, .. } | ExprKind::Call { optional: true, .. } => {
+                    return callee;
+                }
+                ExprKind::Member { object, .. } => object,
+                ExprKind::Call { callee, .. } => callee,
+                _ => return inner,
+            };
+        }
+    }
+
     fn make_call(&mut self, callee: ExprId, args: Range, optional: bool, end: u32) -> ExprId {
         if let ExprKind::Identifier(atom) = self.arena.expr(callee).kind
             && self.atom_is(atom, "eval")
@@ -162,6 +186,7 @@ impl Parser<'_> {
             self.has_direct_eval = true;
         }
         let start = self.arena.expr(callee).span.start;
+        let callee = self.method_callee(callee);
         self.arena.push_expr(
             ExprKind::Call {
                 callee,
@@ -272,8 +297,9 @@ impl Parser<'_> {
                 TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
                     let (parts, tspan) = self.parse_template_literal(true)?;
                     let start = self.arena.expr(expr).span.start;
+                    let tag = self.method_callee(expr);
                     expr = self.arena.push_expr(
-                        ExprKind::TaggedTemplate { tag: expr, parts },
+                        ExprKind::TaggedTemplate { tag, parts },
                         Span::new(start, tspan.end),
                     );
                 }

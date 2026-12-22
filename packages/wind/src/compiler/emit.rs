@@ -20,9 +20,7 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{
-    AstArena, ExprId, ExprKind, MemberProp, PatKind, PropKey, StmtKind, StringPool, VarKind,
-};
+use crate::parser::ast::{AstArena, ExprId, ExprKind, PatKind, PropKey, StmtKind, StringPool, VarKind};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
@@ -824,124 +822,6 @@ impl<'a> Compiler<'a> {
             self.emit_undefined(dst, span);
         }
         Ok(())
-    }
-
-    pub(crate) fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
-        let fail = self.new_label();
-        let done = self.new_label();
-        self.emit_chain_node(expr, dst, fail)?;
-        self.emit_jmp_label(done, self.arena.expr(expr).span);
-        self.bind_label(fail);
-        let span = self.arena.expr(expr).span;
-        self.emit_undefined(dst, span);
-        self.bind_label(done);
-        Ok(())
-    }
-
-    pub(crate) fn emit_chain_node(
-        &mut self,
-        expr: ExprId,
-        dst: u8,
-        fail: usize,
-    ) -> Result<(), JsError> {
-        let node = self.arena.expr(expr);
-        let span = node.span;
-        match &node.kind {
-            ExprKind::Paren { inner } => self.emit_chain_node(*inner, dst, fail),
-            ExprKind::Member {
-                object,
-                property,
-                optional,
-            } => {
-                self.emit_chain_node(*object, dst, fail)?;
-                if *optional {
-                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
-                }
-                self.emit_member_on_reg(dst, dst, *property, span)
-            }
-            ExprKind::Call {
-                callee,
-                args,
-                optional,
-            } => {
-                let arg_ids = self.arena.expr_items(*args);
-                self.emit_chain_call(*callee, arg_ids, *optional, dst, fail, span)
-            }
-            _ => self.compile_expr_to(expr, dst),
-        }
-    }
-
-    fn emit_chain_call(
-        &mut self,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        optional: bool,
-        dst: u8,
-        fail: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mut inner = callee;
-        while let ExprKind::Paren { inner: next } = self.arena.expr(inner).kind {
-            inner = next;
-        }
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + arg_ids.len() as u16, span)?;
-        if let ExprKind::Member {
-            object,
-            property,
-            optional: mem_optional,
-        } = self.arena.expr(inner).kind
-        {
-            self.emit_chain_node(object, base + 1, fail)?;
-            if mem_optional {
-                self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base + 1, fail, span);
-            }
-            self.emit_member_on_reg(base, base + 1, property, span)?;
-        } else {
-            self.emit_chain_callee(callee, inner, base, fail, span)?;
-        }
-        if optional {
-            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
-        }
-        for (i, &a) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(a, base + 2 + i as u8)?;
-        }
-        self.emit_abc(Opcode::Call, base, arg_ids.len() as u8, 0, span);
-        self.emit_mov(dst, base, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    pub(super) fn emit_member_on_reg(
-        &mut self,
-        dst: u8,
-        obj: u8,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(), JsError> {
-        match property {
-            MemberProp::Ident(atom) => {
-                if let Some(slot) = self.ic_slot(atom) {
-                    self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
-                    return Ok(());
-                }
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.emit_atom_key_const(atom, key, span)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
-            MemberProp::Private(atom) => self.emit_private_get(dst, obj, atom, span),
-            MemberProp::Expr(key_expr) => {
-                let mark = self.temp_mark();
-                let key = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, key)?;
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
-            }
-        }
     }
 
     /// Compiles a script body starting from a global/root chunk.

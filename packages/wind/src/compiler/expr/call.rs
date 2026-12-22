@@ -71,31 +71,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
-        let mut id = expr;
-        loop {
-            match &self.arena.expr(id).kind {
-                ExprKind::Member {
-                    object, optional, ..
-                } => {
-                    if *optional {
-                        return true;
-                    }
-                    id = *object;
-                }
-                ExprKind::Call {
-                    callee, optional, ..
-                } => {
-                    if *optional {
-                        return true;
-                    }
-                    id = *callee;
-                }
-                _ => return false,
-            }
-        }
-    }
-
     /// Compiles an array literal, chunking large literals below the register cap.
     pub(super) fn emit_array_expr(
         &mut self,

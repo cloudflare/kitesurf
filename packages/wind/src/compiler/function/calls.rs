@@ -114,17 +114,8 @@ impl<'a> Compiler<'a> {
         {
             return self.emit_super_method_call(dst, atom, args, span);
         }
-        let dynamic_callee = {
-            let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);
-            if let ExprKind::Identifier(atom) = self.arena.expr(inner).kind {
-                matches!(
-                    self.resolve_name(atom)?,
-                    crate::compiler::scope::Resolved::Dynamic { .. }
-                )
-            } else {
-                false
-            }
-        };
+        let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);
+        let dynamic_callee = self.is_dynamic_name(inner)?;
         let mark = self.temp_mark();
         if dynamic_callee {
             let base = self.prepare_window_base(dst, 1 + argc, span)?;
