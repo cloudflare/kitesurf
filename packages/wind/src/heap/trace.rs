@@ -483,6 +483,7 @@ impl Heap {
             key_strings: _,
             shapes: _,
             spare_lists: _,
+            words: _,
             regexp_lookups: _,
             stack_trace_objects: _,
             external: _,

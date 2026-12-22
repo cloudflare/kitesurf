@@ -8,6 +8,7 @@ pub(crate) mod accounting;
 pub(crate) mod arena;
 pub(crate) mod bits;
 pub mod data;
+mod bigints;
 mod elements;
 pub(crate) mod external;
 mod ordered;
@@ -339,6 +340,7 @@ pub struct Heap {
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
     pub(crate) spare_lists: data::SpareLists,
+    words: crate::builtins::bigint_words::Words,
     pub(crate) array_buffers: Arena<ArrayBufferData>,
     pub(crate) typed_arrays: Arena<TypedArrayData>,
     pub(crate) maps: Arena<MapData>,
@@ -399,6 +401,7 @@ impl Heap {
             closures: Arena::new(),
             upvalues: Arena::new(),
             spare_lists: data::SpareLists::default(),
+            words: Default::default(),
             array_buffers: Arena::new(),
             typed_arrays: Arena::new(),
             maps: Arena::new(),

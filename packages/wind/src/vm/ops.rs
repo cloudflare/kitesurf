@@ -14,7 +14,7 @@ use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
-use super::{OpResult, Vm, exception, property};
+use super::{OpResult, Vm, bigints, exception, property};
 pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
 use num_bigint::BigInt;
@@ -377,6 +377,12 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 }
 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
+    if left.is_bigint()
+        && right.is_bigint()
+        && let Some((a, b)) = bigint_pair(vm, left, right)
+    {
+        return Ok(Some(if inclusive { a <= b } else { a < b }));
+    }
     let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = vm.heap.strings.compare(a, b);
@@ -466,6 +472,9 @@ fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(result) = bigints::binary(vm, Opcode::Add, left, right) {
+        return result;
+    }
     if let Some(text) = vm.heap.strings.add_primitives(left, right) {
         return text_result(vm, pc, text);
     }
@@ -500,6 +509,9 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
 }
 
 pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(result) = bigints::binary(vm, Opcode::Sub, left, right) {
+        return result;
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -565,6 +577,9 @@ pub(crate) fn numeric_sub_slow(
 }
 
 pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(result) = bigints::binary(vm, Opcode::Mul, left, right) {
+        return result;
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -584,6 +599,9 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
 }
 
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(result) = bigints::binary(vm, Opcode::Div, left, right) {
+        return result;
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -603,6 +621,9 @@ pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
 }
 
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(result) = bigints::binary(vm, Opcode::Mod, left, right) {
+        return result;
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -630,6 +651,9 @@ pub(crate) fn bitwise_slow(
     right: Value,
     pc: u32,
 ) -> Op {
+    if let Some(result) = bigints::binary(vm, op, left, right) {
+        return result;
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,

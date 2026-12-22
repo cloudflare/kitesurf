@@ -4,6 +4,7 @@
 
 //! Slim register VM: state, execution entrypoints, roots, and tier-up trampoline.
 
+mod bigints;
 mod call;
 mod call_cold;
 mod collect;

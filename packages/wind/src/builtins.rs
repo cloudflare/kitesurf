@@ -10,6 +10,7 @@ pub mod array_ops;
 pub mod atomics;
 pub mod bigint;
 pub mod bigint_ops;
+pub(crate) mod bigint_words;
 pub mod bootstrap;
 pub(crate) mod boxed_string;
 pub mod collections;
