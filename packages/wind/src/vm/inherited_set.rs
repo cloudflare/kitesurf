@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::builtins::proxy;
 use crate::error::JsError;
-use crate::heap::ObjectKind;
+use crate::heap::{ObjHeader, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::DictEntry;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -18,7 +18,7 @@ use super::property::{
     atom_key_value, canonical_numeric_index, is_callable, is_integer_indexed,
     typed_numeric_index_valid,
 };
-use super::property_cold::{is_proxy_object, normalize_proxy};
+use super::property_cold::{atom_index, element_flags, is_proxy_object, normalize_proxy};
 
 pub(super) enum Inherited {
     Handled,
@@ -122,6 +122,11 @@ pub(super) fn set_on_proto(
                 Inherited::Handled
             });
         }
+        if let Some(writable) = unnamed_property(vm, proto, header, atom) {
+            return shadow(writable, strict, || {
+                property_errors::read_only(vm, recv, atom)
+            });
+        }
         if header.shape == ShapeId::DICT {
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
                 && let Some(entry) = dict.get(atom).copied()
@@ -129,18 +134,47 @@ pub(super) fn set_on_proto(
                 return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-            if !slot.flags.is_writable() {
-                return if strict {
-                    Err(property_errors::read_only(vm, recv, atom))
-                } else {
-                    Ok(Inherited::Refused)
-                };
-            }
-            return Ok(Inherited::Absent);
+            return shadow(slot.flags.is_writable(), strict, || {
+                property_errors::read_only(vm, recv, atom)
+            });
         }
         current = header.proto;
     }
     Ok(Inherited::Absent)
+}
+
+/// What an inherited data property means for the assignment: the receiver gets a property of its
+/// own, unless the inherited one is read-only.
+fn shadow(
+    writable: bool,
+    strict: bool,
+    read_only: impl FnOnce() -> JsError,
+) -> Result<Inherited, JsError> {
+    if writable {
+        return Ok(Inherited::Absent);
+    }
+    if strict {
+        return Err(read_only());
+    }
+    Ok(Inherited::Refused)
+}
+
+/// Whether an element, or the length of an array, is writable. Neither is in the shape or the
+/// dictionary, and `None` leaves everything else to those.
+fn unnamed_property(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<bool> {
+    if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
+        return Some(super::reflect_api::is_array_length_writable(vm, header));
+    }
+    let elements = header.elements;
+    if elements.is_none() && header.kind != ObjectKind::Arguments {
+        return None;
+    }
+    let index = atom_index(vm, atom)?;
+    if let Some((flags, _)) = super::arguments::mapped_props(vm, id, index) {
+        return Some(flags.is_writable());
+    }
+    let element = vm.heap.elements.get_elem(elements?, index)?;
+    (!element.is_empty()).then(|| element_flags(header).is_writable())
 }
 
 fn invoke_proto_setter(
@@ -230,6 +264,10 @@ pub(super) fn set_on_primitive(
     }
     Ok(stored)
 }
+
+#[cfg(test)]
+#[path = "inherited_index_tests.rs"]
+mod index_tests;
 
 #[cfg(test)]
 mod tests {
