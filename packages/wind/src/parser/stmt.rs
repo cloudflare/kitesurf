@@ -175,7 +175,7 @@ impl Parser<'_> {
             }
             if matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star)) {
                 return Err(JsError::syntax(
-                    "Generator declaration cannot appear in a single-statement context",
+                    "Generators can only be declared at the top level or inside a block.",
                     self.cur.span,
                 ));
             }
@@ -210,10 +210,7 @@ impl Parser<'_> {
             TokenKind::Keyword(Kw::Function) => self.parse_function_statement(start, false, pos),
             TokenKind::Keyword(Kw::Class) => {
                 if pos.single {
-                    return Err(JsError::syntax(
-                        "Class declaration cannot appear in a single-statement context",
-                        self.cur.span,
-                    ));
+                    return Err(self.unexpected());
                 }
                 self.parse_class_declaration_statement()
             }
@@ -285,7 +282,10 @@ impl Parser<'_> {
         ) {
             return self.parse_expression_statement();
         }
-        Err(JsError::syntax("Unexpected token 'import'", self.cur.span))
+        Err(JsError::syntax(
+            "Cannot use import statement outside a module",
+            self.cur.span,
+        ))
     }
 
     fn parse_expression_statement(&mut self) -> Result<StmtId, JsError> {
@@ -420,7 +420,7 @@ impl Parser<'_> {
     ) -> Result<(), JsError> {
         while !self.at_punct(Punct::RBrace) {
             if self.at_eof() {
-                return Err(JsError::syntax("Unexpected end of input", self.cur.span));
+                return Err(self.unexpected());
             }
             let test = if self.eat_kw(Kw::Case)? {
                 let expr = self.parse_expression()?;
@@ -438,10 +438,7 @@ impl Parser<'_> {
                 *has_default = true;
                 ExprId::NONE
             } else {
-                return Err(JsError::syntax(
-                    "Expected 'case' or 'default'",
-                    self.cur.span,
-                ));
+                return Err(self.unexpected());
             };
             let mut consequent: SmallVec<[StmtId; 4]> = SmallVec::new();
             while !self.at_punct(Punct::RBrace)
@@ -595,7 +592,10 @@ impl Parser<'_> {
             return Ok(());
         }
         if self.ctx.in_loop == 0 {
-            return Err(JsError::syntax("Illegal continue statement", self.cur.span));
+            return Err(JsError::syntax(
+                "Illegal continue statement: no surrounding iteration statement",
+                self.cur.span,
+            ));
         }
         Ok(())
     }
@@ -632,8 +632,9 @@ impl Parser<'_> {
             let atom = self.intern_ident_span(token.span, has_escape)?;
             self.check_identifier_reference(atom, token.span, has_escape)?;
             if self.label_names.contains(&atom) {
+                let name = self.atom_text(atom);
                 return Err(JsError::syntax(
-                    "Label has already been declared",
+                    format!("Label '{name}' has already been declared"),
                     token.span,
                 ));
             }

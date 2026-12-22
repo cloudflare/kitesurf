@@ -12,12 +12,14 @@ use super::super::ast::{
     ForHead, ForInit, FunctionAst, ImportSpecifier, MemberProp, ModuleItem, PatId, PatKind,
     PatProp, Program, PropAst, PropKey, Range, StmtId, StmtKind, TemplatePart, VarKind,
 };
-use crate::atom::Atom;
+use crate::atom::{Atom, AtomTable};
+use crate::parser::messages::{redeclared, undeclared_private};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
 struct Validator<'a> {
     arena: &'a AstArena,
+    atoms: &'a AtomTable,
     private_scopes: Vec<SmallVec<[Atom; 8]>>,
     strict: bool,
 }
@@ -39,16 +41,18 @@ struct LexName {
 
 /// Runs all post-parse early-error validations over a parsed program.
 pub(crate) fn validate_program(
-    arena: &AstArena,
     program: &Program,
+    atoms: &AtomTable,
     eval_privates: &[Atom],
 ) -> Result<(), JsError> {
+    let arena = &program.arena;
     let mut private_scopes = Vec::new();
     if !eval_privates.is_empty() {
         private_scopes.push(eval_privates.iter().copied().collect());
     }
     let mut validator = Validator {
         arena,
+        atoms,
         private_scopes,
         strict: program.strict,
     };
@@ -56,7 +60,15 @@ pub(crate) fn validate_program(
         validator.validate_module(program.module_body)?;
     } else {
         let stmts = arena.stmt_items(program.body);
-        check_scope_list(arena, stmts, &[], &[], program.strict, ScopeKind::TopLevel)?;
+        check_scope_list(
+            arena,
+            atoms,
+            stmts,
+            &[],
+            &[],
+            program.strict,
+            ScopeKind::TopLevel,
+        )?;
         for &stmt in stmts {
             validator.visit_stmt(stmt)?;
         }
@@ -263,6 +275,7 @@ fn collect_var_range(arena: &AstArena, range: Range, out: &mut SmallVec<[Atom; 8
 
 fn check_scope_list(
     arena: &AstArena,
+    atoms: &AtomTable,
     stmts: &[StmtId],
     params: &[Atom],
     extra_lexical: &[(Atom, Span)],
@@ -288,18 +301,12 @@ fn check_scope_list(
     let mut seen: FxHashMap<Atom, bool> = FxHashMap::default();
     for entry in &lexical {
         if params.contains(&entry.atom) {
-            return Err(JsError::syntax(
-                "Identifier has already been declared",
-                entry.span,
-            ));
+            return Err(redeclared(atoms, entry.atom, entry.span));
         }
         if let Some(previous_all_duplicate_ok) = seen.get_mut(&entry.atom) {
             let duplicate_allowed = !strict && entry.duplicate_ok && *previous_all_duplicate_ok;
             if !duplicate_allowed {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    entry.span,
-                ));
+                return Err(redeclared(atoms, entry.atom, entry.span));
             }
             *previous_all_duplicate_ok = true;
         } else {
@@ -321,10 +328,7 @@ fn check_scope_list(
     let var_set: FxHashSet<Atom> = vars.iter().copied().collect();
     for entry in &lexical {
         if var_set.contains(&entry.atom) {
-            return Err(JsError::syntax(
-                "Identifier has already been declared",
-                entry.span,
-            ));
+            return Err(redeclared(atoms, entry.atom, entry.span));
         }
     }
     Ok(())
@@ -348,6 +352,7 @@ impl Validator<'_> {
         }
         check_scope_list(
             self.arena,
+            self.atoms,
             &stmts,
             &[],
             &import_names,
@@ -395,7 +400,15 @@ impl Validator<'_> {
 
     fn visit_stmt_list(&mut self, range: Range) -> Result<(), JsError> {
         let stmts = self.arena.stmt_items(range);
-        check_scope_list(self.arena, stmts, &[], &[], self.strict, ScopeKind::Block)?;
+        check_scope_list(
+            self.arena,
+            self.atoms,
+            stmts,
+            &[],
+            &[],
+            self.strict,
+            ScopeKind::Block,
+        )?;
         for &stmt in stmts {
             self.visit_stmt(stmt)?;
         }
@@ -487,7 +500,15 @@ impl Validator<'_> {
                         all.push(stmt);
                     }
                 }
-                check_scope_list(self.arena, &all, &[], &[], self.strict, ScopeKind::Block)?;
+                check_scope_list(
+                    self.arena,
+                    self.atoms,
+                    &all,
+                    &[],
+                    &[],
+                    self.strict,
+                    ScopeKind::Block,
+                )?;
                 for &stmt in &all {
                     self.visit_stmt(stmt)?;
                 }
@@ -562,10 +583,7 @@ impl Validator<'_> {
         collect_var_stmt(self.arena, body, &mut vars);
         for atom in lexical {
             if vars.contains(&atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    self.arena.stmt(body).span,
-                ));
+                return Err(redeclared(self.atoms, atom, self.arena.stmt(body).span));
             }
         }
         Ok(())
@@ -576,10 +594,7 @@ impl Validator<'_> {
         collect_pat_names(self.arena, param, &mut names);
         for (index, atom) in names.iter().enumerate() {
             if names[..index].contains(atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    self.arena.pat(param).span,
-                ));
+                return Err(redeclared(self.atoms, *atom, self.arena.pat(param).span));
             }
         }
         self.visit_pat_defaults(param)?;
@@ -588,10 +603,7 @@ impl Validator<'_> {
             collect_direct_lexical(self.arena, self.arena.stmt_items(*stmts), &mut lexical);
             for entry in &lexical {
                 if names.contains(&entry.atom) {
-                    return Err(JsError::syntax(
-                        "Identifier has already been declared",
-                        entry.span,
-                    ));
+                    return Err(redeclared(self.atoms, entry.atom, entry.span));
                 }
             }
         }
@@ -682,6 +694,7 @@ impl Validator<'_> {
             let stmts = self.arena.stmt_items(body);
             check_scope_list(
                 self.arena,
+                self.atoms,
                 stmts,
                 &params,
                 &[],
@@ -754,10 +767,7 @@ impl Validator<'_> {
             .iter()
             .any(|scope| scope.contains(&atom));
         if !found {
-            return Err(JsError::syntax(
-                "Private field must be declared in an enclosing class",
-                span,
-            ));
+            return Err(undeclared_private(self.atoms, atom, span));
         }
         Ok(())
     }

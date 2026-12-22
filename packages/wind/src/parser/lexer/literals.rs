@@ -168,13 +168,13 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     }
     let text = std::str::from_utf8(&clean).map_err(|_| {
         JsError::syntax(
-            "Invalid number",
+            "Invalid or unexpected token",
             Span::new(start as u32, (start + slice.len()) as u32),
         )
     })?;
     fast_float2::parse::<f64, _>(text).map_err(|_| {
         JsError::syntax(
-            "Invalid number",
+            "Invalid or unexpected token",
             Span::new(start as u32, (start + slice.len()) as u32),
         )
     })
@@ -194,7 +194,7 @@ fn lex_decimal(lexer: &mut Lexer, start: usize) -> Result<usize, JsError> {
             i = scan_decimal_digits(bytes, i, start)?;
         } else if !has_int_digits {
             return Err(JsError::syntax(
-                "Invalid number",
+                "Invalid or unexpected token",
                 Span::new(start as u32, i as u32),
             ));
         }
@@ -237,7 +237,7 @@ fn scan_decimal_digits(bytes: &[u8], mut i: usize, start: usize) -> Result<usize
     }
     if !seen {
         return Err(JsError::syntax(
-            "Invalid number",
+            "Invalid or unexpected token",
             Span::new(start as u32, i as u32),
         ));
     }
@@ -261,7 +261,7 @@ fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsErro
     }
     if matches!(bytes.get(i), Some(b'.' | b'e' | b'E' | b'n')) {
         return Err(JsError::syntax(
-            "Invalid number",
+            "Invalid or unexpected token",
             Span::new(start as u32, (i + 1) as u32),
         ));
     }
@@ -324,7 +324,7 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
     }
     if !seen {
         return Err(JsError::syntax(
-            "Invalid number",
+            "Invalid or unexpected token",
             Span::new(start as u32, i as u32),
         ));
     }
@@ -374,7 +374,7 @@ pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
     loop {
         let Some(&b) = bytes.get(i) else {
             return Err(JsError::syntax(
-                "Unterminated regular expression literal",
+                "Invalid regular expression: missing /",
                 Span::new(start as u32, bytes.len() as u32),
             ));
         };
@@ -383,7 +383,7 @@ pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
                 i += 1;
                 let Some(&esc) = bytes.get(i) else {
                     return Err(JsError::syntax(
-                        "Unterminated regular expression literal",
+                        "Invalid regular expression: missing /",
                         Span::new(start as u32, bytes.len() as u32),
                     ));
                 };
@@ -471,14 +471,14 @@ fn parse_regexp_flags(flags: &[u8], offset: usize) -> Result<RegExpFlags, JsErro
             b'y' => RegExpFlags::STICKY,
             _ => {
                 return Err(JsError::syntax(
-                    "Invalid regular expression flag",
+                    "Invalid regular expression flags",
                     Span::new((offset + idx) as u32, (offset + idx + 1) as u32),
                 ));
             }
         };
         if bits & bit != 0 {
             return Err(JsError::syntax(
-                "Duplicate regular expression flag",
+                "Invalid regular expression flags",
                 Span::new((offset + idx) as u32, (offset + idx + 1) as u32),
             ));
         }

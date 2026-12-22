@@ -57,7 +57,7 @@ pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
         pos += stop;
         let Some(&b) = lexer.bytes.get(pos) else {
             return Err(JsError::syntax(
-                "Unterminated string literal",
+                "Invalid or unexpected token",
                 Span::new(start as u32, lexer.bytes.len() as u32),
             ));
         };
@@ -71,7 +71,7 @@ pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
         }
         if b == b'\n' || b == b'\r' {
             return Err(JsError::syntax(
-                "Unterminated string literal",
+                "Invalid or unexpected token",
                 Span::new(pos as u32, pos as u32 + 1),
             ));
         }
@@ -102,7 +102,7 @@ fn skip_string_escape(
     let next = backslash + 1;
     let Some(&b) = bytes.get(next) else {
         return Err(JsError::syntax(
-            "Unterminated string literal",
+            "Invalid or unexpected token",
             Span::new(literal_start as u32, bytes.len() as u32),
         ));
     };
@@ -174,7 +174,7 @@ fn decode_escape(
     let i = slash + 1;
     let Some(&b) = bytes.get(i) else {
         return Err(JsError::syntax(
-            "Unterminated string literal",
+            "Invalid or unexpected token",
             Span::new(slash as u32, limit as u32),
         ));
     };
@@ -359,7 +359,7 @@ pub(super) fn lex_template_continue(
     };
     let Some(&end_byte) = lexer.bytes.get(next_pos - 1) else {
         return Err(JsError::syntax(
-            "Unterminated template literal",
+            "Unexpected end of input",
             Span::new(after_brace as u32, lexer.bytes.len() as u32),
         ));
     };
@@ -389,7 +389,7 @@ fn scan_template_content(
         pos += stop;
         let Some(&b) = bytes.get(pos) else {
             return Err(JsError::syntax(
-                "Unterminated template literal",
+                "Unexpected end of input",
                 Span::new(content_start as u32, bytes.len() as u32),
             ));
         };
@@ -401,7 +401,7 @@ fn scan_template_content(
                 pos += 1;
                 let Some(&esc) = bytes.get(pos) else {
                     return Err(JsError::syntax(
-                        "Unterminated template literal",
+                        "Unexpected end of input",
                         Span::new(content_start as u32, bytes.len() as u32),
                     ));
                 };

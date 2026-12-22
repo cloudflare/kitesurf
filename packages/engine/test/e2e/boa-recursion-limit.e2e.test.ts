@@ -50,7 +50,7 @@ test("runs nested on the native stack keep the old bound", async ({ page }) => {
       return "returned";
     })
     .catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
-  expect(viaCallback).toMatch(/RuntimeLimit/);
+  expect(viaCallback).toMatch(/Maximum call stack size exceeded/);
   const viaV8 = await page
     .evaluate(() => {
       const apply: unknown = Reflect.get(globalThis, "__apply");

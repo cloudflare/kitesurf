@@ -145,23 +145,23 @@ impl Parser<'_> {
             VarKind::Const => self.expect_kw(Kw::Const)?.start,
             VarKind::Let => {
                 if !self.at_contextual("let") {
-                    return Err(JsError::syntax("Expected 'let'", self.cur.span));
+                    return Err(self.unexpected());
                 }
                 self.bump()?.start
             }
             VarKind::Using => {
                 if !self.at_contextual("using") {
-                    return Err(JsError::syntax("Expected 'using'", self.cur.span));
+                    return Err(self.unexpected());
                 }
                 self.bump()?.start
             }
             VarKind::AwaitUsing => {
                 if !self.at_contextual("await") {
-                    return Err(JsError::syntax("Expected 'await'", self.cur.span));
+                    return Err(self.unexpected());
                 }
                 let start = self.bump()?.start;
                 if !self.at_contextual("using") || self.cur.line_terminator_before {
-                    return Err(JsError::syntax("Expected 'using'", self.cur.span));
+                    return Err(self.unexpected());
                 }
                 self.bump()?;
                 start
@@ -194,10 +194,7 @@ impl Parser<'_> {
                 let node = self.arena.pat(pat);
                 if let PatKind::Ident(atom) = node.kind {
                     if lexical_names.iter().any(|&(other, _)| other == atom) {
-                        return Err(JsError::syntax(
-                            "Identifier has already been declared",
-                            node.span,
-                        ));
+                        return Err(self.redeclared(atom, node.span));
                     }
                     lexical_names.push((atom, node.span));
                 } else {
@@ -229,10 +226,7 @@ impl Parser<'_> {
     ) -> Result<(), JsError> {
         for &(atom, span) in names {
             if seen.iter().any(|&(other, _)| other == atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    span,
-                ));
+                return Err(self.redeclared(atom, span));
             }
             seen.push((atom, span));
         }
@@ -296,9 +290,9 @@ impl Parser<'_> {
             return Ok(());
         }
         let message = if is_for_of {
-            "for-of loop variable declaration may not have an initializer"
+            "for-of loop variable declaration may not have an initializer."
         } else {
-            "for-in loop variable declaration may not have an initializer"
+            "for-in loop variable declaration may not have an initializer."
         };
         Err(JsError::syntax(message, self.arena.pat(decl.pat).span))
     }
@@ -367,7 +361,7 @@ impl Parser<'_> {
             }
             self.bump()?;
             if !self.at_contextual("using") || self.cur.line_terminator_before {
-                return Err(JsError::syntax("Expected 'using'", self.cur.span));
+                return Err(self.unexpected());
             }
             self.bump()?;
             VarKind::AwaitUsing
@@ -375,7 +369,7 @@ impl Parser<'_> {
             self.bump()?;
             VarKind::Let
         } else {
-            return Err(JsError::syntax("Expected 'let'", self.cur.span));
+            return Err(self.unexpected());
         };
         let saved_allow_in = self.allow_in;
         self.allow_in = false;
@@ -547,7 +541,7 @@ impl Parser<'_> {
 
         if is_async {
             if !self.at_contextual("async") {
-                return Err(JsError::syntax("Expected 'async'", self.cur.span));
+                return Err(self.unexpected());
             }
             self.bump()?;
         }
@@ -668,7 +662,7 @@ impl Parser<'_> {
         }
         if mode == FunctionMode::Declaration {
             return Err(JsError::syntax(
-                "Function declaration requires a name",
+                "Function statements require a function name",
                 self.cur.span,
             ));
         }
@@ -737,7 +731,7 @@ impl Parser<'_> {
             ParamArity::Zero => {
                 if count != 0 {
                     return Err(JsError::syntax(
-                        "Getter must not have any formal parameters",
+                        "Getter must not have any formal parameters.",
                         params.span,
                     ));
                 }
@@ -746,7 +740,7 @@ impl Parser<'_> {
             ParamArity::One => {
                 if count != 1 {
                     return Err(JsError::syntax(
-                        "Setter must have exactly one formal parameter",
+                        "Setter must have exactly one formal parameter.",
                         params.span,
                     ));
                 }

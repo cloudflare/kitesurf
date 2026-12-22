@@ -89,16 +89,10 @@ impl Parser<'_> {
         }
         for (index, &(atom, span)) in lex.iter().enumerate() {
             if lex[..index].iter().any(|&(other, _)| other == atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    span,
-                ));
+                return Err(self.redeclared(atom, span));
             }
             if vars.iter().any(|&(other, _)| other == atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    span,
-                ));
+                return Err(self.redeclared(atom, span));
             }
         }
         for (index, (name, span)) in exports.iter().enumerate() {
@@ -444,10 +438,7 @@ impl Parser<'_> {
     fn check_duplicate_import_names(&self, names: &[(Atom, Span)]) -> Result<(), JsError> {
         for (index, &(atom, span)) in names.iter().enumerate() {
             if names[..index].iter().any(|&(other, _)| other == atom) {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    span,
-                ));
+                return Err(self.redeclared(atom, span));
             }
         }
         Ok(())
@@ -508,10 +499,7 @@ impl Parser<'_> {
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((ModuleExportName::Ident(atom), token.span, false))
             }
-            _ => Err(JsError::syntax(
-                "Expected identifier or string literal",
-                token.span,
-            )),
+            _ => Err(self.unexpected_token(token)),
         }
     }
 
@@ -684,10 +672,7 @@ impl Parser<'_> {
 
     fn expect_contextual(&mut self, name: &str) -> Result<Span, JsError> {
         if !self.at_contextual(name) {
-            return Err(JsError::syntax(
-                format!("Expected '{}'", name),
-                self.cur.span,
-            ));
+            return Err(self.unexpected());
         }
         self.bump()
     }

@@ -236,7 +236,7 @@ fn seventy_thousand_locals_still_rejects_as_internal_error() {
 fn duplicate_names_and_annex_b_behavior_are_unchanged() {
     let error = crate::eval_fresh("let a=1; let a=2;").expect_err("duplicate lexical");
     assert_eq!(error.kind, ErrorKind::SyntaxError);
-    assert_eq!(error.message, "Identifier has already been declared");
+    assert_eq!(error.message, "Identifier 'a' has already been declared");
     assert_eq!(
         crate::eval_fresh("function f(){return 1} function f(){return 2} f()").expect("sloppy"),
         "2"
@@ -315,7 +315,7 @@ fn constant_folding_and_early_errors_still_work() {
     assert!(error.starts_with("SyntaxError"), "got {error}");
     let error = parse_deep_source("let a=1; let a=2;".to_owned()).unwrap_err();
     assert!(
-        error.contains("Identifier has already been declared"),
+        error.contains("Identifier 'a' has already been declared"),
         "got {error}"
     );
 }
@@ -692,7 +692,7 @@ fn label_values_and_stacked_labels_are_unchanged() {
 fn label_errors_are_unchanged() {
     let error = crate::eval_fresh("a:a:;").expect_err("duplicate");
     assert_eq!(error.kind, ErrorKind::SyntaxError);
-    assert_eq!(error.message, "Label has already been declared");
+    assert_eq!(error.message, "Label 'a' has already been declared");
     let error = crate::eval_fresh("lbl: { continue lbl; }").expect_err("continue non-loop");
     assert_eq!(error.kind, ErrorKind::SyntaxError);
     assert_eq!(

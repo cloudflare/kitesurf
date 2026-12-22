@@ -180,7 +180,7 @@ impl Parser<'_> {
         let has_escape = match token.kind {
             super::lexer::TokenKind::Ident { has_escape } => has_escape,
             _ => {
-                return Err(JsError::syntax("Expected identifier", token.span));
+                return Err(self.unexpected_token(token));
             }
         };
         self.bump()?;
@@ -204,10 +204,7 @@ impl Parser<'_> {
             }
             super::lexer::TokenKind::Punct(Punct::LBracket) => self.parse_array_binding(is_lexical),
             super::lexer::TokenKind::Punct(Punct::LBrace) => self.parse_object_binding(is_lexical),
-            _ => Err(JsError::syntax(
-                "Expected binding pattern or identifier",
-                self.cur.span,
-            )),
+            _ => Err(self.unexpected()),
         }
     }
 
@@ -325,7 +322,7 @@ impl Parser<'_> {
         is_lexical: bool,
     ) -> Result<(), JsError> {
         let Some(info) = parsed.shorthand else {
-            return Err(JsError::syntax("Expected ':'", self.cur.span));
+            return Err(self.unexpected());
         };
         self.check_binding_identifier(info.atom, info.span, is_lexical, info.has_escape)?;
         let init = if self.eat_punct(Punct::Assign)? {
@@ -459,14 +456,13 @@ impl Parser<'_> {
         for (index, &(atom, name_span)) in names.iter().enumerate() {
             let duplicate = names[..index].iter().any(|&(other, _)| other == atom);
             if duplicate {
-                let _ = self.atom_text(atom);
                 let err_span = if name_span.start == name_span.end {
                     span
                 } else {
                     name_span
                 };
                 return Err(JsError::syntax(
-                    "Identifier has already been declared",
+                    "Duplicate parameter name not allowed in this context",
                     err_span,
                 ));
             }
@@ -486,7 +482,7 @@ impl Parser<'_> {
                 let name = self.atom_text(*atom);
                 if self.strict && (name == "eval" || name == "arguments") {
                     return Err(JsError::syntax(
-                        "Invalid assignment target in strict mode",
+                        "Unexpected eval or arguments in strict mode",
                         node.span,
                     ));
                 }
@@ -502,7 +498,7 @@ impl Parser<'_> {
                 optional: false,
                 ..
             } if allow_call && !self.strict => self.check_call_target_chain(*callee),
-            _ => Err(JsError::syntax("Invalid assignment target", node.span)),
+            _ => Err(JsError::syntax(super::messages::BAD_TARGET, node.span)),
         }
     }
 
@@ -522,10 +518,7 @@ impl Parser<'_> {
                     ..
                 } => {
                     if *optional {
-                        return Err(JsError::syntax(
-                            "Invalid assignment target: optional chain",
-                            node.span,
-                        ));
+                        return Err(JsError::syntax(super::messages::BAD_TARGET, node.span));
                     }
                     current = *object;
                 }
@@ -551,10 +544,7 @@ impl Parser<'_> {
                     ..
                 } => {
                     if *optional {
-                        return Err(JsError::syntax(
-                            "Invalid assignment target: optional chain",
-                            node.span,
-                        ));
+                        return Err(JsError::syntax(super::messages::BAD_TARGET, node.span));
                     }
                     current = *inner;
                 }
@@ -685,7 +675,7 @@ impl Parser<'_> {
                         self.atom_is(*name, "eval") || self.atom_is(*name, "arguments");
                     if self.strict && restricted {
                         return Err(JsError::syntax(
-                            "Invalid assignment target in strict mode",
+                            "Unexpected eval or arguments in strict mode",
                             self.arena.expr(*init).span,
                         ));
                     }
@@ -718,7 +708,7 @@ impl Parser<'_> {
             ExprKind::Identifier(atom) => {
                 if self.strict {
                     return Err(JsError::syntax(
-                        "Delete of an unqualified identifier in strict mode",
+                        "Delete of an unqualified identifier in strict mode.",
                         node.span,
                     ));
                 }

@@ -288,7 +288,7 @@ impl Parser<'_> {
             )
         {
             return Err(JsError::syntax(
-                "Unary operator used immediately before exponentiation expression",
+                "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence",
                 self.arena.expr(left).span,
             ));
         }

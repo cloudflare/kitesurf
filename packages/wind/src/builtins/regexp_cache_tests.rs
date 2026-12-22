@@ -44,7 +44,7 @@ fn parsing_regex_literals_does_not_compile_regexes() {
 fn invalid_regex_literals_still_fail_at_parse_time() {
     for (source, message) in [
         ("let r = /(/;", "Invalid regular expression: "),
-        ("let r = /a/gg;", "Duplicate regular expression flag"),
+        ("let r = /a/gg;", "Invalid regular expression flags"),
         ("let r = /a/uv;", "Invalid regular expression flags"),
         ("let r = /\\p{Invalid}/u;", "Invalid regular expression: "),
     ] {

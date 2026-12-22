@@ -84,10 +84,7 @@ impl Parser<'_> {
             return Ok(Some(self.parse_binding_identifier(false)?));
         }
         if require_name {
-            return Err(JsError::syntax(
-                "Class declaration requires a name",
-                self.cur.span,
-            ));
+            return Err(self.unexpected());
         }
         Ok(None)
     }
@@ -110,7 +107,7 @@ impl Parser<'_> {
             elems.push(elem);
         }
         if self.at_eof() {
-            return Err(JsError::syntax("Unexpected end of input", self.cur.span));
+            return Err(self.unexpected());
         }
         Ok(elems)
     }
@@ -244,13 +241,13 @@ impl Parser<'_> {
     ) -> Result<ClassElementAst, JsError> {
         self.reject_private_constructor(key)?;
         if !self.at_punct(Punct::LParen) {
-            return Err(JsError::syntax("Expected '('", self.cur.span));
+            return Err(self.unexpected());
         }
         let constructor_name = !is_static && self.key_is_name(key, "constructor");
         if constructor_name {
             if is_async || is_generator || accessor.is_some() {
                 return Err(JsError::syntax(
-                    "Class constructor may not be an async method or accessor",
+                    "Class constructor may not be an accessor",
                     self.cur.span,
                 ));
             }
@@ -362,7 +359,7 @@ impl Parser<'_> {
         if self.at_punct(Punct::RBrace) || self.cur.line_terminator_before {
             return Ok(());
         }
-        Err(JsError::syntax("Expected ';'", self.cur.span))
+        Err(self.unexpected())
     }
 
     fn record_private_name(
@@ -383,8 +380,9 @@ impl Parser<'_> {
                 entry.accessor_bits = 6;
                 return Ok(());
             }
+            let name = self.atom_text(atom).trim_start_matches('#');
             return Err(JsError::syntax(
-                "Identifier has already been declared",
+                format!("Identifier '#{name}' has already been declared"),
                 span,
             ));
         }
@@ -426,10 +424,7 @@ impl Parser<'_> {
 
     fn expect_contextual_token(&mut self, name: &str) -> Result<Span, JsError> {
         if !self.at_contextual(name) {
-            return Err(JsError::syntax(
-                format!("Expected '{}'", name),
-                self.cur.span,
-            ));
+            return Err(self.unexpected());
         }
         self.bump()
     }

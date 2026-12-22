@@ -68,7 +68,7 @@ impl Parser<'_> {
             TokenKind::Punct(Punct::LBracket) => self.parse_array_literal(),
             TokenKind::Punct(Punct::LBrace) => self.parse_object_literal(),
             TokenKind::Punct(Punct::LParen) => self.parse_parenthesized(),
-            _ => Err(JsError::syntax("Unexpected token", self.cur.span)),
+            _ => Err(self.unexpected()),
         }
     }
 
@@ -137,13 +137,13 @@ impl Parser<'_> {
             } => {
                 if legacy_octal && self.strict {
                     return Err(JsError::syntax(
-                        "Legacy octal literals are not allowed in strict mode",
+                        "Octal literals are not allowed in strict mode.",
                         token.span,
                     ));
                 }
                 Ok(self.arena.expr_number(value, token.span))
             }
-            _ => Err(JsError::syntax("Expected number", token.span)),
+            _ => Err(self.unexpected_token(token)),
         }
     }
 
@@ -165,7 +165,7 @@ impl Parser<'_> {
     pub(crate) fn parse_string_token(&mut self) -> Result<(crate::parser::StrId, Span), JsError> {
         let token = self.cur;
         if !matches!(token.kind, TokenKind::String) {
-            return Err(JsError::syntax("Expected string literal", token.span));
+            return Err(self.unexpected_token(token));
         }
         self.bump()?;
         let id = decode_string(
@@ -288,10 +288,7 @@ impl Parser<'_> {
             let expr = self.with_in_allowed(|p| p.parse_expression())?;
             parts.push(TemplatePart::Expr(expr));
             if !self.at_punct(Punct::RBrace) {
-                return Err(JsError::syntax(
-                    "Expected '}' in template literal",
-                    self.cur.span,
-                ));
+                return Err(self.unexpected());
             }
             let brace = self.cur;
             let cont = self
@@ -368,10 +365,7 @@ impl Parser<'_> {
                 // AST ImportCall has no phase field; defer/source lower to ImportCall.
                 self.bump()?;
             } else {
-                return Err(JsError::syntax(
-                    "Expected 'meta', 'defer', or 'source'",
-                    self.cur.span,
-                ));
+                return Err(self.unexpected());
             }
         }
         self.parse_import_call(import_span)
@@ -395,7 +389,10 @@ impl Parser<'_> {
 
     fn parse_import_call(&mut self, import_span: Span) -> Result<ExprId, JsError> {
         if !self.at_punct(Punct::LParen) {
-            return Err(JsError::syntax("Unexpected token 'import'", import_span));
+            return Err(JsError::syntax(
+                "Cannot use import statement outside a module",
+                import_span,
+            ));
         }
         self.bump()?;
         if self.at_punct(Punct::RParen) {

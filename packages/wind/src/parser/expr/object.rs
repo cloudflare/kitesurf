@@ -81,7 +81,7 @@ impl Parser<'_> {
             } => {
                 if legacy_octal && self.strict {
                     return Err(JsError::syntax(
-                        "Legacy octal literals are not allowed in strict mode",
+                        "Octal literals are not allowed in strict mode.",
                         token.span,
                     ));
                 }
@@ -111,7 +111,7 @@ impl Parser<'_> {
                     shorthand: None,
                 })
             }
-            _ => Err(JsError::syntax("Expected property name", token.span)),
+            _ => Err(self.unexpected_token(token)),
         }
     }
 
@@ -184,7 +184,7 @@ impl Parser<'_> {
         let has_modifiers = is_async || is_generator || accessor.is_some();
         if has_modifiers || self.at_punct(Punct::LParen) {
             if !self.at_punct(Punct::LParen) {
-                return Err(JsError::syntax("Expected '('", self.cur.span));
+                return Err(self.unexpected());
             }
             let kind = accessor.unwrap_or(MethodKind::Method);
             let arity = match kind {
@@ -218,7 +218,7 @@ impl Parser<'_> {
             }));
         }
         let Some(info) = parsed.shorthand else {
-            return Err(JsError::syntax("Expected ':'", self.cur.span));
+            return Err(self.unexpected());
         };
         self.check_identifier_reference(info.atom, info.span, info.has_escape)?;
         self.note_lazy_ref(info.atom);

@@ -10,6 +10,7 @@ mod expr;
 mod import_scripts;
 mod lazy_state;
 mod lexer;
+mod messages;
 mod module;
 mod pattern;
 mod stmt;
@@ -386,7 +387,7 @@ fn parse_function_body_inner(
         is_module: false,
         strict: parser.strict,
     };
-    pattern::validate_program(&program.arena, &program, &[])?;
+    pattern::validate_program(&program, parser.atoms, &[])?;
     Ok(program)
 }
 
@@ -464,7 +465,7 @@ impl<'a> Parser<'a> {
             is_module: false,
             strict: self.strict,
         };
-        pattern::validate_program(&program.arena, &program, &self.eval_privates)?;
+        pattern::validate_program(&program, self.atoms, &self.eval_privates)?;
         Ok(program)
     }
 
@@ -478,7 +479,7 @@ impl<'a> Parser<'a> {
             is_module: true,
             strict: true,
         };
-        pattern::validate_program(&program.arena, &program, &[])?;
+        pattern::validate_program(&program, self.atoms, &[])?;
         Ok(program)
     }
 
@@ -698,13 +699,7 @@ impl<'a> Parser<'a> {
         if self.at_punct(p) {
             return self.bump();
         }
-        Err(self.expected_punct_error(p))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn expected_punct_error(&self, p: Punct) -> PError {
-        PError::syntax(format!("Expected '{}'", punct_name(p)), self.cur.span)
+        Err(self.unexpected())
     }
 
     #[inline]
@@ -721,13 +716,7 @@ impl<'a> Parser<'a> {
         if self.at_kw(k) {
             return self.bump();
         }
-        Err(self.expected_kw_error(k))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn expected_kw_error(&self, k: Kw) -> PError {
-        PError::syntax(format!("Expected '{}'", kw_name(k)), self.cur.span)
+        Err(self.unexpected())
     }
 
     pub(crate) fn eat_contextual(&mut self, name: &str) -> PResult<bool> {
@@ -753,7 +742,7 @@ impl<'a> Parser<'a> {
         if self.at_eof() || self.at_punct(Punct::RBrace) || self.cur.line_terminator_before {
             return Ok(());
         }
-        Err(PError::syntax("Expected ';'", self.cur.span))
+        Err(self.unfinished_statement())
     }
 
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {

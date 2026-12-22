@@ -40,7 +40,7 @@ impl Parser<'_> {
                     let is_super_call = matches!(self.arena.expr(expr).kind, ExprKind::Super);
                     if is_super_call && !self.ctx.allow_super_call {
                         return Err(JsError::syntax(
-                            "'super' call unexpected here",
+                            "'super' keyword unexpected here",
                             self.cur.span,
                         ));
                     }
@@ -135,7 +135,7 @@ impl Parser<'_> {
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
-            _ => Err(JsError::syntax("Expected property name", token.span)),
+            _ => Err(self.unexpected_token(token)),
         }
     }
 
@@ -223,7 +223,13 @@ impl Parser<'_> {
                 break;
             }
         }
-        let end = self.expect_punct(Punct::RParen)?.end;
+        if !self.at_punct(Punct::RParen) {
+            return Err(JsError::syntax(
+                "missing ) after argument list",
+                self.cur.span,
+            ));
+        }
+        let end = self.bump()?.end;
         Ok((self.arena.append_exprs(&args), end))
     }
 
@@ -261,7 +267,7 @@ impl Parser<'_> {
 
     fn finish_new_target(&mut self, start: u32) -> Result<ExprId, JsError> {
         if !self.at_contextual("target") {
-            return Err(JsError::syntax("Expected 'target'", self.cur.span));
+            return Err(self.unexpected());
         }
         let target_tok = self.bump()?;
         let span = Span::new(start, target_tok.end);
@@ -298,7 +304,7 @@ impl Parser<'_> {
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
                     return Err(JsError::syntax(
-                        "Optional chaining cannot appear in the callee of new expressions",
+                        "Invalid optional chain from new expression",
                         self.cur.span,
                     ));
                 }

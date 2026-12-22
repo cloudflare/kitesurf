@@ -121,7 +121,7 @@ fn parse_braced_unescape(bytes: &[u8], pos: usize) -> Result<(u32, usize), JsErr
         value = value.saturating_mul(16).saturating_add(u32::from(d));
         if value > 0x10FFFF {
             return Err(JsError::syntax(
-                "Unicode code point out of range",
+                "Undefined Unicode code-point",
                 Span::new(pos as u32, (i + 1) as u32),
             ));
         }
