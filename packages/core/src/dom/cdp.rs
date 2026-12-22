@@ -968,7 +968,7 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return NotRenderedIds::default();
         }
-        self.ensure_layout();
+        self.ensure_style();
         let doc = match self.doc.try_borrow() {
             Ok(d) => d,
             Err(_) => return NotRenderedIds::default(),

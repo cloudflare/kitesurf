@@ -2619,7 +2619,7 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return JsValue::NULL;
         }
-        self.ensure_layout();
+        self.ensure_style();
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return JsValue::NULL;
         };
