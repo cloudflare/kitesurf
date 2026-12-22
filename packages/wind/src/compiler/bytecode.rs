@@ -755,7 +755,8 @@ pub struct Chunk {
     /// body, so code that comes back from storage is checked again.
     pub(crate) checked: bool,
     pub source_url: Option<String>,
-    /// The script and where the text of the function is in it. It stays when the body is stored away.
+    /// The script and where the text of the function is in it. It stays when the body is
+    /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,
     pub storage: ChunkStorage,
 }
