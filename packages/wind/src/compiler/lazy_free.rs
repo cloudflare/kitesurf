@@ -235,15 +235,44 @@ impl FreeScanner<'_> {
         }
     }
 
-    fn expr(&mut self, id: ExprId) {
-        if id.is_none() {
-            return;
-        }
+    fn expr(&mut self, mut id: ExprId) {
         let arena = self.arena;
         let atoms = self.atoms;
-        let node = arena.expr(id);
+        // Sums and chains of calls are nested to the left, as deeply as they are long. The parser
+        // accepts any length because it does not recurse there either.
+        let node = loop {
+            if id.is_none() {
+                return;
+            }
+            let node = arena.expr(id);
+            id = match &node.kind {
+                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                    self.expr(*right);
+                    *left
+                }
+                ExprKind::Member {
+                    object, property, ..
+                } => {
+                    if let MemberProp::Expr(expr) = property {
+                        self.expr(*expr);
+                    }
+                    *object
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    for &arg in arena.expr_items(*args) {
+                        self.expr(arg);
+                    }
+                    *callee
+                }
+                _ => break node,
+            };
+        };
         match &node.kind {
-            ExprKind::Number(_)
+            ExprKind::Binary { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Member { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Number(_)
             | ExprKind::BigInt(_)
             | ExprKind::String(_)
             | ExprKind::RegExp { .. }
@@ -288,10 +317,6 @@ impl FreeScanner<'_> {
             | ExprKind::Await { arg }
             | ExprKind::Spread { arg } => self.expr(*arg),
             ExprKind::Yield { arg, .. } => self.expr(*arg),
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.expr(*left);
-                self.expr(*right);
-            }
             ExprKind::Assign { target, value, .. } => {
                 self.expr(*target);
                 self.expr(*value);
@@ -308,20 +333,6 @@ impl FreeScanner<'_> {
             ExprKind::Sequence { items } => {
                 for &item in arena.expr_items(*items) {
                     self.expr(item);
-                }
-            }
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                self.expr(*object);
-                if let MemberProp::Expr(expr) = property {
-                    self.expr(*expr);
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                self.expr(*callee);
-                for &arg in arena.expr_items(*args) {
-                    self.expr(arg);
                 }
             }
             ExprKind::New { callee, args } => {

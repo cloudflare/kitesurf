@@ -286,6 +286,28 @@ fn deep_recursion_first_call_uses_normal_stack_error() {
 }
 
 #[test]
+fn long_sums_and_chains_do_not_exhaust_the_stack() {
+    let sum = "+x".repeat(30_000);
+    let calls = ".add(x)".repeat(200);
+    let source = format!(
+        "var x = 1, total = {{ n: 0, add(v) {{ this.n += v; return this }} }}; \
+         function f() {{ return 0{sum} }} function g() {{ return total{calls}.n }} [f(), g()].join()"
+    );
+    let chain = format!(
+        "function h() {{ return x{} }} typeof h",
+        ".a".repeat(30_000)
+    );
+    let run = move || {
+        let mut lazy = lazy_engine();
+        let values = lazy.eval_script(&source).expect("sum and calls");
+        (values, lazy.eval_script(&chain).is_ok())
+    };
+    let thread = std::thread::Builder::new().stack_size(1024 * 1024);
+    let result = thread.spawn(run).expect("spawn").join().expect("join");
+    assert_eq!(result, ("30000,200".to_owned(), true));
+}
+
+#[test]
 fn finalization_callback_first_call_runs() {
     let mut engine = lazy_engine();
     engine
