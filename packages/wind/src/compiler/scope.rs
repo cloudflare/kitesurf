@@ -607,13 +607,17 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     pub(crate) fn mark_captured(&mut self, owner: usize, id: u32) {
-        if let Some(ctx) = self.funcs.get_mut(owner) {
-            for frame in ctx.scopes.iter_mut().rev() {
-                if frame.mark_captured(id) {
-                    return;
-                }
+        let Some(ctx) = self.funcs.get_mut(owner) else {
+            return;
+        };
+        let mut events = ctx.capture_events;
+        for frame in ctx.scopes.iter_mut().rev() {
+            if frame.mark_captured(id) {
+                events = events.wrapping_add(1);
+                break;
             }
         }
+        ctx.capture_events = events;
     }
 
     pub(crate) fn ensure_upvalue(

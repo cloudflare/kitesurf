@@ -15,6 +15,7 @@ mod eval_slots;
 mod features;
 mod new_target;
 mod private_names;
+mod register_reuse;
 mod super_home;
 mod updates;
 mod wide_local_calls;

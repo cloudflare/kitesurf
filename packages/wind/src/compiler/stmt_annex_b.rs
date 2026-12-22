@@ -215,17 +215,17 @@ impl Compiler<'_> {
         }
         let fallthrough_label = default_label.unwrap_or(end);
         self.emit_jmp_label(fallthrough_label, span);
-        self.ctx_mut().break_stack.push((None, end, usize::MAX));
+        self.push_break_target(None, end, usize::MAX);
         let arena = self.arena;
         for (index, (_, consequent)) in case_items.iter().enumerate() {
             self.bind_label(labels[index]);
             let stmts = arena.stmt_items(*consequent);
             if let Err(err) = self.compile_statements_with(stmts, ctx) {
-                self.ctx_mut().break_stack.pop();
+                self.pop_break_target();
                 return Err(err);
             }
         }
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         self.bind_label(end);
         Ok(())
     }

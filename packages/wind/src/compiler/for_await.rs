@@ -61,11 +61,14 @@ impl<'a> Compiler<'a> {
         ctx: &mut Ctx,
     ) -> R {
         let obj = self.alloc_hidden_local(span)?;
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
         let tdz_exit = self.enter_tdz_head_scope(left, span)?;
         let compiled = self.compile_expr_to(right, obj);
         if let Some(exit) = tdz_exit {
             self.leave_lexical_scope(exit, span);
         }
+        self.restore_locals(saved_locals, saved_wide);
         compiled?;
         let scope_exit = self.enter_for_head_scope(left, span)?;
         let per_iteration = scope_exit
@@ -215,11 +218,12 @@ impl<'a> Compiler<'a> {
             self.pop_finalizer(ctx);
             return Err(err);
         }
-        self.ctx_mut()
-            .break_stack
-            .push((label, break_label, cont_label));
+        self.push_break_target(label, break_label, cont_label);
+        let body_locals = self.ctx().locals_next;
+        let body_wide = self.ctx().wide_locals_next;
+        let capture_base = self.ctx().capture_events;
         let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         if let Err(err) = body_result {
             self.pop_finalizer(ctx);
             return Err(err);
@@ -240,6 +244,9 @@ impl<'a> Compiler<'a> {
 
         let frame = self.pop_finalizer(ctx).expect("for-of finalizer frame");
         self.bind_label(finally_label);
+        if self.ctx().capture_events != capture_base {
+            self.close_upvalues_from(body_locals, body_wide, span);
+        }
         let skip_close = self.new_label();
         self.emit_jmp_if_true_label(exhausted, skip_close, span);
         match kind {

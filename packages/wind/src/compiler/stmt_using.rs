@@ -48,6 +48,9 @@ pub(super) struct UsingEnter {
     try_end: usize,
     trap_label: usize,
     finally_label: usize,
+    saved_locals: u16,
+    saved_wide: u16,
+    capture_base: u32,
 }
 
 /// A compile-time using scope frame tracked alongside finalizers.
@@ -204,6 +207,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<UsingEnter, JsError> {
         let _ = prepared;
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
+        let capture_base = self.ctx().capture_events;
         let state_reg = self.alloc_hidden_local(span)?;
         let value_reg = self.alloc_hidden_local(span)?;
         let throw_reg = self.alloc_hidden_local(span)?;
@@ -230,6 +236,9 @@ impl<'a> Compiler<'a> {
             try_end,
             trap_label,
             finally_label,
+            saved_locals,
+            saved_wide,
+            capture_base,
         })
     }
 
@@ -253,6 +262,9 @@ impl<'a> Compiler<'a> {
         self.emit_number(enter.state_reg, f64::from(STATE_THROW), span)?;
         self.emit_jmp_label(enter.finally_label, span);
         self.bind_label(enter.finally_label);
+        if self.ctx().capture_events != enter.capture_base {
+            self.close_upvalues_from(enter.saved_locals, enter.saved_wide, span);
+        }
         self.emit_using_cleanup(
             &scope.resources,
             enter.state_reg,
@@ -721,6 +733,7 @@ impl<'a> Compiler<'a> {
             })
             .map(|(index, _)| index)
             .ok_or_else(|| JsError::syntax("illegal break or continue target", span))?;
+        self.close_exited_scopes(stack_index, span);
         self.emit_finalizer_jump(ctx, stack_index, is_cont, span)
     }
 

@@ -321,6 +321,8 @@ impl<'a> SinglePass<'a> {
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
+            break_depths: SmallVec::new(),
+            capture_events: 0,
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,

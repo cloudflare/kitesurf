@@ -1,0 +1,276 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Regression tests for local register reuse and loop-head lexical resets.
+
+use super::compile_source;
+use crate::DefaultHost;
+use crate::atom::AtomTable;
+use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
+use crate::compiler::verify_chunk;
+use crate::parser::parse_script;
+use crate::realm::Realm;
+use crate::value::Value;
+
+fn eval(source: &str) -> String {
+    let mut realm = Realm::new().expect("realm");
+    let vm = &mut realm.vm;
+    let program = parse_script(source, &mut vm.atoms, false)
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    let id = crate::compiler::compile_script(
+        &program,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+        false,
+    )
+    .unwrap_or_else(|error| panic!("{source}: {error}"));
+    for index in 1..=vm.chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        if let Some(body) = vm
+            .chunks
+            .get(crate::value::ChunkId::new(raw))
+            .and_then(|chunk| chunk.as_resident())
+        {
+            verify_chunk(body).unwrap_or_else(|error| panic!("{source}: {error}"));
+        }
+    }
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let mut host = DefaultHost;
+    let value = vm
+        .execute_chunk(id, this, &[], &mut host)
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    let text = crate::vm::ops::to_string_value_with_host(vm, &mut host, value)
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    let Some(id) = text.as_string() else {
+        panic!("{source}: result is not a string");
+    };
+    vm.heap.strings.to_rust_string_lossy(id)
+}
+
+#[test]
+fn row01_scoped_closures_across_loops() {
+    let source = "(function(){ var out=[]; for (let i=0;i<2;i++){ let v='a'+i; out.push(()=>v); } for (let i=0;i<2;i++){ let v='b'+i; out.push(()=>v); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "a0,a1,b0,b1");
+}
+
+#[test]
+fn row02_captured_block_keeps_value() {
+    let source = "(function(){ var get; { let x=7; get=()=>x; } { let y; return [y === undefined, get()].join(','); } })()";
+    assert_eq!(eval(source), "true,7");
+}
+
+#[test]
+fn row03_tdz_after_sibling_block() {
+    let source = "(function(){ { let a=9; } try { { b; let b; } } catch(e) { return e.name; } return 'no'; })()";
+    assert_eq!(eval(source), "ReferenceError");
+}
+
+#[test]
+fn row04_generator_blocks_across_yield() {
+    let source = "(function(){ function* g(){ var out=[]; { let a='A'; out.push(()=>a); yield 1; } { let b='B'; out.push(()=>b); } yield out.map(f=>f()).join(','); } var it=g(); var r1=it.next().value; var r2=it.next().value; var d=it.next().done; return [r1,r2,d].join('|'); })()";
+    assert_eq!(eval(source), "1|A,B|true");
+}
+
+#[test]
+fn row05_try_catch_finally_blocks() {
+    let source = "(function(){ var out=[]; try { { let a=1; out.push(()=>a); throw 'x'; } } catch(e) { { let b=2; out.push(()=>b); } } finally { { let c=3; out.push(()=>c); } } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "1,2,3");
+}
+
+#[test]
+fn row06_try_caught_throw_keeps_captured() {
+    let source = "(function(){ var g; try { let a=10; g=()=>a; throw 1; } catch(e){} finally { let b=20; } return g(); })()";
+    assert_eq!(eval(source), "10");
+}
+
+#[test]
+fn row07_switch_break_block() {
+    let source = "(function(){ var out=[]; switch(1){ case 1: { let a='s'; out.push(()=>a); break; } case 2: break; } { let b='t'; out.push(()=>b); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "s,t");
+}
+
+#[test]
+fn row08_labeled_break_block() {
+    let source = "(function(){ var out=[]; outer: { let a='L'; out.push(()=>a); break outer; } { let b='M'; out.push(()=>b); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "L,M");
+}
+
+#[test]
+fn row09_continue_and_sibling_loops() {
+    let source = "(function(){ var out=[]; for (let i=0;i<3;i++){ let a='c'+i; out.push(()=>a); if(i<2) continue; } for (let i=0;i<2;i++){ let b='d'+i; out.push(()=>b); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "c0,c1,c2,d0,d1");
+}
+
+#[test]
+fn row10_private_methods_sibling_classes() {
+    let source = "(function(){ class A { #m(){ return 'A'; } get(){ return this.#m(); } } class B { #m(){ return 'B'; } get(){ return this.#m(); } } return new A().get() + new B().get(); })()";
+    assert_eq!(eval(source), "AB");
+}
+
+#[test]
+fn row11_named_class_expressions_sibling() {
+    let source = "(function(){ var a=class D { m(){ return D; } }; var b=class D { m(){ return D; } }; var x=new a(), y=new b(); return [x.m()===a, y.m()===b, x.m()===b].join(','); })()";
+    assert_eq!(eval(source), "true,true,false");
+}
+
+#[test]
+fn row12_using_dispose_keeps_closure() {
+    let source = "(function(){ var out=[]; { using r = { [Symbol.dispose]() { out.push('disposed'); } }; let v='u'; out.push(()=>v); } { let w='v'; out.push(()=>w); } return out.map(g=> typeof g === 'function' ? g() : g).join(','); })()";
+    assert_eq!(eval(source), "u,disposed,v");
+}
+
+#[test]
+fn row13_wide_locals_and_sibling_loops() {
+    let mut source = String::from("(function(){");
+    for index in 0..300 {
+        source.push_str(&format!("let v{index}={index};"));
+    }
+    source.push_str(" let keep=()=>v299; var out=[]; for (let i=0;i<2;i++){ let x='w'+i; out.push(()=>x); } for (let i=0;i<2;i++){ let y='z'+i; out.push(()=>y); } v299=7; return out.map(g=>g()).join(':')+':'+keep(); })()");
+    assert_eq!(eval(&source), "w0:w1:z0:z1:7");
+}
+
+#[test]
+fn row14_gc_zeal_sibling_loop_allocations() {
+    let source = "(function(){ var out=[]; for (let i=0;i<3;i++){ let box={v:'a'+i}; out.push(()=>box.v); let junk={p:new Array(20).fill(i)}; } for (let i=0;i<3;i++){ let box={v:'b'+i}; out.push(()=>box.v); let other=[1,2,3].map(x=>x+i); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "a0,a1,a2,b0,b1,b2");
+}
+
+#[test]
+fn row15_tdz_direct_read() {
+    let source = "(function(){ { let a=9; } try { let b = b; } catch(e) { return e.name; } return 'no'; })()";
+    assert_eq!(eval(source), "ReferenceError");
+}
+
+#[test]
+fn row16_continue_keeps_loop_body_capture() {
+    let source = "(function(){ var out=[]; for (let i=0;i<2;i++){ let a='p'+i; out.push(()=>a); if(i===0) continue; out.push(()=>a); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "p0,p1,p1");
+}
+
+#[test]
+fn row17_throw_from_for_of_body() {
+    let source = "(function(){ var out=[]; try { for (let x of [1]) { let a='F'+x; out.push(()=>a); throw 'q'; } } catch(e) { let b='G'; out.push(()=>b); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "F1,G");
+}
+
+#[test]
+fn row18_using_dispose_and_throw() {
+    let source = "(function(){ var out=[]; function f(){ try { using r = { [Symbol.dispose]() { out.push('d'); } }; { let a='U'; out.push(()=>a); throw 1; } } catch(e) { let b='C'; out.push(()=>b); } } f(); return out.map(g=> typeof g === 'function' ? g() : g).join(','); })()";
+    assert_eq!(eval(source), "U,d,C");
+}
+
+#[test]
+fn row19_for_of_continue_inside_block() {
+    let source = "(function(){ var out=[]; for (let x of [1,2]){ { let a='x'+x; out.push(()=>a); if (x===1) continue; } out.push('end'+x); } return out.map(g=> typeof g==='function' ? g() : g).join(','); })()";
+    assert_eq!(eval(source), "x1,x2,end2");
+}
+
+#[test]
+fn row20_switch_break_and_default() {
+    let source = "(function(){ var out=[]; switch(1){ case 1: { let a='S'; out.push(()=>a); break; } default: let b='D'; out.push(()=>b); } { let c='T'; out.push(()=>c); } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "S,T");
+}
+
+#[test]
+fn row21_return_through_finally_keeps_capture() {
+    let source = "(function(){ var g; function h(){ try { let a=6; g=()=>a; return 'r'; } finally { let b=7; } } var r=h(); return r+':'+g(); })()";
+    assert_eq!(eval(source), "r:6");
+}
+
+#[test]
+fn row22_nested_try_throw_keeps_capture() {
+    let source = "(function(){ var g; try { try { throw 1; } catch (e) { let a='E'; g=()=>a; throw 2; } } catch (e) { let b='X'; } finally { let c='Y'; } return g(); })()";
+    assert_eq!(eval(source), "E");
+}
+
+#[test]
+fn row23_for_of_const_continue() {
+    let source = "(function(){ var out=[]; for (const k of [1,2]) { let f = () => k; out.push(f); continue; } return out.map(g=>g()).join(','); })()";
+    assert_eq!(eval(source), "1,2");
+}
+
+#[test]
+fn row24_sibling_const_captures() {
+    let source = "(function(){ const a=5; { const a=9; var g=()=>a; } { const a=7; const h=()=>a; return h(); } })()";
+    assert_eq!(eval(source), "7");
+}
+
+#[test]
+fn row24a_labeled_break_from_while() {
+    let source = r#"(function(){var f,n=0;outer:{let a="A";while(true){if(n++)break outer;f=()=>a;}}{let b="B";b;}return f()})()"#;
+    assert_eq!(eval(source), "A");
+}
+
+#[test]
+fn row24b_continue_outer_loop() {
+    let source = r#"(function(){var f,n=0,r=[];outer:for(let i=0;i<2;i++){let a="a"+i;for(let j=0;j<3;j++){if(j==1)continue outer;r.push(()=>a+j)}}{let x="X",y="Y";x+y}return r.map(g=>g()).join()})()"#;
+    assert_eq!(eval(source), "a00,a10");
+}
+
+fn close_upvals(body: &ChunkBody) -> usize {
+    let mut count = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::CloseUpvals as u8 {
+            count += 1;
+        }
+        pc += if decode_op(word) == Opcode::Ext { 2 } else { 1 };
+    }
+    count
+}
+
+fn function_body<'a>(chunks: &'a ChunkArena, atoms: &AtomTable, name: &str) -> &'a ChunkBody {
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = crate::value::ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|c| c.as_resident())
+            && atoms.resolve(body.name) == Some(name)
+        {
+            return body;
+        }
+    }
+    panic!("chunk {name} not found");
+}
+
+#[test]
+fn sibling_for_of_loops_reuse_registers_without_closes() {
+    let loops: String = (0..29)
+        .map(|i| format!("for (let b{i} of []) {{ b{i}; }}"))
+        .collect();
+    let source = format!("function f() {{ {loops} }} f();");
+    let (chunks, atoms, _) = compile_source(&source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert_eq!(body.max_regs, 17);
+    assert_eq!(close_upvals(body), 0);
+}
+
+#[test]
+fn sibling_blocks_reuse_registers_and_keep_code_small() {
+    let blocks: String = (0..100).map(|_| "{ let x = 1; x; }").collect();
+    let source = format!("function f() {{ {blocks} }} f();");
+    let (chunks, atoms, _) = compile_source(&source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert_eq!(body.max_regs, 3);
+    assert_eq!(close_upvals(body), 0);
+    assert!(
+        body.code.len() <= 300,
+        "bytecode grew to {}",
+        body.code.len()
+    );
+}
+
+#[test]
+fn captured_sibling_blocks_close_once_each() {
+    let blocks: String = (0..29)
+        .map(|i| format!("{{ let x = {i}; out.push(() => x); }}"))
+        .collect();
+    let source = format!("function f(out) {{ {blocks} }} f([]);");
+    let (chunks, atoms, _) = compile_source(&source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert_eq!(close_upvals(body), 29);
+}

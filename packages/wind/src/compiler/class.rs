@@ -56,6 +56,9 @@ impl<'a> Compiler<'a> {
         let node = &arena.classes[class_id.0 as usize];
         let (heritage, elems, class_name) = (node.heritage, node.elems, node.name);
         let derived = !heritage.is_none();
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
+        let capture_base = self.ctx().capture_events;
         let mark = self.temp_mark();
         let mut computed_keys: Vec<Option<Atom>> = Vec::new();
         let mut ctor_func: Option<FnId> = None;
@@ -138,7 +141,7 @@ impl<'a> Compiler<'a> {
             heritage_reg = u16::from(reg);
         }
         let start_reg = self.ctx().locals_next as u8;
-        let name_scope = self.push_scope_frame(start_reg);
+        self.push_scope_frame(start_reg);
         for atom in computed_keys.iter().flatten().copied() {
             let (reg, wide) = self.alloc_local_slot(span)?;
             self.bind_local_slot(atom, BindingKind::Var, reg, wide, 0, false, false)?;
@@ -224,10 +227,12 @@ impl<'a> Compiler<'a> {
             self.emit_static_ops(&static_entries, dst, span)
         })();
         self.private_scopes.pop();
-        let close_start = start_reg.max(dst.saturating_add(1));
-        self.emit_scope_close_if_captured(name_scope, close_start, span);
+        if result.is_ok() && self.ctx().capture_events != capture_base {
+            self.close_upvalues_from(saved_locals, saved_wide, span);
+        }
         self.pop_scope_frame();
         self.free_temps(mark);
+        self.restore_locals(saved_locals, saved_wide);
         result
     }
 

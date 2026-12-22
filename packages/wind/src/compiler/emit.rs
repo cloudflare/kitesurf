@@ -96,6 +96,10 @@ pub(crate) struct FuncCtx {
     pub ctor_samples: u8,
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
     pub break_stack: SmallVec<[(Option<Atom>, usize, usize); 4]>,
+    /// `scopes.len()` at each entry of `break_stack`.
+    pub break_depths: SmallVec<[usize; 4]>,
+    /// Incremented each time a binding of this function is captured by a child chunk.
+    pub capture_events: u32,
     /// Leading immutable primitive constants keyed by local register.
     pub const_regs: FxHashMap<u8, Value>,
     pub const_scan_done: bool,
@@ -145,6 +149,8 @@ impl FuncCtx {
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
+            break_depths: SmallVec::new(),
+            capture_events: 0,
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,
@@ -312,6 +318,68 @@ impl<'a> Compiler<'a> {
             let wide_start = u32::from(frame.wide_start);
             self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), wide_start, span);
         }
+    }
+
+    /// Emits `CloseUpvals` closing every slot at or above `(locals, wide)`.
+    pub(crate) fn close_upvalues_from(&mut self, locals: u16, wide: u16, span: Span) {
+        self.emit_ext(
+            ExtOp::CloseUpvals,
+            u16::from(locals as u8),
+            u32::from(wide),
+            span,
+        );
+    }
+
+    /// Records a breakable statement's exit point and the scope depth at its entry.
+    pub(crate) fn push_break_target(&mut self, label: Option<Atom>, brk: usize, cont: usize) {
+        let depth = self.ctx().scopes.len();
+        let f = self.ctx_mut();
+        f.break_stack.push((label, brk, cont));
+        f.break_depths.push(depth);
+    }
+
+    pub(crate) fn pop_break_target(&mut self) {
+        let f = self.ctx_mut();
+        f.break_stack.pop();
+        f.break_depths.pop();
+    }
+
+    /// Closes every scope that a jump to `break_stack[target]` leaves. A closure written after
+    /// the jump can exist already when an inner loop repeats, so a scope around such a loop is
+    /// closed even if nothing has captured it so far.
+    pub(crate) fn close_exited_scopes(&mut self, target: usize, span: Span) {
+        let ctx = self.ctx();
+        let Some(&depth) = ctx.break_depths.get(target) else {
+            return;
+        };
+        let inner_loop_depth = ctx.break_stack[target + 1..]
+            .iter()
+            .zip(&ctx.break_depths[target + 1..])
+            .filter(|((_, _, cont), _)| *cont != usize::MAX)
+            .map(|(_, depth)| *depth)
+            .max()
+            .unwrap_or(0);
+        let Some((_, frame)) = ctx
+            .scopes
+            .iter()
+            .enumerate()
+            .skip(depth)
+            .find(|(index, frame)| {
+                frame.bindings.iter().any(|binding| binding.captured)
+                    || (*index < inner_loop_depth && !frame.bindings.is_empty())
+            })
+        else {
+            return;
+        };
+        let (reg, wide) = (frame.start_reg, frame.wide_start);
+        self.emit_ext(ExtOp::CloseUpvals, u16::from(reg), u32::from(wide), span);
+    }
+
+    /// Restores the local allocators after a statement.
+    pub(crate) fn restore_locals(&mut self, locals: u16, wide: u16) {
+        let f = self.ctx_mut();
+        f.locals_next = locals;
+        f.wide_locals_next = wide;
     }
 
     pub(crate) fn new_label(&mut self) -> usize {
@@ -755,12 +823,12 @@ impl<'a> Compiler<'a> {
                     pure = false;
                     break;
                 };
+                let owner_scope = self.funcs[owner].func_scope;
                 if kind == VarKind::Const
                     && let Some(binding) = self.funcs[owner]
                         .scopes
-                        .iter()
-                        .rev()
-                        .find_map(|frame| frame.find(atom))
+                        .get(owner_scope)
+                        .and_then(|frame| frame.find(atom))
                     && matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
                     && !binding.global
                     && binding.wide_slot.is_none()

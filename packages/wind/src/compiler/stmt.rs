@@ -258,6 +258,17 @@ impl<'a> Compiler<'a> {
         if stmt_id.is_none() {
             return Ok(());
         }
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
+        let result = self.compile_stmt_inner(stmt_id, ctx);
+        self.restore_locals(saved_locals, saved_wide);
+        result
+    }
+
+    fn compile_stmt_inner(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
+        if stmt_id.is_none() {
+            return Ok(());
+        }
         let node = self.arena.stmt(stmt_id);
         let span = node.span;
         self.reset_completion(ctx, &node.kind, span);
@@ -460,9 +471,9 @@ impl<'a> Compiler<'a> {
         let end = self.new_label();
         self.bind_label(start);
         self.emit_branch_false(test, end, span)?;
-        self.ctx_mut().break_stack.push((label, end, start));
+        self.push_break_target(label, end, start);
         let result = self.compile_stmt_with(body, ctx);
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.emit_jmp_label(start, span);
         self.bind_label(end);
@@ -481,9 +492,9 @@ impl<'a> Compiler<'a> {
         let cont = self.new_label();
         let end = self.new_label();
         self.bind_label(start);
-        self.ctx_mut().break_stack.push((label, end, cont));
+        self.push_break_target(label, end, cont);
         let result = self.compile_stmt_with(body, ctx);
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.bind_label(cont);
         self.emit_branch_false(test, end, span)?;
@@ -597,9 +608,9 @@ impl<'a> Compiler<'a> {
         if !test.is_none() {
             self.emit_branch_false(test, end, span)?;
         }
-        self.ctx_mut().break_stack.push((label, end, update_label));
+        self.push_break_target(label, end, update_label);
         let result = self.compile_stmt_with(body, ctx);
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.bind_label(update_label);
         if let Some((scope_idx, start_reg)) = per_iteration {
@@ -680,9 +691,9 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, done, FixupKind::ExtRel24);
         let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
-            self.ctx_mut().break_stack.push((label, done, loop_label));
+            self.push_break_target(label, done, loop_label);
             let body_result = self.compile_stmt_with(body, ctx);
-            self.ctx_mut().break_stack.pop();
+            self.pop_break_target();
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);
                 self.free_temps(mark);
@@ -728,6 +739,9 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
+        let try_locals = self.ctx().locals_next;
+        let try_wide = self.ctx().wide_locals_next;
+        let capture_base = self.ctx().capture_events;
         if finalizer.is_none() {
             let Some(clause) = handler else {
                 return self.compile_stmt_with(block, ctx);
@@ -749,6 +763,9 @@ impl<'a> Compiler<'a> {
             });
             self.emit_jmp_label(after, span);
             self.bind_label(handler_label);
+            if self.ctx().capture_events != capture_base {
+                self.close_upvalues_from(try_locals, try_wide, span);
+            }
             self.compile_catch_clause(clause, catch_reg, span, ctx)?;
             self.bind_label(after);
             return Ok(());
@@ -789,6 +806,9 @@ impl<'a> Compiler<'a> {
                 catch_reg: throw_reg,
                 is_finally: false,
             });
+            if self.ctx().capture_events != capture_base {
+                self.close_upvalues_from(try_locals, try_wide, span);
+            }
             self.compile_catch_clause(clause, catch_reg, span, ctx)?;
             self.bind_label(catch_end);
             self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
@@ -800,6 +820,9 @@ impl<'a> Compiler<'a> {
         self.emit_jmp_label(finally_label, span);
         let frame = self.pop_finalizer(ctx).expect("finalizer frame");
         self.bind_label(finally_label);
+        if self.ctx().capture_events != capture_base {
+            self.close_upvalues_from(try_locals, try_wide, span);
+        }
         let saved = self.enter_finally_completion(ctx, span)?;
         self.compile_stmt_with(finalizer, ctx)?;
         self.leave_finally_completion(ctx, saved, span);
@@ -831,7 +854,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_catch_clause(&mut self, cl: &CatchClause, reg: u8, span: Span, ctx: &mut Ctx) -> R {
-        let scope_idx = self.push_scope_frame(self.ctx().locals_next as u8);
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
+        let scope_idx = self.push_scope_frame(saved_locals as u8);
         let pat = cl.param;
         let simple = !pat.is_none() && matches!(self.arena.pat(pat).kind, PatKind::Ident(_));
         self.set_current_catch_simple(simple);
@@ -854,6 +879,7 @@ impl<'a> Compiler<'a> {
         let start = self.scope_start_reg(scope_idx);
         self.emit_scope_close_if_captured(scope_idx, start, span);
         self.pop_scope_frame();
+        self.restore_locals(saved_locals, saved_wide);
         result
     }
 
@@ -870,11 +896,9 @@ impl<'a> Compiler<'a> {
             return self.compile_labeled_loop(label, body, span, ctx);
         }
         let end = self.new_label();
-        self.ctx_mut()
-            .break_stack
-            .push((Some(label), end, usize::MAX));
+        self.push_break_target(Some(label), end, usize::MAX);
         let result = self.compile_stmt_with(body, ctx);
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.bind_label(end);
         Ok(())
