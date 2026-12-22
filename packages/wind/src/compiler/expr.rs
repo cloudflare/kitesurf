@@ -541,7 +541,7 @@ impl<'a> Compiler<'a> {
                 let obj = self.alloc_temp(span)?;
                 let short = self.chain_needs_optional(arg).then(|| self.new_label());
                 if let Some(label) = short {
-                    self.emit_chain_node(*object, obj, label)?;
+                    self.emit_chain_node(*object, obj, None, label)?;
                     if *optional {
                         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, obj, label, span);
                     }

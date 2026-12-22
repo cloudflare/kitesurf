@@ -46,7 +46,7 @@ impl Compiler<'_> {
     pub(crate) fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
         let fail = self.new_label();
         let done = self.new_label();
-        self.emit_chain_node(expr, dst, fail)?;
+        self.emit_chain_node(expr, dst, None, fail)?;
         self.emit_jmp_label(done, self.arena.expr(expr).span);
         self.bind_label(fail);
         let span = self.arena.expr(expr).span;
@@ -55,11 +55,14 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Emits one link of a chain. A nullish `?.` base jumps to `fail`.
+    /// Emits one link of a chain. A nullish `?.` base jumps to `fail`. `pair` is the start of the
+    /// caller's function and receiver registers. A call here reuses them if no register follows,
+    /// because the caller fills them only afterwards.
     pub(crate) fn emit_chain_node(
         &mut self,
         expr: ExprId,
         dst: u8,
+        pair: Option<u8>,
         fail: usize,
     ) -> Result<(), JsError> {
         let _guard = crate::nesting::guard()?;
@@ -71,7 +74,7 @@ impl Compiler<'_> {
                 property,
                 optional,
             } if !matches!(self.arena.expr(object).kind, ExprKind::Super) => {
-                self.emit_chain_node(object, dst, fail)?;
+                self.emit_chain_node(object, dst, pair, fail)?;
                 if optional {
                     self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, dst, fail, span);
                 }
@@ -83,44 +86,55 @@ impl Compiler<'_> {
                 optional,
             } => {
                 let arg_ids = self.arena.expr_items(args);
-                self.emit_chain_call(callee, arg_ids, optional, dst, fail, span)
+                let mark = self.temp_mark();
+                let next = self.ctx().locals_next + mark;
+                let base = match pair {
+                    Some(base) if u16::from(base) + 2 == next => base,
+                    _ => self.alloc_temps(2, span)?,
+                };
+                self.emit_chain_call(callee, arg_ids, optional, base, fail, span)?;
+                self.emit_mov(dst, base, span);
+                self.free_temps(mark);
+                Ok(())
             }
             _ => self.compile_expr_to(expr, dst),
         }
     }
 
+    /// Calls with the function and receiver in `base` and `base + 1`, the last live temporaries.
+    /// The result replaces the function.
     fn emit_chain_call(
         &mut self,
         callee: ExprId,
         arg_ids: &[ExprId],
         optional: bool,
-        dst: u8,
+        base: u8,
         fail: usize,
         span: Span,
     ) -> Result<(), JsError> {
+        self.emit_chain_callee(callee, base, fail, span)?;
+        if optional {
+            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
+        }
         let has_spread = arg_ids
             .iter()
             .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }));
         let argc = u8::try_from(arg_ids.len())
             .ok()
-            .filter(|&argc| !has_spread && self.temps_fit(2 + u16::from(argc)));
+            .filter(|&argc| !has_spread && self.temps_fit(u16::from(argc)));
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc.map_or(1, u16::from), span)?;
-        self.emit_chain_callee(callee, base, fail, span)?;
-        if optional {
-            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
-        }
+        let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
+        debug_assert_eq!(first, base + 2);
         if let Some(argc) = argc {
-            for (reg, &arg) in (base + 2..).zip(arg_ids) {
+            for (reg, &arg) in (first..).zip(arg_ids) {
                 self.compile_expr_to(arg, reg)?;
             }
             self.emit_abc(Opcode::Call, base, argc, 0, span);
         } else {
-            self.emit_argument_array(base + 2, arg_ids, span)?;
-            let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+            self.emit_argument_array(first, arg_ids, span)?;
+            let payload = u32::from(first) | (1u32 << 8) | (1u32 << 16);
             self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
         }
-        self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())
     }
@@ -147,7 +161,7 @@ impl Compiler<'_> {
         if matches!(self.arena.expr(object).kind, ExprKind::Super) {
             return self.emit_super_callee(base, property, span);
         }
-        self.emit_chain_node(object, base + 1, fail)?;
+        self.emit_chain_node(object, base + 1, Some(base), fail)?;
         if optional {
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base + 1, fail, span);
         }
@@ -184,7 +198,7 @@ impl Compiler<'_> {
         if self.is_dynamic_name(inner)? {
             return self.emit_callee(inner, base, span);
         }
-        self.emit_chain_node(callee, base, fail)?;
+        self.emit_chain_node(callee, base, Some(base), fail)?;
         self.emit_undefined(base + 1, span);
         Ok(())
     }
@@ -297,6 +311,28 @@ mod tests {
                     "3",
                 ),
                 ("Function('o','with(o){return c?.(...[1,2])}')(o)", "2,true"),
+            ],
+        );
+    }
+
+    #[test]
+    fn long_call_chains_reuse_their_registers() {
+        let repeat = |start: &str, link: &str| format!("{start}{}===o", link.repeat(300));
+        let setup = format!(
+            "{OBJECT};o.n.up=function(){{return this===o.n?o:null}};function k(){{return k}}k.o=o"
+        );
+        check(
+            &setup,
+            &[
+                (&repeat("o?.f()", ".f()"), "true"),
+                (&repeat("o", "?.f()"), "true"),
+                (&repeat("o?.f()", ".n.up().f(1,...[2])"), "true"),
+                (&format!("k{}.o===o", "?.()()".repeat(300)), "true"),
+                ("(o?.f().f().m)`t`", "otundefined"),
+                ("(o?.f().f().m)(1,o?.f().c(1,2))", "o12,true"),
+                ("(x=>{try{x=x?.n.m(x=3).y.z}catch{}return x})(o)", "3"),
+                ("(x=>x=x?.n[x===o?'m':'q'])(o)===o.n.m", "true"),
+                ("(x=>{try{x=x?.none.y}catch{}return x===o})(o)", "true"),
             ],
         );
     }
