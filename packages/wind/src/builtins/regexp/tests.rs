@@ -76,6 +76,21 @@ fn symbol_helpers_and_match_all() {
 }
 #[test]
 #[rustfmt::skip]
+fn replace_rejects_lengths_past_the_cap() {
+    for source in [
+        r#""1".repeat(1 << 20).replace(/(.+)/g, "$1".repeat(1 << 15))"#,
+        r#""1".repeat(1 << 20).replace(/(.+)/g, "$&".repeat(1 << 15))"#,
+        r#""1".repeat(1 << 20).replace(/(?<name>.+)/g, "$<name>".repeat(1 << 15))"#,
+        r#""1".repeat(1 << 20).replaceAll(/(.+)/g, "$1".repeat(1 << 15))"#,
+    ] {
+        let wrapped = format!("(function(){{try{{{source};return 'no error'}}catch(e){{return (e instanceof RangeError)+'|'+e.message}}}})()");
+        check(&wrapped, "true|Invalid string length");
+    }
+    check(r#"["abab".replace(/(a)(b)/g, "$2$1$$$&"), "a-b".replace(/(?<l>a)-(?<r>b)/, "$<r>-$<l>")].join("|")"#, "ba$abba$ab|b-a");
+}
+
+#[test]
+#[rustfmt::skip]
 fn symbol_replace_custom_results_guard_slices() {
     check("var args;var r=/./;r.exec=function(){return [];};r[Symbol.replace]('foo',function(){args=arguments;});[args.length,args[0],args[1],args[2]].join('|')", "3|undefined|0|foo");
     check("var r=/./;r.exec=function(){return {length:4,index:0,3:{toString:function(){return 'toString value';}}}};r[Symbol.replace]('','foo[$3]bar')", "foo[toString value]bar");

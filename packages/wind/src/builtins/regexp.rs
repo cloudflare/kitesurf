@@ -28,6 +28,7 @@ use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
+use crate::string::push_units;
 use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
 
@@ -762,24 +763,24 @@ fn subst_named(vm: &mut Vm, h: H<'_>, sub: &Substitution<'_>, at: usize, out: &m
     let value = prop(vm, h, named, &name)?;
     if !value.is_undefined() {
         let id = to_str(vm, value)?;
-        out.extend_from_slice(&vm.heap.strings.code_units(id));
+        push_units(out, &vm.heap.strings.code_units(id))?;
     }
     Ok(body + rel + 1)
 }
 
 #[rustfmt::skip]
-fn append_numbered(t: &[u16], at: usize, caps: &[Option<Vec<u16>>], out: &mut Vec<u16>) -> usize {
+fn append_numbered(t: &[u16], at: usize, caps: &[Option<Vec<u16>>], out: &mut Vec<u16>) -> R<usize> {
     let digit = |unit: u16| usize::from(unit - u16::from(b'0'));
     let first = digit(t[at + 1]);
     let second = t.get(at + 2).copied().filter(|u| (0x30..=0x39).contains(u));
     for (candidate, step) in [(second.map_or(0, |u| first * 10 + digit(u)), 3), (first, 2)] {
         if (1..=caps.len()).contains(&candidate) {
-            if let Some(units) = &caps[candidate - 1] { out.extend_from_slice(units); }
-            return at + step;
+            if let Some(units) = &caps[candidate - 1] { push_units(out, units)?; }
+            return Ok(at + step);
         }
     }
     out.push(DOLLAR);
-    at + 1
+    Ok(at + 1)
 }
 
 #[rustfmt::skip]
@@ -792,11 +793,11 @@ fn get_substitution(vm: &mut Vm, host: H<'_>, sub: &Substitution<'_>) -> R<Vec<u
         if unit != DOLLAR { out.push(unit); i += 1; continue; }
         i = match next {
             0x24 => { out.push(DOLLAR); i + 2 }
-            0x26 => { out.extend_from_slice(sub.matched); i + 2 }
-            0x60 => { out.extend_from_slice(&sub.input[..sub.position.min(sub.input.len())]); i + 2 }
-            0x27 => { let end = sub.position.saturating_add(sub.matched.len()).min(sub.input.len()); out.extend_from_slice(&sub.input[end..]); i + 2 }
+            0x26 => { push_units(&mut out, sub.matched)?; i + 2 }
+            0x60 => { push_units(&mut out, &sub.input[..sub.position.min(sub.input.len())])?; i + 2 }
+            0x27 => { let end = sub.position.saturating_add(sub.matched.len()).min(sub.input.len()); push_units(&mut out, &sub.input[end..])?; i + 2 }
             0x3C => subst_named(vm, host, sub, i, &mut out)?,
-            u if (u as u8).is_ascii_digit() => append_numbered(sub.template, i, sub.captures, &mut out),
+            u if (u as u8).is_ascii_digit() => append_numbered(sub.template, i, sub.captures, &mut out)?,
             _ => { out.push(DOLLAR); i + 1 }
         };
     }
@@ -879,8 +880,8 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
         vm.root_temp(named);
         let units = repl_units(vm, host, job, (matched, pos), &captures, named)?;
         if pos >= job.next_source {
-            if let Some(head) = job.input_units.get(job.next_source..pos) { job.output.extend_from_slice(head); }
-            job.output.extend_from_slice(&units);
+            if let Some(head) = job.input_units.get(job.next_source..pos) { push_units(&mut job.output, head)?; }
+            push_units(&mut job.output, &units)?;
             job.next_source = pos.saturating_add(match_len);
         }
         Ok(())
@@ -912,7 +913,7 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         };
         let mut job = ReplaceJob { input_id: input, input_units: vm.heap.strings.code_units(input), template, function, output: Vec::new(), next_source: 0 };
         for result in results { process_replace_result(vm, host, result, &mut job)?; }
-        if let Some(tail) = job.input_units.get(job.next_source..) { job.output.extend_from_slice(tail); }
+        if let Some(tail) = job.input_units.get(job.next_source..) { push_units(&mut job.output, tail)?; }
         Ok(sv(vm.heap.strings.intern_utf16(&job.output)))
     })
 }

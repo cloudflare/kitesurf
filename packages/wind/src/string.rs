@@ -10,6 +10,21 @@ use crate::value::StringId;
 
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
+
+pub(crate) fn push_units(out: &mut Vec<u16>, units: &[u16]) -> Result<(), JsError> {
+    if out
+        .len()
+        .checked_add(units.len())
+        .is_none_or(|len| len > MAX_STRING_UNITS as usize)
+    {
+        return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+    }
+    if out.try_reserve(units.len()).is_err() {
+        return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+    }
+    out.extend_from_slice(units);
+    Ok(())
+}
 /// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
 pub const STATIC_STRING_COUNT: u32 = 129;
 const STATIC_LAST_ID: u32 = 128;

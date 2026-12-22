@@ -28,6 +28,7 @@ use crate::heap::{FLAG_CTOR, Heap, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags;
 use crate::shape::PropertyFlags;
+use crate::string::push_units;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
@@ -499,15 +500,21 @@ enum Replacement {
     Template(Vec<u16>),
 }
 
-fn push_range(out: &mut Vec<u16>, input: &[u16], range: &Range<u32>) {
+fn push_range(out: &mut Vec<u16>, input: &[u16], range: &Range<u32>) -> R<()> {
     let start = (range.start as usize).min(input.len());
     let end = (range.end as usize).min(input.len());
     if start < end {
-        out.extend_from_slice(&input[start..end]);
+        push_units(out, &input[start..end])?;
     }
+    Ok(())
 }
 
-fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut Vec<u16>) {
+fn expand_tmpl(
+    template: &[u16],
+    input: &[u16],
+    matched: &RegExpMatch,
+    out: &mut Vec<u16>,
+) -> R<()> {
     let mut index = 0usize;
     while index < template.len() {
         let unit = template[index];
@@ -524,17 +531,17 @@ fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut
                 consumed = 2;
             }
             0x26 => {
-                push_range(out, input, &matched.range);
+                push_range(out, input, &matched.range)?;
                 consumed = 2;
             }
             0x60 => {
                 let prefix = (matched.range.start as usize).min(input.len());
-                out.extend_from_slice(&input[..prefix]);
+                push_units(out, &input[..prefix])?;
                 consumed = 2;
             }
             0x27 => {
                 let suffix = (matched.range.end as usize).min(input.len());
-                out.extend_from_slice(&input[suffix..]);
+                push_units(out, &input[suffix..])?;
                 consumed = 2;
             }
             0x3C => {
@@ -545,7 +552,7 @@ fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut
                 {
                     let name = String::from_utf16_lossy(&template[index + 2..index + 2 + rel]);
                     if let Some(range) = matched.named_group_range(&name) {
-                        push_range(out, input, &range);
+                        push_range(out, input, &range)?;
                     }
                     consumed = 2 + rel + 1;
                 } else {
@@ -564,7 +571,7 @@ fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut
                 };
                 if capture > 0 && capture <= matched.captures.len() {
                     if let Some(Some(range)) = matched.captures.get(capture - 1) {
-                        push_range(out, input, range);
+                        push_range(out, input, range)?;
                     }
                     consumed = 1 + digits;
                 } else {
@@ -575,6 +582,7 @@ fn expand_tmpl(template: &[u16], input: &[u16], matched: &RegExpMatch, out: &mut
         }
         index += consumed;
     }
+    Ok(())
 }
 
 fn call_repl(
@@ -624,15 +632,15 @@ fn apply(
     match repl {
         Replacement::Function(f) => {
             let id = call_repl(vm, host, *f, input, m)?;
-            out.extend_from_slice(&vm.heap.strings.code_units(id));
+            push_units(out, &vm.heap.strings.code_units(id))?;
         }
-        Replacement::Template(template) => expand_tmpl(template, units, m, out),
+        Replacement::Template(template) => expand_tmpl(template, units, m, out)?,
     }
     Ok(())
 }
 
 fn intern_units(heap: &mut Heap, units: &[u16]) -> R<StringId> {
-    if units.len() > u32::MAX as usize {
+    if units.len() > crate::string::MAX_STRING_UNITS as usize {
         return Err(err(ErrorKind::RangeError, "Invalid string length"));
     }
     Ok(heap.strings.intern_utf16(units))
@@ -652,9 +660,9 @@ fn replace_re(
         let Some(m) = exec_at(vm, arg, input, 0)? else {
             return Ok(input);
         };
-        out.extend_from_slice(&units[..m.range.start as usize]);
+        push_units(&mut out, &units[..m.range.start as usize])?;
         apply(vm, host, repl, input, &units, &m, &mut out)?;
-        out.extend_from_slice(&units[m.range.end as usize..]);
+        push_units(&mut out, &units[m.range.end as usize..])?;
         return intern_units(&mut vm.heap, &out);
     }
     let len = units.len();
@@ -666,7 +674,7 @@ fn replace_re(
         };
         let (start, end) = (m.range.start as usize, m.range.end as usize);
         let written = out.len();
-        out.extend_from_slice(&units[last_end..start]);
+        push_units(&mut out, &units[last_end..start])?;
         apply(vm, host, repl, input, &units, &m, &mut out)?;
         vm.charge_work((out.len() - written + end - start) as u64)?;
         last_end = end;
@@ -676,7 +684,7 @@ fn replace_re(
             end
         };
     }
-    out.extend_from_slice(&units[last_end..]);
+    push_units(&mut out, &units[last_end..])?;
     intern_units(&mut vm.heap, &out)
 }
 
@@ -879,119 +887,5 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::SYMBOL_ITERATOR;
-    use super::super::test_util::{TestEnv, err_kind};
-    use crate::atom::Atom;
-    use crate::error::ErrorKind;
-    use crate::value::Value;
-
-    fn eval(src: &str) -> String {
-        crate::eval_fresh(src).unwrap_or_else(|error| panic!("eval failed for {src}: {error}"))
-    }
-
-    #[test]
-    fn string_iterator_prototype_shape_and_ancestry() {
-        let cases: &[(&str, &str)] = &[
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var x=Object.getOwnPropertyDescriptor(p,Symbol.toStringTag);return [x.value,x.writable,x.enumerable,x.configurable].join('|')})()"#,
-                "String Iterator|false|false|true",
-            ),
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());return [p[Symbol.toStringTag],Object.prototype.toString.call('ab'[Symbol.iterator]())].join('|')})()"#,
-                "String Iterator|[object String Iterator]",
-            ),
-            (
-                r#"[Object.getPrototypeOf(Object.getPrototypeOf(''[Symbol.iterator]()))===Iterator.prototype, Object.getPrototypeOf(''[Symbol.iterator]())===Object.prototype].join('|')"#,
-                "true|false",
-            ),
-            (
-                r#"(function(){var n=Object.getPrototypeOf(new String()[Symbol.iterator]()).next;var d=Object.getOwnPropertyDescriptor(n,'length'),m=Object.getOwnPropertyDescriptor(n,'name');return [typeof n,m.value,d.value,d.writable,d.enumerable,d.configurable].join('|')})()"#,
-                "function|next|0|false|false|true",
-            ),
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());return [Reflect.ownKeys(p).map(String).join(','),p[Symbol.iterator]()===p,Object.getPrototypeOf(p)===Iterator.prototype].join('|')})()"#,
-                "next,Symbol(Symbol.toStringTag)|true|true",
-            ),
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var t1=false,t2=false;try{p.next.call({})}catch(e){t1=e instanceof TypeError}var it='x'[Symbol.iterator]();try{p.next.call(Object.create(it))}catch(e){t2=e instanceof TypeError}return [t1,t2].join('|')})()"#,
-                "true|true",
-            ),
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());var orig=p.next;p.next=function(){var r=orig.call(this);if(!r.done)r.value=r.value.toUpperCase();return r};try{var it='ab'[Symbol.iterator]();var out=[],st,it2='ab'[Symbol.iterator]();while(!(st=it2.next()).done)out.push(st.value);return [it.next().value,out.join(''),Object.getPrototypeOf('ab'[Symbol.iterator]())===p].join('|')}finally{p.next=orig}})()"#,
-                "A|AB|true",
-            ),
-            (
-                r#"(function(){var it='a\ud83d\ude00b'[Symbol.iterator](),out=[],s;while(!(s=it.next()).done)out.push(s.value);return out.join('|')+'|'+it.next().done+'|'+Object.keys(it).length})()"#,
-                "a|😀|b|true|0",
-            ),
-            (
-                r#"(function(){var p=Object.getPrototypeOf(''[Symbol.iterator]());Object.defineProperty(p,Symbol.toStringTag,{configurable:true,get:function(){return new String('x')}});var r=Object.prototype.toString.call('a'[Symbol.iterator]());delete p[Symbol.toStringTag];return r+'|'+Object.prototype.toString.call('a'[Symbol.iterator]())})()"#,
-                "[object Object]|[object Iterator]",
-            ),
-        ];
-        for (script, expected) in cases {
-            assert_eq!(&eval(script), expected, "{script}");
-        }
-    }
-
-    #[test]
-    fn string_iterator_preserves_unpaired_units_and_cross_rope_pairs() {
-        let src = r#"
-            var a = String.fromCharCode(120, 55296, 55296);
-            var b = String.fromCharCode(56320, 56320, 55296);
-            var it = (a + b)[Symbol.iterator](), result = [], step;
-            while (!(step = it.next()).done) {
-                result.push(step.value.codePointAt(0));
-            }
-            var items = [...(a + b)];
-            result.push(it.next().done, items.length, items[2].codePointAt(0));
-            result.join()
-        "#;
-        assert_eq!(
-            crate::eval_fresh(src).unwrap(),
-            "120,55296,65536,56320,55296,true,5,65536"
-        );
-    }
-
-    #[test]
-    fn regexp_replace_split_match_and_iterators() {
-        let mut env = TestEnv::new();
-        env.cases(&[
-            ("'aa'.match(/a/g)[0] + 'ab'.match(/a(b)/)[1]", "ab"),
-            ("'2026-12'.replace(/(\\d{4})-(\\d{2})/, '$2/$1')", "12/2026"),
-        ]);
-        assert_eq!(err_kind("'aaa'.replaceAll(/a/, 'b')"), ErrorKind::TypeError);
-        assert_eq!(err_kind("'a1'.matchAll(/(\\d)/)"), ErrorKind::TypeError);
-        let atom = Atom::from_symbol(SYMBOL_ITERATOR);
-        let text = Value::from_string(env.vm.heap.strings.intern_str("a😀"));
-        let method = crate::vm::get_property(&mut env.vm, &mut env.host, text, atom).unwrap();
-        let iter = env.vm.call_value(method, text, &[], &mut env.host).unwrap();
-        let next_atom = env.vm.atoms.intern("next");
-        let next = crate::vm::get_property(&mut env.vm, &mut env.host, iter, next_atom).unwrap();
-        let result = env.vm.call_value(next, iter, &[], &mut env.host).unwrap();
-        let value_atom = env.vm.atoms.intern("value");
-        let value =
-            crate::vm::get_property(&mut env.vm, &mut env.host, result, value_atom).unwrap();
-        let id = value.as_string().expect("string");
-        assert_eq!(env.vm.heap.strings.to_rust_string_lossy(id), "a");
-    }
-
-    #[test]
-    fn annex_b_html_and_uri_edge_cases() {
-        let mut env = TestEnv::new();
-        env.cases(&[
-            ("'x'.bold()", "<b>x</b>"),
-            ("'x'.anchor('a\"b&c')", "<a name=\"a&quot;b&c\">x</a>"),
-            ("encodeURIComponent('é') + unescape('%u0041')", "%C3%A9A"),
-            ("escape('😀')", "%uD83D%uDE00"),
-            ("decodeURIComponent('%E2%82%AC')", "€"),
-        ]);
-        for source in [
-            "encodeURI(String.fromCharCode(0xD800))",
-            "decodeURIComponent('%C0%AF')",
-        ] {
-            assert_eq!(err_kind(source), ErrorKind::UriError, "{source}");
-        }
-    }
-}
+#[path = "extra_tests.rs"]
+mod tests;
