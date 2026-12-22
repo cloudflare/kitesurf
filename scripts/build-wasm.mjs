@@ -14,7 +14,6 @@ import {
   mkdirSync,
   renameSync,
 } from "node:fs";
-import { copyFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
