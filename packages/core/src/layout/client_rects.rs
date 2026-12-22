@@ -41,6 +41,13 @@ pub(crate) fn element_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
 }
 
 fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>) -> Vec<Rect> {
+    // The text of an SVG is drawn from its snapshot and has no lines to measure.
+    // Its element has the only rect that is known.
+    let parent = doc.dom.links(node).and_then(|links| links.parent);
+    let is_svg = |&id: &NodeId| doc.dom.element(id).is_some_and(|el| el.ns.is_svg());
+    if let Some(parent) = parent.filter(is_svg) {
+        return element_rects(doc, parent);
+    }
     ensure_node_inline_shaped(doc, node);
     let page = page_scroll(doc);
     let rects = doc.layout.text_rects(&doc.dom, &doc.text, node, offsets);
