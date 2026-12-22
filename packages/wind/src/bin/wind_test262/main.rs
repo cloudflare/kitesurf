@@ -5,6 +5,7 @@
 //! `wind_test262` CLI: `--eval <code>` and the Test262 JSON reporter.
 
 mod agent;
+mod membrane;
 mod module_session;
 mod realms;
 
@@ -163,8 +164,12 @@ fn parse_meta(source: &str) -> Meta {
     };
     let block = &rest[..end];
     let mut list_key: Option<&str> = None;
-    for line in block.lines() {
+    // One test ends its lines with CR alone, which `lines` takes for a single long line.
+    for line in block.split(['\r', '\n']) {
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("-"))
@@ -317,6 +322,7 @@ fn run_script_variant(
         return 'F';
     }
     realm.vm.fuel = FUEL_PER_TEST;
+    realm.vm.can_block = !meta.flags.iter().any(|flag| flag == "CanBlockIsFalse");
     let mut combined = String::with_capacity(prefix.len() + source.len() + 32);
     if strict {
         combined.push_str("\"use strict\";\n");

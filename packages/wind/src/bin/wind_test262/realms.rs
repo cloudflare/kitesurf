@@ -2,13 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Test262 host hooks, the `$262` object, and cross-realm wrappers.
+//! Test262 host hooks and the `$262` object of each realm.
 
-use std::cell::RefCell;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use rustc_hash::FxHashMap;
 use wind::builtins::install_bootstrap_realm;
 use wind::builtins::proxy::proxy_get_prototype_of;
 use wind::compiler::compile_script;
@@ -23,10 +21,18 @@ use wind::realm::{Intrinsics, Realm};
 use wind::value::{ObjectId, Value};
 use wind::vm::{
     CallFrame, CallFrameCold, GlobalBinding, NativeFnPtr, OpenUpvalue, PendingCompletion, Vm,
-    delete_property, get_element, get_own_property_desc, get_property, has_property, set_element,
-    set_property,
+    define_own_property, delete_property, get_element, get_own_property_desc, get_property,
+    has_property, own_property_keys, set_element, set_property,
 };
 use wind::{Atom, ShapeId, SlabClass};
+
+use crate::membrane::{
+    RealmState, RealmTable, WrapperEntry, active_realm, call_target, construct_wrapped,
+    finish_realm_result, install_realm, pass_in, pass_out, restore_realm, root_realm, switch_to,
+    table, take_vm_realm, wrap_value, wrapper_entry_of, wrapper_target,
+};
+
+const NON_CONSTRUCTIBLE: u16 = 1 << 8;
 
 pub const DONE_SCRIPT: &str = r#"
 function $DONE(error) {
@@ -62,26 +68,15 @@ var $262 = (function(ProxyCtor, getFn, setFn, hasFn, realm262, create) {
 "#;
 
 pub const SETUP_SCRIPT: &str = r#"
-function __ks_make_global() {
-  return new Proxy({}, {
-    get: function(target, key) { return __ks_global_get(key); },
-    set: function(target, key, value) { __ks_global_set(key, value); return true; },
-    has: function(target, key) { return __ks_global_has(key); },
-    deleteProperty: function(target, key) { __ks_global_delete(key); return true; },
-    getOwnPropertyDescriptor: function(target, key) {
-      if (!__ks_global_has(key)) return undefined;
-      return { value: __ks_global_get(key), writable: true, enumerable: __ks_global_enumerable(key), configurable: true };
-    }
-  });
-}
-var globalThis = __ks_make_global(); var $262 = {};
-$262.global = __ks_make_global(); $262.evalScript = __ks_eval_script;
+var $262 = {};
+$262.global = globalThis; $262.evalScript = __ks_eval_script;
 $262.createRealm = function() {
   return __ks_realm_262(__ks_create_realm());
 };
 $262.detachArrayBuffer = __ks_detach_array_buffer; $262.gc = __ks_gc;
-function __ks_throw_value(value) { throw value; }
+$262.IsHTMLDDA = __ks_html_dda;
 var __ks_call_factory = (function(call, construct, defineProperty, ownKeys, getDesc) {
+  "use strict";
   return function(rid, target) {
     var wrapper = function() {
       if (new.target !== undefined && new.target !== null) {
@@ -104,28 +99,14 @@ var __ks_call_factory = (function(call, construct, defineProperty, ownKeys, getD
     return wrapper;
   };
 })(__ks_realm_call, __ks_realm_construct, Object.defineProperty, Reflect.ownKeys, Object.getOwnPropertyDescriptor);
-var __ks_own_keys = (function(ownKeys) { return function(o) { return ownKeys(o); }; })(Reflect.ownKeys);
-var __ks_define_prop = (function(defineProperty) { return function(o, k, d) { return defineProperty(o, k, d); }; })(Object.defineProperty);
 var __ks_set_proto = (function(setPrototypeOf) { return function(o, p) { return setPrototypeOf(o, p); }; })(Reflect.setPrototypeOf);
-var __ks_reflect_construct = Reflect.construct;
-(function(orig, apply, realmOf, cross) {
-  var wrapper = function(target, args, newTarget) {
-    if (arguments.length >= 3) {
-      var rid = realmOf(newTarget);
-      if (rid > 0) return cross(rid, target, args, newTarget);
-    }
-    return apply(orig, this, arguments);
-  };
-  Object.defineProperty(wrapper, "length", { value: 2, writable: false, enumerable: false, configurable: true });
-  Object.defineProperty(wrapper, "name", { value: "construct", writable: false, enumerable: false, configurable: true });
-  Object.defineProperty(Reflect, "construct", { value: wrapper, writable: true, enumerable: false, configurable: true });
-})(Reflect.construct, Reflect.apply, __ks_function_realm, __ks_cross_construct);
 "#;
 
 pub const TRAVERSE_SCRIPT: &str = r#"
 (function() {
-  var wrap = __ks_wrap_value, ownKeys = Reflect.ownKeys, getDesc = Object.getOwnPropertyDescriptor, defProp = Object.defineProperty, seen = [];
-  function isSeen(o) { for (var i = 0; i < seen.length; i++) if (seen[i] === o) return true; seen.push(o); return false; }
+  var wrap = __ks_wrap_value, ownKeys = Reflect.ownKeys, getDesc = Object.getOwnPropertyDescriptor, defProp = Object.defineProperty;
+  var getProto = Object.getPrototypeOf, apply = Reflect.apply, seen = new Set(), has = Set.prototype.has, add = Set.prototype.add;
+  function isSeen(o) { if (apply(has, seen, [o])) return true; apply(add, seen, [o]); return false; }
   function walk(obj, depth) {
     if (obj === null || depth > 12) return;
     var kind = typeof obj;
@@ -152,6 +133,8 @@ pub const TRAVERSE_SCRIPT: &str = r#"
     }
   }
   walk(globalThis, 0);
+  walk(getProto(function* () {}), 0);
+  walk(getProto(async function* () {}), 0);
 })();
 "#;
 
@@ -239,67 +222,47 @@ fn bytes_module_source(bytes: &[u8]) -> String {
 }
 
 #[rustfmt::skip]
-struct RealmState { intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_index: FxHashMap<Atom, u32>, global_object: Option<ObjectId>, hidden_globals: FxHashMap<Atom, Value> }
-#[rustfmt::skip]
-impl RealmState {
-    fn empty() -> Self { Self { intrinsics: Intrinsics::default(), globals: Vec::new(), global_index: FxHashMap::default(), global_object: None, hidden_globals: FxHashMap::default() } }
-    fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding::new(atom, value, true))) }
-    fn declare(&mut self, atom: Atom, value: Value) { if let Some(&slot) = self.global_index.get(&atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding::new(atom, value, true)); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
-}
-#[rustfmt::skip]
-#[derive(Clone, Copy)]
-struct WrapperEntry { realm: usize, target: Value, wrapper: ObjectId, constructible: bool }
-#[rustfmt::skip]
-struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Value>, factory: Option<Value>, own_keys: Option<Value>, define_prop: Option<Value>, set_proto: Option<Value>, reflect_construct: Option<Value>, wrappers: Vec<WrapperEntry>, agents: bool }
-#[rustfmt::skip]
-thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new(), agents: false }) }; }
-
-#[rustfmt::skip]
-fn take_vm_realm(vm: &mut Vm) -> RealmState { vm.resolve_globals_by_name(); RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take(), hidden_globals: vm.replace_hidden_globals(FxHashMap::default()) } }
-#[rustfmt::skip]
-fn install_realm(vm: &mut Vm, state: RealmState) { vm.intrinsics = state.intrinsics; vm.globals = state.globals; vm.global_index = state.global_index; vm.global_object = state.global_object; let _ = vm.replace_hidden_globals(state.hidden_globals); }
-#[rustfmt::skip]
-fn root_realm(vm: &mut Vm, state: &RealmState) { for b in &state.globals { vm.native_objects.push(b.value); } if let Some(g) = state.global_object { vm.native_objects.push(Value::from_object(g)); } for &value in state.hidden_globals.values() { vm.native_objects.push(value); } }
-#[rustfmt::skip]
-fn active_realm() -> usize { REALMS.with(|c| c.borrow().active) }
-#[rustfmt::skip]
-fn switch_to(vm: &mut Vm, id: usize) -> usize {
-    let prev = active_realm(); if prev == id { return prev; }
-    let current = take_vm_realm(vm); root_realm(vm, &current);
-    let target = REALMS.with(|c| { let mut t = c.borrow_mut(); let _ = std::mem::replace(&mut t.realms[prev], current); let target = std::mem::replace(&mut t.realms[id], RealmState::empty()); t.active = id; target });
-    install_realm(vm, target); prev
-}
-#[rustfmt::skip]
-fn restore_realm(vm: &mut Vm, prev: usize) {
-    let current_id = active_realm(); if current_id == prev { return; }
-    let current = take_vm_realm(vm); root_realm(vm, &current);
-    let target = REALMS.with(|c| { let mut t = c.borrow_mut(); let _ = std::mem::replace(&mut t.realms[current_id], current); let target = std::mem::replace(&mut t.realms[prev], RealmState::empty()); t.active = prev; target });
-    install_realm(vm, target);
-}
-#[rustfmt::skip]
 fn global_value(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); let value = vm.global_binding(atom).filter(|b| b.defined).map(|b| b.value); if let Some(v) = value { vm.native_objects.push(v); } value }
-#[rustfmt::skip]
-fn reset_realms(vm: &mut Vm, use_agent: bool) {
-    let thrower = global_value(vm, "__ks_throw_value"); let factory = global_value(vm, "__ks_call_factory");
-    let own_keys = global_value(vm, "__ks_own_keys"); let define_prop = global_value(vm, "__ks_define_prop");
-    let set_proto = global_value(vm, "__ks_set_proto"); let reflect_construct = global_value(vm, "__ks_reflect_construct");
-    REALMS.with(|c| { *c.borrow_mut() = RealmTable { realms: vec![RealmState::empty()], active: 0, thrower, factory, own_keys, define_prop, set_proto, reflect_construct, wrappers: Vec::new(), agents: use_agent }; });
+fn reset_realms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, use_agent: bool) {
+    let fresh = RealmTable {
+        realms: vec![RealmState::default()],
+        function_protos: vec![vm.intrinsics.function_proto],
+        array_ctors: vec![None],
+        factory: global_value(vm, "__ks_call_factory"),
+        set_proto: global_value(vm, "__ks_set_proto"),
+        reflect_construct: replace_reflect_construct(vm, host),
+        first_test_global: vm.globals.len(),
+        agents: use_agent,
+        ..RealmTable::default()
+    };
+    table(|table| *table = fresh);
 }
-#[rustfmt::skip]
-fn agents_enabled() -> bool { REALMS.with(|c| c.borrow().agents) }
+/// Only the runner knows the realm of a `newTarget`, which decides the default prototype. Its
+/// version takes the place of the native code, so tests still see the function of the engine.
+fn replace_reflect_construct(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<NativeFnPtr> {
+    let reflect = global_value(vm, "Reflect")?;
+    let construct_atom = vm.atoms.intern("construct");
+    let construct = get_property(vm, host, reflect, construct_atom).ok()?;
+    let index = vm.heap.header(construct.as_object()?).aux_u32 as usize;
+    let native = vm.natives.get_mut(index)?;
+    Some(std::mem::replace(
+        &mut native.func,
+        reflect_construct_native,
+    ))
+}
+fn agents_enabled() -> bool {
+    table(|table| table.agents)
+}
 #[rustfmt::skip]
 fn realm_id_arg(_vm: &mut Vm, args: &[Value], index: usize) -> Result<usize, JsError> {
     let id = arg(args, index).as_i32().filter(|id| *id >= 0).map(|id| id as usize).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid realm id"))?;
-    if !REALMS.with(|c| id < c.borrow().realms.len()) { return Err(JsError::new(ErrorKind::TypeError, "unknown realm id")); }
+    if !table(|table| id < table.realms.len()) { return Err(JsError::new(ErrorKind::TypeError, "unknown realm id")); }
     Ok(id)
 }
 #[rustfmt::skip]
-fn realm_binding(vm: &Vm, id: usize, atom: Atom) -> Option<GlobalBinding> { if active_realm() == id { return vm.global_binding(atom); } REALMS.with(|c| c.borrow().realms.get(id).and_then(|s| s.binding(atom))) }
+fn realm_binding(vm: &Vm, id: usize, atom: Atom) -> Option<GlobalBinding> { if active_realm() == id { return vm.global_binding(atom); } table(|table| table.realms.get(id).and_then(|s| s.binding(atom))) }
 #[rustfmt::skip]
-fn realm_declare(vm: &mut Vm, id: usize, atom: Atom, value: Value) { if active_realm() == id { vm.declare_global(atom, value, true); return; } REALMS.with(|c| { if let Some(s) = c.borrow_mut().realms.get_mut(id) { s.declare(atom, value); } }); vm.native_objects.push(value); }
-#[rustfmt::skip]
-fn wrapper_target(_vm: &Vm, value: Value) -> Option<Value> { let id = value.as_object()?; REALMS.with(|c| c.borrow().wrappers.iter().find(|e| e.wrapper == id).map(|e| e.target)) }
-
+fn realm_declare(vm: &mut Vm, id: usize, atom: Atom, value: Value) { if active_realm() == id { vm.declare_global(atom, value, true); return; } table(|table| { if let Some(s) = table.realms.get_mut(id) { s.declare(atom, value); } }); vm.native_objects.push(value); }
 #[rustfmt::skip]
 pub(crate) fn collect_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Vec<Value>, JsError> {
     let length_atom = vm.atoms.intern("length"); let length = get_property(vm, host, value, length_atom)?.as_i32().unwrap_or(0).max(0) as usize;
@@ -310,7 +273,7 @@ pub(crate) fn collect_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Va
 #[rustfmt::skip]
 pub(crate) fn js_string(vm: &mut Vm, text: &str) -> Value { let id = if text.is_ascii() { vm.heap.alloc_latin1(text.as_bytes()) } else { let units: Vec<u16> = text.encode_utf16().collect(); vm.heap.alloc_utf16(&units) }; Value::from_string(id) }
 #[rustfmt::skip]
-fn make_realm_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: ErrorKind, message: &str) -> Value {
+pub(crate) fn make_realm_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: ErrorKind, message: &str) -> Value {
     let proto = match kind {
         ErrorKind::Error | ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
         ErrorKind::SyntaxError => vm.intrinsics.syntax_error_proto, ErrorKind::TypeError => vm.intrinsics.type_error_proto,
@@ -325,49 +288,21 @@ fn make_realm_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: ErrorKind, 
     value
 }
 #[rustfmt::skip]
-fn throw_js_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> JsError {
-    let Some(thrower) = REALMS.with(|c| c.borrow().thrower) else { return JsError::new(ErrorKind::TypeError, "missing throw helper"); };
-    match vm.call_value(thrower, Value::UNDEFINED, &[value], host) { Err(e) => e, Ok(_) => JsError::new(ErrorKind::TypeError, "throw helper returned") }
-}
-
-#[rustfmt::skip]
-fn wrap_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, realm: usize, value: Value) -> Result<Value, JsError> {
-    let Some(id) = value.as_object() else { return Ok(value); };
-    if !wind::vm::is_callable(vm, value) || vm.heap.kind_of(id) == ObjectKind::Proxy { return Ok(value); }
-    let existing = REALMS.with(|c| { let t = c.borrow(); if t.wrappers.iter().any(|e| e.wrapper == id) { return Some(value); } t.wrappers.iter().find(|e| e.realm == realm && e.target.as_object() == Some(id)).map(|e| Value::from_object(e.wrapper)) });
-    if let Some(value) = existing { return Ok(value); }
-    let target_header = vm.heap.header(id); let constructible = target_constructible(vm, value);
-    let index = REALMS.with(|c| c.borrow().wrappers.len());
-    let wrapped = if constructible {
-        let wrapped = vm.alloc_host_object(HostHandle::new(index as u32), true);
-        let Some(wrapper_id) = wrapped.as_object() else { return Ok(value); };
-        let mut h = vm.heap.header(wrapper_id); h.proto = target_header.proto; vm.heap.set_header(wrapper_id, &h); wrapped
-    } else {
-        let Some(factory) = REALMS.with(|c| c.borrow().factory) else { return Ok(value); };
-        let wrapped = vm.call_value(factory, Value::UNDEFINED, &[Value::from_i32(realm as i32), value], host)?;
-        let Some(wrapper_id) = wrapped.as_object() else { return Ok(value); };
-        let mut h = vm.heap.header(wrapper_id); h.proto = target_header.proto; h.flags &= !FLAG_CTOR; vm.heap.set_header(wrapper_id, &h); wrapped
-    };
-    let Some(wrapper_id) = wrapped.as_object() else { return Ok(value); };
-    REALMS.with(|c| c.borrow_mut().wrappers.push(WrapperEntry { realm, target: value, wrapper: wrapper_id, constructible }));
-    vm.native_objects.push(value); vm.native_objects.push(wrapped); Ok(wrapped)
-}
-#[rustfmt::skip]
 fn set_value_proto(vm: &mut Vm, value: Value, proto: ObjectId) {
     let Some(id) = value.as_object() else { return; };
-    let edit_id = wrapper_target(vm, value).and_then(Value::as_object).unwrap_or(id);
+    let edit_id = wrapper_target(value).and_then(Value::as_object).unwrap_or(id);
     for object_id in [edit_id, id] { let mut h = vm.heap.header(object_id); if h.proto != Some(proto) { h.proto = Some(proto); vm.heap.set_header(object_id, &h); } }
     vm.heap.shapes.bump_all_proto_epochs();
 }
 #[rustfmt::skip]
-fn wrapper_entry(handle: HostHandle) -> Result<WrapperEntry, JsError> { REALMS.with(|c| c.borrow().wrappers.get(handle.raw() as usize).copied()).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid host wrapper")) }
+fn wrapper_entry(handle: HostHandle) -> Result<WrapperEntry, JsError> { table(|table| table.wrappers.get(handle.raw() as usize).copied()).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid host wrapper")) }
 #[rustfmt::skip]
 fn with_target<T>(vm: &mut Vm, handle: HostHandle, f: impl FnOnce(&mut Vm, &mut RealmHost, Value) -> Result<T, JsError>) -> Result<T, JsError> {
     let entry = wrapper_entry(handle)?; let prev = switch_to(vm, entry.realm); let mut host = RealmHost;
     let outcome = f(vm, &mut host, entry.target); restore_realm(vm, prev); outcome
 }
 #[rustfmt::skip]
-fn call_helper(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, helper: Option<Value>, args: &[Value]) -> Result<Value, JsError> {
+pub(crate) fn call_helper(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, helper: Option<Value>, args: &[Value]) -> Result<Value, JsError> {
     let Some(helper) = helper else { return Err(JsError::new(ErrorKind::TypeError, "missing host helper")); };
     vm.call_value(helper, Value::UNDEFINED, args, host)
 }
@@ -382,42 +317,24 @@ impl HostHooks<Vm> for RealmHost {
     fn host_set_prop(&mut self, vm: &mut Vm, handle: HostHandle, _recv: Value, key: Atom, value: Value) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| set_property(vm, host, target, key, value, false)) }
     fn host_get_elem(&mut self, vm: &mut Vm, handle: HostHandle, index: u32) -> Result<Value, JsError> { with_target(vm, handle, |vm, host, target| get_element(vm, host, target, Value::from_i32(index as i32))) }
     fn host_set_elem(&mut self, vm: &mut Vm, handle: HostHandle, index: u32, value: Value) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| set_element(vm, host, target, Value::from_i32(index as i32), value, false)) }
-    fn host_call(&mut self, vm: &mut Vm, handle: HostHandle, this: Value, args: &[Value]) -> Result<Value, JsError> { let entry = wrapper_entry(handle)?; let prev = switch_to(vm, entry.realm); let mut host = RealmHost; let result = vm.call_value(entry.target, this, args, &mut host); finish_realm_result(vm, &mut host, entry.realm, prev, result) }
-    fn host_construct(&mut self, vm: &mut Vm, handle: HostHandle, new_target: Value, args: &[Value]) -> Result<Value, JsError> { let entry = wrapper_entry(handle)?; if !entry.constructible { return Err(JsError::new(ErrorKind::TypeError, "value is not a constructor")); } let new_target = wrapper_target(vm, new_target).unwrap_or(new_target); let prev = switch_to(vm, entry.realm); let mut host = RealmHost; let result = construct_target(vm, &mut host, entry.target, new_target, args); finish_realm_result(vm, &mut host, entry.realm, prev, result) }
+    fn host_call(&mut self, vm: &mut Vm, handle: HostHandle, this: Value, args: &[Value]) -> Result<Value, JsError> { call_target(vm, self, wrapper_entry(handle)?, this, args) }
+    fn host_construct(&mut self, vm: &mut Vm, handle: HostHandle, new_target: Value, args: &[Value]) -> Result<Value, JsError> { construct_wrapped(vm, self, wrapper_entry(handle)?, new_target, args) }
+    fn host_is_array_constructor(&mut self, _vm: &mut Vm, handle: HostHandle) -> bool { wrapper_entry(handle).is_ok_and(|entry| table(|table| entry.realm != table.active && table.array_ctors[entry.realm] == entry.target.as_object())) }
     fn host_get_prop_dynamic(&mut self, vm: &mut Vm, handle: HostHandle, _recv: Value, key: Value) -> Result<Value, JsError> { with_target(vm, handle, |vm, host, target| get_element(vm, host, target, key)) }
     fn host_has_prop(&mut self, vm: &mut Vm, handle: HostHandle, key: Value) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| { let atom = key_atom(vm, key).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid property key"))?; has_property(vm, host, target, atom) }) }
     fn host_delete_prop(&mut self, vm: &mut Vm, handle: HostHandle, key: Value) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| { let atom = key_atom(vm, key).ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid property key"))?; delete_property(vm, host, target, atom) }) }
-    fn host_own_keys(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<Vec<Value>, JsError> { with_target(vm, handle, |vm, host, target| { let helper = REALMS.with(|c| c.borrow().own_keys); let keys = call_helper(vm, host, helper, &[target])?; collect_array(vm, host, keys) }) }
+    fn host_own_keys(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<Vec<Value>, JsError> { let keys = with_target(vm, handle, |vm, host, target| own_property_keys(vm, host, target))?; vm.native_objects.extend_from_slice(&keys); Ok(keys) }
     fn host_get_own_prop_desc(&mut self, vm: &mut Vm, handle: HostHandle, key: Value) -> Result<Option<PropDesc>, JsError> { with_target(vm, handle, |vm, host, target| get_own_property_desc(vm, host, target, key)) }
-    fn host_define_own_prop(&mut self, vm: &mut Vm, handle: HostHandle, key: Value, desc: PropDesc) -> Result<bool, JsError> {
-        with_target(vm, handle, |vm, host, target| {
-            let object = vm.alloc_plain_object(SlabClass::Class3, ShapeId::EMPTY); vm.native_objects.push(object);
-            let mut fields = Vec::new();
-            if let Some(v) = desc.value { fields.push(("value", v)); }
-            if let Some(v) = desc.get { fields.push(("get", v)); }
-            if let Some(v) = desc.set { fields.push(("set", v)); }
-            for (name, opt) in [("writable", desc.writable), ("enumerable", desc.enumerable), ("configurable", desc.configurable)] { if let Some(v) = opt { fields.push((name, if v { Value::TRUE } else { Value::FALSE })); } }
-            for (name, value) in fields { let atom = vm.atoms.intern(name); let _ = set_property(vm, host, object, atom, value, false); }
-            let helper = REALMS.with(|c| c.borrow().define_prop); let result = call_helper(vm, host, helper, &[target, key, object])?; Ok(result.as_bool().unwrap_or(false))
-        })
-    }
+    fn host_define_own_prop(&mut self, vm: &mut Vm, handle: HostHandle, key: Value, desc: PropDesc) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| define_own_property(vm, host, target, key, &desc)) }
     fn host_get_proto(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<Option<ObjectId>, JsError> { with_target(vm, handle, |vm, _host, target| Ok(target.as_object().and_then(|id| vm.heap.proto_of(id)))) }
-    fn host_set_proto(&mut self, vm: &mut Vm, handle: HostHandle, proto: Option<ObjectId>) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| { let proto = proto.map_or(Value::NULL, Value::from_object); let helper = REALMS.with(|c| c.borrow().set_proto); let result = call_helper(vm, host, helper, &[target, proto])?; Ok(result.as_bool().unwrap_or(false)) }) }
+    fn host_set_proto(&mut self, vm: &mut Vm, handle: HostHandle, proto: Option<ObjectId>) -> Result<bool, JsError> { with_target(vm, handle, |vm, host, target| { let proto = proto.map_or(Value::NULL, Value::from_object); let helper = table(|table| table.set_proto); let result = call_helper(vm, host, helper, &[target, proto])?; Ok(result.as_bool().unwrap_or(false)) }) }
     fn host_is_extensible(&mut self, vm: &mut Vm, handle: HostHandle) -> Result<bool, JsError> { with_target(vm, handle, |vm, _host, target| { let Some(id) = target.as_object() else { return Ok(false); }; Ok(vm.heap.header(id).flags & FLAG_EXTENSIBLE != 0) }) }
     fn host_import_dynamic(&mut self, vm: &mut Vm, spec: Value, referrer: Option<&str>, opts: Value) -> Result<ObjectId, JsError> { crate::agent::host_import_dynamic(vm, spec, referrer, opts) }
     fn now_ms(&self) -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0) }
 }
 
 #[rustfmt::skip]
-fn finish_realm_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: usize, prev: usize, result: Result<Value, JsError>) -> Result<Value, JsError> {
-    let outcome = match result {
-        Ok(value) => if wind::vm::is_callable(vm, value) { wrap_value(vm, host, id, value) } else { Ok(value) },
-        Err(error) => { let thrown = make_realm_error(vm, host, error.kind, &error.message); Err(throw_js_value(vm, host, thrown)) }
-    };
-    restore_realm(vm, prev); outcome
-}
-#[rustfmt::skip]
-fn construct_target(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, new_target: Value, args: &[Value]) -> Result<Value, JsError> {
+pub(crate) fn construct_target(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, new_target: Value, args: &[Value]) -> Result<Value, JsError> {
     let result = vm.construct_value(host, target, args)?;
     if new_target.to_bits() != target.to_bits() { let proto_atom = vm.atoms.intern("prototype"); let proto = get_property(vm, host, new_target, proto_atom)?; if let Some(proto_id) = proto.as_object() { set_value_proto(vm, result, proto_id); } }
     Ok(result)
@@ -428,7 +345,7 @@ fn sync_global_bindings(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: usize) ->
         let atom = vm.globals[index].atom; let name = vm.atoms.resolve(atom).unwrap_or("");
         if name.starts_with("__ks_") || name.starts_with('\0') || matches!(name, "Proxy" | "Symbol") { continue; }
         let value = vm.globals[index].value;
-        if wind::vm::is_callable(vm, value) { let wrapped = wrap_value(vm, host, id, value)?; vm.globals[index].value = wrapped; }
+        if wind::vm::is_callable(vm, value) { let wrapped = wrap_value(vm, host, id, value, true)?; vm.globals[index].value = wrapped; }
     }
     Ok(())
 }
@@ -480,7 +397,9 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
     let registry_atom = vm.atoms.intern("\0ks_symbol_registry");
     if let Some(binding) = saved.binding(registry_atom) { state.hidden_globals.insert(registry_atom, binding.value); }
     root_realm(vm, &state);
-    let id = REALMS.with(|c| { let mut t = c.borrow_mut(); let id = t.realms.len(); t.realms.push(state); id });
+    let array_atom = vm.atoms.intern("Array");
+    let array = state.binding(array_atom).and_then(|binding| binding.value.as_object());
+    let id = table(|table| { table.function_protos.push(state.intrinsics.function_proto); table.array_ctors.push(array); table.realms.push(state); table.realms.len() - 1 });
     install_realm(vm, saved);
     let previous = switch_to(vm, id);
     let setup = (|| -> Result<(), JsError> { 
@@ -490,6 +409,9 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
         vm.with_harness_globals(|vm| eval_script_value(vm, host, TRAVERSE_SCRIPT))?;
         for binding in own.into_iter().flatten() { vm.declare_global(binding.atom, binding.value, binding.defined); }
         sync_global_bindings(vm, host, id)?;
+        // No property leads to %ThrowTypeError%. Strict functions put it in their `arguments`.
+        let thrower = vm.atoms.intern("__ks_arguments_thrower");
+        if let Some(binding) = vm.global_binding(thrower) { let wrapped = wrap_value(vm, host, id, binding.value, true)?; vm.declare_global(thrower, wrapped, true); }
         install_realm_262(vm, host)
     })();
     restore_realm(vm, previous); setup?; Ok(id)
@@ -522,40 +444,55 @@ fn realm_262_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, ar
     vm.native_objects.push(value); Ok(value)
 }
 #[rustfmt::skip]
-fn wrap_value_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> { let id = active_realm(); wrap_value(vm, host, id, arg(args, 0)) }
+fn wrap_value_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> { let id = active_realm(); wrap_value(vm, host, id, arg(args, 0), true) }
 #[rustfmt::skip]
 fn realm_eval_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let id = realm_id_arg(vm, args, 0)?; let source = string_arg(vm, args, 1)?; let prev = switch_to(vm, id);
-    let result = eval_script_value(vm, host, &source); finish_realm_result(vm, host, id, prev, result)
+    let result = eval_script_value(vm, host, &source); finish_realm_result(vm, host, prev, result)
+}
+/// The entry that a wrapper made by `__ks_call_factory` stands for.
+fn factory_entry(vm: &mut Vm, args: &[Value]) -> Result<WrapperEntry, JsError> {
+    let realm = realm_id_arg(vm, args, 0)?;
+    let target = arg(args, 1);
+    let target = wrapper_target(target).unwrap_or(target);
+    let wrapper = target
+        .as_object()
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid wrapper target"))?;
+    Ok(WrapperEntry {
+        realm,
+        target,
+        wrapper,
+        constructible: target_constructible(vm, target),
+        in_place: false,
+    })
 }
 #[rustfmt::skip]
 fn realm_call_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let id = realm_id_arg(vm, args, 0)?; let target = arg(args, 1); let this = arg(args, 2); let call_args = collect_array(vm, host, arg(args, 3))?;
-    let prev = switch_to(vm, id); let result = vm.call_value(target, this, &call_args, host); finish_realm_result(vm, host, id, prev, result)
+    let entry = factory_entry(vm, args)?; let call_args = collect_array(vm, host, arg(args, 3))?;
+    call_target(vm, host, entry, arg(args, 2), &call_args)
 }
 #[rustfmt::skip]
-fn target_constructible(vm: &Vm, value: Value) -> bool {
+pub(crate) fn target_constructible(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else { return false; };
-    let header = vm.heap.header(id); let non_ctor = header.flags & 0x0100 != 0;
+    let header = vm.heap.header(id); let non_ctor = header.flags & NON_CONSTRUCTIBLE != 0;
     match header.kind { ObjectKind::Closure => !non_ctor, ObjectKind::NativeFn | ObjectKind::Host => header.flags & FLAG_CTOR != 0 && !non_ctor, ObjectKind::Proxy => true, _ => false }
 }
 #[rustfmt::skip]
 fn realm_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let id = realm_id_arg(vm, args, 0)?; let target = wrapper_target(vm, arg(args, 1)).unwrap_or(arg(args, 1));
-    if !target_constructible(vm, target) { return Err(JsError::new(ErrorKind::TypeError, "value is not a constructor")); }
-    let call_args = collect_array(vm, host, arg(args, 2))?; let new_target = wrapper_target(vm, arg(args, 3)).unwrap_or(arg(args, 3));
-    let prev = switch_to(vm, id); let result = construct_target(vm, host, target, new_target, &call_args); finish_realm_result(vm, host, id, prev, result)
+    let entry = factory_entry(vm, args)?; let call_args = collect_array(vm, host, arg(args, 2))?;
+    construct_wrapped(vm, host, entry, arg(args, 3), &call_args)
 }
 #[rustfmt::skip]
 fn realm_global_get_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let id = realm_id_arg(vm, args, 0)?; let Some(atom) = key_atom(vm, arg(args, 1)) else { return Ok(Value::UNDEFINED); };
     let value = realm_binding(vm, id, atom).filter(|b| b.defined).map_or(Value::UNDEFINED, |b| b.value);
-    if id != active_realm() && wind::vm::is_callable(vm, value) { return wrap_value(vm, host, id, value); }
-    Ok(value)
+    let active = active_realm();
+    if id == active || vm.atoms.resolve(atom) == Some("$262") { return Ok(value); }
+    pass_out(vm, host, value, id, active)
 }
 #[rustfmt::skip]
-fn realm_global_set_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let id = realm_id_arg(vm, args, 0)?; let value = arg(args, 2);
+fn realm_global_set_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let id = realm_id_arg(vm, args, 0)?; let value = pass_in(vm, host, arg(args, 2), id, true)?;
     if let Some(atom) = key_atom(vm, arg(args, 1)) { realm_declare(vm, id, atom, value); }
     Ok(Value::UNDEFINED)
 }
@@ -568,52 +505,114 @@ fn realm_global_has_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Va
 fn set_realm_global_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let id = realm_id_arg(vm, args, 0)?; let proxy = arg(args, 1); let proxy_id = proxy.as_object(); let atom = vm.atoms.intern("globalThis");
     if active_realm() == id { vm.declare_global(atom, proxy, true); vm.global_object = proxy_id; }
-    else { REALMS.with(|c| { if let Some(state) = c.borrow_mut().realms.get_mut(id) { state.declare(atom, proxy); if proxy_id.is_some() { state.global_object = proxy_id; } } }); vm.native_objects.push(proxy); }
+    else { table(|table| { if let Some(state) = table.realms.get_mut(id) { state.declare(atom, proxy); if proxy_id.is_some() { state.global_object = proxy_id; } } }); vm.native_objects.push(proxy); }
     Ok(Value::UNDEFINED)
 }
-#[rustfmt::skip]
-fn function_realm_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> i32 {
-    let Some(id) = value.as_object() else { return -1; };
-    let info = REALMS.with(|c| c.borrow().wrappers.iter().find(|e| e.wrapper == id).map(|e| (e.realm, e.target)));
-    let (stored, target) = match info { Some((realm, target)) => (Some(realm), target), None => (None, value) };
-    let proto = target.as_object().and_then(|tid| if vm.heap.kind_of(tid) == ObjectKind::Proxy { proxy_get_prototype_of(vm, host, tid).unwrap_or(None) } else { vm.heap.proto_of(tid) });
-    let active = active_realm(); let active_fp = vm.intrinsics.function_proto;
-    let found = REALMS.with(|c| { let t = c.borrow(); t.realms.iter().enumerate().find_map(|(i, s)| { let fp = if i == active { active_fp } else { s.intrinsics.function_proto }; if fp.is_some() && fp == proto { Some(i as i32) } else { None } }) });
-    found.or(stored.map(|r| r as i32)).unwrap_or(-1)
+/// GetFunctionRealm for a `newTarget`, as far as the runner can tell.
+fn function_realm_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<usize> {
+    value.as_object()?;
+    let entry = wrapper_entry_of(value);
+    let target = entry.map_or(value, |entry| entry.target);
+    let id = target.as_object()?;
+    let proto = if vm.heap.kind_of(id) == ObjectKind::Proxy {
+        proxy_get_prototype_of(vm, host, id).unwrap_or(None)
+    } else {
+        vm.heap.proto_of(id)
+    };
+    let found = proto.and_then(|proto| {
+        table(|table| table.function_protos.iter().position(|p| *p == Some(proto)))
+    });
+    found.or(entry.map(|entry| entry.realm))
 }
-#[rustfmt::skip]
-fn function_realm_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> { Ok(Value::from_i32(function_realm_of(vm, host, arg(args, 0)))) }
-
-#[rustfmt::skip]
-fn cross_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let rid = realm_id_arg(vm, args, 0)?; let target = arg(args, 1); let call_args = arg(args, 2); let new_target = arg(args, 3);
-    let proto_atom = vm.atoms.intern("prototype"); let proto = get_property(vm, host, new_target, proto_atom)?;
-    let proto_id = if let Some(id) = proto.as_object() { Some(id) } else {
-        let name_atom = vm.atoms.intern("name"); let name_value = get_property(vm, host, target, name_atom)?; let name = value_text(vm, name_value).unwrap_or_default();
-        let hidden_name = match name.as_str() { "AsyncFunction" => Some("__ks_async_func_proto"), "GeneratorFunction" => Some("__ks_generator_func_proto"), "AsyncGeneratorFunction" => Some("__ks_async_gen_func_proto"), _ => None };
-        let hidden_proto = hidden_name.and_then(|text| { let atom = vm.atoms.intern(text); realm_binding(vm, rid, atom) }).filter(|b| b.defined).and_then(|b| b.value.as_object());
-        if hidden_proto.is_some() { hidden_proto } else {
-        let ctor_atom = vm.atoms.intern(&name);
-        let mut ctor = realm_binding(vm, rid, ctor_atom).filter(|b| b.defined).map(|b| b.value);
-        let intl_atom = vm.atoms.intern("Intl"); let namespace_atom = vm.atoms.intern(&name);
-        let intl = realm_binding(vm, rid, intl_atom).filter(|b| b.defined).map(|b| b.value);
-        let found = intl.and_then(|intl| get_property(vm, host, intl, namespace_atom).ok());
-        if ctor.is_none() && found.as_ref().is_some_and(|v| v.is_object()) { ctor = found; }
-        if ctor.is_none() { let object_atom = vm.atoms.intern("Object"); ctor = realm_binding(vm, rid, object_atom).filter(|b| b.defined).map(|b| b.value); }
-        let proto_atom = vm.atoms.intern("prototype");
-        match ctor { Some(ctor) => get_property(vm, host, ctor, proto_atom)?.as_object(), None => None }
-        }
+/// Stands in for the native `Reflect.construct`, see `replace_reflect_construct`.
+fn reflect_construct_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let original = table(|table| table.reflect_construct)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "missing Reflect.construct"))?;
+    if args.len() > 2
+        && let Some(realm) = function_realm_of(vm, host, args[2]).filter(|realm| *realm > 0)
+    {
+        return construct_for_realm(vm, host, realm, args, original);
+    }
+    original(vm, host, this, args)
+}
+/// Constructs with a `newTarget` of `realm`, whose intrinsics provide the default prototype.
+fn construct_for_realm(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    realm: usize,
+    args: &[Value],
+    original: NativeFnPtr,
+) -> Result<Value, JsError> {
+    let (target, call_args, new_target) = (arg(args, 0), arg(args, 1), arg(args, 2));
+    let prototype_atom = vm.atoms.intern("prototype");
+    let own = get_property(vm, host, new_target, prototype_atom)?;
+    let name_atom = vm.atoms.intern("name");
+    let name = get_property(vm, host, target, name_atom)?;
+    let name = value_text(vm, name).unwrap_or_default();
+    let hidden = match name.as_str() {
+        "AsyncFunction" => Some("__ks_async_func_proto"),
+        "GeneratorFunction" => Some("__ks_generator_func_proto"),
+        "AsyncGeneratorFunction" => Some("__ks_async_gen_func_proto"),
+        _ => None,
     };
-    let helper = REALMS.with(|c| c.borrow().reflect_construct);
-    let is_async_function = if proto.is_object() { false } else {
-        let name_atom = vm.atoms.intern("name");
-        let name_value = get_property(vm, host, target, name_atom)?;
-        value_text(vm, name_value).as_deref() == Some("AsyncFunction")
+    let proto = match own.as_object() {
+        Some(id) => Some(id),
+        None => default_proto(vm, host, realm, &name, hidden)?,
     };
-    let effective_new_target = if proto.is_object() || is_async_function { new_target } else { target };
-    let result = call_helper(vm, host, helper, &[target, call_args, effective_new_target])?;
-    if let Some(proto_id) = proto_id { set_value_proto(vm, result, proto_id); }
+    // These two look at `newTarget` themselves: one finds the realm, and one is abstract.
+    let looks = matches!(name.as_str(), "AsyncFunction" | "Iterator");
+    let effective = if own.is_object() || looks {
+        new_target
+    } else {
+        target
+    };
+    let result = original(vm, host, Value::UNDEFINED, &[target, call_args, effective])?;
+    let Some(proto) = proto else {
+        return Ok(result);
+    };
+    if hidden.is_some() {
+        // A function made from text is behind a proxy, which passes this on to the function.
+        let helper = table(|table| table.set_proto);
+        call_helper(vm, host, helper, &[result, Value::from_object(proto)])?;
+    } else {
+        set_value_proto(vm, result, proto);
+    }
     Ok(result)
+}
+fn default_proto(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    realm: usize,
+    name: &str,
+    hidden: Option<&str>,
+) -> Result<Option<ObjectId>, JsError> {
+    let global = |vm: &mut Vm, name: &str| {
+        let atom = vm.atoms.intern(name);
+        let binding = realm_binding(vm, realm, atom).filter(|binding| binding.defined);
+        binding.map(|binding| binding.value)
+    };
+    let hidden = hidden.and_then(|hidden| global(vm, hidden));
+    if let Some(proto) = hidden.and_then(Value::as_object) {
+        return Ok(Some(proto));
+    }
+    let mut constructor = global(vm, name);
+    if constructor.is_none()
+        && let Some(intl) = global(vm, "Intl")
+    {
+        let atom = vm.atoms.intern(name);
+        let found = get_property(vm, host, intl, atom).ok();
+        constructor = found.filter(|value| value.is_object());
+    }
+    let Some(constructor) = constructor.or_else(|| global(vm, "Object")) else {
+        return Ok(None);
+    };
+    let prototype_atom = vm.atoms.intern("prototype");
+    Ok(get_property(vm, host, constructor, prototype_atom)?.as_object())
 }
 pub(crate) fn test262_options(lazy: bool) -> wind::realm::RealmOptions {
     let policy = if lazy {
@@ -670,54 +669,25 @@ pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sourc
 }
 #[rustfmt::skip]
 fn eval_script_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> { let source = string_arg(vm, args, 0)?; eval_script_value(vm, host, &source) }
-#[rustfmt::skip]
-fn global_get_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let Some(atom) = key_atom(vm, arg(args, 0)) else { return Ok(Value::UNDEFINED); };
-    Ok(vm.global_binding(atom).filter(|b| b.defined).map_or(Value::UNDEFINED, |b| b.value))
-}
-#[rustfmt::skip]
-fn global_set_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if let Some(atom) = key_atom(vm, arg(args, 0)) { vm.declare_global(atom, arg(args, 1), true); }
-    Ok(Value::UNDEFINED)
-}
-#[rustfmt::skip]
-fn global_has_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let present = key_atom(vm, arg(args, 0)).is_some_and(|atom| vm.global_binding(atom).is_some_and(|b| b.defined));
-    Ok(if present { Value::TRUE } else { Value::FALSE })
-}
-fn global_enumerable_native(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let Some(global) = vm.global_object else {
-        return Ok(Value::TRUE);
-    };
-    let target = Value::from_object(global);
-    if let Some(desc) = get_own_property_desc(vm, host, target, arg(args, 0))?
-        && let Some(enumerable) = desc.enumerable
-    {
-        return Ok(if enumerable {
-            Value::TRUE
-        } else {
-            Value::FALSE
-        });
-    }
-    Ok(Value::TRUE)
-}
-fn global_delete_native(
-    vm: &mut Vm,
+/// The object that `$262.IsHTMLDDA` stands for has to return null when it is called.
+fn html_dda_native(
+    _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    args: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(atom) = key_atom(vm, arg(args, 0))
-        && vm.global_binding(atom).is_some()
-    {
-        vm.declare_global(atom, Value::UNDEFINED, false);
-    }
-    Ok(Value::TRUE)
+    Ok(Value::NULL)
+}
+fn install_html_dda(vm: &mut Vm) {
+    let atom = vm.atoms.intern("__ks_html_dda");
+    let function = vm.register_native(atom, html_dda_native);
+    let Some(id) = function.as_object() else {
+        return;
+    };
+    let mut header = vm.heap.header(id);
+    header.flags = (header.flags & !FLAG_CTOR) | NON_CONSTRUCTIBLE;
+    vm.heap.set_header(id, &header);
+    vm.declare_global(atom, Value::undetectable_object(id), true);
 }
 #[rustfmt::skip]
 fn detach_array_buffer_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -764,11 +734,6 @@ pub fn install_host(
     let vm = &mut realm.vm;
     install_native(vm, "__ks_report", report_native);
     install_native(vm, "__ks_eval_script", eval_script_native);
-    install_native(vm, "__ks_global_get", global_get_native);
-    install_native(vm, "__ks_global_set", global_set_native);
-    install_native(vm, "__ks_global_has", global_has_native);
-    install_native(vm, "__ks_global_enumerable", global_enumerable_native);
-    install_native(vm, "__ks_global_delete", global_delete_native);
     install_native(vm, "__ks_detach_array_buffer", detach_array_buffer_native);
     install_native(vm, "__ks_gc", gc_native);
     install_native(vm, "__ks_create_realm", create_realm_native);
@@ -780,8 +745,7 @@ pub fn install_host(
     install_native(vm, "__ks_realm_global_set", realm_global_set_native);
     install_native(vm, "__ks_realm_global_has", realm_global_has_native);
     install_native(vm, "__ks_set_realm_globalThis", set_realm_global_native);
-    install_native(vm, "__ks_function_realm", function_realm_native);
-    install_native(vm, "__ks_cross_construct", cross_construct_native);
+    install_html_dda(vm);
     vm.with_harness_globals(|vm| vm.eval_source(SETUP_SCRIPT, host))?;
     if is_async {
         vm.with_harness_globals(|vm| vm.eval_source(DONE_SCRIPT, host))?;
@@ -794,6 +758,6 @@ pub fn install_host(
         crate::agent::begin_main_test();
         crate::agent::install_agent(vm, host)?;
     }
-    reset_realms(vm, use_agent);
+    reset_realms(vm, host, use_agent);
     Ok(())
 }
