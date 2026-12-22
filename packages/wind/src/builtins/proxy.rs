@@ -24,8 +24,8 @@ use super::{
 };
 mod array_like;
 pub(crate) mod checks;
-use array_like::MAX_ITEMS;
-pub(crate) use array_like::copy_elements;
+use array_like::{MAX_ITEMS, copy_elements};
+pub(crate) use array_like::stored_length;
 const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
