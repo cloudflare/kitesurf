@@ -1977,14 +1977,37 @@ impl WaveDoc {
     /// Whether in-document text, or text the last layout generated, holds a codepoint in `ranges`.
     /// One probe asks this once per lazy face, so ASCII text must cost it next to nothing.
     pub fn text_uses_codepoints(&mut self, ranges: &[(u32, u32)]) -> bool {
-        let in_ranges = |ch: char| {
-            let cp = ch as u32;
+        self.text_uses_codepoint_groups(&[ranges.to_vec()])
+            .into_iter()
+            .next()
+            .unwrap_or(false)
+    }
+
+    /// Answer every `ranges` group in one pass over the page's text.
+    pub fn text_uses_codepoint_groups(&mut self, groups: &[Vec<(u32, u32)>]) -> Vec<bool> {
+        let mut found = vec![false; groups.len()];
+        if groups.is_empty() {
+            return found;
+        }
+        let in_ranges = |cp: u32, ranges: &[(u32, u32)]| {
             ranges.iter().any(|&(start, end)| cp >= start && cp <= end)
         };
-        if self.layout.boxes().synthetic_non_ascii().any(in_ranges) {
-            return true;
+        let synthetic: Vec<char> = self.layout.boxes().synthetic_non_ascii().collect();
+        let ascii_misses: Vec<bool> = groups
+            .iter()
+            .map(|ranges| ranges.iter().all(|&(start, _)| start > 0x7F))
+            .collect();
+        let mut pending = Vec::with_capacity(groups.len());
+        for (index, ranges) in groups.iter().enumerate() {
+            if synthetic.iter().any(|&ch| in_ranges(ch as u32, ranges)) {
+                found[index] = true;
+            } else {
+                pending.push(index);
+            }
         }
-        let ascii_misses = ranges.iter().all(|&(start, _)| start > 0x7F);
+        if pending.is_empty() {
+            return found;
+        }
         for (id, links) in self.dom.iter_nodes() {
             if links.kind != NodeKind::Text {
                 continue;
@@ -1992,14 +2015,35 @@ impl WaveDoc {
             let Some(text) = self.dom.text(id) else {
                 continue;
             };
-            if ascii_misses && text.is_ascii() {
+            let ascii = text.is_ascii();
+            let mut checking: Vec<usize> = pending
+                .iter()
+                .copied()
+                .filter(|&index| !(ascii_misses[index] && ascii))
+                .collect();
+            if checking.is_empty() {
                 continue;
             }
-            if text.chars().any(in_ranges) {
-                return true;
+            for ch in text.chars() {
+                let cp = ch as u32;
+                checking.retain(|&index| {
+                    if in_ranges(cp, &groups[index]) {
+                        found[index] = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if checking.is_empty() {
+                    break;
+                }
+            }
+            pending.retain(|&index| !found[index]);
+            if pending.is_empty() {
+                break;
             }
         }
-        false
+        found
     }
 
     /// Note that `node` changes, comes or goes. In an inline SVG this outdates the snapshot, which
