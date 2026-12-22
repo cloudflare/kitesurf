@@ -1316,6 +1316,7 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
         }
         doc.mark_node_dirty(content, true, true);
         doc.mark_style_change_at(content);
+        doc.sync_url_target_after_move(content);
     }
 }
 

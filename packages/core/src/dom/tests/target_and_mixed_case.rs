@@ -107,6 +107,27 @@ fn inserting_an_earlier_match_or_changing_an_id_moves_the_target() {
 }
 
 #[test]
+fn a_match_that_arrives_or_leaves_with_its_parent_moves_the_target() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="list"></div></body></html>"#,
+        "https://example.test/page#target",
+    );
+    let list = element(&dom, "#list");
+    let row = dom.create_element("div");
+    let link = dom.create_element("span");
+    assert!(dom.set_attribute(link, "id", "target"));
+    assert!(dom.append_child_node(row, link));
+    assert!(target_ids(&dom).is_empty());
+
+    assert!(dom.append_child_node(list, row));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(link).unwrap()]);
+
+    assert!(dom.remove_node(row));
+    assert!(target_ids(&dom).is_empty());
+    assert!(!matches(&dom, link, ":target"));
+}
+
+#[test]
 fn attribute_selectors_keep_svg_case_but_lower_html_case() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><html><body><div id="html" viewBox="1"></div><svg id="svg" viewBox="2"></svg></body></html>"#,
