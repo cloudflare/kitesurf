@@ -473,12 +473,12 @@ impl Builder<'_> {
             };
         }
         let (mut resets, increments, sets) = partition_counter_ops(style_counter_ops(doc, node));
-        let inline_resets_list_item = inline_counter_ops(doc, node)
-            .iter()
-            .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
-        let resets_list_item = resets
-            .iter()
-            .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
+        let is_list_item_reset =
+            |op: &CounterOp| matches!(op, CounterOp::Reset { name, .. } if name == "list-item");
+        let resets_list_item = resets.iter().any(is_list_item_reset);
+        // A computed reset to 0 can come from the UA sheet, so ask the attribute who wrote it.
+        let inline_resets_list_item =
+            resets_list_item && inline_counter_ops(doc, node).iter().any(is_list_item_reset);
         let author_list_item_reset = resets.iter().any(|op| {
             matches!(op, CounterOp::Reset { name, value, reversed }
                 if name == "list-item" && (*reversed || *value != 0))
