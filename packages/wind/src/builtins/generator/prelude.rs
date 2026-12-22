@@ -607,11 +607,9 @@ var __ks_async_func_proto;
     }
     st.state = "suspendedYield";
     if (slotGet(result, 4) === true) {
-      st.delegateYield = true;
       asyncComplete(st, req, {value: result.value, done: false});
       return;
     }
-    st.delegateYield = false;
     asyncResolve(result.value).then(function(v) {
       asyncComplete(st, req, {value: v, done: false});
     }, function(err) {
@@ -652,20 +650,11 @@ var __ks_async_func_proto;
       }
       if (st.state === "suspendedYield") {
         try {
-          var onReturn = function() {
-            try {
-              awaitReaction(req.value, function(v) {
-                asyncInjectReturn(st, req, v);
-              }, function(err) {
-                asyncResumeThrow(st, req, err);
-              });
-            } catch (e) { asyncResumeThrow(st, req, e); }
-          };
-          if (st.delegateYield) {
-            awaitReaction(undefined, onReturn, function(err) { asyncResumeThrow(st, req, err); });
-          } else {
-            onReturn();
-          }
+          awaitReaction(req.value, function(v) {
+            asyncInjectReturn(st, req, v);
+          }, function(err) {
+            asyncResumeThrow(st, req, err);
+          });
         } catch (e) { asyncResumeThrow(st, req, e); }
         return;
       }
@@ -825,7 +814,7 @@ var __ks_async_func_proto;
   function wrapAsyncGen(syncGen, proto) {
     var target = isObject(proto) ? proto : asyncGenProto;
     var ag = Object.create(target);
-    var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined, delegateYield: false};
+    var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined};
     slotSet(ag, 2, st);
     return ag;
   }
