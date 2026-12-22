@@ -219,13 +219,11 @@ pub fn as_int_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if u64::from(bits) > MAX_BIGINT_BITS {
         return Err(range_error("Maximum BigInt size exceeded"));
     }
-    let modulus = BigInt::from(1u8) << bits;
-    let remainder = nonnegative_mod(value, &modulus);
-    let threshold = BigInt::from(1u8) << (bits - 1);
-    Ok(if remainder >= threshold {
-        remainder - modulus
+    let wrapped = low_bits(value, bits);
+    Ok(if wrapped.bit(u64::from(bits - 1)) {
+        BigInt::from(wrapped) - (BigInt::ONE << bits)
     } else {
-        remainder
+        BigInt::from(wrapped)
     })
 }
 
@@ -240,16 +238,21 @@ pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     if u64::from(bits) > MAX_BIGINT_BITS {
         return Err(range_error("Maximum BigInt size exceeded"));
     }
-    let modulus = BigInt::from(1u8) << bits;
-    Ok(nonnegative_mod(value, &modulus))
+    Ok(BigInt::from(low_bits(value, bits)))
 }
 
-fn nonnegative_mod(value: &BigInt, modulus: &BigInt) -> BigInt {
-    let mut remainder = value % modulus;
-    if remainder.sign() == Sign::Minus {
-        remainder += modulus;
+/// The value modulo `2 ** bits`, without a division.
+fn low_bits(value: &BigInt, bits: u32) -> BigUint {
+    let words = bits.div_ceil(32) as usize;
+    let mut digits: Vec<u32> = value.magnitude().iter_u32_digits().take(words).collect();
+    if digits.len() == words && bits % 32 != 0 {
+        digits[words - 1] &= (1 << (bits % 32)) - 1;
     }
-    remainder
+    let low = BigUint::new(digits);
+    if value.sign() != Sign::Minus || low == BigUint::ZERO {
+        return low;
+    }
+    (BigUint::ONE << bits) - low
 }
 
 /// Parses a `StringToBigInt` literal, returning `None` on syntax errors.
