@@ -62,6 +62,7 @@ import {
   DocumentTypeNode,
   GenericNode,
   applyNodeInfo,
+  installEventTargetReceiverFallback,
 } from "./node-base.js";
 import {
   BRANDED_NODE,
@@ -547,6 +548,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setDocumentImpl(document);
 
   const { window, Window } = installWindow(document);
+  Object.setPrototypeOf(Window.prototype, KsEventTarget.prototype);
   installNamedPropertiesObject();
   const startupScan: KsStartupScan = dom.startupScan();
   installInitialNamedGlobals(startupScan.namedIds);
@@ -566,6 +568,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
+  installEventTargetReceiverFallback();
   finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
   // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
