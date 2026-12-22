@@ -102,15 +102,6 @@ impl<'a> Compiler<'a> {
         Ok(base)
     }
 
-    fn prepare_window_base(&mut self, dst: u8, after: u16, span: Span) -> Result<u8, JsError> {
-        let temp_start = self.ctx().locals_next + self.ctx().temp_live;
-        if u16::from(dst) + 1 == temp_start {
-            self.alloc_temps(after, span)?;
-            return Ok(dst);
-        }
-        self.alloc_temps(1 + after, span)
-    }
-
     fn prepare_call_base(&mut self, dst: u8, span: Span) -> Result<u8, JsError> {
         let temp_start = self.ctx().locals_next + self.ctx().temp_live;
         if u16::from(dst) + 1 == temp_start {
@@ -849,23 +840,6 @@ impl<'a> Compiler<'a> {
             }
         }
         self.finalize_function(params_range)
-    }
-
-    fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {
-        let StmtKind::Expr { expr } = arena.stmt(stmt).kind else {
-            return false;
-        };
-        let expr = crate::compiler::expr::unwrap_paren(arena, expr);
-        let ExprKind::Call {
-            callee,
-            optional: false,
-            ..
-        } = arena.expr(expr).kind
-        else {
-            return false;
-        };
-        let callee = crate::compiler::expr::unwrap_paren(arena, callee);
-        matches!(arena.expr(callee).kind, ExprKind::Super)
     }
 
     fn push_variable_object_scope(&mut self, reg: Option<u8>) {

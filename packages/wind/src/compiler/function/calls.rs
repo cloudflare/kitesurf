@@ -7,11 +7,53 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::error::Span;
+use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl<'a> Compiler<'a> {
+    pub(super) fn prepare_window_base(
+        &mut self,
+        dst: u8,
+        after: u16,
+        span: Span,
+    ) -> Result<u8, JsError> {
+        let temp_start = self.ctx().locals_next + self.ctx().temp_live;
+        if u16::from(dst) + 1 == temp_start {
+            let base = u16::from(dst);
+            if base + 1 + after > crate::compiler::emit::MAX_LOCAL_REG {
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "register pressure exceeds 255 registers",
+                ));
+            }
+            let f = self.ctx_mut();
+            f.temp_live += 1 + after;
+            f.max_regs = f.max_regs.max(base + 1 + after);
+            f.max_fast_regs = f.max_fast_regs.max(base + 1 + after);
+            let _ = span;
+            return Ok(dst);
+        }
+        self.alloc_temps(1 + after, span)
+    }
+
+    pub(super) fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {
+        let StmtKind::Expr { expr } = arena.stmt(stmt).kind else {
+            return false;
+        };
+        let expr = crate::compiler::expr::unwrap_paren(arena, expr);
+        let ExprKind::Call {
+            callee,
+            optional: false,
+            ..
+        } = arena.expr(expr).kind
+        else {
+            return false;
+        };
+        let callee = crate::compiler::expr::unwrap_paren(arena, callee);
+        matches!(arena.expr(callee).kind, ExprKind::Super)
+    }
+
     pub(crate) fn emit_call_into(
         &mut self,
         dst: u8,

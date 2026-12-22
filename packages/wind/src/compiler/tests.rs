@@ -18,6 +18,7 @@ mod features;
 mod function_names;
 mod global_tdz;
 mod loop_lexical;
+mod new_class_expr;
 mod new_target;
 mod private_names;
 mod register_reuse;
