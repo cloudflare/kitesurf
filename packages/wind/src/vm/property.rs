@@ -257,10 +257,7 @@ pub fn set_property(
         return super::call_cold::set_private(vm, host, target, atom, value);
     }
     let Some(id) = target.as_object() else {
-        if strict {
-            return Err(type_error("cannot create property on primitive value"));
-        }
-        return Ok(false);
+        return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -665,10 +662,8 @@ fn set_index(
         return Err(nullish_error(target, &index.to_string(), true));
     }
     let Some(id) = target.as_object() else {
-        if strict {
-            return Err(type_error("cannot create property on primitive value"));
-        }
-        return Ok(false);
+        let atom = vm.atoms.intern(&index.to_string());
+        return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {

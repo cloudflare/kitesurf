@@ -173,3 +173,89 @@ fn invoke_proto_setter(
     }
     Ok(Inherited::Absent)
 }
+
+/// The prototype a string, number or other primitive reads its properties from.
+pub(super) fn primitive_proto(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<ObjectId>, JsError> {
+    if value.is_string() {
+        return Ok(vm.intrinsics.string_proto);
+    }
+    if value.is_number() {
+        return Ok(vm.intrinsics.number_proto);
+    }
+    if value.is_bool() {
+        return Ok(vm.intrinsics.boolean_proto);
+    }
+    if value.is_bigint() {
+        return Ok(vm.intrinsics.bigint_proto);
+    }
+    let symbol = vm.atoms.intern("Symbol");
+    let Some(binding) = vm.global_binding(symbol).filter(|_| value.is_symbol()) else {
+        return Ok(None);
+    };
+    let proto = super::property::get_property(vm, host, binding.value, vm.atom_prototype)?;
+    Ok(proto.as_object())
+}
+
+/// Assigns to a property of a string, number or other primitive. Only a setter or a Proxy on the
+/// prototype chain can take the value, because the primitive itself has nowhere to store it.
+pub(super) fn set_on_primitive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    strict: bool,
+) -> Result<bool, JsError> {
+    let own = target.as_string().is_some_and(|text| {
+        let length = vm.heap.strings.len(text);
+        atom == Atom::LENGTH
+            || super::property_cold::atom_index(vm, atom).is_some_and(|index| index < length)
+    });
+    let mut stored = false;
+    if !own && let Some(proto) = primitive_proto(vm, host, target)? {
+        let proto = Value::from_object(proto);
+        stored = crate::builtins::reflect::object_set(vm, host, proto, atom, value, target)?;
+    }
+    if !stored && strict {
+        return Err(super::property::type_error(
+            "cannot create property on primitive value",
+        ));
+    }
+    Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    #[test]
+    fn assigning_to_a_primitive_reaches_only_setters_and_proxies() {
+        let setter = "const log = [];
+            Object.defineProperty(Number.prototype, 'late', {
+                set(v) { 'use strict'; log.push(typeof this, v) }, configurable: true });";
+        let cases = [
+            ("(5).late = 3; log", "number,3"),
+            ("'abc'.length = 1; 'abc'.other = 1; 'done'", "done"),
+            ("(() => { 'use strict'; 'abc'.other = 1 })()", "TypeError"),
+            ("(() => { 'use strict'; 'abc'[0] = 'x' })()", "TypeError"),
+            ("(() => { 'use strict'; (5)[0] = 1 })()", "TypeError"),
+            ("null.x = 1", "TypeError"),
+            (
+                "Object.setPrototypeOf(Boolean.prototype, new Proxy({}, {
+                     set(target, key, value) { log.push(key, value); return true } }));
+                 true.seen = 4; log",
+                "seen,4",
+            ),
+        ];
+        for (body, expected) in cases {
+            let source = format!(
+                "{setter} let r; try {{ r = eval({body:?}) }} catch (e) {{ r = e.name }} String(r)"
+            );
+            assert_eq!(eval_fresh(&source).unwrap(), expected, "{body}");
+        }
+    }
+}

@@ -12,8 +12,8 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property::{
     MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
-    canonical_numeric_index, find_hidden, get_property, is_callable, is_integer_indexed,
-    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get_with_host,
+    canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
+    read_own_slot, shape_has_prop, type_error, typed_array_get_with_host,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(super) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -402,38 +402,13 @@ pub(super) fn get_primitive_property(
         {
             return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
-        if let Some(proto) = vm.intrinsics.string_proto {
-            return get_on_proto_chain(vm, host, proto, recv, atom);
-        }
-        return Ok(Value::UNDEFINED);
     }
-    if recv.is_number() || recv.is_bool() || recv.is_bigint() {
-        let proto = if recv.is_number() {
-            vm.intrinsics.number_proto
-        } else if recv.is_bool() {
-            vm.intrinsics.boolean_proto
-        } else {
-            vm.intrinsics.bigint_proto
-        };
-        return match proto {
-            Some(proto) => get_on_proto_chain(vm, host, proto, recv, atom),
-            None => Ok(Value::UNDEFINED),
-        };
+    match super::inherited_set::primitive_proto(vm, host, recv)? {
+        Some(proto) => get_on_proto_chain(vm, host, proto, recv, atom),
+        None => Ok(Value::UNDEFINED),
     }
-    if recv.is_symbol() {
-        let symbol_atom = vm.atoms.intern("Symbol");
-        let Some(binding) = vm.global_binding(symbol_atom) else {
-            return Ok(Value::UNDEFINED);
-        };
-        let proto_atom = vm.atoms.intern("prototype");
-        let proto = get_property(vm, host, binding.value, proto_atom)?;
-        if let Some(proto_id) = proto.as_object() {
-            return get_on_proto_chain(vm, host, proto_id, recv, atom);
-        }
-        return Ok(Value::UNDEFINED);
-    }
-    Ok(Value::UNDEFINED)
 }
+
 pub(super) fn get_on_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
