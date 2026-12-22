@@ -652,25 +652,7 @@ fn own_indices(
         if let Some(elements) = header.elements
             && let Some(kind) = vm.heap.elements.get(elements)
         {
-            match kind {
-                ElementsKind::PackedI32(data) => present.extend(0..data.len() as u32),
-                ElementsKind::PackedF64(data) => present.extend(0..data.len() as u32),
-                ElementsKind::PackedValues(data) => {
-                    for (index, value) in data.iter().enumerate() {
-                        if !value.is_empty() {
-                            present.push(index as u32);
-                        }
-                    }
-                }
-                ElementsKind::Sparse(map) => {
-                    present.extend(
-                        map.iter()
-                            .filter(|(_, value)| !value.is_empty())
-                            .map(|(index, _)| *index),
-                    );
-                }
-                ElementsKind::Empty => {}
-            }
+            extend_present_indices(kind, &mut present);
         }
         present.sort_unstable();
         present.dedup();
@@ -698,6 +680,28 @@ fn own_indices(
         None => (0, Vec::new()),
     }
 }
+fn extend_present_indices(kind: &ElementsKind, present: &mut Vec<u32>) {
+    match kind {
+        ElementsKind::PackedI32(data) => present.extend(0..data.len() as u32),
+        ElementsKind::PackedF64(data) => present.extend(0..data.len() as u32),
+        ElementsKind::PackedValues(data) => {
+            for (index, value) in data.iter().enumerate() {
+                if !value.is_empty() {
+                    present.push(index as u32);
+                }
+            }
+        }
+        ElementsKind::Sparse(map) => {
+            present.extend(
+                map.iter()
+                    .filter(|(_, value)| !value.is_empty())
+                    .map(|(index, _)| *index),
+            );
+        }
+        ElementsKind::Empty => {}
+    }
+}
+
 /// Element indices must arrive ascending and unique, so only the numeric atoms need sorting.
 /// An atom naming an element's index is dropped: the element already supplied that key.
 fn push_index_keys(

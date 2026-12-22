@@ -101,10 +101,11 @@ impl<'a> Compiler<'a> {
         arguments: Option<u8>,
         new_target: Option<u8>,
         variable_object: Option<u8>,
+        payload: u32,
         span: Span,
     ) {
         if let Some(reg) = arguments {
-            self.emit_ext(ExtOp::CreateArguments, u16::from(reg), 0, span);
+            self.emit_ext(ExtOp::CreateArguments, u16::from(reg), payload, span);
         }
         if let Some(reg) = new_target {
             self.emit_ext(ExtOp::GetNewTarget, u16::from(reg), 0, span);
@@ -151,10 +152,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn emit_params_prologue(
         &mut self,
         plans: &[ParamPlan],
+        emit_rest: bool,
         span: Span,
     ) -> Result<(), JsError> {
         self.ctx_mut().eval.in_params = true;
-        let result = self.emit_params_prologue_inner(plans, span);
+        let result = self.emit_params_prologue_inner(plans, emit_rest, span);
         self.ctx_mut().eval.in_params = false;
         result
     }
@@ -162,6 +164,7 @@ impl<'a> Compiler<'a> {
     fn emit_params_prologue_inner(
         &mut self,
         plans: &[ParamPlan],
+        emit_rest: bool,
         span: Span,
     ) -> Result<(), JsError> {
         let split = if Self::has_parameter_expressions(plans) {
@@ -179,7 +182,15 @@ impl<'a> Compiler<'a> {
                 ParamKind::Default(init) => {
                     self.emit_param_default(plan.pat, init, plan.slot, moved, span)?
                 }
-                ParamKind::Rest(_) => {
+                ParamKind::Rest(leading) => {
+                    if emit_rest {
+                        self.emit_ext(
+                            ExtOp::RestParams,
+                            u16::from(plan.slot),
+                            leading as u32,
+                            span,
+                        );
+                    }
                     let inner = match self.arena.pat(plan.pat).kind {
                         PatKind::Rest(inner) => inner,
                         _ => PatId::NONE,

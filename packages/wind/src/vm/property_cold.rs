@@ -765,7 +765,7 @@ pub fn own_enumerable_keys(
     for index in present {
         let enumerable = if header.kind == ObjectKind::Arguments {
             super::arguments::mapped_props(vm, id, index)
-                .map_or(true, |(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
+                .is_none_or(|(flags, _)| flags.contains(PropertyFlags::ENUMERABLE))
         } else {
             true
         };

@@ -24,6 +24,9 @@ mod direct_eval;
 #[path = "func_params.rs"]
 mod func_params;
 
+#[path = "arguments_map.rs"]
+mod arguments_map;
+
 struct ParamPlan {
     slot: u8,
     pat: PatId,
@@ -602,11 +605,6 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for plan in &plans {
-            if let ParamKind::Rest(leading) = plan.kind {
-                self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
-            }
-        }
         let new_target_reg = self.bind_new_target(stores_new_target, span)?;
         let variable_object_reg =
             self.bind_variable_object(func_has_direct_eval && !strict, span)?;
@@ -630,10 +628,30 @@ impl<'a> Compiler<'a> {
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
+            let emit_rest = arguments_reg.is_some();
+            if !emit_rest {
+                for plan in &plans {
+                    if let ParamKind::Rest(leading) = plan.kind {
+                        self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
+                    }
+                }
+            }
             self.ctx_mut().flags = flags;
-            self.emit_call_objects(arguments_reg, new_target_reg, variable_object_reg, span);
+            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
+            {
+                self.arguments_map_payload(fn_id, &plans, span)?
+            } else {
+                0
+            };
+            self.emit_call_objects(
+                arguments_reg,
+                new_target_reg,
+                variable_object_reg,
+                arguments_payload,
+                span,
+            );
             self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, span)?;
+            self.emit_params_prologue(&plans, emit_rest, span)?;
             let param_values = self.param_binding_regs();
             let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
             self.ctx_mut().func_scope = body_scope;
@@ -701,12 +719,24 @@ impl<'a> Compiler<'a> {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
-            self.emit_call_objects(arguments_reg, new_target_reg, variable_object_reg, span);
+            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
+            {
+                self.arguments_map_payload(fn_id, &plans, span)?
+            } else {
+                0
+            };
+            self.emit_call_objects(
+                arguments_reg,
+                new_target_reg,
+                variable_object_reg,
+                arguments_payload,
+                span,
+            );
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
             }
             self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, span)?;
+            self.emit_params_prologue(&plans, arguments_reg.is_some(), span)?;
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {
