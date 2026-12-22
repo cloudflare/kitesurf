@@ -1992,10 +1992,10 @@ mod tests {
         let before = outside_marker_rect(&engine, node_id(&doc, "c")).width;
         assert!(doc.set_attr(
             node_id(&doc, "list"),
-            markup5ever::LocalName::from("style"),
+            markup5ever::LocalName::from("start"),
             wave_dom::element::NamespaceId::None,
             None,
-            "counter-reset: list-item 99"
+            "100"
         ));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);

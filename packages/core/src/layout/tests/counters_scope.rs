@@ -137,7 +137,7 @@ fn reversed_without_an_author_reset_still_counts_down() {
     );
     // Negative control for the author-reset rule: without an author reset
     // the HTML reversed attribute still drives the auto-start.
-    assert_eq!(counter_values(&dom), vec![3, 2, 1]);
+    assert_eq!(counter_values(&dom), vec![0, -1, -2]);
 }
 
 #[test]

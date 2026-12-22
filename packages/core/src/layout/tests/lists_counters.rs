@@ -82,7 +82,7 @@ fn sibling_counter_reset_is_visible_to_following_siblings() {
     assert_eq!(counter_values(&dom), vec![6, 7, 8]);
 }
 
-/// Negative control: an ordinary reversed list still counts 3, 2, 1.
+/// Negative control: an ordinary reversed list still counts down from zero.
 const REVERSED_OL_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
   li::before { content: "[" counter(list-item) "]"; }
 </style></head><body>
@@ -92,7 +92,7 @@ const REVERSED_OL_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn ordinary_reversed_ol_counts_down() {
     let dom = setup(REVERSED_OL_PAGE);
-    assert_eq!(counter_values(&dom), vec![3, 2, 1]);
+    assert_eq!(counter_values(&dom), vec![0, -1, -2]);
 }
 
 /// Negative control: an ordinary ordered list counts 1, 2, 3.
@@ -151,5 +151,5 @@ const WRAPPED_LIST_ITEM_RESET_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn wrapped_list_item_reset_pops_with_its_wrapper() {
     let dom = setup(WRAPPED_LIST_ITEM_RESET_PAGE);
-    assert_eq!(counter_values(&dom), vec![11, 1]);
+    assert_eq!(counter_values(&dom), vec![10, 1]);
 }

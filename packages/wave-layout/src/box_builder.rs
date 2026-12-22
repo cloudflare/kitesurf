@@ -37,6 +37,7 @@ use style::values::specified::box_::DisplayInside;
 
 mod first_letter;
 mod inline_split;
+mod ordinals;
 mod ruby;
 
 const MAX_TABLE_SPAN: i64 = 1000;
@@ -84,6 +85,8 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         depth: 0,
         child_stack: Vec::new(),
         counters: CounterResolver::new(),
+        ordinals: ordinals::ListOrdinals::default(),
+        current_ordinal: 0,
         quote_depth: 0,
         prescan_budget: PRESCAN_BUDGET,
         first_letter: first_letter::FirstLetterState::new(doc),
@@ -136,6 +139,8 @@ struct Builder<'a> {
     depth: usize,
     child_stack: Vec<BoxId>,
     counters: CounterResolver,
+    ordinals: ordinals::ListOrdinals,
+    current_ordinal: i32,
     quote_depth: u32,
     prescan_budget: usize,
     first_letter: first_letter::FirstLetterState,
@@ -147,6 +152,7 @@ struct ElementCounterState {
     ops: Vec<CounterOp>,
     is_list_item: bool,
     is_contents: bool,
+    ordinal: Option<i32>,
 }
 
 impl Builder<'_> {
@@ -204,15 +210,38 @@ impl Builder<'_> {
         self.depth += 1;
         match node_kind {
             NodeKind::Element => {
-                let state = self.element_counter_ops(node);
+                let mut state = self.element_counter_ops(node);
+                if state.is_list_item {
+                    let step = list_item_step(&state.ops);
+                    let fixed = list_item_fixed(self.doc, node, &state.ops);
+                    state.ordinal =
+                        Some(self.ordinals.next_item(flat_parent(self.doc, node), step, fixed));
+                }
+                let is_list = self.doc.element(node).is_some_and(ordinals::is_list)
+                    && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
+                if is_list {
+                    let (before_first, reversed) =
+                        list_start(self.doc, node, &mut self.prescan_budget);
+                    self.ordinals.enter_list(node, before_first, reversed);
+                }
+                let increments_list_item = state.is_list_item
+                    && self
+                        .doc
+                        .element(node)
+                        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "li")
+                    && !state.ops.iter().any(|op| {
+                        matches!(op, CounterOp::Reset { name, .. } if name == "list-item")
+                    });
                 self.counters.enter_element(
                     node,
                     &state.ops,
-                    state.is_list_item,
+                    increments_list_item,
                     state.is_contents,
                 );
+                self.current_ordinal = state.ordinal.unwrap_or(0);
                 self.build_element(node, kind, inlinize);
                 self.counters.exit_element(node);
+                self.ordinals.exit(node);
             }
             NodeKind::Text => self.build_text(node, style, kind),
             NodeKind::Document | NodeKind::ShadowRoot => self.build_children(node, style, kind),
@@ -364,6 +393,7 @@ impl Builder<'_> {
                 ops: Vec::new(),
                 is_list_item: false,
                 is_contents: false,
+                ordinal: None,
             };
         };
         let sid = self.element_style(node, el);
@@ -381,6 +411,7 @@ impl Builder<'_> {
                 ops: Vec::new(),
                 is_list_item: false,
                 is_contents: false,
+                ordinal: None,
             };
         }
         let raw = raw_element_counter_ops(doc, &self.counter_rules, node);
@@ -397,27 +428,12 @@ impl Builder<'_> {
         }) || inline_resets_list_item;
         let author_replaced = !resets.is_empty() && !resets_list_item;
         let name: &str = &el.local_name;
-        {
-            let rules = &self.counter_rules;
-            let budget = &mut self.prescan_budget;
+        let reversed_list = name == "ol" && doc.attr(node, &LocalName::from("reversed")).is_some();
+        if reversed_list {
             for op in &mut resets {
-                if let CounterOp::Reset {
-                    name: counter,
-                    value,
-                    reversed,
-                } = op
-                {
-                    if *reversed && *value == i32::MIN {
-                        let is_list = counter.as_str() == "list-item";
-                        *value = reversed_auto_start(
-                            doc,
-                            rules,
-                            node,
-                            counter.as_str(),
-                            is_list,
-                            false,
-                            budget,
-                        );
+                if let CounterOp::Reset { name, reversed, .. } = op {
+                    if name == "list-item" {
+                        *reversed = true;
                     }
                 }
             }
@@ -425,24 +441,15 @@ impl Builder<'_> {
         let mut ops = resets;
         let implicit_list = matches!(name, "ol" | "ul" | "menu" | "dir");
         if implicit_list && !author_list_item_reset && !author_replaced {
-            let rules = &self.counter_rules;
-            let budget = &mut self.prescan_budget;
-            ops.push(implicit_list_op(doc, rules, node, name, budget));
+            ops.push(implicit_list_op(doc, node, name));
         }
         ops.extend(increments);
-        if is_list_item && name == "li" {
-            if let Some(value) = list_item_value(doc, node) {
-                ops.push(CounterOp::Set {
-                    name: "list-item".to_string(),
-                    value,
-                });
-            }
-        }
         ops.extend(sets);
         ElementCounterState {
             ops,
             is_list_item,
             is_contents,
+            ordinal: None,
         }
     }
 
@@ -1272,25 +1279,14 @@ impl Builder<'_> {
             return;
         }
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
-        let mut ops = self.pseudo_counter_ops(node, pseudo);
-        self.resolve_reversed_starts(node, &mut ops);
-        if is_list_item
-            && !ops
-                .iter()
-                .any(|op| matches!(op, CounterOp::Increment { name, .. } if name == "list-item"))
-        {
-            let at = ops
-                .iter()
-                .position(|op| matches!(op, CounterOp::Set { .. }))
-                .unwrap_or(ops.len());
-            ops.insert(
-                at,
-                CounterOp::Increment {
-                    name: "list-item".to_string(),
-                    delta: 1,
-                },
-            );
-        }
+        let ops = self.pseudo_counter_ops(node, pseudo);
+        let ordinal = if is_list_item {
+            let step = list_item_step(&ops);
+            let fixed = list_item_set(&ops);
+            self.ordinals.next_item(Some(node), step, fixed)
+        } else {
+            0
+        };
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
         let Some(content) = self.eval_content(&style, &quotes) else {
@@ -1324,7 +1320,6 @@ impl Builder<'_> {
                 )
             };
             let symbol = symbol_list_style(&marker_style);
-            let ordinal = self.counters.value("list-item");
             let text = format_marker(&marker_style, ordinal, &mut self.counter_styles);
             if let Some(marker) = self.alloc_marker_box(
                 node,
@@ -1357,27 +1352,6 @@ impl Builder<'_> {
             return Vec::new();
         };
         counter_ops_from_computed(cv)
-    }
-
-    fn resolve_reversed_starts(&mut self, node: NodeId, ops: &mut [CounterOp]) {
-        let doc = self.doc;
-        let rules = &self.counter_rules;
-        let budget = &mut self.prescan_budget;
-        for op in ops {
-            let CounterOp::Reset {
-                name,
-                value,
-                reversed,
-            } = op
-            else {
-                continue;
-            };
-            if *reversed && *value == i32::MIN {
-                let is_list = name.as_str() == "list-item";
-                *value =
-                    reversed_auto_start(doc, rules, node, name.as_str(), is_list, false, budget);
-            }
-        }
     }
 
     fn pseudo_quotes(&self, node: NodeId, pseudo: PseudoElement) -> Quotes {
@@ -1477,7 +1451,7 @@ impl Builder<'_> {
                 symbol_list_style(&marker_style),
             ),
         };
-        let ordinal = self.counters.value("list-item");
+        let ordinal = self.current_ordinal;
         let styles = &mut self.counter_styles;
         let text = content.or_else(|| format_marker(&marker_style, ordinal, styles));
         if let Some(marker) = self.alloc_marker_box(
@@ -2241,57 +2215,64 @@ fn partition_counter_ops(ops: Vec<CounterOp>) -> (Vec<CounterOp>, Vec<CounterOp>
     (resets, increments, sets)
 }
 
-#[derive(Default)]
-struct ReversedScan {
-    sum: i64,
-    last_inc: i64,
-    frozen: bool,
-    any: bool,
-    set_value: Option<i64>,
+/// The author's step for an item. Its own reset adds to an increment and does nothing alone.
+fn list_item_step(ops: &[CounterOp]) -> Option<i32> {
+    let mut increment = None;
+    let mut reset = 0i32;
+    for op in ops {
+        match op {
+            CounterOp::Increment { name, delta } if name == "list-item" => {
+                increment = Some(increment.unwrap_or(0i32).saturating_add(*delta));
+            }
+            CounterOp::Reset { name, value, .. } if name == "list-item" => reset = *value,
+            _ => {}
+        }
+    }
+    increment.map(|delta| delta.saturating_add(reset))
 }
 
-impl ReversedScan {
-    fn increment(&mut self, by: i32) {
-        if self.frozen || by == 0 {
-            return;
-        }
-        self.sum += by as i64;
-        self.last_inc = by as i64;
-        self.any = true;
-    }
-
-    fn set(&mut self, value: i32, element_incremented: bool) {
-        if self.frozen {
-            return;
-        }
-        if !element_incremented && self.any {
-            self.sum += self.last_inc;
-        }
-        self.set_value = Some(value as i64);
-        self.frozen = true;
-    }
-
-    fn start_value(&self) -> i32 {
-        let raw = match self.set_value {
-            Some(x) => x - self.sum,
-            None if self.any => -self.last_inc - self.sum,
-            None => 0,
-        };
-        raw.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32
-    }
+fn list_item_set(ops: &[CounterOp]) -> Option<i32> {
+    ops.iter().rev().find_map(|op| match op {
+        CounterOp::Set { name, value } if name == "list-item" => Some(*value),
+        _ => None,
+    })
 }
 
-fn implicit_list_op(
-    doc: &Document,
-    rules: &[CounterRule],
-    node: NodeId,
-    tag: &str,
-    budget: &mut usize,
-) -> CounterOp {
+fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -> Option<i32> {
+    if let Some(value) = list_item_set(ops) {
+        return Some(value);
+    }
+    let is_li = |el: &ElementData| el.ns.is_html() && &*el.local_name == "li";
+    doc.element(node)
+        .filter(|el| is_li(el))
+        .and_then(|_| doc.attr(node, &LocalName::from("value")))
+        .and_then(ordinals::parse_integer)
+}
+
+fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
+    let is_ol = doc
+        .element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
+    let start = if is_ol {
+        doc.attr(node, &LocalName::from("start"))
+            .and_then(ordinals::parse_integer)
+    } else {
+        None
+    };
+    let reversed = is_ol && doc.attr(node, &LocalName::from("reversed")).is_some();
+    let before_first = match (reversed, start) {
+        (false, start) => start.unwrap_or(1).saturating_sub(1),
+        (true, Some(start)) => start.saturating_add(1),
+        (true, None) => ordinals::count_items(doc, node, budget).saturating_add(1),
+    };
+    (before_first, reversed)
+}
+
+fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> CounterOp {
     let (start, reversed) = if tag == "ol" {
         let start = doc
             .attr(node, &LocalName::from("start"))
-            .and_then(|raw| raw.trim().parse::<i32>().ok());
+            .and_then(ordinals::parse_integer);
         let reversed = doc.attr(node, &LocalName::from("reversed")).is_some();
         (start, reversed)
     } else {
@@ -2300,9 +2281,7 @@ fn implicit_list_op(
     let value = match (reversed, start) {
         (false, start) => start.unwrap_or(1).saturating_sub(1),
         (true, Some(start)) => start.saturating_add(1),
-        // The HTML list scope covers only this list, so its auto start must not
-        // read the following siblings of the list (a CSS reversed() scope does).
-        (true, None) => reversed_auto_start(doc, rules, node, "list-item", true, true, budget),
+        (true, None) => 1,
     };
     CounterOp::Reset {
         name: "list-item".to_string(),
@@ -2319,219 +2298,6 @@ fn element_display(doc: &Document, node: NodeId) -> Option<(bool, bool)> {
             display.is_list_item(),
         )
     })
-}
-
-fn resets_counter_name(
-    doc: &Document,
-    rules: &[CounterRule],
-    node: NodeId,
-    name: &str,
-    is_list_item_counter: bool,
-) -> bool {
-    let Some((is_none, _)) = element_display(doc, node) else {
-        return false;
-    };
-    if is_none {
-        return false;
-    }
-    let ops = raw_element_counter_ops(doc, rules, node);
-    if ops
-        .iter()
-        .any(|op| matches!(op, CounterOp::Reset { name: n, .. } if n == name))
-    {
-        return true;
-    }
-    if ops.iter().any(|op| matches!(op, CounterOp::Reset { .. })) {
-        return false;
-    }
-    if !is_list_item_counter {
-        return false;
-    }
-    doc.element(node)
-        .is_some_and(|el| matches!(&*el.local_name, "ol" | "ul" | "menu" | "dir"))
-}
-
-fn scan_pseudo_decls(
-    doc: &Document,
-    node: NodeId,
-    pseudo: PseudoElement,
-    name: &str,
-    scan: &mut ReversedScan,
-) {
-    let Some(el) = doc.element(node) else {
-        return;
-    };
-    let data = el.stylo_data.borrow();
-    let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-        return;
-    };
-    let ops = counter_ops_from_computed(cv);
-    for op in &ops {
-        match op {
-            CounterOp::Increment { name: n, delta } if n == name => scan.increment(*delta),
-            CounterOp::Set { name: n, value } if n == name => scan.set(*value, true),
-            _ => {}
-        }
-    }
-}
-
-fn scan_element_decls(
-    doc: &Document,
-    rules: &[CounterRule],
-    node: NodeId,
-    name: &str,
-    is_list_item_counter: bool,
-    scan: &mut ReversedScan,
-    implicit: bool,
-) {
-    let Some((is_none, is_list_item)) = element_display(doc, node) else {
-        return;
-    };
-    if is_none {
-        return;
-    }
-    let ops = raw_element_counter_ops(doc, rules, node);
-    let mut mentioned = false;
-    let mut incremented = false;
-    for op in &ops {
-        if let CounterOp::Increment { name: n, delta } = op {
-            if n == name {
-                scan.increment(*delta);
-                mentioned = true;
-                incremented |= *delta != 0;
-            }
-        }
-    }
-    if implicit && is_list_item_counter && !mentioned && is_list_item {
-        scan.increment(-1);
-        incremented = true;
-    }
-    let css_set = ops.iter().find_map(|op| match op {
-        CounterOp::Set { name: n, value } if n == name => Some(*value),
-        _ => None,
-    });
-    let li_value = if is_list_item_counter && is_list_item {
-        doc.element(node)
-            .is_some_and(|el| &*el.local_name == "li")
-            .then(|| list_item_value(doc, node))
-            .flatten()
-    } else {
-        None
-    };
-    if let Some(value) = css_set.or(li_value) {
-        scan.set(value, incremented);
-    }
-    scan_pseudo_decls(doc, node, PseudoElement::Before, name, scan);
-}
-
-fn scan_reversed(
-    doc: &Document,
-    rules: &[CounterRule],
-    node: NodeId,
-    name: &str,
-    is_list_item_counter: bool,
-    scan: &mut ReversedScan,
-    budget: &mut usize,
-) {
-    if scan.frozen {
-        return;
-    }
-    if *budget == 0 {
-        scan.frozen = true;
-        return;
-    }
-    *budget -= 1;
-    let Some((is_none, _)) = element_display(doc, node) else {
-        return;
-    };
-    if is_none {
-        return;
-    }
-    scan_element_decls(doc, rules, node, name, is_list_item_counter, scan, true);
-    let children = flat_children(doc, node);
-    scan_children(
-        doc,
-        rules,
-        &children,
-        name,
-        is_list_item_counter,
-        scan,
-        budget,
-    );
-    scan_pseudo_decls(doc, node, PseudoElement::After, name, scan);
-}
-
-fn scan_children(
-    doc: &Document,
-    rules: &[CounterRule],
-    children: &[NodeId],
-    name: &str,
-    is_list_item_counter: bool,
-    scan: &mut ReversedScan,
-    budget: &mut usize,
-) {
-    for &child in children {
-        if scan.frozen {
-            break;
-        }
-        if resets_counter_name(doc, rules, child, name, is_list_item_counter) {
-            continue;
-        }
-        scan_reversed(doc, rules, child, name, is_list_item_counter, scan, budget);
-    }
-}
-
-fn reversed_auto_start(
-    doc: &Document,
-    rules: &[CounterRule],
-    origin: NodeId,
-    name: &str,
-    is_list_item_counter: bool,
-    subtree_only: bool,
-    budget: &mut usize,
-) -> i32 {
-    let mut scan = ReversedScan::default();
-    scan_element_decls(
-        doc,
-        rules,
-        origin,
-        name,
-        is_list_item_counter,
-        &mut scan,
-        true,
-    );
-    let children = flat_children(doc, origin);
-    scan_children(
-        doc,
-        rules,
-        &children,
-        name,
-        is_list_item_counter,
-        &mut scan,
-        budget,
-    );
-    if !subtree_only {
-        if let Some(parent) = flat_parent(doc, origin) {
-            let siblings = flat_children(doc, parent);
-            if let Some(position) = siblings.iter().position(|&sibling| sibling == origin) {
-                scan_children(
-                    doc,
-                    rules,
-                    &siblings[position + 1..],
-                    name,
-                    is_list_item_counter,
-                    &mut scan,
-                    budget,
-                );
-            }
-        }
-    }
-    scan.start_value()
-}
-
-fn list_item_value(doc: &Document, node: NodeId) -> Option<i32> {
-    doc.attr(node, &LocalName::from("value"))
-        .and_then(|raw| raw.trim().parse::<i32>().ok())
 }
 
 fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Vec<CounterOp> {

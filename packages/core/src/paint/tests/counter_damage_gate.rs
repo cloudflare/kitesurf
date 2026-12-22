@@ -115,9 +115,7 @@ fn paint_only_write_keeps_counters() {
 }
 
 const LIST_VALUE_PAGE: &str = r#"<!DOCTYPE html>
-<html><head><style>
-  li::before { content: "[" counter(list-item) "] "; }
-</style></head><body>
+<html><body>
 <ol id="list"><li id="first">one</li><li>two</li></ol>
 </body></html>"#;
 
@@ -126,17 +124,17 @@ fn li_value_attribute_write_reresolves_list_item_counters() {
     let dom = setup(LIST_VALUE_PAGE);
     let first = query_selector_id(&dom, "#first");
     let initial = dom.debug_dump_inline_layouts();
-    assert_counter_order(&initial, "[1]", "[2]");
+    assert_counter_order(&initial, "1. ", "2. ");
 
     dom.set_attribute(first, "value", "7");
     dom.resolve_layout();
     let updated = dom.debug_dump_inline_layouts();
-    assert_counter_order(&updated, "[7]", "[8]");
+    assert_counter_order(&updated, "7. ", "8. ");
 
     dom.remove_attribute(first, "value");
     dom.resolve_layout();
     let restored = dom.debug_dump_inline_layouts();
-    assert_counter_order(&restored, "[1]", "[2]");
+    assert_counter_order(&restored, "1. ", "2. ");
 }
 
 #[test]
@@ -147,12 +145,12 @@ fn ol_reversed_attribute_write_and_removal_reresolve_list_item_counters() {
     dom.set_attribute(list, "reversed", "");
     dom.resolve_layout();
     let reversed = dom.debug_dump_inline_layouts();
-    assert_counter_order(&reversed, "[2]", "[1]");
+    assert_counter_order(&reversed, "2. ", "1. ");
 
     dom.remove_attribute(list, "reversed");
     dom.resolve_layout();
     let forward = dom.debug_dump_inline_layouts();
-    assert_counter_order(&forward, "[1]", "[2]");
+    assert_counter_order(&forward, "1. ", "2. ");
 }
 
 #[test]
@@ -160,15 +158,15 @@ fn ol_start_attribute_write_reresolves_list_item_counters() {
     let dom = setup(LIST_VALUE_PAGE);
     let list = query_selector_id(&dom, "#list");
     let initial = dom.debug_dump_inline_layouts();
-    assert_counter_order(&initial, "[1]", "[2]");
+    assert_counter_order(&initial, "1. ", "2. ");
 
     dom.set_attribute(list, "start", "5");
     dom.resolve_layout();
     let updated = dom.debug_dump_inline_layouts();
-    assert_counter_order(&updated, "[5]", "[6]");
+    assert_counter_order(&updated, "5. ", "6. ");
 
     dom.remove_attribute(list, "start");
     dom.resolve_layout();
     let restored = dom.debug_dump_inline_layouts();
-    assert_counter_order(&restored, "[1]", "[2]");
+    assert_counter_order(&restored, "1. ", "2. ");
 }

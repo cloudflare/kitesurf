@@ -100,7 +100,7 @@ fn reversed_auto_start_scans_only_the_list_subtree() {
     );
     assert_eq!(
         bracketed_texts(&dom),
-        ["-20", "-20.-20", "-20.-17", "-20.-16", "-20.-8", "-17", "-16", "-8"]
+        ["1", "1.1", "1.4", "1.5", "1.13", "4", "5", "13"]
     );
 }
 

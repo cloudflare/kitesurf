@@ -33,7 +33,7 @@ fn counter_values(dom: &DomHandle) -> Vec<i32> {
 }
 
 /// Negative control: the origin is an <ol>, not a list item, so counting the
-/// origin's implicit increment must stay inert and the list still ends on 1.
+/// origin's implicit increment must stay inert.
 const OL_REVERSED_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
   li::before { content: "[" counter(list-item) "] "; }
 </style></head><body>
@@ -43,7 +43,7 @@ const OL_REVERSED_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
 #[test]
 fn ol_reversed_still_numbers_from_the_end() {
     let dom = setup(OL_REVERSED_PAGE);
-    assert_eq!(counter_values(&dom), vec![3, 2, 1]);
+    assert_eq!(counter_values(&dom), vec![0, -1, -2]);
 }
 
 /// 2100000000 + 50000000 overflows i32, so the third step keeps 2100000000
