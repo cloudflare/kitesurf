@@ -44,15 +44,23 @@ pub fn asin(x: f64) -> f64 {
 }
 
 pub fn asinh(x: f64) -> f64 {
+    const LN2: f64 = 6.93147180559945286227e-01;
     if x.is_nan() || x == 0.0 || x.is_infinite() {
         return x;
     }
-    let magnitude = x.abs();
-    if magnitude > 67_108_864.0 {
-        let inv = x.recip();
-        return x.signum() * (magnitude.ln() + LN_2 + 0.25 * inv * inv);
+    let ax = x.abs();
+    if ax < 3.725_290_298_461_914e-9 {
+        return x;
     }
-    x.asinh()
+    let result = if ax > 268_435_456.0 {
+        log(ax) + LN2
+    } else if ax > 2.0 {
+        log(2.0 * ax + 1.0 / (sqrt(x * x + 1.0) + ax))
+    } else {
+        let t = x * x;
+        log1p(ax + t / (1.0 + sqrt(1.0 + t)))
+    };
+    if x < 0.0 { -result } else { result }
 }
 
 pub fn atan(x: f64) -> f64 {
@@ -63,11 +71,10 @@ pub fn atan(x: f64) -> f64 {
 }
 
 pub fn atanh(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
-        return x;
-    }
-    if !(-1.0..=1.0).contains(&x) {
-        return f64::NAN;
+    const V8_NAN: f64 = f64::from_bits(0x7ff4_0000_0000_0000);
+    const TINY: f64 = f64::from_bits(0x3e30_0000_0000_0000);
+    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
+        return V8_NAN;
     }
     if x == 1.0 {
         return f64::INFINITY;
@@ -75,11 +82,20 @@ pub fn atanh(x: f64) -> f64 {
     if x == -1.0 {
         return f64::NEG_INFINITY;
     }
-    if x.abs() < 0.5 {
-        0.5 * (x.ln_1p() - (-x).ln_1p())
-    } else {
-        0.5 * ((1.0 + x).ln() - (1.0 - x).ln())
+    if x == 0.0 {
+        return x;
     }
+    let ax = x.abs();
+    let result = if ax < 0.5 {
+        if ax < TINY {
+            return x;
+        }
+        let t = ax + ax;
+        0.5 * log1p(t + t * ax / (1.0 - ax))
+    } else {
+        0.5 * log1p((ax + ax) / (1.0 - ax))
+    };
+    if x < 0.0 { -result } else { result }
 }
 
 pub fn atan2(y: f64, x: f64) -> f64 {
@@ -763,6 +779,33 @@ mod tests {
         assert_eq!(atan2(1.0, 0.0), FRAC_PI_2);
         assert_eq!(atan2(-1.0, -0.0), -FRAC_PI_2);
         assert!(atan2(f64::NAN, 1.0).is_nan());
+    }
+
+    #[test]
+    fn atanh_and_asinh_match_fdlibm_last_bits() {
+        let rows = [
+            (atanh(0.00001), 0x3ee4f8b588e6698fu64),
+            (atanh(0.5), 0x3fe193ea7aad030bu64),
+            (atanh(-0.3), 0xbfd3cf2b50617c96u64),
+            (
+                atanh(0.9999999999999999),
+                0x4032b708872320e2u64,
+            ),
+            (atanh(1e-300), 0x01a56e1fc2f8f359u64),
+            (atanh(-0.25), 0xbfd058aefa811451u64),
+            (asinh(0.5), 0x3fdecc2caec5160au64),
+            (asinh(1.5), 0x3ff31dc0090b63d9u64),
+            (asinh(-3.0), 0xbffd185b507edc0eu64),
+            (asinh(10_000_000.0), 0x4030cfad9c367c43u64),
+            (asinh(1_000_000_000.0), 0x40356a9a0b23d187u64),
+            (asinh(1e-30), 0x39b4484bfeebc2a0u64),
+        ];
+        for (actual, expected) in rows {
+            assert_eq!(actual.to_bits(), expected);
+        }
+        assert_eq!(atanh(2.0).to_bits(), 0x7ff4000000000000);
+        assert_eq!(atanh(f64::NAN).to_bits(), 0x7ff4000000000000);
+        assert!(same_bits(asinh(f64::NAN), f64::NAN));
     }
 
     #[test]
