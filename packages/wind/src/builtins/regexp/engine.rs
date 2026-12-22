@@ -39,7 +39,7 @@ impl CompiledPattern {
     /// The own engine reads nothing but units, so a pattern that has one always asks for them.
     /// A global loop then shares one widened copy instead of making one for every match.
     fn needs_units(&self) -> bool {
-        self.own.is_some() || self.regress.needs_units()
+        self.own.is_some()
     }
 
     fn exec_view(&self, text: TextView<'_>, start: u32, steps: &mut Steps) -> Option<RegExpMatch> {

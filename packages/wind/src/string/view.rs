@@ -15,13 +15,6 @@ pub(crate) enum TextView<'a> {
 }
 
 impl TextView<'_> {
-    pub(crate) fn len(self) -> usize {
-        match self {
-            Self::Ascii(text) => text.len(),
-            Self::Wide(units) => units.len(),
-        }
-    }
-
     /// Where a global loop resumes after an empty match. Unicode patterns must not restart in the
     /// middle of a surrogate pair.
     pub(crate) fn after_empty(self, index: u32, unicode: bool) -> u32 {

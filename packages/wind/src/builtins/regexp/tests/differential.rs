@@ -7,6 +7,7 @@ use std::ops::Range;
 use crate::builtins::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch, Steps};
 use crate::heap::Heap;
 use crate::parser::RegExpFlags as Flags;
+use crate::string::TextView;
 
 const ATOMS: &[&str] = &[
     "a",
@@ -156,28 +157,18 @@ fn has(flags: Flags, bits: u16) -> bool {
     flags.0 & bits != 0
 }
 
-/// Matches the way it was done before subjects became views: Latin-1 text went through UTF-8, and
-/// its byte offsets were translated back afterwards.
-fn find(compiled: &CompiledRegExp, units: &[u16], start: usize) -> Option<regress::Match> {
-    // On UTF-8 text regress fails a repeated lone surrogate even where zero repetitions would
-    // match. Its UTF-16 matcher gets those patterns right, so it is the reference for them.
-    let as_text = units.iter().all(|&unit| unit <= 0xff) && !compiled.needs_units();
-    if !as_text && has(compiled.flags(), Flags::UNICODE | Flags::UNICODE_SETS) {
-        return compiled.regex.find_from_utf16(units, start).next();
+/// Matches with a program that knows nothing about its pattern. It tries every position and every
+/// alternative, and it always reads units, so it has none of the shortcuts.
+fn find(
+    plain: &regress::Regex,
+    flags: Flags,
+    units: &[u16],
+    start: usize,
+) -> Option<regress::Match> {
+    if has(flags, Flags::UNICODE | Flags::UNICODE_SETS) {
+        return plain.find_from_utf16(units, start).next();
     }
-    if !as_text {
-        return compiled.regex.find_from_ucs2(units, start).next();
-    }
-    let text = String::from_utf16_lossy(units);
-    let index = |byte: usize| text[..byte].chars().count();
-    let from = text.char_indices().nth(start);
-    let from = from.map_or(text.len(), |(byte, _)| byte);
-    let mut found = compiled.regex.find_from(&text, from).next()?;
-    let captures = found.captures.iter_mut().flatten();
-    for range in captures.chain([&mut found.range]) {
-        *range = index(range.start)..index(range.end);
-    }
-    Some(found)
+    plain.find_from_ucs2(units, start).next()
 }
 
 /// A unicode match that is asked to start inside a surrogate pair starts at the pair, as in V8.
@@ -190,9 +181,14 @@ fn whole_pair(units: &[u16], start: usize, flags: Flags) -> usize {
     start - usize::from(splits)
 }
 
-fn reference(compiled: &CompiledRegExp, units: &[u16], start: usize) -> Option<Spans> {
+fn reference(
+    compiled: &CompiledRegExp,
+    plain: &regress::Regex,
+    units: &[u16],
+    start: usize,
+) -> Option<Spans> {
     let start = whole_pair(units, start, compiled.flags());
-    let found = find(compiled, units, start)?;
+    let found = find(plain, compiled.flags(), units, start)?;
     if compiled.is_sticky() && found.range.start != start {
         return None;
     }
@@ -217,25 +213,19 @@ fn compare(heap: &mut Heap, pattern: &str, bits: u16, subjects: &[Vec<u16>]) -> 
     let Ok(compiled) = RegExpCache::new().compile(&units, Flags(bits)) else {
         return false;
     };
+    let plain = compiled.regex.clone().without_hints();
     for subject in subjects {
         let id = heap.strings.intern_utf16(subject);
         for start in 0..=subject.len() {
-            let expected = reference(&compiled, subject, start);
+            let expected = reference(&compiled, &plain, subject, start);
             let actual = compiled.exec_heap(heap, id, start as u32).map(spans);
             let context = format!("/{pattern}/ {bits:#x} on {subject:x?} from {start}");
             assert_eq!(actual, expected, "{context}");
-            // These subjects are too short to be worth the program for one position, so it is
-            // asked directly here.
-            let once = compiled.one_position.as_ref();
-            let Some(once) = once.and_then(|once| once.program()) else {
-                continue;
-            };
-            let wide = compiled.needs_units();
+            // An ASCII subject was read as bytes above. The same text in units has its own code.
             let mut steps = Steps::new(u64::MAX);
-            let actual = heap.strings.with_view(id, wide, |text| {
-                compiled.exec_with(Some(once), text, start, &mut steps)
-            });
-            assert_eq!(actual.map(spans), expected, "one position: {context}");
+            let units = TextView::Wide(subject);
+            let actual = compiled.exec_view(units, start as u32, &mut steps);
+            assert_eq!(actual.map(spans), expected, "units: {context}");
         }
         let past_end = compiled.exec_heap(heap, id, subject.len() as u32 + 1);
         assert!(past_end.is_none());
@@ -262,7 +252,7 @@ fn random_patterns_match_like_the_reference() {
 fn random_patterns_match_like_the_reference_at_one_position() {
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
     let mut heap = Heap::new();
-    let (mut anchored, mut sticky) = (0, 0);
+    let mut valid = 0;
     for round in 0..3000 {
         let mut pattern = String::new();
         dice.pattern(2, &mut pattern);
@@ -274,21 +264,177 @@ fn random_patterns_match_like_the_reference_at_one_position() {
             _ => bits |= Flags::STICKY,
         }
         let subjects: Vec<Vec<u16>> = (0..5).map(|_| dice.subject()).collect();
-        if !compare(&mut heap, &pattern, bits, &subjects) {
-            continue;
-        }
-        let units: Vec<u16> = pattern.encode_utf16().collect();
-        let compiled = RegExpCache::new().compile(&units, Flags(bits));
-        let used = compiled.expect("pattern").one_position.is_some();
-        let group = if has(Flags(bits), Flags::STICKY) {
-            &mut sticky
-        } else {
-            &mut anchored
-        };
-        *group += usize::from(used);
+        valid += usize::from(compare(&mut heap, &pattern, bits, &subjects));
     }
-    let enough = anchored > 500 && sticky > 500;
-    assert!(enough, "only {anchored} anchored and {sticky} sticky");
+    assert!(valid > 1000, "only {valid} patterns were valid");
+}
+
+/// Every one of these has a loop or an alternation whose way on depends on the next character,
+/// also where the end of the text, a line end or a lookaround decides it.
+const CHOICES: &[&str] = &[
+    "a*b",
+    "a*ab",
+    "a+a",
+    "[^b]*b",
+    ".*b",
+    ".*$",
+    ".*\\n",
+    "\\w+\\b",
+    "\\w+\\W",
+    "\\w*\\Bb",
+    "(a*)(a*)b",
+    "a{1,3}a",
+    "a{2}a*b",
+    "a{2,}?b",
+    ".*?b",
+    ".+?$",
+    "[ab]*?b$",
+    "a??b",
+    "a*?$",
+    "\\s*$",
+    "^\\s*|\\s*$",
+    "^\\s+|\\s+$",
+    "$\\s*b",
+    "a*^b",
+    "a*(?:^b|b)",
+    "(a)\\1*b",
+    "(a*)\\1b",
+    "a*\\1(b)",
+    "(?=a*b)a",
+    "(?!a*b)a",
+    "(?=(a*))b?",
+    "a*(?=b)",
+    "a*(?!b)",
+    "a*(?=$)",
+    "(?<=a*)b",
+    "(?<!b*)a",
+    "(?<=(a+))b",
+    "(?<=^a*)b",
+    "(?<=a|\\s)b*",
+    "(?<=(?=a)[ab])b",
+    "a*(?<=aa)b?",
+    "a*(?:b|$)",
+    "(?:a|b|ab)*c?",
+    "(?:ab|a)(?:c|b\\s)?",
+    "(?:a|)b",
+    "(?:|a)b",
+    "(?:a|b|)$",
+    "(a|b)*?b",
+    "((a)|b)+?$",
+    "(?:a?b?)*$",
+    "(?:ab)*a",
+    "(?:ab)*?a",
+    "(?:ab){2,3}",
+    "(?:ab){0}a",
+    "(?:a|\\s)+b",
+    "(\\s|a)+?b",
+    "(?:^|\\s+)b(?:\\s|$)",
+    "(^|[^a])b",
+    "(?:(a)|(b)|\\s)*",
+    "ab|a\\s|b",
+    "aa|ab|b\\s",
+    "(?:a+|b+)$",
+    "[^\\s]+\\s",
+    "[^]*a",
+    "[]*a",
+    "[^a]|$",
+    "\u{e9}+|a",
+    "\u{e9}*a",
+    "\u{3c0}*a",
+    "\u{3c0}+?b",
+    "\u{1f600}+a",
+    "\u{1f600}*?$",
+    "\\ud83d*a",
+    "[\\ud83d]?\\ude00",
+    "[^\u{3c0}]*b",
+    "[a\u{3c0}]+b",
+    "(?:\u{3c0}|a)*b",
+    "(?:\u{e9}|\u{3c0}|b)a",
+];
+
+#[test]
+fn choices_match_like_the_reference() {
+    let mut dice = Dice(0x6a09_e667_f3bc_c908);
+    let mut heap = Heap::new();
+    let tight: &[u16] = &[0x61, 0x61, 0x61, 0x62, 0x62, 0x20, 0x0a];
+    let mixed: &[u16] = &[0x61, 0x61, 0x62, 0x20, 0xe9, 0x3c0, 0x2028, 0xd83d, 0xde00];
+    for pattern in CHOICES {
+        for &bits in FLAGS {
+            let subjects: Vec<Vec<u16>> = (0..12)
+                .map(|round| {
+                    let alphabet = if round % 3 == 0 { mixed } else { tight };
+                    (0..=round).map(|_| dice.pick(alphabet)).collect()
+                })
+                .collect();
+            let valid = compare(&mut heap, pattern, bits, &subjects);
+            let unicode = has(Flags(bits), Flags::UNICODE | Flags::UNICODE_SETS);
+            assert!(valid || unicode, "/{pattern}/ {bits:#x}");
+        }
+    }
+}
+
+/// The patterns that Octane RegExp runs most, on the texts it runs them on.
+const OCTANE: &[&str] = &[
+    r"^ba",
+    r"(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?",
+    r"=",
+    r"^\s*(\S*(\s+\S+)*)\s*$",
+    r"\s+",
+    r"^\s*|\s*$",
+    r"\bQBZPbageby_cynprubyqre\b",
+    r"\?[\w\W]*(sevraqvq|punaaryvq|tebhcvq)=([^\&\?#]*)",
+    r"qqqq|qqq|qq|q|ZZZZ|ZZZ|ZZ|Z|llll|ll|l|uu|u|UU|U|zz|z|ff|f|gg|g|sss|ss|s|mmm|mm|m",
+    r"^[\s\xa0]+|[\s\xa0]+$",
+    r"(\d*)(\D*)",
+    r"(?:^|\s+)ba(?:\s+|$)",
+    r"(^|\s)lhv\-h(\s|$)",
+    r"(-[a-z])",
+    r#"(^|[^\\])\"\\\/Qngr\((-?[0-9]+)\)\\\/\""#,
+    r"%2S",
+    r"\s?;\s?",
+    r"JroXvg\/(\S+)",
+    r"ybnqrq|pbzcyrgr",
+    r"TNQP=([^;]*)",
+    r"(?:^|;)\s*sevraqfgre_ynat=([^;]*)",
+    r"([a-zA-Z]|\s)+",
+    r"(\s)+e",
+    r"[+, ]",
+    r"%\w?$",
+    r"(?:ZFVR.(\d+\.\d+))|(?:(?:Sversbk|TenaCnenqvfb|Vprjrnfry).(\d+\.\d+))|(?:Bcren.(\d+\.\d+))",
+    r"^(?:(?:[^:\/?#]+):)?(?:\/\/(?:[^\/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?",
+    r"-\D",
+    r"\W",
+    r"\s*([+>~\s])\s*([a-zA-Z#.*:\[])",
+    r"^(\w+|\*)$",
+    r"^[^<]*(<(.|\s)+>)[^>]*$|^#(\w+)$",
+    r"\b[a-z]",
+    r"uggcf?:\/\/([^\/]+\.)?snprobbx\.pbz\/",
+];
+
+#[test]
+fn octane_patterns_match_like_the_reference() {
+    let mut heap = Heap::new();
+    let subjects: Vec<Vec<u16>> = [
+        "",
+        "pyvpx",
+        "  ba 12 ",
+        "#Ybtva_rznvy",
+        "qqqq, ZZZ q, llll",
+        "528.9 lhv-h",
+        "uggc://jjj.snprobbx.pbz:80/ybtva.cuc?tebhcvq=7&n#o",
+        "vachggrkg QBZPbageby_cynprubyqre\n",
+        "TNQP=n; sevraqfgre_ynat=ra;x\u{e9}%2S",
+        "<n>\u{3c0} JroXvg/528.9 (\u{1f600}) ZFVR 6.0",
+        "\\\"\\/Qngr(-1234)\\/\"",
+    ]
+    .iter()
+    .map(|text| text.encode_utf16().collect())
+    .collect();
+    for pattern in OCTANE {
+        for &bits in FLAGS {
+            compare(&mut heap, pattern, bits, &subjects);
+        }
+    }
 }
 
 #[test]
@@ -363,10 +509,10 @@ fn long_subjects_match_like_the_reference() {
     }
 }
 
-/// regress alone gets these wrong, so there is nothing to compare with. The expected values are
-/// the ones V8 gives.
+/// A pattern can repeat a character that the text cannot hold, which then matches zero times. The
+/// expected values are the ones V8 gives.
 #[test]
-fn surrogates_match_on_text_that_regress_misreads() {
+fn surrogates_match_in_every_kind_of_text() {
     let mut heap = Heap::new();
     let mut spans_of = |pattern: &str, bits: u16, subject: &[u16], start: u32| {
         let units: Vec<u16> = pattern.encode_utf16().collect();
