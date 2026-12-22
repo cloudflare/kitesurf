@@ -17,6 +17,7 @@ use crate::error::Span;
 use crate::value::{ChunkId, Value};
 
 mod cache;
+mod constants;
 mod entry;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
@@ -741,6 +742,7 @@ pub struct ChunkArena {
     builtin_len: usize,
     /// Engine code compiled after page code: first index and end of each run of chunks.
     late_builtins: Vec<(usize, usize)>,
+    marked: constants::Marked,
 }
 
 impl ChunkArena {
@@ -750,6 +752,7 @@ impl ChunkArena {
             chunks: Vec::new(),
             builtin_len: 0,
             late_builtins: Vec::new(),
+            marked: constants::Marked::default(),
         }
     }
 
@@ -766,6 +769,7 @@ impl ChunkArena {
     /// Drops the chunks added since there were `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
         self.chunks.truncate(len);
+        self.limit_marked();
     }
 
     /// Marks every chunk compiled so far as engine code. Builtins written in JS
@@ -818,6 +822,7 @@ impl ChunkArena {
         slot.storage = storage;
         // The stub had fewer registers. Whatever a call wants to know is worked out again.
         slot.entry = Entry::default();
+        self.renew_constants(target);
         true
     }
 
@@ -854,18 +859,6 @@ impl ChunkArena {
 
     pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
         self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
-    }
-
-    pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {
-        for chunk in &self.chunks {
-            let values: &[Value] = match &chunk.storage {
-                ChunkStorage::Resident(body) => &body.consts,
-                ChunkStorage::Swapped(meta) => &meta.roots,
-            };
-            for &value in values {
-                visit(value);
-            }
-        }
     }
 
     pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {

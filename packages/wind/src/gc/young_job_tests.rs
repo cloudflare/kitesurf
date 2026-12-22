@@ -277,6 +277,38 @@ fn a_function_that_is_compiled_late_keeps_its_constants() {
     }
 }
 
+/// A script of some megabytes has more constants than anything else that a young collection
+/// starts from, so reading all of them each time would make up most of its cost.
+#[test]
+fn a_young_collection_reads_constants_only_once() {
+    let mut engine = engine();
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let new_constants = |engine: &Engine| {
+        let mut count = 0;
+        let chunks = &engine.realm().vm.chunks;
+        chunks.visit_new_constants(&mut |value| count += usize::from(value.is_gc_managed()));
+        count
+    };
+    let source = "const tag = (parts) => parts.raw;
+        const late = () => ['a first constant', 'a second one'].join(), text = () => tag`one`; 0";
+    run(&mut engine, source);
+    young_from_outside(&mut engine);
+    assert_eq!(new_constants(&engine), 0);
+    assert_eq!(run(&mut engine, "late()"), "a first constant,a second one");
+    assert_eq!(new_constants(&engine), 2);
+    young_from_outside(&mut engine);
+    assert_eq!(new_constants(&engine), 0);
+    // The first call stores the object that a template literal passes to its tag among the
+    // constants, next to the text that it is made of.
+    let same = "text() === text()";
+    assert_eq!(run(&mut engine, same), "true");
+    assert!(new_constants(&engine) > 1);
+    young_from_outside(&mut engine);
+    assert_eq!(new_constants(&engine), 0);
+    assert_eq!(run(&mut engine, same), "true");
+    assert_eq!(new_constants(&engine), 0);
+}
+
 /// Code that only chains jobs has no loop that would check for a due collection. The queue does
 /// that instead, and it has to choose the cheap kind, which leaves dead old objects alone.
 #[test]
