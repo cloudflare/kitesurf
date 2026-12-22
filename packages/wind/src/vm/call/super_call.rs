@@ -154,9 +154,6 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
     cold.new_target = start.new_target;
     vm.cold_frames.push(cold);
     pin_chunk(vm, chunk);
-    if derived {
-        vm.open_upvals_top = vm.open_upvals_top.max(base as u32 + 1);
-    }
     let strict = if strict { FRAME_IS_STRICT } else { 0 };
     vm.frames.push(CallFrame {
         chunk,
