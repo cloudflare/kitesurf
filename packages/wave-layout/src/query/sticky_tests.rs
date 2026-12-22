@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use crate::LayoutEngine;
+use crate::{lookup_steps, LayoutEngine};
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
 use wave_dom::Document;
@@ -76,12 +76,6 @@ impl Page {
     }
 }
 
-fn resolves_during(run: impl FnOnce()) -> usize {
-    let before = STICKY_RESOLVES.get();
-    run();
-    STICKY_RESOLVES.get() - before
-}
-
 fn nested(depth: usize) -> String {
     let open = (0..depth).map(|level| {
         let top = 10 + 30 * level;
@@ -98,11 +92,11 @@ fn nested_sticky_boxes_resolve_once_for_each_query() {
         page.scroll_page(100.0);
         let innermost = *page.pins().last().expect("nested pins");
         let (tree, scroll) = (page.engine.fragments(), page.engine.scroll());
-        let offset = resolves_during(|| {
+        let offset = lookup_steps::during(|| {
             let _ = compute_sticky_offset(tree, innermost, scroll);
         });
         assert_eq!(offset, depth, "one offset");
-        let matrix = resolves_during(|| {
+        let matrix = lookup_steps::during(|| {
             assert!(absolute_border_rect(tree, innermost, scroll).is_some());
         });
         assert_eq!(matrix, depth, "one matrix");

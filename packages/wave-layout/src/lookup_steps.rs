@@ -8,8 +8,8 @@ thread_local! {
     static STEPS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Called for every entry that a lookup in a page-sized table examines, so a test can bound the
-/// lookups of a layout by a count that is the same on every machine.
+/// Called for every step of a lookup or walk that a page can make long, so a test can bound the
+/// work of a layout or a query by a count that is the same on every machine.
 pub(crate) fn record() {
     STEPS.set(STEPS.get() + 1);
 }

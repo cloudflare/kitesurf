@@ -4,6 +4,7 @@
 
 //! Additional hit-test, caret, inline geometry, transform, scroll, and sticky queries.
 
+use smallvec::SmallVec;
 use wave_dom::NodeId;
 use wave_text::bidi_segment::{collapse_whitespace_into, grapheme_boundaries, WhiteSpaceMode};
 
@@ -22,6 +23,8 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     };
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         let Some(fragment) = tree.get(id) else {
             continue;
         };
@@ -38,19 +41,25 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     }
 }
 
-fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    let mut ids: Vec<FragmentId> = tree
-        .inline_fragments_for_node(node)
-        .filter(|&id| tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()))
-        .collect();
-    if ids.is_empty() {
-        walk_fragments(tree, &mut |id, fragment| {
-            if !tree.lines_for(fragment).is_empty() {
-                ids.push(id);
-            }
-        });
+/// The fragments whose lines hold `node`. Layout registers each text run and decoration there, so
+/// a node it does not know has no lines at all, and searching the tree for some finds nothing.
+pub fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> SmallVec<[FragmentId; 2]> {
+    let has_lines = |id: &FragmentId| tree.get(*id).is_some_and(|f| !tree.lines_for(f).is_empty());
+    let registered = tree.inline_fragments_for_node(node).filter(has_lines);
+    let mut found: SmallVec<[FragmentId; 2]> = registered.collect();
+    if found.is_empty() {
+        let own = tree.fragments_for_node(node).iter();
+        found.extend(own.copied().find_map(|id| line_holder_of_box(tree, id)));
     }
-    ids
+    found
+}
+
+/// The fragment whose lines place the inline-level box `id`. Layout does not register such a box
+/// with its lines, because its parent already leads to them.
+fn line_holder_of_box(tree: &FragmentTree, id: FragmentId) -> Option<FragmentId> {
+    let holder = tree.text_fragment(tree.get(id)?.parent?)?;
+    let has_lines = !tree.lines_for(tree.get(holder)?).is_empty();
+    has_lines.then_some(holder)
 }
 
 fn inline_hit_at(

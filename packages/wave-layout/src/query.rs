@@ -317,7 +317,7 @@ fn split_inline_rects(
     let mut rects = Vec::new();
     let mut end_of_blocks = None;
     let parts = tree.split_parts(node);
-    for &part in parts {
+    for &part in &parts {
         if tree.split_block_node(part).is_none() {
             let count = rects.len();
             push_lines(part, &mut rects);
@@ -632,10 +632,15 @@ fn push_line_rects(
 }
 
 fn sole_evicted_inline_rect(tree: &FragmentTree, scroll: &ScrollState) -> Option<PhysicalRect> {
+    if !tree.has_evicted() {
+        return None;
+    }
     let root = tree.root()?;
     let mut found = None;
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         let fragment = tree.get(id)?;
         if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
             if found.is_some() {
@@ -718,7 +723,7 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
         .first()
         .copied()
         .or_else(|| {
-            let mut parts = tree.split_parts(node).iter().copied();
+            let mut parts = tree.split_parts(node).into_iter();
             parts.find(|&part| tree.split_block_node(part).is_some())
         })
         .or_else(|| tree.inline_fragment_for_node(node))?;
@@ -789,6 +794,41 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
     })
 }
 
+/// Visit the fragments below `start` with the matrix that places each one, composed on the way
+/// down from `start_matrix`. `visit` returns whether to go on into the fragment's children.
+pub fn visit_placed_fragments(
+    tree: &FragmentTree,
+    start: FragmentId,
+    start_matrix: [f32; 6],
+    mut visit: impl FnMut(FragmentId, &crate::fragment::Fragment, [f32; 6]) -> bool,
+) {
+    let mut stack: Vec<(FragmentId, Mat)> = tree
+        .children(start)
+        .map(|child| (child, start_matrix))
+        .collect();
+    while let Some((id, outer)) = stack.pop() {
+        #[cfg(test)]
+        crate::lookup_steps::record();
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        let position = mat_translate(fragment.border_rect.x, fragment.border_rect.y);
+        let own = match tree.transform(id) {
+            Some(transform) => {
+                let origin = tree.transform_origin_pct(id);
+                let ox = fragment.border_rect.width * origin[0];
+                let oy = fragment.border_rect.height * origin[1];
+                mat_mul(position, transform_about(transform, ox, oy))
+            }
+            None => position,
+        };
+        let matrix = mat_mul(outer, own);
+        if visit(id, fragment, matrix) {
+            stack.extend(tree.children(id).map(|child| (child, matrix)));
+        }
+    }
+}
+
 fn transformed_scroll_extent(tree: &FragmentTree, container: FragmentId) -> (f32, f32) {
     if !tree.has_transforms() {
         return (0.0, 0.0);
@@ -796,45 +836,17 @@ fn transformed_scroll_extent(tree: &FragmentTree, container: FragmentId) -> (f32
     let mut max_x = 0.0f32;
     let mut max_y = 0.0f32;
     let mut has_transform = false;
-    let mut stack: Vec<(FragmentId, Mat)> = tree
-        .children(container)
-        .map(|child| (child, IDENTITY))
-        .collect();
-    while let Some((id, parent_m)) = stack.pop() {
-        let Some(fragment) = tree.get(id) else {
-            continue;
-        };
+    visit_placed_fragments(tree, container, IDENTITY, |id, fragment, matrix| {
         if fragment.is_fixed_position() {
-            continue;
+            return false;
         }
-        let local_m = mat_translate(fragment.border_rect.x, fragment.border_rect.y);
-        let m = match tree.transform(id) {
-            Some(transform) => {
-                has_transform = true;
-                let origin = tree.transform_origin_pct(id);
-                let ox = fragment.border_rect.width * origin[0];
-                let oy = fragment.border_rect.height * origin[1];
-                let own = mat_mul(local_m, transform_about(transform, ox, oy));
-                mat_mul(parent_m, own)
-            }
-            None => mat_mul(parent_m, local_m),
-        };
-        let local = rect(
-            0.0,
-            0.0,
-            fragment.border_rect.width,
-            fragment.border_rect.height,
-        );
-        let bbox = transform_local_rect(m, local);
+        has_transform |= tree.transform(id).is_some();
+        let size = fragment.border_rect;
+        let bbox = transform_local_rect(matrix, rect(0.0, 0.0, size.width, size.height));
         max_x = max_x.max(bbox.x + bbox.width);
         max_y = max_y.max(bbox.y + bbox.height);
-        if fragment.clips_overflow() {
-            continue;
-        }
-        for child in tree.children(id) {
-            stack.push((child, m));
-        }
-    }
+        !fragment.clips_overflow()
+    });
     if has_transform {
         (max_x, max_y)
     } else {
@@ -1437,18 +1449,13 @@ pub(crate) fn sticky_offset(
     Some(offset)
 }
 
-#[cfg(test)]
-thread_local! {
-    static STICKY_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn resolve_sticky_offset(
     tree: &FragmentTree,
     frag_id: FragmentId,
     context: StickyContext<'_>,
 ) -> Option<PhysicalPoint> {
     #[cfg(test)]
-    STICKY_RESOLVES.set(STICKY_RESOLVES.get() + 1);
+    crate::lookup_steps::record();
     let fragment = tree.get(frag_id)?;
     let FragmentPayload::Sticky(index) = fragment.payload() else {
         return None;
@@ -1525,6 +1532,10 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
 pub(crate) fn point(x: f32, y: f32) -> PhysicalPoint {
     PhysicalPoint { x, y }
 }
+#[cfg(test)]
+mod line_lookup_tests;
+#[cfg(test)]
+mod placed_fragment_tests;
 #[cfg(test)]
 mod sticky_tests;
 #[cfg(test)]

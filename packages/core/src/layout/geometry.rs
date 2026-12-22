@@ -395,59 +395,70 @@ fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
         .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }))
 }
 
-fn evicted_inline_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
-    let tree = doc.layout.fragments();
+/// The evicted text that `node` is in, or else the nearest element around it. An element can be in
+/// several, because blocks in an inline element split it.
+fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
     let mut current = Some(node);
     let mut seen = HashSet::new();
-    while let Some(id) = current {
-        if !seen.insert(id) {
-            return None;
+    while let Some(id) = current.filter(|&id| seen.insert(id)) {
+        let own = tree.fragments_for_node(id).iter().copied();
+        let evicted: Vec<FragmentId> = own
+            .chain(tree.inline_fragments_for_node(id))
+            .filter(|&id| is_evicted_fragment(tree, id))
+            .collect();
+        if !evicted.is_empty() {
+            return evicted;
         }
-        let direct = tree.fragments_for_node(id).first().copied();
-        if direct.is_some_and(|id| is_evicted_fragment(tree, id)) {
-            return direct;
-        }
-        let inline = tree.inline_fragment_for_node(id);
-        if inline.is_some_and(|id| is_evicted_fragment(tree, id)) {
-            return inline;
-        }
-        current = flat_tree_parent(&doc.dom, id);
+        current = flat_tree_parent(doc, id);
     }
-    None
+    Vec::new()
 }
 
-fn fragment_layout_extent(tree: &FragmentTree, fragment_id: FragmentId) -> Option<(f32, f32)> {
-    let height = tree.get(fragment_id)?.border_rect.height;
-    let mut y = 0.0f32;
-    let mut current = Some(fragment_id);
-    let mut seen = HashSet::new();
-    while let Some(id) = current {
-        if !seen.insert(id) {
-            return None;
-        }
-        let fragment = tree.get(id)?;
-        y += fragment.border_rect.y;
-        current = fragment.parent;
-    }
-    Some((y, y + height.max(1.0)))
+/// Whether `node` has a sized box of its own. What stands in for the lines of an inline element
+/// does not count, since only its text has all rects of a line and says which column it is in.
+fn has_sized_box(tree: &FragmentTree, node: NodeId) -> bool {
+    let Some(&id) = tree.fragments_for_node(node).first() else {
+        return false;
+    };
+    let is_sized = tree.get(id).is_some_and(|fragment| {
+        fragment.border_rect.width > 0.0 && fragment.border_rect.height > 0.0
+    });
+    is_sized && tree.stand_in_owner(id).is_none()
 }
 
+/// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
+/// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
 fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
-    let Some(fragment_id) = evicted_inline_fragment(doc, node) else {
-        return;
-    };
-    let Some((top, bottom)) = fragment_layout_extent(doc.layout.fragments(), fragment_id) else {
-        return;
-    };
-    let previous = doc.layout.inline_keep_extent();
-    doc.layout.set_inline_keep_extent(Some((top, bottom)));
-    {
-        let WaveDoc {
-            dom, layout, text, ..
-        } = doc;
-        layout.ensure_visible_inline_shaped(dom, text);
+    let nearest = node_fragment(doc, node);
+    let WaveDoc {
+        dom, layout, text, ..
+    } = doc;
+    if let Some(id) = nearest {
+        layout.ensure_columns_shaped(dom, text, id);
     }
-    doc.layout.set_inline_keep_extent(previous);
+    if has_sized_box(layout.fragments(), node) {
+        return;
+    }
+    for id in evicted_inline_fragments(dom, layout.fragments(), node) {
+        layout.ensure_inline_shaped(dom, text, id);
+    }
+}
+
+/// The rects that `getContentRects` returns. They are apart from it because a host test has no JS
+/// to build its value with.
+pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
+    ensure_node_inline_shaped(doc, node);
+    let tree = doc.layout.fragments();
+    if has_sized_box(tree, node) {
+        return vec![bounding_rect_for_node(doc, node)];
+    }
+    let lines = query::inline_line_rects(tree, node, doc.layout.scroll());
+    if lines.is_empty() {
+        return vec![bounding_rect_for_node(doc, node)];
+    }
+    let page = page_scroll(doc);
+    let lines = lines.into_iter();
+    lines.map(|rect| rect_from_viewport(rect, page)).collect()
 }
 
 pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
@@ -565,28 +576,6 @@ fn layout_origin_untransformed(tree: &FragmentTree, frag_id: FragmentId) -> Opti
     Some(PhysicalPoint { x, y })
 }
 
-fn fragments_with_lines(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    if let Some(id) = tree.inline_fragment_for_node(node) {
-        if tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()) {
-            return vec![id];
-        }
-    }
-    let mut ids = Vec::new();
-    let Some(root) = tree.root() else {
-        return ids;
-    };
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if let Some(fragment) = tree.get(id) {
-            if !tree.lines_for(fragment).is_empty() {
-                ids.push(id);
-            }
-        }
-        stack.extend(tree.children(id));
-    }
-    ids
-}
-
 fn inline_line_rect_local(
     tree: &FragmentTree,
     node: NodeId,
@@ -645,7 +634,7 @@ fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> 
     let tree = doc.layout.fragments();
     let scroll = doc.layout.scroll();
     let mut out = Vec::new();
-    for frag_id in fragments_with_lines(tree, node) {
+    for frag_id in query::fragments_with_lines_for(tree, node) {
         let Some(fragment) = tree.get(frag_id) else {
             continue;
         };
@@ -1446,30 +1435,7 @@ impl DomHandle {
             Err(_) => return Ok(JsValue::NULL),
         };
         let rects = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let Some(node) = internal_id else {
-                return Vec::new();
-            };
-            ensure_node_inline_shaped(&mut doc, node);
-            let tree = doc.layout.fragments();
-            let scroll = doc.layout.scroll();
-            let page = page_scroll(&doc);
-            let has_sized_fragment = tree.fragments_for_node(node).first().is_some_and(|&id| {
-                tree.get(id).is_some_and(|fragment| {
-                    fragment.border_rect.width > 0.0 && fragment.border_rect.height > 0.0
-                })
-            });
-            if has_sized_fragment {
-                return vec![bounding_rect_for_node(&doc, node)];
-            }
-            let lines: Vec<Rect> = query::inline_line_rects(tree, node, scroll)
-                .into_iter()
-                .map(|rect| rect_from_viewport(rect, page))
-                .collect();
-            if lines.is_empty() {
-                vec![bounding_rect_for_node(&doc, node)]
-            } else {
-                lines
-            }
+            internal_id.map_or_else(Vec::new, |node| content_rects(&mut doc, node))
         }))
         .unwrap_or_default();
         drop(doc);
@@ -1699,8 +1665,9 @@ impl DomHandle {
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
+        let mut doc = self.doc.try_borrow_mut().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            ensure_node_inline_shaped(&mut doc, internal_id);
             self.offset_metrics_inner(&doc, internal_id)
         }));
         result.unwrap_or(None)
