@@ -76,54 +76,66 @@ export type StyleDeclaration = CSSStyleDeclarationCls &
   Idl.CSSStyleProperties &
   Idl.CSSPageDescriptors;
 
-// The target holds page expandos. Reflection traps merge those keys with CSS
-// properties; preventExtensions refuses because its live indexed surface
-// cannot be represented on a non-extensible target.
+const ownsProp = (target: object, prop: PropertyKey): boolean =>
+  Object.prototype.hasOwnProperty.call(target, prop);
+
+const isMember = (target: object, prop: PropertyKey): boolean =>
+  typeof prop === "symbol" || prop in CSSStyleDeclarationCls.prototype || ownsProp(target, prop);
+
+// The target holds page expandos, and `css` answers for the CSS properties. The traps are shared:
+// as closures they would cost each object more than all that it has to remember.
+class DeclarationTraps implements ProxyHandler<StyleDeclaration> {
+  readonly #css: ProxyHandler<object>;
+  constructor(css: ProxyHandler<object>) {
+    this.#css = css;
+  }
+  get(target: StyleDeclaration, prop: string | symbol, receiver: unknown): unknown {
+    if (isMember(target, prop)) return Reflect.get(target, prop, receiver);
+    return this.#css.get?.(target, prop, receiver);
+  }
+  set(target: StyleDeclaration, prop: string | symbol, value: unknown, receiver: unknown): boolean {
+    if (isMember(target, prop)) return Reflect.set(target, prop, value, receiver);
+    return this.#css.set?.(target, prop, value, receiver) ?? false;
+  }
+  has(target: StyleDeclaration, prop: string | symbol): boolean {
+    return prop in target || (this.#css.has?.(target, prop) ?? false);
+  }
+  deleteProperty(target: StyleDeclaration, prop: string | symbol): boolean {
+    if (ownsProp(target, prop) || !this.#css.deleteProperty) {
+      return Reflect.deleteProperty(target, prop);
+    }
+    return this.#css.deleteProperty(target, prop);
+  }
+  ownKeys(target: StyleDeclaration): ArrayLike<string | symbol> {
+    const keys = Array.from(this.#css.ownKeys?.(target) ?? []);
+    const seen = new Set(keys);
+    for (const key of Reflect.ownKeys(target)) {
+      if (!seen.has(key)) keys.push(key);
+    }
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    target: StyleDeclaration,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (ownsProp(target, prop) || !this.#css.getOwnPropertyDescriptor) {
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    }
+    return this.#css.getOwnPropertyDescriptor(target, prop);
+  }
+  // Refused, because the live indexed surface cannot be represented on a non-extensible target.
+  // A script that freezes the object gets a TypeError.
+  preventExtensions(): boolean {
+    return false;
+  }
+}
+
 export function makeStyleDeclaration(
   backend: StyleDeclarationBackend,
   handler: ProxyHandler<object>,
 ): StyleDeclaration {
   const target: StyleDeclaration = Object.create(CSSStyleDeclarationCls.prototype);
-  const ownsProp = (t: object, prop: PropertyKey) => Object.prototype.hasOwnProperty.call(t, prop);
-  const isMember = (t: object, prop: PropertyKey) =>
-    typeof prop === "symbol" || prop in CSSStyleDeclarationCls.prototype || ownsProp(t, prop);
-  const proxy = new Proxy<StyleDeclaration>(target, {
-    ...handler,
-    get(t, prop, receiver) {
-      if (isMember(t, prop)) return Reflect.get(t, prop, receiver);
-      return handler.get ? handler.get(t, prop, receiver) : undefined;
-    },
-    set(t, prop, value, receiver) {
-      if (isMember(t, prop)) return Reflect.set(t, prop, value, receiver);
-      return handler.set ? handler.set(t, prop, value, receiver) : false;
-    },
-    has(t, prop) {
-      if (prop in t) return true;
-      return handler.has ? handler.has(t, prop) : false;
-    },
-    deleteProperty(t, prop) {
-      if (ownsProp(t, prop) || !handler.deleteProperty) return Reflect.deleteProperty(t, prop);
-      return handler.deleteProperty(t, prop);
-    },
-    ownKeys(t) {
-      const keys = handler.ownKeys ? Array.from(handler.ownKeys(t)) : [];
-      const seen = new Set(keys);
-      for (const key of Reflect.ownKeys(t)) {
-        if (!seen.has(key)) keys.push(key);
-      }
-      return keys;
-    },
-    getOwnPropertyDescriptor(t, prop) {
-      if (ownsProp(t, prop) || !handler.getOwnPropertyDescriptor) {
-        return Reflect.getOwnPropertyDescriptor(t, prop);
-      }
-      return handler.getOwnPropertyDescriptor(t, prop);
-    },
-    preventExtensions() {
-      return false;
-    },
-  });
+  const proxy = new Proxy(target, new DeclarationTraps(handler));
   backends.set(proxy, backend);
-  backends.set(target, backend);
   return proxy;
 }

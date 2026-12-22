@@ -57,7 +57,11 @@ import {
   cssString,
 } from "./util/strings.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
-import { hasChildListObserver, recordAttributeMutation } from "./mutations/observer.js";
+import {
+  hasChildListObserver,
+  queueEngineMicrotask,
+  recordAttributeMutation,
+} from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
@@ -1435,7 +1439,8 @@ interface ParsedRuleList extends Array<ParsedRuleChunk> {
   unbalanced: boolean;
 }
 
-// A rule's declaration object (makeRuleStyleDeclaration).
+// A rule's declaration object (ruleStyleOf). Its rule keeps it, and it finds the declarations
+// through the rule.
 type RuleStyleDecl = StyleDeclaration;
 
 interface FeatureValuesMap {
@@ -2456,216 +2461,181 @@ function pagePreludeOf(parsed: ParsedRuleChunk): string {
     .trim();
 }
 
-// Rule declarations use PageScript's wasm store when available, otherwise a
-// plain camel-case bag. Hooks connect writes to parentRule and cascade text.
-interface RuleStyleHooks {
-  onChange: RuleListener | null;
-  parentRule: CSSRuleInterface | null;
-  cascadeText(): string;
-}
-const ruleStyleHooks = new WeakMap<object, RuleStyleHooks>();
-
-function ruleStyleHooksOf(style: RuleStyleDecl): RuleStyleHooks {
-  const hooks = ruleStyleHooks.get(style);
-  if (!hooks) throw new TypeError("not a rule style declaration");
-  return hooks;
-}
-
-// Ties a rule's declaration to the rule: its parentRule, and the callback
-// a write through it runs.
-function attachRuleStyle(
-  style: RuleStyleDecl,
-  rule: CSSRuleInterface,
-  onChange: RuleListener | null,
-): void {
-  const hooks = ruleStyleHooksOf(style);
-  hooks.parentRule = rule;
-  hooks.onChange = onChange;
-}
-
-function ruleStyleCascadeText(style: RuleStyleDecl): string {
-  return ruleStyleHooksOf(style).cascadeText();
-}
-
 function ruleStyleStoreFactory() {
   return opts && typeof opts.createRuleStyleDeclaration === "function"
     ? opts.createRuleStyleDeclaration
     : null;
 }
 
-function makeRuleStyleDeclaration(
-  initialDeclText: string,
-  context: RuleStyleContext = "style",
-  baseUrl = opts?.pageUrl || "about:blank",
-): RuleStyleDecl {
-  const data: Record<string, string> = Object.create(null);
-  // wasm-bindgen's FinalizationRegistry owns the store. The handler keeps it
-  // alive while detached rules remain readable through `.style`; never free it
-  // eagerly in deleteRule. Creation waits for the first read or write.
-  let made: RuleStyleDeclarationStore | null = null;
-  const createStore = ruleStyleStoreFactory();
-  let pending = createStore !== null;
-  function storeFor(): RuleStyleDeclarationStore | null {
-    if (pending) {
-      pending = false;
-      if (createStore) {
-        try {
-          made = createStore(context, String(initialDeclText || ""), baseUrl);
-        } catch {}
-      }
-      if (!made && initialDeclText) parseCssTextInto(initialDeclText, data);
-    }
-    return made;
+// Stands in for the engine's parsed block where that is missing or cannot read the text. It splits
+// the declarations and checks no value.
+class PlainBlock implements RuleStyleDeclarationStore {
+  #data: Record<string, string> = Object.create(null);
+  constructor(text: string) {
+    this.setCssText(text);
   }
-  if (!pending && initialDeclText) parseCssTextInto(initialDeclText, data);
-  // Hooks live beside the data bag, not in it: bag keys serialize as CSS
-  // declarations and count toward length, item and iteration.
-  const hooks: RuleStyleHooks = {
-    onChange: null,
-    parentRule: null,
-    // Untouched rules keep their author text without allocating a declaration store.
-    cascadeText() {
-      if (pending) return String(initialDeclText || "");
-      return storeFor()?.cascadeText() ?? serializeStyleData(data);
-    },
-  };
-  function notify() {
-    if (hooks.onChange && hooks.parentRule) hooks.onChange(hooks.parentRule);
+  setCssText(text: string): void {
+    this.#data = Object.create(null);
+    parseCssTextInto(text, this.#data);
   }
-  const backend: StyleDeclarationBackend = {
-    cssText: () => storeFor()?.cssText() ?? serializeStyleData(data),
-    setCssText(text) {
-      const store = storeFor();
-      if (store) {
-        store.setCssText(String(text == null ? "" : text));
-        notify();
-        return;
-      }
-      for (const k of Object.keys(data)) delete data[k];
-      parseCssTextInto(String(text == null ? "" : text), data);
-      notify();
-    },
-    length: () => storeFor()?.length() ?? Object.keys(data).length,
-    item(idx) {
-      const store = storeFor();
-      if (store) return store.item(idx);
-      const k = Object.keys(data)[idx];
-      return k != null ? cssPropCamelToKebab(k) : "";
-    },
-    getPropertyValue(name) {
-      const store = storeFor();
-      if (store) return store.getPropertyValue(String(name));
-      const key = cssPropToCamel(String(name));
-      return data[key] != null ? String(data[key]) : "";
-    },
-    getPropertyPriority: (name) => storeFor()?.getPropertyPriority(String(name)) ?? "",
-    setProperty(name, value, priority = "") {
-      const store = storeFor();
-      if (store) {
-        if (store.setProperty(String(name), value == null ? "" : String(value), String(priority))) {
-          notify();
-        }
-        return;
-      }
-      const key = cssPropToCamel(String(name));
-      const v = value == null ? "" : String(value);
-      if (v === "") delete data[key];
-      else data[key] = v;
-      notify();
-    },
-    removeProperty(name) {
-      const store = storeFor();
-      if (store) {
-        const had = store.hasProperty(String(name));
-        const prev = store.removeProperty(String(name));
-        if (had) notify();
-        return prev;
-      }
-      const key = cssPropToCamel(String(name));
-      const prev = data[key] != null ? String(data[key]) : "";
-      delete data[key];
-      notify();
-      return prev;
-    },
-    parentRule: () => hooks.parentRule,
-    *names() {
-      const store = storeFor();
-      if (store) {
-        for (let i = 0; i < store.length(); i++) yield store.item(i);
-        return;
-      }
-      for (const k of Object.keys(data)) yield cssPropCamelToKebab(k);
-    },
-  };
-  // The CSS properties, camelCase or kebab-case.
-  const handler: ProxyHandler<object> = {
-    get(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return undefined;
-      const store = storeFor();
-      if (store) return store.getPropertyValue(cssPropCamelToKebab(key));
-      return data[key] !== undefined ? data[key] : "";
-    },
-    set(_t, prop, value) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return false;
-      const v = value == null ? "" : String(value);
-      const store = storeFor();
-      if (store) {
-        if (store.setProperty(cssPropCamelToKebab(key), v, "")) notify();
-        return true;
-      }
-      if (v === "") delete data[key];
-      else data[key] = v;
-      notify();
-      return true;
-    },
-    has(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return false;
-      const store = storeFor();
-      if (store) return store.hasProperty(cssPropCamelToKebab(key));
-      return key in data;
-    },
-    deleteProperty(_t, prop) {
-      const key = styleDeclKey(prop);
-      if (typeof key !== "string") return Reflect.deleteProperty(_t, prop);
-      const store = storeFor();
-      if (store) {
-        const name = cssPropCamelToKebab(key);
-        const had = store.hasProperty(name);
-        store.removeProperty(name);
-        if (had) notify();
-        return true;
-      }
-      const had = key in data;
-      delete data[key];
-      if (had) notify();
-      return true;
-    },
-    // The bag's keys stay the declaration's own keys.
-    ownKeys: () => (storeFor() ? [] : Object.keys(data)),
-    getOwnPropertyDescriptor(_t, prop) {
-      if (storeFor() || typeof prop !== "string" || !(prop in data)) return undefined;
-      return { value: data[prop], writable: true, enumerable: true, configurable: true };
-    },
-  };
-  const style = makeStyleDeclaration(backend, handler);
-  ruleStyleHooks.set(style, hooks);
-  return style;
+  cssText(): string {
+    return serializeStyleData(this.#data);
+  }
+  cascadeText(): string {
+    return this.cssText();
+  }
+  getPropertyValue(name: string): string {
+    return this.#data[cssPropToCamel(name)] ?? "";
+  }
+  getPropertyPriority(): string {
+    return "";
+  }
+  hasProperty(name: string): boolean {
+    return cssPropToCamel(name) in this.#data;
+  }
+  setProperty(name: string, value: string): boolean {
+    if (value === "") delete this.#data[cssPropToCamel(name)];
+    else this.#data[cssPropToCamel(name)] = value;
+    return true;
+  }
+  removeProperty(name: string): string {
+    const old = this.getPropertyValue(name);
+    delete this.#data[cssPropToCamel(name)];
+    return old;
+  }
+  length(): number {
+    return Object.keys(this.#data).length;
+  }
+  item(index: number): string {
+    const key = Object.keys(this.#data)[index];
+    return key === undefined ? "" : cssPropCamelToKebab(key);
+  }
+  free(): void {}
 }
 
-function makeStyleForRule(s: RuleState): RuleStyleDecl {
-  return makeRuleStyleDeclaration(s.declText || "", s.declContext, s.baseUrl);
+// Scripts that look at all rules read many properties of one and go on to the next. The blocks of
+// the last few stay parsed, and none outlives the task, as each would keep its whole sheet.
+const OPEN_BLOCKS_MAX = 32;
+const openBlocks = new Map<RuleState, RuleStyleDeclarationStore>();
+// The blocks that the page changed. They cannot come from the text again: a block writes its
+// declarations in another order than it lists them.
+const changedBlocks = new WeakMap<RuleState, RuleStyleDeclarationStore>();
+
+function closeBlocks(): void {
+  for (const block of openBlocks.values()) block.free();
+  openBlocks.clear();
 }
 
-// The declaration object, with its proxy, closures and parsed block, is many times the size of
-// the rule, so a rule has none until the page reads `rule.style`.
+function parsedBlock(s: RuleState): RuleStyleDeclarationStore | undefined {
+  return changedBlocks.get(s) ?? openBlocks.get(s);
+}
+
+function ruleBlock(rule: CSSRuleInterface): RuleStyleDeclarationStore {
+  const s = unbuiltRuleState(rule);
+  const parsed = parsedBlock(s);
+  if (parsed) return parsed;
+  if (openBlocks.size === 0) queueEngineMicrotask?.(closeBlocks);
+  for (const [oldest, block] of openBlocks) {
+    if (openBlocks.size < OPEN_BLOCKS_MAX) break;
+    openBlocks.delete(oldest);
+    block.free();
+  }
+  const block = openRuleStyleStore(s) ?? new PlainBlock(s.declText || "");
+  openBlocks.set(s, block);
+  return block;
+}
+
+function changeRuleBlock(
+  rule: CSSRuleInterface,
+  change: (block: RuleStyleDeclarationStore) => boolean,
+): void {
+  const s = unbuiltRuleState(rule);
+  const block = ruleBlock(rule);
+  if (!change(block)) return;
+  changedBlocks.set(s, block);
+  openBlocks.delete(s);
+  if (s.onMutate) s.onMutate(rule);
+}
+
+// What `rule.style` shows: its members and the CSS properties, camelCase or kebab-case. A page can
+// hold one for each of thousands of rules, so it only knows its rule and looks up the rest.
+class RuleStyleBackend implements StyleDeclarationBackend, ProxyHandler<object> {
+  readonly #rule: CSSRuleInterface;
+  constructor(rule: CSSRuleInterface) {
+    this.#rule = rule;
+  }
+  cssText(): string {
+    return ruleBlock(this.#rule).cssText();
+  }
+  setCssText(text: unknown): void {
+    changeRuleBlock(this.#rule, (block) => {
+      block.setCssText(String(text == null ? "" : text));
+      return true;
+    });
+  }
+  length(): number {
+    return ruleBlock(this.#rule).length();
+  }
+  item(index: number): string {
+    return ruleBlock(this.#rule).item(index);
+  }
+  getPropertyValue(name: unknown): string {
+    return ruleBlock(this.#rule).getPropertyValue(String(name));
+  }
+  getPropertyPriority(name: unknown): string {
+    return ruleBlock(this.#rule).getPropertyPriority(String(name));
+  }
+  setProperty(name: unknown, value: unknown, priority: unknown = ""): void {
+    const text = value == null ? "" : String(value);
+    changeRuleBlock(this.#rule, (block) => block.setProperty(String(name), text, String(priority)));
+  }
+  removeProperty(name: unknown): string {
+    let old = "";
+    changeRuleBlock(this.#rule, (block) => {
+      const had = block.hasProperty(String(name));
+      old = block.removeProperty(String(name));
+      return had;
+    });
+    return old;
+  }
+  parentRule(): CSSRuleInterface {
+    return this.#rule;
+  }
+  // The block is looked up for each name: the page runs between two of them, and may read so many
+  // other rules that this one is closed.
+  *names(): Iterator<string> {
+    for (let i = 0; i < this.length(); i++) yield this.item(i);
+  }
+
+  get(_target: object, prop: string | symbol): string | undefined {
+    const key = styleDeclKey(prop);
+    return typeof key === "string" ? this.getPropertyValue(cssPropCamelToKebab(key)) : undefined;
+  }
+  set(_target: object, prop: string | symbol, value: unknown): boolean {
+    const key = styleDeclKey(prop);
+    if (typeof key !== "string") return false;
+    this.setProperty(cssPropCamelToKebab(key), value);
+    return true;
+  }
+  has(_target: object, prop: string | symbol): boolean {
+    const key = styleDeclKey(prop);
+    return typeof key === "string" && ruleBlock(this.#rule).hasProperty(cssPropCamelToKebab(key));
+  }
+  deleteProperty(target: object, prop: string | symbol): boolean {
+    const key = styleDeclKey(prop);
+    if (typeof key !== "string") return Reflect.deleteProperty(target, prop);
+    this.removeProperty(cssPropCamelToKebab(key));
+    return true;
+  }
+}
+
+// The rule keeps the object, so expandos and maps keyed by it last as long as the rule. It is
+// small, and a rule has none until the page reads `rule.style`.
 function ruleStyleOf(rule: CSSRuleInterface): RuleStyleDecl {
   const s = rs(rule);
   if (!s.style) {
-    s.style = makeStyleForRule(s);
-    attachRuleStyle(s.style, rule, s.onMutate);
+    const backend = new RuleStyleBackend(rule);
+    s.style = makeStyleDeclaration(backend, backend);
   }
   return s.style;
 }
@@ -2680,22 +2650,24 @@ function openRuleStyleStore(s: RuleState): RuleStyleDeclarationStore | null {
   }
 }
 
-// Scripts that copy a page read the text of every rule once, so the parsed block goes right
-// away. A rule whose `style` the page has keeps its block there.
+// Scripts that copy a page read the text of every rule once, so a block that is parsed for it goes
+// right away.
 function declarationCssText(s: RuleState): string {
-  if (s.style) return s.style.cssText;
-  const store = openRuleStyleStore(s);
-  if (!store) return makeStyleForRule(s).cssText;
-  const text = store.cssText();
-  store.free();
+  const parsed = parsedBlock(s);
+  if (parsed) return parsed.cssText();
+  const block = openRuleStyleStore(s) ?? new PlainBlock(s.declText || "");
+  const text = block.cssText();
+  block.free();
   return text;
 }
 
-// Only `rule.style` can change declarations, so without one the author text is still current.
-// With no store to parse it, the text comes from the same fallback that `rule.style` uses.
+// The author text is current until the page changes a declaration. Without the engine's parser the
+// cascade gets the same reading of it that the page has.
 function declarationCascadeText(s: RuleState): string {
-  if (!s.style && ruleStyleStoreFactory()) return s.declText || "";
-  return ruleStyleCascadeText(s.style ?? makeStyleForRule(s));
+  const changed = changedBlocks.get(s);
+  if (changed) return changed.cascadeText();
+  const text = s.declText || "";
+  return ruleStyleStoreFactory() ? text : new PlainBlock(text).cascadeText();
 }
 
 function declarationRuleText(s: RuleState, declarations: string): string {

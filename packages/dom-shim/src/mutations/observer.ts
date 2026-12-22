@@ -19,7 +19,7 @@ const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
 
 // Observer delivery is the engine's microtask, not the page's: a queueMicrotask polyfill built on a
 // MutationObserver would otherwise wait on this delivery, which waits on the polyfill.
-const queueObserverMicrotask: ((task: () => void) => void) | null =
+export const queueEngineMicrotask: ((task: () => void) => void) | null =
   typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
@@ -214,8 +214,8 @@ function scheduleMoDelivery() {
       }
     }
   };
-  if (queueObserverMicrotask) {
-    queueObserverMicrotask(fire);
+  if (queueEngineMicrotask) {
+    queueEngineMicrotask(fire);
   } else {
     setTimeout(fire, 0);
   }

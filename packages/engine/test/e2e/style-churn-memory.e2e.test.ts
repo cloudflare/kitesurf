@@ -47,7 +47,10 @@ test("speedy insertRule churn keeps wasm memory flat", async ({ page, cdpSession
   expect(after - before).toBeLessThan(16);
 }, 120_000);
 
-test("reading the text of every rule keeps wasm memory flat", async ({ page, cdpSession: cdp }) => {
+test("reading the text or the style of every rule keeps wasm memory flat", async ({
+  page,
+  cdpSession: cdp,
+}) => {
   const copies = 20;
   // A page script reads the rules: evaluated code runs in an interpreter that keeps its own
   // objects in the memory this test measures.
@@ -61,6 +64,10 @@ test("reading the text of every rule keeps wasm memory flat", async ({ page, cdp
         return getComputedStyle(document.querySelector("p")).display + st.sheet.cssRules.length;
       };
       globalThis.readTexts = () => Array.from(st.sheet.cssRules, (rule) => rule.cssText).length;
+      globalThis.holdStyles = () => {
+        globalThis.held = Array.from(st.sheet.cssRules, (rule) => rule.style);
+        return held.filter((style) => style.color.startsWith("rgb(")).length;
+      };
     </script>`,
   );
   expect(await page.evaluate("fill()")).toBe(`flex${copies * BASE_RULES.length}`);
@@ -68,6 +75,11 @@ test("reading the text of every rule keeps wasm memory flat", async ({ page, cdp
   expect(await page.evaluate("readTexts()")).toBe(copies * BASE_RULES.length);
   const after = await heapMiB(cdp);
   expect(after - before).toBeLessThan(4);
+
+  // Theme extractors and inliners keep the style of every rule, which must not keep the parsed
+  // declarations too.
+  expect(await page.evaluate("holdStyles()")).toBe(copies * BASE_RULES.length);
+  expect((await heapMiB(cdp)) - after).toBeLessThan(4);
 }, 120_000);
 
 async function textContentChurn(browserFactory: BrowserFactory, observe: "style" | "elsewhere") {
