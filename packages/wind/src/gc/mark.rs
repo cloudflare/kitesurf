@@ -128,7 +128,7 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
 fn mark(heap: &mut Heap, work: &mut Work, value: Value) {
     if let Some(id) = value.as_object() {
         if let Some(header) = heap.settle_object(id) {
-            work.wake(value);
+            work.wake(Value::from_object(id));
             scan(heap, work, id, &header);
         }
     } else if let Some(id) = value.as_string() {

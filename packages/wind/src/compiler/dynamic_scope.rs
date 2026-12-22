@@ -336,22 +336,44 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        match self.resolve_name(atom)? {
-            Resolved::Dynamic { depth } => {
-                let mark = self.temp_mark();
-                let scope = self.alloc_temp(span)?;
-                self.emit_find_scope(atom, depth, scope, span)?;
-                let result = self.emit_scope_branch(
-                    scope,
-                    span,
-                    |this| this.emit_scope_set(value_reg, scope, atom, span),
-                    |this| this.store_static_name(atom, value_reg, span),
-                );
-                self.free_temps(mark);
-                result
-            }
-            _ => self.store_static_name(atom, value_reg, span),
-        }
+        let mark = self.temp_mark();
+        let scope = self.find_target_scope(atom, span)?;
+        let result = self.store_in_scope(atom, scope, value_reg, span);
+        self.free_temps(mark);
+        result
+    }
+
+    /// Loads the scope that holds `atom` now, because evaluating a value for it can delete or
+    /// add the name. `None` means that the compiler already knows the binding.
+    pub(crate) fn find_target_scope(
+        &mut self,
+        atom: Atom,
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        let Resolved::Dynamic { depth } = self.resolve_name(atom)? else {
+            return Ok(None);
+        };
+        let scope = self.alloc_temp(span)?;
+        self.emit_find_scope(atom, depth, scope, span)?;
+        Ok(Some(scope))
+    }
+
+    pub(crate) fn store_in_scope(
+        &mut self,
+        atom: Atom,
+        scope: Option<u8>,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let Some(scope) = scope else {
+            return self.store_static_name(atom, value_reg, span);
+        };
+        self.emit_scope_branch(
+            scope,
+            span,
+            |this| this.emit_scope_set(value_reg, scope, atom, span),
+            |this| this.store_static_name(atom, value_reg, span),
+        )
     }
 
     pub(crate) fn emit_variable_scope(

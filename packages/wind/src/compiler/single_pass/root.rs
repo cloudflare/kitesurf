@@ -20,7 +20,7 @@ use super::{R, SinglePass};
 #[derive(Default)]
 pub(super) struct Hoisted {
     vars: Vec<(u16, Span)>,
-    lexicals: Vec<(u16, Span)>,
+    lexicals: Vec<(u16, bool, Span)>,
     functions: Vec<(ChunkId, u16, Span)>,
 }
 
@@ -62,9 +62,9 @@ impl SinglePass<'_> {
         Ok(())
     }
 
-    pub(super) fn hoist_lexical(&mut self, atom: Atom, span: Span) -> R<()> {
+    pub(super) fn hoist_lexical(&mut self, atom: Atom, constant: bool, span: Span) -> R<()> {
         let idx = self.chunk_atom_idx(atom)?;
-        self.hoisted.lexicals.push((idx, span));
+        self.hoisted.lexicals.push((idx, constant, span));
         Ok(())
     }
 
@@ -87,8 +87,9 @@ impl SinglePass<'_> {
                 span,
             );
         }
-        for (idx, span) in hoisted.lexicals {
-            self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);
+        for (idx, constant, span) in hoisted.lexicals {
+            let constant = u16::from(constant);
+            self.emit_ext(ExtOp::DeclareGlobalLex, constant, u32::from(idx), span);
         }
         // The completion register is free until the first statement, so it holds each closure
         // on its way to the global and then gets its initial value.

@@ -507,8 +507,8 @@ fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool
         BinaryConstOp::Ge => compare_fast(Opcode::Le, right, left)?,
         BinaryConstOp::StrictNotEq => !strict_eq_fast(left, right)?,
         BinaryConstOp::Eq | BinaryConstOp::NotEq => {
-            let equal = if left.is_nullish() || right.is_nullish() {
-                left.is_nullish() && right.is_nullish()
+            let equal = if left.is_loosely_nullish() || right.is_loosely_nullish() {
+                left.is_loosely_nullish() && right.is_loosely_nullish()
             } else if left.is_number() && right.is_number() {
                 left.as_f64() == right.as_f64()
             } else {

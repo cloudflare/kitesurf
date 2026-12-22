@@ -161,8 +161,8 @@ pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> 
     if Value::both_i32(left, right) {
         return Some(left.to_bits() == right.to_bits());
     }
-    if left.is_nullish() || right.is_nullish() {
-        return Some(left.is_nullish() && right.is_nullish());
+    if left.is_loosely_nullish() || right.is_loosely_nullish() {
+        return Some(left.is_loosely_nullish() && right.is_loosely_nullish());
     }
     if left.is_object() && right.is_object() {
         return Some(ops::strict_eq_value(vm, left, right));

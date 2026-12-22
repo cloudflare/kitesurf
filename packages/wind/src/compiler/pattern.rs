@@ -95,6 +95,43 @@ impl<'a> Compiler<'a> {
             PatKind::Object { props } => self.bind_object_pattern(*props, value_reg, span),
         }
     }
+
+    /// Looks up where a `with` scope holds the name that `pat` binds. That comes before the value,
+    /// because a getter or an iterator can change it.
+    fn element_scope(&mut self, pat: PatId, span: Span) -> Result<Option<(Atom, u8)>, JsError> {
+        if pat.is_none() {
+            return Ok(None);
+        }
+        let name = match self.arena.pat(pat).kind {
+            PatKind::Default { pat, .. } => pat,
+            _ => pat,
+        };
+        if name.is_none() {
+            return Ok(None);
+        }
+        let PatKind::Ident(atom) = self.arena.pat(name).kind else {
+            return Ok(None);
+        };
+        let scope = self.find_target_scope(atom, span)?;
+        Ok(scope.map(|scope| (atom, scope)))
+    }
+
+    fn bind_element(
+        &mut self,
+        pat: PatId,
+        scope: Option<(Atom, u8)>,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let Some((atom, scope)) = scope else {
+            return self.bind_pattern_from_reg(pat, value_reg, span);
+        };
+        if let PatKind::Default { init, .. } = self.arena.pat(pat).kind {
+            self.emit_default_if_undefined(init, value_reg, Some(atom), span)?;
+        }
+        self.store_in_scope(atom, Some(scope), value_reg, span)
+    }
+
     fn bind_array_pattern(
         &mut self,
         elems: Range,
@@ -114,10 +151,11 @@ impl<'a> Compiler<'a> {
                 break;
             }
             let mark = self.temp_mark();
+            let scope = self.element_scope(item, span)?;
             let val = self.alloc_temp(span)?;
             self.emit_iter_step(&iter, val, span)?;
             if !item.is_none() {
-                self.bind_pattern_from_reg(item, val, span)?;
+                self.bind_element(item, scope, val, span)?;
             }
             self.free_temps(mark);
             self.restore_locals(saved_locals, saved_wide);
@@ -128,10 +166,11 @@ impl<'a> Compiler<'a> {
                 _ => PatId::NONE,
             };
             let mark = self.temp_mark();
+            let scope = self.element_scope(inner, span)?;
             let array = self.alloc_temp(span)?;
             self.emit_ext(ExtOp::NewArray, array as u16, 0, span);
             self.collect_iter_rest(array, &iter, span)?;
-            self.bind_pattern_from_reg(inner, array, span)?;
+            self.bind_element(inner, scope, array, span)?;
             self.free_temps(mark);
         }
         self.emit_iter_guard(&iter, handler, span)
@@ -355,9 +394,10 @@ impl<'a> Compiler<'a> {
                         let key = self.resolve_prop_key(key, span)?;
                         excluded.push(key);
                         let mark = self.temp_mark();
+                        let scope = self.element_scope(value, span)?;
                         let out = self.alloc_temp(span)?;
                         self.get_keyed_value(out, value_reg, key, span)?;
-                        self.bind_pattern_from_reg(value, out, span)?;
+                        self.bind_element(value, scope, out, span)?;
                         self.free_temps(mark);
                     }
                     PatProp::Shorthand { name, init } => {
@@ -365,12 +405,13 @@ impl<'a> Compiler<'a> {
                         let key = ExcludedKey::Atom(name);
                         excluded.push(key);
                         let mark = self.temp_mark();
+                        let scope = self.find_target_scope(name, span)?;
                         let out = self.alloc_temp(span)?;
                         self.get_keyed_value(out, value_reg, key, span)?;
                         if !init.is_none() {
                             self.emit_default_if_undefined(init, out, Some(name), span)?;
                         }
-                        self.store_name(name, out, span)?;
+                        self.store_in_scope(name, scope, out, span)?;
                         self.free_temps(mark);
                     }
                     PatProp::Rest(rest) => {

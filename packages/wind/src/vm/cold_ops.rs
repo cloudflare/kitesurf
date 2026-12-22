@@ -509,7 +509,7 @@ fn run_ext(
             let checked = global_declarations::check_script(vm, host, chunk, instr_pc as usize);
             let declared = checked.and_then(|()| {
                 if op == ExtOp::DeclareGlobalLex {
-                    direct_eval::declare_global_lexical(vm, atom);
+                    direct_eval::declare_global_lexical(vm, atom, args.arg0 == 1);
                     return Ok(());
                 }
                 direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
@@ -737,7 +737,15 @@ fn run_ext(
             } else {
                 iter::collect_window_values(vm, base, args.b0(), args.b1())
             };
-            match super::super_construct::super_construct(vm, host, frame.closure, &values) {
+            let new_target = read_reg(vm, base, args.b3());
+            let captured = super::super_construct::Captured::new(args.arg0 >> 8, new_target);
+            match super::super_construct::super_construct(
+                vm,
+                host,
+                frame.closure,
+                &values,
+                captured,
+            ) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

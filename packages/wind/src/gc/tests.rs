@@ -641,6 +641,28 @@ fn weak_map_self_references_and_shared_keys() {
     assert_eq!(map_entries(&heap, other), 0);
 }
 
+/// The key is an object like `document.all`, and is reached by its usual value after the map has
+/// been read. Both name the same object.
+#[test]
+fn an_undetectable_key_of_a_weak_map_keeps_its_value() {
+    let mut heap = Heap::new();
+    let (map, first, value) = {
+        let mut scope = RootScope::new(&mut heap);
+        let first = alloc_plain(&mut scope);
+        let key = alloc_plain(&mut scope);
+        let value = alloc_plain(&mut scope);
+        let entries = [
+            (Value::undetectable_object(key), Value::from_object(value)),
+            (Value::from_object(first), Value::from_object(key)),
+        ];
+        (alloc_map(&mut scope, &entries), first, value)
+    };
+    let roots = [Value::from_object(map), Value::from_object(first)];
+    collect(&mut heap, &roots, &mut NoopHostHooks);
+    assert_eq!(map_entries(&heap, map), 2);
+    assert!(heap.is_live(value));
+}
+
 #[test]
 fn weak_map_symbol_keys_mark_values() {
     let mut heap = Heap::new();

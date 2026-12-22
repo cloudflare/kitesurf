@@ -28,7 +28,12 @@ pub const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 pub const DEAD_POISON_BITS: u64 = 0xFFFE_DEAD_BEEF_CAFE;
 
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-const NULL_BITS: u64 = TAG_SPECIAL | 0x0001_0000_0000;
+/// Set in `undefined`, `null` and an undetectable object, and in no other value. So one mask
+/// finds what `== null` accepts, and one shift an object that converts to `true`.
+const NULLISH_BIT: u64 = 1 << 47;
+const UNDEFINED_BITS: u64 = TAG_SPECIAL | NULLISH_BIT;
+const NULL_BITS: u64 = UNDEFINED_BITS | 0x0001_0000_0000;
+const LOOSELY_NULLISH_MASK: u64 = !((TAG_OBJECT ^ TAG_SPECIAL) | 0x0001_FFFF_FFFF);
 const FALSE_BITS: u64 = TAG_SPECIAL | 0x0002_0000_0000;
 const TRUE_BITS: u64 = TAG_SPECIAL | 0x0002_0000_0001;
 const EMPTY_BITS: u64 = TAG_SPECIAL | 0x0003_0000_0000;
@@ -46,7 +51,7 @@ impl Default for Value {
 
 impl Value {
     /// JavaScript `undefined`.
-    pub const UNDEFINED: Self = Self(TAG_SPECIAL);
+    pub const UNDEFINED: Self = Self(UNDEFINED_BITS);
     /// JavaScript `null`.
     pub const NULL: Self = Self(NULL_BITS);
     /// JavaScript `false`.
@@ -178,7 +183,13 @@ impl Value {
     /// Returns `true` for `undefined` and `null`.
     #[inline(always)]
     pub const fn is_nullish(self) -> bool {
-        (self.0 & !0x0001_0000_0000) == TAG_SPECIAL
+        (self.0 & !0x0001_0000_0000) == UNDEFINED_BITS
+    }
+
+    /// Returns `true` for everything that `== null` accepts, at the cost of `is_nullish`.
+    #[inline(always)]
+    pub const fn is_loosely_nullish(self) -> bool {
+        (self.0 & LOOSELY_NULLISH_MASK) == UNDEFINED_BITS
     }
 
     /// Returns `true` for `true` and `false`.
@@ -200,7 +211,7 @@ impl Value {
     /// Returns `true` for `undefined`.
     #[inline(always)]
     pub const fn is_undefined(self) -> bool {
-        self.0 == TAG_SPECIAL
+        self.0 == UNDEFINED_BITS
     }
 
     /// Returns `true` for `null`.
@@ -231,6 +242,18 @@ impl Value {
     #[inline(always)]
     pub const fn is_object(self) -> bool {
         (self.0 >> 48) == 0xFFFD
+    }
+
+    /// Returns `true` for an object that converts to `true`, at the cost of `is_object`.
+    #[inline(always)]
+    pub const fn is_detectable_object(self) -> bool {
+        (self.0 >> 47) == (TAG_OBJECT >> 47)
+    }
+
+    /// Returns `true` for an object like `document.all`.
+    #[inline(always)]
+    pub const fn is_undetectable(self) -> bool {
+        (self.0 >> 47) == ((TAG_OBJECT | NULLISH_BIT) >> 47)
     }
 
     /// Returns `true` when the value is a string handle.
@@ -303,6 +326,13 @@ impl Value {
     #[inline(always)]
     pub const fn from_object(id: ObjectId) -> Self {
         Self(TAG_OBJECT | id.raw() as u64)
+    }
+
+    /// Packs an object that scripts take for `undefined`, except in strict comparisons. Only the
+    /// value says so, not the object, so an embedder has to use this for it every time.
+    #[inline(always)]
+    pub const fn undetectable_object(id: ObjectId) -> Self {
+        Self(TAG_OBJECT | NULLISH_BIT | id.raw() as u64)
     }
 
     /// Extracts an object handle when present.
@@ -561,13 +591,47 @@ mod tests {
 
     #[test]
     fn tag_bits_match_the_frozen_table() {
-        assert_eq!(Value::UNDEFINED.to_bits(), 0xFFF9_0000_0000_0000);
-        assert_eq!(Value::NULL.to_bits(), 0xFFF9_0001_0000_0000);
+        assert_eq!(Value::UNDEFINED.to_bits(), 0xFFF9_8000_0000_0000);
+        assert_eq!(Value::NULL.to_bits(), 0xFFF9_8001_0000_0000);
         assert_eq!(Value::FALSE.to_bits(), 0xFFF9_0002_0000_0000);
         assert_eq!(Value::TRUE.to_bits(), 0xFFF9_0002_0000_0001);
         assert_eq!(Value::EMPTY.to_bits(), 0xFFF9_0003_0000_0000);
         assert_eq!(Value::DEAD_POISON.to_bits(), 0xFFFE_DEAD_BEEF_CAFE);
         assert_eq!(Value::ZERO.to_bits(), 0xFFFF_0000_0000_0000);
+    }
+
+    #[test]
+    fn only_an_undetectable_object_is_both_an_object_and_loosely_nullish() {
+        let id = ObjectId::from_raw(u32::MAX).expect("id");
+        let object = Value::from_object(id);
+        let hidden = Value::undetectable_object(id);
+        assert_eq!(hidden.as_object(), Some(id));
+        assert_ne!(hidden, object);
+        assert!(hidden.is_object() && hidden.is_undetectable() && hidden.is_gc_managed());
+        assert!(!hidden.is_detectable_object() && !hidden.is_nullish() && !hidden.is_number());
+        assert!(object.is_detectable_object() && !object.is_undetectable());
+        for value in [Value::UNDEFINED, Value::NULL, hidden] {
+            assert!(value.is_loosely_nullish(), "{value:?}");
+        }
+        for value in [
+            object,
+            Value::from_object(ObjectId::from_raw(1).expect("id")),
+            Value::FALSE,
+            Value::TRUE,
+            Value::EMPTY,
+            Value::DEAD_POISON,
+            Value::ZERO,
+            Value::from_i32(-1),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::NAN),
+            Value::from_f64(-0.0),
+            Value::from_string(StringId(u32::MAX)),
+            Value::from_symbol(SymbolId(u32::MAX)),
+            Value::from_bigint(BigIntId::from_raw(1).expect("id")),
+        ] {
+            assert!(!value.is_loosely_nullish(), "{value:?}");
+            assert!(!value.is_undetectable(), "{value:?}");
+        }
     }
 
     #[test]

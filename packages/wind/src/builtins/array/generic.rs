@@ -766,6 +766,7 @@ pub(super) fn species_info(
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if crate::builtins::object::get_global(vm, "Array")
         .is_some_and(|array| array.to_bits() == ctor.to_bits())
+        || is_foreign_array_constructor(vm, host, ctor)
     {
         return Ok(Species::Array);
     }
@@ -799,6 +800,14 @@ pub(crate) fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
     inherited.is_some_and(|entry| {
         !entry.flags.is_accessor() && is_construct_call(vm, entry.value, super::array_ctor)
     })
+}
+
+fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Host && host.host_is_array_constructor(vm, header.host_handle())
 }
 
 /// Constructs the custom species object when [`Species::Constructor`] is used,

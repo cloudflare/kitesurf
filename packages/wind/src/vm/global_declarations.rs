@@ -192,6 +192,47 @@ mod tests {
     }
 
     #[test]
+    fn other_scripts_cannot_change_a_constant_or_use_it_too_early() {
+        let mut engine = crate::Engine::new().expect("engine");
+        for (source, expected) in [
+            (
+                "const c = 1; let l = 1; class K {} \
+                 const attempt = (f) => { try { return f() } catch (e) { return e.name } }; \
+                 const early = () => { late = 1; return late }; 0",
+                "0",
+            ),
+            (
+                "const set = (v) => { c = v }; [attempt(() => { c = 2 }), attempt(() => set(3)), \
+                 attempt(() => set(4)), c].join()",
+                "TypeError,TypeError,TypeError,1",
+            ),
+            (
+                "let caught; try { c = 5 } catch (e) { caught = e.name } [caught, c].join()",
+                "TypeError,1",
+            ),
+            (
+                "l = 2; K = 3; const up = () => ++l; up(); up(); [l, K].join()",
+                "4,3",
+            ),
+            (
+                "const first = attempt(early); let late = 2; [first, late, early()].join()",
+                "ReferenceError,2,1",
+            ),
+            ("Object.preventExtensions(globalThis); 0", "0"),
+            (
+                "const sealed = 7; [sealed, attempt(() => { sealed = 8 })].join()",
+                "7,TypeError",
+            ),
+        ] {
+            assert_eq!(
+                engine.eval_script(source).expect(source),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn inherited_setters_do_not_create_globals() {
         let source = "var log = []; \
             Object.defineProperty(Object.prototype, 'p', { set(v) { log.push(v); }, get() { return 7; }, configurable: true }); \

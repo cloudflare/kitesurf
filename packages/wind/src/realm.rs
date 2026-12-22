@@ -365,6 +365,26 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_cannot_block_refuses_to_wait() {
+        let mut realm = Realm::new().expect("realm");
+        let source = "(() => { const log = []; const cell = new Int32Array(new SharedArrayBuffer(4)); \
+            const attempt = (f) => { try { log.push(f()) } catch (e) { log.push(e.name) } }; \
+            attempt(() => Atomics.wait(cell, 0, 0, 0)); attempt(() => Atomics.wait(cell, 0, 1, 0)); \
+            attempt(() => Atomics.wait(cell, 9, 0, 0)); attempt(() => Atomics.notify(cell, 0)); \
+            attempt(() => Atomics.waitAsync(cell, 0, 1).value); return log.join() })()";
+        for (can_block, expected) in [
+            (true, "timed-out,not-equal,RangeError,0,not-equal"),
+            (false, "TypeError,TypeError,RangeError,0,not-equal"),
+        ] {
+            realm.vm.can_block = can_block;
+            let value = realm.eval_value(source, &mut crate::DefaultHost);
+            let text = value.expect("eval").as_string().expect("text");
+            let text = realm.vm.heap.strings.to_rust_string_lossy(text);
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
     fn snapshot_instances_are_independent() {
         let snapshot = RealmSnapshot::build().expect("snapshot");
         let mut first = snapshot.instantiate();

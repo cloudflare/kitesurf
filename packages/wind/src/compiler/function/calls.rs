@@ -7,6 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::scope::Resolved;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -312,21 +313,21 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
-        if self.args_have_spread(args) {
-            self.emit_super_spread_call(dst, args, span)?;
-        } else if !self.temps_fit(argc.max(1)) {
+        let (this, new_target) = self.emit_captured_constructor(span)?;
+        let payload = if self.args_have_spread(args) || !self.temps_fit(argc.max(1)) {
             let flat = self.alloc_temp(span)?;
             self.emit_argument_array(flat, arg_ids, span)?;
-            let payload = u32::from(flat) | (1u32 << 16);
-            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
+            u32::from(flat) | (1u32 << 16)
         } else {
             let base = self.alloc_temps(argc.max(1), span)?;
             for (index, &arg) in arg_ids.iter().enumerate() {
                 self.compile_expr_to(arg, base + index as u8)?;
             }
-            let payload = base as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
-        }
+            base as u32 | ((argc as u32) << 8)
+        };
+        let dest = u16::from(dst) | (u16::from(this) << 8);
+        let payload = payload | (u32::from(new_target) << 24);
+        self.emit_ext(ExtOp::SuperConstruct, dest, payload, span);
         if self.ctx().prove_this_initialized {
             let ctx = self.ctx_mut();
             ctx.this_initialized = true;
@@ -340,6 +341,22 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(mark);
         Ok(())
+    }
+
+    /// An arrow can call `super()` after its constructor has returned. So it brings what it
+    /// captured: the number of `this` plus one, and a register with `new.target`. Else zeros.
+    fn emit_captured_constructor(&mut self, span: Span) -> Result<(u8, u8), JsError> {
+        let Resolved::Upval { index: this, .. } = self.resolve_static(self.atom_this)? else {
+            return Ok((0, 0));
+        };
+        let target = self.resolve_static(self.atom_new_target)?;
+        let (Ok(this), Resolved::Upval { index: target, .. }) = (u8::try_from(this + 1), target)
+        else {
+            return Ok((0, 0));
+        };
+        let reg = self.alloc_temp(span)?;
+        self.emit_abx(Opcode::GetUpval, reg, target, span);
+        Ok((this, reg))
     }
 
     fn emit_super_method_call(

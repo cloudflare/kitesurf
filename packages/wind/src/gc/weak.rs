@@ -43,6 +43,9 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
         if heap.is_settled(key) {
             work.value(value);
         } else {
+            // An object like `document.all` has a second value. What reaches it later can have the
+            // usual one, so the entry has to wait for that.
+            let key = key.as_object().map_or(key, Value::from_object);
             work.waiting.entry(key).or_default().push(value);
         }
     }

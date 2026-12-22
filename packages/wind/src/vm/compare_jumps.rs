@@ -35,7 +35,7 @@ pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
 #[inline(always)]
 pub(super) fn is_prim(value: Value, prim: u16) -> bool {
     match prim {
-        PRIM_NULLISH => value.is_nullish(),
+        PRIM_NULLISH => value.is_loosely_nullish(),
         0 => value.is_undefined(),
         1 => value.is_null(),
         2 => value.to_bits() == Value::FALSE.to_bits(),

@@ -15,90 +15,113 @@ use super::cold_ops::error_outcome;
 use super::frame::{FRAME_HAS_COLD, FRAME_IS_CONSTRUCT};
 use super::{ExtOutcome, Vm, property, upvalue};
 
+/// What an arrow with `super()` captured from its constructor, which may have returned by now.
+/// Without it, everything is in the frame of the constructor.
+#[derive(Clone, Copy)]
+pub(crate) struct Captured {
+    this: usize,
+    new_target: Value,
+}
+
+impl Captured {
+    /// `this` is the number of the captured variable plus one, or zero outside arrows.
+    pub(super) fn new(this: u16, new_target: Value) -> Option<Self> {
+        let this = usize::from(this).checked_sub(1)?;
+        Some(Self { this, new_target })
+    }
+}
+
+/// Finds the running constructor that `closure` calls `super()` for.
+fn constructor_frame(vm: &Vm, closure: ObjectId) -> Option<usize> {
+    let running = vm.frames.len().checked_sub(1)?;
+    if vm.frames[running].has_flag(FRAME_IS_CONSTRUCT) {
+        return Some(running);
+    }
+    // An arrow or direct eval shares the home object of the constructor it belongs to.
+    let home = upvalue::closure_home(vm, closure);
+    (0..running).rev().find(|&index| {
+        let candidate = vm.frames[index];
+        candidate.has_flag(FRAME_IS_CONSTRUCT)
+            && upvalue::closure_home(vm, candidate.closure) == home
+    })
+}
+
+/// The constructor of the class that `closure` is in. A page can replace the property, so the
+/// function has to share the home object with `closure`.
+fn class_constructor(vm: &Vm, closure: ObjectId) -> Option<ObjectId> {
+    let home = upvalue::closure_home(vm, closure)?;
+    let (_, value, _) = property::own_private(vm, home, Atom::CONSTRUCTOR)?;
+    let constructor = value.as_object()?;
+    (upvalue::closure_home(vm, constructor) == Some(home)).then_some(constructor)
+}
+
+fn already_called() -> JsError {
+    JsError::new(
+        ErrorKind::ReferenceError,
+        "Super constructor may only be called once",
+    )
+}
+
 pub(crate) fn super_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    frame_closure: ObjectId,
+    closure: ObjectId,
     args: &[Value],
+    captured: Option<Captured>,
 ) -> Result<Value, JsError> {
-    let mut frame_index = vm.frames.len().saturating_sub(1);
-    let mut ctor_closure = frame_closure;
-    if let Some(frame) = vm.frames.get(frame_index).copied()
-        && !frame.has_flag(FRAME_IS_CONSTRUCT)
-    {
-        // An arrow or direct eval shares the home object of the constructor it belongs to.
-        let home = upvalue::closure_home(vm, frame_closure);
-        for index in (0..vm.frames.len()).rev() {
-            let candidate = vm.frames[index];
-            if candidate.has_flag(FRAME_IS_CONSTRUCT)
-                && upvalue::closure_home(vm, candidate.closure) == home
-            {
-                frame_index = index;
-                ctor_closure = candidate.closure;
-                break;
-            }
-        }
-    }
-    if !vm
-        .frames
-        .get(frame_index)
-        .is_some_and(|frame| frame.has_flag(FRAME_IS_CONSTRUCT))
-    {
-        return Err(JsError::new(
-            ErrorKind::ReferenceError,
-            "Super constructor may only be called once",
-        ));
-    }
-    let Some(parent_id) = vm.heap.header(ctor_closure).proto else {
+    let running = vm.frames.len().saturating_sub(1);
+    let frame_index = constructor_frame(vm, closure);
+    let constructor = match (frame_index, captured) {
+        (Some(index), _) => vm.frames[index].closure,
+        (None, Some(_)) => class_constructor(vm, closure).ok_or_else(already_called)?,
+        (None, None) => return Err(already_called()),
+    };
+    vm.root_temp(Value::from_object(constructor));
+    let Some(parent_id) = vm.heap.header(constructor).proto else {
         return fail("no super constructor");
     };
-    let ctor_frame = vm
-        .frames
-        .get(frame_index)
-        .copied()
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no constructor frame"))?;
-    let current_this = vm
-        .regs
-        .get(ctor_frame.reg_base as usize)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    let new_target = vm
-        .cold_frames
-        .get(ctor_frame.cold_idx as usize)
-        .filter(|_| ctor_frame.has_flag(FRAME_HAS_COLD))
-        .map(|cold| cold.new_target)
+    let frame = frame_index.map(|index| vm.frames[index]);
+    let kept = frame
+        .filter(|frame| frame.has_flag(FRAME_HAS_COLD))
+        .and_then(|frame| vm.cold_frames.get(frame.cold_idx as usize))
+        .map(|cold| cold.new_target);
+    let new_target = captured
+        .map(|captured| captured.new_target)
+        .or(kept)
         .filter(|value| !value.is_undefined())
-        .unwrap_or(Value::from_object(ctor_closure));
-    let already_initialized = current_this.is_object();
-    let parent = Value::from_object(parent_id);
-    let implicit = vm.heap.header(ctor_closure).aux_u32 == 1;
-    let forwarded: Vec<Value> = if implicit && args.is_empty() && ctor_frame.argc > 0 {
-        let start = ctor_frame.reg_base as usize + 1;
-        vm.regs
-            .get(start..start + usize::from(ctor_frame.argc))
-            .unwrap_or(&[])
-            .to_vec()
-    } else {
-        Vec::new()
+        .unwrap_or(Value::from_object(constructor));
+    let implicit = vm.heap.header(constructor).aux_u32 == 1;
+    let forwarded: Vec<Value> = match frame {
+        Some(frame) if implicit && args.is_empty() && frame.argc > 0 => {
+            let start = frame.reg_base as usize + 1;
+            let given = vm.regs.get(start..start + usize::from(frame.argc));
+            given.unwrap_or(&[]).to_vec()
+        }
+        _ => Vec::new(),
     };
     let args = if forwarded.is_empty() {
         args
     } else {
         &forwarded
     };
+    let parent = Value::from_object(parent_id);
     let value = rooted_construct(vm, host, parent, args, new_target, None)?;
-    if already_initialized {
-        return Err(JsError::new(
-            ErrorKind::ReferenceError,
-            "Super constructor may only be called once",
-        ));
+    // The parent has run even when this was the second call, and only then is it an error.
+    let this = match (captured, frame) {
+        (Some(captured), _) => upvalue::read_upval(vm, running, captured.this),
+        (None, frame) => frame.and_then(|frame| vm.regs.get(frame.reg_base as usize).copied()),
+    };
+    if this.is_some_and(|this| this.is_object()) {
+        return Err(already_called());
     }
-    if let Some(slot) = vm.regs.get_mut(ctor_frame.reg_base as usize) {
+    if let Some(captured) = captured {
+        upvalue::write_upval(vm, running, captured.this, value);
+    } else if let Some(slot) = frame.and_then(|f| vm.regs.get_mut(f.reg_base as usize)) {
         *slot = value;
     }
     // The constructor sets the fields itself after its own `super()`, but not after this one.
-    if frame_index + 1 != vm.frames.len()
-        && let Some(init) = field_init(vm, ctor_closure)
+    if frame_index != Some(running)
+        && let Some(init) = field_init(vm, constructor)
     {
         let root = vm.enter_roots();
         vm.root_temp(value);
@@ -133,4 +156,92 @@ fn field_init(vm: &Vm, constructor: ObjectId) -> Option<Value> {
     let home = upvalue::closure_home(vm, constructor)?;
     let name = crate::compiler::private_atom(Atom::FIELD_INIT);
     property::own_private(vm, home, name).map(|(_, value, _)| value)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler::lazy_store::LazyPolicy;
+    use crate::realm::RealmOptions;
+
+    fn check(cases: &[(&str, &str)]) {
+        let lazy = LazyPolicy {
+            min_bytes: 0,
+            force: true,
+        };
+        for (source, expected) in cases {
+            for lazy in [LazyPolicy::default(), lazy] {
+                let options = RealmOptions {
+                    lazy,
+                    ..RealmOptions::default()
+                };
+                let source = format!(
+                    "(() => {{ const attempt = (f) => {{ try {{ return f() }} \
+                        catch (e) {{ return e.name }} }}; {source} }})()"
+                );
+                let actual = crate::eval_fresh_with_options(&source, options);
+                let actual = actual.unwrap_or_else(|error| error.to_string());
+                assert_eq!(actual, *expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_arrow_calls_the_parent_again_before_it_fails() {
+        check(&[
+            (
+                "let calls = 0; class A { constructor() { calls++ } } \
+                 class B extends A { constructor() { super(); this.again = () => super() } } \
+                 const b = new B(); return [attempt(b.again), calls].join()",
+                "ReferenceError,2",
+            ),
+            (
+                "let calls = 0; class A { constructor() { calls++ } } \
+                 class B extends A { constructor() { const init = () => super(); init(); init() } } \
+                 return [attempt(() => new B()), calls].join()",
+                "ReferenceError,2",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_arrow_initializes_this_after_the_constructor_has_failed() {
+        check(&[
+            (
+                "let init, read; const made = { name: 'made' }; \
+                 class A { constructor() { return made } } \
+                 class B extends A { constructor() { init = () => super(); read = () => this } } \
+                 const seen = [attempt(() => new B()), attempt(read), init() === made, \
+                    attempt(init), read() === made]; return seen.join()",
+                "ReferenceError,ReferenceError,true,ReferenceError,true",
+            ),
+            (
+                "let init; class A { constructor(...a) { this.a = a.join('+'); this.t = new.target } } \
+                 class B extends A { field = 7; \
+                    constructor() { init = (...a) => (() => super(...a))() } } \
+                 class C extends B {} attempt(() => new C()); const c = init(1, 2); \
+                 return [c.a, c.field, c.t === C, c instanceof C].join()",
+                "1+2,7,true,true",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_arrow_belongs_to_one_call_of_its_constructor() {
+        check(&[
+            (
+                "const inits = []; class A { constructor(n) { this.n = n } } \
+                 class B extends A { constructor(n) { inits.push(() => super(n)); \
+                    if (n) attempt(() => new B(n - 1)); else inits[0]() } } \
+                 const b = new B(1); return [b.n, attempt(inits[0]), inits[1]().n].join()",
+                "1,ReferenceError,0",
+            ),
+            (
+                "let init, calls = 0; class A { constructor() { calls++ } } \
+                 class B extends A { constructor() { init = () => super() } } \
+                 attempt(() => new B()); B.prototype.constructor = A; \
+                 return [attempt(init), calls].join()",
+                "ReferenceError,0",
+            ),
+        ]);
+    }
 }
