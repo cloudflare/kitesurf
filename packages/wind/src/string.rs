@@ -248,7 +248,10 @@ impl StringArena {
         if bytes.len() == 1 && bytes[0] < 128 {
             return StringId(u32::from(bytes[0]) + 1);
         }
-        if let Ok(text) = core::str::from_utf8(bytes) {
+        // Bytes above 0x7F are characters of their own here, even where they look like UTF-8.
+        if bytes.is_ascii()
+            && let Ok(text) = core::str::from_utf8(bytes)
+        {
             return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
         }
         self.alloc(StringKind::Latin1(bytes.to_vec().into_boxed_slice()))
@@ -622,7 +625,7 @@ impl StringArena {
     }
 
     pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
-        let first = self.code_unit_at(id, index)?;
+        let first = self.code_unit_for_index(id, index)?;
         if (0xD800..=0xDBFF).contains(&first)
             && let Some(second) = self.code_unit_at(id, index + 1)
             && (0xDC00..=0xDFFF).contains(&second)

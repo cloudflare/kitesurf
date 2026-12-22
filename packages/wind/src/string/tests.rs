@@ -268,3 +268,26 @@ fn indexing_a_deep_rope_flattens_it_once() {
     ));
     assert_eq!(arena.code_unit_for_index(text, 502), None);
 }
+
+#[test]
+fn latin1_text_that_looks_like_utf8_keeps_its_units() {
+    let source = r#"
+        var s = '\u00c3\u00a9', sticky = /./g, out = [];
+        sticky.lastIndex = 1;
+        out.push(s.length, /\u00e9/.test(s), /\u00c3\u00a9/.test(s), s.replace(/./g, 'x'));
+        out.push(sticky.exec(s)[0] === '\u00a9', /./.test(s.slice(0, 1)), /./.test(s.slice(1)));
+        out.push(s.split('').length, JSON.stringify(s).length, s === '\u00e9');
+        out.join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "2,false,true,xx,true,true,true,2,4,false"
+    );
+}
+
+#[test]
+fn iterating_appended_text_flattens_it_once() {
+    let source = "var s = '', n = 0; for (let i = 0; i < 20000; i++) s += i % 7 ? 'a' : '\\u{1F600}'; \
+                  for (let c of s) n += c.length; [n, s.length, [...s].length].join()";
+    assert_eq!(crate::eval_fresh(source).unwrap(), "22858,22858,20000");
+}
