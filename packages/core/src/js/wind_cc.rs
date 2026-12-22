@@ -12,7 +12,7 @@ use wind::builtins::promise::Job;
 use wind::error::JsError;
 use wind::gc::GrayGraphSnapshot;
 use wind::heap::Heap;
-use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
+use wind::host::{HostHandle, HostHooks, MethodCall, PropDesc, RejectionOp};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
@@ -136,7 +136,7 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
             recv: Value,
             key: Atom,
             args: &[Value],
-        ) -> Option<Result<Value, JsError>>
+        ) -> Option<Result<MethodCall, JsError>>
     );
     forward_host!(
         host_call_builtin(

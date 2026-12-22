@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use wind::atom::Atom;
 use wind::builtins::promise::Job;
 use wind::error::{ErrorKind, JsError};
-use wind::host::{HostHandle, HostHooks, PropDesc, RejectionOp};
+use wind::host::{HostHandle, HostHooks, MethodCall, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
@@ -489,12 +489,13 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         }
         self.dirty_leases = false;
         let dirty = self.leases.take_dirty();
-        for (slot, key_id, val) in dirty {
-            let Some(value) = self.lease_val_to_wind(vm, val) else {
-                continue;
-            };
-            self.backend.set_prop(vm, slot, key_id, value)?;
-        }
+        // A write can run a setter of the page and collect the values that are still to write.
+        let objects: Vec<Value> = dirty
+            .iter()
+            .filter(|(_, _, val)| val.tag == LV_OBJ)
+            .map(|(_, _, val)| Value::from_bits(val.bits))
+            .collect();
+        vm.with_rooted(objects, |vm| self.write_dirty_props(vm, dirty))?;
         let mut dirty_slots = [0u32; 64];
         let count = self.index_leases.drain_dirty(&mut dirty_slots);
         for &slot in &dirty_slots[..count] {
@@ -502,6 +503,20 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
                 self.backend
                     .index_flush(vm, slot, lease.kind, &lease.values)?;
             }
+        }
+        Ok(())
+    }
+
+    fn write_dirty_props(
+        &mut self,
+        vm: &mut Vm,
+        dirty: Vec<(u32, u32, LeaseVal)>,
+    ) -> Result<(), JsError> {
+        for (slot, key_id, val) in dirty {
+            let Some(value) = self.lease_val_to_wind(vm, val) else {
+                continue;
+            };
+            self.backend.set_prop(vm, slot, key_id, value)?;
         }
         Ok(())
     }
@@ -733,13 +748,13 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         recv: Value,
         key: Atom,
         args: &[Value],
-    ) -> Option<Result<Value, JsError>> {
+    ) -> Option<Result<MethodCall, JsError>> {
         let key_id = self.key_id_for(vm, key)?;
         if let Err(error) = self.flush_dirty_leases(vm) {
             return Some(Err(error));
         }
         if let Some(fast) = self.backend.dom_fast_call(vm, key_id, recv, args) {
-            return Some(self.finish_v8(vm, Ok(fast)));
+            return Some(self.finish_v8(vm, Ok(MethodCall::Returned(fast))));
         }
         let result = match self.dom.lookup(h.raw(), key_id, self.epoch) {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
@@ -753,16 +768,14 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                         return Some(Err(error));
                     }
                     let result = vm.call_value(callee, recv, args, self);
-                    return Some(self.finish_v8(vm, result));
+                    return Some(self.finish_v8(vm, result.map(MethodCall::Returned)));
                 }
-                Ok(_) => {
-                    return Some(
-                        self.finish_v8(vm, Err(type_error("host property is not callable"))),
-                    );
+                Ok((value, _)) => {
+                    return Some(self.finish_v8(vm, Ok(MethodCall::NotCallable(value))));
                 }
             },
         };
-        Some(self.finish_v8(vm, result))
+        Some(self.finish_v8(vm, result.map(MethodCall::Returned)))
     }
 
     fn host_call_builtin(

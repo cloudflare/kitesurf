@@ -478,6 +478,21 @@ impl Vm {
         self.heap.roots.push(value);
     }
 
+    /// Runs `body` while `values` stay alive, for an embedder that holds them outside the heap.
+    pub fn with_rooted<T>(
+        &mut self,
+        values: impl IntoIterator<Item = Value>,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let base = self.enter_roots();
+        for value in values {
+            self.root_temp(value);
+        }
+        let result = body(self);
+        self.exit_roots(base);
+        result
+    }
+
     /// Fractional charges belong to one evaluation. A fresh entry must not inherit
     /// the tail of the previous entry's budget.
     pub fn reset_fuel(&mut self, fuel: u64) {

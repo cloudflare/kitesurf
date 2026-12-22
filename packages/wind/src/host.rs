@@ -9,6 +9,15 @@ use crate::builtins::promise::Job;
 use crate::error::{ErrorKind, JsError};
 use crate::value::{ObjectId, Value};
 
+/// What a host method call did.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MethodCall {
+    Returned(Value),
+    /// The property holds this value, which is not a function. The VM throws the error, because
+    /// it knows the expression to name.
+    NotCallable(Value),
+}
+
 /// Opaque handle to an embedder-owned native object or function.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -174,7 +183,7 @@ pub trait HostHooks<V = ()> {
         _recv: Value,
         _key: Atom,
         _args: &[Value],
-    ) -> Option<Result<Value, JsError>> {
+    ) -> Option<Result<MethodCall, JsError>> {
         None
     }
 

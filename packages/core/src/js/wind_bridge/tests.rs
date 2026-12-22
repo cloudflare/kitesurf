@@ -26,6 +26,33 @@ struct FakeBackend {
     desc_reads: u32,
     flushed: Rc<RefCell<Option<(u8, Vec<f64>)>>>,
     symbol_sets: Rc<RefCell<Vec<(Value, Value)>>>,
+    /// Collects garbage in each write and records whether the written object was alive.
+    collects: bool,
+    written_alive: Rc<RefCell<Vec<bool>>>,
+}
+
+#[test]
+fn values_stay_alive_until_every_write_reached_the_host() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        collects: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    for raw in [5, 6] {
+        let handle = HostHandle::new(raw);
+        host.host_get_prop(&mut vm, handle, Value::UNDEFINED, atom)
+            .unwrap();
+    }
+    for raw in [5, 6] {
+        let object = vm.alloc_plain_object(wind::heap::SlabClass::Class0, wind::ShapeId::EMPTY);
+        host.host_set_prop(&mut vm, HostHandle::new(raw), Value::UNDEFINED, atom, object)
+            .unwrap();
+    }
+    assert_eq!(host.backend().sets.get(), 0);
+    host.v8_exit(&mut vm).unwrap();
+    assert_eq!(*host.backend().written_alive.borrow(), [true, true]);
 }
 
 impl V8HostCallbacks for FakeBackend {
@@ -71,12 +98,17 @@ impl V8HostCallbacks for FakeBackend {
     }
     fn set_prop(
         &mut self,
-        _vm: &mut Vm,
+        vm: &mut Vm,
         _slot: u32,
         _key_id: u32,
         value: Value,
     ) -> Result<bool, JsError> {
         self.sets.set(self.sets.get() + 1);
+        if self.collects {
+            let alive = value.as_object().is_some_and(|id| vm.heap.is_live(id));
+            self.written_alive.borrow_mut().push(alive);
+            vm.collect_garbage(&mut wind::DefaultHost);
+        }
         self.value.set(number_of(value).unwrap_or(0.0));
         Ok(true)
     }

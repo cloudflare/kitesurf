@@ -16,7 +16,7 @@ use crate::compiler::bytecode::{
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
-use crate::host::{HostHandle, HostHooks};
+use crate::host::{HostHandle, HostHooks, MethodCall};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED,
@@ -639,7 +639,8 @@ fn host_method_call(
     let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
     let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
     let value = match result {
-        Ok(value) => value,
+        Ok(MethodCall::Returned(value)) => value,
+        Ok(MethodCall::NotCallable(callee)) => return Some(fail_callee(vm, instr_pc, callee)),
         Err(error) => return Some(fail_call(vm, instr_pc, error)),
     };
     set_reg(vm, caller_base + usize::from(a), value);
@@ -793,14 +794,14 @@ mod tests {
             recv: Value,
             key: Atom,
             args: &[Value],
-        ) -> Option<Result<Value, JsError>> {
+        ) -> Option<Result<MethodCall, JsError>> {
             self.method_calls += 1;
             self.last = Some((key, h, recv, args.first().and_then(|value| value.as_i32())));
             if self.disabled {
                 return None;
             }
             let value = args.first().and_then(|value| value.as_i32()).unwrap_or(0);
-            Some(Ok(Value::from_i32(value + 100)))
+            Some(Ok(MethodCall::Returned(Value::from_i32(value + 100))))
         }
         fn host_get_prop(
             &mut self,
@@ -858,6 +859,31 @@ mod tests {
             host.last,
             Some((atom, HostHandle::new(5), receiver, Some(7)))
         );
+    }
+    #[test]
+    fn a_host_property_that_is_no_function_is_named_in_the_error() {
+        struct MissingMethod;
+        impl HostHooks<Vm> for MissingMethod {
+            fn host_call_method(
+                &mut self,
+                _vm: &mut Vm,
+                _h: HostHandle,
+                _recv: Value,
+                _key: Atom,
+                _args: &[Value],
+            ) -> Option<Result<MethodCall, JsError>> {
+                Some(Ok(MethodCall::NotCallable(Value::UNDEFINED)))
+            }
+        }
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let list = realm.vm.alloc_host_object(HostHandle::new(5), false);
+        realm.vm.root_temp(list);
+        let atom = realm.vm.intern("list");
+        realm.vm.declare_global(atom, list, true);
+        let error = realm
+            .eval_value("list.add(1)", &mut MissingMethod)
+            .expect_err("not a function");
+        assert_eq!(error.message, "list.add is not a function");
     }
     #[test]
     fn call_method_ic_falls_back_when_host_returns_none() {

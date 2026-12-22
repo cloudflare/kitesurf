@@ -382,7 +382,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         recv: Value,
         p: crate::atom::Atom,
         args: &[Value],
-    ) -> Option<Res<Value>> {
+    ) -> Option<Res<crate::host::MethodCall>> {
         self.outer
             .as_deref_mut()
             .and_then(|o| o.host_call_method(vm, h, recv, p, args))
