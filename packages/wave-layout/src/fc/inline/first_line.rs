@@ -28,6 +28,13 @@ pub struct FirstLineSource {
     pub pseudo_box: BoxId,
 }
 
+impl std::fmt::Debug for FirstLineSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut fields = f.debug_struct("FirstLineSource");
+        fields.field("origin", &self.origin).finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct FirstLineRun {
     pub(super) origin: NodeId,

@@ -128,6 +128,35 @@ fn a_kept_newline_has_an_empty_rect_where_its_line_ends() {
 }
 
 #[test]
+fn a_kept_newline_ends_the_line_of_a_word_that_does_not_fit() {
+    let read = |content| {
+        let style = "white-space:pre-wrap;overflow-wrap:break-word;width:60px";
+        rects(style, content, 0..usize::MAX)
+    };
+    let word = [[0.0, 5.0, 60.0, 20.0], [0.0, 35.0, 24.0, 20.0]];
+    let next = [0.0, 65.0, 24.0, 20.0];
+    let newline = [24.0, 35.0, 0.0, 20.0];
+    assert_eq!(read("aaaaaaa\nbb"), [word[0], word[1], newline, next]);
+    assert_eq!(read("aaaaaaa\n"), [word[0], word[1], newline]);
+    // Spaces hang, so they do not split a word that fits.
+    // Nor do they get a line of their own after one that does not.
+    let heights = |content| {
+        let tops = read(content).into_iter().map(|rect| rect[1]);
+        tops.fold(0.0, f32::max)
+    };
+    assert_eq!(heights("aaaaa  \nb"), 35.0);
+    assert_eq!(heights("aaaaaaaaaa  \nb"), 65.0);
+}
+
+#[test]
+fn a_kept_newline_does_not_widen_what_can_break_anywhere() {
+    let css = "#x{width:min-content;overflow-wrap:anywhere;white-space:pre-wrap}";
+    let page = Page::new(css, "<p id=x>aaa\nbb</p>");
+    let rects = page.engine.client_rects(page.node("#x"));
+    assert_eq!((rects[0].width, rects[0].height), (12.0, 150.0));
+}
+
+#[test]
 fn a_line_break_has_an_empty_rect_where_its_line_ends() {
     let read = |style: &str, body: &str| {
         let page = Page::new("", &format!("<p id=x style='{style}'>{body}</p>"));

@@ -5,6 +5,7 @@
 //! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
 
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use wave_dom::arena::ChunkedArena;
 use wave_dom::NodeId;
@@ -12,6 +13,7 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
+use crate::context::ConstraintSpace;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
@@ -755,6 +757,21 @@ where
     }
 }
 
+/// What a container can no longer ask evicted text for, or give it again: the space it was laid out
+/// in, where its last line ends, and how far the container moved its lines since.
+#[derive(Clone, Debug)]
+pub(crate) struct EvictedLayout {
+    /// Text mostly has the same space as the text around it, so they share this one. A long page
+    /// would otherwise need more memory for the spaces than for the fragments.
+    pub(crate) space: Rc<ConstraintSpace>,
+    pub(crate) lines_end: f32,
+    pub(crate) shift: (f32, f32),
+}
+
+/// Spaces that new text is compared with. The cells of a table take turns with one for each
+/// column, so comparing with the last one alone would share nothing there.
+const RECENT_SPACES: usize = 32;
+
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -793,6 +810,8 @@ pub struct FragmentTree {
     checked_columns: FxHashSet<FragmentId>,
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
+    evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
+    recent_spaces: Vec<Rc<ConstraintSpace>>,
 }
 
 impl FragmentTree {
@@ -1132,6 +1151,45 @@ impl FragmentTree {
         self.has_evicted
     }
 
+    /// Keep the space of evicted text, or of columns around some. Only the container knows it: a
+    /// cell is as wide as its column, and a float as its text.
+    pub(crate) fn keep_evicted_layout(
+        &mut self,
+        id: FragmentId,
+        space: &ConstraintSpace,
+        lines_end: f32,
+    ) {
+        let layout = EvictedLayout {
+            space: self.share_space(space.without_position()),
+            lines_end,
+            shift: (0.0, 0.0),
+        };
+        self.evicted_layouts.insert(id, layout);
+    }
+
+    fn share_space(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
+        let mut recent = self.recent_spaces.iter().rev();
+        if let Some(known) = recent.find(|known| ***known == space) {
+            return Rc::clone(known);
+        }
+        if self.recent_spaces.len() == RECENT_SPACES {
+            self.recent_spaces.remove(0);
+        }
+        let space = Rc::new(space);
+        self.recent_spaces.push(Rc::clone(&space));
+        space
+    }
+
+    pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
+        self.evicted_layouts.get(&id)
+    }
+
+    fn copy_evicted_layout(&mut self, src: &FragmentTree, src_id: FragmentId, id: FragmentId) {
+        if let Some(layout) = src.evicted_layouts.get(&src_id) {
+            self.evicted_layouts.insert(id, layout.clone());
+        }
+    }
+
     /// Returns whether `columns` were not noted before. No text gets evicted between two layouts,
     /// so one look at the text in them is enough for all reads until the next one.
     pub(crate) fn note_checked_columns(&mut self, columns: FragmentId) -> bool {
@@ -1201,6 +1259,14 @@ impl FragmentTree {
             self.get(child)
                 .is_some_and(|child| child.node_id.is_none() && child.box_id == fragment.box_id)
         })
+    }
+
+    /// The fragment whose layout gives `id` its text. For the text of a sticky box that is the box
+    /// itself, because laying it out makes both.
+    pub(crate) fn text_owner(&self, id: FragmentId) -> FragmentId {
+        let parent = self.get(id).and_then(|fragment| fragment.parent);
+        let owner = parent.filter(|&parent| self.text_fragment(parent) == Some(id));
+        owner.unwrap_or(id)
     }
 
     /// Unregister the stand-ins of all text that got its lines since `before`. The lines place the
@@ -1358,6 +1424,7 @@ impl FragmentTree {
                 self.collapsed_margins.remove(&id);
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
+                self.evicted_layouts.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -1560,6 +1627,7 @@ impl FragmentTree {
                     f.set_payload(FragmentPayload::EvictedInline { line_count });
                 }
                 self.copy_evicted_text(src, src_id, new_id);
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::Sticky(index) => {
                 let Some(mut constraint) = src.sticky(index).copied() else {
@@ -1593,6 +1661,7 @@ impl FragmentTree {
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::Columns(new_index));
                 }
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::LineRange { start, len } => {
                 // Atomic boxes are children of the fragment that owns their line. Pairing the
@@ -1724,7 +1793,19 @@ impl FragmentTree {
             return;
         };
         fragment.set_flag(FLAG_CONTENT_MOVED, true);
-        if let FragmentPayload::LineRange { start, len } = fragment.payload() {
+        if let Some(layout) = self.evicted_layouts.get_mut(&frag_id) {
+            layout.shift.0 += dx;
+            layout.shift.1 += dy;
+        }
+        self.shift_content(frag_id, (dx, dy));
+    }
+
+    /// Move the lines and the children of `id` within it. The text child of a sticky box is as
+    /// large as the box, so only the lines in it move.
+    pub(crate) fn shift_content(&mut self, id: FragmentId, (dx, dy): (f32, f32)) {
+        let text = self.text_fragment(id);
+        let payload = text.and_then(|text| self.get(text)).map(Fragment::payload);
+        if let Some(FragmentPayload::LineRange { start, len }) = payload {
             let start = start as usize;
             let end = start.saturating_add(len as usize).min(self.lines.len());
             for line_index in start..end {
@@ -1741,10 +1822,11 @@ impl FragmentTree {
                 }
             }
         }
-        let mut child = self.get(frag_id).and_then(|f| f.first_child);
+        let mut child = self.get(id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);
-            if let Some(child_frag) = self.get_mut(child_id) {
+            let moved = self.get_mut(child_id).filter(|_| text != Some(child_id));
+            if let Some(child_frag) = moved {
                 child_frag.border_rect.x += dx;
                 child_frag.border_rect.y += dy;
             }
@@ -1752,8 +1834,8 @@ impl FragmentTree {
         }
     }
 
-    /// Move the content of `new_id` into `old_id`, which keeps its place and node. Inline nodes
-    /// find it through `replaced`, as correcting them visits those of the whole page every time.
+    /// Move the content of `new_id` into `old_id`, which keeps its box as its container left it.
+    /// Inline nodes find it through `replaced`, as correcting them visits the whole page each time.
     pub fn replace_fragment_content(&mut self, old_id: FragmentId, new_id: FragmentId) {
         if old_id == new_id {
             return;
@@ -1761,17 +1843,38 @@ impl FragmentTree {
         let (Some(old), Some(new)) = (self.get(old_id).copied(), self.get(new_id).copied()) else {
             return;
         };
-        let old_parent = old.parent;
-        let old_next = old.next_sibling;
-        let old_rect = old.border_rect;
+        // Columns cut their text elsewhere once it has lines, so what reached out of them before
+        // does not count. Any other text overflows as it did, and can now also paint outside.
+        let is_columns = matches!(new.payload(), FragmentPayload::Columns(_));
+        let (mut ink, mut scroll) = if is_columns {
+            (old.border_local(), old.border_size())
+        } else {
+            (old.ink_overflow(self), old.scroll_overflow(self))
+        };
+        if new.flags & FLAG_CUSTOM_INK != 0 {
+            let inks = [ink, new.ink_overflow(self)].into_iter();
+            ink = crate::query::union_rects(inks).unwrap_or(ink);
+        }
+        if new.flags & FLAG_CUSTOM_SCROLL != 0 {
+            let size = new.scroll_overflow(self);
+            scroll.width = scroll.width.max(size.width);
+            scroll.height = scroll.height.max(size.height);
+        }
         self.detach_child_subtree(old.first_child);
         if let Some(slot) = self.get_mut(old_id) {
-            *slot = new;
-            slot.parent = old_parent;
-            slot.next_sibling = old_next;
-            slot.border_rect = old_rect;
-            slot.node_id = old.node_id;
+            slot.first_child = new.first_child;
+            slot.last_child = new.last_child;
+            slot.first_baseline = new.first_baseline;
+            slot.last_baseline = new.last_baseline;
+            slot.set_baseline_in_children(new.baseline_in_children());
+            // A sticky box has its constraint here and not its text. The old one is right, since
+            // the container of the new one was not there to resolve it against.
+            if !matches!(old.payload(), FragmentPayload::Sticky(_)) {
+                slot.set_payload(new.payload());
+            }
         }
+        self.set_ink_overflow(old_id, ink);
+        self.set_scroll_overflow(old_id, scroll);
         let mut child = self.get(old_id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);
@@ -1781,16 +1884,10 @@ impl FragmentTree {
             child = next;
         }
         self.unregister_node(new.node_id, new_id);
-        if let Some(transform) = self.transforms.remove(&new_id) {
-            self.transforms.insert(old_id, transform);
-        }
-        if let Some(perspective) = self.perspectives.remove(&new_id) {
-            self.perspectives.insert(old_id, perspective);
-            self.has_perspective = true;
-        }
-        if let Some(node) = self.split_blocks.remove(&new_id) {
-            self.split_blocks.insert(old_id, node);
-        }
+        self.transforms.remove(&new_id);
+        self.remove_perspective(new_id);
+        self.split_blocks.remove(&new_id);
+        self.evicted_layouts.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
     }
 
@@ -1815,6 +1912,7 @@ impl FragmentTree {
             self.transforms.remove(&id);
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
+            self.evicted_layouts.remove(&id);
             self.replaced.insert(id, None);
         }
     }
@@ -2659,6 +2757,30 @@ mod tests {
             tree.get(old_child).map(|f| f.node_id),
             Some(Some(child_node))
         );
+    }
+
+    #[test]
+    fn replaced_content_leaves_the_box_as_its_container_made_it() {
+        let mut tree = FragmentTree::new();
+        let old = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        let new = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        let child = tree.alloc_fragment(empty_fragment(2, Some(2)));
+        tree.append_child(new, child);
+        let padding = PhysicalEdges {
+            left: 7.0,
+            ..Default::default()
+        };
+        let place = rect(3.0, 4.0, 90.0, 150.0);
+        tree.get_mut(old).expect("old").border_rect = place;
+        tree.set_padding(old, padding);
+        tree.set_visibility_hidden(old, true);
+        tree.replace_fragment_content(old, new);
+        let fragment = tree.get(old).expect("old");
+        assert_eq!(fragment.border_rect, place);
+        assert_eq!(fragment.padding(&tree), padding);
+        assert!(fragment.visibility_hidden());
+        assert_eq!(tree.children(old).collect::<Vec<_>>(), [child]);
+        assert_eq!(tree.get(child).and_then(|child| child.parent), Some(old));
     }
 
     #[test]
