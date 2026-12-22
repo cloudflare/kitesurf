@@ -330,6 +330,7 @@ impl<'a> SinglePass<'a> {
             param_count: 0,
             kept_arguments: 0,
             eval: Default::default(),
+            body: crate::parser::ast::Range::EMPTY,
             source_span: Span::default(),
             text_span: Span::default(),
             body_label: None,
