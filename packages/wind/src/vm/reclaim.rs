@@ -53,6 +53,9 @@ impl Vm {
             mark(&mut live, ns_atom);
             mark(&mut live, prop_atom);
         }
+        for &atom in self.hidden_globals.keys() {
+            mark(&mut live, atom);
+        }
         for native in &self.natives {
             mark(&mut live, native.name);
         }
@@ -115,6 +118,37 @@ mod tests {
         assert!(!live[3]);
         super::mark(&mut live, Atom(4));
         assert!(live[4]);
+    }
+
+    #[test]
+    fn reclaim_atoms_keeps_hidden_generator_slot_atoms() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "var it = Iterator.from([1, 2]).map(function(x) { return x; }); \
+                     async function* g() { yield 3; } var ag = g(); var agValue; \
+                     ag.next().then(function(r) { agValue = r.value; }); \
+                     async function* h() { yield* [4]; } var ah = h(); var ahValue; \
+                     ah.next().then(function(r) { ahValue = r.value; }); 'ok'";
+        assert_eq!(eval(&mut engine, setup), "ok");
+        assert!(engine.realm_mut().vm.reclaim_atoms(0) > 0);
+        assert_eq!(eval(&mut engine, "it.next().value"), "1");
+        assert_eq!(eval(&mut engine, "agValue"), "3");
+        assert_eq!(eval(&mut engine, "ahValue"), "4");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var out; ag.next().then(function(r) { out = String(r.value) + ':' + r.done; }); 'armed'"
+            ),
+            "armed"
+        );
+        assert_eq!(eval(&mut engine, "out"), "undefined:true");
+        assert_eq!(
+            eval(
+                &mut engine,
+                "var hout; ah.next().then(function(r) { hout = String(r.value) + ':' + r.done; }); 'armed'"
+            ),
+            "armed"
+        );
+        assert_eq!(eval(&mut engine, "hout"), "undefined:true");
     }
 
     #[test]

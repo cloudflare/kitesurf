@@ -300,8 +300,8 @@ mod tests {
                 "0",
             ),
             (
-                "['__ks_generator_function_impl','__ks_async_generator_function_impl','__ks_set_iterator_ctor','__ksGeneratorProto','__ksGeneratorNext','__ksGeneratorReturn','__ksGeneratorThrow','__ks_try_call','__ks_try_get','__ks_async_gen_proto','__ks_async_from_sync_proto','__ks_async_gen_wrap','__ks_async_fn_run','__ks_async_return_sentinel','__ks_arguments_thrower','__ks_intl_collator','__ks_intl_number_format','__ks_iter_impl_map','__ks_promise_report','__ks_array_from_async_impl'].map(function(n){return typeof globalThis[n]}).join('|')",
-                "undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined",
+                "['__ks_generator_function_impl','__ks_async_generator_function_impl','__ks_set_iterator_ctor','__ksGeneratorProto','__ksGeneratorNext','__ksGeneratorReturn','__ksGeneratorThrow','__ks_try_call','__ks_try_get','__ks_async_gen_proto','__ks_async_from_sync_proto','__ks_async_gen_wrap','__ks_async_fn_run','__ks_async_return_sentinel','__ks_arguments_thrower','__ks_intl_collator','__ks_intl_number_format','__ks_iter_impl_map','__ks_slot_get','__ks_slot_set','__ks_promise_report','__ks_array_from_async_impl'].map(function(n){return typeof globalThis[n]}).join('|')",
+                "undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined|undefined",
             ),
             (
                 "(function(){var n=['__ks_try_call','__ksGeneratorProto','__ks_generator_function_impl','__ks_async_gen_proto','__ks_arguments_thrower','__ks_promise_report','__ks_iter_impl_map'];var out=[];for(var i=0;i<n.length;i++){out.push(eval('typeof '+n[i]))}return out.join('|')})()",

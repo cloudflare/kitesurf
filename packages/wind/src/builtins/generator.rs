@@ -7,6 +7,7 @@
 mod helpers;
 mod prelude;
 mod sequencing;
+pub(crate) mod slots;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::ObjectKind;
@@ -167,6 +168,12 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let mark_atom = vm.atoms.intern("__ks_mark_non_constructible");
     let mark_fn = vm.register_native(mark_atom, native_mark_non_constructible);
     vm.declare_global(mark_atom, mark_fn, true);
+    let slot_get_atom = vm.atoms.intern("__ks_slot_get");
+    let slot_get_fn = vm.register_native(slot_get_atom, slots::native_slot_get);
+    vm.declare_global(slot_get_atom, slot_get_fn, true);
+    let slot_set_atom = vm.atoms.intern("__ks_slot_set");
+    let slot_set_fn = vm.register_native(slot_set_atom, slots::native_slot_set);
+    vm.declare_global(slot_set_atom, slot_set_fn, true);
     let mut prelude = String::with_capacity(
         prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
     );
@@ -177,6 +184,8 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         .expect("iterator prelude compiles");
     vm.remove_global(is_proxy_atom);
     vm.remove_global(mark_atom);
+    vm.remove_global(slot_get_atom);
+    vm.remove_global(slot_set_atom);
     vm.root_temp(result);
     let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");

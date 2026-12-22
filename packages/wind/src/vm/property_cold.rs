@@ -103,6 +103,17 @@ pub(super) fn private_dict_mut(vm: &mut Vm, id: ObjectId) -> Result<&mut DictObj
         .get_raw_mut(raw)
         .ok_or_else(|| type_error("invalid dict"))
 }
+/// Inserts or updates an internal hidden slot, ignoring extensibility and integrity flags.
+pub(crate) fn define_hidden_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    value: Value,
+) -> Result<(), JsError> {
+    private_dict_mut(vm, id)?.insert(atom, PropertyFlags::WRITABLE, value, Value::UNDEFINED);
+    bump_proto_if_needed(vm, id);
+    Ok(())
+}
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {

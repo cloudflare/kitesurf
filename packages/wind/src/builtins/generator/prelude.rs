@@ -28,6 +28,8 @@ var __ks_async_func_proto;
   var originalReflectGetProto = null;
   var originalToString = Object.prototype.toString;
   var globalEval = eval;
+  var slotGet = __ks_slot_get;
+  var slotSet = __ks_slot_set;
   var intrinsicsKey = "__ks_generator_intrinsics__";
   function objectTag(v) { return originalToString.call(v); }
   function meta(fn, name, length) {
@@ -130,16 +132,9 @@ var __ks_async_func_proto;
       throw new TypeError("Iterator helper callback is not callable");
     }
   }
-  function tableGet(keys, values, key) {
-    for (var i = 0; i < keys.length; i++) { if (keys[i] === key) { return values[i]; } }
-    return undefined;
-  }
-  function tableSet(keys, values, key, value) { keys.push(key); values.push(value); }
   var helperProto = Object.create(proto);
-  var helperKeys = [];
-  var helperValues = [];
   method(helperProto, "next", function() {
-    var st = tableGet(helperKeys, helperValues, this);
+    var st = slotGet(this, 0);
     if (st === undefined) { throw new TypeError("Iterator helper method called on incompatible receiver"); }
     if (st.running) { throw new TypeError("Iterator helper is already running"); }
     if (st.done) { return {value: undefined, done: true}; }
@@ -153,7 +148,7 @@ var __ks_async_func_proto;
     finally { st.running = false; }
   }, 0);
   method(helperProto, "return", function() {
-    var st = tableGet(helperKeys, helperValues, this);
+    var st = slotGet(this, 0);
     if (st === undefined) { throw new TypeError("Iterator helper method called on incompatible receiver"); }
     if (st.running) { throw new TypeError("Iterator helper is already running"); }
     if (st.done) { return {value: undefined, done: true}; }
@@ -170,7 +165,7 @@ var __ks_async_func_proto;
   function makeHelper(step, close) {
     var st = {running: false, started: false, done: false, step: step, close: close};
     var obj = Object.create(helperProto);
-    tableSet(helperKeys, helperValues, obj, st);
+    slotSet(obj, 0, st);
     return obj;
   }
   function reflectGetProto(obj) {
@@ -186,15 +181,13 @@ var __ks_async_func_proto;
     return false;
   }
   var wrapProto = Object.create(proto);
-  var wrapKeys = [];
-  var wrapValues = [];
   method(wrapProto, "next", function() {
-    var rec = tableGet(wrapKeys, wrapValues, this);
+    var rec = slotGet(this, 1);
     if (rec === undefined) { throw new TypeError("Iterator wrapper method called on incompatible receiver"); }
     return reflectApply(rec.next, rec.iterator, []);
   }, 0);
   method(wrapProto, "return", function() {
-    var rec = tableGet(wrapKeys, wrapValues, this);
+    var rec = slotGet(this, 1);
     if (rec === undefined) { throw new TypeError("Iterator wrapper method called on incompatible receiver"); }
     var ret = rec.iterator["return"];
     if (ret === undefined || ret === null) { return {value: undefined, done: true}; }
@@ -218,7 +211,7 @@ var __ks_async_func_proto;
     var rec = getIteratorFlattenable(value, true);
     if (inheritsIterator(rec.iterator)) { return rec.iterator; }
     var wrapper = Object.create(wrapProto);
-    tableSet(wrapKeys, wrapValues, wrapper, rec);
+    slotSet(wrapper, 1, rec);
     return wrapper;
   }, 1);
   function applyOrClose(record, fn) { try { return fn(); } catch (e) { closeAbrupt(record); throw e; } }
@@ -543,8 +536,6 @@ var __ks_async_func_proto;
     });
   }, "[Symbol.asyncDispose]", 0);
   var asyncGenProto = Object.create(asyncIterProto);
-  var asyncGenKeys = [];
-  var asyncGenValues = [];
   var asyncReturnSentinel = {};
   var arrayIsArray = Array.isArray;
   function asyncResolve(value) {
@@ -681,7 +672,7 @@ var __ks_async_func_proto;
     catch (e) { asyncFail(st, req, e); }
   }
   function asyncStep(target, op, arg) {
-    var st = tableGet(asyncGenKeys, asyncGenValues, target);
+    var st = slotGet(target, 2);
     if (st === undefined) {
       return new Promise(function(resolve, reject) {
         reject(new TypeError("AsyncGenerator method called on incompatible receiver"));
@@ -723,8 +714,6 @@ var __ks_async_func_proto;
   originalDefineProperty(asyncFuncProto, Symbol.toStringTag, {value: "AsyncFunction", writable: false, enumerable: false, configurable: true});
   __ks_async_func_proto = asyncFuncProto;
   var asyncFromSyncProto = Object.create(asyncIterProto);
-  var afsKeys = [];
-  var afsValues = [];
   function afsClose(iterator) {
     try {
       var ret = iterator["return"];
@@ -759,7 +748,7 @@ var __ks_async_func_proto;
     __ks_promise_then(valueWrapper, onFulfilled, onRejected, cap);
   }
   function afsStep(target, op, arg, hasArg) {
-    var rec = tableGet(afsKeys, afsValues, target);
+    var rec = slotGet(target, 3);
     if (rec === undefined) {
       var bad = __ks_promise_capability();
       bad.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver"));
@@ -785,7 +774,7 @@ var __ks_async_func_proto;
   }
   function createAsyncFromSyncIterator(iterator, next) {
     var wrapper = Object.create(asyncFromSyncProto);
-    tableSet(afsKeys, afsValues, wrapper, {iterator: iterator, next: next, done: false});
+    slotSet(wrapper, 3, {iterator: iterator, next: next, done: false});
     return wrapper;
   }
   method(asyncFromSyncProto, "next", function() { return afsStep(this, "next", arguments[0], arguments.length > 0); }, 1);
@@ -795,7 +784,7 @@ var __ks_async_func_proto;
     var target = isObject(proto) ? proto : asyncGenProto;
     var ag = Object.create(target);
     var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined};
-    tableSet(asyncGenKeys, asyncGenValues, ag, st);
+    slotSet(ag, 2, st);
     return ag;
   }
   var currentRecord = {
