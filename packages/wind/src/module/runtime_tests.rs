@@ -876,7 +876,7 @@ fn module_link_uses_the_active_host_with_a_host_backed_global() {
     l.source("a.js", "export function f(){ return 7 }");
     l.source(
         "entry.js",
-        "import * as ns from './a.js'; export const v = ns.f();",
+        "import * as ns from './a.js'; export const v = typeof onPage === 'undefined' && ns.f();",
     );
     let global = r.vm.global_object.expect("global object");
     let host_obj = r.vm.alloc_host_object(HostHandle::new(1), false);

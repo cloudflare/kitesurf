@@ -26,6 +26,12 @@ pub(crate) fn dns_name(seed: u32, module: ModuleId) -> String {
 pub(crate) fn defer_helper_name(seed: u32, module: ModuleId) -> String {
     format!("$kse${seed}${}", module.0)
 }
+/// Whether `name` is one of the names above, which hold module state and stay off the window.
+pub(crate) fn is_module_slot(name: &str) -> bool {
+    ["$ksm$", "$ksn$", "$ksd$", "$kse$"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
 pub(crate) fn mangle_atom(vm: &mut Vm, seed: u32, module: ModuleId, atom: Atom) -> Atom {
     let name = mangle_name(seed, module, atom);
     vm.atoms.intern(&name)

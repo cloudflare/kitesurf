@@ -287,6 +287,10 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
         vm.declare_hidden(atom, value);
         return Ok(true);
     }
+    if vm.atoms.resolve(atom).is_some_and(crate::module::namespace::is_module_slot) {
+        vm.declare_global(atom, value, true);
+        return Ok(true);
+    }
     let page_hidden = vm.is_hidden_global_atom(atom);
     let has_binding = vm.global_binding(atom).is_some() && !page_hidden;
     let Some(global) = vm.global_object else {
@@ -298,13 +302,25 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     let has_property = property_cold::has_property_full(vm, host, target, atom)?;
     if strict && !has_binding && !has_property { return Err(not_defined_error(vm, atom)); }
     let written = property::set_property(vm, host, target, atom, value, strict)?;
-    if written && !page_hidden { vm.declare_global(atom, value, true); }
+    if written && !page_hidden { cache_global_write(vm, atom, value); }
     Ok(written)
 }
 #[rustfmt::skip]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
-    if !is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); }
+    if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
+}
+/// Keeps a binding only for a value that the global itself holds. A value that went to a setter or
+/// to the page's window can change there without a write that Wind sees.
+fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
+    let holds_value = vm
+        .global_object
+        .is_none_or(|global| property::has_own_data(vm, global, atom));
+    if holds_value {
+        vm.declare_global(atom, value, true);
+    } else {
+        clear_global_identifier(vm, atom);
+    }
 }
 #[rustfmt::skip]
 pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {

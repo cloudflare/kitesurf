@@ -128,6 +128,9 @@ pub(crate) fn typed_numeric_index_valid(vm: &Vm, id: ObjectId, index: f64) -> bo
             },
         )
 }
+pub(super) fn has_own_data(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
+    own_private(vm, id, atom).is_some_and(|(flags, ..)| !flags.is_accessor())
+}
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
