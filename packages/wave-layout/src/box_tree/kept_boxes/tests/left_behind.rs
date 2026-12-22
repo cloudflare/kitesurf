@@ -168,7 +168,7 @@ fn a_box_with_text_out_of_sight_is_reused_until_that_text_comes_near() {
         let element = page.only("#x");
         page.edit(element, Edit::Set, &"text ".repeat(100));
         page.layout();
-        assert_eq!(page.reused(), (1, 0), "{list:?}: nothing moved");
+        assert_eq!(page.reused(), (0, 0), "{list:?}: nothing moved");
 
         page.edit(element, Edit::Set, "one");
         page.layout();
@@ -183,7 +183,7 @@ fn a_box_with_text_out_of_sight_is_reused_until_that_text_comes_near() {
         }
         page.edit(element, Edit::Set, "two");
         page.layout();
-        assert_eq!(page.reused(), (1, 0), "{list:?}: again nothing moved");
+        assert_eq!(page.reused(), (0, 0), "{list:?}: again nothing moved");
     }
 }
 
@@ -262,7 +262,8 @@ const MOVING: &[Moving] = &[
         css: ".root{display:flow-root;width:110px} i{float:left;width:20px;height:10px}\
             i.k1{display:none} i.k2{height:14px} .gap{height:20px} .out{margin:0 -4px}\
             p.k1{padding-top:12px} p.k2{height:30px}",
-        body: "<div class='root'><i class='c'></i><p class='t c'>one one one</p><p class='gap'></p>\
+        body:
+            "<div class='root'><i class='c'></i><p class='t c'>one one one</p><p class='gap'></p>\
             <div class='out'><p>two two two two two two</p><p class='t'>three</p></div>\
             <div><i></i>four four four four four</div><p class='t'>five</p></div>",
     },

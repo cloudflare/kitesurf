@@ -13,6 +13,7 @@ use wave_dom::element::{NamespaceId, ShadowRootMode};
 use wave_dom::Document;
 use wave_text::TextContext;
 
+mod in_place;
 mod left_behind;
 mod text_edits;
 

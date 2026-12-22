@@ -37,8 +37,13 @@ use crate::style_extract::{
     BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
+use measure_cache::Question;
 
 const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+
+/// Tells the key of what a table measures in a cell apart from the one of the intrinsic sizes of
+/// the cell. The two have the same constraints.
+const CELL_SIZES: u64 = 0x9e37_79b9_7f4a_7c15;
 const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
 const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
@@ -65,6 +70,9 @@ pub struct LayoutCtx<'a> {
     pub cache: &'a mut LayoutCache,
     pub prev_fragments: Option<&'a FragmentTree>,
     pub suppress_cache: bool,
+    /// Whether this is for a box that is on the page already. Nothing around the box reads what
+    /// comes out, so there is nothing to note.
+    pub(crate) is_rerun: bool,
     pub cache_enabled: bool,
     pub invalidate_descendant_cache: bool,
     pub cache_hits: u32,
@@ -106,6 +114,7 @@ impl<'a> LayoutCtx<'a> {
             cache,
             prev_fragments: None,
             suppress_cache: false,
+            is_rerun: false,
             cache_enabled: true,
             invalidate_descendant_cache: false,
             cache_hits: 0,
@@ -143,6 +152,14 @@ impl<'a> LayoutCtx<'a> {
     /// Free the fragments of all layouts since `mark`, and forget everything that names one. Other
     /// boxes get their ids next.
     pub(crate) fn take_back(&mut self, mark: LayoutMark) {
+        for fragment in self.cache.fragments_since(mark.cached) {
+            self.note_layout(fragment);
+        }
+        for (from, _) in &self.copied[mark.copied..] {
+            if let Some(copied) = self.prev_fragments.and_then(|prev| prev.get(*from)) {
+                self.cache.measures.lose_requests(copied.box_id);
+            }
+        }
         self.cache.take_back(mark.cached);
         self.copied.truncate(mark.copied);
         self.oof_candidates.truncate(mark.waiting);
@@ -209,8 +226,49 @@ impl<'a> LayoutCtx<'a> {
             self.cache.measures.misses += 1;
         }
         let sizes = self.measure_intrinsic_uncached(box_id, space);
-        self.cache.measures.insert_intrinsic(box_id, hash, sizes);
+        self.note_sizes(box_id, Question::Sizes(hash), space, sizes);
         sizes
+    }
+
+    /// Measure the content of a table cell. Every layout of the table does that again, but an edit
+    /// in the cell compares its new content with what the last one found.
+    pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let sizes = table::measure_cell_content(self, id, space);
+        let style = self.boxes.get(id).map(|node| node.style_id);
+        let hash = self.cache_hash(id, style.unwrap_or_default(), space) ^ CELL_SIZES;
+        self.note_sizes(id, Question::CellSizes(hash), space, sizes);
+        sizes
+    }
+
+    fn note_sizes(
+        &mut self,
+        id: BoxId,
+        question: Question,
+        space: &ConstraintSpace,
+        sizes: IntrinsicSizes,
+    ) {
+        if let Question::Sizes(hash) | Question::CellSizes(hash) = question {
+            self.cache.measures.insert_intrinsic(id, hash, sizes);
+        }
+        let space = space.without_place();
+        self.cache.measures.note(id, question, space);
+    }
+
+    /// Note what a text looked like in a layout that is not going to be on the page. What is around
+    /// it has read that, and an edit has to come to the same.
+    fn note_layout(&mut self, id: FragmentId) {
+        let (Some(fragment), Some(look)) = (self.fragments.get(id), self.fragments.look_of(id))
+        else {
+            return;
+        };
+        let box_id = fragment.box_id;
+        let layout = self.fragments.evicted_layout(id);
+        let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
+        let measures = &mut self.cache.measures;
+        match space {
+            Some(space) => measures.note(box_id, Question::Layout(Box::new(look)), space),
+            None => measures.lose_requests(box_id),
+        }
     }
 
     /// Measure `box_id` without consulting the cross-pass measurement cache.
@@ -369,6 +427,9 @@ impl<'a> LayoutCtx<'a> {
             if block_solid {
                 flags |= CACHE_FLAG_SOLID;
             }
+            if let Some(first) = self.cache.other_fragment(box_id, cache_hash) {
+                self.note_layout(first);
+            }
             let (width, height) = self.fragments.get(frag_id).map_or((0.0, 0.0), |fragment| {
                 (fragment.border_rect.width, fragment.border_rect.height)
             });
@@ -382,6 +443,12 @@ impl<'a> LayoutCtx<'a> {
                     prev_frag_id: Some(frag_id),
                 },
             );
+        } else if self.suppress_cache && !self.is_rerun {
+            self.note_layout(frag_id);
+        } else if !self.suppress_cache && self.fragments.look_of(frag_id).is_some() {
+            // The next layout of this text in the same pass would not know that there was one.
+            // Floats beside the text decide about it, which no question covers either.
+            self.cache.measures.lose_requests(box_id);
         }
         self.invalidate_descendant_cache = prev_invalidate;
         frag_id
@@ -464,7 +531,10 @@ impl<'a> LayoutCtx<'a> {
             return None;
         }
         // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
-        if !self.suppress_cache {
+        if self.suppress_cache {
+            let box_id = prev.get(prev_id).map(|fragment| fragment.box_id);
+            self.cache.note_trial_copy(box_id, entry.constraint_hash);
+        } else {
             self.copied.extend(copied);
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
@@ -532,6 +602,8 @@ impl<'a> LayoutCtx<'a> {
         self.flag_scratch.clear();
         self.flag_scratch.push(root);
         while let Some(id) = self.flag_scratch.pop() {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };

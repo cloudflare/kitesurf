@@ -57,6 +57,8 @@ impl LayoutTable {
     fn rename_fragments(&mut self, new_id: impl Fn(FragmentId) -> Option<FragmentId>) {
         for chunk in &mut self.chunks {
             for entry in chunk.iter_mut() {
+                #[cfg(test)]
+                crate::fragment_visits::visit_some(entry.prev_frag_id);
                 entry.prev_frag_id = entry.prev_frag_id.and_then(&new_id);
             }
             if chunk.iter().all(|entry| entry.prev_frag_id.is_none()) {
@@ -90,6 +92,9 @@ pub struct LayoutCache {
     /// The boxes with a layout in `current`, in the order in which they got it. Without it, taking
     /// layouts back would need a walk over the whole table.
     laid_out: Vec<BoxId>,
+    /// The boxes that a trial layout copied from the last pass, with the hash of the constraints.
+    /// Nothing is noted for the texts in them.
+    trial_copies: Vec<(BoxId, u64)>,
     is_open: bool,
     pub(crate) measures: MeasureCache,
     pub(crate) prepared: PreparedInlines,
@@ -122,6 +127,7 @@ impl LayoutCache {
             self.last = LayoutTable::default();
             self.current = LayoutTable::default();
             self.laid_out = Vec::new();
+            self.trial_copies = Vec::new();
         }
         self.is_open = true;
     }
@@ -133,15 +139,66 @@ impl LayoutCache {
         self.last.rename_fragments(copy_of);
         let laid_out = std::mem::take(&mut self.laid_out);
         let mut current = std::mem::take(&mut self.current);
-        if !self.last.has_chunks() {
+        if self.last.has_chunks() {
+            for box_id in laid_out {
+                self.keep_layout(box_id, current.take(box_id));
+            }
+        } else {
             self.last = current;
-            return;
         }
-        for box_id in laid_out {
-            if let Some(entry) = current.take(box_id) {
-                self.last.put(box_id, entry);
+        // A trial that came to the layout on the page has read nothing else than what that has.
+        // For any other one, nobody knows what it read of the texts in the box.
+        for (box_id, hash) in std::mem::take(&mut self.trial_copies) {
+            let entry = self.last.get(box_id);
+            if entry.is_none_or(|entry| entry.constraint_hash != hash) {
+                self.measures.lose_requests(box_id);
             }
         }
+    }
+
+    /// Take over a layout of this pass. If the box was copied first and laid out later, the copy
+    /// was read too, and nothing is noted for the texts in it.
+    fn keep_layout(&mut self, box_id: BoxId, entry: Option<LayoutCacheEntry>) {
+        let Some(entry) = entry else {
+            return;
+        };
+        let copied = self.last.get(box_id);
+        if copied.is_some_and(|copied| copied.constraint_hash != entry.constraint_hash) {
+            self.measures.lose_requests(box_id);
+        }
+        self.last.put(box_id, entry);
+    }
+
+    pub(crate) fn note_trial_copy(&mut self, box_id: Option<BoxId>, hash: u64) {
+        self.trial_copies.extend(box_id.map(|id| (id, hash)));
+    }
+
+    /// The fragments of the layouts since `mark`. A box that was laid out twice has the last one,
+    /// and the first was noted when that came.
+    pub(crate) fn fragments_since(&self, mark: usize) -> Vec<FragmentId> {
+        let boxes = self.laid_out.get(mark..).unwrap_or(&[]).iter();
+        let entries = boxes.filter_map(|&box_id| self.current.get(box_id));
+        entries.filter_map(|entry| entry.prev_frag_id).collect()
+    }
+
+    /// The fragment that this pass made of a box for other constraints than these. A box that comes
+    /// back like that gets another layout, but the first one was read.
+    pub(crate) fn other_fragment(&self, box_id: BoxId, hash: u64) -> Option<FragmentId> {
+        let entry = self.current.get(box_id)?;
+        entry.prev_frag_id.filter(|_| entry.constraint_hash != hash)
+    }
+
+    /// The layout of a box on the page, if it is the one with this fragment.
+    /// Lines that came later are in another fragment, and that one has no layout here.
+    pub(crate) fn layout_of(&self, box_id: BoxId, id: FragmentId) -> Option<&LayoutCacheEntry> {
+        let entry = self.last.get(box_id)?;
+        (entry.prev_frag_id == Some(id)).then_some(entry)
+    }
+
+    /// Drop the layout of a box, but keep what was measured of it.
+    /// Its fragment is gone, and its content is the same.
+    pub(crate) fn forget_layout(&mut self, box_id: BoxId) {
+        self.last.take(box_id);
     }
 
     pub fn insert(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {

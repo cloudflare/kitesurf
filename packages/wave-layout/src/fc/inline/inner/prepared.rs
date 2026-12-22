@@ -137,6 +137,13 @@ impl PreparedInlines {
         }
     }
 
+    /// Forget the content of a box whose text changed since. Those around it have none of it, so
+    /// theirs can stay.
+    pub(crate) fn forget(&mut self, root: BoxId) {
+        self.kept.remove(root);
+        self.recent.remove(root);
+    }
+
     pub(crate) fn end_pass(&mut self) {
         self.recent = Store::default();
     }

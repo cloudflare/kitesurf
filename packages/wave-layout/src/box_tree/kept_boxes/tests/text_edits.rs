@@ -64,7 +64,7 @@ impl Page {
         self.work_of_layout().0
     }
 
-    fn assert_same_as_fresh(&self, label: &str) {
+    pub(super) fn assert_same_as_fresh(&self, label: &str) {
         self.assert_fresh(label);
         let fresh = self.fresh_layout();
         let boxes = [&self.engine, &fresh].map(|engine| self.describe_boxes(engine));
@@ -108,7 +108,7 @@ fn an_edited_text_costs_the_same_on_a_longer_page() {
             let (builds, laid_out) = page.work_of_layout();
             let shaped = page.shaper_work() - before;
             assert_eq!(builds, 0, "{edit:?} in {count} rows");
-            assert_eq!(page.reused(), (count - 1, 0), "{edit:?} in {count} rows");
+            assert_eq!(page.reused(), (0, 0), "{edit:?} in {count} rows");
             page.assert_same_as_fresh(&format!("{edit:?} in {count} rows"));
             (laid_out, shaped)
         });

@@ -82,6 +82,8 @@ impl FragmentTree {
         copy_of: impl Fn(FragmentId) -> Option<FragmentId>,
     ) {
         for (&id, layout) in &old.evicted_layouts {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             let (Some(from), Some(copy)) = (old.get(id), copy_of(id)) else {
                 continue;
             };

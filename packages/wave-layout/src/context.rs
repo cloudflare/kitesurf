@@ -4,6 +4,8 @@
 
 mod float_index;
 
+use std::rc::Rc;
+
 use self::float_index::{FloatIndex, block_end};
 use crate::{BoxId, FragmentId};
 use crate::geometry::{
@@ -501,6 +503,20 @@ impl ConstraintSpace {
             ..self.clone()
         }
     }
+    /// These constraints as far as the size of a box can depend on them. That is what the caches of
+    /// sizes and layouts have in their keys.
+    pub(crate) fn without_place(&self) -> Self {
+        let top_strut = MarginStrut {
+            ignores_quirky: self.top_strut.ignores_quirky,
+            ..MarginStrut::default()
+        };
+        Self {
+            top_strut,
+            keep_inline_band: self.keep_inline_band,
+            keep_inline_extent: self.keep_inline_extent,
+            ..self.without_position()
+        }
+    }
     fn write_common_constraints(&self, hasher: &mut Fnv1a) {
         hasher.write_f32(self.available.inline);
         hasher.write_f32(self.available.block);
@@ -705,6 +721,32 @@ fn canonical_f32_bits(value: f32) -> u64 {
 }
 
 struct Fnv1a(u64);
+
+/// Constraints that are compared with new ones. The cells of a table take turns with some for each
+/// column, so comparing with the last ones alone would share nothing there.
+const RECENT_SPACES: usize = 32;
+
+/// Constraints that many boxes have in common. A long page would otherwise need more memory for
+/// them than for its fragments.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSpaces {
+    recent: Vec<Rc<ConstraintSpace>>,
+}
+
+impl SharedSpaces {
+    pub(crate) fn share(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
+        let mut recent = self.recent.iter().rev();
+        if let Some(known) = recent.find(|known| ***known == space) {
+            return Rc::clone(known);
+        }
+        if self.recent.len() == RECENT_SPACES {
+            self.recent.remove(0);
+        }
+        let space = Rc::new(space);
+        self.recent.push(Rc::clone(&space));
+        space
+    }
+}
 
 impl Fnv1a {
     fn new() -> Self {

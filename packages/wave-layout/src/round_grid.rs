@@ -46,6 +46,8 @@ impl RoundBackup {
     /// Restore the previous pass's unrounded fragment geometry.
     pub(crate) fn restore(&mut self, tree: &mut FragmentTree) {
         for (id, rect) in saved(&self.rects) {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             if let Some(fragment) = tree.get_mut(id) {
                 fragment.border_rect = rect;
             }
@@ -281,6 +283,8 @@ fn round_fragment(
     parent: (f32, f32, f32, f32),
     use_cell_grid: bool,
 ) -> Option<(f32, f32, f32, f32)> {
+    #[cfg(test)]
+    crate::fragment_visits::visit();
     let fragment = tree.get(id).copied()?;
     let rect = rect_override.unwrap_or(fragment.border_rect);
     let (parent_x, parent_y, rounded_parent_x, rounded_parent_y) = parent;

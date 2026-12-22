@@ -15,7 +15,10 @@ pub mod far_text;
 pub mod fc;
 pub mod field_text;
 pub mod fragment;
+#[cfg(test)]
+mod fragment_visits;
 pub mod geometry;
+mod in_place;
 #[cfg(test)]
 mod lookup_steps;
 pub mod marker_chars;
@@ -240,8 +243,9 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
-        self.laid_out_with = Some(self.inputs(doc, text));
-        self.text_left = 0;
+        let inputs = self.inputs(doc, text);
+        let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
+        self.laid_out_with = Some(inputs);
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
@@ -259,6 +263,16 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
+        let mut needs_boxes =
+            structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
+        if !needs_boxes {
+            self.boxes.rename_texts(doc.replaced_texts());
+            let can_stay = incremental && has_same_inputs && !font_generation_changed;
+            if can_stay && self.lay_out_texts(doc, text, &dirty) {
+                return &self.fragments;
+            }
+        }
+        self.text_left = 0;
         let page_scroll = self.capture_scroll_offsets();
         let mut prev_fragments = std::mem::take(&mut self.fragments);
         self.round_backup.restore(&mut prev_fragments);
@@ -269,11 +283,6 @@ impl LayoutEngine {
             && !font_generation_changed;
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
-        }
-        let mut needs_boxes =
-            structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
-        if !needs_boxes {
-            self.boxes.rename_texts(doc.replaced_texts());
         }
         if !needs_boxes && reuse_allowed {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
@@ -418,6 +427,8 @@ impl LayoutEngine {
         let box_in = |tree: &FragmentTree, id| tree.get(id).map(|fragment| fragment.box_id);
         let mut copies = vec![None; old.slot_count()];
         for (from, to) in copied {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             if box_in(old, from) == box_in(&self.fragments, to) {
                 copies[from.index() as usize] = Some(to);
             }
@@ -842,24 +853,8 @@ impl LayoutEngine {
             band.1.max(abs_y + rect.height + 1.0),
         );
         space.abs_block_y = abs_y;
-        let mut exclusions = ExclusionSpace::new();
         let before = self.fragments.mark();
-        let new_id = {
-            let mut ctx = LayoutCtx::new(
-                Some(doc),
-                &self.boxes,
-                text,
-                &mut self.fragments,
-                &mut self.cache,
-            );
-            ctx.first_line_sources = std::mem::take(&mut self.first_line_sources);
-            ctx.suppress_cache = true;
-            ctx.cache_enabled = false;
-            ctx.has_cell_rows = self.round_grid.is_some();
-            let new_id = ctx.layout_child(fragment.box_id, &space, &mut exclusions);
-            self.first_line_sources = ctx.first_line_sources;
-            new_id
-        };
+        let (new_id, _) = self.lay_out_alone(doc, text, fragment.box_id, &space);
         // Where columns cut their text depends on its lines, and so does their height.
         // Evicted text has the height of its lines already.
         let is_columns = matches!(fragment.payload(), FragmentPayload::Columns(_));
@@ -883,6 +878,48 @@ impl LayoutEngine {
             parent_origin,
         );
         true
+    }
+
+    /// Do something for a box of the last layout, with what that layout had. It changes nothing for
+    /// the other boxes, so the cached layouts stay as they are.
+    fn rerun<R>(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        run: impl FnOnce(&mut LayoutCtx<'_>) -> R,
+    ) -> R {
+        let mut ctx = LayoutCtx::new(
+            Some(doc),
+            &self.boxes,
+            text,
+            &mut self.fragments,
+            &mut self.cache,
+        );
+        ctx.first_line_sources = std::mem::take(&mut self.first_line_sources);
+        ctx.is_rerun = true;
+        ctx.suppress_cache = true;
+        ctx.cache_enabled = false;
+        ctx.has_cell_rows = self.round_grid.is_some();
+        let result = run(&mut ctx);
+        self.first_line_sources = ctx.first_line_sources;
+        result
+    }
+
+    /// Lay out one box in a space that it had, and tell whether that is all of it. It is not if the
+    /// box left a positioned box or a float to those around it.
+    fn lay_out_alone(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        id: BoxId,
+        space: &ConstraintSpace,
+    ) -> (FragmentId, bool) {
+        self.rerun(doc, text, |ctx| {
+            let mut exclusions = ExclusionSpace::new();
+            let fragment = ctx.layout_child(id, space, &mut exclusions);
+            let is_complete = ctx.oof_candidates.is_empty() && exclusions.is_empty();
+            (fragment, is_complete)
+        })
     }
 
     /// The space for a part of text that a cut left without one. It is as wide as the part, which
@@ -1676,7 +1713,7 @@ mod tests {
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 60, "clean boxes are reused");
+        assert_eq!(engine.last_cache_hits(), 0, "clean boxes are not looked at");
         let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
         assert_eq!(measured, 1, "only the edited item measures its marker");
         assert_items_match_fresh(&doc, &engine, &["i0", "i29", "i30", "i31", "i59"]);

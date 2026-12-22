@@ -4,13 +4,18 @@
 
 //! Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
 
+mod requests;
+
 use rustc_hash::FxHashMap;
 use wave_dom::Document;
 
 use super::probe::Probed;
 use crate::box_tree::BoxTree;
+use crate::context::ConstraintSpace;
 use crate::geometry::IntrinsicSizes;
 use crate::BoxId;
+use requests::Requests;
+pub(crate) use requests::{Question, Request};
 
 /// Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
 #[derive(Clone, Debug, Default)]
@@ -20,6 +25,7 @@ pub(crate) struct MeasureCache {
     valid_from: Vec<u32>,
     intrinsic: FxHashMap<(BoxId, u64), Stamped<IntrinsicSizes>>,
     probed: FxHashMap<(BoxId, u64), Stamped<Probed>>,
+    requests: Requests,
     /// Entry count after the last prune, to prune again only once it has doubled.
     kept: usize,
     #[cfg(test)]
@@ -87,7 +93,40 @@ impl MeasureCache {
         );
     }
 
+    /// Take out an answer, so that the next one is a new one. It can be gone, because answers that
+    /// nobody asked for lately are dropped.
+    pub(crate) fn take_intrinsic(&mut self, box_id: BoxId, hash: u64) -> Option<IntrinsicSizes> {
+        let entry = self.intrinsic.remove(&(box_id, hash))?;
+        self.holds(box_id, entry.measured).then_some(entry.value)
+    }
+
+    pub(crate) fn note(&mut self, box_id: BoxId, question: Question, space: ConstraintSpace) {
+        let from = valid_from_at(&self.valid_from, box_id);
+        self.requests.note(box_id, question, space, self.pass, from);
+    }
+
+    /// Tell that something was read of a box without a note of what it was. An edit in it cannot
+    /// know then whether that is still the same.
+    pub(crate) fn lose_requests(&mut self, box_id: BoxId) {
+        self.requests.lose(box_id, self.pass);
+    }
+
+    pub(crate) fn has_lost_requests(&self, box_id: BoxId) -> bool {
+        let from = valid_from_at(&self.valid_from, box_id);
+        self.requests.has_lost(box_id, from)
+    }
+
+    pub(crate) fn requests_of(&self, box_id: BoxId) -> Vec<Request> {
+        let from = valid_from_at(&self.valid_from, box_id);
+        self.requests.of(box_id, from)
+    }
+
     pub(crate) fn invalidate(&mut self, box_id: BoxId) {
+        // A box can get another opacity without a pass, and then nobody asks about it again.
+        // What was not known about it before that still is not.
+        if self.has_lost_requests(box_id) {
+            self.requests.lose(box_id, self.pass + 1);
+        }
         let index = box_id.index() as usize;
         if self.valid_from.len() <= index {
             self.valid_from.resize(index + 1, 0);
@@ -101,6 +140,8 @@ impl MeasureCache {
         let moved = |box_id: BoxId, measured: u32| {
             new_id(box_id).filter(|_| measured >= valid_from_at(&valid_from, box_id))
         };
+        let from = |box_id: BoxId| valid_from_at(&valid_from, box_id);
+        self.requests.keep_boxes(&new_id, from);
         self.intrinsic = std::mem::take(&mut self.intrinsic)
             .into_iter()
             .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))
@@ -123,7 +164,8 @@ impl MeasureCache {
     /// `is_shared` says that something outside this cache relies on [`Self::holds`].
     pub(crate) fn begin_pass(&mut self, boxes: &BoxTree, doc: &Document, is_shared: bool) {
         self.pass += 1;
-        if !is_shared && self.intrinsic.is_empty() && self.probed.is_empty() {
+        let has_answers = !self.intrinsic.is_empty() || !self.probed.is_empty();
+        if !is_shared && !has_answers && self.requests.is_empty() {
             self.valid_from.clear();
             return;
         }
@@ -167,6 +209,8 @@ impl MeasureCache {
     }
 
     fn prune(&mut self) {
+        let from = |box_id: BoxId| valid_from_at(&self.valid_from, box_id);
+        self.requests.prune(from);
         let total = self.intrinsic.len() + self.probed.len();
         if total <= 2 * self.kept + 1024 {
             return;
@@ -572,6 +616,30 @@ mod tests {
             case.restore_container_width();
             case.assert_matches_fresh("width restored again");
         }
+    }
+
+    #[test]
+    fn a_lost_question_stays_lost_until_the_box_is_dirty_in_a_pass() {
+        let html = "<!doctype html><html><body><p id='p'>text</p></body></html>";
+        let (mut doc, mut text, mut engine) = incremental_layout(html);
+        let node = by_id(&doc, "p");
+        let fragments = engine.fragments();
+        let fragment = fragments.get(fragments.fragments_for_node(node)[0]);
+        let id = fragment.expect("fragment").box_id;
+        assert!(!engine.cache.measures.has_lost_requests(id));
+        engine.cache.measures.lose_requests(id);
+        for _ in 0..2 {
+            engine.cache.measures.invalidate(id);
+            assert!(engine.cache.measures.has_lost_requests(id));
+        }
+        for color in ["red", "blue"] {
+            let style = format!("width:90px;color:{color}");
+            doc.set_attr(node, style_attr(), NamespaceId::None, None, &style);
+            doc.mark_layout_dirty(node);
+            doc.resolve_styles();
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        }
+        assert!(!engine.cache.measures.has_lost_requests(id));
     }
 
     #[test]

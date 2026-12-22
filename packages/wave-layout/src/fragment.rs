@@ -9,6 +9,7 @@
 mod cold_data_tests;
 mod compact;
 mod layout_cache;
+mod look;
 
 use std::rc::Rc;
 
@@ -18,13 +19,14 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::context::{ConstraintSpace, OofCandidate};
+use crate::context::{ConstraintSpace, OofCandidate, SharedSpaces};
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId};
 
 pub use layout_cache::LayoutCache;
+pub(crate) use look::Look;
 
 const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
@@ -800,10 +802,6 @@ struct RecentRare {
 /// enough to find nearly all that are the same.
 const RECENT_RARE: usize = 8;
 
-/// Spaces that new text is compared with. The cells of a table take turns with one for each
-/// column, so comparing with the last one alone would share nothing there.
-const RECENT_SPACES: usize = 32;
-
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -848,7 +846,7 @@ pub struct FragmentTree {
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
-    recent_spaces: Vec<Rc<ConstraintSpace>>,
+    spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
     pending_oofs: FxHashMap<FragmentId, Vec<OofCandidate>>,
@@ -1248,24 +1246,11 @@ impl FragmentTree {
         lines_end: f32,
     ) {
         let layout = EvictedLayout {
-            space: self.share_space(space.without_position()),
+            space: self.spaces.share(space.without_position()),
             lines_end,
             shift: (0.0, 0.0),
         };
         self.evicted_layouts.insert(id, layout);
-    }
-
-    fn share_space(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
-        let mut recent = self.recent_spaces.iter().rev();
-        if let Some(known) = recent.find(|known| ***known == space) {
-            return Rc::clone(known);
-        }
-        if self.recent_spaces.len() == RECENT_SPACES {
-            self.recent_spaces.remove(0);
-        }
-        let space = Rc::new(space);
-        self.recent_spaces.push(Rc::clone(&space));
-        space
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
@@ -1356,14 +1341,22 @@ impl FragmentTree {
     /// Take out the stand-ins of all text that got its lines since `before`. The lines place the
     /// same inline elements, so a read would find each of those twice.
     pub(crate) fn drop_stand_ins(&mut self, before: &FragmentMark) {
+        self.drop_inline_boxes(before, Self::is_outdated_stand_in);
+    }
+
+    fn drop_inline_boxes(
+        &mut self,
+        before: &FragmentMark,
+        is_outdated: impl Fn(&Self, FragmentId) -> bool,
+    ) {
         for index in before.inline_log..self.inline_log.len() {
             let InlineChange::Line(node, _) = self.inline_log[index] else {
                 continue;
             };
-            let fragments = self.fragments_for_node(node).iter().copied();
-            let outdated: SmallVec<[FragmentId; 2]> = fragments
-                .filter(|&id| self.is_outdated_stand_in(id))
-                .collect();
+            let tree: &Self = self;
+            let fragments = tree.fragments_for_node(node).iter().copied();
+            let outdated: SmallVec<[FragmentId; 2]> =
+                fragments.filter(|&id| is_outdated(tree, id)).collect();
             for id in outdated {
                 self.unregister_node(Some(node), id);
                 self.replaced.insert(id, None);
@@ -1638,6 +1631,8 @@ impl FragmentTree {
             matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
         };
         for &id in &self.alloc_order {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             let Some(fragment) = self.get(id) else {
                 continue;
             };
@@ -1654,6 +1649,8 @@ impl FragmentTree {
         let parts = self.split_parts.iter();
         let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
         for (node, id) in nodes.chain(parts) {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
             if let Some(text) = self.current(id).and_then(evicted) {
                 index.entry(text).or_default().nodes.push(node);
             }
@@ -1720,6 +1717,8 @@ impl FragmentTree {
         src_id: FragmentId,
         mapping: &mut Vec<(FragmentId, FragmentId)>,
     ) -> Option<FragmentId> {
+        #[cfg(test)]
+        crate::fragment_visits::copy();
         let source = *src.get(src_id)?;
         let rare = if source.rare_idx == NO_RARE {
             None

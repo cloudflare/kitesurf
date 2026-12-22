@@ -60,7 +60,7 @@ impl LayoutEngine {
 
     /// Everything around a scrolled box. Text that gets its lines back also gets new inline blocks,
     /// and one that was scrolled would be at its start again.
-    fn around_scrolled(&self) -> FxHashSet<FragmentId> {
+    pub(crate) fn around_scrolled(&self) -> FxHashSet<FragmentId> {
         let offsets = self.scroll.offsets();
         let scrolled = offsets.filter(|&(_, offset)| offset != PhysicalPoint::default());
         let parent = |&id: &FragmentId| self.fragments.get(id)?.parent;

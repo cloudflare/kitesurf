@@ -21,6 +21,10 @@ impl<'a> DirtyNodes<'a> {
         Self { doc, nodes }
     }
 
+    pub(crate) fn nodes(&self) -> &[NodeId] {
+        &self.nodes
+    }
+
     /// Text has no style of its own, so every box keeps the style it has. Looking for the boxes of
     /// restyled elements would be in vain.
     pub(crate) fn are_only_texts(&self) -> bool {

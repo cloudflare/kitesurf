@@ -533,7 +533,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 let p = padding_edges(style, basis);
                 let b = cell_border(style, col, &cell);
                 let inset = if vertical { p[0] + p[2] + b[0] + b[2] } else { p[1] + p[3] + b[1] + b[3] };
-                let content = measure_cell_content(self.ctx, cell.box_id, self.space);
+                let content = self.ctx.measure_cell(cell.box_id, self.space);
                 let (min_inline, max_inline, inline_style) = if vertical {
                     (style.min_height, style.max_height, style.height)
                 } else {
@@ -824,7 +824,7 @@ fn cell_width_border_value(style: &BoxStyle, value: LengthPctAuto, basis: f32, i
     }
 }
 #[rustfmt::skip]
-fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+pub(super) fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
     let boxes = ctx.boxes;
     let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
     if node.is_inline_dom_direct() {
