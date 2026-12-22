@@ -28,12 +28,11 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
     mark_slots_clean(doc, shadow_root);
     // A restyle only reports changed styles, and a node can change slots without one. Its box
     // still moves, so this needs the same damage as moving the node in the DOM.
-    let reassigned = slots
-        .iter()
-        .zip(&previous)
-        .any(|(slot, assigned)| doc.slot_assignments.get(slot) != assigned.as_ref());
-    if reassigned {
-        doc.mark_damage(Damage::ALL);
+    for (&slot, assigned) in slots.iter().zip(&previous) {
+        if doc.slot_assignments.get(&slot) != assigned.as_ref() {
+            doc.mark_damage(Damage::ALL);
+            doc.mark_layout_dirty(slot);
+        }
     }
 }
 
