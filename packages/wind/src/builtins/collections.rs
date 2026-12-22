@@ -6,6 +6,7 @@
 
 mod finalization;
 mod iterable_fast;
+pub(crate) use iterable_fast::plain_array_values;
 #[cfg(test)]
 mod iterable_tests;
 #[cfg(test)]
