@@ -768,8 +768,14 @@ mod tests {
             to_fixed(-2.949029909160572e-18, 20).unwrap(),
             "-0.00000000000000000295"
         );
-        assert_eq!(to_fixed(5e-324, 100).unwrap(), format!("0.{}", "0".repeat(100)));
-        assert_eq!(to_fixed(999999999999999900000.0, 1).unwrap(), "999999999999999868928.0");
+        assert_eq!(
+            to_fixed(5e-324, 100).unwrap(),
+            format!("0.{}", "0".repeat(100))
+        );
+        assert_eq!(
+            to_fixed(999999999999999900000.0, 1).unwrap(),
+            "999999999999999868928.0"
+        );
         assert_eq!(to_fixed(-0.0, 2).unwrap(), "0.00");
         assert_eq!(to_fixed(1.35, 1).unwrap(), "1.4");
         assert_eq!(to_fixed(1.25, 1).unwrap(), "1.3");

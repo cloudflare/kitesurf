@@ -152,21 +152,6 @@ impl StringArena {
             Stored::Utf16(_) => None,
         }
     }
-
-    /// Stores text that was built for this string alone. `intern_latin1` copies its argument,
-    /// which would double the work of building a long result.
-    pub(crate) fn adopt_latin1(&mut self, bytes: Vec<u8>) -> StringId {
-        if bytes.len() < 2 {
-            return self.intern_latin1(&bytes);
-        }
-        if !bytes.is_ascii() {
-            return self.alloc_with_ascii(StringKind::Latin1(bytes.into_boxed_slice()), false);
-        }
-        match String::from_utf8(bytes) {
-            Ok(text) => self.alloc_with_ascii(StringKind::Ascii(text.into_boxed_str()), true),
-            Err(error) => self.intern_latin1(error.as_bytes()),
-        }
-    }
 }
 
 #[cfg(test)]
