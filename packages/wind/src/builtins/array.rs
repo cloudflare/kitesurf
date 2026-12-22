@@ -11,7 +11,7 @@ mod from;
 mod from_async;
 mod generic;
 mod iter_slots;
-mod join;
+pub(crate) mod join;
 mod ops;
 pub(crate) use ops::{iterator_at, iterator_step};
 mod sort_host;

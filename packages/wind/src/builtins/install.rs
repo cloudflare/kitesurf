@@ -137,6 +137,7 @@ pub fn install_bootstrap_realm(
     let intrinsics = super::bootstrap::install(vm, host)?;
     let mut intrinsics = install_all(vm, host, intrinsics);
     crate::vm::install_host_classes(vm, host, &mut intrinsics);
+    crate::vm::mark_shortcuts(vm);
     vm.chunks.mark_builtins();
     vm.installing_builtins = false;
     Ok(intrinsics)
