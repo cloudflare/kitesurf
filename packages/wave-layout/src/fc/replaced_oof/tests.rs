@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
+use crate::context::OofStaticPosition;
 use crate::fragment::{Fragment, FragmentTree, LayoutCache};
 use crate::style_extract::LengthPct;
 use wave_text::TextContext;
@@ -74,9 +75,18 @@ fn meta(w: Option<f32>, h: Option<f32>, r: Option<f32>) -> BoxMetadata {
 }
 
 fn run_oof(
+    style: BoxStyle,
+    static_pos: OofStaticPosition,
+    is_fixed: bool,
+) -> (PhysicalRect, Fragment, PhysicalEdges, bool) {
+    run_oof_in(style, static_pos, is_fixed, None)
+}
+
+fn run_oof_in(
     mut style: BoxStyle,
     static_pos: OofStaticPosition,
     is_fixed: bool,
+    inline_cb_rect: Option<PhysicalRect>,
 ) -> (PhysicalRect, Fragment, PhysicalEdges, bool) {
     style.position = if is_fixed {
         PositionKind::Fixed
@@ -97,12 +107,8 @@ fn run_oof(
     let cb_rect = rect(5.0, 7.0, 200.0, 100.0);
     let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
     let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
-    let candidate = OofCandidate {
-        box_id: child,
-        static_pos,
-        is_fixed,
-        inline_cb_owner: Some(cb_box),
-    };
+    let mut candidate = OofCandidate::new(child, static_pos, is_fixed);
+    candidate.inline_cb_rect = inline_cb_rect;
     layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
     let mut children = ctx.fragments.children(cb_frag);
     let child_frag = children.next().expect("oof child fragment");
@@ -191,7 +197,11 @@ fn oof_left_right_stretch() {
         height: px(40.0),
         inset: [AUTO, px(20.0), AUTO, px(10.0)],
     };
-    let (rect, fragment, _margin, appended) = run_oof(style, OofStaticPosition::default(), false);
+    let at = OofStaticPosition {
+        y: 7.0,
+        ..OofStaticPosition::default()
+    };
+    let (rect, fragment, _margin, appended) = run_oof(style, at, false);
     assert_rect(rect, 15.0, 7.0, 170.0, 40.0);
     assert!(fragment.is_positioned() && appended);
 }
@@ -224,13 +234,12 @@ fn oof_auto_margins_center_and_clamp_on_overflow() {
 fn oof_static_position_fixed_viewport_and_inline_cb() {
     let box_style = style! { width: px(80.0), height: px(30.0) };
     let static_pos = OofStaticPosition {
-        inline_offset: 12.0,
-        block_offset: 24.0,
-        inline_cb_rect: None,
-        inline_end: false,
+        x: 12.0,
+        y: 24.0,
+        ..OofStaticPosition::default()
     };
     let (r, _, _, _) = run_oof(box_style.clone(), static_pos, false);
-    assert_rect(r, 17.0, 31.0, 80.0, 30.0);
+    assert_rect(r, 12.0, 24.0, 80.0, 30.0);
     let fixed = style! {
         width: px(100.0),
         height: px(50.0),
@@ -238,13 +247,13 @@ fn oof_static_position_fixed_viewport_and_inline_cb() {
     };
     let (r, _, _, _) = run_oof(fixed, OofStaticPosition::default(), true);
     assert_rect(r, 10.0, 20.0, 100.0, 50.0);
-    let inline_pos = OofStaticPosition {
-        inline_offset: 5.0,
-        block_offset: 7.0,
-        inline_cb_rect: Some(rect(30.0, 40.0, 120.0, 60.0)),
-        inline_end: false,
+    let inline_rect = rect(30.0, 40.0, 120.0, 60.0);
+    let at = OofStaticPosition {
+        x: 35.0,
+        y: 47.0,
+        ..OofStaticPosition::default()
     };
-    let (r, _, _, _) = run_oof(box_style, inline_pos, false);
+    let (r, _, _, _) = run_oof_in(box_style, at, false, Some(inline_rect));
     assert_rect(r, 35.0, 47.0, 80.0, 30.0);
 }
 

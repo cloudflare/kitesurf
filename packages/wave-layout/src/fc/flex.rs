@@ -311,7 +311,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         let child_style = boxes.style_by_id(node.style_id);
         if is_oof(child_style) {
             let index = ctx.oof_candidates.len();
-            ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos: OofStaticPosition::default(), is_fixed: child_style.position == PositionKind::Fixed, inline_cb_owner: None });
+            ctx.oof_candidates.push(OofCandidate::new(child, OofStaticPosition::default(), child_style.position == PositionKind::Fixed));
             oof_entries.push((index, child));
         } else { child_ids.push(child); }
     }
@@ -430,10 +430,6 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         lines[0].cross = if is_row { content_block } else { content_inline };
     }
     let container_cross = if is_row { content_block } else { content_inline };
-    for &(index, child) in &oof_entries {
-        let pos = oof_static_position(ctx, child, &cfg, content_block, [pad_log[0], pad_log[2]]);
-        if let Some(candidate) = ctx.oof_candidates.get_mut(index) { candidate.static_pos = pos; }
-    }
     let cross_ctx = AxisCtx { is_inline: !is_row, reverse: cross_reverse, mode: style.writing_mode, dir: style.direction, item_mode: style.writing_mode, item_dir: style.direction };
     align_lines(lines, style.align_content, container_cross, cross_gap, style.flex_wrap, cross_ctx);
     for line in lines.iter() {
@@ -577,6 +573,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             }
             last_baseline = Some(base);
         }
+    }
+    for &(index, child) in &oof_entries {
+        let pos = oof_static_position(ctx, child, &cfg, content_block, [pad_log[0], pad_log[2]], container_phys);
+        if let Some(candidate) = ctx.oof_candidates.get_mut(index) { candidate.static_pos = pos; }
     }
     let oof_before = ctx.fragments.children(container_frag).count();
     let laid_oof = take_flex_oof(ctx, box_id, style, oof_mark, container_frag, container_phys, border, space);
@@ -1123,7 +1123,7 @@ mod helpers {
         let size = ctx.probe(child, cs).size;
         if cs.writing_mode.is_vertical() { size.width } else { size.height }
     }
-    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2]) -> OofStaticPosition {
+    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2], container: PhysicalSize) -> OofStaticPosition {
         let style = cfg.style;
         let measure = measure_space_cfg(cfg);
         let Some(node) = ctx.boxes.get(child) else { return OofStaticPosition::default() };
@@ -1162,7 +1162,12 @@ mod helpers {
         let main_logical = if cfg.main_reverse { main_size - (main_coord + main_border) } else { main_coord };
         let cross_logical = if cfg.cross_reverse { cross_size - (cross_coord + cross_border) } else { cross_coord };
         let (inline_from_content, block_from_content) = if cfg.is_row { (main_logical, cross_logical) } else { (cross_logical, main_logical) };
-        OofStaticPosition { inline_offset: origin_pad[0] + inline_from_content, block_offset: origin_pad[1] + block_from_content, inline_cb_rect: None, inline_end: false }
+        let margin_box = LogicalRect {
+            origin: LogicalPoint { inline: origin_pad[0] + inline_from_content, block: origin_pad[1] + block_from_content },
+            size: LogicalSize { inline: border_i + m_inline[0] + m_inline[1], block: border_b + m_block[0] + m_block[1] },
+        };
+        let rect = margin_box.to_physical(container, mode, dir);
+        OofStaticPosition { x: rect.x, y: rect.y, ..OofStaticPosition::default() }
     }
     pub(super) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
@@ -1567,8 +1572,8 @@ mod tests {
         layout_flex(&mut ctx, flex, &space);
         assert_eq!(ctx.oof_candidates.len(), 1);
         let pos = ctx.oof_candidates[0].static_pos;
-        assert!((pos.inline_offset - 90.0).abs() < 1e-3, "inline={}", pos.inline_offset);
-        assert!((pos.block_offset - 45.0).abs() < 1e-3, "block={}", pos.block_offset);
+        assert!((pos.x - 90.0).abs() < 1e-3, "inline={}", pos.x);
+        assert!((pos.y - 45.0).abs() < 1e-3, "block={}", pos.y);
     }
 
     #[test]

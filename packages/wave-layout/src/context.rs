@@ -2,8 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::BoxId;
-use crate::geometry::{Direction, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize, WritingMode};
+use crate::{BoxId, FragmentId};
+use crate::geometry::{
+    Direction, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize,
+    WritingMode,
+};
 
 /// Collapsed margin state: max positive plus min negative margin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -526,15 +529,45 @@ impl ConstraintSpace {
     }
 }
 
-/// Static position of an out-of-flow box relative to its containing block.
+/// Static position of an out-of-flow box: a point from the top left of the border box that
+/// [`OofCandidate::origin`] names, and the sides of the box's margin box that touch it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OofStaticPosition {
-    pub inline_offset: f32,
-    pub block_offset: f32,
-    pub inline_cb_rect: Option<PhysicalRect>,
-    /// The box's inline-end edge, not its start, sits at `inline_offset`: mirroring the position
-    /// into an opposite-direction parent keeps the box on its own container's start side.
-    pub inline_end: bool,
+    pub x: f32,
+    pub y: f32,
+    /// The right side of the margin box is at `x`, not its left side.
+    pub x_end: bool,
+    /// The bottom side of the margin box is at `y`, not its top side.
+    pub y_end: bool,
+}
+
+impl OofStaticPosition {
+    /// The position with its start sides at `point`, counted from the start edges of a border box
+    /// of `size`.
+    pub fn at_start(
+        point: LogicalPoint,
+        size: PhysicalSize,
+        mode: WritingMode,
+        dir: Direction,
+    ) -> Self {
+        let rect = LogicalRect {
+            origin: point,
+            size: LogicalSize::default(),
+        }
+        .to_physical(size, mode, dir);
+        let start = LogicalEdges {
+            inline_start: 1.0,
+            block_start: 1.0,
+            ..LogicalEdges::default()
+        }
+        .to_physical(mode, dir);
+        Self {
+            x: rect.x,
+            y: rect.y,
+            x_end: start.right > 0.0,
+            y_end: start.bottom > 0.0,
+        }
+    }
 }
 
 /// Out-of-flow box waiting for containing-block resolution.
@@ -542,8 +575,33 @@ pub struct OofStaticPosition {
 pub struct OofCandidate {
     pub box_id: BoxId,
     pub static_pos: OofStaticPosition,
+    /// The fragment that the static position counts from, or `None` while it is being laid out.
+    pub origin: Option<FragmentId>,
     pub is_fixed: bool,
+    /// The box that gives this one a containing block other than its own padding box.
     pub inline_cb_owner: Option<BoxId>,
+    pub inline_cb_rect: Option<PhysicalRect>,
+}
+
+impl OofCandidate {
+    pub fn new(box_id: BoxId, static_pos: OofStaticPosition, is_fixed: bool) -> Self {
+        Self {
+            box_id,
+            static_pos,
+            origin: None,
+            is_fixed,
+            inline_cb_owner: None,
+            inline_cb_rect: None,
+        }
+    }
+
+    /// Resolve this box against `rect` if `owner` turns out to be its containing block.
+    #[must_use]
+    pub fn with_containing_rect(mut self, owner: BoxId, rect: PhysicalRect) -> Self {
+        self.inline_cb_owner = Some(owner);
+        self.inline_cb_rect = Some(rect);
+        self
+    }
 }
 
 fn canonical_f32_bits(value: f32) -> u64 {
@@ -614,11 +672,12 @@ impl Fnv1a {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
+        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut,
         OofStaticPosition, SubgridTracks,
     };
-    use crate::BoxId;
-    use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, WritingMode};
+    use crate::geometry::{
+        Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, WritingMode,
+    };
 
     fn rect(inline: f32, block: f32, inline_size: f32, block_size: f32) -> LogicalRect {
         LogicalRect {
@@ -836,23 +895,24 @@ mod tests {
     }
 
     #[test]
-    fn oof_types_preserve_static_position_and_fixed_flag() {
-        let box_id = BoxId::from_index(2).expect("index maps to a box id");
-        let static_pos = OofStaticPosition {
-            inline_offset: 12.0,
-            block_offset: 34.0,
-            inline_cb_rect: None,
-            inline_end: false,
+    fn a_static_position_touches_the_start_sides_of_its_container() {
+        let size = PhysicalSize {
+            width: 100.0,
+            height: 60.0,
         };
-        let candidate = OofCandidate {
-            box_id,
-            static_pos,
-            is_fixed: true,
-            inline_cb_owner: None,
+        let point = LogicalPoint {
+            inline: 10.0,
+            block: 20.0,
         };
-        assert_eq!(candidate.box_id, box_id);
-        assert_eq!(candidate.static_pos, static_pos);
-        assert!(candidate.is_fixed);
-        assert!(OofStaticPosition::default().inline_cb_rect.is_none());
+        let at = |mode, dir| {
+            let pos = OofStaticPosition::at_start(point, size, mode, dir);
+            (pos.x, pos.y, pos.x_end, pos.y_end)
+        };
+        use {Direction::*, WritingMode::*};
+        assert_eq!(at(HorizontalTb, Ltr), (10.0, 20.0, false, false));
+        assert_eq!(at(HorizontalTb, Rtl), (90.0, 20.0, true, false));
+        assert_eq!(at(VerticalRl, Ltr), (80.0, 10.0, true, false));
+        assert_eq!(at(VerticalLr, Rtl), (20.0, 50.0, false, true));
+        assert_eq!(at(SidewaysLr, Ltr), (20.0, 50.0, false, true));
     }
 }

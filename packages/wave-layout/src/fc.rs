@@ -226,6 +226,9 @@ impl<'a> LayoutCtx<'a> {
         if let Some(node) = self.boxes.split_block_node(box_id) {
             self.fragments.register_split_block(node, frag_id);
         }
+        for candidate in &mut self.oof_candidates[oof_mark..] {
+            candidate.origin.get_or_insert(frag_id);
+        }
         if self.boxes.has_split_inlines() && self.oof_candidates.len() > oof_mark {
             self.resolve_split_inline_oofs(box_id, frag_id, oof_mark, space);
         }

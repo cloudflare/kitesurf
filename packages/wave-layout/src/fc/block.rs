@@ -4,7 +4,7 @@
 
 //! Block formatting context layout: intrinsic sizing, margin collapse, floats, and BFCs.
 
-use crate::box_tree::{BoxKind, BoxTree};
+use crate::box_tree::BoxKind;
 use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
@@ -23,35 +23,6 @@ use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
 
-/// Move a static position by a distance along the axes of a box around it. The position itself
-/// is stored along the axes of the out-of-flow box, which may be orthogonal to those.
-pub(super) fn move_static_position(
-    boxes: &BoxTree,
-    candidate: &mut OofCandidate,
-    mode: WritingMode,
-    dir: Direction,
-    inline: f32,
-    block: f32,
-) {
-    let is_vertical = boxes
-        .style(candidate.box_id)
-        .is_some_and(|style| style.writing_mode.is_vertical());
-    let position = &mut candidate.static_pos;
-    if is_vertical == mode.is_vertical() {
-        position.inline_offset += inline;
-        position.block_offset += block;
-        return;
-    }
-    let line_reversed = (dir == Direction::Rtl) != (mode == WritingMode::SidewaysLr);
-    let along_line = if line_reversed { -inline } else { inline };
-    let across = if mode.is_vertical() && mode.starts_right() {
-        -block
-    } else {
-        block
-    };
-    position.inline_offset += across;
-    position.block_offset += along_line;
-}
 pub(crate) use inner::{
     intrinsic_block_basis, clear_flags, logical_place, ratio_block_from_inline, ratio_border_box,
     ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
@@ -420,7 +391,7 @@ mod inner {
             definite_content_block: explicit_content, child_pct_block,
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
-            border_block_start: edges.logical.border.block_start,
+            border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
             scroll_end, reverse_x, reverse_y,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
@@ -524,13 +495,14 @@ mod inner {
                     fragment.border_rect.y += dy;
                 }
             }
-            for candidate in ctx.oof_candidates.iter_mut().skip(oof_mark) {
-                if candidate.inline_cb_owner.is_none() {
-                    candidate.static_pos.block_offset += align_shift;
-                }
-            }
             border_rect.x += dx;
             border_rect.y += dy;
+        }
+        // Only now is the size known that these positions are converted with.
+        for candidate in ctx.oof_candidates[oof_mark..].iter_mut().filter(|candidate| candidate.origin.is_none()) {
+            let OofStaticPosition { x: inline, y: block, .. } = candidate.static_pos;
+            let point = LogicalPoint { inline, block: block + align_shift };
+            candidate.static_pos = OofStaticPosition::at_start(point, border_phys, mode, style.direction);
         }
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
         let ink_overflow = union_rect(border_local, ink);
@@ -572,7 +544,7 @@ mod inner {
         ctx: &'a mut LayoutCtx<'b>, exclusions: &'a mut ExclusionSpace, space: &'a ConstraintSpace,
         content_inline: f32, content_phys: PhysicalSize, definite_content_block: Option<f32>, child_pct_block: Option<f32>,
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
-        border_block_start: f32,
+        border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
@@ -628,39 +600,13 @@ mod inner {
                 };
                 inline_offset = self.logical_padding.inline_start + local_start + indent + align;
             }
+            // Logical until the size of this box is known.
             let static_pos = OofStaticPosition {
-                inline_offset,
-                block_offset: self.logical_padding.block_start + self.cursor + self.pending.sum(),
-                inline_cb_rect: None,
-                inline_end: false,
+                x: self.border_start.inline + inline_offset,
+                y: self.border_start.block + self.logical_padding.block_start + self.cursor + self.pending.sum(),
+                ..OofStaticPosition::default()
             };
-            self.ctx.oof_candidates.push(OofCandidate { box_id: child, static_pos, is_fixed: style.position == PositionKind::Fixed, inline_cb_owner: None });
-        }
-
-        fn mirror_oof_candidates(&mut self, mark: usize, child: &BoxStyle, border: PhysicalEdges, child_inline: f32) {
-            if child.direction == self.dir || child.writing_mode != self.mode { return; }
-            let border_logical = physical_edges_to_logical(border, self.mode, self.dir);
-            let padding_inline = child_inline - border_logical.inline_start - border_logical.inline_end;
-            let boxes = self.ctx.boxes;
-            for candidate in self.ctx.oof_candidates.iter_mut().skip(mark) {
-                // Grid writes its children's static positions in the containing block's direction
-                // already; every other producer measures from its own inline start.
-                let owner = candidate.inline_cb_owner.and_then(|owner| boxes.get(owner));
-                if owner.is_some_and(|node| node.kind == BoxKind::Grid) { continue; }
-                candidate.static_pos.inline_offset = padding_inline - candidate.static_pos.inline_offset;
-                candidate.static_pos.inline_end = !candidate.static_pos.inline_end;
-            }
-        }
-
-        fn translate_oof_candidates(&mut self, mark: usize, border: PhysicalEdges, inline_origin: f32, block_origin: f32, rel_inline: f32, rel_block: f32) {
-            if mark >= self.ctx.oof_candidates.len() { return; }
-            let border_logical = physical_edges_to_logical(border, self.mode, self.dir);
-            let inline_base = self.logical_padding.inline_start + inline_origin + rel_inline + border_logical.inline_start;
-            let block_base = self.logical_padding.block_start + block_origin + rel_block + border_logical.block_start;
-            let boxes = self.ctx.boxes;
-            for candidate in self.ctx.oof_candidates.iter_mut().skip(mark) {
-                move_static_position(boxes, candidate, self.mode, self.dir, inline_base, block_base);
-            }
+            self.ctx.oof_candidates.push(OofCandidate::new(child, static_pos, style.position == PositionKind::Fixed));
         }
 
         fn child_space(&self, child_style: &BoxStyle) -> ConstraintSpace {
@@ -759,14 +705,13 @@ mod inner {
                     }
                 }
             };
-            let oof_mark = self.ctx.oof_candidates.len();
             let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline, orthogonal);
             let physical_margin = logical_to_physical_margins(margins, self.mode, self.dir);
             self.ctx.fragments.set_margin(fragment, physical_margin);
             if let Some(fragment) = self.ctx.fragments.get_mut(fragment) {
                 fragment.set_float(true);
             }
-            let Some((border_rect, border_edges)) = self.ctx.fragments.get(fragment).map(|f| (f.border_rect, f.border(self.ctx.fragments))) else { return };
+            let Some(border_rect) = self.ctx.fragments.get(fragment).map(|f| f.border_rect) else { return };
             let child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
             let child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
             let outer_inline = (child_inline + margins.inline_start.unwrap_or(0.0) + margins.inline_end.unwrap_or(0.0)).max(0.0);
@@ -793,13 +738,10 @@ mod inner {
                 self.exclusions.add_float(FloatExclusion { rect, side });
             }
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
-            let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
             let inline_origin = inline_pos + margins.inline_start.unwrap_or(0.0);
             let block_origin = band_y + margins.block_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, block_origin, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
-            self.mirror_oof_candidates(oof_mark, style, border_edges, child_inline);
-            self.translate_oof_candidates(oof_mark, border_edges, inline_origin, block_origin, rel_inline, rel_block);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
             if style.position == PositionKind::Sticky {
@@ -862,7 +804,7 @@ mod inner {
             if plan.mirrored {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
-            self.place_in_flow(child, style, kind, &plan, oof_mark, fragment, intrinsic);
+            self.place_in_flow(child, style, kind, &plan, fragment, intrinsic);
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -934,7 +876,7 @@ mod inner {
 
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, oof_mark: usize, fragment: FragmentId, intrinsic: IntrinsicSizes) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment: FragmentId, intrinsic: IntrinsicSizes) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
             let (avoid_floats, child_bfc) = (*avoid_floats, *child_bfc);
@@ -943,7 +885,6 @@ mod inner {
             let Some(fragment_ref) = self.ctx.fragments.get(fragment) else { return };
             let mut margin = fragment_ref.margin(self.ctx.fragments);
             let border_rect = fragment_ref.border_rect;
-            let border_edges = fragment_ref.border(self.ctx.fragments);
             let orthogonal = style.writing_mode != self.mode;
             let mut margin_logical = if orthogonal {
                 edges.logical.margin
@@ -1054,12 +995,9 @@ mod inner {
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
-            let (rel_inline, rel_block) = physical_delta_to_logical(rel_x, rel_y, self.mode, self.dir);
             let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
-            self.mirror_oof_candidates(oof_mark, style, border_edges, child_inline);
-            self.translate_oof_candidates(oof_mark, border_edges, inline_origin, placed_border_top, rel_inline, rel_block);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
             if advance_cursor {
@@ -1116,7 +1054,7 @@ mod inner {
                 let probed = self.ctx.measure_fragment(fragment_id);
                 let base = probed.block_baseline(self.mode, false);
                 let last = probed.block_baseline(self.mode, true);
-                let offset = self.border_block_start + self.logical_padding.block_start + block_offset;
+                let offset = self.border_start.block + self.logical_padding.block_start + block_offset;
                 if let Some(base) = base {
                     if self.first_baseline.is_none() { self.first_baseline = Some(offset + base); }
                     self.last_baseline = last.map(|value| offset + value);
@@ -1343,24 +1281,6 @@ mod inner {
         values[bs] = margins.block_start.unwrap_or(0.0);
         values[be] = margins.block_end.unwrap_or(0.0);
         PhysicalEdges { top: values[0], right: values[1], bottom: values[2], left: values[3] }
-    }
-
-    fn physical_delta_to_logical(dx: f32, dy: f32, mode: WritingMode, dir: Direction) -> (f32, f32) {
-        if mode.is_vertical() {
-            let block = match mode {
-                WritingMode::VerticalRl | WritingMode::SidewaysRl => -dx,
-                _ => dx,
-            };
-            let inline_start_top = match mode {
-                WritingMode::SidewaysLr => dir == Direction::Rtl,
-                _ => dir == Direction::Ltr,
-            };
-            let inline = if inline_start_top { dy } else { -dy };
-            (inline, block)
-        } else {
-            let inline = if dir == Direction::Ltr { dx } else { -dx };
-            (inline, dy)
-        }
     }
 
     fn logical_inline_extent(edges: &ResolvedEdges) -> f32 {
@@ -1894,67 +1814,6 @@ mod inner {
             alloc(&mut tree, Some(nested), BoxKind::Block, style! { float: FloatSide::Left, width: p(80.0), height: p(40.0) });
             let result = run(&tree, root, &viewport());
             close(find(&result.fragments, result.root, nested).border_rect.height, 40.0);
-        }
-
-        #[test]
-        fn oof_static_position_bubbles_translated_and_mirrors_rtl() {
-            let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0), height: p(100.0), position: PositionKind::Relative, overflow_y: OverflowMode::Hidden });
-            let wrapper = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                margin: [p(30.0), p(0.0), p(0.0), p(20.0)], padding: [lp(7.0), lp(0.0), lp(0.0), lp(5.0)],
-                border: [2.0, 0.0, 0.0, 3.0], height: p(50.0)
-            });
-            let abs = alloc(&mut tree, Some(wrapper), BoxKind::Block, style! { position: PositionKind::Absolute, width: p(10.0), height: p(10.0) });
-            let result = run(&tree, root, &viewport());
-            assert_eq!(result.oof.len(), 1);
-            assert_eq!(result.oof[0].box_id, abs);
-            close(result.oof[0].static_pos.inline_offset, 28.0);
-            close(result.oof[0].static_pos.block_offset, 39.0);
-
-            for (direction, expected) in [(Direction::Ltr, 6.0), (Direction::Rtl, 4.0)] {
-                let mut tree = BoxTree::new();
-                let root = alloc(&mut tree, None, BoxKind::Block, style! {
-                    width: p(200.0), height: p(100.0), position: PositionKind::Relative, overflow_y: OverflowMode::Hidden,
-                    direction: direction, padding: [lp(0.0), lp(4.0), lp(0.0), lp(6.0)]
-                });
-                alloc(&mut tree, Some(root), BoxKind::Block, style! { position: PositionKind::Absolute, width: p(30.0), height: p(10.0) });
-                let result = run(&tree, root, &viewport());
-                assert_eq!(result.oof.len(), 1);
-                close(result.oof[0].static_pos.inline_offset, expected);
-            }
-        }
-
-        #[test]
-        fn oof_static_position_mirrors_across_direction_changes() {
-            let abs = || style! { position: PositionKind::Absolute, width: p(30.0), height: p(10.0) };
-            let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(300.0) });
-            let rtl = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                direction: Direction::Rtl, width: p(200.0),
-                margin: [p(0.0), p(0.0), p(0.0), p(20.0)], padding: [lp(0.0), lp(10.0), lp(0.0), lp(0.0)]
-            });
-            alloc(&mut tree, Some(rtl), BoxKind::Block, abs());
-            let ltr = alloc(&mut tree, Some(rtl), BoxKind::Block, style! { padding: [lp(0.0), lp(0.0), lp(0.0), lp(7.0)] });
-            alloc(&mut tree, Some(ltr), BoxKind::Block, abs());
-            let result = run(&tree, root, &viewport());
-            assert_eq!(result.oof.len(), 2);
-            close(result.oof[0].static_pos.inline_offset, 220.0);
-            assert!(result.oof[0].static_pos.inline_end);
-            close(result.oof[1].static_pos.inline_offset, 27.0);
-            assert!(!result.oof[1].static_pos.inline_end);
-
-            let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(320.0) });
-            alloc(&mut tree, Some(root), BoxKind::Block, style! { float: FloatSide::Left, width: p(150.0), height: p(10.0) });
-            let rtl_float = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                float: FloatSide::Left, direction: Direction::Rtl, width: p(50.0), height: p(10.0),
-                padding: [lp(0.0), lp(100.0), lp(0.0), lp(0.0)]
-            });
-            alloc(&mut tree, Some(rtl_float), BoxKind::Block, abs());
-            let result = run(&tree, root, &viewport());
-            assert_eq!(result.oof.len(), 1);
-            close(result.oof[0].static_pos.inline_offset, 200.0);
-            assert!(result.oof[0].static_pos.inline_end);
         }
 
         #[test]

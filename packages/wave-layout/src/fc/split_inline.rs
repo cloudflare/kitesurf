@@ -53,35 +53,10 @@ impl LayoutCtx<'_> {
                 self.oof_candidates.append(&mut candidates);
                 continue;
             };
-            self.anchor_to_split(&mut candidates, container, fragment, rect);
+            for candidate in &mut candidates {
+                *candidate = candidate.with_containing_rect(container, rect);
+            }
             replaced_oof::layout_oof_candidates(self, fragment, rect, viewport, candidates);
-        }
-    }
-
-    /// Static positions count from the padding box of `container` so far.
-    fn anchor_to_split(
-        &self,
-        candidates: &mut [OofCandidate],
-        container: BoxId,
-        fragment: FragmentId,
-        rect: PhysicalRect,
-    ) {
-        let border = self
-            .fragments
-            .get(fragment)
-            .map(|fragment| fragment.border(self.fragments))
-            .unwrap_or_default();
-        let vertical = self
-            .boxes
-            .style(container)
-            .is_some_and(|style| style.writing_mode.is_vertical());
-        let (dx, dy) = (rect.x - border.left, rect.y - border.top);
-        let (inline, block) = if vertical { (dy, dx) } else { (dx, dy) };
-        for candidate in candidates {
-            candidate.static_pos.inline_offset -= inline;
-            candidate.static_pos.block_offset -= block;
-            candidate.static_pos.inline_cb_rect = Some(rect);
-            candidate.inline_cb_owner = Some(container);
         }
     }
 
@@ -117,7 +92,7 @@ impl LayoutCtx<'_> {
             .map(|style| (style.border, style.direction))?;
         let mut pieces: Vec<PhysicalRect> = Vec::new();
         for (index, &part) in self.fragments.split_parts(node).iter().enumerate() {
-            let origin = self.offset_within(part, container)?;
+            let origin = self.fragments.offset_within(part, container)?;
             if self.fragments.split_block_node(part).is_some() {
                 if index == 0 {
                     let (above, _) = split_block_margins(self.fragments, part);
@@ -177,17 +152,5 @@ impl LayoutCtx<'_> {
                 }
             }
         }
-    }
-
-    fn offset_within(&self, from: FragmentId, container: FragmentId) -> Option<PhysicalPoint> {
-        let mut origin = PhysicalPoint::default();
-        let mut current = from;
-        while current != container {
-            let fragment = self.fragments.get(current)?;
-            origin.x += fragment.border_rect.x;
-            origin.y += fragment.border_rect.y;
-            current = fragment.parent?;
-        }
-        Some(origin)
     }
 }

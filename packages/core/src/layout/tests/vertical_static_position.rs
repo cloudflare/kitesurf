@@ -133,3 +133,27 @@ fn an_overflowing_grid_item_carries_the_baseline_out_of_the_grid() {
     assert!(border_box(&html("baseline")).1 > 200.0);
     assert_eq!(border_box(&html("top")).1, 100.0);
 }
+
+/// The start edge of a vertical-rl box is its right side, whatever kind of box it is.
+#[test]
+fn an_absolute_box_starts_at_the_right_of_a_vertical_rl_container() {
+    let cases = [
+        ("", "", "", 44.0, 0.0),
+        ("", "float:left", "", 44.0, 0.0),
+        ("<b></b><br>", "float:left", "", 44.0, 30.0),
+        ("<b></b>", "display:inline-block", "", 64.0, 0.0),
+        ("", "", "writing-mode:horizontal-tb", 44.0, 0.0),
+        ("", "position:relative", "", 44.0, 0.0),
+    ];
+    for (before, container, child, x, y) in cases {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0;font-size:0;line-height:20px}}\
+             i{{display:block;width:50px;height:30px;writing-mode:vertical-rl}}\
+             s{{position:absolute;width:6px;height:8px}}\
+             b{{display:inline-block;width:20px;height:20px}}</style>\
+             {before}<i style='{container}'><s style='{child}'></s></i>"
+        );
+        let got = rect(&html, "s");
+        assert_eq!(got, (x, y, 6.0, 8.0), "{before} {container} {child}");
+    }
+}

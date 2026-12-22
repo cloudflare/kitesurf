@@ -5,7 +5,7 @@
 //! Replaced element sizing, out-of-flow positioning, and sticky constraints.
 
 use crate::box_tree::{BoxKind, BoxMetadata};
-use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
+use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
@@ -62,7 +62,11 @@ fn resolve_replaced_size_inner(
     };
     let sizing = style.box_sizing;
     let border_box = ratio_border_box(style);
-    let spec_w = if space.ignore_preferred_inline { None } else { resolve_size(style.width, wb, extra_w, sizing) };
+    let spec_w = if space.ignore_preferred_inline {
+        None
+    } else {
+        resolve_size(style.width, wb, extra_w, sizing)
+    };
     let spec_h = resolve_size(style.height, hb, extra_h, sizing);
     let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
     let max_w = resolve_size(style.max_width, wb, extra_w, sizing);
@@ -421,24 +425,21 @@ pub(crate) fn place_oof_candidates(
             resolve_length(top, Some(cb_h)),
             resolve_length(bottom, Some(cb_h)),
         ];
-        // Static positions are relative to the padding box, which the initial block does not match.
-        let (sx, sy) = static_offsets(candidate.static_pos, mode);
-        let (sx, sy) = if candidate.inline_cb_owner == Some(cb_box) {
-            (sx, sy)
-        } else {
-            (sx + cb_padding_rect.x - cb.x, sy + cb_padding_rect.y - cb.y)
-        };
-        let static_end = candidate.static_pos.inline_end;
+        let static_pos = candidate.static_pos;
+        let origin = candidate
+            .origin
+            .and_then(|origin| ctx.fragments.offset_within(origin, cb_fragment))
+            .unwrap_or_default();
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
             size: resolve_length(style.width, Some(cb_w))
                 .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing)),
             margins: [margin[3], margin[1]],
-            static_offset: sx,
+            static_offset: static_pos.x + origin.x - cb.x,
             reversed: cb_direction == Direction::Rtl,
             block: mode.is_vertical(),
-            static_end: static_end && !mode.is_vertical(),
+            static_end: static_pos.x_end,
         };
         let mut vertical = AxisInput {
             cb: cb_h,
@@ -446,10 +447,10 @@ pub(crate) fn place_oof_candidates(
             size: resolve_length(style.height, Some(cb_h))
                 .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing)),
             margins: [margin[0], margin[2]],
-            static_offset: sy,
+            static_offset: static_pos.y + origin.y - cb.y,
             reversed: false,
             block: !mode.is_vertical(),
-            static_end: static_end && mode.is_vertical(),
+            static_end: static_pos.y_end,
         };
         let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
         let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
@@ -1574,22 +1575,10 @@ fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
         (Some(_), Some(e)) if over && input.reversed => input.cb - e - margin_end - size,
         (Some(s), _) => s + margin_start,
         (None, Some(e)) => input.cb - e - margin_end - size,
-        (None, None) if input.reversed && input.static_end => {
-            input.cb - input.static_offset + margin_start
-        }
-        (None, None) if input.reversed => input.cb - input.static_offset - margin_end - size,
         (None, None) if input.static_end => input.static_offset - margin_end - size,
         (None, None) => input.static_offset + margin_start,
     };
     (margin_start, margin_end, position)
-}
-
-fn static_offsets(pos: OofStaticPosition, mode: WritingMode) -> (f32, f32) {
-    if mode.is_vertical() {
-        (pos.block_offset, pos.inline_offset)
-    } else {
-        (pos.inline_offset, pos.block_offset)
-    }
 }
 
 fn local_padding_rect(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<PhysicalRect> {
@@ -1614,7 +1603,7 @@ fn containing_block_for(
 ) -> PhysicalRect {
     if !candidate.is_fixed {
         if candidate.inline_cb_owner == Some(cb_box) {
-            if let Some(rect) = candidate.static_pos.inline_cb_rect {
+            if let Some(rect) = candidate.inline_cb_rect {
                 return rect;
             }
         }
@@ -1668,6 +1657,7 @@ mod tests;
 #[cfg(test)]
 mod round2_tests {
     use super::*;
+    use crate::context::OofStaticPosition;
     use crate::box_tree::{BoxKind, BoxNode, BoxTree};
     use crate::fragment::{FragmentTree, LayoutCache};
     use crate::style_extract::LengthPct;
@@ -1721,12 +1711,7 @@ mod round2_tests {
         let mut cache = LayoutCache::new();
         let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
         let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
-        let candidate = OofCandidate {
-            box_id: child,
-            static_pos: OofStaticPosition::default(),
-            is_fixed: false,
-            inline_cb_owner: Some(cb_box),
-        };
+        let candidate = OofCandidate::new(child, OofStaticPosition::default(), false);
         layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
         let child_frag = ctx
             .fragments
@@ -1758,12 +1743,7 @@ mod round2_tests {
         let mut cache = LayoutCache::new();
         let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
         let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
-        let candidate = OofCandidate {
-            box_id: child,
-            static_pos: OofStaticPosition::default(),
-            is_fixed: false,
-            inline_cb_owner: Some(cb_box),
-        };
+        let candidate = OofCandidate::new(child, OofStaticPosition::default(), false);
         let cb_rect = PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -1804,12 +1784,7 @@ mod round2_tests {
         };
         let mut ctx = LayoutCtx::new(None, &boxes, &mut text, &mut fragments, &mut cache);
         let cb_frag = ctx.layout_child(cb_box, &viewport_space(), &mut ExclusionSpace::new());
-        let candidate = OofCandidate {
-            box_id: child,
-            static_pos,
-            is_fixed,
-            inline_cb_owner: Some(cb_box),
-        };
+        let candidate = OofCandidate::new(child, static_pos, is_fixed);
         layout_oof_candidates(&mut ctx, cb_frag, cb_rect, VIEWPORT, vec![candidate]);
         let child_frag = ctx
             .fragments
@@ -1821,23 +1796,28 @@ mod round2_tests {
 
     #[test]
     fn abspos_aspect_ratio_respects_box_sizing_and_clamps_first() {
+        let at_cb = OofStaticPosition {
+            x: 5.0,
+            y: 7.0,
+            ..OofStaticPosition::default()
+        };
         let padded = style! {
             width: px(100.0), aspect_ratio: Some(2.0), padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
         };
-        let rect = run_oof(padded, OofStaticPosition::default(), false);
+        let rect = run_oof(padded, at_cb, false);
         close(rect.x, 5.0);
         close(rect.y, 7.0);
         close(rect.width, 130.0);
         close(rect.height, 80.0);
         let clamped = style! { width: px(200.0), max_width: px(120.0), aspect_ratio: Some(2.0) };
-        let rect = run_oof(clamped, OofStaticPosition::default(), false);
+        let rect = run_oof(clamped, at_cb, false);
         close(rect.width, 120.0);
         close(rect.height, 60.0);
         let border_box = style! {
             width: px(100.0), aspect_ratio: Some(2.0), box_sizing: BoxSizing::BorderBox,
             padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
         };
-        let rect = run_oof(border_box, OofStaticPosition::default(), false);
+        let rect = run_oof(border_box, at_cb, false);
         close(rect.width, 100.0);
         close(rect.height, 50.0);
         let auto_border_box = style! {
@@ -1845,71 +1825,27 @@ mod round2_tests {
             padding: [LengthPct::Px(10.0); 4], border: [5.0; 4],
             flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
         };
-        let rect = run_oof(auto_border_box, OofStaticPosition::default(), false);
+        let rect = run_oof(auto_border_box, at_cb, false);
         close(rect.width, 100.0);
         close(rect.height, 65.0);
     }
 
     #[test]
-    fn abspos_rtl_static_offset_mirrors_from_inline_start() {
-        let ltr = style! { width: px(30.0), height: px(10.0) };
-        let rect = run_oof(ltr, OofStaticPosition::default(), false);
-        close(rect.x, 5.0);
-        let rtl = style! { width: px(30.0), height: px(10.0) };
-        let rect = run_oof_with_cb(
-            style! { direction: Direction::Rtl },
-            rtl,
-            OofStaticPosition::default(),
-            false,
-        );
-        close(rect.x, 175.0);
-        let rtl_margin = style! {
-            width: px(30.0), height: px(10.0),
-            margin: [px(0.0), px(10.0), px(0.0), px(0.0)]
-        };
-        let rect = run_oof_with_cb(
-            style! { direction: Direction::Rtl },
-            rtl_margin,
-            OofStaticPosition::default(),
-            false,
-        );
-        close(rect.x, 165.0);
-    }
-
-    #[test]
-    fn abspos_reversed_uses_containing_block_direction() {
-        let rtl_element = style! { width: px(30.0), height: px(10.0), direction: Direction::Rtl };
-        let rect = run_oof(rtl_element, OofStaticPosition::default(), false);
-        close(rect.x, 5.0);
-        let ltr_element = style! { width: px(30.0), height: px(10.0) };
-        let rect = run_oof_with_cb(
-            style! { direction: Direction::Rtl },
-            ltr_element,
-            OofStaticPosition::default(),
-            false,
-        );
-        close(rect.x, 175.0);
-    }
-
-    #[test]
-    fn abspos_inline_end_static_position_aligns_the_end_edge() {
+    fn a_static_position_can_be_the_end_side_of_the_box() {
         let end = OofStaticPosition {
-            inline_offset: 50.0,
-            inline_end: true,
+            x: 50.0,
+            x_end: true,
             ..OofStaticPosition::default()
         };
         let ltr = style! {
             width: px(30.0), height: px(10.0),
             margin: [px(0.0), px(4.0), px(0.0), px(0.0)]
         };
-        let rect = run_oof(ltr, end, false);
-        close(rect.x, 21.0);
-        let rtl = style! {
-            width: px(30.0), height: px(10.0),
-            margin: [px(0.0), px(0.0), px(0.0), px(6.0)]
-        };
-        let rect = run_oof_with_cb(style! { direction: Direction::Rtl }, rtl, end, false);
-        close(rect.x, 161.0);
+        close(run_oof(ltr, end, false).x, 16.0);
+        let top_left = style! { width: px(30.0), height: px(10.0) };
+        let rtl_cb = style! { direction: Direction::Rtl };
+        let rect = run_oof_with_cb(rtl_cb, top_left, OofStaticPosition::default(), false);
+        close(rect.x, 0.0);
     }
 
     #[test]

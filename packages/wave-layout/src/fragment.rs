@@ -12,7 +12,7 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
+use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
 
@@ -936,6 +936,19 @@ impl FragmentTree {
     pub fn register_split_block(&mut self, node: NodeId, fragment: FragmentId) {
         self.split_blocks.insert(fragment, node);
         self.register_split_part(node, fragment);
+    }
+
+    /// Where the border box of `from` is in the one of `container`, a fragment around it.
+    pub fn offset_within(&self, from: FragmentId, container: FragmentId) -> Option<PhysicalPoint> {
+        let mut offset = PhysicalPoint::default();
+        let mut current = from;
+        while current != container {
+            let fragment = self.get(current)?;
+            offset.x += fragment.border_rect.x;
+            offset.y += fragment.border_rect.y;
+            current = fragment.parent?;
+        }
+        Some(offset)
     }
 
     /// Record a part of an inline element that blocks split. A box laid out again takes the

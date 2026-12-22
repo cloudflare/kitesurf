@@ -1399,7 +1399,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cell_pb = cell_block_edges(laid[idx].padding, laid[idx].border, cell_mode, cell_dir);
                 let cell_content_h = (h - cell_pb).max(0.0);
                 let definite = row_definite.get(r).copied().unwrap_or(false);
-                let cell_oof_mark = run.ctx.oof_candidates.len();
                 let mut child = if vertical {
                     let p = laid[idx].padding;
                     let b = laid[idx].border;
@@ -1419,14 +1418,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let frag = run.layout_cell(cell.box_id, &child);
                 if !visible {
                     run.ctx.fragments.set_visibility_hidden(frag, true);
-                }
-                let cell_border = laid[idx].border;
-                let dx = cr.x + cell_border[3] - border[3];
-                let dy = cr.y + cell_border[0] - border[0];
-                let (d_inline, d_block) = cell_oof_delta(dx, dy, table_mode, table_dir);
-                for candidate in run.ctx.oof_candidates.iter_mut().skip(cell_oof_mark) {
-                    candidate.static_pos.inline_offset += d_inline;
-                    candidate.static_pos.block_offset += d_block;
                 }
                 laid[idx].frag = Some(frag);
                 let target = rect(cr.x - row_origin.0, cr.y - row_origin.1, cr.width, cr.height);
@@ -2080,25 +2071,6 @@ fn empty_table_size(
         inline_to_block(final_inline).max(min_h).min(max_h_eff)
     };
     (final_inline.max(0.0).ceil(), final_block.max(0.0).ceil())
-}
-
-fn cell_oof_delta(dx: f32, dy: f32, mode: WritingMode, dir: Direction) -> (f32, f32) {
-    if mode.is_vertical() {
-        let block = if matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl) {
-            -dx
-        } else {
-            dx
-        };
-        let inline_start_top = match mode {
-            WritingMode::SidewaysLr => dir == Direction::Rtl,
-            _ => dir == Direction::Ltr,
-        };
-        (if inline_start_top { dy } else { -dy }, block)
-    } else if dir == Direction::Rtl {
-        (-dx, dy)
-    } else {
-        (dx, dy)
-    }
 }
 
 fn cell_needs_inline_grouping(boxes: &BoxTree, cell_id: BoxId) -> bool {

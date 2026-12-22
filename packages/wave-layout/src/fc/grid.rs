@@ -181,7 +181,6 @@ struct ItemLayoutInput<'a> {
     align_items: AlignValue,
     justify_items_safe: bool,
     align_items_safe: bool,
-    container_border: LogicalPoint,
     central_baseline: bool,
     col_names: &'a [Vec<String>],
     row_names: &'a [Vec<String>],
@@ -959,7 +958,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let ox = pb.inline_start;
     let oy = pb.block_start;
     let pad_log = logical(padding, mode, dir);
-    let border_log = logical(border, mode, dir);
     let cpos = positions_aligned(
         &cols,
         gap_c,
@@ -1160,10 +1158,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 align_items: style.align_items,
                 justify_items_safe: style.justify_items_safe(),
                 align_items_safe: style.align_items_safe(),
-                container_border: LogicalPoint {
-                    inline: border_log.inline_start,
-                    block: border_log.block_start,
-                },
                 central_baseline: style.uses_central_baseline(),
                 col_names: &col_names,
                 row_names: &row_names,
@@ -3443,7 +3437,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         align_items: al,
         justify_items_safe: ji_safe,
         align_items_safe: al_safe,
-        container_border,
         central_baseline,
         col_names,
         row_names,
@@ -3726,7 +3719,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         let names = slice_line_names(row_names, i.y, i.row.span);
         SUBGRID_NAMES.with(|map| map.borrow_mut().insert((i.id, true), names));
     }
-    let oof_mark = ctx.oof_candidates.len();
     let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
     if subgrid_col {
         SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(i.id, false)));
@@ -3734,7 +3726,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     if subgrid_row {
         SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(i.id, true)));
     }
-    translate_item_oof(ctx, oof_mark, i.id, x, y, mode, dir, container_border);
     let block = hb + ib;
     let fallback = if central_baseline {
         (block + bm[1] - bm[0]) * 0.5
@@ -3891,81 +3882,6 @@ fn effective_safe(
     (effective(a, b, replaced), safe)
 }
 
-fn translate_item_oof(
-    ctx: &mut LayoutCtx<'_>,
-    mark: usize,
-    item: BoxId,
-    x: f32,
-    y: f32,
-    mode: WritingMode,
-    dir: Direction,
-    container_border: LogicalPoint,
-) {
-    if mark >= ctx.oof_candidates.len() {
-        return;
-    }
-    let boxes = ctx.boxes;
-    let item_border = boxes.get(item).map_or(LogicalEdges::default(), |node| {
-        let style = boxes.style_by_id(node.style_id);
-        logical(style.border, mode, dir)
-    });
-    let di = x - container_border.inline + item_border.inline_start;
-    let db = y - container_border.block + item_border.block_start;
-    let (dx, dy) = logical_delta_to_physical(di, db, mode, dir);
-    for candidate in ctx.oof_candidates.iter_mut().skip(mark) {
-        let (child_mode, child_dir) = boxes.get(candidate.box_id).map_or((mode, dir), |node| {
-            let style = boxes.style_by_id(node.style_id);
-            (style.writing_mode, style.direction)
-        });
-        let (ci, cb) = physical_to_logical_delta(dx, dy, child_mode, child_dir);
-        candidate.static_pos.inline_offset += ci;
-        candidate.static_pos.block_offset += cb;
-    }
-}
-
-fn logical_delta_to_physical(di: f32, db: f32, mode: WritingMode, dir: Direction) -> (f32, f32) {
-    if mode.is_vertical() {
-        let dy = match (mode, dir) {
-            (WritingMode::SidewaysLr, Direction::Ltr) => -di,
-            (_, Direction::Ltr) => di,
-            (WritingMode::SidewaysLr, Direction::Rtl) => di,
-            (_, Direction::Rtl) => -di,
-        };
-        let dx = match mode {
-            WritingMode::VerticalRl | WritingMode::SidewaysRl => -db,
-            _ => db,
-        };
-        (dx, dy)
-    } else {
-        let dx = match dir {
-            Direction::Ltr => di,
-            Direction::Rtl => -di,
-        };
-        (dx, db)
-    }
-}
-
-fn physical_to_logical_delta(dx: f32, dy: f32, mode: WritingMode, dir: Direction) -> (f32, f32) {
-    if mode.is_vertical() {
-        let di = match (mode, dir) {
-            (WritingMode::SidewaysLr, Direction::Ltr) => -dy,
-            (_, Direction::Ltr) => dy,
-            (WritingMode::SidewaysLr, Direction::Rtl) => dy,
-            (_, Direction::Rtl) => -dy,
-        };
-        let db = match mode {
-            WritingMode::VerticalRl | WritingMode::SidewaysRl => -dx,
-            _ => dx,
-        };
-        (di, db)
-    } else {
-        let di = match dir {
-            Direction::Ltr => dx,
-            Direction::Rtl => -dx,
-        };
-        (di, dy)
-    }
-}
 fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
     if style.position != PositionKind::Relative {
         return (0.0, 0.0);
@@ -4523,41 +4439,14 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             size,
         }
         .to_physical(grid.physical, grid.mode, grid.direction);
-        let (base_x, base_w, base_y) = if is_cb {
-            (cb_rect.x, cb_rect.width, cb_rect.y)
-        } else {
-            (
-                grid.padding_box.x,
-                grid.padding_box.width,
-                grid.padding_box.y,
-            )
+        let static_pos = OofStaticPosition {
+            x: desired.x,
+            y: desired.y,
+            ..OofStaticPosition::default()
         };
-        let cb_dir = if is_cb {
-            grid.direction
-        } else {
-            containing_direction(ctx, grid.container, fixed)
-        };
-        let mut sx = desired.x - base_x;
-        if cb_dir == Direction::Rtl {
-            sx = base_w - sx - desired.width;
-        }
-        let sy = desired.y - base_y;
-        let (inline_offset, block_offset) = if child_mode.is_vertical() {
-            (sy, sx)
-        } else {
-            (sx, sy)
-        };
-        ctx.oof_candidates.push(OofCandidate {
-            box_id: i.id,
-            is_fixed: fixed,
-            inline_cb_owner: Some(grid.container),
-            static_pos: OofStaticPosition {
-                inline_offset,
-                block_offset,
-                inline_cb_rect: Some(cb_rect),
-                inline_end: false,
-            },
-        });
+        let candidate = OofCandidate::new(i.id, static_pos, fixed);
+        ctx.oof_candidates
+            .push(candidate.with_containing_rect(grid.container, cb_rect));
     }
 }
 
@@ -4576,7 +4465,6 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
     .to_logical(grid.mode);
     let pad_i_end = pb_log.inline + pad_size.inline;
     let pad_b_end = pb_log.block + pad_size.block;
-    let mut updates = Vec::new();
     for idx in mark..ctx.oof_candidates.len() {
         let candidate = ctx.oof_candidates[idx];
         if candidate.is_fixed {
@@ -4585,8 +4473,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         let Some(node) = ctx.boxes.get(candidate.box_id) else {
             continue;
         };
-        let kind = node.kind;
-        let s = ctx.boxes.style_by_id(node.style_id).clone();
+        let s = ctx.boxes.style_by_id(node.style_id);
         let col_lines = oof_axis_lines(
             &s,
             Axis::Columns,
@@ -4614,7 +4501,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             (Some(a), Some(b)) => (grid.row_offset + a.max(0) as usize, (b - a).max(1) as usize),
             _ => (0, 1),
         };
-        let (col_area, col_size, col_placed) = axis_oof_interval(
+        let (col_area, col_size, _) = axis_oof_interval(
             grid.cols,
             grid.col_positions,
             grid.col_gap,
@@ -4626,7 +4513,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             col_start,
             col_span,
         );
-        let (row_area, row_size, row_placed) = axis_oof_interval(
+        let (row_area, row_size, _) = axis_oof_interval(
             grid.rows,
             grid.row_positions,
             grid.row_gap,
@@ -4649,128 +4536,8 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
             },
         }
         .to_physical(grid.physical, grid.mode, grid.direction);
-        let cb_logical = PhysicalSize {
-            width: cb_rect.width,
-            height: cb_rect.height,
-        }
-        .to_logical(grid.mode);
-        let replaced = alignment_replaced(ctx, candidate.box_id);
-        let (ja, _) = effective_safe(
-            s.justify_self,
-            grid.justify_items,
-            replaced,
-            s.justify_self_safe(),
-            grid.justify_items_safe,
-        );
-        let (aa, _) = effective_safe(
-            s.align_self,
-            grid.align_items,
-            replaced,
-            s.align_self_safe(),
-            grid.align_items_safe,
-        );
-        let (child_i, child_b) = oof_child_size(
-            ctx,
-            candidate.box_id,
-            &s,
-            kind,
-            grid.mode,
-            grid.direction,
-            cb_rect,
-            cb_logical.inline,
-            cb_logical.block,
-        );
-        let basis = Some(if grid.mode.is_vertical() {
-            cb_rect.height
-        } else {
-            cb_rect.width
-        });
-        let margin = s
-            .margin
-            .map(|v| v.resolve(basis).filter(|n| n.is_finite()).unwrap_or(0.0));
-        let lm = pe(margin).to_logical(grid.mode, grid.direction);
-        let child_w = child_i.unwrap_or(0.0);
-        let child_h = child_b.unwrap_or(0.0);
-        let margin_i = lm.inline_start + lm.inline_end;
-        let margin_b = lm.block_start + lm.block_end;
-        let (static_i, static_i_size) = if col_placed {
-            (col_area, col_size)
-        } else {
-            (grid.origin.inline, grid.content.inline)
-        };
-        let (static_b, static_b_size) = if row_placed {
-            (row_area, row_size)
-        } else {
-            (grid.origin.block, grid.content.block)
-        };
-        let align_i = align_offset(
-            ja,
-            static_i_size - (child_w + margin_i),
-            true,
-            false,
-            grid.mode,
-            grid.direction,
-            s.writing_mode,
-            s.direction,
-        );
-        let align_b = align_offset(
-            aa,
-            static_b_size - (child_h + margin_b),
-            false,
-            false,
-            grid.mode,
-            grid.direction,
-            s.writing_mode,
-            s.direction,
-        );
-        let desired = LogicalRect {
-            origin: LogicalPoint {
-                inline: static_i + align_i,
-                block: static_b + align_b,
-            },
-            size: LogicalSize {
-                inline: child_w + margin_i,
-                block: child_h + margin_b,
-            },
-        }
-        .to_physical(grid.physical, grid.mode, grid.direction);
-        let sx = desired.x - cb_rect.x;
-        let sy = desired.y - cb_rect.y;
-        let (inline_offset, block_offset) = if s.writing_mode.is_vertical() {
-            (sy, sx)
-        } else {
-            (sx, sy)
-        };
-        updates.push((idx, cb_rect, inline_offset, block_offset));
+        ctx.oof_candidates[idx] = candidate.with_containing_rect(grid.container, cb_rect);
     }
-    for (idx, cb_rect, inline_offset, block_offset) in updates {
-        let candidate = &mut ctx.oof_candidates[idx];
-        candidate.inline_cb_owner = Some(grid.container);
-        candidate.static_pos.inline_cb_rect = Some(cb_rect);
-        candidate.static_pos.inline_offset = inline_offset;
-        candidate.static_pos.block_offset = block_offset;
-        candidate.static_pos.inline_end = false;
-    }
-}
-
-fn containing_direction(ctx: &LayoutCtx<'_>, container: BoxId, fixed: bool) -> Direction {
-    let mut current = ctx.boxes.get(container).and_then(|b| b.parent);
-    while let Some(id) = current {
-        let Some(node) = ctx.boxes.get(id) else {
-            break;
-        };
-        let style = ctx.boxes.style_by_id(node.style_id);
-        let matches = if fixed {
-            style.is_fixed_cb()
-        } else {
-            style.is_abs_cb()
-        };
-        if matches || node.parent.is_none() {
-            return style.direction;
-        }
-        current = node.parent;
-    }
-    Direction::Ltr
 }
 
 #[allow(clippy::too_many_arguments)]
