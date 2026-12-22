@@ -431,11 +431,9 @@ fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
         return length;
     };
     for entry in dict.iter() {
-        if let Some(text) = vm.atoms.resolve(entry.atom)
-            && let Ok(index) = text.parse::<u32>()
-            && index != u32::MAX
-        {
-            length = length.max(u64::from(index.saturating_add(1)));
+        let name = vm.atoms.resolve(entry.atom);
+        if let Some(index) = name.and_then(crate::builtins::object::parse_index_string) {
+            length = length.max(u64::from(index) + 1);
         }
     }
     length
