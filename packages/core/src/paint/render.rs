@@ -184,17 +184,20 @@ impl RbiImageRecency {
     ) {
         self.note(scene.image_hashes());
         self.last_seen.retain(|h, _| cache.contains_key(h));
-        let encoded: usize = cache
+        // The document still has the bytes of most images as they were loaded, and those cost
+        // nothing here. The rest is only for a renderer that asks for it after the frame.
+        let is_shared = |i: &crate::paint::scene_record::ImageInfo| i.wire_bytes.strong_count() > 1;
+        let held: usize = cache
             .values()
-            .filter(|i| i.format == 1)
+            .filter(|i| !is_shared(i))
             .map(|i| i.wire_bytes.data().len())
             .sum();
-        if encoded <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
+        if held <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
             return;
         }
         let oldest_kept = self.record.saturating_sub(RBI_IMAGE_KEEP_RECORDS - 1);
         let last_seen = &self.last_seen;
-        cache.retain(|h, i| i.format != 1 || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
+        cache.retain(|h, i| is_shared(i) || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
         self.last_seen.retain(|h, _| cache.contains_key(h));
     }
 }

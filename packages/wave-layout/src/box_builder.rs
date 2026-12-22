@@ -3044,7 +3044,7 @@ mod tests {
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(
             wave_dom::element::ImageResourceState {
-                src: String::new(),
+                src: "".into(),
                 natural_width: 20,
                 natural_height: 50,
                 loaded: true,

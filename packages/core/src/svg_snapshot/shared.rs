@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::element::SvgSnapshot;
 use wave_dom::{Document, NodeId};
 
-use super::{natural_size, parse_svg_data, synthetic_id, written_elements, SvgSource};
+use super::{natural_size, parse_svg_with_images, synthetic_id, written_elements, SvgImages, SvgSource};
 
 #[cfg(test)]
 thread_local! {
@@ -32,24 +32,28 @@ pub(crate) struct SharedSvg {
     tree: OnceCell<Option<Arc<usvg::Tree>>>,
 }
 
+fn parse(source: &str, images: &SvgImages) -> Option<Arc<usvg::Tree>> {
+    #[cfg(test)]
+    TREES.set(TREES.get() + 1);
+    Some(parse_svg_with_images(source, images).ok()?.tree)
+}
+
 impl SharedSvg {
-    fn new(source: &SvgSource, id_prefix: &str) -> Self {
+    fn new(source: &SvgSource, id_prefix: &str, images: &SvgImages) -> Self {
         let text = source.text.as_str();
-        let svg = Self {
+        let has_images = text.contains("<image");
+        // Only the document has the bytes of other images, and it is not at hand when the SVG is
+        // drawn.
+        let tree = has_images.then(|| parse(text, images));
+        Self {
             source: text.into(),
             id_prefix: id_prefix.to_string(),
             size: natural_size(text),
             borrowed: source.borrowed.iter().map(|(id, _)| id.clone()).collect(),
-            has_images: text.contains("<image"),
+            has_images,
             has_text: text.contains("<text"),
-            tree: OnceCell::new(),
-        };
-        if svg.has_images {
-            // The bytes of an image are only kept for a while after it arrived, which can be over
-            // when the SVG is drawn.
-            svg.tree();
+            tree: tree.map_or_else(OnceCell::new, OnceCell::from),
         }
-        svg
     }
 
     pub(crate) fn size(&self) -> Option<SvgSnapshot> {
@@ -61,11 +65,7 @@ impl SharedSvg {
     }
 
     fn tree(&self) -> Option<&Arc<usvg::Tree>> {
-        let parse = || {
-            #[cfg(test)]
-            TREES.set(TREES.get() + 1);
-            Some(parse_svg_data(self.source.as_bytes(), None).ok()?.tree)
-        };
+        let parse = || parse(&self.source, &SvgImages::default());
         self.tree.get_or_init(parse).as_ref()
     }
 }
@@ -118,11 +118,12 @@ impl InlineSvgs {
         root: NodeId,
         source: SvgSource,
         id_prefix: &str,
+        images: &SvgImages,
     ) -> Option<Rc<SharedSvg>> {
         self.outdated.remove(&root);
         let known = self.by_source.get(&*source.text).cloned();
         let svg = known.unwrap_or_else(|| {
-            let svg = Rc::new(SharedSvg::new(&source, id_prefix));
+            let svg = Rc::new(SharedSvg::new(&source, id_prefix, images));
             self.by_source.insert(svg.source.clone(), svg.clone());
             svg
         });

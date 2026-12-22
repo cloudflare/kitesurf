@@ -4,13 +4,12 @@
 
 //! Inline SVG serialization, CSS stamping, sprite hoisting, and intrinsic dimensions.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use html5ever::LocalName;
+use rustc_hash::FxHashMap;
 use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
 use style::color::ColorSpace;
@@ -54,7 +53,6 @@ const MAX_HOIST_BYTES: usize = 512 * 1024;
 const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
 const SVG_RASTER_MAX_DIM: u32 = 600;
-const MAX_SVG_IMAGE_CACHE_ENTRIES: usize = 32;
 const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 const BACKGROUND: &str = "background";
 /// usvg fills only the viewBox with a root `background-color`. This sheet turns that off: usvg
@@ -87,38 +85,30 @@ const SVG_GEOMETRY_ATTRS: [&str; 12] = [
 
 const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimage"];
 
+/// The images that an inline SVG names, by the `href` that it has for each. The document has the
+/// bytes, and pictures share them.
+pub(crate) type SvgImages = FxHashMap<String, Arc<Vec<u8>>>;
+
+#[cfg(test)]
 thread_local! {
-    static SVG_IMAGE_CACHE: RefCell<HashMap<String, Arc<Vec<u8>>>> =
-        RefCell::new(HashMap::new());
+    pub(crate) static RASTER_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Cache fetched bytes for an external SVG `<image>` reference.
-#[allow(dead_code)]
-pub(crate) fn cache_svg_image_bytes(url: &str, bytes: &[u8]) {
-    SVG_IMAGE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_SVG_IMAGE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(url.to_string(), Arc::new(bytes.to_vec()));
-    });
-}
-
-fn cached_svg_image_bytes(url: &str) -> Option<Arc<Vec<u8>>> {
-    SVG_IMAGE_CACHE.with(|cache| cache.borrow().get(url).cloned())
+/// Whether a raster in an SVG has a format that is known, and pixels that fit into memory.
+/// Its header tells both.
+fn is_svg_raster(bytes: &[u8]) -> bool {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
+    let dimensions = reader.ok().and_then(|reader| reader.into_dimensions().ok());
+    dimensions.is_some_and(|(width, height)| {
+        u128::from(width) * u128::from(height) * 4 <= u128::from(MAX_SVG_RASTER_RGBA_BYTES)
+    })
 }
 
 /// Decode a raster with bounded dimensions and memory, downscaling large inputs.
 pub(crate) fn decode_svg_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let dimensions = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    let pixels = u128::from(dimensions.0)
-        .checked_mul(u128::from(dimensions.1))?
-        .checked_mul(4)?;
-    if pixels > u128::from(MAX_SVG_RASTER_RGBA_BYTES) {
+    #[cfg(test)]
+    RASTER_DECODES.set(RASTER_DECODES.get() + 1);
+    if !is_svg_raster(bytes) {
         return None;
     }
     let mut limits = image::Limits::default();
@@ -229,17 +219,13 @@ fn validate_svg_image_kind(kind: usvg::ImageKind) -> Option<usvg::ImageKind> {
         usvg::ImageKind::PNG(bytes)
         | usvg::ImageKind::JPEG(bytes)
         | usvg::ImageKind::GIF(bytes)
-        | usvg::ImageKind::WEBP(bytes) => decode_svg_raster(bytes.as_slice()).is_some(),
+        | usvg::ImageKind::WEBP(bytes) => is_svg_raster(bytes),
         usvg::ImageKind::SVG(_) => true,
     };
     valid.then_some(kind)
 }
 
-fn svg_image_kind_from_bytes(
-    bytes: &[u8],
-    _options: &usvg::Options,
-    _resolvers: &usvg::Resolvers<'_>,
-) -> Option<usvg::ImageKind> {
+fn svg_image_kind_from_bytes(bytes: &Arc<Vec<u8>>) -> Option<usvg::ImageKind> {
     if bytes.is_empty() {
         return None;
     }
@@ -251,7 +237,7 @@ fn svg_image_kind_from_bytes(
         return nested_svg_kind(bytes);
     }
     let format = image::guess_format(bytes).ok()?;
-    let data = Arc::new(bytes.to_vec());
+    let data = bytes.clone();
     let kind = match format {
         image::ImageFormat::Png => usvg::ImageKind::PNG(data),
         image::ImageFormat::Jpeg => usvg::ImageKind::JPEG(data),
@@ -303,7 +289,9 @@ fn nested_svg_kind(bytes: &[u8]) -> Option<usvg::ImageKind> {
     Some(usvg::ImageKind::SVG(wrapper))
 }
 
-fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
+/// What the `<image>`s in an SVG show. An SVG that is an image itself has no `images`, because it
+/// must not load any other.
+fn svg_image_href_resolver(images: Option<&SvgImages>) -> usvg::ImageHrefResolver<'_> {
     usvg::ImageHrefResolver {
         resolve_data: Box::new(|mime, data, opts, resolvers| {
             if mime == "image/svg+xml" && mentions_background(&data) {
@@ -313,10 +301,7 @@ fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
                 usvg::ImageHrefResolver::default_data_resolver()(mime, data, opts, resolvers)?;
             validate_svg_image_kind(kind)
         }),
-        resolve_string: Box::new(|href, opts, resolvers| {
-            let bytes = cached_svg_image_bytes(href)?;
-            svg_image_kind_from_bytes(&bytes, opts, resolvers)
-        }),
+        resolve_string: Box::new(move |href, _, _| svg_image_kind_from_bytes(images?.get(href)?)),
     }
 }
 
@@ -611,9 +596,9 @@ pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// What draws the tree. The page paints the CSS box of an inline `<svg>`, but nothing else paints
 /// the root of an image, so only the two kinds of image get a background.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SvgRole {
-    Inline,
+#[derive(Clone, Copy)]
+enum SvgRole<'a> {
+    Inline(&'a SvgImages),
     Image,
     NestedImage,
 }
@@ -624,7 +609,16 @@ pub(crate) fn parse_svg_data(
     data: &[u8],
     fragment: Option<&str>,
 ) -> Result<ParsedSvg, usvg::Error> {
-    parse_svg_bytes(data, fragment, SvgRole::Inline)
+    parse_svg_bytes(data, fragment, SvgRole::Inline(&SvgImages::default()))
+}
+
+/// Like `parse_svg_data`, for an inline SVG that shows other images.
+/// Only these can load any.
+pub(crate) fn parse_svg_with_images(
+    source: &str,
+    images: &SvgImages,
+) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg_text(source, None, SvgRole::Inline(images))
 }
 
 /// Parse an SVG image resource; its tree is kept in user coordinates for `image_transform`.
@@ -638,7 +632,7 @@ pub(crate) fn parse_svg_image_data(
 fn parse_svg_bytes(
     data: &[u8],
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(data);
@@ -1750,7 +1744,7 @@ fn root_background(svg: &roxmltree::Document, width: f32, height: f32) -> Option
 fn parse_svg_text(
     text: &str,
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     crate::resources::fonts::with_wave_font_registry(|registry| {
         parse_svg_text_with_fonts(text, registry, fragment, role)
@@ -1761,7 +1755,7 @@ fn parse_svg_text_with_fonts(
     text: &str,
     registry: &FontRegistry,
     fragment: Option<&str>,
-    role: SvgRole,
+    role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let xml_options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -1808,7 +1802,8 @@ fn parse_svg_text_with_fonts(
     if degenerate_view_box {
         source = rewrite_root_tag(&source, &["display"], &[("display", "none".to_string())]);
     }
-    let image_viewbox = if role == SvgRole::Image && !degenerate_view_box {
+    let is_image = matches!(role, SvgRole::Image);
+    let image_viewbox = if is_image && !degenerate_view_box {
         viewbox.filter(|[_, _, width, height]| *width > 0.0 && *height > 0.0)
     } else {
         None
@@ -1825,11 +1820,15 @@ fn parse_svg_text_with_fonts(
     }
     let mut options = usvg::Options::default();
     options.font_size = 16.0;
-    let may_have_background = role != SvgRole::Inline && text.contains(BACKGROUND);
+    let images = match role {
+        SvgRole::Inline(images) => Some(images),
+        SvgRole::Image | SvgRole::NestedImage => None,
+    };
+    let may_have_background = images.is_none() && text.contains(BACKGROUND);
     options.style_sheet = may_have_background.then(|| NO_VIEWBOX_BACKGROUND.to_string());
     let font_resolver = SvgFontResolver { registry };
     let resolvers = usvg::Resolvers {
-        image_href: svg_image_href_resolver(),
+        image_href: svg_image_href_resolver(images),
         font: &font_resolver,
     };
     let tree = match parse_usvg(&source, &options, &resolvers) {
@@ -1895,10 +1894,8 @@ fn parse_svg_text_with_fonts(
         None
     };
     let has_own_size = natural_width.is_some() && natural_height.is_some();
-    let is_relative = role == SvgRole::Image
-        && image_viewbox.is_none()
-        && !has_own_size
-        && has_relative_content(&source);
+    let is_relative =
+        is_image && image_viewbox.is_none() && !has_own_size && has_relative_content(&source);
     let relative = is_relative.then(|| {
         let root_style = root.attribute("style").unwrap_or_default();
         Rc::new(RelativeSvg::new(source, root_style, options))

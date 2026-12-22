@@ -219,6 +219,10 @@ pub struct RecordingScene {
     last_transform: Option<[f32; 6]>,
     last_solid: Option<[u8; 4]>,
     last_paint: Option<(usize, usize)>,
+    /// Where the bytes of the paths are that got a name, and whether their rects were folded.
+    /// Icons repeat a few paths hundreds of times in one scene.
+    paths: HashMap<(u64, bool), std::ops::Range<usize>>,
+    next_path: Option<u64>,
     has_filter: bool,
     non_source_over: bool,
     unbalanced: bool,
@@ -272,6 +276,8 @@ impl RecordingScene {
             last_transform: None,
             last_solid: None,
             last_paint: None,
+            paths: HashMap::new(),
+            next_path: None,
             has_filter: false,
             non_source_over: false,
             unbalanced: false,
@@ -972,11 +978,46 @@ impl RecordingScene {
         }
     }
 
+    /// Name the path of the next fill or stroke, whichever of them `is_fill` says. If this is true,
+    /// the scene copies an equal one and never looks at the shape.
+    pub(crate) fn name_next_path(&mut self, name: u64, is_fill: bool) -> bool {
+        self.next_path = Some(name);
+        self.paths.contains_key(&(name, is_fill))
+    }
+
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     fn w_path(&mut self, shape: &impl Shape, transform: Affine) -> bool {
         self.w_path_opt_rect(shape, false, transform).0
     }
 
     fn w_path_opt_rect(
+        &mut self,
+        shape: &impl Shape,
+        fold_bez_rect: bool,
+        transform: Affine,
+    ) -> (bool, Option<[f32; 4]>) {
+        let Some(name) = self.next_path.take() else {
+            return self.encode_path(shape, fold_bez_rect, transform);
+        };
+        let name = (name, fold_bez_rect);
+        if let Some(known) = self.paths.get(&name) {
+            self.buf.extend_from_within(known.clone());
+            return (true, None);
+        }
+        let start = self.buf.len();
+        let written = self.encode_path(shape, fold_bez_rect, transform);
+        // Whether a path is folded to a rect depends on the transform, and a rect is short.
+        // So only other paths are worth to copy.
+        if written == (true, None) {
+            self.paths.insert(name, start..self.buf.len());
+        }
+        written
+    }
+
+    fn encode_path(
         &mut self,
         shape: &impl Shape,
         fold_bez_rect: bool,
@@ -1191,6 +1232,8 @@ impl RecordingScene {
         let saved_last_transform = self.last_transform.take();
         let saved_last_solid = self.last_solid.take();
         let saved_last_paint = self.last_paint.take();
+        let saved_paths = std::mem::take(&mut self.paths);
+        let saved_next_path = self.next_path.take();
         let saved_has_filter = self.has_filter;
         let saved_non_source_over = self.non_source_over;
         let saved_unbalanced = self.unbalanced;
@@ -1234,6 +1277,8 @@ impl RecordingScene {
         self.last_transform = saved_last_transform;
         self.last_solid = saved_last_solid;
         self.last_paint = saved_last_paint;
+        self.paths = saved_paths;
+        self.next_path = saved_next_path;
         self.has_filter = saved_has_filter;
         self.non_source_over = saved_non_source_over;
         self.unbalanced = saved_unbalanced;
@@ -1602,6 +1647,8 @@ impl anyrender::PaintScene for RecordingScene {
         self.last_transform = None;
         self.last_solid = None;
         self.last_paint = None;
+        self.paths.clear();
+        self.next_path = None;
         self.has_filter = false;
         self.non_source_over = false;
         self.unbalanced = false;
@@ -2389,6 +2436,36 @@ mod tests {
     use super::*;
     use anyrender::PaintScene as _;
     use kurbo::Rect;
+
+    #[test]
+    fn a_named_path_is_copied_as_it_was_written() {
+        let mut path = kurbo::BezPath::new();
+        path.move_to((1.0, 1.0));
+        path.curve_to((9.0, 1.0), (9.0, 9.0), (1.0, 9.0));
+        path.close_path();
+        let square = Rect::new(0.0, 0.0, 9.0, 9.0).to_path(0.1);
+        let empty = kurbo::BezPath::new();
+        let record = |is_named: bool| {
+            let mut scene = RecordingScene::for_replay();
+            let mut copies = 0;
+            for step in 0..4 {
+                let at = Affine::translate((f64::from(step) * 10.0, 0.0));
+                for (name, shape) in [(7, &path), (8, &square)] {
+                    let is_known = is_named && scene.name_next_path(name, true);
+                    copies += u32::from(is_known);
+                    let given = if is_known { &empty } else { shape };
+                    let (rule, aa) = (PenikoFill::NonZero, AntiAliasing::Enabled);
+                    scene.fill(rule, at, Color::BLACK, None, given, aa);
+                    scene.stroke(&Stroke::new(1.0), at, Color::BLACK, None, shape, aa);
+                }
+            }
+            (scene.op_stream().to_vec(), copies)
+        };
+        let (plain, _) = record(false);
+        let (named, copies) = record(true);
+        assert!(plain == named);
+        assert_eq!(copies, 3, "all but the first, and no rect");
+    }
 
     #[test]
     fn pattern_fills_tile_only_the_visible_area() {

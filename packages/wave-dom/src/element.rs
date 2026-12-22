@@ -251,7 +251,9 @@ impl AttrPool {
 /// Image resource state kept for replaced elements.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImageResourceState {
-    pub src: String,
+    /// Shared with whoever else names the image, as a `data:` URL is as long as its image.
+    /// Pages use the same one in many elements.
+    pub src: std::sync::Arc<str>,
     pub natural_width: u32,
     pub natural_height: u32,
     pub loaded: bool,

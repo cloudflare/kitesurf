@@ -4,6 +4,7 @@
 
 //! Single-container owner for the wave DOM, text, layout, and paint state.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -45,7 +46,7 @@ use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
 use crate::svg_snapshot::{
     choose_id_prefix, inline_svg_root, is_inline_svg_root, natural_size, serialize_inline_svg,
-    serialize_root, InlineSvgs, SYNTHETIC_ID_PREFIX,
+    serialize_root, InlineSvgs, SvgImages, SYNTHETIC_ID_PREFIX,
 };
 use crate::paint::wave_sink::{WaveRecordingSink, WaveResourceProvider};
 use crate::resources::net::{
@@ -211,19 +212,18 @@ pub struct WaveDoc {
     pub images: FxHashMap<NodeId, CoreImageData>,
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
-    pub image_cache: FxHashMap<String, CoreImageData>,
-    pub image_cache_urls: FxHashSet<String>,
+    pub image_cache: FxHashMap<Arc<str>, CoreImageData>,
+    pub(crate) image_costs: ImageCosts,
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
     pub(crate) svgs: InlineSvgs,
     /// The nodes that wait for each URL. `image_node_urls` has the URL of a node, so that none of
     /// the others is looked at when it goes.
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
-    pub image_node_urls: FxHashMap<NodeId, String>,
+    pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
-    pub svg_image_refs: FxHashMap<String, Vec<(NodeId, String)>>,
-    pub svg_image_cached_hrefs: FxHashSet<String>,
+    pub(crate) svg_images: FxHashMap<String, SvgImage>,
     svg_viewport: Option<(f32, f32)>,
     /// Nodes in inline SVGs that changed after the snapshots of those were made. Scripts change
     /// hundreds in a row, and a snapshot costs as much as the whole SVG.
@@ -302,6 +302,82 @@ struct Restyled {
     is_resolved: bool,
     needs_layout: bool,
     faded: Vec<NodeId>,
+}
+
+/// An image that inline SVGs show, by the root of each with the `href` that it has there.
+/// Its bytes go with the last of them.
+#[derive(Default)]
+pub(crate) struct SvgImage {
+    refs: Vec<(NodeId, String)>,
+    pub(crate) bytes: Option<Arc<Vec<u8>>>,
+}
+
+/// Images that nothing names any more stay up to this many bytes. Carousels and galleries take
+/// one out and soon want it back.
+const UNUSED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+const MIN_IMAGE_SWEEP_BYTES: usize = 2 * UNUSED_IMAGE_BYTES;
+
+/// What an entry costs besides its bytes and its URL.
+/// Of an image from another origin, the page only has the size.
+const IMAGE_ENTRY_BYTES: usize = 256;
+
+/// A parsed SVG takes about this many times the room of its source.
+/// Its numbers are short as text.
+const SVG_TREE_FACTOR: usize = 4;
+
+/// What the images in `image_cache` cost, oldest first. Looking for those that nobody names reads
+/// all styles, so it waits until the cache has twice what the last search left.
+pub(crate) struct ImageCosts {
+    entries: Vec<(Arc<str>, usize)>,
+    pub(crate) total: usize,
+    sweep_at: usize,
+}
+
+impl Default for ImageCosts {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+            sweep_at: MIN_IMAGE_SWEEP_BYTES,
+        }
+    }
+}
+
+impl ImageCosts {
+    fn add(&mut self, url: Arc<str>, cost: usize) {
+        self.total += cost;
+        self.entries.push((url, cost));
+    }
+
+    fn remove(&mut self, url: &str) {
+        let Some(index) = self.entries.iter().position(|(known, _)| **known == *url) else {
+            return;
+        };
+        let (_, cost) = self.entries.remove(index);
+        self.total -= cost;
+    }
+
+    /// Drop the oldest entries that are not `used`, and return them. The rest of those fits into
+    /// `UNUSED_IMAGE_BYTES`.
+    fn sweep(&mut self, used: &FxHashSet<&str>) -> Vec<Arc<str>> {
+        let mut room = UNUSED_IMAGE_BYTES;
+        let mut dropped = Vec::new();
+        for (url, cost) in std::mem::take(&mut self.entries).into_iter().rev() {
+            if used.contains(&*url) {
+                self.entries.push((url, cost));
+            } else if cost <= room {
+                room -= cost;
+                self.entries.push((url, cost));
+            } else {
+                self.total -= cost;
+                dropped.push(url);
+            }
+        }
+        self.entries.reverse();
+        self.sweep_at = (2 * self.total).max(MIN_IMAGE_SWEEP_BYTES);
+        dropped
+    }
 }
 
 /// What a flush does about inline SVGs that changed. A picture costs as much as the whole SVG, so
@@ -399,7 +475,7 @@ impl WaveDoc {
             paint: DisplayListBuilder::new(),
             images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
-            image_cache_urls: FxHashSet::default(),
+            image_costs: ImageCosts::default(),
             canvas_images: FxHashMap::default(),
             iframe_images: FxHashMap::default(),
             svgs: InlineSvgs::default(),
@@ -407,8 +483,7 @@ impl WaveDoc {
             image_node_urls: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
             pending_svg_images: FxHashSet::default(),
-            svg_image_refs: FxHashMap::default(),
-            svg_image_cached_hrefs: FxHashSet::default(),
+            svg_images: FxHashMap::default(),
             svg_viewport: None,
             svg_changes: FxHashSet::default(),
             svg_measurements: SvgMeasurements::default(),
@@ -704,13 +779,13 @@ impl WaveDoc {
 
     /// Whether `url` already has a decoded image cached.
     pub fn image_cache_has(&self, url: &str) -> bool {
-        self.image_cache_urls.contains(url)
+        self.image_cache.contains_key(url)
     }
 
     /// Whether `node` is waiting on an in-flight image.
     pub fn node_has_pending_image(&self, node: NodeId) -> bool {
         let url = self.image_node_urls.get(&node);
-        let waiting = url.and_then(|url| self.pending_images.get(url));
+        let waiting = url.and_then(|url| self.pending_images.get(&**url));
         waiting.is_some_and(|waiting| waiting.contains(&node))
     }
 
@@ -851,7 +926,11 @@ impl WaveDoc {
             let pending = &self.pending_font_faces;
             needs.read_changes(&self.dom, pending, &restyled, &layout_dirty_nodes);
         }
-        let svgs = self.refresh_changed_svgs(&restyled, &layout_dirty_nodes, &style_dirty, update);
+        let redrawn = match had_font_invalidation {
+            true => self.redrawn_in_svgs(&restyled).into(),
+            false => Cow::Borrowed(&*restyled),
+        };
+        let svgs = self.refresh_changed_svgs(&redrawn, &layout_dirty_nodes, &style_dirty, update);
         let marker_images_changed = self.discover_css_images(&restyled);
         let mut damage = self.dom.damage();
         if replaced_dirty {
@@ -1320,7 +1399,7 @@ impl WaveDoc {
             self.pending_background_images.insert(resolved);
             return;
         }
-        if self.image_cache_urls.contains(&resolved)
+        if self.image_cache.contains_key(&*resolved)
             || self.pending_background_images.contains(&resolved)
         {
             return;
@@ -1343,11 +1422,9 @@ impl WaveDoc {
         let Some(resolved) = self.resolve_url(trimmed) else {
             return;
         };
-        self.svg_image_refs
-            .entry(resolved.clone())
-            .or_default()
-            .push((root, raw.to_string()));
-        if self.svg_image_cached_hrefs.contains(raw) {
+        let image = self.svg_images.entry(resolved.clone()).or_default();
+        image.refs.push((root, raw.to_string()));
+        if image.bytes.is_some() {
             return;
         }
         if self.pending_svg_images.contains(&resolved)
@@ -1361,11 +1438,24 @@ impl WaveDoc {
     }
 
     fn refresh_svg_image_refs(&mut self, svg_root: NodeId) {
-        self.svg_image_refs.retain(|_, refs| {
-            refs.retain(|(root, _)| *root != svg_root);
-            !refs.is_empty()
-        });
+        for image in self.svg_images.values_mut() {
+            image.refs.retain(|(root, _)| *root != svg_root);
+        }
         self.request_svg_images(svg_root);
+    }
+
+    /// The images that arrived for the inline SVG at `svg_root`.
+    /// Its picture shares their bytes.
+    fn images_in_svg(&self, svg_root: NodeId) -> SvgImages {
+        let mut images = SvgImages::default();
+        for image in self.svg_images.values() {
+            let Some(bytes) = &image.bytes else {
+                continue;
+            };
+            let refs = image.refs.iter().filter(|(root, _)| *root == svg_root);
+            images.extend(refs.map(|(_, href)| (href.clone(), bytes.clone())));
+        }
+        images
     }
 
     /// Request the images in an inline SVG. The page asks for them as soon as it has the SVG, which
@@ -1416,7 +1506,7 @@ impl WaveDoc {
             self.clear_image_for_node(node);
             return;
         };
-        let same_url = self.image_node_urls.get(&node) == Some(&resolved);
+        let same_url = self.image_node_urls.get(&node).map(|url| &**url) == Some(&*resolved);
         let already_loaded = self.images.contains_key(&node);
         let already_pending = self
             .pending_images
@@ -1426,21 +1516,22 @@ impl WaveDoc {
             return;
         }
         self.remove_pending_image_node(node);
-        if let Some(cached) = self.image_cache.get(&resolved).cloned() {
-            self.image_node_urls.insert(node, resolved.clone());
-            self.apply_image_to_node(&resolved, node, cached, 0);
+        if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
+            let (url, cached) = (url.clone(), cached.clone());
+            self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
         let pending_exists = self.pending_images.contains_key(&resolved)
             || self.pending_background_images.contains(&resolved)
             || self.pending_svg_images.contains(&resolved);
-        self.image_node_urls.insert(node, resolved.clone());
+        let url: Arc<str> = resolved.as_str().into();
+        self.image_node_urls.insert(node, url.clone());
         self.images.remove(&node);
         self.pending_images
             .entry(resolved.clone())
             .or_default()
             .insert(node);
-        self.set_image_placeholder(node, &resolved);
+        self.set_image_placeholder(node, url);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
         }
@@ -1476,12 +1567,12 @@ impl WaveDoc {
         let Some(url) = self.image_node_urls.get(&node) else {
             return;
         };
-        let Some(waiting) = self.pending_images.get_mut(url) else {
+        let Some(waiting) = self.pending_images.get_mut(&**url) else {
             return;
         };
         waiting.remove(&node);
         if waiting.is_empty() {
-            self.pending_images.remove(url);
+            self.pending_images.remove(&**url);
         }
     }
 
@@ -1817,8 +1908,15 @@ impl WaveDoc {
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
+        let root = self.dom.root();
         let nodes: Vec<NodeId> = self.dom.iter_nodes().map(|(id, _)| id).collect();
         for node in nodes {
+            // Nothing in an inline SVG has a box to lay out, and its styles are renewed from
+            // outside. A mark would have its picture made again.
+            let is_top = self.dom.links(node).and_then(|links| links.parent) == Some(root);
+            if !is_top && inline_svg_root(&self.dom, node).is_some() {
+                continue;
+            }
             if self.dom.element(node).is_some() {
                 self.dom
                     .set_restyle_hint(node, RestyleHint::restyle_subtree());
@@ -1934,7 +2032,11 @@ impl WaveDoc {
             source = serialize_inline_svg(&self.dom, node, prefix);
         }
         let had_images = self.svgs.get(node).is_some_and(|svg| svg.has_images());
-        let Some(svg) = self.svgs.show(node, source, prefix) else {
+        let images = match source.text.contains("<image") {
+            true => self.images_in_svg(node),
+            false => SvgImages::default(),
+        };
+        let Some(svg) = self.svgs.show(node, source, prefix, &images) else {
             return SvgChange::None;
         };
         if had_images || svg.has_images() {
@@ -2047,7 +2149,9 @@ impl WaveDoc {
             };
         }
         let outdated = self.svgs.take_outdated();
-        self.refresh_svg_snapshots(outdated, false)
+        let changes = self.refresh_svg_snapshots(outdated, false);
+        self.svg_images.retain(|_, image| !image.refs.is_empty());
+        changes
     }
 
     fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
@@ -2059,6 +2163,19 @@ impl WaveDoc {
                 self.svg_measurements.forget_around(&self.dom, root, node);
             }
         }
+    }
+
+    /// Those of `restyled` that make an inline SVG look different. A new font restyles the whole
+    /// page, mostly to equal styles, and pictures with text are made again without this.
+    fn redrawn_in_svgs(
+        &self,
+        restyled: &[(NodeId, ElementStyles)],
+    ) -> Vec<(NodeId, ElementStyles)> {
+        let is_redrawn = |(node, old): &&(NodeId, ElementStyles)| {
+            inline_svg_root(&self.dom, *node).is_some()
+                && element_styles(&self.dom, *node).is_none_or(|new| !draws_alike(old, &new))
+        };
+        restyled.iter().filter(is_redrawn).cloned().collect()
     }
 
     fn all_svg_roots(&self) -> Vec<NodeId> {
@@ -2148,10 +2265,10 @@ impl WaveDoc {
         let waiting = in_id_order(self.pending_images.remove(url).into_iter().flatten());
         let background = self.pending_background_images.remove(url);
         self.pending_svg_images.remove(url);
-        let svg_refs = self.svg_image_refs.get(url).cloned().unwrap_or_default();
-        if !svg_refs.is_empty() {
+        let in_svg = self.svg_images.get(url);
+        if in_svg.is_some_and(|image| !image.refs.is_empty()) {
             if !bytes.is_empty() {
-                self.cache_svg_image_delivery(url, &svg_refs, bytes);
+                self.deliver_svg_image(url, bytes);
             }
             let svg_only = !background && waiting.is_empty() && node_id.is_none();
             if svg_only {
@@ -2168,28 +2285,52 @@ impl WaveDoc {
             self.mark_image_nodes_failed(url, &targets);
             return;
         };
-        self.image_cache_urls.insert(url.to_string());
-        self.image_cache.insert(url.to_string(), data.clone());
+        let url: Arc<str> = url.into();
+        let factor = match data {
+            CoreImageData::Svg { .. } => SVG_TREE_FACTOR,
+            CoreImageData::Raster { .. } => 1,
+        };
+        if self.image_cache.insert(url.clone(), data.clone()).is_some() {
+            self.image_costs.remove(&url);
+        }
+        let cost = IMAGE_ENTRY_BYTES + url.len() + bytes.len() * factor;
+        self.image_costs.add(url.clone(), cost);
         if background || node_id.is_none() {
             self.dom
                 .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
         for node in waiting {
-            self.apply_image_to_node(url, node, data.clone(), resource_key);
+            self.apply_image_to_node(&url, node, data.clone(), resource_key);
+        }
+        if self.image_costs.total > self.image_costs.sweep_at {
+            self.forget_unused_images();
         }
     }
 
-    fn cache_svg_image_delivery(&mut self, url: &str, refs: &[(NodeId, String)], bytes: &[u8]) {
-        crate::svg_snapshot::cache_svg_image_bytes(url, bytes);
-        self.svg_image_cached_hrefs.insert(url.to_string());
-        let mut roots = Vec::new();
-        for (root, raw) in refs {
-            crate::svg_snapshot::cache_svg_image_bytes(raw, bytes);
-            self.svg_image_cached_hrefs.insert(raw.clone());
-            if !roots.contains(root) {
-                roots.push(*root);
+    /// Forget images that no element and no style names. A page that makes a new `data:` URL for
+    /// each state would keep all of them otherwise.
+    fn forget_unused_images(&mut self) {
+        let mut in_styles = Vec::new();
+        for (id, _) in self.dom.iter_nodes() {
+            if let Some(styles) = element_styles(&self.dom, id) {
+                collect_css_image_urls(&styles, &mut in_styles);
             }
         }
+        let in_elements = self.image_node_urls.values().map(|url| &**url);
+        let used = in_elements.chain(in_styles.iter().map(String::as_str));
+        for url in self.image_costs.sweep(&used.collect()) {
+            self.image_cache.remove(&url);
+        }
+    }
+
+    fn deliver_svg_image(&mut self, url: &str, bytes: &[u8]) {
+        let Some(image) = self.svg_images.get_mut(url) else {
+            return;
+        };
+        image.bytes = Some(Arc::new(bytes.to_vec()));
+        let mut roots: Vec<NodeId> = image.refs.iter().map(|&(root, _)| root).collect();
+        roots.sort_unstable_by_key(|root| root.raw());
+        roots.dedup();
         roots.retain(|&root| self.dom.is_in_document(root));
         for &root in &roots {
             self.svgs.evict(root);
@@ -2564,10 +2705,11 @@ impl WaveDoc {
             self.svg_measurements.drop_svg(id);
         }
         if holds_svg {
-            self.svg_image_refs.retain(|_, refs| {
-                refs.retain(|(root, _)| !detached.contains(root));
-                !refs.is_empty()
-            });
+            // The next flush drops the images without any. An SVG that moves is gone only until
+            // then, and must not load them again.
+            for image in self.svg_images.values_mut() {
+                image.refs.retain(|(root, _)| !detached.contains(root));
+            }
         }
     }
 
@@ -2747,19 +2889,12 @@ impl WaveDoc {
             let Some(styles) = element_styles(&self.dom, id) else {
                 continue;
             };
-            if let Some(primary) = styles.get_primary() {
-                collect_background_urls(primary, &mut urls);
-                if let Some(url) = marker_image_url(primary) {
-                    urls.push(url.to_string());
-                    if !self.marker_image_urls.contains(url) {
-                        self.marker_image_urls.insert(url.to_string());
-                    }
-                }
-            }
-            for pseudo in BOX_PSEUDOS {
-                if let Some(styles) = styles.pseudos.get(&pseudo) {
-                    collect_background_urls(styles, &mut urls);
-                }
+            collect_css_image_urls(&styles, &mut urls);
+            let marker = styles
+                .get_primary()
+                .and_then(|primary| marker_image_url(primary));
+            if let Some(url) = marker.filter(|&url| !self.marker_image_urls.contains(url)) {
+                self.marker_image_urls.insert(url.to_string());
             }
         }
         for url in urls {
@@ -2862,9 +2997,9 @@ impl WaveDoc {
         }
     }
 
-    fn set_image_placeholder(&mut self, node: NodeId, url: &str) {
+    fn set_image_placeholder(&mut self, node: NodeId, url: Arc<str>) {
         let state = ImageResourceState {
-            src: url.to_string(),
+            src: url,
             natural_width: 0,
             natural_height: 0,
             loaded: false,
@@ -2881,11 +3016,12 @@ impl WaveDoc {
 
     fn apply_image_to_node(
         &mut self,
-        url: &str,
+        url: &Arc<str>,
         node: NodeId,
         data: CoreImageData,
         resource_key: u64,
     ) {
+        self.image_node_urls.insert(node, url.clone());
         let (natural_w, natural_h) = match &data {
             CoreImageData::Raster { width, height, .. } => (*width, *height),
             CoreImageData::Svg { width, height, .. } => (
@@ -2913,7 +3049,7 @@ impl WaveDoc {
             }
         } else {
             let state = ImageResourceState {
-                src: url.to_string(),
+                src: url.clone(),
                 natural_width: natural_w,
                 natural_height: natural_h,
                 loaded: true,
@@ -2945,9 +3081,10 @@ impl WaveDoc {
 
     fn mark_image_nodes_failed(&mut self, url: &str, targets: &[NodeId]) {
         for &node in targets {
-            if self.image_node_urls.get(&node).map(String::as_str) != Some(url) {
+            let known = self.image_node_urls.get(&node);
+            let Some(known) = known.filter(|known| ***known == *url).cloned() else {
                 continue;
-            }
+            };
             let is_img = self
                 .dom
                 .element(node)
@@ -2956,7 +3093,7 @@ impl WaveDoc {
                 continue;
             }
             let state = ImageResourceState {
-                src: url.to_string(),
+                src: known,
                 natural_width: 0,
                 natural_height: 0,
                 loaded: false,
@@ -3000,11 +3137,7 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::new_at_origin(
-                scene,
-                self,
-                [f64::from(clip.x), f64::from(clip.y)],
-            );
+            let mut sink = WaveRecordingSink::for_frame(scene, self, clip);
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),
@@ -3061,6 +3194,20 @@ pub(crate) fn count_visits(nodes: usize) {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The images that the styles of an element and its pseudo-elements name.
+/// The page loads these, and keeps them for as long as a style names them.
+fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
+    if let Some(primary) = styles.get_primary() {
+        collect_background_urls(primary, urls);
+        urls.extend(marker_image_url(primary).map(str::to_string));
+    }
+    for pseudo in BOX_PSEUDOS {
+        if let Some(styles) = styles.pseudos.get(&pseudo) {
+            collect_background_urls(styles, urls);
+        }
+    }
 }
 
 fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
@@ -3983,6 +4130,16 @@ fn keeps_effects(old: &ComputedValues, new: &ComputedValues) -> bool {
         && old.get_effects() == new.get_effects()
         && old.get_position() == new.get_position()
         && old.get_svg() == new.get_svg()
+}
+
+/// Whether an element of an inline SVG goes into its source the same way with either style.
+/// Attributes there can use custom properties, which no other property shows.
+fn draws_alike(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let (Some(old), Some(new)) = (old.get_primary(), new.get_primary()) else {
+        return false;
+    };
+    classify_style_change(old, new) == StyleChange::None
+        && old.custom_properties() == new.custom_properties()
 }
 
 /// How a restyle shows, and what it changes in boxes and fragments. One that counts as a layout

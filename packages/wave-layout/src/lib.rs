@@ -2829,7 +2829,7 @@ mod tests {
             .expect("img element")
             .ensure_rare()
             .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
-            src: String::new(),
+            src: "".into(),
             natural_width: 20,
             natural_height: 50,
             loaded: true,
@@ -2894,7 +2894,7 @@ mod tests {
                 .expect("img element")
                 .ensure_rare()
                 .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
-                src: String::new(),
+                src: "".into(),
                 natural_width: 600,
                 natural_height: 300,
                 loaded: true,

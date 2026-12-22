@@ -283,11 +283,14 @@ fn a_matrix_follows_the_size_of_its_svg() {
 }
 
 #[test]
-fn a_new_font_only_changes_pictures_with_text() {
+fn a_new_font_only_reaches_pictures_with_text() {
     let text = "<text y=10 font-family=Ahem font-size=10>a</text>";
-    let dom = page(&format!("<p>{}</p>{}", icon("", text), rows(20, CHECK)));
+    let sheet = format!("<svg style='display:none'><symbol id=star>{CROSS}</symbol></svg>");
+    let uses = rows(20, "<use href='#star'/>");
+    let icons = rows(20, CHECK);
+    let dom = page(&format!("<p>{}</p>{sheet}{uses}{icons}", icon("", text)));
     let plain = draw(&dom);
-    let (_, parsed, _) = cost(&dom, deliver_ahem);
-    assert_eq!(parsed, 1);
+    let (serialized, parsed, _) = cost(&dom, deliver_ahem);
+    assert_eq!((serialized, parsed), (1, 1));
     assert!(draw(&dom) != plain, "the letter has the new shape");
 }

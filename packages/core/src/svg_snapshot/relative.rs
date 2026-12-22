@@ -61,7 +61,7 @@ impl RelativeSvg {
         let parsed = with_wave_font_registry(|registry| {
             let font_resolver = SvgFontResolver { registry };
             let resolvers = usvg::Resolvers {
-                image_href: svg_image_href_resolver(),
+                image_href: svg_image_href_resolver(None),
                 font: &font_resolver,
             };
             parse_usvg(&source, &self.options, &resolvers)
