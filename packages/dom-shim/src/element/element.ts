@@ -2614,8 +2614,62 @@ class Element extends NodeBase implements Idl.Element {
           declarations: Array<{ name: string; value: string; important?: boolean }>;
         }
       >();
-      function recanonicalize() {
+      let unsettled: Set<string> | null = null;
+      const recanonicalizeChanged = (
+        changedKey: string,
+        current: Set<string>,
+        canonicalize: (css: string) => Array<{ name: string; value: string; important?: boolean }>,
+      ): boolean => {
+        const keys: string[] = [changedKey];
+        for (const k of current) {
+          if (k !== changedKey) keys.push(k);
+        }
+        const pending: Array<{
+          key: string;
+          rawVal: string;
+          parsed: Array<{ name: string; value: string; important?: boolean }>;
+        }> = [];
+        for (const k of keys) {
+          const rawVal = data[k];
+          if (rawVal == null || rawVal === "") return false;
+          let parsed: Array<{ name: string; value: string; important?: boolean }>;
+          const cached = parsedValues.get(k);
+          if (cached?.value === rawVal) {
+            parsed = cached.declarations;
+          } else {
+            try {
+              parsed = canonicalize(`${cssPropCamelToKebab(k)}: ${rawVal}`);
+            } catch {
+              parsed = [];
+            }
+            if (!Array.isArray(parsed) || parsed.length === 0) return false;
+          }
+          if (parsed.length !== 1) return false;
+          const decl = parsed[0];
+          if (!decl || typeof decl.name !== "string") return false;
+          if (cssPropToCamel(decl.name) !== k) return false;
+          pending.push({ key: k, rawVal, parsed });
+        }
+        const next = new Set(current);
+        for (const { key, rawVal, parsed } of pending) {
+          const decl = parsed[0];
+          const text = decl.important ? `${decl.value} !important` : decl.value;
+          if (parsedValues.get(key)?.value !== rawVal) {
+            parsedValues.set(key, { value: rawVal, declarations: parsed });
+          }
+          data[key] = text;
+          delete shorthandValues[key];
+          if (text === rawVal) next.delete(key);
+          else next.add(key);
+        }
+        unsettled = next;
+        return true;
+      };
+      function recanonicalize(changedKey?: string) {
         if (!canon) return;
+        if (unsettled !== null && changedKey !== undefined) {
+          if (recanonicalizeChanged(changedKey, unsettled, canon)) return;
+        }
         for (const k of parsedValues.keys()) {
           if (data[k] === undefined) parsedValues.delete(k);
         }
@@ -2624,11 +2678,13 @@ class Element extends NodeBase implements Idl.Element {
         for (const k of preKeys) preValues[k] = String(data[k]);
         for (const k of preKeys) delete data[k];
 
+        const settled = new Set<string>();
         for (const k of preKeys) {
           const rawVal = preValues[k];
           if (rawVal == null || rawVal === "") continue;
           if (SVG_GEOMETRY_STYLE_PROPS.has(k) && String(target.namespaceURI || "") === SVG_NS) {
             data[k] = rawVal;
+            settled.add(k);
             continue;
           }
           const dashName = cssPropCamelToKebab(k);
@@ -2654,14 +2710,24 @@ class Element extends NodeBase implements Idl.Element {
             if (!decl || typeof decl.name !== "string") continue;
             const longKey = cssPropToCamel(decl.name);
             data[longKey] = decl.important ? `${decl.value} !important` : decl.value;
+            settled.delete(longKey);
           }
           const isLonghandWrite = parsed.length === 1 && cssPropToCamel(parsed[0].name) === k;
           if (isLonghandWrite) {
             delete shorthandValues[k];
+            const decl = parsed[0];
+            const text = decl.important ? `${decl.value} !important` : decl.value;
+            if (text === rawVal) settled.add(k);
           } else {
             shorthandValues[k] = rawVal;
+            settled.delete(k);
           }
         }
+        const next = new Set<string>();
+        for (const k of Object.keys(data)) {
+          if (!settled.has(k)) next.add(k);
+        }
+        unsettled = next;
       }
       const serializeBlock = (): string => {
         const raw = serializeStyleData(data);
@@ -2715,9 +2781,9 @@ class Element extends NodeBase implements Idl.Element {
         return parts.join(" ");
       };
       let flushing = false;
-      const flush = () => {
+      const flush = (changedKey?: string) => {
         if (suspendFlush) return;
-        recanonicalize();
+        recanonicalize(changedKey);
         const raw = serializeRawAttr();
         flushing = true;
         try {
@@ -2731,6 +2797,7 @@ class Element extends NodeBase implements Idl.Element {
         for (const k of Object.keys(data)) delete data[k];
         for (const k of Object.keys(rawValues)) delete rawValues[k];
         for (const k of Object.keys(shorthandValues)) delete shorthandValues[k];
+        unsettled = null;
         if (text) {
           parseCssTextInto(text, data);
           parseCssTextInto(text, rawValues);
@@ -2820,7 +2887,7 @@ class Element extends NodeBase implements Idl.Element {
         const prevRaw = rawValues[key];
         data[key] = v;
         setRawKey(key, v);
-        flush();
+        flush(prevData !== undefined ? key : undefined);
         if (prevData === undefined) return;
         const dropped =
           data[key] === undefined &&
@@ -2855,6 +2922,7 @@ class Element extends NodeBase implements Idl.Element {
         suspendFlush = true;
         for (const k of Object.keys(data)) delete data[k];
         for (const k of Object.keys(rawValues)) delete rawValues[k];
+        unsettled = null;
         parseCssTextInto(String(text == null ? "" : text), data);
         parseCssTextInto(String(text == null ? "" : text), rawValues);
         suspendFlush = false;
