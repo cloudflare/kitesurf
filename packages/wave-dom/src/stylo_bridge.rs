@@ -104,6 +104,9 @@ static NS_ALL: [M5Namespace; 7] = [
 thread_local! {
     static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
         const { RefCell::new(Vec::new()) };
+    static HINT_CACHE: RefCell<FxHashMap<Box<str>, (usize, bool)>> =
+        RefCell::new(FxHashMap::default());
+    static HINT_CACHE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
@@ -1014,10 +1017,35 @@ fn element_namespace(el: &ElementData) -> &M5Namespace {
     namespace_atom(el.ns)
 }
 
-fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
-where
-    V: Push<ApplicableDeclarationBlock<'a>>,
-{
+struct HintCacheGuard;
+
+impl HintCacheGuard {
+    fn enter() -> Self {
+        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
+        HINT_CACHE.with(|cache| cache.borrow_mut().clear());
+        HINT_CACHE_ACTIVE.set(true);
+        Self
+    }
+}
+
+impl Drop for HintCacheGuard {
+    fn drop(&mut self) {
+        HINT_CACHE_ACTIVE.set(false);
+    }
+}
+
+/// Parse a style attribute or hint sheet once per pass; equal texts share one block.
+fn cached_style_block(
+    doc: &Document,
+    css: &str,
+) -> (ServoArc<Locked<PropertyDeclarationBlock>>, bool) {
+    if HINT_CACHE_ACTIVE.get() {
+        if let Some((index, empty)) = HINT_CACHE.with(|cache| cache.borrow().get(css).copied()) {
+            if let Some(arc) = HINT_BLOCKS.with(|blocks| blocks.borrow().get(index).cloned()) {
+                return (arc, empty);
+            }
+        }
+    }
     let block = parse_style_attribute(
         css,
         &doc.url_extra_data,
@@ -1025,13 +1053,33 @@ where
         doc.quirks_mode(),
         CssRuleType::Style,
     );
-    if block.is_empty() {
+    let empty = block.is_empty();
+    let arc = ServoArc::new(doc.shared_lock.wrap(block));
+    if HINT_CACHE_ACTIVE.get() {
+        let index = HINT_BLOCKS.with(|blocks| {
+            let mut blocks = blocks.borrow_mut();
+            let index = blocks.len();
+            blocks.push(arc.clone());
+            index
+        });
+        HINT_CACHE.with(|cache| cache.borrow_mut().insert(Box::from(css), (index, empty)));
+    }
+    (arc, empty)
+}
+
+fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
+where
+    V: Push<ApplicableDeclarationBlock<'a>>,
+{
+    let (arc, empty) = cached_style_block(doc, css);
+    if empty {
         return;
     }
-    let arc = ServoArc::new(doc.shared_lock.wrap(block));
+    if !HINT_CACHE_ACTIVE.get() {
+        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc.clone()));
+    }
     let ptr: *const Locked<PropertyDeclarationBlock> = &*arc;
-    HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc));
-    // SAFETY: the arena owns the Arc until the next resolve_styles, which takes
+    // SAFETY: HINT_BLOCKS owns an Arc until the next resolve_styles, which takes
     // &mut Document and so cannot overlap a live ApplicableDeclarationBlock.
     let borrow = unsafe { ArcBorrow::from_ref(&*ptr) };
     hints.push(ApplicableDeclarationBlock::from_declarations(
@@ -2230,9 +2278,7 @@ pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
     let Some(css) = css else {
         return;
     };
-    let quirks = doc.quirks_mode();
-    let block = parse_style_attribute(css, &doc.url_extra_data, None, quirks, CssRuleType::Style);
-    let style = ServoArc::new(doc.shared_lock.wrap(block));
+    let (style, _) = cached_style_block(doc, css);
     if let Some(el) = doc.element_mut(node) {
         el.set_inline_style(Some(style));
     }
@@ -2396,7 +2442,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     install_font_metrics_provider(doc);
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
-    HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
+    let _hint_cache_guard = HintCacheGuard::enter();
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
     LAST_INDEXES.with_borrow_mut(Vec::clear);
