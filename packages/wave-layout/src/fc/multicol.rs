@@ -109,14 +109,18 @@ fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
         return 0.0;
     }
     let upper = upper.max(0.0);
-    let ideal = (breaks.end / count as f32).clamp(0.0, upper);
+    let ideal = breaks
+        .even_height(0.0, breaks.end, count)
+        .max(breaks.tallest)
+        .clamp(0.0, upper);
     if columns_needed_strict(breaks, ideal) <= count {
         return ideal;
     }
     if columns_needed_strict(breaks, upper) > count {
         return upper;
     }
-    smallest_height(ideal, upper, |height| {
+    let grow = |height| breaks.shortage(0.0, height, count);
+    smallest_height(ideal, upper, grow, |height| {
         columns_needed_strict(breaks, height) <= count
     })
 }
@@ -220,18 +224,35 @@ fn row_column_height(
     let fits = |height: f32| {
         fill_strict(breaks, start, height, count).is_some_and(|(reached, _)| reached >= end - EPS)
     };
-    let ideal = ((end - start) / count as f32).clamp(0.0, upper);
+    let ideal = breaks.even_height(start, end, count).clamp(0.0, upper);
     if fits(ideal) {
         return ideal;
     }
     if !fits(upper) {
         return upper;
     }
-    smallest_height(ideal, upper, fits)
+    let grow = |height| breaks.shortage(start, height, count);
+    smallest_height(ideal, upper, grow, fits)
 }
 
-/// Smallest height in `lo..=hi` that `fits`, given that `hi` does and `lo` does not.
-fn smallest_height(mut lo: f32, mut hi: f32, fits: impl Fn(f32) -> bool) -> f32 {
+/// Smallest height in `lo..=hi` that `fits`, given that `hi` does and `lo` does not. Heights
+/// `grow` by as much as the content needs that is the closest to fitting.
+fn smallest_height(
+    mut lo: f32,
+    mut hi: f32,
+    grow: impl Fn(f32) -> Option<f32>,
+    fits: impl Fn(f32) -> bool,
+) -> f32 {
+    for _ in 0..MAX_BALANCE_STEPS {
+        let Some(more) = grow(lo) else { break };
+        if lo + more >= hi {
+            return hi;
+        }
+        lo += more;
+        if fits(lo) {
+            return lo;
+        }
+    }
     let mut steps = 0u32;
     while hi - lo > 1.0 / 64.0 && steps < MAX_BALANCE_STEPS {
         let mid = 0.5 * (lo + hi);
@@ -336,6 +357,7 @@ fn place_segment_columns(
     let mut column_start = 0.0f32;
     let mut column = 0usize;
     let mut stopped = false;
+    let mut ends_in_margin = false;
     while !remaining.is_empty() && column < MAX_COLUMNS && !stopped {
         let row_end = places.last().map_or(0.0, |place| {
             place.offset + if rows.outer { row_height } else { 0.0 }
@@ -453,14 +475,15 @@ fn place_segment_columns(
         cursor = cut;
         column += 1;
         if cut >= breaks.end - EPS {
+            ends_in_margin = cut > column_end + EPS;
             break;
         }
     }
-    // Content behind a forced break at the very end starts one more, empty column.
+    // Content behind a forced break or a cut margin at the very end starts one more, empty column.
     let breaks_at_end = !stopped
         && (!rows.wraps || row_columns < spec.count)
         && cursor >= breaks.end - EPS
-        && breaks.is_forced(cursor);
+        && (ends_in_margin || breaks.is_forced(cursor));
     if !remaining.is_empty() {
         if breaks_at_end {
             columns.push(PlacedColumn {
@@ -766,7 +789,7 @@ pub(crate) fn layout_columns(
         }
     }
     if let Some(height) = rows.height.filter(|_| !rows.outer) {
-        output_block = output_block.max(row_start + height);
+        output_block = output_block.max(row_start + height - rows.excess);
     }
     tree.set_children(container, &final_children);
     let info = ColumnInfo {

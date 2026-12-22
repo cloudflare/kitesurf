@@ -1246,10 +1246,10 @@ fn column_breaks_stay_outside_block_start_border_and_padding() {
         </div></div>";
     assert_rect(
         doc_rects(inline, &["#case"])[0],
-        (0.0, 0.0, 100.0, 40.0),
+        (0.0, 0.0, 100.0, 60.0),
         "inline container",
     );
-    assert_eq!(doc_client_rects(inline, "#child").len(), 2);
+    assert_eq!(doc_client_rects(inline, "#child").len(), 1);
 }
 
 #[test]
