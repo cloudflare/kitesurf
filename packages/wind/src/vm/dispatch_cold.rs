@@ -227,18 +227,18 @@ pub(super) fn fast_set_elem(
     if elements_raw == 0
         || kind == ObjectKind::Host as u64
         || word3 & u64::from(FLAG_EXTENSIBLE) == 0
-        || vm.heap.header(id).shape != ShapeId::EMPTY
+        || vm.heap.shape_of(id) != ShapeId::EMPTY
     {
         return None;
     }
-    let mut proto = vm.heap.header(id).proto;
+    let mut proto = vm.heap.proto_of(id);
     while let Some(next) = proto {
         if is_integer_indexed(vm, next)
             && !typed_numeric_index_valid(vm, &mut crate::DefaultHost, next, f64::from(index))
         {
             return None;
         }
-        proto = vm.heap.header(next).proto;
+        proto = vm.heap.proto_of(next);
     }
     let elements = ElementsId::from_raw(elements_raw)?;
     let Some(mut kind) = vm.heap.elements.get_mut(elements) else {

@@ -23,7 +23,7 @@ use super::frame::{
     FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
 };
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
-use native::Native;
+use native::{Native, call_object, refuse};
 use start::{find, push};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
 const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
@@ -377,49 +377,45 @@ fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     }
     args
 }
-/// What `call_other` leaves to its caller: nothing, or the call of a built-in that was reached
-/// through another function. Its shortcuts are too much code to have them in two places.
+/// What `call_other` leaves to its caller: nothing, or a call of this function with this many
+/// arguments. That call can nest, and the frame of `call_other` must be gone by then.
 enum Other {
     Done(CallOutcome),
-    BuiltIn(Native, CallSite),
+    Call(ObjectId, u8),
 }
-/// Calls everything that is not simply a built-in, and reports what cannot be called at all.
-/// Methods that the inline cache did not know come here too.
+/// Calls closures, and finds out where `call`, `apply` and bound functions lead to. Reports values
+/// that are no objects, too.
 #[inline(never)]
 fn call_other(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
-    site: CallSite,
+    callee: Value,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
 ) -> Other {
+    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
+        return Other::Done(CallOutcome::Unhandled);
+    };
+    let Some(callee) = callee.as_object() else {
+        let outcome = fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
+        return Other::Done(outcome);
+    };
     let (callee, site) = forward::resolve(vm, callee, site);
+    if vm.heap.kind_of(callee) != ObjectKind::Closure {
+        return Other::Call(callee, site.argc);
+    }
+    // The target of `call`, `apply` or `bind` has not been tried yet, nor has a method that
+    // the inline cache did not know.
     let depth = vm.frames.last().map_or(0, CallFrame::call_depth);
     if enter::push_call(vm, depth, callee, site).is_some() {
         return Other::Done(CallOutcome::Pushed);
     }
-    if let Some(native) = Native::find(vm, callee) {
-        return Other::BuiltIn(native, site);
-    }
-    let header = vm.heap.header(callee);
-    if header.kind == ObjectKind::Closure {
-        return Other::Done(push_js_frame(vm, host, callee, site, false));
-    }
-    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
-    let args = read_call_args(vm, site.window() + 2, site.argc);
-    let result = match header.kind {
-        ObjectKind::Host if is_host_callable(&header) => {
-            host.host_call(vm, header.host_handle(), this, &args)
-        }
-        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, callee, this, &args),
-        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
-    };
-    Other::Done(match result {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, site.instr_pc, error),
-    })
+    Other::Done(push_js_frame(vm, host, callee, site, false))
 }
-/// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
-/// as the loop has already called every function that only needs a frame.
+/// Calls whatever `callee` is, with the arguments in the caller's window. This frame is repeated
+/// for every callback that nests, so lists and errors belong into the functions it calls.
 #[inline(never)]
 pub(crate) fn call_known(
     vm: &mut Vm,
@@ -430,20 +426,28 @@ pub(crate) fn call_known(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
+    let Some(caller_base) = vm.frames.last().map(|caller| caller.reg_base as usize) else {
         return CallOutcome::Unhandled;
     };
-    let Some(callee) = callee.as_object() else {
-        return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_FUNCTION);
-    };
-    let (native, site) = match Native::find(vm, callee) {
-        Some(native) if !native.forwards() => (native, site),
-        _ => match call_other(vm, host, callee, site) {
+    let (id, native, argc) = match callee.as_object().map(|id| (id, Native::find(vm, id))) {
+        Some((id, Some(native))) if !native.forwards() => (id, Some(native), argc),
+        Some((id, None)) if vm.heap.kind_of(id) != ObjectKind::Closure => (id, None, argc),
+        _ => match call_other(vm, host, callee, a, argc, instr_pc, resume_pc) {
             Other::Done(outcome) => return outcome,
-            Other::BuiltIn(native, site) => (native, site),
+            Other::Call(id, argc) => (id, Native::find(vm, id), argc),
         },
     };
-    native::call(vm, host, native, site)
+    let site = CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    match native {
+        Some(native) => native::call(vm, host, native, site),
+        None => native::call_general(vm, host, id, site.window(), argc, instr_pc),
+    }
 }
 /// Executes `Call` against the caller's overlapping window. Unlike the loop, not every caller
 /// stores the result itself.
@@ -455,11 +459,8 @@ pub(crate) fn call_ic(
     instr_pc: u32,
     resume_pc: u32,
 ) -> CallOutcome {
-    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
-    };
-    let slot = site.caller_base + usize::from(a);
-    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+    let slot = vm.top_reg_base() + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or_default();
     let outcome = call_known(vm, host, callee, a, argc, instr_pc, resume_pc);
     if let CallOutcome::Value(value) = outcome {
         set_reg(vm, slot, value);
@@ -520,6 +521,7 @@ pub(crate) fn construct_ic(
     CallOutcome::Value(value)
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.
+#[inline(never)]
 fn host_method_call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -573,7 +575,10 @@ pub(crate) fn call_method_ic(
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
+    let receiver_id = receiver.as_object();
+    if receiver_id.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host)
+        && let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver)
+    {
         return outcome;
     }
     let callee = match ic::get_prop_ic(vm, host, frame.chunk, ic_index, receiver, instr_pc) {
@@ -598,18 +603,21 @@ pub(super) fn push_invoke_frame(
     let flags = FRAME_IS_INVOKE | FRAME_IS_GUARDED;
     push_from_rust(vm, chunk, callee, flags, this, args)
 }
-fn invoke_closure_frame(
+/// Pushes the frame of a closure that needs nothing else, or reports why it cannot be called.
+/// `false` leaves generators, async functions and most bound functions to `call_special`.
+#[inline(never)]
+fn push_callee(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: ObjectId,
     this: Value,
     args: &[Value],
-) -> Result<Value, JsError> {
+) -> Result<bool, JsError> {
     let Some(chunk) = closure_chunk(vm, callee) else {
         return Err(JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK));
     };
     if body_of(vm, chunk)?.flags.0 & super::call_cold::BOUND_CHUNK_FLAG != 0 {
-        return forward::invoke_bound(vm, host, callee, args);
+        return push_bound(vm, host, callee, args);
     }
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return Err(JsError::new(
@@ -618,17 +626,62 @@ fn invoke_closure_frame(
         ));
     }
     let (strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
+    if generator || is_async {
+        return Ok(false);
+    }
+    let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
+    push_invoke_frame(vm, callee, chunk, this, args)?;
+    Ok(true)
+}
+/// Pushes the frame of the function that a bound one stands for. The list of all arguments is
+/// gone again before that function runs. One bound function around another takes the long way.
+#[inline(never)]
+fn push_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    args: &[Value],
+) -> Result<bool, JsError> {
+    let Some(bound) = forward::bound_function(vm, callee) else {
+        return Ok(false);
+    };
+    let unbound = |id: &ObjectId| {
+        let header = vm.heap.header(*id);
+        let flags = closure_flags(vm, header).filter(|_| header.kind == ObjectKind::Closure);
+        flags.is_some_and(|flags| flags.0 & super::call_cold::BOUND_CHUNK_FLAG == 0)
+    };
+    let Some(target) = bound.target.as_object().filter(unbound) else {
+        return Ok(false);
+    };
+    let mut all = bound.args;
+    all.extend_from_slice(args);
+    push_callee(vm, host, target, bound.this, &all)
+}
+/// Calls the closures that `push_callee` leaves alone. All of them do more than run a frame.
+#[inline(never)]
+fn call_special(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(chunk) = closure_chunk(vm, callee) else {
+        return refuse(ErrorKind::InternalError, ERR_NO_CHUNK);
+    };
+    if body_of(vm, chunk)?.flags.0 & super::call_cold::BOUND_CHUNK_FLAG != 0 {
+        return forward::invoke_bound(vm, host, callee, args);
+    }
+    let (strict, arrow, generator, _, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;
         return super::iter::create_suspended_generator(vm, host, callee, this, args, argc, true);
     }
-    if is_async {
-        return super::iter::call_async_fn(vm, host, callee, this, args);
-    }
-    push_invoke_frame(vm, callee, chunk, this, args)?;
-    vm.run_to_completion(host)
+    super::iter::call_async_fn(vm, host, callee, this, args)
 }
+/// Calls `callee` for Rust. What prepares the call has returned before the function runs, because
+/// this frame is there once for every level of a recursion through a getter or `valueOf`.
 pub(crate) fn call_value_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -638,27 +691,19 @@ pub(crate) fn call_value_inner(
     weight: u32,
 ) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
-        return Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION));
+        return refuse(ErrorKind::TypeError, ERR_NOT_FUNCTION);
     };
     let Some(guard) = super::NativeCallGuard::enter_weighted(vm, weight) else {
-        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+        return refuse(ErrorKind::RangeError, ERR_MAX_STACK);
     };
     let vm = &mut *guard.vm;
-    let header = vm.heap.header(id);
-    match header.kind {
-        ObjectKind::Closure => invoke_closure_frame(vm, host, id, this, args),
-        ObjectKind::NativeFn => {
-            let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return Err(JsError::new(ErrorKind::InternalError, ERR_NATIVE_MISSING));
-            };
-            native.call(vm, host, id, this, args)
-        }
-        ObjectKind::Host if is_host_callable(&header) => {
-            host.host_call(vm, header.host_handle(), this, args)
-        }
-        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, id, this, args),
-        _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_FUNCTION)),
+    if vm.heap.kind_of(id) != ObjectKind::Closure {
+        return call_object(vm, host, id, this, args);
     }
+    if push_callee(vm, host, id, this, args)? {
+        return vm.run_to_completion(host);
+    }
+    call_special(vm, host, id, this, args)
 }
 #[cfg(test)]
 mod tests {

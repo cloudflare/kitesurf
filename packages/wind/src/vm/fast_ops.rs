@@ -106,7 +106,7 @@ fn is_plain_array(header: ObjHeader) -> bool {
 
 /// Scanners read text one character at a time. Every ASCII character has a permanent string,
 /// so such a read only looks it up, and the rest takes the full path.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn string_char(vm: &Vm, text: Value, key: Value) -> Option<Value> {
     let id = text.as_string()?;
     let index = super::ic::element_value_to_index(vm, key)?;

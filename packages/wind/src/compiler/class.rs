@@ -510,6 +510,7 @@ impl<'a> Compiler<'a> {
         self.fail_child(parent, result)
     }
 
+    #[inline(never)]
     fn compile_instance_fields_chunk(
         &mut self,
         parent: usize,
@@ -643,6 +644,9 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    /// Kept apart from `compile_named_class_into`, like the function for the fields. Classes nest
+    /// in their `extends`, which repeats that frame but needs neither of these.
+    #[inline(never)]
     fn compile_constructor_chunk(
         &mut self,
         parent: usize,

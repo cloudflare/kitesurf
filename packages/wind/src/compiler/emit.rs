@@ -283,6 +283,9 @@ impl<'a> Compiler<'a> {
         &mut self.funcs[self.cur]
     }
 
+    /// Not a part of its callers, some of which are repeated for every class in the `extends` of
+    /// another one. The new state takes more of the stack than all else that they need.
+    #[inline(never)]
     pub(crate) fn push_func(
         &mut self,
         parent: Option<usize>,

@@ -23,6 +23,7 @@ struct Call {
 
 /// Pushes the frame of a getter that `cache` promises. False leaves everything as it was, and
 /// the general path takes over. The main loop has no code for this, as any would slow it down.
+#[inline(never)]
 pub(crate) fn enter_getter(
     vm: &mut Vm,
     cache: InlineCache,
@@ -78,6 +79,7 @@ pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc
 
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
 /// functions, generators and async functions do more than to run a frame, or throw.
+#[inline(always)]
 fn enter(vm: &mut Vm, call: Call) -> Option<()> {
     let callee = call.function.as_object()?;
     if vm.frames.len() >= MAX_CALL_DEPTH {

@@ -4,8 +4,14 @@
 
 //! Stack-limit recursion cases run on a thread with a 2 MiB stack.
 
+use std::cell::Cell;
+use std::hint::black_box;
+
 use crate::DefaultHost;
+use crate::error::JsError;
+use crate::host::HostHooks;
 use crate::realm::Realm;
+use crate::value::Value;
 use crate::vm::Vm;
 
 const CASES: &[(&str, &str)] = &[
@@ -184,4 +190,112 @@ fn recursion_cases_throw_and_restore_state_on_small_stack() {
         .spawn(run_cases)
         .expect("spawn stack-limit thread");
     thread.join().expect("stack-limit thread panicked");
+}
+
+/// Ways in which a built-in or an operator calls a function. Each `f(k)` calls `f(k - 1)` from
+/// inside of one, so the first call nests as many of them as `k` says.
+const NESTED: &[(&str, &str)] = &[
+    (
+        "forEach",
+        "let v; [1].forEach(() => { v = f(k - 1) }); return v",
+    ),
+    ("map", "return [1].map(() => f(k - 1))[0]"),
+    (
+        "filter",
+        "let v; [1].filter(() => { v = f(k - 1); return true }); return v",
+    ),
+    (
+        "find",
+        "let v; [1].find(() => { v = f(k - 1); return true }); return v",
+    ),
+    (
+        "some",
+        "let v; [1].some(() => { v = f(k - 1); return true }); return v",
+    ),
+    (
+        "every",
+        "let v; [1].every(() => { v = f(k - 1); return true }); return v",
+    ),
+    ("reduce", "return [1].reduce(() => f(k - 1), 0)"),
+    (
+        "sort",
+        "let v; [2, 1].sort(() => { v = f(k - 1); return 0 }); return v",
+    ),
+    (
+        "Map forEach",
+        "let v; new Map([[1, 1]]).forEach(() => { v = f(k - 1) }); return v",
+    ),
+    ("getter", "return { get x() { return f(k - 1) } }.x"),
+    ("valueOf", "return { valueOf() { return f(k - 1) } } + 0"),
+    (
+        "Reflect.apply",
+        "return Reflect.apply(() => f(k - 1), null, [])",
+    ),
+    (
+        "bound function in forEach",
+        "let v; [1].forEach(function (a) { v = f(k - a) }.bind(null, 1)); return v",
+    ),
+    (
+        "bound function in Reflect.apply",
+        "return Reflect.apply(function (a) { return f(k - a) }.bind(null, 1), null, [])",
+    ),
+    (
+        "bound getter",
+        "return Object.defineProperty({}, 'x', { get: function (a) { return f(k - a) }.bind(null, 1) }).x",
+    ),
+];
+
+thread_local! {
+    static DEEPEST: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// Notes how much of the limit is in use. The frames of a test build are too large to nest this
+/// deep within the budget, so it also hides those so far, which leaves the fixed weights.
+fn enter_level(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let used = (vm.native_depth, vm.stack_weight);
+    DEEPEST.with(|deepest| deepest.set(deepest.get().max(used)));
+    if vm.native_depth > 0 {
+        let probe = 0u8;
+        vm.stack_base = black_box(&raw const probe as usize);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn nest_callbacks() {
+    // The gc_zeal build collects for each object, and all levels are alive at that time.
+    // This many are enough to find a value that has no root.
+    let depth: u32 = if cfg!(feature = "gc_zeal") { 32 } else { 512 };
+    for (name, body) in NESTED {
+        let mut realm = Realm::new_unshared().expect("realm");
+        let atom = realm.vm.intern("enter");
+        let enter = realm.vm.register_native(atom, enter_level);
+        realm.vm.declare_global(atom, enter, true);
+        DEEPEST.with(|deepest| deepest.set((0, 0)));
+        let source = format!(
+            "(() => {{ const f = (k) => {{ enter(); if (k === 0) return 1; {body} }}; return f({depth}) }})()"
+        );
+        let outcome = eval_string(&mut realm, &mut DefaultHost, &source);
+        assert_eq!(outcome, "1", "{name}");
+        // Each level may only cost one unit.
+        // With two, the limit would end the recursion after half as many.
+        assert_eq!(DEEPEST.with(Cell::get), (depth, depth), "{name}");
+        check_state(&realm.vm, 0, 0, 0, name);
+    }
+}
+
+/// The page can nest 512 callbacks. In Wasm this also needs small frames, which only the test
+/// `stack-limit.e2e.test.ts` can see.
+#[test]
+fn callbacks_nest_as_deep_as_the_limit_says() {
+    let thread = std::thread::Builder::new()
+        .name("wind-nested-callbacks".to_owned())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(nest_callbacks)
+        .expect("spawn nested-callbacks thread");
+    thread.join().expect("nested-callbacks thread panicked");
 }

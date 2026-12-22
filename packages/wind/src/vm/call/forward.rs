@@ -106,16 +106,34 @@ pub(crate) fn apply_arguments(
             return CallOutcome::Pushed;
         }
     } else {
-        if vm.regs[list].is_undefined() {
-            vm.regs[list] = match arguments::create(vm, host, base, frame, 0) {
-                Ok(object) => object,
-                Err(error) => return fail_call(vm, instr_pc, error),
-            };
+        if vm.regs[list].is_undefined()
+            && let Some(outcome) = create_list(vm, host, list, instr_pc)
+        {
+            return outcome;
         }
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];
     }
     let callee = vm.regs[base + usize::from(a)];
     call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+}
+
+/// Puts the `arguments` object into the register `list`, or says how the loop goes on after an
+/// error. The loop contains the caller, and would keep the room for that error in its frame.
+#[inline(never)]
+fn create_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: usize,
+    instr_pc: u32,
+) -> Option<CallOutcome> {
+    let frame = vm.frames.last().copied()?;
+    match arguments::create(vm, host, frame.reg_base as usize, frame, 0) {
+        Ok(object) => {
+            vm.regs[list] = object;
+            None
+        }
+        Err(error) => Some(fail_call(vm, instr_pc, error)),
+    }
 }
 
 /// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the
@@ -282,6 +300,39 @@ mod tests {
             (
                 "typeof new (function F() { this.f = new.target === F }.bind({}))().f",
                 "boolean",
+            ),
+        ] {
+            check(&[(&format!("{SHOW}{call}"), expected)]);
+        }
+    }
+
+    #[test]
+    fn built_ins_call_bound_functions() {
+        for (call, expected) in [
+            ("Reflect.apply(strict.bind(5, 1), 6, [2, 3])", "5,1,2,3"),
+            (
+                "Reflect.apply(strict.bind(5, 1).bind(6, 2), 7, [3])",
+                "5,1,2,3",
+            ),
+            ("Reflect.apply(sloppy.bind('s', 1), 6, [])", "object:s,1,,1"),
+            ("Reflect.apply(sloppy.bind(null), 6, [2])", "global,2,,2"),
+            ("String({ toString: strict.bind(5, 1) })", "5,1,,1"),
+            (
+                "Object.defineProperty({}, 'x', { get: strict.bind(5, 1) }).x",
+                "5,1,,1",
+            ),
+            ("Reflect.apply(Math.max.bind(null, 3), null, [9, 4])", "9"),
+            (
+                "[...Reflect.apply(function* (a, b) { yield this.v + a + b }.bind({ v: 1 }, 2), null, [3])].join()",
+                "6",
+            ),
+            (
+                "Reflect.apply(async function () {}.bind(null), null, []) instanceof Promise",
+                "true",
+            ),
+            (
+                "(() => { try { Reflect.apply((class {}).bind(null), null, []) } catch (e) { return e.name } })()",
+                "TypeError",
             ),
         ] {
             check(&[(&format!("{SHOW}{call}"), expected)]);

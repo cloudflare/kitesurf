@@ -347,24 +347,31 @@ pub(super) fn sort_array_like(
     if !comparator.is_undefined() && !is_callable(vm, comparator) {
         return Err(err(ErrorKind::TypeError, "comparator is not a function"));
     }
-    if comparator.is_undefined()
-        && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
-        && let Some((elements, mut kind)) = take_kind(vm, id)
-    {
-        if matches!(kind, ElementsKind::Sparse(_)) {
-            restore_kind(vm, elements, kind);
-        } else {
-            root_kind_values(vm, &kind);
-            let outcome = array_ops::sort_default_lex(&mut kind, &mut vm.heap);
-            restore_kind(vm, elements, kind);
-            match outcome {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(error) => return Err(error),
-            }
-        }
+    if comparator.is_undefined() && sort_dense_text(vm, target, len)? {
+        return Ok(());
     }
     sort_generic(vm, host, target, comparator)
+}
+
+/// Sorts the elements where they are, and returns whether that was possible. Kept apart from its
+/// caller, as a function that sorts in its comparator repeats that frame.
+#[inline(never)]
+fn sort_dense_text(vm: &mut Vm, target: Value, len: u64) -> R<bool> {
+    let work = len * u64::from(64 - len.leading_zeros());
+    let Some(id) = charged_dense(vm, target, work)? else {
+        return Ok(false);
+    };
+    let Some((elements, mut kind)) = take_kind(vm, id) else {
+        return Ok(false);
+    };
+    if matches!(kind, ElementsKind::Sparse(_)) {
+        restore_kind(vm, elements, kind);
+        return Ok(false);
+    }
+    root_kind_values(vm, &kind);
+    let outcome = array_ops::sort_default_lex(&mut kind, &mut vm.heap);
+    restore_kind(vm, elements, kind);
+    outcome
 }
 
 pub(super) fn sort(

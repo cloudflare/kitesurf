@@ -17,8 +17,10 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
-use super::super::{CallOutcome, Vm, iter, ops, plain_object};
-use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args};
+use super::super::{CallOutcome, NativeFn, Vm, iter, ops, plain_object};
+use super::{
+    CallSite, ERR_NATIVE_MISSING, ERR_NOT_FUNCTION, fail_call, is_host_callable, read_call_args,
+};
 
 #[cfg(test)]
 mod tests;
@@ -261,56 +263,120 @@ pub(super) fn call(
         && let Some(args) = few.get(..operands.count)
         && let Some(func) = vm.natives.get(native.index as usize).map(|it| it.func)
     {
-        return match func(vm, host, operands.this, args) {
-            Ok(value) => CallOutcome::Value(value),
-            Err(error) => failed(vm, host, native, site, error),
-        };
+        let result = func(vm, host, operands.this, args);
+        if let Ok(value) = result {
+            return CallOutcome::Value(value);
+        }
+        let (id, window) = (native.callee, site.window());
+        return retry_failed(vm, host, id, window, site.argc, site.instr_pc, result);
     }
-    call_general(vm, host, native, site)
+    call_general(
+        vm,
+        host,
+        native.callee,
+        site.window(),
+        site.argc,
+        site.instr_pc,
+    )
 }
 
-/// Calls functions that carry state, and those that get a longer list of arguments. Only these
-/// need the space for one, and it is a copy because the function can change the registers.
+/// Calls functions that carry state or belong to the host, and those that get a longer list of
+/// arguments. It is a copy, because the function can change the registers.
 #[inline(never)]
-fn call_general(
+pub(super) fn call_general(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    native: Native,
-    site: CallSite,
+    callee: ObjectId,
+    window: usize,
+    argc: u8,
+    instr_pc: u32,
 ) -> CallOutcome {
-    let Some(entry) = vm.natives.get(native.index as usize).copied() else {
-        let kind = ErrorKind::InternalError;
-        return fail_kind(vm, site.instr_pc, kind, ERR_NATIVE_MISSING);
-    };
-    let this = Operands::read(vm, site).this;
-    let args = read_call_args(vm, site.window() + 2, site.argc);
-    match entry.call(vm, host, native.callee, this, &args) {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, site.instr_pc, error),
+    let this = vm.regs.get(window + 1).copied().unwrap_or_default();
+    let args = read_call_args(vm, window + 2, argc);
+    let result = call_object(vm, host, callee, this, &args);
+    if let Ok(value) = result {
+        return CallOutcome::Value(value);
     }
+    fail_result(vm, instr_pc, result)
 }
 
 /// A host object can be the receiver of a built-in that did not accept it. The registers still
 /// hold what the call passed, so the calls that succeed need not keep it.
 #[cold]
 #[inline(never)]
-fn failed(
+fn retry_failed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    native: Native,
-    site: CallSite,
-    error: JsError,
+    callee: ObjectId,
+    window: usize,
+    argc: u8,
+    instr_pc: u32,
+    failed: Result<Value, JsError>,
 ) -> CallOutcome {
-    let this = Operands::read(vm, site).this;
-    let args = read_call_args(vm, site.window() + 2, site.argc);
-    let result = match vm.natives.get(native.index as usize).copied() {
-        Some(entry) => entry.call_host(vm, host, this, &args, error),
-        None => Err(error),
+    let this = vm.regs.get(window + 1).copied().unwrap_or_default();
+    let args = read_call_args(vm, window + 2, argc);
+    let result = match entry_of(vm, callee) {
+        Some(entry) => entry.call_host(vm, host, this, &args, failed),
+        None => failed,
     };
+    fail_result(vm, instr_pc, result)
+}
+
+/// Takes the whole result, as an error of its own would need another place on the stack.
+#[cold]
+#[inline(never)]
+fn fail_result(vm: &mut Vm, instr_pc: u32, result: Result<Value, JsError>) -> CallOutcome {
     match result {
         Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, site.instr_pc, error),
+        Err(error) => fail_call(vm, instr_pc, error),
     }
+}
+
+#[inline(always)]
+fn entry_of(vm: &Vm, callee: ObjectId) -> Option<NativeFn> {
+    let index = Native::find(vm, callee)?.index;
+    vm.natives.get(index as usize).copied()
+}
+
+/// Calls a function that is no closure.
+#[inline(always)]
+pub(super) fn call_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    match entry_of(vm, callee) {
+        Some(entry) => entry.call(vm, host, callee, this, args),
+        None => call_foreign(vm, host, callee, this, args),
+    }
+}
+
+#[inline(never)]
+fn call_foreign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let header = vm.heap.header(callee);
+    match header.kind {
+        ObjectKind::NativeFn => refuse(ErrorKind::InternalError, ERR_NATIVE_MISSING),
+        ObjectKind::Host if is_host_callable(&header) => {
+            host.host_call(vm, header.host_handle(), this, args)
+        }
+        ObjectKind::Proxy => crate::builtins::proxy::proxy_apply(vm, host, callee, this, args),
+        _ => refuse(ErrorKind::TypeError, ERR_NOT_FUNCTION),
+    }
+}
+
+/// Creates an error right where the caller has to return it.
+#[cold]
+#[inline(never)]
+pub(super) fn refuse(kind: ErrorKind, message: &str) -> Result<Value, JsError> {
+    Err(JsError::new(kind, message))
 }
 
 /// Handles a call whose function has a number. `None` has changed nothing, and leaves the call

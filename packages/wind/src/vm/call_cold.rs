@@ -32,6 +32,8 @@ const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type R<T> = Result<T, JsError>;
 type PF = PropertyFlags;
+#[cold]
+#[inline(never)]
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -67,6 +69,7 @@ fn private_owner(vm: &Vm, target: Value, atom: Atom, no_brand: &str) -> R<(Objec
     let owner = find_private(vm, id, atom).ok_or_else(|| property::type_error(no_brand))?;
     Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
 }
+#[inline(never)]
 pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
     if hidden_private(vm, atom) {
         return property_cold::get_hidden_private(vm, host, recv, atom);
@@ -224,11 +227,18 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         ReturnOutcome::Resumed
     }
 }
-pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
+/// Ends the running function. Callbacks return to Rust from here, and everything else is in a
+/// function of its own, as it would make the frame of the main loop larger.
+#[inline(always)]
+pub(crate) fn return_value(vm: &mut Vm, value: Value, instr_pc: u32) -> ReturnOutcome {
     let _ = instr_pc;
     if super::call::finish_invoked(vm) {
         return ReturnOutcome::Invoked(value);
     }
+    return_unusual(vm, value)
+}
+#[inline(never)]
+fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
     if let Some(outcome) = super::iter::finish_generator(vm, value) {
         return outcome;
     }
