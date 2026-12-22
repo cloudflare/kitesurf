@@ -69,7 +69,8 @@ impl TextField<'_> {
             x: self.abs_origin.x + start.x,
             y: self.abs_origin.y + start.y,
         };
-        let selected = self.text.selected(self.doc, self.node);
+        let (anchor, caret) = self.text.selection(self.doc, self.node);
+        let selected = anchor.min(caret.offset)..anchor.max(caret.offset);
         for letters in self.text.letter_rects(&selected) {
             let letters = shift_rect(letters, origin.x, origin.y).pixel_snapped();
             sink.fill_rect(letters, SELECTION_HIGHLIGHT_COLOR);
@@ -77,7 +78,7 @@ impl TextField<'_> {
         self.paint_lines(sink, origin, clip);
         let has_focus = self.doc.get_focussed_node_id() == Some(self.node);
         if has_focus && selected.is_empty() {
-            let caret = self.text.caret(selected.start);
+            let caret = self.text.caret_rect(caret);
             let last = (clip.x + clip.width - CARET_WIDTH).max(clip.x);
             let caret = PhysicalRect {
                 x: (origin.x + caret.x).round().clamp(clip.x, last),

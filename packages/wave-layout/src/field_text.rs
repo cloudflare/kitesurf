@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use style::values::computed::UnicodeBidi;
-use wave_dom::element::FormControlState;
+use wave_dom::element::{CaretHint, FormControlState};
 use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::{utf8_to_utf16_offset, OverflowWrap, WhiteSpaceMode};
 
@@ -19,16 +19,23 @@ use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::inline::{computed_unicode_bidi, layout_inline, node_language};
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentTree, LayoutCache, LineBox};
-use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
+use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{fragment_to_viewport, mat_apply, mat_invert, rect, Run};
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::{FragmentId, LayoutEngine};
 
+mod moves;
 #[cfg(test)]
 mod tests;
 
+pub use moves::{Caret, Step, Unit, Way};
+
 const PASSWORD_LETTER: char = '*';
+
+/// How much of its own height a textarea goes on by for a page key. The rest still shows where the
+/// caret was.
+const PAGE_SHARE: f32 = 0.875;
 
 /// How wide the caret is. The view of a long line also has to have room for it after the last
 /// letter.
@@ -112,6 +119,7 @@ fn read<T>(doc: &Document, node: NodeId, read: impl FnOnce(Content<'_>) -> T) ->
 struct Key {
     text: String,
     placeholder: Option<String>,
+    is_password: bool,
     is_multiline: bool,
     style: u64,
     width: u32,
@@ -128,6 +136,7 @@ impl Key {
             Self {
                 text,
                 placeholder: has_placeholder.then_some(placeholder),
+                is_password: content.is_password,
                 is_multiline: content.is_multiline,
                 style: style.hash64(),
                 width: width.to_bits(),
@@ -209,6 +218,7 @@ pub struct FieldText {
     key: Key,
     value: Lines,
     placeholder: Option<Lines>,
+    is_rtl: bool,
     left: f32,
     right: f32,
     height: f32,
@@ -249,6 +259,7 @@ pub(crate) fn layout_field_text(
     let last_line = value.all().last().map(|line| line.rect);
     let height = last_line.map_or(0.0, |rect| rect.y + rect.height);
     Some(Rc::new(FieldText {
+        is_rtl: style.direction == Direction::Rtl,
         left,
         right,
         height,
@@ -281,8 +292,8 @@ impl FieldText {
         }
     }
 
-    /// Where the text starts in the border box of its field. A single line is in the middle, as
-    /// the baseline that layout gives the field expects.
+    /// Where the text starts in the border box of its field. A single line is in the middle, also
+    /// if it is higher than the field and loses as much at the top as at the bottom.
     pub fn origin(
         &self,
         tree: &FragmentTree,
@@ -294,7 +305,7 @@ impl FieldText {
         let top = if self.is_multiline() {
             0.0
         } else {
-            ((view.height - self.height) * 0.5).max(0.0)
+            (view.height - self.height) * 0.5
         };
         PhysicalPoint {
             x: view.x - field.border_rect.x - scroll.x,
@@ -321,39 +332,25 @@ impl FieldText {
         }
     }
 
-    fn line_of(&self, offset: usize) -> usize {
+    fn line_of(&self, caret: Caret) -> usize {
         let lines = self.value.all();
-        let after = lines.partition_point(|line| self.value.start(line) <= offset);
-        after.saturating_sub(1)
+        let before = lines.partition_point(|line| self.value.start(line) < caret.offset);
+        let starts_line =
+            lines.get(before).map(|line| self.value.start(line)) == Some(caret.offset);
+        if starts_line && !caret.hint.ends_line {
+            before
+        } else {
+            before.saturating_sub(1)
+        }
     }
 
-    /// The offset whose caret is nearest to a point. Above the first line and below the last one,
-    /// only the distance along that line counts.
-    pub fn offset_at(&self, point: PhysicalPoint) -> usize {
-        let lines = self.value.all();
-        let index = lines.partition_point(|line| line.rect.y + line.rect.height <= point.y);
-        let Some(line) = lines.get(index).or(lines.last()) else {
-            return 0;
-        };
-        // Where the direction of the text changes, the ends of two runs meet at one place but have
-        // different offsets. The one in the clicked run counts.
-        let distance = |run: &Run<'_>| (run.x - point.x).max(point.x - run.x - run.width).max(0.0);
-        let runs = self.value.runs(line);
-        let Some(run) = runs.min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
-            return 0;
-        };
-        let distance = |x: f32| (run.x + x - point.x).abs();
-        let carets = run.carets(&self.key.text).into_iter();
-        let nearest = carets.min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)));
-        nearest.map_or(run.source.start, |(offset, _)| offset)
-    }
-
-    /// The place of the caret at `offset`, as high as its line and without a width. Where a line
-    /// wraps, the offset belongs to the line that starts there.
-    pub fn caret(&self, offset: usize) -> PhysicalRect {
-        let Some(line) = self.value.all().get(self.line_of(offset)) else {
+    /// The place of the caret, as high as its line and without a width.
+    /// It is what paint draws and what the field scrolls to.
+    pub fn caret_rect(&self, caret: Caret) -> PhysicalRect {
+        let Some(line) = self.value.all().get(self.line_of(caret)) else {
             return PhysicalRect::default();
         };
+        let offset = caret.offset;
         // No run has a direction mark in it, so the caret goes to the next letter in the text.
         // There is none after a mark that ends the line.
         let after = self.value.runs(line).filter(|run| run.source.end > offset);
@@ -365,22 +362,23 @@ impl FieldText {
         rect(x, line.rect.y, 0.0, line.rect.height)
     }
 
-    /// The selected part of the text that shows. Its end is where the caret is if nothing is
-    /// selected.
-    pub fn selected(&self, doc: &Document, node: NodeId) -> Range<usize> {
+    /// The end of the selection that stays when the user extends it, and the caret at the other.
+    /// Both are at one offset if nothing is selected.
+    pub fn selection(&self, doc: &Document, node: NodeId) -> (usize, Caret) {
         let ends = read(doc, node, |content| {
             let (value, selection) = (content.value, content.selection);
             let shown = |end: usize| content.shown(value.get(..end).unwrap_or(value)).len();
             (shown(selection.0), shown(selection.1))
         });
-        let (a, b) = ends.unwrap_or_default();
-        a.min(b)..a.max(b)
+        let (anchor, offset) = ends.unwrap_or_default();
+        let hint = doc.caret_hint(node);
+        (anchor, Caret { offset, hint })
     }
 
     /// The boxes around the letters in `range`, each as high as its line. Text in two directions
     /// has several on one line.
     pub fn letter_rects(&self, range: &Range<usize>) -> Vec<PhysicalRect> {
-        let first = self.line_of(range.start);
+        let first = self.line_of(range.start.into());
         let lines = self.value.all().iter().skip(first);
         let lines = lines.take_while(|line| self.value.start(line) < range.end);
         let runs = lines.flat_map(|line| self.value.runs(line).map(move |run| (line.rect, run)));
@@ -420,24 +418,60 @@ impl LayoutEngine {
         node: NodeId,
         point: PhysicalPoint,
     ) -> Option<usize> {
+        let clicked = self.field_range_at(doc, node, point, Unit::Letter)?;
+        Some(clicked.0.end)
+    }
+
+    /// What a click at a viewport point selects in the text field `node`, in UTF-16 units. For
+    /// letters that is an empty range, where the caret goes.
+    pub fn field_range_at(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        point: PhysicalPoint,
+        unit: Unit,
+    ) -> Option<(Range<usize>, CaretHint)> {
         let (id, text) = self.fragments.field_of(node)?;
         let to_viewport = fragment_to_viewport(&self.fragments, id, Some(&self.scroll))?;
         let (x, y) = mat_apply(mat_invert(to_viewport)?, point.x, point.y);
         let field = self.fragments.get(id)?;
         let origin = text.origin(&self.fragments, field, self.scroll.get(id));
-        let offset = text.offset_at(PhysicalPoint {
+        let point = PhysicalPoint {
             x: x - origin.x,
             y: y - origin.y,
-        });
-        text.value_offset(doc, node, offset)
+        };
+        let (range, hint) = text.range_at(point, unit);
+        let start = text.value_offset(doc, node, range.start)?;
+        let end = text.value_offset(doc, node, range.end)?;
+        Some((start..end, hint))
     }
 
-    /// Scroll the text field `node` to its caret, which typing can move out of the view. Only
-    /// edits by the user do this, as a page that sets a value does not expect it to scroll.
-    pub fn reveal_caret(&mut self, doc: &Document, node: NodeId) {
-        if let Some((id, scroll)) = self.scroll_for_caret(doc, node) {
+    /// Where a key moves the caret of the text field `node`, in UTF-16 units.
+    /// The keys that delete a word or a line take the text up to there.
+    pub fn moved_field_caret(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        step: Step,
+    ) -> Option<(usize, CaretHint)> {
+        let (id, text) = self.fragments.field_of(node)?;
+        let view = self.fragments.get(id)?.padding_rect(&self.fragments);
+        let caret = text.moved(text.selection(doc, node), step, view.height * PAGE_SHARE);
+        let offset = text.value_offset(doc, node, caret.offset)?;
+        Some((offset, caret.hint))
+    }
+
+    /// Scroll the text field `node` to its caret, and return whether it moved. Only the user and
+    /// the focus do this, as a page that sets a value does not expect it to scroll.
+    pub fn reveal_caret(&mut self, doc: &Document, node: NodeId) -> bool {
+        let Some((id, scroll)) = self.scroll_for_caret(doc, node) else {
+            return false;
+        };
+        let is_moved = self.scroll.get(id) != scroll;
+        if is_moved {
             self.scroll.set(id, scroll);
         }
+        is_moved
     }
 
     fn scroll_for_caret(
@@ -447,7 +481,7 @@ impl LayoutEngine {
     ) -> Option<(FragmentId, PhysicalPoint)> {
         let (id, text) = self.fragments.field_of(node)?;
         let view = self.fragments.get(id)?.content_rect(&self.fragments);
-        let caret = text.caret(text.selected(doc, node).end);
+        let caret = text.caret_rect(text.selection(doc, node).1);
         let scroll = self.scroll.get(id);
         let scroll = PhysicalPoint {
             x: scroll_to_show(scroll.x, caret.x, CARET_WIDTH, view.width),

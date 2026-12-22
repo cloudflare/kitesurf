@@ -26,7 +26,7 @@ const MAX_ANCESTOR_DEPTH: usize = 10_000;
 /// Bound on `clip-path: url()` reference nesting so cyclic references cannot run away.
 const MAX_CLIP_DEPTH: u32 = 8;
 
-fn viewport_point(doc: &WaveDoc, x: f32, y: f32) -> PhysicalPoint {
+pub(crate) fn viewport_point(doc: &WaveDoc, x: f32, y: f32) -> PhysicalPoint {
     let scroll = page_scroll(doc);
     PhysicalPoint {
         x: x - scroll.x,

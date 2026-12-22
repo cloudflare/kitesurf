@@ -38,8 +38,8 @@ use std::sync::atomic::AtomicBool;
 use arena::ChunkedArena;
 use cssparser::Parser as CssParser;
 pub use element::{
-    AttrEntry, FormControlState, ImageResourceState, NamespaceId, ReplacedData, ShadowRootData,
-    ShadowRootMode, ShadowRootOptions, SvgSnapshot,
+    AttrEntry, CaretHint, FormControlState, ImageResourceState, NamespaceId, ReplacedData,
+    ShadowRootData, ShadowRootMode, ShadowRootOptions, SvgSnapshot,
 };
 use element::{AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK};
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
@@ -381,6 +381,7 @@ pub(crate) struct RareDocumentData {
     pub hover_node: Option<NodeId>,
     pub active_node: Option<NodeId>,
     pub text_selection: Option<TextSelection>,
+    pub caret_hint: Option<(NodeId, usize, CaretHint)>,
     pub scripting: bool,
     pub base_epoch: u32,
     pub style_text_epoch: u32,
@@ -446,6 +447,7 @@ impl Default for RareDocumentData {
             hover_node: None,
             active_node: None,
             text_selection: None,
+            caret_hint: None,
             scripting: true,
             base_epoch: 0,
             style_text_epoch: 0,
@@ -2363,8 +2365,8 @@ impl Document {
         local: &LocalName,
         ns: NamespaceId,
     ) -> bool {
-        // A pending sheet may name the attribute too. That needs no answer here: the elements of its
-        // rules get new pseudo-element styles, and with them new boxes, after any write until then.
+        // A pending sheet may name the attribute too. That needs no answer here: the elements of
+        // its rules get new pseudo-element styles and with them new boxes, whatever is written.
         let references = self.rare_doc.as_deref().map(|rare| &rare.attr_references);
         if ns != NamespaceId::None {
             return references.is_some_and(|references| !references.is_empty());
@@ -3391,13 +3393,12 @@ impl Document {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(20);
             let is_password = input_type_matches(input_type, "password");
-            let selection = (value.len(), value.len());
             return Some(FormControlState::TextInput {
                 value,
                 placeholder,
                 size,
                 is_password,
-                selection,
+                selection: (0, 0),
                 value_dirty: false,
             });
         }
@@ -3415,13 +3416,12 @@ impl Document {
                 .attr(node, &local_name!("cols"))
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(20);
-            let selection = (value.len(), value.len());
             return Some(FormControlState::TextArea {
                 value,
                 placeholder,
                 rows,
                 cols,
-                selection,
+                selection: (0, 0),
                 value_dirty: false,
             });
         }
@@ -3547,6 +3547,9 @@ impl Document {
         if !is_textarea && !is_input {
             return false;
         }
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.caret_hint = None;
+        }
         let Some(state) = self.ensure_form_control_state(node) else {
             return false;
         };
@@ -3576,8 +3579,9 @@ impl Document {
         true
     }
 
-    /// Set the selection range of a text input or textarea.
-    pub fn set_text_input_selection(&mut self, node: NodeId, start: usize, end: usize) -> bool {
+    /// Set the selection of a text input or textarea. The caret is at `caret`, which is before
+    /// `anchor` if the text was selected backwards.
+    pub fn set_text_input_selection(&mut self, node: NodeId, anchor: usize, caret: usize) -> bool {
         let Some(state) = self.ensure_form_control_state(node) else {
             return false;
         };
@@ -3589,14 +3593,39 @@ impl Document {
                 value, selection, ..
             } => {
                 let max = value.len();
-                *selection = (start.min(max), end.min(max));
+                *selection = (anchor.min(max), caret.min(max));
             }
             _ => return false,
+        }
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            let kept = rare.caret_hint.take();
+            rare.caret_hint = kept.filter(|&(field, at, _)| (field, at) == (node, caret));
         }
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::LAYOUT | Damage::PAINT);
         true
+    }
+
+    /// Keep what a click or a key knows about the caret that it is about to put at `caret`. The
+    /// selection is set later, by a call that only has the offset.
+    pub fn keep_caret_hint(&mut self, node: NodeId, caret: usize, hint: CaretHint) {
+        self.rare_doc_mut().caret_hint = Some((node, caret, hint));
+    }
+
+    /// What is known about the caret of a text field besides its offset. A caret that a script has
+    /// moved has no hint.
+    pub fn caret_hint(&self, node: NodeId) -> CaretHint {
+        let caret = match self.form_control_state(node) {
+            Some(
+                FormControlState::TextInput { selection, .. }
+                | FormControlState::TextArea { selection, .. },
+            ) => selection.1,
+            _ => return CaretHint::default(),
+        };
+        let kept = self.rare_doc.as_deref().and_then(|rare| rare.caret_hint);
+        let kept = kept.filter(|&(field, at, _)| (field, at) == (node, caret));
+        kept.map(|(.., hint)| hint).unwrap_or_default()
     }
 
     /// Set the closed-select label of a select element.
@@ -4838,9 +4867,12 @@ impl Document {
             data.author_styles_dirty = true;
         }
         drop(guard);
-        self.rare_doc_mut()
-            .shadow_sheet_features
-            .push((shadow_root, None, features.has_relative, features.has_sibling));
+        self.rare_doc_mut().shadow_sheet_features.push((
+            shadow_root,
+            None,
+            features.has_relative,
+            features.has_sibling,
+        ));
         self.recompute_selector_features();
         self.full_restyle_needed = true;
         self.damage
@@ -5373,14 +5405,12 @@ impl Document {
         data.sheet_owners.insert(insert_at, (Some(node), sheet));
         data.author_styles_dirty = true;
         drop(guard);
-        self.rare_doc_mut()
-            .shadow_sheet_features
-            .push((
-                shadow,
-                Some(node),
-                features.has_relative,
-                features.has_sibling,
-            ));
+        self.rare_doc_mut().shadow_sheet_features.push((
+            shadow,
+            Some(node),
+            features.has_relative,
+            features.has_sibling,
+        ));
         self.recompute_selector_features();
         true
     }
@@ -7846,7 +7876,7 @@ impl FontMetricsProvider for DefaultFontMetricsProvider {
 #[cfg(test)]
 mod tests {
     use super::{Damage, Document, FormControlState, NodeId, NodeKind, TreeLinks, Viewport};
-    use crate::element::{NamespaceId, ShadowRootMode};
+    use crate::element::{CaretHint, NamespaceId, ShadowRootMode};
     use markup5ever::LocalName;
     use std::mem::size_of;
     use stylo_dom::ElementState;
@@ -9541,6 +9571,32 @@ mod tests {
             FormControlState::TextInput { selection, .. } => assert_eq!(*selection, (0, 0)),
             _ => panic!("expected text input state"),
         }
+    }
+
+    #[test]
+    fn a_caret_hint_lasts_until_something_else_moves_the_caret() {
+        let mut doc = Document::from_html("<textarea id='a'>Will iii</textarea><input id='b'>");
+        let [a, b] = ["a", "b"].map(|id| doc.get_element_by_id(id).expect("field"));
+        let hint = CaretHint {
+            ends_line: true,
+            goal_x: Some(4.0),
+        };
+        let keep = |doc: &mut Document| {
+            doc.keep_caret_hint(a, 5, hint);
+            assert_eq!(doc.caret_hint(a), CaretHint::default(), "not there yet");
+            assert!(doc.set_text_input_selection(a, 2, 5));
+            assert_eq!(doc.caret_hint(a), hint);
+            assert_eq!(doc.caret_hint(b), CaretHint::default());
+        };
+        keep(&mut doc);
+        assert!(doc.set_text_input_selection(a, 5, 2));
+        assert!(doc.set_text_input_selection(a, 5, 5));
+        assert_eq!(doc.caret_hint(a), CaretHint::default(), "it was elsewhere");
+        assert!(doc.set_text_input_selection(a, 0, 0));
+        keep(&mut doc);
+        assert!(doc.set_text_input_value(a, "Will ooo"));
+        assert!(doc.set_text_input_selection(a, 5, 5));
+        assert_eq!(doc.caret_hint(a), CaretHint::default(), "the text is new");
     }
 
     #[test]

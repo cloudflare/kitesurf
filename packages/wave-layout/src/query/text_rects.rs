@@ -149,6 +149,12 @@ impl<'a> Run<'a> {
         self.font.map(|_| (self.is_rtl, self.styled_by))
     }
 
+    /// The direction that the letters run in. A kept newline has none, so it does not make a line
+    /// of right-to-left text a mixed one.
+    pub(crate) fn is_rtl(&self) -> Option<bool> {
+        self.font.map(|_| self.is_rtl)
+    }
+
     fn glyph(&self, index: usize) -> Option<&FragmentGlyph> {
         let index = if self.is_rtl {
             self.glyphs.len().checked_sub(index + 1)?
@@ -184,7 +190,7 @@ impl<'a> Run<'a> {
         before
     }
 
-    fn from_left(&self, length: f32) -> f32 {
+    fn mirrored(&self, length: f32) -> f32 {
         if self.is_rtl {
             self.width - length
         } else {
@@ -202,7 +208,7 @@ impl<'a> Run<'a> {
         } else {
             self.length_before(text, offset, round_up)
         };
-        self.from_left(length)
+        self.mirrored(length)
     }
 
     /// Where the letters in `range` start, from the left or top of the run, and how long they are.
@@ -236,7 +242,7 @@ impl<'a> Run<'a> {
             let share = cluster.as_ref().map_or(0.0, |(range, length)| {
                 length * share_before(text, range.clone(), offset, false)
             });
-            carets.push((offset, self.from_left(before + share)));
+            carets.push((offset, self.mirrored(before + share)));
         }
         carets
     }

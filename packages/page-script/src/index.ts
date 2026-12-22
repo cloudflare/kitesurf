@@ -146,6 +146,20 @@ import {
   type EditInputType,
 } from "./contenteditable-input.ts";
 import {
+  dragInField,
+  fieldCommand,
+  fieldSelection,
+  isTextField,
+  moveInField,
+  pressInField,
+  revealCaret,
+  selectInField,
+  steppedCaret,
+  type DeletionInputType,
+  type FieldDeletion,
+  type FieldDrag,
+} from "./field-editing.ts";
+import {
   inlineHandlerAllowed,
   inlineHandlersRun,
   inlineInsertDecisionSync,
@@ -560,7 +574,7 @@ let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 let __ksMouseDownTarget: any = null;
 let __ksPointerDownCanceled = false;
 let __ksCaretDragActive = false;
-let __ksControlCaretAnchor: { el: any; offset: number } | null = null;
+let __ksFieldDrag: FieldDrag | null = null;
 let __ksCaretDragOrigin: { x: number; y: number } | null = null;
 
 function caretX(clientX: number, clientY: number, eventType: string): number {
@@ -2891,45 +2905,9 @@ function updateCaretSelection(
   clientX: number,
   clientY: number,
 ): void {
-  if (isTextControl(caretNode)) {
-    const valueLength = String(caretNode.value || "").length;
-    const safeOffset = Math.max(0, Math.min(Number(offset) || 0, valueLength));
-    const start =
-      typeof caretNode.selectionStart === "number" ? caretNode.selectionStart : safeOffset;
-    const end = typeof caretNode.selectionEnd === "number" ? caretNode.selectionEnd : start;
-    if (eventType === "mousemove") {
-      const anchor = __ksControlCaretAnchor;
-      if (anchor?.el === caretNode) {
-        const direction = safeOffset < anchor.offset ? "backward" : "forward";
-        caretNode.setSelectionRange(
-          Math.min(anchor.offset, safeOffset),
-          Math.max(anchor.offset, safeOffset),
-          direction,
-        );
-      }
-      return;
-    }
-    if (event.shiftKey) {
-      const anchor = caretNode.selectionDirection === "backward" ? end : start;
-      caretNode.setSelectionRange(
-        Math.min(anchor, safeOffset),
-        Math.max(anchor, safeOffset),
-        safeOffset < anchor ? "backward" : "forward",
-      );
-      __ksControlCaretAnchor = { el: caretNode, offset: anchor };
-    } else if (typeof caretNode.__ksCollapseSelectionTo === "function") {
-      caretNode.__ksCollapseSelectionTo(safeOffset);
-      __ksControlCaretAnchor = { el: caretNode, offset: safeOffset };
-    } else {
-      caretNode.setSelectionRange(safeOffset, safeOffset);
-      __ksControlCaretAnchor = { el: caretNode, offset: safeOffset };
-    }
-    if (event.button === 0) {
-      __ksCaretDragActive = true;
-      __ksCaretDragOrigin = { x: clientX, y: clientY };
-    }
-    return;
-  }
+  // A drag that started in the text of the page passes over a field without a selection in it.
+  // The document cannot select there, as a field has no text node.
+  if (isTextControl(caretNode)) return;
 
   const documentNode = state.document;
   const selection =
@@ -2961,15 +2939,25 @@ function updateCaretFromMouse(
   clientY: number,
 ): void {
   try {
+    const x = caretX(clientX, clientY, eventType) + state.scrollX;
+    const y = clientY + state.scrollY;
+    if (eventType === "mousemove" && __ksFieldDrag) {
+      dragInField(__ksFieldDrag, x, y);
+      return;
+    }
+    if (eventType === "mousedown" && isTextField(targetEl)) {
+      const press = pressInField(targetEl, event, x, y);
+      if (press && event.button === 0) {
+        __ksFieldDrag = press;
+        __ksCaretDragActive = true;
+        __ksCaretDragOrigin = { x: clientX, y: clientY };
+      }
+      return;
+    }
     const paint = ensurePaintDom();
     if (!paint || typeof paint.caretFromPoint !== "function") return;
     // wasm-bindgen types this result as `any`; Rust returns null or [node id, offset].
-    const caretPosition = readCaretPosition(
-      paint.caretFromPoint(
-        caretX(clientX, clientY, eventType) + state.scrollX,
-        clientY + state.scrollY,
-      ),
-    );
+    const caretPosition = readCaretPosition(paint.caretFromPoint(x, y));
     if (!caretPosition) return;
     updateCaretSelection(
       state.resolveNodeId(caretPosition.nodeId),
@@ -3168,7 +3156,7 @@ function activateAnchorNavigation(
   }
 }
 
-type ControlInputType = Exclude<EditInputType, "insertParagraph">;
+type ControlInputType = Exclude<EditInputType, "insertParagraph"> | DeletionInputType;
 
 function dispatchBeforeInput(
   control: ShimElement,
@@ -3206,12 +3194,8 @@ function notifyControlValueMutation(
     if (typeof control.__ksMarkUserEdited === "function") control.__ksMarkUserEdited();
   } catch {}
   try {
-    if (typeof control.__ksCollapseSelectionTo === "function") {
-      control.__ksCollapseSelectionTo(cursor);
-    } else if (typeof control.setSelectionRange === "function") {
-      control.setSelectionRange(cursor, cursor);
-    }
-    if (control._id !== undefined) state.dom?.revealCaret(control._id);
+    selectInField(control, cursor, cursor);
+    revealCaret(control);
   } catch {}
   try {
     __ks_dispatchTrusted(
@@ -3221,25 +3205,8 @@ function notifyControlValueMutation(
   } catch {}
 }
 
-const NON_TEXT_INPUT_TYPES = new Set([
-  "button",
-  "checkbox",
-  "color",
-  "file",
-  "hidden",
-  "image",
-  "radio",
-  "range",
-  "reset",
-  "submit",
-]);
-
 function isTextEntryControl(element: ShimElement | null | undefined): element is ShimElement {
-  if (!element || (element.tagName !== "INPUT" && element.tagName !== "TEXTAREA")) return false;
-  if (element.tagName === "INPUT" && NON_TEXT_INPUT_TYPES.has(String(element.type || ""))) {
-    return false;
-  }
-  return !element.hasAttribute?.("readonly") && !element.hasAttribute?.("disabled");
+  return isTextField(element) && !element.hasAttribute?.("readonly");
 }
 
 // Chrome enters line breaks and tabs as text, while other control characters a key may carry
@@ -3275,11 +3242,8 @@ function singleLineText(text: string): string {
 }
 
 function controlSelection(control: ShimElement, value: string): { start: number; end: number } {
-  const rawStart =
-    typeof control.selectionStart === "number" ? control.selectionStart : value.length;
-  const rawEnd = typeof control.selectionEnd === "number" ? control.selectionEnd : rawStart;
-  const start = Math.max(0, Math.min(rawStart, value.length));
-  return { start, end: Math.max(start, Math.min(rawEnd, value.length)) };
+  const [anchor, caret] = fieldSelection(control).map((end) => Math.min(end, value.length));
+  return { start: Math.min(anchor, caret), end: Math.max(anchor, caret) };
 }
 
 function hasSelectedText(control: ShimElement): boolean {
@@ -3313,9 +3277,14 @@ function insertIntoTextControl(control: ShimElement, rawText: string, lineBreak:
 
 // What a Backspace or Delete removes: the selection, else the character beside the caret, which
 // is two code units for a surrogate pair. Empty at the edge of the field.
-function deletionRange(control: ShimElement, forward: boolean): [string, number, number] {
+function deletionRange(control: ShimElement, deletion: FieldDeletion): [string, number, number] {
+  const forward = deletion.way === "forward";
   const oldValue = getValueRawOnControl(control);
   const { start, end } = controlSelection(control, oldValue);
+  if (start === end && deletion.unit !== "character") {
+    const caret = steppedCaret(control, deletion, true) ?? start;
+    return [oldValue, Math.min(start, caret), Math.max(start, caret)];
+  }
   const HIGH_SURROGATE_START_CODE_UNIT = 0xd800;
   const HIGH_SURROGATE_END_CODE_UNIT = 0xdbff;
   const LOW_SURROGATE_START_CODE_UNIT = 0xdc00;
@@ -3348,15 +3317,28 @@ function deletionRange(control: ShimElement, forward: boolean): [string, number,
 
 // A key with nothing to delete fires nothing, so beforeinput never goes without its input. The
 // range is read again after beforeinput, whose handlers may have moved the caret.
-function deleteInTextControl(control: ShimElement, forward: boolean): void {
-  const inputType = forward ? "deleteContentForward" : "deleteContentBackward";
-  const [, startBefore, endBefore] = deletionRange(control, forward);
+function deleteInTextControl(control: ShimElement, deletion: FieldDeletion): void {
+  const { inputType } = deletion;
+  const [, startBefore, endBefore] = deletionRange(control, deletion);
   if (startBefore === endBefore) return;
   if (!dispatchBeforeInput(control, inputType, null)) return;
-  const [oldValue, deleteStart, deleteEnd] = deletionRange(control, forward);
+  const [oldValue, deleteStart, deleteEnd] = deletionRange(control, deletion);
   if (deleteStart === deleteEnd) return;
   setValueRawOnControl(control, oldValue.slice(0, deleteStart) + oldValue.slice(deleteEnd));
   notifyControlValueMutation(control, deleteStart, inputType, null);
+}
+
+// The caret moves in a read-only field too, where only the edits do nothing.
+// A user copies text from there with the keyboard.
+function pressKeyInField(field: ShimElement, init: KeyEventInit): void {
+  const command = fieldCommand(init);
+  if (command?.kind === "all") {
+    selectInField(field, 0, getValueRawOnControl(field).length);
+  } else if (command?.kind === "move") {
+    moveInField(field, command.step, !!init.shiftKey);
+  } else if (command && isTextEntryControl(field)) {
+    deleteInTextControl(field, command.deletion);
+  }
 }
 
 // A field inside an editable region inherits isContentEditable, but text typed into it is its
@@ -5913,6 +5895,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       if (eventType === "mousedown") {
         __ksMouseDownTarget = targetEl;
+        __ksFieldDrag = null;
       } else if (
         (eventType === "click" || eventType === "dblclick" || eventType === "auxclick") &&
         __ksMouseDownTarget &&
@@ -6068,8 +6051,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (eventType === "mousedown" && !defaultPrevented) {
         const focusable = findFocusableAncestor(targetEl);
         if (focusable && typeof focusable.focus === "function") {
+          // The press comes next, and has to land on the letters that the user saw. Had the field
+          // scrolled to its old caret by then, others would be there.
           try {
-            focusable.focus();
+            focusable.focus({ preventScroll: true });
           } catch {}
         } else if (
           state.document &&
@@ -6090,7 +6075,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (eventType === "mouseup") {
         __ksCaretDragActive = false;
-        __ksControlCaretAnchor = null;
+        __ksFieldDrag = null;
         __ksCaretDragOrigin = null;
       }
 
@@ -6313,12 +6298,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const key = typeof init?.key === "string" ? init.key : "";
       const shortcut = !!init?.metaKey || (!!init?.ctrlKey && !init?.altKey);
       const typesText = text !== "" && !shortcut && !tabNavigated && !activated;
-      if (
-        eventType === "keydown" &&
-        !defaultPrevented &&
-        (key === "Backspace" || key === "Delete")
-      ) {
-        const editHost = typingHostOf(focused);
+      // One-letter boxes move the focus back on a Backspace, which then deletes in the box that has
+      // the focus now.
+      const edited = eventType === "keydown" && !defaultPrevented ? state.getActiveElement() : null;
+      if (isTextField(edited)) {
+        pressKeyInField(edited, init);
+      } else if (key === "Backspace" || key === "Delete") {
+        const editHost = typingHostOf(edited);
         if (editHost) {
           editContentEditable(
             editHost,
@@ -6326,8 +6312,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             null,
             __ks_dispatchTrusted,
           );
-        } else if (isTextEntryControl(focused)) {
-          deleteInTextControl(focused, key === "Delete");
         }
       }
       // A keydown that carries text gets its keypress at whatever its handlers left focused.

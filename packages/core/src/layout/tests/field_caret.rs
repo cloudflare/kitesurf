@@ -79,7 +79,70 @@ fn typing_keeps_the_caret_in_view_until_the_field_loses_the_focus() {
     assert_eq!(click(&dom, 149.0, 15.0), Some(LONG.len()));
     dom.clear_focus();
     assert_eq!(scroll_left(&dom), 0.0);
+    assert!(dom.set_focus(field));
+    dom.resolve_layout();
+    assert_eq!(scroll_left(&dom), 0.0, "a press must find the letters");
     assert_eq!(click(&dom, 1.0, 15.0), Some(0));
+    dom.reveal_caret(field);
+    dom.resolve_layout();
+    assert_eq!(scroll_left(&dom), end, "the focus shows the caret again");
+}
+
+#[test]
+fn a_backward_selection_shows_its_start() {
+    let dom = page("<input id=field>");
+    let field = query_selector_id(&dom, "#field");
+    assert!(dom.set_focus(field));
+    type_text(&dom, LONG);
+    assert!(dom.set_input_selection(field, LONG.len() as u32, 0));
+    dom.reveal_caret(field);
+    dom.resolve_layout();
+    assert_eq!(scroll_left(&dom), 0.0);
+}
+
+#[test]
+fn an_untouched_field_keeps_the_line_of_a_click() {
+    let dom = page(
+        "<textarea id=field style='width:100px;height:60px;white-space:pre-wrap'>\
+         Will \u{e9}\u{e9}\u{e9} mmm</textarea>",
+    );
+    let field = query_selector_id(&dom, "#field");
+    let clicked = dom.field_range_at(field, 97.0, 15.0, "character");
+    assert_eq!(clicked, Some(vec![9, 9]));
+    let home = || dom.moved_field_caret(field, "lineboundary", "backward", false);
+    assert!(dom.set_input_selection(field, 9, 9));
+    assert_eq!(home(), Some(0), "the click was on the first line");
+    assert!(dom.set_input_selection(field, 2, 2));
+    assert!(dom.set_input_selection(field, 9, 9));
+    assert_eq!(home(), Some(9), "a script puts it on the second");
+    assert_eq!(dom.field_range_at(field, 0.0, 0.0, "sentence"), None);
+}
+
+#[test]
+fn a_drag_goes_on_outside_the_field() {
+    let dom = page("<input id=field value=Will><p id=ref>Will</p>");
+    let field = query_selector_id(&dom, "#field");
+    let range = |x: f32, y: f32| dom.field_range_at(field, x, y, "character");
+    assert_eq!(range(700.0, 500.0), Some(vec![4, 4]));
+    assert_eq!(range(-50.0, 500.0), Some(vec![0, 0]));
+    let paragraph = query_selector_id(&dom, "#ref");
+    assert_eq!(dom.field_range_at(paragraph, 5.0, 50.0, "character"), None);
+}
+
+#[test]
+fn a_field_that_scrolls_back_does_not_hide_the_damage_of_the_new_focus() {
+    let dom = page("<style>input:focus{background:red}</style><input id=field><input id=next>");
+    let fields = ["#field", "#next"].map(|id| query_selector_id(&dom, id));
+    assert!(dom.set_focus(fields[0]));
+    type_text(&dom, LONG);
+    dom.take_damage_summary();
+    assert!(dom.set_focus(fields[1]));
+    dom.resolve_layout();
+    let summary: serde_json::Value =
+        serde_json::from_str(&dom.take_damage_summary()).expect("damage summary");
+    let ids = ["layout", "paint"].map(|kind| summary[kind].as_array().expect("ids"));
+    let is_painted = |id: &u32| ids.iter().any(|ids| ids.contains(&(*id).into()));
+    assert!(fields.iter().all(is_painted), "{summary}");
 }
 
 #[test]

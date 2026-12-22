@@ -46,7 +46,6 @@ import {
 } from "./input-state.js";
 import { activateFormButton, resolveFormOwner } from "./listed.js";
 import {
-  supportsSelection,
   ksCollapseSelectionToEnd,
   installSelectionMixin,
   type SelectionMember,
@@ -158,9 +157,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     s.valueDirty = true;
     s.value = ksSanitizeInputValue(this, str);
     ksPushInputText(this, s.value);
-    if (supportsSelection(this) && s.value !== beforeValue) {
-      ksCollapseSelectionToEnd(this);
-    }
+    if (s.value !== beforeValue) ksCollapseSelectionToEnd(this);
   }
   get defaultValue() {
     const s = inputState.get(this._id);

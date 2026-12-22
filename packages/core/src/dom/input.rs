@@ -6,10 +6,12 @@
 
 use html5ever::local_name;
 use wasm_bindgen::prelude::*;
-use wave_dom::element::FormControlState;
-use wave_dom::{Damage, NodeId};
+use wave_dom::element::{CaretHint, FormControlState};
+use wave_dom::NodeId;
+use wave_layout::field_text::{Step, Unit, Way};
 
 use crate::paint::damage::DamageArea;
+use crate::layout::hit_test::viewport_point;
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
@@ -31,10 +33,25 @@ fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
 /// Scroll the field that lost the focus back to its start. A page without a style for the focus
 /// has no other damage that would paint the field again.
 fn leave_field(doc: &mut WaveDoc, field: Option<NodeId>) {
-    let is_moved = field.is_some_and(|field| doc.layout.rewind_field(field));
-    if is_moved {
-        doc.mark_damage(Damage::PAINT);
+    let moved = field.filter(|&field| doc.layout.rewind_field(field));
+    if let Some(field) = moved {
+        doc.repaint_scrolled_field(field);
     }
+}
+
+/// The byte of a UTF-16 offset in the live value of a text field. A field that nobody has touched
+/// gets its live value here, or the offset would count in no text at all.
+fn value_byte(doc: &mut WaveDoc, field: NodeId, offset: usize) -> usize {
+    match doc.ensure_form_control_state(field) {
+        Some(FormControlState::TextInput { value, .. })
+        | Some(FormControlState::TextArea { value, .. }) => utf16_offset_to_byte(value, offset),
+        _ => offset,
+    }
+}
+
+fn keep_hint(doc: &mut WaveDoc, field: NodeId, caret: usize, hint: CaretHint) {
+    let caret = value_byte(doc, field, caret);
+    doc.keep_caret_hint(field, caret, hint);
 }
 
 #[wasm_bindgen]
@@ -96,8 +113,10 @@ impl DomHandle {
         changed
     }
 
+    /// Select the text of a field between two UTF-16 offsets. The caret is at the second one, which
+    /// is the smaller one if the user selected backwards.
     #[wasm_bindgen(js_name = "setInputSelection")]
-    pub fn set_input_selection(&self, node_id: u32, start: u32, end: u32) -> bool {
+    pub fn set_input_selection(&self, node_id: u32, anchor: u32, caret: u32) -> bool {
         let Some(nid) = self.resolve_node_id(node_id) else {
             return false;
         };
@@ -105,15 +124,8 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        let (start, end) = match doc.form_control_state(nid) {
-            Some(FormControlState::TextInput { value, .. })
-            | Some(FormControlState::TextArea { value, .. }) => (
-                utf16_offset_to_byte(value, start as usize),
-                utf16_offset_to_byte(value, end as usize),
-            ),
-            _ => (start as usize, end as usize),
-        };
-        let changed = doc.set_text_input_selection(nid, start, end);
+        let [anchor, caret] = [anchor, caret].map(|end| value_byte(&mut doc, nid, end as usize));
+        let changed = doc.set_text_input_selection(nid, anchor, caret);
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -121,16 +133,55 @@ impl DomHandle {
         changed
     }
 
-    /// Keep the caret of a text field in view after the user edited it. The scroll waits for the
-    /// next layout, because automation can type many letters between two frames.
+    /// Scroll the focused text field to its caret, after the user moved it or came back to it. This
+    /// waits for the next layout, as automation can type many letters between two frames.
     #[wasm_bindgen(js_name = "revealCaret")]
     pub fn reveal_caret(&self, node_id: u32) {
         let Some(node) = self.resolve_node_id(node_id) else {
             return;
         };
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            doc.edited_field = Some(node);
+            doc.field_to_reveal = Some(node);
+            self.layout_dirty.set(true);
         }
+    }
+
+    /// What a click at a document point selects in a text field, as two UTF-16 offsets. The point
+    /// can be outside the field, because a drag goes on there.
+    #[wasm_bindgen(js_name = "fieldRangeAt")]
+    pub fn field_range_at(&self, node_id: u32, x: f32, y: f32, unit: &str) -> Option<Vec<u32>> {
+        let node = self.resolve_node_id(node_id)?;
+        let unit = Unit::from_name(unit)?;
+        self.ensure_layout();
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let point = viewport_point(&doc, x, y);
+        let clicked = doc.layout.field_range_at(&doc.dom, node, point, unit);
+        let (range, hint) = clicked?;
+        keep_hint(&mut doc, node, range.end, hint);
+        Some(vec![range.start as u32, range.end as u32])
+    }
+
+    /// The UTF-16 offset that a key moves the caret of a text field to, or deletes up to. The page
+    /// script sets the selection, because it has the events for it.
+    #[wasm_bindgen(js_name = "movedFieldCaret")]
+    pub fn moved_field_caret(
+        &self,
+        node_id: u32,
+        unit: &str,
+        way: &str,
+        is_extending: bool,
+    ) -> Option<u32> {
+        let node = self.resolve_node_id(node_id)?;
+        let step = Step {
+            unit: Unit::from_name(unit)?,
+            way: Way::from_name(way)?,
+            extends: is_extending,
+        };
+        self.ensure_layout();
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let (caret, hint) = doc.layout.moved_field_caret(&doc.dom, node, step)?;
+        keep_hint(&mut doc, node, caret, hint);
+        Some(caret as u32)
     }
 
     #[wasm_bindgen(js_name = "setFocus")]

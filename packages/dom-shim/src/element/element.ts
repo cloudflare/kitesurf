@@ -3162,7 +3162,7 @@ class Element extends NodeBase implements Idl.Element {
   // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus.
   // Limitation: this does not scroll the element into view.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
-  focus(): void {
+  focus(options: Idl.FocusOptions = {}): void {
     if (!this.isConnected || !hasLayoutBox(this._id) || isContentSkipped(this._id)) return;
     const old = activeElement;
     if (old === this) return;
@@ -3172,6 +3172,7 @@ class Element extends NodeBase implements Idl.Element {
     try {
       if (typeof this._id === "number" && this._id >= 0) {
         dom.setFocus(this._id);
+        if (!options?.preventScroll) dom.revealCaret(this._id);
         if (old) markDamageNode(old._id);
         markDamageNode(this._id);
         bumpMutationSeq();

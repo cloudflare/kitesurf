@@ -245,9 +245,9 @@ pub struct WaveDoc {
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
     seen_scroll: ScrollState,
-    /// The text field that the user just edited. Its caret has no place until the next layout, so
-    /// that one scrolls to it.
-    pub edited_field: Option<NodeId>,
+    /// The text field that has to scroll to its caret. A caret that just moved has no place until
+    /// the next layout, so that one does it.
+    pub field_to_reveal: Option<NodeId>,
     pub background_attachment_changed: bool,
     restyled: Restyled,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
@@ -404,7 +404,7 @@ impl WaveDoc {
             moved_ink: DamageArea::Nothing,
             filter_reaches: FxHashMap::default(),
             seen_scroll: ScrollState::default(),
-            edited_field: None,
+            field_to_reveal: None,
             background_attachment_changed: false,
             restyled: Restyled::default(),
             net_provider: None,
@@ -1028,6 +1028,7 @@ impl WaveDoc {
                 .layout
                 .restyle(&mut self.dom, &self.text, &restyled.faded)
         {
+            self.reveal_caret();
             return;
         }
         for node in restyled.faded {
@@ -1039,12 +1040,29 @@ impl WaveDoc {
             .layout_document_incremental(&mut self.dom, &mut self.text);
         self.note_generated_text();
         self.replaced_layout_dirty = false;
-        let focused = self.dom.get_focussed_node_id();
-        let edited = self.edited_field.take();
-        if let Some(node) = edited.filter(|_| edited == focused) {
-            self.layout.reveal_caret(&self.dom, node);
-        }
         self.seen_scroll = self.layout.scroll().clone();
+        self.reveal_caret();
+    }
+
+    fn reveal_caret(&mut self) {
+        let focused = self.dom.get_focussed_node_id();
+        let field = self.field_to_reveal.take();
+        let Some(field) = field.filter(|_| field == focused) else {
+            return;
+        };
+        if self.layout.reveal_caret(&self.dom, field) {
+            self.repaint_scrolled_field(field);
+        }
+    }
+
+    /// Paint a text field again that scrolled to or from its caret. As the damage of a scroll it
+    /// would hide the nodes that a new focus restyles in the same frame.
+    pub(crate) fn repaint_scrolled_field(&mut self, field: NodeId) {
+        self.seen_scroll = self.layout.scroll().clone();
+        self.last_resolve_changed_nodes.extend(vec![field]);
+        self.last_resolve_paint_nodes.extend(vec![field]);
+        self.pending_summary_damage.insert(Damage::PAINT);
+        self.dom.mark_damage(Damage::PAINT);
     }
 
     /// Resolve styles and run incremental layout.

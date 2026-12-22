@@ -119,6 +119,8 @@ function ksFireControlSelectionchange(control: TextControl) {
   }, 0);
 }
 
+// A page has no selection API on an email address or a number. Setting such a value moves its
+// caret too, but fires nothing, as the page cannot read where the caret went.
 function ksCollapseSelectionTo(control: TextControl, offset: number) {
   const position = Math.min(Math.max(offset, 0), String(control.value).length);
   const s = selectionStateOf(control);
@@ -127,17 +129,24 @@ function ksCollapseSelectionTo(control: TextControl, offset: number) {
   s.end = position;
   s.direction = "none";
   ksPushSelectionToWasm(control);
-  if (changed) ksFireControlSelectionchange(control);
+  if (changed && supportsSelection(control)) ksFireControlSelectionchange(control);
 }
 
 function ksCollapseSelectionToEnd(control: TextControl): void {
   ksCollapseSelectionTo(control, String(control.value).length);
 }
 
+// The end that stays when the user extends the selection, and the one where the caret is.
+// Both are the same offset if nothing is selected.
+function ksSelectionEnds(control: TextControl): [number, number] {
+  const { start, end, direction } = selectionStateOf(control);
+  return direction === "backward" ? [end, start] : [start, end];
+}
+
 function ksPushSelectionToWasm(control: TextControl) {
   try {
-    const s = selectionStateOf(control);
-    if (dom.setInputSelection(control._id, s.start | 0, s.end | 0)) {
+    const [anchor, caret] = ksSelectionEnds(control);
+    if (dom.setInputSelection(control._id, anchor, caret)) {
       markDamageNode(control._id);
       bumpMutationSeq();
     }
@@ -152,7 +161,8 @@ type SelectionMember =
   | "select"
   | "setRangeText";
 type SelectionPrototype = TextControl & {
-  __ksCollapseSelectionTo?: (offset: number) => void;
+  __ksSelectionEnds?: () => [number, number];
+  __ksSelect?: (anchor: number, caret: number) => void;
 };
 function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
   defineAttribute(Cls.prototype, "selectionStart", {
@@ -215,8 +225,15 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     }
     ksSetSelectionRange(this, ksToUint32(start), ksToUint32(end), direction);
   };
-  Cls.prototype.__ksCollapseSelectionTo = function (this: TextControl, offset: number) {
-    if (supportsSelection(this)) ksCollapseSelectionTo(this, offset);
+  // PageScript selects text for the user with these two. The user can do that in every control
+  // that has text, also where the page has no API for it.
+  Cls.prototype.__ksSelectionEnds = function (this: TextControl) {
+    return ksSelectionEnds(this);
+  };
+  Cls.prototype.__ksSelect = function (this: TextControl, anchor: number, caret: number) {
+    if (anchor === caret) return ksCollapseSelectionTo(this, caret);
+    const direction = caret < anchor ? "backward" : "forward";
+    ksSetSelectionRange(this, Math.min(anchor, caret), Math.max(anchor, caret), direction);
   };
   Cls.prototype.select = function (this: TextControl) {
     if (!supportsSelect(this)) return;

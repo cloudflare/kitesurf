@@ -311,6 +311,18 @@ pub enum FormControlState {
     },
 }
 
+/// What the offset of the caret in a text field leaves open. It holds for that offset only, so a
+/// caret that something else has moved starts over.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaretHint {
+    /// The caret is behind the line that wraps at its offset. Without this it is at the start of
+    /// the next line, which has the same offset.
+    pub ends_line: bool,
+    /// Where the first of several moves up or down started. A short line on the way must not pull
+    /// the caret to the left for good.
+    pub goal_x: Option<f32>,
+}
+
 /// Cold replaced-element payload stored out of line.
 #[derive(Clone, Debug)]
 pub enum ReplacedData {

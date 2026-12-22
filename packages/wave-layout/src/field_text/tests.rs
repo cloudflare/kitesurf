@@ -11,6 +11,8 @@ use wave_dom::element::NamespaceId;
 use wave_text::bidi_segment::grapheme_boundaries;
 use wave_text::TextContext;
 
+mod keys;
+
 const CSS: &str = "body{margin:0} #x,#ref{position:absolute;left:50px;width:200px;margin:0;\
     font:20px/30px Arimo,Hebrew;white-space:pre} #ref{left:58px;top:300px}\
     #x{top:0;height:30px;border:3px solid;padding:5px}\
@@ -202,6 +204,18 @@ fn a_click_in_a_textarea_finds_the_wrapped_line() {
 }
 
 #[test]
+fn a_line_that_is_higher_than_its_field_is_in_the_middle() {
+    for (height, top) in [(20.0, -10.0), (60.0, 10.0)] {
+        let css = format!("#x{{height:{height}px;padding:0;font:16px/40px Arimo}}");
+        let page = Page::input(&css, "Will");
+        let (id, text) = page.field();
+        let tree = page.engine.fragments();
+        let origin = text.origin(tree, tree.get(id).expect("field"), NO_SCROLL);
+        assert_eq!(origin.y - 3.0, top, "{height}px, inside the border");
+    }
+}
+
+#[test]
 fn an_empty_line_has_a_place_for_the_caret() {
     let page = Page::textarea("", "Will\n\nmill\n");
     let click = |line: f32, x: f32| page.click(x, (line + 0.5) * LINE);
@@ -209,7 +223,7 @@ fn an_empty_line_has_a_place_for_the_caret() {
     assert_eq!(ends, [4, 5, 10, 11]);
     assert_eq!(click(4.0, 190.0), 11, "below the last line");
     let (_, text) = page.field();
-    let carets = [4, 5, 11].map(|offset| text.caret(offset));
+    let carets = [4, 5, 11].map(|offset| text.caret_rect(offset.into()));
     assert_eq!(carets.map(|caret| caret.y), [0.0, LINE, 3.0 * LINE]);
     assert_eq!(carets.map(|caret| caret.x > 0.0), [true, false, false]);
 }
@@ -220,7 +234,7 @@ fn the_caret_and_the_selection_are_where_the_letters_are() {
     let (_, text) = page.field();
     let near = |a: f32, b: f32| (a - b).abs() < 0.05;
     for (letter, offsets, place) in page.letters() {
-        let caret = text.caret(offsets.start);
+        let caret = text.caret_rect(offsets.start.into());
         let selected = text.letter_rects(&offsets);
         assert!(near(caret.x, place.x), "caret before {letter:?}");
         assert_eq!(selected.len(), 1, "{letter:?} is selected");
@@ -293,7 +307,8 @@ fn a_password_counts_the_letters_behind_its_marks() {
     assert_eq!(clicks(0.75), [1, 3, 4]);
     let (_, text) = page.field();
     let field = page.node("#x");
-    assert_eq!(text.selected(&page.doc, field), 3..3, "after three marks");
+    let end = (3, Caret::from(3));
+    assert_eq!(text.selection(&page.doc, field), end, "after three marks");
 }
 
 #[test]
@@ -357,6 +372,6 @@ fn the_caret_of_an_empty_field_does_not_follow_the_placeholder() {
     let mut items = tree.line_items(&lines[0]).iter();
     let run = items.find_map(|item| Run::new(tree, item));
     assert!(run.is_some_and(|run| run.x < WIDTH * 0.5 && run.width > 0.0));
-    assert_eq!(text.caret(0).x, WIDTH * 0.5);
+    assert_eq!(text.caret_rect(0.into()).x, WIDTH * 0.5);
     assert_eq!(page.click(10.0, 15.0), 0);
 }

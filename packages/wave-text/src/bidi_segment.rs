@@ -1129,6 +1129,12 @@ pub fn grapheme_boundaries(text: &str) -> Vec<u32> {
     boundaries
 }
 
+/// The UAX #29 word segments of `text` with their byte offsets. White space and punctuation
+/// between the words are segments too.
+pub fn word_segments(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    UnicodeSegmentation::split_word_bound_indices(text)
+}
+
 /// Return the first or last UAX #29 grapheme cluster of `text`, empty for empty text.
 /// Printable ASCII always splits from its like, so layout's common case skips the segmenter.
 pub fn edge_grapheme(text: &str, first: bool) -> &str {
