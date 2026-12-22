@@ -67,6 +67,26 @@ pub(crate) fn div(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> BigI
     result
 }
 
+/// Möller and Granlund, "Improved division by invariant integers", algorithm 4.
+/// Divides the two-limb value `(u1, u0)` by a normalized `d`, with `u1 < d`,
+/// using the precomputed reciprocal `v = (u64::MAX / d) - (1 << 32)`.
+fn div_by_reciprocal(u1: u32, u0: u32, d: u32, v: u64) -> (u32, u32) {
+    let q = v
+        .wrapping_mul(u64::from(u1))
+        .wrapping_add((u64::from(u1) << 32) | u64::from(u0));
+    let (mut q1, q0) = (((q >> 32) as u32).wrapping_add(1), q as u32);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
 fn divide<const QUOTIENT: bool>(
     scratch: &mut DivisionScratch,
     x: &BigInt,
@@ -89,6 +109,7 @@ fn divide<const QUOTIENT: bool>(
     let m = dividend.len() - divisor.len() - 1;
     let d_top = divisor[n - 1];
     let d_next = divisor[n - 2];
+    let reciprocal = (u64::MAX / u64::from(d_top)) - (1u64 << 32);
     if QUOTIENT {
         quotient.clear();
         quotient.resize(m + 1, 0);
@@ -98,9 +119,13 @@ fn divide<const QUOTIENT: bool>(
         let u1 = window[n];
         let u0 = window[n - 1];
         let w2 = window[n - 2];
-        let estimate = ((u64::from(u1) << 32) | u64::from(u0)) / u64::from(d_top);
-        let mut q = estimate.min(u64::from(u32::MAX)) as u32;
-        let mut r = ((u64::from(u1) << 32) | u64::from(u0)) - u64::from(q) * u64::from(d_top);
+        let (mut q, mut r) = if u1 < d_top {
+            let (q, r) = div_by_reciprocal(u1, u0, d_top, reciprocal);
+            (q, u64::from(r))
+        } else {
+            let numerator = (u64::from(u1) << 32) | u64::from(u0);
+            (u32::MAX, numerator - u64::from(u32::MAX) * u64::from(d_top))
+        };
         while r <= u64::from(u32::MAX)
             && ((r << 32) | u64::from(w2)) < u64::from(q) * u64::from(d_next)
         {
@@ -208,5 +233,34 @@ mod tests {
             }
         }
         assert!(pairs >= 20_000, "only {pairs} pairs");
+    }
+
+    #[test]
+    fn reciprocal_division_matches_hardware() {
+        let mut rng = XorShift(0x243f_6a88_85a3_08d3);
+        let mut checked = 0usize;
+        while checked < 100_000 {
+            let d = loop {
+                let candidate = rng.limb();
+                if candidate >= 1 << 31 {
+                    break candidate;
+                }
+            };
+            let u1 = loop {
+                let candidate = rng.limb();
+                if candidate < d {
+                    break candidate;
+                }
+            };
+            let u0 = rng.limb();
+            let v = (u64::MAX / u64::from(d)) - (1u64 << 32);
+            let numerator = (u64::from(u1) << 32) | u64::from(u0);
+            let expected = (
+                (numerator / u64::from(d)) as u32,
+                (numerator % u64::from(d)) as u32,
+            );
+            assert_eq!(div_by_reciprocal(u1, u0, d, v), expected);
+            checked += 1;
+        }
     }
 }
