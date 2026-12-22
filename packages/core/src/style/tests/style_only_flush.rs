@@ -308,22 +308,33 @@ fn transform_only_resolve_keeps_pinned_candidates_epoch_while_updating_rects() {
 }
 
 #[test]
-fn inline_svg_color_change_still_rebuilds_via_propagated_construct_damage() {
-    let (dom, _t) = laid_out(
-        r#"<!DOCTYPE html><body style="margin:0">
-<div id="t" style="color: rgb(255, 0, 0)">
+fn an_inline_svg_gets_a_new_box_for_a_new_size_but_not_for_a_color() {
+    let html = |color: &str| {
+        format!(
+            r#"<!DOCTYPE html><body style="margin:0">
+<div id="t" style="color: {color}">
   <svg id="s" width="20" height="20"><rect width="20" height="20" fill="currentColor"/></svg>
-</div></body>"#,
-    );
-    let t = element(&dom, "#t");
+</div></body>"#
+        )
+    };
+    let scene = |dom: &DomHandle| dom.render_scene(0, 0, 0, 0, false, true);
+    let (dom, t) = laid_out(&html("rgb(255, 0, 0)"));
+    let red = scene(&dom);
     let epoch = dom.layout_epoch();
 
     assert!(dom.set_attribute(t, "style", "color: rgb(0, 128, 0)"));
     dom.resolve_layout();
-    assert!(
-        dom.layout_epoch() > epoch,
-        "propagated <svg> CONSTRUCT_BOX escalation must run construction and advance epoch"
-    );
+    assert_eq!(dom.layout_epoch(), epoch, "the box only knows the size");
+    let green = scene(&dom);
+    let (fresh, _) = laid_out(&html("rgb(0, 128, 0)"));
+    assert!(green != red, "the icon has the new color");
+    assert!(green == scene(&fresh), "as on a page that always had it");
+
+    let svg = element(&dom, "#s");
+    assert!(dom.set_attribute(svg, "width", "40"));
+    dom.resolve_layout();
+    assert!(dom.layout_epoch() > epoch, "a new size needs a new box");
+    assert_eq!(dom.test_bounding_rect(svg).2, 40.0);
 }
 
 #[test]

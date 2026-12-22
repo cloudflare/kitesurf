@@ -415,6 +415,7 @@ impl ParsedSvg {
 #[cfg(test)]
 thread_local! {
     pub(crate) static PREFIX_CHOICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Choose a synthetic id prefix that no author id in `doc` starts with.
@@ -490,8 +491,19 @@ pub(crate) fn is_inline_svg_root(doc: &Document, node: NodeId) -> bool {
     true
 }
 
-/// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped.
-pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> String {
+/// A serialized inline `<svg>`. `borrowed` has the ids that it takes from elsewhere in the
+/// document, with what each finds, since its text also changes when one of those does.
+pub(crate) struct SvgSource {
+    pub(crate) text: String,
+    pub(crate) borrowed: Vec<(String, Option<NodeId>)>,
+    pub(crate) has_reserved_id: bool,
+}
+
+/// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped. If an author
+/// id could be a stamped one, `has_reserved_id` asks for another prefix from `choose_id_prefix`.
+pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> SvgSource {
+    #[cfg(test)]
+    SERIALIZATIONS.set(SERIALIZATIONS.get() + 1);
     let root_font_px = doc
         .primary_styles(host)
         .map(|style| style.get_font().font_size.computed_size().px())
@@ -503,11 +515,31 @@ pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -
         prefix,
         verbatim: false,
         root_font_px,
+        has_reserved_id: false,
     };
     writer.write_element(host, 0);
-    let mut source = writer.out;
+    let mut source = SvgSource {
+        text: writer.out,
+        borrowed: Vec::new(),
+        has_reserved_id: writer.has_reserved_id,
+    };
     hoist_external_refs(doc, &mut source);
     source
+}
+
+/// The inline `<svg>` that draws `node`, which can be a text in it. Nothing in it has a box, and
+/// what its elements look like only reaches the page through the snapshot of this root.
+pub(crate) fn inline_svg_root(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let is_svg = |id: NodeId| doc.element(id).is_some_and(|el| el.ns.is_svg());
+    let parent = |id: NodeId| doc.links(id)?.parent;
+    let is_element = doc.element(node).is_some();
+    let start = if is_element { node } else { parent(node)? };
+    if !is_svg(start) {
+        return None;
+    }
+    let ancestors = std::iter::successors(Some(start), |&id| parent(id));
+    let root = ancestors.filter(|&id| is_svg(id)).last()?;
+    (&*doc.element(root)?.local_name == "svg").then_some(root)
 }
 
 /// What draws the tree. The page paints the CSS box of an inline `<svg>`, but nothing else paints
@@ -562,6 +594,7 @@ struct SvgWriter<'a> {
     prefix: &'a str,
     verbatim: bool,
     root_font_px: f32,
+    has_reserved_id: bool,
 }
 
 impl SvgWriter<'_> {
@@ -714,8 +747,10 @@ impl SvgWriter<'_> {
                     }
                     value.push_str("background-color:initial!important");
                 }
-            } else if local == "id" && self.verbatim {
-                // Hoisted targets keep their authored ids verbatim.
+            } else if local == "id" {
+                // Hoisted targets keep the ids that authors gave them, so theirs can collide with
+                // a synthetic one as well.
+                self.has_reserved_id |= value.starts_with(SVG_SNAPSHOT_SEED);
             }
             if SVG_COLOR_ATTRS.contains(&local) {
                 value = normalize_color_attr(&value);
@@ -1264,7 +1299,8 @@ fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
     }
 }
 
-fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
+fn hoist_external_refs(doc: &Document, source: &mut SvgSource) {
+    let outer_html = &mut source.text;
     if !outer_html.contains("href=\"#") {
         return;
     }
@@ -1284,7 +1320,9 @@ fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
         if !seen.insert(id.clone()) || present.contains(&id) {
             continue;
         }
-        let Some(target_id) = doc.get_element_by_id(&id) else {
+        let target = doc.get_element_by_id(&id);
+        source.borrowed.push((id, target));
+        let Some(target_id) = target else {
             continue;
         };
         let before = defs.len();
@@ -1294,8 +1332,10 @@ fn hoist_external_refs(doc: &Document, outer_html: &mut String) {
             prefix: SYNTHETIC_ID_PREFIX,
             verbatim: true,
             root_font_px: 16.0,
+            has_reserved_id: false,
         };
         writer.write_element(target_id, 0);
+        source.has_reserved_id |= writer.has_reserved_id;
         defs.push_str(&writer.out);
         collect_fragment_refs(&defs[before..], &mut queue);
         collect_ids(&defs[before..], &mut present);
