@@ -30,7 +30,7 @@ pub(crate) enum SimpleQuery {
     Class {
         class: AtomIdent,
         fold_case: bool,
-        tag: Option<LocalName>,
+        tag: Option<(LocalName, LocalName)>,
     },
 }
 
@@ -47,18 +47,12 @@ impl SimpleQuery {
         Some(Self::Class {
             class: AtomIdent::from(class),
             fold_case: doc.is_quirks_mode(),
-            tag: (!tag.is_empty()).then(|| LocalName::from(tag)),
+            tag: (!tag.is_empty()).then(|| tag_names(doc, tag)),
         })
     }
 
     fn for_tag(doc: &Document, tag: &str) -> Self {
-        let foreign = LocalName::from(tag);
-        let folds = !doc.is_xml() && tag.bytes().any(|byte| byte.is_ascii_uppercase());
-        let html = if folds {
-            LocalName::from(tag.to_ascii_lowercase().as_str())
-        } else {
-            foreign.clone()
-        };
+        let (html, foreign) = tag_names(doc, tag);
         Self::Tag { html, foreign }
     }
 
@@ -86,9 +80,10 @@ impl SimpleQuery {
                 };
                 find_element(doc, scope, |id, el| {
                     el.classes(doc.attr_pool()).iter().any(is_class)
-                        && tag
-                            .as_ref()
-                            .is_none_or(|tag| local_name_matches(doc, el, tag))
+                        && tag.as_ref().is_none_or(|(html, foreign)| {
+                            let name = if el.ns.is_html() { html } else { foreign };
+                            local_name_matches(doc, el, name)
+                        })
                         && found(id)
                 })
             }
@@ -107,6 +102,19 @@ impl SimpleQuery {
         });
         found
     }
+}
+
+/// The name an HTML element in an HTML document matches is lower case; every other element
+/// matches the name as written.
+fn tag_names(doc: &Document, tag: &str) -> (LocalName, LocalName) {
+    let foreign = LocalName::from(tag);
+    let folds = !doc.is_xml() && tag.bytes().any(|byte| byte.is_ascii_uppercase());
+    let html = if folds {
+        LocalName::from(tag.to_ascii_lowercase().as_str())
+    } else {
+        foreign.clone()
+    };
+    (html, foreign)
 }
 
 /// The contents fragment that Stylo's query traversal walks in place of a template's children,

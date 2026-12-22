@@ -274,18 +274,16 @@ impl fmt::Debug for WaveNode<'_> {
 }
 
 pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
+    if el.local_name == *expected {
+        return true;
+    }
+    // Chrome folds names of non-HTML elements in an HTML document, but not of HTML elements.
+    if doc.is_xml() || el.ns.is_html() {
+        return false;
+    }
     let stored: &str = &el.local_name;
     let expected: &str = expected;
-    if doc.is_xml()
-        || !matches!(
-            el.ns,
-            NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-        )
-    {
-        stored == expected
-    } else {
-        stored.eq_ignore_ascii_case(expected)
-    }
+    stored.eq_ignore_ascii_case(expected)
 }
 
 fn attr_local_matches(
@@ -1112,13 +1110,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     }
     fn is_same_type(&self, other: &Self) -> bool {
         let (Some(a), Some(b)) = (self.element(), other.element()) else { return false; };
-        if a.ns != b.ns { return false; }
-        if self.doc().is_xml() || !matches!(a.ns, NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl) {
-            return a.local_name == b.local_name;
-        }
-        let name_a: &str = &a.local_name;
-        let name_b: &str = &b.local_name;
-        name_a.eq_ignore_ascii_case(name_b)
+        a.ns == b.ns && a.local_name == b.local_name
     }
     fn attr_matches(
         &self,
@@ -1196,14 +1188,13 @@ impl<'a> selectors::Element for WaveNode<'a> {
     }
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let Some(el) = self.element() else { return false; };
-        let expected: &str = &search_name.0;
-        el.classes(&self.doc().attr_pool).iter().any(|class| {
-            let class_str: &str = &class.0;
-            match case_sensitivity {
-                CaseSensitivity::CaseSensitive => class_str == expected,
-                CaseSensitivity::AsciiCaseInsensitive => class_str.eq_ignore_ascii_case(expected),
-            }
-        })
+        let classes = el.classes(&self.doc().attr_pool);
+        match case_sensitivity {
+            CaseSensitivity::CaseSensitive => classes.iter().any(|class| class == search_name),
+            CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|class| {
+                class == search_name || class.0.eq_ignore_ascii_case(&search_name.0)
+            }),
+        }
     }
     fn has_custom_state(&self, _name: &AtomIdent) -> bool { false }
     fn imported_part(&self, name: &AtomIdent) -> Option<AtomIdent> {
