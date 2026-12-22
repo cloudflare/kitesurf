@@ -262,6 +262,9 @@ const MAX_NAVIGATION_ERROR_PREVIEW_CHARS = 120;
 const MAX_CDP_DEBUG_ERROR_PREVIEW_CHARS = 80;
 const MAX_FIRST_ERROR_CHARS = 300;
 const MAX_PENDING_CHILD_POST_MESSAGES = 32;
+// The page's own list has the same limit (dom-shim constants.ts). It is always the tail of this
+// one up to the current entry, so earlier documents' entries go first, then both drop the same.
+const MAX_SESSION_HISTORY_ENTRIES = 50;
 const VALID_NAVIGATION_TRANSITIONS = [
   "link",
   "typed",
@@ -544,7 +547,22 @@ async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): 
   } catch {}
 }
 
-function recordNavigationHistory(target: TargetState, url: string, transitionType: string): void {
+// The page realm reports the distance, so it only selects an entry that already has the URL the
+// caller checked, never one that another document left in the list.
+function traverseNavigationHistory(target: TargetState, url: string, delta: unknown): void {
+  if (typeof delta !== "number") return;
+  const index = target.navigationHistoryIndex + delta;
+  if (target.navigationHistory[index]?.url !== url) return;
+  const outgoing = target.navigationHistory[target.navigationHistoryIndex];
+  if (outgoing) outgoing.title = target.title;
+  target.navigationHistoryIndex = index;
+}
+
+export function recordNavigationHistory(
+  target: TargetState,
+  url: string,
+  transitionType: string,
+): void {
   if (transitionType === "back_forward") return;
   if (transitionType === "reload") {
     const live = target.navigationHistory[target.navigationHistoryIndex];
@@ -571,6 +589,10 @@ function recordNavigationHistory(target: TargetState, url: string, transitionTyp
     title: "",
     transitionType: tt,
   });
+  if (target.navigationHistory.length > MAX_SESSION_HISTORY_ENTRIES) {
+    const oldest = target.navigationHistory.shift();
+    if (oldest) target.navigationHistoryScroll.delete(oldest.id);
+  }
   target.navigationHistoryIndex = target.navigationHistory.length - 1;
 }
 
@@ -800,12 +822,16 @@ export const pageDomain = defineDomain("Page", {
       if (typeof entryId !== "number") {
         throw new Error("Page.navigateToHistoryEntry: entryId (integer) is required");
       }
-      const newIndex = target.navigationHistory.findIndex((e) => e.id === entryId);
-      if (newIndex < 0) {
-        throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
-      }
-      if (newIndex === target.navigationHistoryIndex) return {};
+      const indexOfEntry = () => {
+        const index = target.navigationHistory.findIndex((e) => e.id === entryId);
+        if (index < 0) throw new Error(`Page.navigateToHistoryEntry: no entry with id ${entryId}`);
+        return index;
+      };
+      if (indexOfEntry() === target.navigationHistoryIndex) return {};
       await saveCurrentHistoryScroll(ctx, target);
+      // Looked up again: the page can push while its scroll position is read, and a push at the
+      // limit shifts every index or drops this entry.
+      const newIndex = indexOfEntry();
       const dest = target.navigationHistory[newIndex]!;
       target.navigationHistoryIndex = newIndex;
       const navReq = {
@@ -5428,7 +5454,7 @@ function handleUpstreamFrameEvent(
     if (!canRewriteDocumentUrl(isolateUrl, url)) return;
     target.url = url;
     if (target.committedDocument) target.committedDocument.url = url;
-    if (kind === "replaceState") {
+    if (kind === "replaceState" || kind === "hashReplace") {
       const live = target.navigationHistory[target.navigationHistoryIndex];
       if (live) {
         live.url = url;
@@ -5436,6 +5462,8 @@ function handleUpstreamFrameEvent(
       }
     } else if (kind === "hash" || kind === "pushState") {
       recordNavigationHistory(target, url, "link");
+    } else if (kind === "traverse") {
+      traverseNavigationHistory(target, url, params.historyDelta);
     }
     const sessions = targetSessions(target, sessionId);
     for (const s of sessions) {

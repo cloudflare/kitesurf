@@ -147,6 +147,7 @@ export interface SameDocumentNavigationEvent {
   navigationType: "fragment" | "historyApi" | "other";
   kind: string;
   previousUrl: string;
+  historyDelta?: number; // how many entries a traversal (kind "traverse") moved
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {

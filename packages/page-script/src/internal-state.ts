@@ -274,6 +274,9 @@ export interface KitesurfInternals {
   formBehindProxy?: <T extends object>(form: T) => T;
   scrollByWheel?: (hitNodeId: number, dx: number, dy: number) => boolean;
   toggleSelectDropdown?: (select: unknown) => boolean;
+  // Record a fragment navigation in the page's session history and queue its events. Call it
+  // before the URL and the scroll position change: the entry being left keeps both.
+  enterFragment?: (url: string, replace: boolean) => void;
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;

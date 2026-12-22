@@ -194,6 +194,73 @@ describe("kitesurf.navigatedWithinDocument", () => {
   });
 });
 
+describe("the history that kitesurf.navigatedWithinDocument reports", () => {
+  const page = "https://a.test/x";
+  const report = (
+    h: ReturnType<typeof installFor>,
+    kind: string,
+    fragment: string,
+    historyDelta?: number,
+  ) => {
+    h.send("kitesurf.navigatedWithinDocument", {
+      url: page + fragment,
+      kind,
+      navigationType: "fragment",
+      previousUrl: h.target.url,
+      ...(historyDelta ? { historyDelta } : {}),
+    });
+    const { navigationHistory, navigationHistoryIndex } = h.target;
+    return [navigationHistory.map((e) => e.url.slice(page.length)), navigationHistoryIndex];
+  };
+
+  it("follows the page's pushes, replacements and traversals", () => {
+    const h = installFor(page);
+    h.target.navigationHistoryScroll = new Map();
+    expect(report(h, "hash", "#a")).toEqual([["", "#a"], 1]);
+    expect(report(h, "pushState", "#b")).toEqual([["", "#a", "#b"], 2]);
+    expect(report(h, "traverse", "", -2)).toEqual([["", "#a", "#b"], 0]);
+    expect(report(h, "traverse", "#a", 1)).toEqual([["", "#a", "#b"], 1]);
+    expect(report(h, "hashReplace", "#c")).toEqual([["", "#c", "#b"], 1]);
+    expect(report(h, "hash", "#d")).toEqual([["", "#c", "#d"], 2]);
+  });
+
+  it("drops earlier documents' entries first, then the ones the page drops", () => {
+    const h = installFor(page);
+    const { target } = h;
+    target.navigationHistoryScroll = new Map([[-9, { x: 0, y: 5 }]]);
+    const [own] = target.navigationHistory;
+    const other = { ...own!, url: "https://b.test/" };
+    const earlier = Array.from({ length: 10 }, (_, i) => ({ ...other, id: i - 9 }));
+    target.navigationHistory.unshift(...earlier);
+    target.navigationHistoryIndex = 10;
+
+    for (let i = 1; i <= 45; i++) report(h, "pushState", `#${i}`);
+    expect(target.navigationHistory.map((e) => e.id).slice(0, 6)).toEqual([-3, -2, -1, 0, 1, 2]);
+    expect(target.navigationHistory.length).toBe(50);
+    expect(target.navigationHistoryScroll.size).toBe(0);
+    report(h, "traverse", "", -45);
+    expect(target.navigationHistory[target.navigationHistoryIndex]).toBe(own);
+    report(h, "traverse", "#45", 45);
+
+    for (let i = 46; i <= 70; i++) report(h, "pushState", `#${i}`);
+    const kept = Array.from({ length: 50 }, (_, i) => i + 21);
+    expect(target.navigationHistory.map((e) => e.url)).toEqual(kept.map((i) => `${page}#${i}`));
+    expect(target.navigationHistory.map((e) => e.id)).toEqual(kept.map((i) => i + 1));
+    for (let i = 69; i >= 21; i--) report(h, "traverse", `#${i}`, -1);
+    expect(target.navigationHistoryIndex).toBe(0);
+  });
+
+  it("ignores a traversal to an entry with another URL, or to none", () => {
+    const h = installFor(page);
+    const [entry] = h.target.navigationHistory;
+    h.target.navigationHistory.unshift({ ...entry!, url: "https://b.test/" });
+    h.target.navigationHistoryIndex = 1;
+    report(h, "traverse", "#a", -1);
+    report(h, "traverse", "#a", 9);
+    expect(h.target.navigationHistoryIndex).toBe(1);
+  });
+});
+
 describe("frame events while a navigate replaces the document", () => {
   const attach = (h: ReturnType<typeof installFor>, frameId: string) =>
     h.send("kitesurf.frameAttached", {

@@ -507,16 +507,6 @@ interface FragmentLookupDoc {
   getElementsByName?: (name: string) => ArrayLike<unknown>;
 }
 
-function queuePageTask(callback: () => void): void {
-  try {
-    ksGlobal.setTimeout(callback, 0);
-  } catch {
-    try {
-      callback();
-    } catch {}
-  }
-}
-
 // Call before the scroll and before a hashchange listener can run: both must see the element
 // that `:target` moved to, and a script may read its style in the statement after.
 function commitDocumentUrl(url: string, kind: SameDocumentUrlChange): void {
@@ -3299,35 +3289,10 @@ function activateAnchorNavigation(
     if (!isHashOnly) {
       return { kind: "navigate", url: resolved, referrerPolicy: linkReferrerPolicy(anchor) };
     }
-    const previous = state.pageUrl;
+    ksInternals.enterFragment?.(resolved, resolved === state.pageUrl);
     state.pageUrl = resolved;
     state.documentUrl = resolved;
     commitDocumentUrl(resolved, "hash");
-    const win = state.window;
-    if (win) {
-      const stateForPopstate = win.history?.state ?? null;
-      queuePageTask(() => {
-        try {
-          const event: unknown = new (shimEventCtor("HashChangeEvent"))("hashchange", {
-            bubbles: false,
-            cancelable: false,
-            oldURL: previous,
-            newURL: resolved,
-          });
-          __ks_dispatchTrusted(win, event);
-        } catch {}
-      });
-      queuePageTask(() => {
-        try {
-          const event: unknown = new (shimEventCtor("PopStateEvent"))("popstate", {
-            bubbles: false,
-            cancelable: false,
-            state: stateForPopstate,
-          });
-          __ks_dispatchTrusted(win, event);
-        } catch {}
-      });
-    }
     scrollToFragment(resolved);
     return { kind: "hash", url: resolved };
   } catch {
@@ -4452,7 +4417,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         // History and origin checks use the committed document URL, not the
         // page URL a cross-document navigation may already have advanced.
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
-        setCurrentUrl: (newUrl, kind) => {
+        setCurrentUrl: (newUrl, kind, historyDelta) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
           const previous = state.pageUrl;
           if (startupCdpDebug) {
@@ -4476,34 +4441,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             state.documentUrl = newUrl;
             commitDocumentUrl(newUrl, kind);
           }
-          if (kind === "hash" && previous !== newUrl && state.window) {
-            const stateForPopstate = state.window.history?.state ?? null;
-            queuePageTask(() => {
-              try {
-                const event: any = new (shimEventCtor("HashChangeEvent"))("hashchange", {
-                  bubbles: false,
-                  cancelable: false,
-                  oldURL: previous,
-                  newURL: newUrl,
-                });
-                __ks_dispatchTrusted(state.window, event);
-              } catch {}
-            });
-            queuePageTask(() => {
-              try {
-                const event: any = new (shimEventCtor("PopStateEvent"))("popstate", {
-                  bubbles: false,
-                  cancelable: false,
-                  state: stateForPopstate,
-                });
-                __ks_dispatchTrusted(state.window, event);
-              } catch {}
-            });
-            scrollToFragment(newUrl);
-          }
-          if (previous !== newUrl || kind === "navigate") {
+          if (kind === "hash" || kind === "hashReplace") scrollToFragment(newUrl);
+          // The engine's list of entries mirrors the page's, so it hears of each push and each
+          // traversal, even between entries that share a URL.
+          const movesHistory = kind === "pushState" || kind === "traverse";
+          if (previous !== newUrl || kind === "navigate" || movesHistory) {
+            const samePage = previous.split("#")[0] === newUrl.split("#")[0];
             const navigationType =
-              kind === "hash"
+              kind === "hash" || kind === "hashReplace" || (kind === "traverse" && samePage)
                 ? "fragment"
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
@@ -4517,6 +4462,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                     navigationType: nav.navigationType,
                     kind: nav.kind,
                     previousUrl: nav.previousUrl,
+                    ...(nav.historyDelta ? { historyDelta: nav.historyDelta } : {}),
                   },
                 });
               } catch {}
@@ -4526,6 +4472,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               navigationType,
               kind,
               previousUrl: previous,
+              ...(historyDelta ? { historyDelta } : {}),
             };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.

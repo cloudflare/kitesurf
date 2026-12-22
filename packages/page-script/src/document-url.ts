@@ -4,10 +4,15 @@
 
 import type { DomHandle } from "./types.ts";
 
-export type SameDocumentUrlChange = "hash" | "historyApi" | "pushState" | "replaceState";
+export type SameDocumentUrlChange =
+  | "hash"
+  | "hashReplace"
+  | "pushState"
+  | "replaceState"
+  | "traverse";
 
-// A fragment navigation or a history traversal ("historyApi") moves `:target` with the URL, while
-// pushState and replaceState only move what relative URLs resolve against. True on a navigation.
+// A fragment navigation or a history traversal moves `:target` with the URL, while pushState and
+// replaceState only move what relative URLs resolve against. True on a navigation.
 export function applyDocumentUrl(
   dom: Pick<DomHandle, "setUrl" | "setHistoryUrl">,
   url: string,

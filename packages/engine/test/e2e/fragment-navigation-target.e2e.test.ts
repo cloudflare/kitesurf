@@ -4,7 +4,7 @@
 
 // A fragment navigation moves `:target` before the page can look, and pushState does not move it.
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
-import type { Page } from "@cloudflare/puppeteer";
+import type { CDPSession, Page } from "@cloudflare/puppeteer";
 
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
@@ -83,4 +83,76 @@ test("scripted navigations move :target at once and pushState leaves it", async 
     "click(): b",
     "empty: ",
   ]);
+});
+
+async function engineHistory(cdp: CDPSession) {
+  const { entries, currentIndex } = await cdp.send("Page.getNavigationHistory");
+  const fragments = entries.map((entry) => entry.url.split("#")[1] ?? "");
+  return { entries: fragments.slice(-4), current: fragments[currentIndex] };
+}
+
+test("back and forward move between link, script and pushState entries", async ({
+  page,
+  cdpSession,
+}) => {
+  await openPage(page);
+  const start = await page.evaluate(() => history.length);
+  await page.click("#to-a");
+  await expect.poll(() => redAtHashchange(page)).toEqual(["a"]);
+
+  const seen = await page.evaluate(() => {
+    const { __red } = globalThis as TargetPage;
+    location.hash = "#b";
+    history.pushState({ step: 3 }, "", "#c");
+    const visit = (move: () => void) => {
+      move();
+      return [location.hash, __red(), history.state?.step ?? null];
+    };
+    return {
+      length: history.length,
+      visits: [
+        visit(() => history.back()),
+        visit(() => history.back()),
+        visit(() => history.back()),
+        visit(() => history.forward()),
+        visit(() => history.go(2)),
+      ],
+    };
+  });
+  expect(seen).toEqual({
+    length: start + 3,
+    visits: [
+      ["#b", "b", null],
+      ["#a", "a", null],
+      ["", "", null],
+      ["#a", "a", null],
+      ["#c", "c", 3],
+    ],
+  });
+
+  const entries = ["", "a", "b", "c"];
+  await expect.poll(() => engineHistory(cdpSession)).toEqual({ entries, current: "c" });
+  await page.evaluate(() => history.go(-2));
+  await expect.poll(() => engineHistory(cdpSession)).toEqual({ entries, current: "a" });
+});
+
+test("the page and the engine keep the same 50 newest entries", async ({ page, cdpSession }) => {
+  await openPage(page);
+  const seen = await page.evaluate(() => {
+    for (let step = 1; step <= 70; step++) history.pushState({ step }, "", `#${step}`);
+    const { length } = history;
+    let moves = 0;
+    for (let last = ""; last !== location.hash; moves++) {
+      last = location.hash;
+      history.back();
+    }
+    return { length, moves: moves - 1, hash: location.hash, step: history.state.step };
+  });
+  expect(seen).toEqual({ length: 50, moves: 49, hash: "#21", step: 21 });
+  await expect
+    .poll(async () => {
+      const { entries, currentIndex } = await cdpSession.send("Page.getNavigationHistory");
+      return [entries.length, currentIndex, entries[0]?.url.split("#")[1]];
+    })
+    .toEqual([50, 0, "21"]);
 });
