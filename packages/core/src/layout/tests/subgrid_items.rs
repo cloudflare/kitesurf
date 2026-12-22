@@ -29,6 +29,25 @@ fn rects(html: &str, selector: &str) -> Vec<[f32; 4]> {
         .collect()
 }
 
+#[test]
+fn percentages_leave_out_the_room_between_different_gaps() {
+    let grid = |gap: u32, items: [&str; 2]| {
+        let html = format!(
+            "<div style='display:grid;grid:auto auto/auto;row-gap:{gap}px;height:300px'>\
+             <div style='display:grid;grid:subgrid/auto;grid-row:span 2;row-gap:40px'>\
+             <p style='margin:0;align-self:start;height:{}'></p>\
+             <p style='margin:0;align-self:start;height:{}'></p></div></div>",
+            items[0], items[1]
+        );
+        rects(&html, "p")
+            .iter()
+            .map(|r| [r[1], r[3]])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(grid(60, ["100%", "100px"]), [[0.0, 85.0], [125.0, 100.0]]);
+    assert_eq!(grid(20, ["50%", "100%"]), [[0.0, 65.0], [170.0, 130.0]]);
+}
+
 fn assert_close(actual: f32, expected: f32) {
     assert!(
         (actual - expected).abs() < 0.05,
