@@ -855,3 +855,48 @@ fn object_prototype_set_proto_is_immutable() {
         assert_eq!(run(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn object_constructor_honours_subclass_new_target() {
+    let rows = [
+        (
+            "(function(){class O extends Object{};var o=new O({a:1});return [String(o.a),Object.keys(o).length,Object.getPrototypeOf(o)===O.prototype,o instanceof O].join('|')})()",
+            "undefined|0|true|true",
+        ),
+        (
+            "(function(){class O extends Object{};var o=Reflect.construct(Object,[{b:2}],O);return [String(o.b),Object.keys(o).length,Object.getPrototypeOf(o)===O.prototype].join('|')})()",
+            "undefined|0|true",
+        ),
+        (
+            "(function(){var o=Reflect.construct(Object,[{a:1}],Array);return [o.a,Array.isArray(o),Object.getPrototypeOf(o)===Array.prototype,Object.getOwnPropertyNames(o).join(',')].join('|')})()",
+            "|false|true|",
+        ),
+        (
+            "(function(){var arg={a:1};return [new Object(arg)===arg,Object(arg)===arg,new Object(null).length===undefined].join('|')})()",
+            "true|true|true",
+        ),
+        (
+            "(function(){var d=Array.from.call(Date,['A','B']);return [Array.isArray(d),Object.prototype.toString.call(d),Object.getPrototypeOf(d)===Date.prototype,d.length,d[0],d[1]].join('|')})()",
+            "false|[object Date]|true|2|A|B",
+        ),
+        (
+            "(function(){function C(arg){this.args=arguments}var c=Array.from.call(C,{length:1,0:'zero'});return [c instanceof C,c.args.length,c.args[0],c.length,c[0]].join('|')})()",
+            "true|1|1|1|zero",
+        ),
+        (
+            "(function(){var o=null;function C(){o=this;this[0]=0;this[1]=0;this[2]=0;this[3]=0;Object.defineProperty(this,'length',{writable:false,configurable:true,value:4})}C.from=Array.from;var n;try{C.from([0,10,20,30]);n='none'}catch(e){n=e.name}return [n,o[0],o[1],o[2],o[3],o.length].join('|')})()",
+            "TypeError|0|10|20|30|4",
+        ),
+        (
+            "(function(){function D(){this[0]=7}var d=Array.from.call(D,[9]);var e=Array.from.call(D,{length:1,0:9});return [d[0],e[0],JSON.stringify(d)].join('|')})()",
+            "9|9|{\"0\":9,\"length\":1}",
+        ),
+        (
+            "(function(){var a=Array.from.call(Object,[]);return [Array.isArray(a),Object.getPrototypeOf(a)===Object.prototype,Object.getOwnPropertyNames(a).join(','),a.length].join('|')})()",
+            "false|true|length|0",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(crate::eval_fresh(source).expect(source), *expected, "{source}");
+    }
+}

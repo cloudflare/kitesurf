@@ -624,6 +624,12 @@ fn new_target_context(
     property::define_data_property(vm, host, id, fallback_atom, fallback, PropertyFlags::NONE)?;
     Ok(context)
 }
+/// Returns the newTarget stored on a native constructor context, if `this` is a context.
+pub(crate) fn context_new_target(vm: &mut Vm, this: Value) -> Option<Value> {
+    let id = this.as_object()?;
+    let atom = vm.atoms.intern(NEW_TARGET_ATOM);
+    property::own_private(vm, id, atom).map(|(_, value, _)| value)
+}
 fn construct_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -645,11 +651,15 @@ fn construct_native(
             "native function is missing",
         ));
     };
+    let is_object_ctor = core::ptr::fn_addr_eq(
+        native.func,
+        crate::builtins::object::object_ctor as crate::vm::NativeFnPtr,
+    );
     let needs_context = new_target.to_bits() != callee.to_bits()
-        && matches!(
+        && (matches!(
             header.payload,
             TAG_ARRAY_BUFFER | TAG_SHARED_ARRAY_BUFFER | TAG_DATA_VIEW
-        );
+        ) || is_object_ctor);
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
             return Err(JsError::new(

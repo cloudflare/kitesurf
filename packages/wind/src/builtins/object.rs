@@ -561,7 +561,8 @@ fn filter_symbol_keys(keys: Vec<KeyKind>, symbols: bool) -> Vec<KeyKind> {
 fn keys_of(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Vec<KeyKind>> {
     Ok(filter_symbol_keys(own_key_list(vm, host, target)?, symbols))
 }
-fn object_ctor(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+pub(crate) fn object_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    if crate::builtins::number::is_construct_call(vm, this, object_ctor) && crate::vm::context_new_target(vm, this).is_some() { let proto = crate::builtins::number::new_target_prototype(vm, host, this, vm.intrinsics.object_proto); return with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto)))); }
     let source = arg(args, 0); if source.is_object() { return Ok(source); }
     if !source.is_nullish() { let boxed = crate::builtins::number::box_primitive(vm, host, source)?; if !boxed.is_undefined() { return Ok(boxed); } }
     with_roots(vm, |vm| Ok(Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto))))
@@ -992,8 +993,9 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     Desc, KeyKind, add_accessor, add_method, define_data, define_own, get_global,
-    install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys, parse_index_string,
-    property_key_atom, set_function_meta, str_idx, typed_array_prevent_extensions_blocked,
+    install_stdlib_tags, is_callable, key_kind, key_value, object_ctor, own_entry, own_keys,
+    parse_index_string, property_key_atom, set_function_meta, str_idx,
+    typed_array_prevent_extensions_blocked,
 };
 #[cfg(test)]
 #[path = "object_tests.rs"]
