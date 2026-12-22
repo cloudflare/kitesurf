@@ -2396,8 +2396,10 @@ impl Document {
             "select" => matches!(local, "size" | "multiple"),
             "optgroup" => local == "label",
             "input" => {
-                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(node))
+                matches!(local, "type" | "value" | "placeholder")
+                    || (local == "alt" && self.is_button_input(node))
             }
+            "textarea" => local == "placeholder",
             "object" => matches!(local, "data" | "type"),
             "canvas" => matches!(local, "width" | "height"),
             "legend" => local == "align",

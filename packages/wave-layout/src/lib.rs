@@ -13,6 +13,7 @@ pub mod counters;
 mod dirty_nodes;
 pub mod far_text;
 pub mod fc;
+pub mod field_text;
 pub mod fragment;
 pub mod geometry;
 #[cfg(test)]

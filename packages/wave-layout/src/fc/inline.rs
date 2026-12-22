@@ -1335,7 +1335,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     ctx.inline_scratch = Some(s);
     fragment
 }
-fn computed_unicode_bidi(doc: Option<&wave_dom::Document>, node: Option<NodeId>) -> UnicodeBidi {
+pub(crate) fn computed_unicode_bidi(doc: Option<&wave_dom::Document>, node: Option<NodeId>) -> UnicodeBidi {
     let (Some(doc), Some(node)) = (doc, node) else { return UnicodeBidi::Normal };
     doc.with_computed_style(node, |cv| *cv.get_unicode_bidi()).unwrap_or(UnicodeBidi::Normal)
 }
@@ -2100,7 +2100,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
         }
     }
 }
-fn node_language<'a>(doc: Option<&'a wave_dom::Document>, node_id: Option<NodeId>) -> Option<&'a str> {
+pub(crate) fn node_language<'a>(doc: Option<&'a wave_dom::Document>, node_id: Option<NodeId>) -> Option<&'a str> {
     let (Some(doc), Some(mut node)) = (doc, node_id) else { return None };
     let lang = markup5ever::LocalName::from("lang");
     loop {
@@ -6103,7 +6103,8 @@ mod tests {
 }
 pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
-    control_text_size, has_native_look, run_font_box, style_em_box, style_font_box,
-    style_font_metrics, style_metrics, file_button_metrics, text_field_metrics,
+    computed_unicode_bidi, control_text_size, has_native_look, node_language, run_font_box,
+    style_em_box, style_font_box, style_font_metrics, style_metrics, file_button_metrics,
+    text_field_metrics,
 };
 pub use inner::{layout_inline, measure_inline, InlineScratch};

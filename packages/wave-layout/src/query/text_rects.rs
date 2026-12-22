@@ -21,7 +21,7 @@ use super::{
     union_rects,
 };
 use crate::fc::inline::run_font_box;
-use crate::fragment::{FragmentGlyph, LineBox, LineItem};
+use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem};
 use crate::geometry::PhysicalRect;
 use crate::style_extract::{extract_box_style, BoxStyle};
 use crate::{BoxId, LayoutEngine};
@@ -96,19 +96,53 @@ fn text_style(doc: &Document, node: NodeId) -> Option<BoxStyle> {
     doc.with_computed_style(styled, extract_box_style)
 }
 
-struct Run<'a> {
+pub(crate) struct Run<'a> {
     glyphs: &'a [FragmentGlyph],
-    source: Range<usize>,
+    pub(crate) source: Range<usize>,
     font: Option<u32>,
     font_size: f32,
     styled_by: Option<BoxId>,
-    x: f32,
+    pub(crate) x: f32,
     y: f32,
-    width: f32,
+    pub(crate) width: f32,
     is_rtl: bool,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    pub(crate) fn new(tree: &'a FragmentTree, item: &LineItem) -> Option<Self> {
+        let LineItem::TextRun {
+            generated_by,
+            font_id,
+            font_size_px,
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            y,
+            width,
+            is_rtl,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        let first = *glyph_start as usize;
+        let glyphs = tree.glyphs();
+        let glyphs = glyphs.get(first..first.saturating_add(*glyph_len as usize));
+        Some(Self {
+            glyphs: glyphs.unwrap_or_default(),
+            source: *source_start as usize..*source_end as usize,
+            font: (!item.is_newline()).then_some(*font_id),
+            font_size: *font_size_px,
+            styled_by: *generated_by,
+            x: *x,
+            y: *y,
+            width: *width,
+            is_rtl: *is_rtl,
+        })
+    }
+
     /// What a run has in common with the next one of the same rect. A kept newline shares its rect
     /// with nothing, even beside the text it ends.
     fn kind(&self) -> Option<(bool, Option<BoxId>)> {
@@ -124,29 +158,43 @@ impl Run<'_> {
         self.glyphs.get(index)
     }
 
+    /// The cluster that starts at the glyph `index`, in reading order, and its length. This moves
+    /// `index` to the cluster after it.
+    fn take_cluster(&self, index: &mut usize) -> Option<(Range<usize>, f32)> {
+        let first = self.glyph(*index)?.cluster;
+        let mut length = 0.0;
+        while let Some(glyph) = self.glyph(*index).filter(|glyph| glyph.cluster == first) {
+            length += glyph.advance;
+            *index += 1;
+        }
+        let next = self.glyph(*index).map(|glyph| glyph.cluster as usize);
+        Some((first as usize..next.unwrap_or(self.source.end), length))
+    }
+
     /// The length of the clusters before `offset`, in reading order. Letters that share a glyph
     /// share its length evenly, and `round_up` says which end of a letter an offset in it means.
     fn length_before(&self, text: &str, offset: usize, round_up: bool) -> f32 {
-        let (mut length, mut index) = (0.0, 0);
-        while let Some(first) = self.glyph(index) {
-            let mut width = 0.0;
-            while let Some(glyph) = self.glyph(index).filter(|g| g.cluster == first.cluster) {
-                width += glyph.advance;
-                index += 1;
-            }
-            let next = self.glyph(index).map(|glyph| glyph.cluster as usize);
-            let cluster = first.cluster as usize..next.unwrap_or(self.source.end);
+        let (mut before, mut index) = (0.0, 0);
+        while let Some((cluster, length)) = self.take_cluster(&mut index) {
             if offset < cluster.end {
-                return length + width * share_before(text, cluster, offset, round_up);
+                return before + length * share_before(text, cluster, offset, round_up);
             }
-            length += width;
+            before += length;
         }
-        length
+        before
+    }
+
+    fn from_left(&self, length: f32) -> f32 {
+        if self.is_rtl {
+            self.width - length
+        } else {
+            length
+        }
     }
 
     /// The distance of `offset` from the left or top of the run. Offsets outside the run stop at
     /// its ends, which no glyph has to be measured for.
-    fn position(&self, text: &str, offset: usize, round_up: bool) -> f32 {
+    pub(crate) fn position(&self, text: &str, offset: usize, round_up: bool) -> f32 {
         let length = if offset <= self.source.start {
             0.0
         } else if offset >= self.source.end {
@@ -154,11 +202,43 @@ impl Run<'_> {
         } else {
             self.length_before(text, offset, round_up)
         };
-        if self.is_rtl {
-            self.width - length
+        self.from_left(length)
+    }
+
+    /// Where the letters in `range` start, from the left or top of the run, and how long they are.
+    /// An empty range has no length, even between letters that share a glyph.
+    pub(crate) fn extent(&self, text: &str, range: &Range<usize>) -> (f32, f32) {
+        let from = self.position(text, range.start, false);
+        let to = if range.is_empty() {
+            from
         } else {
-            length
+            self.position(text, range.end, true)
+        };
+        (from.min(to), (to - from).abs())
+    }
+
+    /// Every offset in the run that a caret can have, with what `position` gives for it. Asking
+    /// for them one by one would walk the glyphs of a long line once for each letter.
+    pub(crate) fn carets(&self, text: &str) -> Vec<(usize, f32)> {
+        if self.font.is_none() {
+            return vec![(self.source.start, 0.0)];
         }
+        let letters = grapheme_boundaries(text.get(self.source.clone()).unwrap_or_default());
+        let (mut before, mut index) = (0.0, 0);
+        let mut cluster = self.take_cluster(&mut index);
+        let mut carets = Vec::with_capacity(letters.len());
+        for letter in letters {
+            let offset = self.source.start + letter as usize;
+            while let Some((_, length)) = cluster.take_if(|(range, _)| offset >= range.end) {
+                before += length;
+                cluster = self.take_cluster(&mut index);
+            }
+            let share = cluster.as_ref().map_or(0.0, |(range, length)| {
+                length * share_before(text, range.clone(), offset, false)
+            });
+            carets.push((offset, self.from_left(before + share)));
+        }
+        carets
     }
 }
 
@@ -194,51 +274,16 @@ struct TextReader<'a> {
 
 impl TextReader<'_> {
     fn run(&self, item: &LineItem) -> Option<Run<'_>> {
-        let LineItem::TextRun {
-            node_id,
-            generated_by,
-            font_id,
-            font_size_px,
-            glyph_start,
-            glyph_len,
-            source_start,
-            source_end,
-            x,
-            y,
-            width,
-            is_rtl,
-            ..
-        } = item
-        else {
-            return None;
-        };
-        if *node_id != Some(self.node) {
-            return None;
+        match item {
+            LineItem::TextRun { node_id, .. } if *node_id == Some(self.node) => {
+                Run::new(&self.engine.fragments, item)
+            }
+            _ => None,
         }
-        let first = *glyph_start as usize;
-        let glyphs = self.engine.fragments.glyphs();
-        let glyphs = glyphs.get(first..first.saturating_add(*glyph_len as usize));
-        Some(Run {
-            glyphs: glyphs.unwrap_or_default(),
-            source: *source_start as usize..*source_end as usize,
-            font: (!item.is_newline()).then_some(*font_id),
-            font_size: *font_size_px,
-            styled_by: *generated_by,
-            x: *x,
-            y: *y,
-            width: *width,
-            is_rtl: *is_rtl,
-        })
     }
 
     fn run_rect(&self, line: &LineBox, run: &Run<'_>, range: &Range<usize>) -> PhysicalRect {
-        let from = run.position(self.text, range.start, false);
-        let to = if range.is_empty() {
-            from
-        } else {
-            run.position(self.text, range.end, true)
-        };
-        let (start, length) = (from.min(to), (to - from).abs());
+        let (start, length) = run.extent(self.text, range);
         // `::first-line` styles also text whose element has a font of its own, which then wins.
         // The size tells, because the box of the pseudo-element is all that the run names.
         let pseudo = run.styled_by.and_then(|id| self.engine.boxes.style(id));

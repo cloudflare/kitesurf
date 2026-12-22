@@ -15,7 +15,7 @@ use crate::FragmentId;
 mod text_rects;
 
 pub use crate::query_ext::*;
-pub(crate) use text_rects::RunText;
+pub(crate) use text_rects::{Run, RunText};
 
 #[derive(Clone, Debug, Default)]
 pub struct ScrollState {

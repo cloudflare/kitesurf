@@ -9,6 +9,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fc::anchor;
 use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
+use crate::field_text::layout_field_text;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
@@ -309,30 +310,6 @@ fn is_percent_length(value: LengthPctAuto) -> bool {
         || matches!(value, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
 }
 
-fn text_input_value(doc: &wave_dom::Document, id: wave_dom::NodeId) -> Option<&str> {
-    if &*doc.element(id)?.local_name != "input" {
-        return None;
-    }
-    let kind = doc
-        .attr(id, &markup5ever::local_name!("type"))
-        .unwrap_or("");
-    if !["", "text", "search", "tel", "url", "email"]
-        .iter()
-        .any(|ty| kind.eq_ignore_ascii_case(ty))
-    {
-        return None;
-    }
-    if let Some(wave_dom::element::FormControlState::TextInput {
-        value,
-        value_dirty: true,
-        ..
-    }) = doc.form_control_state(id)
-    {
-        return Some(value);
-    }
-    doc.attr(id, &markup5ever::local_name!("value"))
-}
-
 /// Lay out a replaced element as a leaf fragment at the resolved border-box size.
 pub fn layout_replaced(
     ctx: &mut LayoutCtx<'_>,
@@ -364,23 +341,25 @@ pub fn layout_replaced(
     let m = style
         .margin
         .map(|v| v.resolve(space.pct_inline).unwrap_or(0.0));
+    let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
+    let width = (size.width - extra_w).max(0.0);
+    let height = (size.height - extra_h).max(0.0);
+    let control = node.node_id.filter(|_| meta.is_form_control);
+    let text = control.and_then(|id| layout_field_text(ctx, id, style, width));
     let mut scroll = size;
-    if meta.is_form_control {
-        if let Some(value) = ctx
-            .doc
-            .zip(node.node_id)
-            .and_then(|(doc, id)| text_input_value(doc, id))
-            .filter(|text| !text.is_empty())
-        {
-            let advance = super::inline::control_text_size(ctx.text, style, value).width;
-            let (extra, _) = padding_border_extents(style, space.pct_inline);
-            scroll.width = size.width.max(advance + extra);
-        }
+    if let Some(text) = &text {
+        scroll.width += (text.size().width - width).max(0.0);
     }
-    ctx.fragments.alloc_fragment(
+    if let Some(text) = text.as_ref().filter(|text| text.is_multiline()) {
+        // The scroll size of a box ends above its bottom border. A page that makes a textarea as
+        // high as its text reads it, and would add the border to the height each time.
+        let below = resolved_border(style).bottom;
+        scroll.height += (text.size().height - height - below).max(0.0);
+    }
+    let fragment = ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, node.node_id, border_rect)
             .scroll_overflow(scroll)
-            .clips_overflow(scroll.width > size.width)
+            .clips_overflow(scroll != size)
             .padding(resolved_padding(style, space.pct_inline))
             .border(resolved_border(style))
             .margin(edges(m[0], m[1], m[2], m[3]))
@@ -389,7 +368,11 @@ pub fn layout_replaced(
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None),
-    )
+    );
+    if let Some(text) = text {
+        ctx.fragments.set_field_text(fragment, text);
+    }
+    fragment
 }
 
 fn used_replaced_size(

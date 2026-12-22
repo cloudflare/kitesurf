@@ -245,6 +245,9 @@ pub struct WaveDoc {
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
     seen_scroll: ScrollState,
+    /// The text field that the user just edited. Its caret has no place until the next layout, so
+    /// that one scrolls to it.
+    pub edited_field: Option<NodeId>,
     pub background_attachment_changed: bool,
     restyled: Restyled,
     pub net_provider: Option<Arc<KitesurfNetProvider>>,
@@ -401,6 +404,7 @@ impl WaveDoc {
             moved_ink: DamageArea::Nothing,
             filter_reaches: FxHashMap::default(),
             seen_scroll: ScrollState::default(),
+            edited_field: None,
             background_attachment_changed: false,
             restyled: Restyled::default(),
             net_provider: None,
@@ -1035,6 +1039,11 @@ impl WaveDoc {
             .layout_document_incremental(&mut self.dom, &mut self.text);
         self.note_generated_text();
         self.replaced_layout_dirty = false;
+        let focused = self.dom.get_focussed_node_id();
+        let edited = self.edited_field.take();
+        if let Some(node) = edited.filter(|_| edited == focused) {
+            self.layout.reveal_caret(&self.dom, node);
+        }
         self.seen_scroll = self.layout.scroll().clone();
     }
 

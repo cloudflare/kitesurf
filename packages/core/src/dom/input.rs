@@ -7,8 +7,10 @@
 use html5ever::local_name;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::FormControlState;
+use wave_dom::{Damage, NodeId};
 
 use crate::paint::damage::DamageArea;
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
 /// Converts a JS UTF-16 code unit offset into a UTF-8 byte offset, clamped to `value`.
@@ -24,6 +26,15 @@ fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
         }
     }
     value.len()
+}
+
+/// Scroll the field that lost the focus back to its start. A page without a style for the focus
+/// has no other damage that would paint the field again.
+fn leave_field(doc: &mut WaveDoc, field: Option<NodeId>) {
+    let is_moved = field.is_some_and(|field| doc.layout.rewind_field(field));
+    if is_moved {
+        doc.mark_damage(Damage::PAINT);
+    }
 }
 
 #[wasm_bindgen]
@@ -110,6 +121,18 @@ impl DomHandle {
         changed
     }
 
+    /// Keep the caret of a text field in view after the user edited it. The scroll waits for the
+    /// next layout, because automation can type many letters between two frames.
+    #[wasm_bindgen(js_name = "revealCaret")]
+    pub fn reveal_caret(&self, node_id: u32) {
+        let Some(node) = self.resolve_node_id(node_id) else {
+            return;
+        };
+        if let Ok(mut doc) = self.doc.try_borrow_mut() {
+            doc.edited_field = Some(node);
+        }
+    }
+
     #[wasm_bindgen(js_name = "setFocus")]
     pub fn set_focus(&self, node_id: u32) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {
@@ -122,7 +145,11 @@ impl DomHandle {
         if doc.links(node_id).is_none() {
             return false;
         }
+        let before = doc.get_focussed_node_id();
         let changed = doc.set_focus_to(node_id);
+        if changed {
+            leave_field(&mut doc, before);
+        }
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -148,8 +175,10 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return,
         };
-        let had_focus = doc.get_focussed_node_id().is_some();
+        let before = doc.get_focussed_node_id();
+        let had_focus = before.is_some();
         doc.clear_focus();
+        leave_field(&mut doc, before);
         drop(doc);
         if had_focus {
             self.layout_dirty.set(true);
