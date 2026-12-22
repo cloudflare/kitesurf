@@ -40,7 +40,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mut early = u64::MAX;
         if !vars.is_empty() && !func.lazy.has(LazyBits::DYNAMIC) {
-            let names: Vec<Atom> = vars.iter().map(|&(atom, ..)| atom).collect();
+            let names: SmallVec<[Atom; 8]> = vars.iter().map(|&(atom, ..)| atom).collect();
             early = early_reads(self.arena, self.arena.stmt_items(func.body), &names);
         }
         let needed = |index: usize| index >= TRACKED || early & (1 << index) != 0;
