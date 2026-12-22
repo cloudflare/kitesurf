@@ -260,7 +260,7 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     if crate::vm::property::store_in_shape(vm, id, atom, entry.flags, entry.value) { return Ok(()); }
     convert_dict(vm, id)?;
     let is_array = vm.heap.header(id).kind == ObjectKind::Array;
-    let len_atom = is_array.then(|| crate::atom::Atom::LENGTH);
+    let len_atom = is_array.then_some(crate::atom::Atom::LENGTH);
     let len = if is_array { super::array_len(vm, id) } else { 0 };
     let raw = vm.heap.header(id).aux;
     {

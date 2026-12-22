@@ -143,7 +143,9 @@ fn write_sorted_values(
 ) -> R<()> {
     let undefined_end = values.len() as u64 + undefined_count;
     if let Some(id) = target.as_object().filter(|&id| {
-        dense_mutable(vm, id) && !super::generic::elements_have_holes(vm, id) && u64::from(array_len(vm, id)) == len
+        dense_mutable(vm, id)
+            && !super::generic::elements_have_holes(vm, id)
+            && u64::from(array_len(vm, id)) == len
     }) && let Ok(len32) = u32::try_from(len)
         && undefined_end == len
     {

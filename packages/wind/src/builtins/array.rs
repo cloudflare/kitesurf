@@ -746,7 +746,10 @@ fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
         && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
         && dense_mutable(vm, id)
         && let Some(elements) = vm.heap.elements_of(id)
-        && !matches!(vm.heap.elements.get(elements), Some(ElementsKind::Sparse(_)))
+        && !matches!(
+            vm.heap.elements.get(elements),
+            Some(ElementsKind::Sparse(_))
+        )
     {
         vm.charge_work(len)?;
         return Ok(Some(id));
