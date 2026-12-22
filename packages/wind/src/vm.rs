@@ -55,6 +55,8 @@ mod instance_of;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
+mod loop_tests;
+#[cfg(test)]
 mod stack_limit_tests;
 // The gc_zeal build collects before every allocation, so a loop never finds a collection due
 // there and never asks the embedder.

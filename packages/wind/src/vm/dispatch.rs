@@ -13,11 +13,11 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
 use super::dispatch_cold::{
-    BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
-    compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
-    fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
-    fast_read_upval, fast_set_elem, fast_sub, fast_write_upval, mod_op, own_inline_get,
-    strict_eq_fast,
+    BACK_EDGES_PER_CHECK, BackEdges, BackwardOutcome, CompareVerdict, Pin, backward_slow,
+    binary_const_slow, compare_fast, compare_op, compare_verdict, ext_ordered_opcode,
+    ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem,
+    fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub, fast_write_upval, mod_op,
+    own_inline_get, strict_eq_fast,
 };
 use super::call::fast_return;
 use super::compare_jumps::{compare_slow, compare_values, is_prim};
@@ -86,20 +86,18 @@ macro_rules! backward_jump {
     ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
      $back_edges:expr, $threshold:expr) => {{
         let target = $target;
-        if $vm.fuel != u64::MAX
-            || ($back_edges & 3 == 0 && $vm.heap.live_bytes() >= $vm.heap.gc_threshold())
-            || $back_edges.wrapping_add(1) >= $threshold
-        {
-            match backward_slow(
-                $vm,
-                $host,
-                $ipc,
-                target,
-                &mut $pc,
-                &mut $back_edges,
-                $threshold,
-            ) {
+        $back_edges.count = $back_edges.count.wrapping_add(1);
+        // Pages always run with a step budget, so this must not leave the loop to count it. The
+        // rest, which includes adding up the size of the heap, can wait for a few rounds.
+        if $back_edges.count != $back_edges.next_check && $vm.fuel > 1 {
+            $vm.fuel -= u64::from($vm.fuel != u64::MAX);
+            $pc = target;
+        } else {
+            let count = $back_edges.count;
+            $back_edges.next_check = count.wrapping_add(BACK_EDGES_PER_CHECK).min($threshold);
+            match backward_slow($vm, $host, $ipc, target, count, $threshold) {
                 BackwardOutcome::Continue => {
+                    $pc = target;
                     $pin.reload_cells($vm);
                 }
                 BackwardOutcome::Caught => {
@@ -109,9 +107,6 @@ macro_rules! backward_jump {
                 BackwardOutcome::Yield => return RunStep::TierUpYield,
                 BackwardOutcome::Return => return RunStep::Return(Value::UNDEFINED),
             }
-        } else {
-            $back_edges = $back_edges.wrapping_add(1);
-            $pc = target;
         }
     }};
 }
@@ -196,7 +191,7 @@ impl Vm {
         let mut reg_base = top.reg_base as usize;
         let mut pc = top.pc;
         let tier_threshold = self.tier_up.threshold;
-        let mut back_edges: u32 = 0;
+        let mut back_edges = BackEdges::START;
         let Some(mut pin) = Pin::new(self) else {
             exception::fetch_error(self, chunk_id, pc);
             return RunStep::Return(Value::UNDEFINED);
