@@ -110,6 +110,18 @@ export declare function ks_percent_encode_after_encoding(
 ): string;
 export declare function ks_encode_html(encoding: string, input: string): Uint8Array;
 
+export declare class ZlibTextEncoder {
+  push(chunk: Uint8Array): void;
+  finish(): Uint8Array;
+  free(): void;
+}
+
+export declare class ZlibTextDecoder {
+  constructor(input: Uint8Array, maxBytes: number);
+  readChunk(maxChunkBytes: number): Uint8Array;
+  free(): void;
+}
+
 export declare class RuleStyleDeclarationStore {
   constructor(
     context: "style" | "keyframe" | "font-face" | "page",
