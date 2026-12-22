@@ -465,6 +465,44 @@ fn assert_bails(source: &str) {
 }
 
 #[test]
+fn unary_operand_cannot_precede_exponentiation() {
+    for source in [
+        "var a = 1, b = 2; -a ** b",
+        "var a = 1, b = 2; typeof a ** b",
+        "var a = 1, b = 2; !a ** b",
+        "var a = 1, b = 2; 2 * -a ** b",
+        "var a = 1, b = 2; -a ** b ** 2",
+        "var a = 1, b = 2; void a ** b",
+        "var a = 1, b = 2; ~a ** b",
+        "var a = 1, b = 2; +a ** b",
+        "var a = 1, b = 2; if (!a ** b) 1;",
+    ] {
+        assert_bails(source);
+        let error = run_ast(source).unwrap_err();
+        assert!(error.starts_with("SyntaxError:"), "{source}: {error}");
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, crate::ErrorKind::SyntaxError, "{source}");
+    }
+    for (source, expected) in [
+        ("var a = 2, b = 3; (-a) ** b", "-8"),
+        ("var a = 2, b = 3; -(a ** b)", "-8"),
+        ("var a = 2, b = 3; a ** -b", "0.125"),
+        ("2 ** 3 ** 2", "512"),
+        ("var a = 2, b = 3; a++ ** b", "8"),
+        ("var a = 2, b = 3; --a ** b", "1"),
+        ("var a = 2, b = 3; 2 * (-a) ** b", "-16"),
+        ("var a = 2, b = 3; a ** -b * 4", "0.5"),
+    ] {
+        assert_parity(source);
+        assert_eq!(
+            crate::eval_fresh(source).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
     for source in [
         "with ({ a: 1 }) { a; }",

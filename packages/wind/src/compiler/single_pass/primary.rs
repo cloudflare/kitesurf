@@ -19,23 +19,25 @@ use super::ops::{CV, cv_str, fold_unary};
 use super::{R, SinglePass};
 
 impl SinglePass<'_> {
-    pub(super) fn parse_unary(&mut self) -> R<Ev> {
+    /// Returns the value and whether it is an unparenthesized unary expression, which cannot
+    /// be the left operand of `**`.
+    pub(super) fn parse_unary(&mut self) -> R<(Ev, bool)> {
         self.enter_depth()?;
         let result = self.parse_unary_inner();
         self.leave_depth();
         result
     }
 
-    fn parse_unary_inner(&mut self) -> R<Ev> {
+    fn parse_unary_inner(&mut self) -> R<(Ev, bool)> {
         match self.cur.kind {
             Tk::Punct(p @ (P::Not | P::Minus | P::Plus | P::Tilde)) => {
                 let span = self.cur_span();
                 self.bump()?;
-                let arg = self.parse_unary()?;
+                let (arg, _) = self.parse_unary()?;
                 if let Ev::Const(cv) = &arg
                     && let Some(folded) = fold_unary(p, cv)
                 {
-                    return Ok(Ev::Const(folded));
+                    return Ok((Ev::Const(folded), true));
                 }
                 let reg = self.value_reg(arg, span)?;
                 let res = match self.scratch_dst() {
@@ -48,12 +50,12 @@ impl SinglePass<'_> {
                     P::Plus => self.emit_ext(ExtOp::Pos, u16::from(res), u32::from(reg), span),
                     _ => self.emit_ext(ExtOp::BitNot, u16::from(res), u32::from(reg), span),
                 }
-                Ok(Ev::Temp(res))
+                Ok((Ev::Temp(res), true))
             }
             Tk::Keyword(Kw::Typeof) => {
                 let span = self.cur_span();
                 self.bump()?;
-                let arg = self.parse_unary()?;
+                let (arg, _) = self.parse_unary()?;
                 if let Ev::Const(cv) = &arg {
                     let text = match cv {
                         CV::Num(_) => "number",
@@ -62,7 +64,7 @@ impl SinglePass<'_> {
                         CV::Undef => "undefined",
                         CV::Str(_) => "string",
                     };
-                    return Ok(Ev::Const(cv_str(text)));
+                    return Ok((Ev::Const(cv_str(text)), true));
                 }
                 if let Ev::Global(atom) = arg {
                     let idx = self.chunk_atom_idx(atom)?;
@@ -71,7 +73,7 @@ impl SinglePass<'_> {
                         None => self.alloc_temp()?,
                     };
                     self.emit_ext(ExtOp::TypeOfGlobal, u16::from(res), u32::from(idx), span);
-                    return Ok(Ev::Temp(res));
+                    return Ok((Ev::Temp(res), true));
                 }
                 let reg = self.value_reg(arg, span)?;
                 let res = match self.scratch_dst() {
@@ -79,20 +81,23 @@ impl SinglePass<'_> {
                     None => self.alloc_temp()?,
                 };
                 self.emit_ext(ExtOp::TypeOf, u16::from(res), u32::from(reg), span);
-                Ok(Ev::Temp(res))
+                Ok((Ev::Temp(res), true))
             }
             Tk::Keyword(Kw::Void) => {
                 let span = self.cur_span();
                 self.bump()?;
-                let arg = self.parse_unary()?;
+                let (arg, _) = self.parse_unary()?;
                 self.finish(arg, None, span)?;
-                Ok(Ev::Const(CV::Undef))
+                Ok((Ev::Const(CV::Undef), true))
             }
             Tk::Punct(p @ (P::PlusPlus | P::MinusMinus)) => {
                 let span = self.cur_span();
                 self.bump()?;
                 let target = self.parse_lhs_chain()?;
-                self.emit_update(target, p == P::PlusPlus, true, span)
+                Ok((
+                    self.emit_update(target, p == P::PlusPlus, true, span)?,
+                    false,
+                ))
             }
             Tk::Keyword(Kw::Delete) => Err(()),
             _ => {
@@ -103,9 +108,9 @@ impl SinglePass<'_> {
                     let span = self.cur_span();
                     let inc = matches!(self.cur.kind, Tk::Punct(P::PlusPlus));
                     self.bump()?;
-                    return self.emit_update(ev, inc, false, span);
+                    return Ok((self.emit_update(ev, inc, false, span)?, false));
                 }
-                Ok(ev)
+                Ok((ev, false))
             }
         }
     }

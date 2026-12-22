@@ -94,7 +94,7 @@ impl SinglePass<'_> {
         if self.at_p(P::Not) {
             let span = self.cur_span();
             self.bump()?;
-            let operand = self.parse_unary()?;
+            let (operand, _) = self.parse_unary()?;
             if matches!(self.cur.kind, Tk::Punct(P::RParen | P::Semicolon)) {
                 let reg = self.value_reg(operand, span)?;
                 self.emit_jmp_if_true_label(reg, label, span);
@@ -113,7 +113,7 @@ impl SinglePass<'_> {
                 self.emit_abx(Opcode::Not, res, u16::from(reg), span);
                 Ev::Temp(res)
             };
-            let ev = self.parse_binary(neg, 0, None, None)?;
+            let ev = self.parse_binary(neg, true, 0, None, None)?;
             if self.at_p(P::Question) {
                 return Err(());
             }
@@ -256,7 +256,7 @@ impl SinglePass<'_> {
             }
         }
         let target = self.ident_atom();
-        let left = self.parse_unary()?;
+        let (left, left_is_unary) = self.parse_unary()?;
         if let Tk::Punct(p) = self.cur.kind
             && is_assign_token(p)
         {
@@ -267,7 +267,7 @@ impl SinglePass<'_> {
             }
             return self.emit_assign(left, p, span);
         }
-        let mut ev = self.parse_binary(left, 0, fuse, store)?;
+        let mut ev = self.parse_binary(left, left_is_unary, 0, fuse, store)?;
         if self.cond_jumped {
             return Ok(ev);
         }
@@ -327,6 +327,7 @@ impl SinglePass<'_> {
     fn parse_binary(
         &mut self,
         mut left: Ev,
+        mut left_is_unary: bool,
         min_prec: u8,
         fuse: Option<usize>,
         store: Option<u8>,
@@ -338,6 +339,9 @@ impl SinglePass<'_> {
             if prec < min_prec {
                 break;
             }
+            if op == Op::Exp && left_is_unary {
+                return Err(());
+            }
             let span = self.cur_span();
             self.bump()?;
             if matches!(op, Op::And | Op::Or | Op::Nullish) {
@@ -347,7 +351,7 @@ impl SinglePass<'_> {
                     let end = self.new_label();
                     self.store_local(left, reg, span)?;
                     self.emit_logical_jump(op, reg, end, span);
-                    let rhs = self.parse_unary()?;
+                    let (rhs, _) = self.parse_unary()?;
                     self.load_to(rhs, reg, span)?;
                     self.bind_label(end);
                     return Ok(Ev::LocalValue(reg));
@@ -362,12 +366,12 @@ impl SinglePass<'_> {
                 let saved_dst = self.pending_dst;
                 self.pending_dst = Some(res);
                 let rhs = (|| -> R<Ev> {
-                    let rhs = self.parse_unary()?;
+                    let (rhs, rhs_is_unary) = self.parse_unary()?;
                     if let Tk::Punct(next_p) = self.cur.kind
                         && let Some((next_prec, _)) = op_from_token(next_p)
                         && next_prec > prec
                     {
-                        self.parse_binary(rhs, prec + 1, None, None)
+                        self.parse_binary(rhs, rhs_is_unary, prec + 1, None, None)
                     } else {
                         Ok(rhs)
                     }
@@ -377,6 +381,7 @@ impl SinglePass<'_> {
                 self.finish(rhs, Some(res), span)?;
                 self.bind_label(end);
                 left = Ev::Temp(res);
+                left_is_unary = false;
                 continue;
             }
             let pinned = self.pin_left(left, span)?;
@@ -384,12 +389,12 @@ impl SinglePass<'_> {
             self.pending_dst = None;
             let right_prec = if op == Op::Exp { prec } else { prec + 1 };
             let rhs = (|| -> R<Ev> {
-                let rhs = self.parse_unary()?;
+                let (rhs, rhs_is_unary) = self.parse_unary()?;
                 if let Tk::Punct(next_p) = self.cur.kind
                     && let Some((next_prec, _)) = op_from_token(next_p)
                     && next_prec >= right_prec
                 {
-                    self.parse_binary(rhs, right_prec, None, None)
+                    self.parse_binary(rhs, rhs_is_unary, right_prec, None, None)
                 } else {
                     Ok(rhs)
                 }
@@ -438,6 +443,7 @@ impl SinglePass<'_> {
                 None
             };
             left = self.combine(pinned, op, rhs, span, op_dst)?;
+            left_is_unary = false;
         }
         Ok(left)
     }
