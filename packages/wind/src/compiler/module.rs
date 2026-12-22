@@ -868,6 +868,67 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    fn emit_string_array(
+        &mut self,
+        dst: u8,
+        items: &[(StrId, StrId)],
+        raw: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let count = items.len();
+        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
+        if used + count + 32 <= usize::from(crate::compiler::emit::MAX_LOCAL_REG) {
+            let mark = self.temp_mark();
+            let base = self.alloc_temps(count as u16, span)?;
+            for (i, &(cooked, raw_id)) in items.iter().enumerate() {
+                let units = self.strings.units(if raw { raw_id } else { cooked });
+                self.emit_string_units(base + i as u8, units, span)?;
+            }
+            let payload = u32::from(base) | ((count as u32) << 8);
+            self.emit_ext(ExtOp::NewArray, u16::from(dst), payload, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let start = self.ctx().locals_next + self.ctx().temp_live;
+        self.emit_ext(ExtOp::NewArray, u16::from(dst), u32::from(start), span);
+        let index = self.alloc_temp(span)?;
+        self.emit_number(index, 0.0, span)?;
+        for &(cooked, raw_id) in items.iter() {
+            let elem_mark = self.temp_mark();
+            let value = self.alloc_temp(span)?;
+            let units = self.strings.units(if raw { raw_id } else { cooked });
+            self.emit_string_units(value, units, span)?;
+            self.emit_abc(Opcode::SetElem, dst, index, value, span);
+            self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
+            self.free_temps(elem_mark);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_template_object(
+        &mut self,
+        template_reg: u8,
+        quasi_ids: &[(StrId, StrId)],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        self.emit_string_array(template_reg, quasi_ids, false, span)?;
+        let raw_reg = self.alloc_temp(span)?;
+        self.emit_string_array(raw_reg, quasi_ids, true, span)?;
+        let key_reg = self.alloc_temp(span)?;
+        let raw_atom = self.atoms.intern("raw");
+        self.emit_atom_key_const(raw_atom, key_reg, span)?;
+        let raw_prop_payload = template_reg as u32
+            | ((key_reg as u32) << 8)
+            | ((raw_reg as u32) << 16)
+            | (COMPUTED_FROZEN_DATA << 24);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, raw_prop_payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     fn emit_tagged_inner(
         &mut self,
         base: u8,
@@ -880,32 +941,7 @@ impl<'a> Compiler<'a> {
         let argc = 1 + exprs.len();
         self.emit_callee(tag, base, span)?;
         let template_reg = base + 2;
-        let mark = self.temp_mark();
-        let quasi_count = quasi_ids.len();
-        let quasi_base = self.alloc_temps(quasi_count as u16, span)?;
-        for (i, &(cooked, _)) in quasi_ids.iter().enumerate() {
-            let units = self.strings.units(cooked);
-            self.emit_string_units(quasi_base + i as u8, units, span)?;
-        }
-        let template_payload = quasi_base as u32 | ((quasi_count as u32) << 8);
-        self.emit_ext(ExtOp::NewArray, template_reg as u16, template_payload, span);
-        let raw_base = self.alloc_temps(quasi_count as u16, span)?;
-        for (i, &(_, raw)) in quasi_ids.iter().enumerate() {
-            let units = self.strings.units(raw);
-            self.emit_string_units(raw_base + i as u8, units, span)?;
-        }
-        let raw_reg = self.alloc_temp(span)?;
-        let raw_payload = raw_base as u32 | ((quasi_count as u32) << 8);
-        self.emit_ext(ExtOp::NewArray, raw_reg as u16, raw_payload, span);
-        let key_reg = self.alloc_temp(span)?;
-        let raw_atom = self.atoms.intern("raw");
-        self.emit_atom_key_const(raw_atom, key_reg, span)?;
-        let raw_prop_payload = template_reg as u32
-            | ((key_reg as u32) << 8)
-            | ((raw_reg as u32) << 16)
-            | (COMPUTED_FROZEN_DATA << 24);
-        self.emit_ext(ExtOp::DefineComputedProp, 0, raw_prop_payload, span);
-        self.free_temps(mark);
+        self.emit_template_object(template_reg, quasi_ids, span)?;
         for (i, expr) in exprs.iter().enumerate() {
             self.compile_expr_to(*expr, base + 3 + i as u8)?;
         }

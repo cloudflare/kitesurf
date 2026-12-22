@@ -392,6 +392,63 @@ fn small_array_literal_uses_window_new_array() {
     assert_eq!(set_elem, 0);
 }
 
+#[test]
+fn row40_long_template_literal() {
+    let locals: String = (0..100)
+        .map(|index| format!("let v{index}={index};"))
+        .collect();
+    let parts: String = (0..96)
+        .map(|index| format!("${{v{index}}}"))
+        .collect::<Vec<_>>()
+        .join("-");
+    let source = format!("(function(){{{locals} return `{parts}`.length; }})()");
+    assert_eq!(eval(&source), "277");
+}
+
+#[test]
+fn row41_large_tagged_template() {
+    let locals: String = (0..100)
+        .map(|index| format!("let v{index}={index};"))
+        .collect();
+    let parts: String = (0..100)
+        .map(|index| format!("q{index}${{v{index}}}"))
+        .collect();
+    let source = format!(
+        "(function(){{{locals} function tag(s,...v){{return s.length+':'+v.length+':'+s.raw.length+':'+v[99];}} return tag`{parts}`; }})()"
+    );
+    assert_eq!(eval(&source), "101:100:101:99");
+}
+
+#[test]
+fn row42_small_template_literal() {
+    let source = r#"var x=2; `a${x}b`.length"#;
+    assert_eq!(eval(source), "3");
+}
+
+#[test]
+fn small_template_literal_uses_template_concat() {
+    let source = r#"var x=2; `a${x}b`;"#;
+    let (chunks, _atoms, id) = compile_source(source).expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("resident");
+    let mut template_concat = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            if decode_a(word) == ExtOp::TemplateConcat as u8 {
+                template_concat += 1;
+            }
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
+    assert_eq!(template_concat, 1);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;
