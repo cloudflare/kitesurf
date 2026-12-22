@@ -53,7 +53,7 @@ const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(size_of::<FragmentId>() == 4);
 const _: () = assert!(size_of::<Option<FragmentId>>() == 4);
-const _: () = assert!(size_of::<LayoutCacheEntry>() <= 56);
+const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
 
 /// Identifier of a layout box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -97,22 +97,15 @@ impl FragmentId {
     }
 }
 
-/// Cached layout result for a box under one constraint hash.
+/// Cached layout result for a box under one constraint hash. Every box has room for one, so it only
+/// repeats the size of the fragment, which a container can still change after the layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutCacheEntry {
     pub constraint_hash: u64,
     pub width: f32,
     pub height: f32,
-    pub content_width: f32,
-    pub content_height: f32,
-    pub first_baseline: f32,
-    pub last_baseline: f32,
-    pub min_content: f32,
-    pub max_content: f32,
     pub flags: u32,
-    pub pass: u32, // The layout pass that has `prev_frag_id` in its fragment tree.
     pub prev_frag_id: Option<FragmentId>,
-    pub rare_idx: Option<NonZeroU32>,
 }
 
 /// Top-level layout engine owning the box tree, fragment tree, cache, and scroll state.
@@ -386,8 +379,8 @@ impl LayoutEngine {
         let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc, Some(fonts)) else {
             return false;
         };
-        // No key finds the old layouts of a restyled box any more, and until the pass ends they
-        // could make the cache evict boxes that did not change.
+        // The hash of a style leaves some values out, so the key of an old layout can still fit a
+        // box that has a new style.
         for id in restyled {
             self.cache.prepared.forget_around(&self.boxes, id);
             self.cache.invalidate_box(id);
@@ -1097,7 +1090,7 @@ mod tests {
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<FragmentId>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
-        assert!(size_of::<LayoutCacheEntry>() <= 56);
+        assert_eq!(size_of::<LayoutCacheEntry>(), 24);
     }
 
     #[test]
@@ -1116,7 +1109,7 @@ mod tests {
     fn layout_cache_entry_defaults_are_zeroed() {
         let entry = LayoutCacheEntry::default();
         assert_eq!(entry.constraint_hash, 0);
-        assert_eq!(entry.rare_idx, None);
+        assert_eq!(entry.prev_frag_id, None);
         assert_eq!(entry.flags, 0);
     }
 

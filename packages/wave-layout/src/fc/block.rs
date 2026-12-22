@@ -10,8 +10,8 @@ use crate::context::{
     OofStaticPosition,
 };
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
-use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentInit, FragmentMark, FragmentPayload};
+use crate::fc::{LayoutCtx, LayoutMark};
+use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
@@ -1139,20 +1139,19 @@ mod inner {
 
         fn layout_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) {
             let plan = self.plan_in_flow(child, style, kind);
-            let oof_mark = self.ctx.oof_candidates.len();
-            let fragment_mark = self.ctx.fragments.mark();
+            let mark = self.ctx.mark();
             if plan.mirrored {
                 self.exclusions.toggle_mirror(plan.space.bfc_container_inline);
             }
             let (mut fragment, mut intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
-                self.ctx.oof_candidates.truncate(oof_mark);
+                self.ctx.oof_candidates.truncate(mark.waiting);
                 (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
             }
             if plan.mirrored {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
-            self.place_in_flow(child, style, kind, &plan, fragment_mark, oof_mark, fragment, intrinsic);
+            self.place_in_flow(child, style, kind, &plan, mark, fragment, intrinsic);
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -1289,7 +1288,7 @@ mod inner {
 
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, fragment_mark: FragmentMark, oof_mark: usize, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: LayoutMark, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
@@ -1386,8 +1385,7 @@ mod inner {
                         && band_y_bfc > self.bfc_block_offset + search_top + FIT_SLACK
                         && (band_available - child_inline).abs() > FIT_SLACK
                     {
-                        self.ctx.fragments.rollback(fragment_mark);
-                        self.ctx.oof_candidates.truncate(oof_mark);
+                        self.ctx.take_back(mark);
                         (fragment, intrinsic) = self.layout_in_band(child, &plan.space, band_available);
                         if let Some(f) = self.ctx.fragments.get(fragment) {
                             margin = f.margin(self.ctx.fragments);
@@ -1450,8 +1448,7 @@ mod inner {
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
                 let wanted = self.annotation_space_for(placed_border_top, edges);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
-                    self.ctx.fragments.rollback(fragment_mark);
-                    self.ctx.oof_candidates.truncate(oof_mark);
+                    self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
                     self.ctx.fragments.set_margin(fragment, margin);
                     if let Some(f) = self.ctx.fragments.get(fragment) {

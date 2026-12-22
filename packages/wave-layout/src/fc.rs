@@ -27,7 +27,7 @@ use wave_text::TextContext;
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
 use crate::fragment::{
-    Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
+    Fragment, FragmentInit, FragmentMark, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
 };
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, WritingMode,
@@ -45,6 +45,16 @@ pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
 pub(crate) const CACHE_FLAG_SHAPED: u32 = 2;
 pub(crate) const CACHE_FLAG_UNRESOLVED_OOF: u32 = 4;
 pub(crate) const CACHE_FLAG_SOLID: u32 = 8;
+
+/// How far a pass had got before a layout that its caller may have to take back, because the box
+/// turns out to need other constraints.
+#[derive(Clone, Copy)]
+pub(crate) struct LayoutMark {
+    fragments: FragmentMark,
+    copied: usize,
+    cached: usize,
+    waiting: usize,
+}
 
 /// Shared layout pass state threaded through every formatting context.
 pub struct LayoutCtx<'a> {
@@ -119,6 +129,24 @@ impl<'a> LayoutCtx<'a> {
     pub fn with_prev_fragments(mut self, prev: &'a FragmentTree) -> Self {
         self.prev_fragments = Some(prev);
         self
+    }
+
+    pub(crate) fn mark(&self) -> LayoutMark {
+        LayoutMark {
+            fragments: self.fragments.mark(),
+            copied: self.copied.len(),
+            cached: self.cache.mark(),
+            waiting: self.oof_candidates.len(),
+        }
+    }
+
+    /// Free the fragments of all layouts since `mark`, and forget everything that names one. Other
+    /// boxes get their ids next.
+    pub(crate) fn take_back(&mut self, mark: LayoutMark) {
+        self.cache.take_back(mark.cached);
+        self.copied.truncate(mark.copied);
+        self.oof_candidates.truncate(mark.waiting);
+        self.fragments.rollback(mark.fragments);
     }
 
     /// Borrow a cleared flex scratch set from the pool, or allocate a fresh one.
@@ -341,35 +369,18 @@ impl<'a> LayoutCtx<'a> {
             if block_solid {
                 flags |= CACHE_FLAG_SOLID;
             }
-            let (width, height, content_width, content_height, first_baseline, last_baseline) =
-                self.fragments
-                    .get(frag_id)
-                    .map_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), |f| {
-                        let content = f.content_rect(self.fragments);
-                        (
-                            f.border_rect.width,
-                            f.border_rect.height,
-                            content.width,
-                            content.height,
-                            f.first_baseline().unwrap_or(0.0),
-                            f.last_baseline().unwrap_or(0.0),
-                        )
-                    });
+            let (width, height) = self.fragments.get(frag_id).map_or((0.0, 0.0), |fragment| {
+                (fragment.border_rect.width, fragment.border_rect.height)
+            });
             self.cache.insert(
                 box_id,
                 LayoutCacheEntry {
                     constraint_hash: cache_hash,
                     width,
                     height,
-                    content_width,
-                    content_height,
-                    first_baseline,
-                    last_baseline,
                     flags,
                     prev_frag_id: Some(frag_id),
-                    ..LayoutCacheEntry::default()
                 },
-                None,
             );
         }
         self.invalidate_descendant_cache = prev_invalidate;
@@ -392,13 +403,7 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
         let prev = self.prev_fragments?;
-        let entry = self
-            .cache
-            .lookup(box_id, cache_hash)
-            .map(|(entry, _)| *entry)?;
-        if !self.cache.is_from_last_pass(&entry) {
-            return None;
-        }
+        let entry = self.cache.lookup(box_id, cache_hash)?;
         self.try_reuse_cached(prev, entry, space)
     }
 

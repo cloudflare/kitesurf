@@ -228,12 +228,9 @@ impl LayoutCtx<'_> {
     #[inline(never)]
     fn replayable_floats(&self, box_id: BoxId, place: &FloatPlace) -> Option<FragmentId> {
         let prev = self.prev_fragments.filter(|prev| prev.has_left_floats())?;
-        let fits = |&id: &FragmentId| {
-            let left = prev.left_floats(id);
-            left.is_some_and(|left| left.shift_to(place).is_some())
-        };
-        let mut fragments = self.cache.fragments_of(box_id);
-        fragments.find(fits).filter(|_| place.is_clear)
+        let id = self.cache.last_fragment(box_id)?;
+        let fits = prev.left_floats(id)?.shift_to(place).is_some();
+        (fits && place.is_clear).then_some(id)
     }
 
     #[inline(never)]

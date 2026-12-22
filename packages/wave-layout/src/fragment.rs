@@ -2,13 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
+//! Immutable LayoutNG-style fragment tree. The cache of layouts names fragments of it, so it is in
+//! a module below this one.
 
 #[cfg(test)]
 mod cold_data_tests;
 mod compact;
+mod layout_cache;
 
-use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use wave_dom::arena::ChunkedArena;
@@ -18,14 +19,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, OofCandidate};
-use crate::fc::measure_cache::MeasureCache;
-use crate::fc::inline::PreparedInlines;
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::{BoxId, FragmentId, LayoutCacheEntry};
-pub const DEFAULT_CACHE_CAP: usize = 16_384;
+use crate::{BoxId, FragmentId};
 
-const _: () = assert!(std::mem::size_of::<LayoutCacheEntry>() <= 56);
+pub use layout_cache::LayoutCache;
+
 const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
@@ -2357,225 +2356,14 @@ pub struct FragmentMark {
     inline_log: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CachedRare {
-    pub content_rect: PhysicalRect,
-    pub positioning_area: PhysicalRect,
-}
-
-#[derive(Debug, Default)]
-pub struct LayoutCache {
-    entries: ChunkedArena<LayoutCacheEntry>,
-    /// Slots without an entry. The arena's own free list gives up on a slot after 255 uses, which
-    /// a box restyled on every frame would turn into steady growth.
-    entry_free: Vec<u32>,
-    rare: Vec<CachedRare>,
-    rare_free: Vec<u32>,
-    index: FxHashMap<(BoxId, u64), u32>,
-    by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
-    pub(crate) measures: MeasureCache,
-    pub(crate) prepared: PreparedInlines,
-    pass: u32,
-}
-impl LayoutCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn lookup(
-        &self,
-        box_id: BoxId,
-        constraint_hash: u64,
-    ) -> Option<(&LayoutCacheEntry, Option<&CachedRare>)> {
-        let &entry_index = self.index.get(&(box_id, constraint_hash))?;
-        let entry = self.entries.get(entry_index)?;
-        let rare = entry
-            .rare_idx
-            .and_then(|slot| self.rare.get((slot.get() - 1) as usize));
-        Some((entry, rare))
-    }
-    /// Start a layout pass, which only has the fragments of the pass before it. An older entry has
-    /// a fragment id that belongs to nothing or to another box by now.
-    pub(crate) fn begin_pass(&mut self) {
-        self.pass = self.pass.wrapping_add(1);
-    }
-    pub(crate) fn is_from_last_pass(&self, entry: &LayoutCacheEntry) -> bool {
-        entry.pass == self.pass.wrapping_sub(1)
-    }
-    /// The fragments that the last pass made of a box. There are several if its parent laid it out
-    /// under more than one set of constraints.
-    pub(crate) fn fragments_of(&self, box_id: BoxId) -> impl Iterator<Item = FragmentId> + '_ {
-        let hashes = self.by_box.get(&box_id).into_iter().flatten();
-        let entries = hashes.filter_map(move |&hash| self.lookup(box_id, hash));
-        let entries = entries.map(|(entry, _)| entry);
-        entries
-            .filter(move |entry| self.is_from_last_pass(entry))
-            .filter_map(|entry| entry.prev_frag_id)
-    }
-    /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
-    /// which would add up: a flex item gets another width each time that its list grows.
-    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
-        self.measures.keep_boxes(&new_id);
-        self.prepared = PreparedInlines::default();
-        self.by_box.clear();
-        for ((box_id, hash), entry_index) in std::mem::take(&mut self.index) {
-            let entry = self.entries.get(entry_index);
-            let is_usable = entry.is_some_and(|entry| self.is_from_last_pass(entry));
-            let Some(box_id) = new_id(box_id).filter(|_| is_usable) else {
-                self.free_entry(entry_index);
-                continue;
-            };
-            self.index.insert((box_id, hash), entry_index);
-            self.by_box.entry(box_id).or_default().push(hash);
-        }
-    }
-    pub fn insert(&mut self, box_id: BoxId, mut entry: LayoutCacheEntry, rare: Option<CachedRare>) {
-        entry.pass = self.pass;
-        let hash = entry.constraint_hash;
-        let key = (box_id, hash);
-        if let Some(&entry_index) = self.index.get(&key) {
-            let old_rare = self
-                .entries
-                .get(entry_index)
-                .and_then(|cached| cached.rare_idx);
-            entry.rare_idx = self.resolve_rare(old_rare, rare);
-            if let Some(cached) = self.entries.get_mut(entry_index) {
-                *cached = entry;
-            }
-            return;
-        }
-        if self.index.len() >= DEFAULT_CACHE_CAP {
-            if let Some(&evict) = self.index.keys().next() {
-                self.remove_key(evict);
-            }
-        }
-        entry.rare_idx = rare.and_then(|value| self.alloc_rare(value));
-        let entry_index = self.alloc_entry(entry);
-        self.index.insert(key, entry_index);
-        self.by_box.entry(box_id).or_default().push(hash);
-    }
-    /// End a layout pass: give copied fragments their new ids, and drop the entries that the next
-    /// pass cannot use. They would add up, because an edited text gets another width each time.
-    pub(crate) fn finish_pass(&mut self, copy_of: impl Fn(FragmentId) -> Option<FragmentId>) {
-        let last_pass = self.pass.wrapping_sub(1);
-        let mut unusable = Vec::new();
-        for (&key, &entry_index) in &self.index {
-            let Some(entry) = self.entries.get_mut(entry_index) else {
-                continue;
-            };
-            if entry.pass == self.pass {
-                continue;
-            }
-            let old = entry.prev_frag_id.filter(|_| entry.pass == last_pass);
-            let Some(copy) = old.and_then(&copy_of) else {
-                unusable.push(key);
-                continue;
-            };
-            entry.prev_frag_id = Some(copy);
-            entry.pass = self.pass;
-        }
-        for key in unusable {
-            self.remove_key(key);
-        }
-    }
-    pub fn invalidate_box(&mut self, box_id: BoxId) {
-        self.measures.invalidate(box_id);
-        let Some(hashes) = self.by_box.remove(&box_id) else {
-            return;
-        };
-        for hash in hashes {
-            self.remove_entry(box_id, hash);
-        }
-    }
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    fn resolve_rare(
-        &mut self,
-        old_slot: Option<NonZeroU32>,
-        rare: Option<CachedRare>,
-    ) -> Option<NonZeroU32> {
-        match (old_slot, rare) {
-            (Some(slot), Some(value)) => {
-                let index = (slot.get() - 1) as usize;
-                if let Some(existing) = self.rare.get_mut(index) {
-                    *existing = value;
-                    return Some(slot);
-                }
-                self.alloc_rare(value)
-            }
-            (Some(slot), None) => {
-                self.release_rare(slot);
-                None
-            }
-            (None, Some(value)) => self.alloc_rare(value),
-            (None, None) => None,
-        }
-    }
-    // Rare payloads live in a free-listed side vec so entries stay <= 56 bytes.
-    fn alloc_rare(&mut self, value: CachedRare) -> Option<NonZeroU32> {
-        if let Some(index) = self.rare_free.pop() {
-            self.rare[index as usize] = value;
-            return NonZeroU32::new(index.checked_add(1)?);
-        }
-        let index = u32::try_from(self.rare.len()).ok()?;
-        self.rare.push(value);
-        NonZeroU32::new(index.checked_add(1)?)
-    }
-    fn release_rare(&mut self, slot: NonZeroU32) {
-        let index = slot.get() - 1;
-        if self.rare.get(index as usize).is_some() {
-            self.rare_free.push(index);
-        }
-    }
-    fn remove_entry(&mut self, box_id: BoxId, hash: u64) {
-        if let Some(entry_index) = self.index.remove(&(box_id, hash)) {
-            self.free_entry(entry_index);
-        }
-    }
-    fn free_entry(&mut self, entry_index: u32) {
-        let entry = self.entries.get_mut(entry_index);
-        if let Some(slot) = entry.and_then(|entry| entry.rare_idx.take()) {
-            self.release_rare(slot);
-        }
-        self.entry_free.push(entry_index);
-    }
-    fn alloc_entry(&mut self, entry: LayoutCacheEntry) -> u32 {
-        let Some(index) = self.entry_free.pop() else {
-            return self.entries.alloc(entry);
-        };
-        if let Some(slot) = self.entries.get_mut(index) {
-            *slot = entry;
-        }
-        index
-    }
-    fn remove_key(&mut self, key: (BoxId, u64)) {
-        let (box_id, hash) = key;
-        let Some(hashes) = self.by_box.get_mut(&box_id) else {
-            return;
-        };
-        hashes.retain(|cached_hash| *cached_hash != hash);
-        let empty = hashes.is_empty();
-        if empty {
-            self.by_box.remove(&box_id);
-        }
-        self.remove_entry(box_id, hash);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedRare, DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-        FragmentTree, LayoutCache, LineBox, LineItem, StickyConstraint, DEFAULT_CACHE_CAP,
+        DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree,
+        LineBox, LineItem, StickyConstraint,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
-    use crate::{BoxId, FragmentId, LayoutCacheEntry};
+    use crate::{BoxId, FragmentId};
     use wave_dom::NodeId;
     use wave_text::shape::ShapedGlyph;
     use std::mem::size_of;
@@ -2599,19 +2387,6 @@ mod tests {
             left,
         }
     }
-    fn entry(constraint_hash: u64, width: f32) -> LayoutCacheEntry {
-        LayoutCacheEntry {
-            constraint_hash,
-            width,
-            ..Default::default()
-        }
-    }
-    fn rare(content_width: f32) -> CachedRare {
-        CachedRare {
-            content_rect: rect(0.0, 0.0, content_width, 0.0),
-            positioning_area: PhysicalRect::default(),
-        }
-    }
     fn empty_fragment(box_index: u32, node_index: Option<u32>) -> FragmentInit {
         FragmentInit::new(
             box_id(box_index),
@@ -2621,7 +2396,6 @@ mod tests {
     }
     #[test]
     fn size_budgets_hold() {
-        assert!(size_of::<LayoutCacheEntry>() <= 56);
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
@@ -2629,7 +2403,6 @@ mod tests {
         assert_eq!(size_of::<LineBox>(), 40);
         assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
-        assert_eq!(size_of::<CachedRare>(), 32);
     }
     #[test]
     fn parent_child_links_and_node_index() {
@@ -2718,103 +2491,6 @@ mod tests {
         assert!(tree.sticky(sticky_idx).is_some());
         let grid_idx = tree.push_grid_info(DetailedGridInfo::default());
         assert!(tree.grid_info(grid_idx).is_some());
-    }
-    #[test]
-    fn layout_cache_hits_updates_and_invalidates() {
-        let mut cache = LayoutCache::new();
-        let (box_a, box_b) = (box_id(1), box_id(2));
-        let mut cached_entry = entry(7, 100.0);
-        let first_rare = rare(90.0);
-        assert!(cache.lookup(box_a, 7).is_none());
-        cache.insert(box_a, cached_entry, Some(first_rare));
-        let (cached, cached_rare) = cache.lookup(box_a, 7).expect("cache hit");
-        assert_eq!(cached.width, 100.0);
-        assert_eq!(cached_rare, Some(&first_rare));
-        cached_entry.width = 120.0;
-        let updated_rare = rare(110.0);
-        cache.insert(box_a, cached_entry, Some(updated_rare));
-        assert_eq!(cache.len(), 1);
-        let (cached, cached_rare) = cache.lookup(box_a, 7).expect("cache hit");
-        assert_eq!(cached.width, 120.0);
-        assert_eq!(cached_rare, Some(&updated_rare));
-        cache.insert(box_a, entry(8, 0.0), None);
-        cache.insert(box_b, entry(7, 0.0), None);
-        cache.invalidate_box(box_a);
-        assert!(cache.lookup(box_a, 7).is_none());
-        assert!(cache.lookup(box_a, 8).is_none());
-        assert!(cache.lookup(box_b, 7).is_some());
-        assert_eq!(cache.len(), 1);
-        cache.clear();
-        assert_eq!(cache.len(), 0);
-        assert!(cache.lookup(box_b, 7).is_none());
-    }
-    #[test]
-    fn layout_cache_reuses_the_slot_of_a_forgotten_layout_every_time() {
-        let mut cache = LayoutCache::new();
-        for hash in 0..1000 {
-            cache.insert(box_id(1), entry(hash, 0.0), Some(rare(90.0)));
-            assert!(cache.lookup(box_id(1), hash).is_some());
-            cache.invalidate_box(box_id(1));
-            assert!(cache.lookup(box_id(1), hash).is_none());
-        }
-        assert_eq!((cache.entries.len(), cache.rare.len()), (1, 1));
-    }
-    #[test]
-    fn layout_cache_forgets_fragments_of_older_passes() {
-        let mut cache = LayoutCache::new();
-        let fragment = |index| FragmentId::from_index(index).expect("fragment id");
-        let old = |hash| LayoutCacheEntry {
-            prev_frag_id: Some(fragment(3)),
-            ..entry(hash, 0.0)
-        };
-        let is_usable = |cache: &LayoutCache, id, hash| {
-            let entry = cache.lookup(box_id(id), hash).map(|(entry, _)| *entry);
-            entry.is_some_and(|entry| cache.is_from_last_pass(&entry))
-        };
-        cache.insert(box_id(1), old(7), None);
-        cache.begin_pass();
-        assert!(is_usable(&cache, 1, 7));
-        cache.insert(box_id(1), old(8), None);
-        cache.begin_pass();
-        assert!(!is_usable(&cache, 1, 7));
-        assert!(is_usable(&cache, 1, 8));
-
-        cache.insert(box_id(4), old(8), None);
-        cache.finish_pass(|id| (id == fragment(3)).then(|| fragment(4)));
-        let named = |id, hash| cache.lookup(box_id(id), hash).map(|(e, _)| e.prev_frag_id);
-        assert_eq!(named(1, 7), None, "fragment 3 of an older tree");
-        assert_eq!(named(1, 8), Some(Some(fragment(4))), "copied");
-        assert_eq!(
-            named(4, 8),
-            Some(Some(fragment(3))),
-            "laid out in this pass"
-        );
-        cache.invalidate_box(box_id(4));
-        cache.begin_pass();
-        cache.finish_pass(|_| None);
-        assert!(cache.is_empty(), "fragment 4 was not copied");
-        cache.insert(box_id(1), old(8), None);
-        cache.begin_pass();
-        cache.insert(box_id(2), old(8), None);
-        cache.begin_pass();
-        cache.insert(box_id(3), old(8), None);
-        cache.keep_boxes(|id| (id != box_id(3)).then(|| box_id(id.index() + 1)));
-        assert_eq!(cache.len(), 1);
-        assert!(is_usable(&cache, 3, 8));
-        cache.invalidate_box(box_id(3));
-        assert!(cache.is_empty());
-    }
-    #[test]
-    fn layout_cache_capacity_stays_bounded() {
-        let mut cache = LayoutCache::new();
-        let total = DEFAULT_CACHE_CAP + 16;
-        for index in 0..total {
-            let index = u32::try_from(index).expect("index fits");
-            cache.insert(box_id(index), entry(u64::from(index), 0.0), None);
-        }
-        assert_eq!(cache.len(), DEFAULT_CACHE_CAP);
-        let last = u32::try_from(total - 1).expect("index fits");
-        assert!(cache.lookup(box_id(last), u64::from(last)).is_some());
     }
     #[test]
     fn fragment_rare_and_flags_fit_budgets() {

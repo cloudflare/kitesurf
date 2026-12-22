@@ -11,10 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
-use super::{
-    follow, Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, LineBox, LineItem,
-    NO_RARE,
-};
+use super::{follow, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem, NO_RARE};
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
 use crate::{BoxId, FragmentId};
@@ -257,24 +254,5 @@ impl FragmentTree {
             self.line_items.len(),
             self.shaped_glyphs.len(),
         ]
-    }
-}
-
-impl LayoutCache {
-    /// Drop the layouts whose fragments are gone. Their ids belong to other boxes next, and a reuse
-    /// would copy one of those.
-    pub(crate) fn forget_fragments(&mut self, freed: &FxHashSet<FragmentId>) {
-        let is_freed = |entry: u32| {
-            let id = self.entries.get(entry).and_then(|entry| entry.prev_frag_id);
-            id.is_some_and(|id| freed.contains(&id))
-        };
-        let index = self.index.iter();
-        let keys = index
-            .filter(|&(_, &entry)| is_freed(entry))
-            .map(|(&key, _)| key);
-        let keys: Vec<_> = keys.collect();
-        for key in keys {
-            self.remove_key(key);
-        }
     }
 }
