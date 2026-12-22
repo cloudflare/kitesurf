@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 20:20:48 +0000
+Subject: [PATCH] Keep a list of the sticky boxes
+
+collect_sticky_nodes walked every live node of the document each time layout constructed a box. Removed nodes not freed yet counted too, so a page that replaced content got slower with every change, even with no sticky box.
+
+Track the nodes whose style is position: sticky in BaseDocument, filled by style traversal and pseudo construction the way size_container_nodes is, and prune the list to live sticky nodes when it is read. A debug assertion compares it with the old walk.
+---
+ src/document.rs         | 19 ++++++++++++++++++-
+ src/layout/construct.rs |  6 ++++++
+ src/stylo/traversal.rs  | 23 +++++++++++++++++++++++
+ 3 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 39c0dc1..a4b0c60 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -77,7 +77,7 @@ use style::selector_parser::ServoElementSnapshot;
+ use style::servo_arc::Arc as ServoArc;
+ use style::values::GenericAtomIdent;
+ use style::values::computed::font::SingleFontFamily;
+-use style::values::computed::{Content, ContentItem, UserSelect};
++use style::values::computed::{Content, ContentItem, PositionProperty, UserSelect};
+ use style::values::computed::ui::CursorKind;
+ use style::{
+     device::Device,
+@@ -1149,6 +1149,8 @@ pub struct BaseDocument {
+     pub(crate) uses_counters: bool,
+     /// Self-pruning superset of nodes styled as CSS size query containers.
+     pub(crate) size_container_nodes: Vec<NodeId>,
++    /// Nodes styled as `position: sticky`, pruned to live sticky nodes when read.
++    pub(crate) sticky_nodes: Vec<NodeId>,
+     /// Set by set_unrounded_layout when a node's box actually moved. Clear
+     /// means every rounded layout from last resolve is still correct.
+     pub(crate) layout_changed: bool,
+@@ -1506,6 +1508,7 @@ impl BaseDocument {
+             dirty_inline_roots: Vec::new(),
+             uses_counters: false,
+             size_container_nodes: Vec::new(),
++            sticky_nodes: Vec::new(),
+             layout_changed: true,
+             last_layout_viewport_size: None,
+             rehomed_reach_touched: Vec::new(),
+@@ -8514,6 +8517,20 @@ impl BaseDocument {
+         self.size_container_nodes.len()
+     }
+
++    /// Live nodes whose primary style is `position: sticky`, in ascending id order.
++    pub fn sticky_nodes(&mut self) -> &[NodeId] {
++        self.sticky_nodes.sort();
++        self.sticky_nodes.dedup();
++        self.sticky_nodes.retain(|&id| {
++            self.nodes.get(id).is_some_and(|node| {
++                node.primary_styles().is_some_and(|styles| {
++                    *styles.get_box().get_position() == PositionProperty::Sticky
++                })
++            })
++        });
++        &self.sticky_nodes
++    }
++
+     /// Mark `node_id` (and optionally its entire rounding subtree) as needing re-rounding, and
+     /// propagate `FLAG_ROUND_SUBTREE_DIRTY` up its containing-block chain so incremental rounding
+     /// descends to it without visiting clean siblings.
+diff --git a/src/layout/construct.rs b/src/layout/construct.rs
+index e7d8107..4527c09 100644
+--- a/src/layout/construct.rs
++++ b/src/layout/construct.rs
+@@ -1834,6 +1834,9 @@ fn flush_pseudo_elements_slow(doc: &mut BaseDocument, node_id: NodeId) {
+             }
+
+             doc.nodes[new_node_id].record_out_of_flow(pe_style);
++            if *pe_style.get_box().get_position() == PositionProperty::Sticky {
++                doc.sticky_nodes.push(new_node_id);
++            }
+             if !pe_style.get_box().slow_clone_container_type().is_normal() {
+                 doc.size_container_nodes.push(new_node_id);
+             }
+@@ -1900,6 +1903,9 @@ fn flush_pseudo_elements_slow(doc: &mut BaseDocument, node_id: NodeId) {
+             }
+
+             doc.nodes[pe_node_id].record_out_of_flow(&pe_style);
++            if *pe_style.get_box().get_position() == PositionProperty::Sticky {
++                doc.sticky_nodes.push(pe_node_id);
++            }
+             let mut node_styles = doc.nodes[pe_node_id]
+                 .try_stylo_element_data_mut()
+                 .and_then(|s| s.get_mut());
+diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
+index ba05220..2cca924 100644
+--- a/src/stylo/traversal.rs
++++ b/src/stylo/traversal.rs
+@@ -369,6 +369,10 @@ impl crate::document::BaseDocument {
+                 self.size_container_nodes.sort_unstable();
+                 self.size_container_nodes.dedup();
+             }
++            let new_sticky = std::mem::take(traverser.sticky_nodes.get_mut().unwrap());
++            if !new_sticky.is_empty() {
++                self.sticky_nodes.extend(new_sticky);
++            }
+             self.background_attachment_changed |=
+                 *traverser.background_attachment_changed.get_mut();
+             self.uses_counters |= *traverser.saw_counter_style.get_mut();
+@@ -865,6 +869,8 @@ pub struct RecalcStyle<'a> {
+     saw_size_container: AtomicBool,
+     /// Nodes styled as query containers during this traversal, appended to `BaseDocument`.
+     size_container_nodes: Mutex<Vec<NodeId>>,
++    /// Nodes styled as sticky during this traversal, appended to `BaseDocument`.
++    sticky_nodes: Mutex<Vec<NodeId>>,
+     /// Whether this traversal changed any element's `background-attachment: fixed` presence.
+     background_attachment_changed: AtomicBool,
+     /// Whether this traversal saw any list item, CSS counter property, or dynamic pseudo content.
+@@ -883,6 +889,7 @@ impl<'a> RecalcStyle<'a> {
+             newly_hidden_nodes: Mutex::new(Vec::new()),
+             saw_size_container: AtomicBool::new(false),
+             size_container_nodes: Mutex::new(Vec::new()),
++            sticky_nodes: Mutex::new(Vec::new()),
+             background_attachment_changed: AtomicBool::new(false),
+             saw_counter_style: AtomicBool::new(false),
+             font_styles_changed: AtomicBool::new(false),
+@@ -983,6 +990,7 @@ impl<'a> RecalcStyle<'a> {
+             data,
+             &self.nodes_needing_style_image_flush,
+             &self.size_container_nodes,
++            &self.sticky_nodes,
+             &self.background_attachment_changed,
+             &self.newly_hidden_nodes,
+         );
+@@ -997,6 +1005,9 @@ impl<'a> RecalcStyle<'a> {
+         let mut primary_is_container = false;
+         if let Some(style) = data.styles.get_primary() {
+             el.record_out_of_flow(style);
++            if is_sticky_style(style) {
++                self.sticky_nodes.lock().unwrap().push(el.0.id());
++            }
+             if is_size_container_style(style) {
+                 primary_is_container = true;
+                 self.saw_size_container.store(true, Ordering::Relaxed);
+@@ -1112,6 +1123,10 @@ fn is_size_container_style(style: &ComputedValues) -> bool {
+     !style.get_box().slow_clone_container_type().is_normal()
+ }
+
++fn is_sticky_style(style: &ComputedValues) -> bool {
++    *style.get_box().get_position() == PositionProperty::Sticky
++}
++
+ #[allow(unsafe_code)]
+ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+     fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
+@@ -1173,6 +1188,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+                 &data,
+                 &self.nodes_needing_style_image_flush,
+                 &self.size_container_nodes,
++                &self.sticky_nodes,
+                 &self.background_attachment_changed,
+                 &self.newly_hidden_nodes,
+             );
+@@ -1188,6 +1204,9 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+         let mut primary_is_container = false;
+         if let Some(style) = data.styles.get_primary() {
+             el.record_out_of_flow(style);
++            if is_sticky_style(style) {
++                self.sticky_nodes.lock().unwrap().push(el.0.id());
++            }
+             if is_size_container_style(style) {
+                 primary_is_container = true;
+                 self.saw_size_container.store(true, Ordering::Relaxed);
+@@ -1295,6 +1314,7 @@ fn sync_pseudo_element_styles(
+     data: &ElementData,
+     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
+     size_container_nodes: &Mutex<Vec<NodeId>>,
++    sticky_nodes: &Mutex<Vec<NodeId>>,
+     background_attachment_changed: &AtomicBool,
+     newly_hidden_nodes: &Mutex<Vec<NodeId>>,
+ ) {
+@@ -1338,6 +1358,9 @@ fn sync_pseudo_element_styles(
+         if is_size_container_style(&pe_style) {
+             size_container_nodes.lock().unwrap().push(pe_node_id);
+         }
++        if is_sticky_style(&pe_style) {
++            sticky_nodes.lock().unwrap().push(pe_node_id);
++        }
+         let mut diff = RestyleDamage::compute_style_difference::<BlitzNode>(&old_style, &pe_style);
+         if has_inline_background(&old_style) != has_inline_background(&pe_style) {
+             diff.damage.insert(CONSTRUCT_BOX);

@@ -397,7 +397,7 @@ impl DomHandle {
         };
         let applied = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             if rescan_sticky {
-                *nodes = crate::layout::sticky::collect_sticky_nodes(doc.as_ref());
+                *nodes = crate::layout::sticky::collect_sticky_nodes(doc.as_mut());
                 if let Ok(mut previous) = self.pinned_nodes.try_borrow_mut() {
                     crate::layout::sticky::reset_departed_pins(doc.as_mut(), &mut previous, &nodes);
                 }
