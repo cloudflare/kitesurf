@@ -211,6 +211,7 @@ impl SinglePass<'_> {
                 let payload = res as u32 | ((key as u32) << 8) | ((value as u32) << 16);
                 self.emit_ext(ExtOp::DefineComputedProp, 0, payload, prop_span);
             } else {
+                let shorthand = self.at_ident();
                 let atom = self.parse_prop_key()?;
                 if self.at_p(P::LParen) {
                     return Err(());
@@ -248,6 +249,8 @@ impl SinglePass<'_> {
                     } else {
                         self.define_literal_data(res, atom, value, prop_span)?;
                     }
+                } else if !shorthand {
+                    return Err(());
                 } else {
                     let ev = self.identifier_ev(atom, prop_span)?;
                     let value = self.value_reg(ev, prop_span)?;

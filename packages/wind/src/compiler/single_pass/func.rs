@@ -55,28 +55,6 @@ impl SinglePass<'_> {
         Ok(any && terminated)
     }
 
-    pub(super) fn compile_empty_constructor(
-        &mut self,
-        parent: usize,
-        strict: bool,
-        span: Span,
-    ) -> R<ChunkId> {
-        self.start_function(
-            parent,
-            strict,
-            false,
-            Atom::INVALID,
-            ChunkFlags::CONSTRUCTOR,
-            span,
-        )?;
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp()?;
-        self.emit_undefined(dst, Span::default());
-        self.emit_abx(Opcode::Return, dst, 0, Span::default());
-        self.free_temps(mark);
-        self.finish_function(parent)
-    }
-
     pub(super) fn compile_function_chunk(
         &mut self,
         parent: usize,

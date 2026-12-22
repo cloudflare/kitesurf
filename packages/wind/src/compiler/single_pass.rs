@@ -6,7 +6,6 @@
 //! Emits registers directly without an AST; bails cleanly to the AST compiler.
 
 pub(super) mod assign;
-pub(super) mod class;
 mod completion;
 pub(super) mod emit;
 pub(super) mod expr;
@@ -89,7 +88,6 @@ pub(super) struct SinglePass<'a> {
     pub atom_this: Atom,
     pub atom_eval: Atom,
     pub atom_arguments: Atom,
-    pub atom_prototype: Atom,
     unresolved: Vec<Vec<AtomSet>>,
     pub strict: bool,
     cond_target: Option<usize>,
@@ -126,7 +124,6 @@ impl<'a> SinglePass<'a> {
         let atom_this = atoms.intern("this");
         let atom_eval = atoms.intern("eval");
         let atom_arguments = atoms.intern("arguments");
-        let atom_prototype = atoms.intern("prototype");
         let mut ident_cache = IdentCache::new();
         let mut lex = Lexer::new(source);
         let cur = lex.lex(atoms, &mut ident_cache)?;
@@ -149,7 +146,6 @@ impl<'a> SinglePass<'a> {
             atom_this,
             atom_eval,
             atom_arguments,
-            atom_prototype,
             unresolved: Vec::new(),
             strict: false,
             cond_target: None,
@@ -254,10 +250,6 @@ impl<'a> SinglePass<'a> {
             Tk::Ident(atom) => Some(atom),
             _ => None,
         }
-    }
-
-    pub(super) fn is_ident_named(&self, atom: Atom, name: &str) -> bool {
-        self.atoms.resolve(atom) == Some(name)
     }
 
     pub(super) fn eat_p(&mut self, p: P) -> R<bool> {
@@ -382,13 +374,20 @@ impl<'a> SinglePass<'a> {
         id
     }
 
-    fn note_unresolved(&mut self, atom: Atom) {
+    /// Records `atom` in every scope searched before the one at `found` that declares it. A
+    /// declaration that follows in one of them would have been the right one.
+    fn note_passed_scopes(&mut self, atom: Atom, found: Option<(usize, usize)>) {
         let mut func = Some(self.cur_func);
         while let Some(idx) = func {
+            let owner = found.filter(|&(owner, _)| owner == idx);
+            let first = owner.map_or(0, |(_, scope)| scope + 1);
             if let Some(scopes) = self.unresolved.get_mut(idx) {
-                for list in scopes.iter_mut() {
+                for list in scopes.iter_mut().skip(first) {
                     list.insert(atom);
                 }
+            }
+            if owner.is_some() {
+                return;
             }
             func = self.funcs.get(idx).and_then(|f| f.parent);
         }
@@ -467,13 +466,14 @@ impl<'a> SinglePass<'a> {
     }
 
     fn find_in_func(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
-        let ctx = self.funcs.get(func_idx)?;
-        for frame in ctx.scopes.iter().rev() {
-            if let Some(binding) = frame.find(atom) {
-                return Some(binding);
-            }
-        }
-        None
+        self.find_with_scope(func_idx, atom)
+            .map(|(_, binding)| binding)
+    }
+
+    fn find_with_scope(&self, func_idx: usize, atom: Atom) -> Option<(usize, Binding)> {
+        let scopes = &self.funcs.get(func_idx)?.scopes;
+        let found = |(scope, frame): (usize, &ScopeFrame)| Some((scope, frame.find(atom)?));
+        scopes.iter().enumerate().rev().find_map(found)
     }
 
     pub(super) fn local_binding(&self, atom: Atom) -> Option<Binding> {
@@ -541,7 +541,8 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn resolve_name_parts(&mut self, atom: Atom, at: u32) -> R<(Resolved, bool, u32)> {
-        if let Some(binding) = self.find_in_func(self.cur_func, atom) {
+        if let Some((scope, binding)) = self.find_with_scope(self.cur_func, atom) {
+            self.note_passed_scopes(atom, Some((self.cur_func, scope)));
             if binding.global {
                 return Ok((Resolved::Global, false, 0));
             }
@@ -561,7 +562,8 @@ impl<'a> SinglePass<'a> {
         }
         let mut parent = self.funcs.get(self.cur_func).and_then(|ctx| ctx.parent);
         while let Some(owner) = parent {
-            if let Some(binding) = self.find_in_func(owner, atom) {
+            if let Some((scope, binding)) = self.find_with_scope(owner, atom) {
+                self.note_passed_scopes(atom, Some((owner, scope)));
                 if binding.global {
                     return Ok((Resolved::Global, false, 0));
                 }
@@ -583,7 +585,7 @@ impl<'a> SinglePass<'a> {
             }
             parent = self.funcs.get(owner).and_then(|ctx| ctx.parent);
         }
-        self.note_unresolved(atom);
+        self.note_passed_scopes(atom, None);
         Ok((Resolved::Global, false, 0))
     }
 

@@ -20,6 +20,9 @@ use super::ops::{
 };
 use super::{R, SinglePass};
 
+/// The precedence of `&&`, the highest that cannot be an operand of `??`.
+const OR_AND_PREC: u8 = 3;
+
 /// Expression value descriptor; composite values live in registers.
 #[derive(Clone, Debug)]
 pub(super) enum Ev {
@@ -332,6 +335,7 @@ impl SinglePass<'_> {
         fuse: Option<usize>,
         store: Option<u8>,
     ) -> R<Ev> {
+        let mut logical = None;
         while let Tk::Punct(p) = self.cur.kind {
             let Some((prec, op)) = op_from_token(p) else {
                 break;
@@ -345,6 +349,15 @@ impl SinglePass<'_> {
             let span = self.cur_span();
             self.bump()?;
             if matches!(op, Op::And | Op::Or | Op::Nullish) {
+                // Mixing `??` with `&&` or `||` needs parentheses.
+                let nullish = op == Op::Nullish;
+                if logical
+                    .replace(nullish)
+                    .is_some_and(|before| before != nullish)
+                {
+                    return Err(());
+                }
+                let rhs_prec = if nullish { OR_AND_PREC } else { prec };
                 if let Some(reg) = store
                     && self.rhs_inert_leaf(reg)?
                 {
@@ -369,9 +382,9 @@ impl SinglePass<'_> {
                     let (rhs, rhs_is_unary) = self.parse_unary()?;
                     if let Tk::Punct(next_p) = self.cur.kind
                         && let Some((next_prec, _)) = op_from_token(next_p)
-                        && next_prec > prec
+                        && next_prec > rhs_prec
                     {
-                        self.parse_binary(rhs, rhs_is_unary, prec + 1, None, None)
+                        self.parse_binary(rhs, rhs_is_unary, rhs_prec + 1, None, None)
                     } else {
                         Ok(rhs)
                     }

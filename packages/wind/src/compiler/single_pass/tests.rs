@@ -19,6 +19,7 @@ use crate::realm::Realm;
 use crate::value::{ChunkId, Value};
 
 mod comments;
+mod full_compiler;
 mod root;
 mod unresolved;
 
@@ -128,13 +129,12 @@ fn single_pass_matches_ast_across_expressions_and_loops() {
 }
 
 #[test]
-fn single_pass_matches_ast_for_functions_closures_and_classes() {
+fn single_pass_matches_ast_for_functions_and_closures() {
     for source in [
         "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(10)",
         "function counter() { let n = 0; return function () { n++; return n; }; } const c = counter(); c(); c()",
         "const add = (a, b) => a + b; const twice = (x) => x * 2; twice(add(3, 4))",
         "function outer(a) { return (b) => a + b; } outer(4)(5)",
-        "class Box { constructor(v) { this.v = v; } get() { return this.v; } } const b = new Box(9); b.get()",
         "const f = function (x) { return x + 1; }; f(41)",
         "typeof 1 === \"number\"",
         "const obj = { n: 3, m() { return 1; } }; 1",
@@ -814,24 +814,15 @@ fn single_pass_leaves_other_function_values_unnamed() {
 }
 
 #[test]
-fn single_pass_class_declarations_keep_their_own_name() {
-    for (source, expected) in [
-        ("class A {} A.name", "sA"),
-        ("class A { constructor() {} } let B = A; B.name", "sA"),
-        (
-            "function t() { class A { name() {} } return A.name; } t()",
-            "sA",
-        ),
-    ] {
-        assert_parity(source);
-        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
-    }
-}
-
-#[test]
 fn unsupported_named_evaluation_still_reaches_the_ast_compiler() {
     for (source, expected) in [
         ("let f = function own() {}; f.name", "own"),
+        ("class A {} A.name", "A"),
+        ("class A { constructor() {} } let B = A; B.name", "A"),
+        (
+            "function t() { class A { name() {} } return A.name; } t()",
+            "A",
+        ),
         ("let C = class {}; C.name", "C"),
         ("let C = class Own {}; C.name", "Own"),
         ("let C = class { static name = 'own'; }; C.name", "own"),

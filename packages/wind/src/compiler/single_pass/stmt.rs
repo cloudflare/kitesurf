@@ -97,7 +97,7 @@ impl<'a> SinglePass<'a> {
             }
             // A lone function here is an Annex B extension that binds its name only when the
             // branch runs, and the others are errors. Neither can be hoisted.
-            Tk::Keyword(Kw::Let | Kw::Const | Kw::Function | Kw::Class) if !in_list => {
+            Tk::Keyword(Kw::Let | Kw::Const | Kw::Function) if !in_list => {
                 return Err(());
             }
             Tk::Keyword(Kw::Var | Kw::Let | Kw::Const) => {
@@ -105,10 +105,7 @@ impl<'a> SinglePass<'a> {
                 self.expect_semicolon()?;
             }
             Tk::Keyword(Kw::Function) => self.parse_function_decl()?,
-            Tk::Keyword(Kw::Class) => {
-                let span = self.cur_span();
-                self.compile_class_decl(span)?;
-            }
+            Tk::Keyword(Kw::Class) => return Err(()),
             Tk::Keyword(Kw::If) => return self.parse_if(),
             Tk::Keyword(Kw::While) => self.parse_while()?,
             Tk::Keyword(Kw::Do) => self.parse_do_while()?,

@@ -37,11 +37,9 @@ fn scripts_not_ending_in_an_expression_compile_once() {
         ("var a = 1, b = 2;", "undefined"),
         ("let a; const b = 2;", "undefined"),
         ("function f() { return 1; }", "undefined"),
-        ("class A { m() { return 1; } }", "undefined"),
         ("function f() { return 4; } f(); var after = 1;", "i4"),
         ("function f() { return 4; } f(); let after = 1;", "i4"),
         ("function f() { return 4; } f(); function after() {}", "i4"),
-        ("function f() { return 4; } f(); class After {}", "i4"),
         ("(function () { return 5; })(); ;", "i5"),
         ("var o = {}; o.x = 3; { var y = 1; }", "i3"),
     ]);
@@ -184,10 +182,6 @@ fn declarations_run_before_the_code_above_them() {
         ),
         ("let x; x", "undefined"),
         ("let x; typeof x; let y;", "sundefined"),
-        (
-            "var log = 'a'; log += 'b'; class C { m() { return 1; } } log + new C().m()",
-            "sab1",
-        ),
     ]);
     let early = "var run = globalThis['ev' + 'al']; run('late'); let late = 1;";
     let expected = Err("ReferenceError:Cannot access 'late' before initialization".to_string());
