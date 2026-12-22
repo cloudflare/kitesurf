@@ -4988,9 +4988,15 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         }
         .to_physical(grid.physical, grid.mode, grid.direction);
         let (x_center, y_center) = if grid.mode.is_vertical() {
-            (center_b.map(|_| center_phys.x), center_i.map(|_| center_phys.y))
+            (
+                center_b.map(|_| center_phys.x),
+                center_i.map(|_| center_phys.y),
+            )
         } else {
-            (center_i.map(|_| center_phys.x), center_b.map(|_| center_phys.y))
+            (
+                center_i.map(|_| center_phys.x),
+                center_b.map(|_| center_phys.y),
+            )
         };
         let static_pos = OofStaticPosition {
             x: desired.x,
