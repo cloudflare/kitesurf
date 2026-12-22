@@ -209,7 +209,8 @@ pub(super) fn splice(
         }
         if target.is_none()
             && let (Ok(start32), Ok(delete32)) = (u32::try_from(start), u32::try_from(delete_count))
-            && let Some(id) = charged_dense(vm, this, len + items.len() as u64)?
+            && let moved = (len - start) + items.len() as u64
+            && let Some(id) = charged_dense_range(vm, this, moved, start..len)?
         {
             let item_count = items.len() as u32;
             let new_len = len
@@ -488,15 +489,18 @@ fn dense_search(
             array_ops::index_of_dense(kind, search, from, mode)
         }
         ElementsKind::PackedValues(data) => {
-            if data.iter().any(|value| value.is_empty()) {
-                return None;
+            let mut found = None;
+            for (index, &value) in data.iter().enumerate().skip(from as usize) {
+                // A prototype can have a value for a hole.
+                if value.is_empty() {
+                    return None;
+                }
+                if search_packed(vm, value, search, mode) {
+                    found = Some(index as u32);
+                    break;
+                }
             }
-            data.iter()
-                .enumerate()
-                .skip(from as usize)
-                .find_map(|(index, &value)| {
-                    search_packed(vm, value, search, mode).then_some(index as u32)
-                })
+            found
         }
     };
     Some(found)
@@ -751,6 +755,11 @@ pub(super) fn with_index(
 }
 
 #[rustfmt::skip]
+// The inline slots of an iterator, in the order make_array_iterator defines them.
+const FIELD_TARGET: u8 = 0;
+const FIELD_INDEX: u8 = 1;
+const FIELD_KIND: u8 = 2;
+
 pub(super) fn make_array_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -765,6 +774,18 @@ pub(super) fn make_array_iterator(
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
+        if let Some(shape) = vm.intrinsics.array_iterator_shape
+            && let proto @ Some(_) = vm.intrinsics.array_iterator.proto
+        {
+            let class = SlabClass::Class2;
+            let id = fresh_object(vm, ObjectKind::Ordinary, class, shape, proto);
+            vm.heap.set_inline_value(id, FIELD_TARGET, this);
+            vm.heap
+                .set_inline_value(id, FIELD_INDEX, Value::from_i32(0));
+            vm.heap
+                .set_inline_value(id, FIELD_KIND, Value::from_i32(kind));
+            return Ok(Value::from_object(id));
+        }
         let Some(array_proto) = vm.intrinsics.array_proto else {
             return Err(err(ErrorKind::InternalError, "missing Array.prototype"));
         };
@@ -782,9 +803,13 @@ pub(super) fn make_array_iterator(
         let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
         let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
         let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
-        crate::builtins::object::define_data(vm, id, target_slot, this, PropertyFlags::WRITABLE)?;
-        crate::builtins::object::define_data(vm, id, index_slot, Value::from_i32(0), PropertyFlags::WRITABLE)?;
-        crate::builtins::object::define_data(vm, id, kind_slot, Value::from_i32(kind), PropertyFlags::WRITABLE)?;
+        // Other attributes would turn the iterator into a dictionary. No script sees the fields.
+        let flags = PropertyFlags::DEFAULT;
+        crate::builtins::object::define_data(vm, id, target_slot, this, flags)?;
+        crate::builtins::object::define_data(vm, id, index_slot, Value::from_i32(0), flags)?;
+        crate::builtins::object::define_data(vm, id, kind_slot, Value::from_i32(kind), flags)?;
+        let shape = vm.heap.header(id).shape;
+        vm.intrinsics.array_iterator_shape = (shape != ShapeId::DICT).then_some(shape);
         Ok(iterator)
     })
 }
@@ -848,12 +873,54 @@ pub(crate) fn iterator_at(
     Ok(iterator)
 }
 
+/// Advances an unchanged iterator over the elements of a typed array, or over an array element
+/// that is present. Every other case returns `None` before anything changed.
+fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
+    let Some(id) = this.as_object() else {
+        return Ok(None);
+    };
+    if Some(vm.heap.header(id).shape) != vm.intrinsics.array_iterator_shape {
+        return Ok(None);
+    }
+    let target = vm.heap.inline_value(id, FIELD_TARGET);
+    let index = vm.heap.inline_value(id, FIELD_INDEX).as_i32();
+    let (Some(source), Some(index)) = (target.as_object(), index) else {
+        return Ok(None);
+    };
+    if vm.heap.inline_value(id, FIELD_KIND).as_i32() != Some(1) || index == i32::MAX {
+        return Ok(None);
+    }
+    let value = match vm.heap.kind_of(source) {
+        ObjectKind::Array => vm
+            .heap
+            .elements_of(source)
+            .and_then(|elements| vm.heap.elements.get_elem(elements, index as u32))
+            .filter(|value| !value.is_empty()),
+        ObjectKind::TypedArray => {
+            let length = crate::builtins::typed_array::view::iteration_length(vm, target)?;
+            if length.is_none_or(|length| index as u64 >= length) {
+                return Ok(None);
+            }
+            crate::vm::property::typed_array_get(vm, source, index as u32)
+        }
+        _ => None,
+    };
+    if value.is_some() {
+        let next = Value::from_i32(index + 1);
+        vm.heap.set_inline_value(id, FIELD_INDEX, next);
+    }
+    Ok(value)
+}
+
 /// Advances an array iterator and returns its next value, or `None` at the end.
 pub(crate) fn iterator_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
 ) -> R<Option<Value>> {
+    if let Some(value) = step_in_place(vm, this)? {
+        return Ok(Some(value));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         super::iter_slots::require_own_iterator_slots(vm, this)?;

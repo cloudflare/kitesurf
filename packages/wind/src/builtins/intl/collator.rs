@@ -127,9 +127,48 @@ fn variant_compare(a: &str, b: &str) -> i32 {
         }
     }
 }
+/// Compares ASCII text by its letters and then by case, with lower case first.
+/// The second result is the order when only case differs.
+fn compare_ascii(a: &[u8], b: &[u8]) -> Option<(i32, i32)> {
+    if !a.is_ascii() || !b.is_ascii() {
+        return None;
+    }
+    let mut case = 0;
+    for (&x, &y) in a.iter().zip(b) {
+        if x == y {
+            continue;
+        }
+        let (lower_x, lower_y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if lower_x != lower_y {
+            return Some((if lower_x < lower_y { -1 } else { 1 }, 0));
+        }
+        if case == 0 {
+            case = if x.is_ascii_uppercase() { 1 } else { -1 };
+        }
+    }
+    Some((a.len().cmp(&b.len()) as i32, case))
+}
+/// The order under the default locale and options, for text that is stored as ASCII.
+fn compare_default(vm: &mut Vm, left: StringId, right: StringId) -> Option<i32> {
+    let left = vm.heap.strings.as_latin1(left)?.to_vec();
+    let (primary, case) = compare_ascii(&left, vm.heap.strings.as_latin1(right)?)?;
+    Some(if primary == 0 { case } else { primary })
+}
 fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
     let sensitivity = config.get(1).map(String::as_str).unwrap_or("variant");
     let numeric = config.get(5).map(String::as_str) == Some("true");
+    let ignores_punctuation = config.get(2).map(String::as_str) == Some("true");
+    if !numeric
+        && !ignores_punctuation
+        && sensitivity != "case"
+        && let Some((primary, case)) = compare_ascii(a.as_bytes(), b.as_bytes())
+    {
+        return if primary == 0 && sensitivity == "variant" {
+            case
+        } else {
+            primary
+        };
+    }
     let filtered_a;
     let filtered_b;
     let (a, b) = if config.get(2).map(String::as_str) == Some("true") {
@@ -233,6 +272,12 @@ fn s_locale_compare(
         let options = arg(args, 2);
         vm.root_temp(locales);
         vm.root_temp(options);
+        if locales.is_undefined()
+            && options.is_undefined()
+            && let Some(order) = compare_default(vm, left, right)
+        {
+            return Ok(Value::from_i32(order));
+        }
         let ctor = intrinsic_collator(vm)
             .ok_or_else(|| err(ErrorKind::InternalError, "Collator is missing"))?;
         vm.root_temp(ctor);
@@ -512,7 +557,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
     }
     let atom = vm.atoms.intern(COLLATOR_SLOT);
     vm.declare_global(atom, collator, true);
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     if let Ok(collator_proto) = crate::vm::get_property(vm, host, collator, proto_atom) {
         add_accessor(
             vm,

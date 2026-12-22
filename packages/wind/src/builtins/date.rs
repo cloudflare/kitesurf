@@ -270,7 +270,7 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     } else {
         component_time(vm, host, args, false)?
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let proto = get_property(vm, host, this, proto_atom)?.as_object();
     with_roots(vm, |vm| {
         let id = fresh_object(
@@ -753,7 +753,7 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let proto = Value::from_object(date_proto);
     let constructor = ctor(vm, &mut host, "Date", date_ctor, Some(date_proto));
     if let Some(id) = constructor.as_object() {
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, proto_atom, proto, PropertyFlags::NONE);
     }
     set_prop(vm, &mut host, proto, "constructor", constructor);

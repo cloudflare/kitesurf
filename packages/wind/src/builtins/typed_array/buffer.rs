@@ -259,7 +259,7 @@ fn named_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Option<
     let atom = vm.atoms.intern(name);
     let ctor = vm.global_binding(atom).map(|binding| binding.value);
     let ctor = ctor.filter(|value| value.is_object())?;
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     get_property(vm, host, ctor, proto_atom)
         .ok()
         .and_then(|value| value.as_object())
@@ -503,7 +503,7 @@ fn array_buffer_species(
     this: Value,
     default: Value,
 ) -> R<Value> {
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let ctor = get_property(vm, host, this, ctor_atom)?;
     if ctor.is_undefined() {
         return Ok(default);

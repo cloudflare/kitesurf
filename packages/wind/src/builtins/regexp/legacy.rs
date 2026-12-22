@@ -58,7 +58,7 @@ pub(super) fn intrinsic_ctor(vm: &mut Vm) -> Option<Oid> {
         return Some(id);
     }
     let proto = vm.intrinsics.regexp_proto?;
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let id = dict_value(vm, proto, ctor_atom)?.as_object()?;
     (vm.heap.kind_of(id) == ObjectKind::NativeFn).then_some(id)
 }

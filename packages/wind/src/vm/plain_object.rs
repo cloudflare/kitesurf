@@ -7,6 +7,7 @@
 
 use smallvec::SmallVec;
 
+use crate::builtins::object::LAZY_TEXT_FLAG;
 use crate::atom::Atom;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
@@ -34,11 +35,13 @@ pub(crate) struct NamedProperty {
 pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
 
 /// Whether only the shape or dictionary of this object can hold a property called `atom`. An
-/// element answers to an index as well, and it takes precedence over a name.
+/// element answers to an index as well, and it takes precedence over a name. So does a character
+/// of a `String` object that does not have its properties yet.
 fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    let named_only = header.elements.is_none() && header.flags & LAZY_TEXT_FLAG == 0;
     header.kind == ObjectKind::Ordinary
         && header.shape != ShapeId::PROXY
-        && (header.elements.is_none() || atom_index(vm, atom).is_none())
+        && (named_only || atom_index(vm, atom).is_none())
 }
 
 fn accepts_writes(flags: PropertyFlags) -> bool {
@@ -180,6 +183,7 @@ fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool
     let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
     if header.kind != ObjectKind::Ordinary
         || header.shape == ShapeId::PROXY
+        || header.flags & LAZY_TEXT_FLAG != 0
         || vm.global_object == Some(id)
         || elements.is_some_and(|elements| !elements.is_empty())
     {

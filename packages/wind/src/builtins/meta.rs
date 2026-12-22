@@ -72,8 +72,8 @@ fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else {
         return;
     };
-    let name_atom = vm.atoms.intern("name");
-    let length_atom = vm.atoms.intern("length");
+    let name_atom = crate::atom::Atom::NAME;
+    let length_atom = crate::atom::Atom::LENGTH;
     let _ = with_roots(vm, |vm| {
         let value = sval(vm, name);
         vm.root_temp(value);
@@ -150,7 +150,7 @@ pub(crate) fn install_ctor(
     if let Some(proto_id) = proto
         && let Some(id) = native.as_object()
     {
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             id,
@@ -262,7 +262,7 @@ fn existing_text(vm: &mut Vm, id: ObjectId, name: &str) -> Option<String> {
 }
 
 fn existing_length(vm: &mut Vm, id: ObjectId) -> Option<u32> {
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     let value = own_entry(vm, id, atom)?.value;
     if let Some(int) = value.as_i32() {
         return u32::try_from(int).ok();

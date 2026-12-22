@@ -300,7 +300,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         if computes_properties(header) || vm.global_object == Some(id) {
             return false;
         }
-        if creates_on_first_use(header, atom) {
+        if creates_on_first_use(vm, header, atom) {
             return false;
         }
         if is_length && header.kind != ObjectKind::Ordinary {
@@ -485,7 +485,7 @@ fn own_property_again(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) 
 
 fn judge(vm: &Vm, header: ObjHeader, atom: Atom, own: Option<OwnEntry>) -> Own {
     let Some((flags, value, setter)) = own else {
-        return if creates_on_first_use(header, atom) {
+        return if creates_on_first_use(vm, header, atom) {
             Own::Other
         } else {
             Own::Missing
@@ -540,7 +540,7 @@ pub(crate) fn find(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Found> {
 /// already rules out an own property, except where all shapes look alike to the site.
 pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -> Option<Accessor> {
     let header = vm.heap.header(id);
-    if computes_properties(header) || creates_on_first_use(header, atom) {
+    if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
     }
     if any_shape || header.shape == ShapeId::DICT {

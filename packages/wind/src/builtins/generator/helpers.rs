@@ -214,7 +214,7 @@ fn create_ctor(
     }
     vm.heap.set_header(native_id, &header);
     crate::builtins::object::set_function_meta(vm, native, name, length as u32);
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     crate::builtins::object::define_data(vm, native_id, proto_atom, proto, PropertyFlags::NONE)?;
     if declare_global {
         vm.declare_global(atom, native, true);
@@ -414,7 +414,7 @@ pub(super) fn install_iterator_natives(
                 ),
             ],
         )?;
-        let constructor_atom = vm.atoms.intern("constructor");
+        let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
         let generator_func_proto =
             crate::vm::get_property(vm, host, generator_proto, constructor_atom)?;
         vm.root_temp(generator_func_proto);

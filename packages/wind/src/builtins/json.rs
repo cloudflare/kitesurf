@@ -17,9 +17,11 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
-    Vm, delete_property, get_element, get_own_property_desc, get_property, has_property, ops,
-    own_enumerable_keys,
+    Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
+
+#[path = "json_scan.rs"]
+mod scan;
 
 const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
@@ -121,7 +123,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
-    let length_atom = vm.atoms.intern("length");
+    let length_atom = crate::atom::Atom::LENGTH;
     let length = get_property(vm, host, value, length_atom)?;
     vm.root_temp(length);
     to_length(vm, host, length)
@@ -380,63 +382,6 @@ fn quote_key(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<String>
         return Err(err(ErrorKind::TypeError, "invalid JSON key"));
     };
     quote_value_string(vm, id)
-}
-
-fn contains_special(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    visited: &mut rustc_hash::FxHashSet<ObjectId>,
-    depth: usize,
-) -> R<bool> {
-    super::check_json_depth(depth)?;
-    let Some(id) = value.as_object() else {
-        return Ok(value.is_bigint());
-    };
-    if !visited.insert(id) {
-        return Ok(false);
-    }
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy
-        || header.kind == ObjectKind::Host
-        || header.shape == ShapeId::PROXY
-        || is_raw_json(vm, id)
-        || is_boxed_wrapper(vm, id)
-        || super::number::boxed_tag_name(vm, id).is_some()
-        || super::json_codec::needs_lookup(&header)
-    {
-        return Ok(true);
-    }
-    let to_json = vm.atoms.intern("toJSON");
-    if has_property(vm, host, value, to_json)? {
-        return Ok(true);
-    }
-    if is_array_value(vm, host, value)? {
-        let length = length_of(vm, host, value)?;
-        for index in 0..length as u32 {
-            // A hole reads the prototype chain, which the fast writer does not.
-            let Some(item) = super::object::element_value(vm, id, index) else {
-                return Ok(true);
-            };
-            if contains_special(vm, host, item, visited, depth + 1)? {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    let keys = own_enumerable_keys(vm, host, value)?;
-    for key in keys {
-        if let Some(desc) = get_own_property_desc(vm, host, value, key)?
-            && desc.is_accessor()
-        {
-            return Ok(true);
-        }
-        let item = get_element(vm, host, value, key)?;
-        if contains_special(vm, host, item, visited, depth + 1)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn build_property_list(
@@ -738,7 +683,7 @@ fn stringify_native(
         };
         let fast = replacer_fn.is_none()
             && property_list.is_none()
-            && !contains_special(vm, host, value, &mut Default::default(), 0)?;
+            && !scan::needs_full_serializer(vm, value)?;
         if fast {
             let space = if gap.is_empty() {
                 None

@@ -557,7 +557,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let Some(ctor) = named_ctor(vm, host, "Uint8Array") else {
         return;
     };
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let Ok(proto_value) = get_property(vm, host, ctor, proto_atom) else {
         return;
     };

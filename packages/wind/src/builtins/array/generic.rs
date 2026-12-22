@@ -189,7 +189,7 @@ pub(super) fn has_at(
             return proxy::proxy_has(vm, host, id, atom);
         }
         if header.kind == ObjectKind::TypedArray {
-            let length_atom = vm.atoms.intern("length");
+            let length_atom = crate::atom::Atom::LENGTH;
             let value = get_property(vm, host, Value::from_object(id), length_atom)?;
             if let Some(length) = value.as_f64()
                 && (index as f64) < length
@@ -203,6 +203,7 @@ pub(super) fn has_at(
             return Ok(true);
         }
         let atom = index_atom(vm, index);
+        let header = crate::vm::observe_closure_meta(vm, id, header, atom);
         if own_has_atom(vm, header, atom) {
             return Ok(true);
         }
@@ -328,7 +329,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
         return;
     }
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
@@ -370,6 +371,11 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
 
 /// Returns true when an array's elements storage contains a hole.
 pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
+    range_has_holes(vm, id, 0..u64::MAX)
+}
+
+/// Returns true when `range` contains a hole, or when the storage is sparse.
+fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool {
     let Some(kind) = vm
         .heap
         .elements_of(id)
@@ -379,7 +385,11 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
     };
     match kind {
         ElementsKind::Sparse(_) => true,
-        ElementsKind::PackedValues(data) => data.iter().any(|value| value.is_empty()),
+        ElementsKind::PackedValues(data) => {
+            let end = range.end.min(data.len() as u64) as usize;
+            let start = range.start.min(end as u64) as usize;
+            data[start..end].iter().any(|value| value.is_empty())
+        }
         _ => false,
     }
 }
@@ -387,10 +397,21 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
 /// Returns a mutable dense array without holes after charging the `units` its fast path does;
 /// the generic fallback is charged per element access instead.
 pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<ObjectId>> {
+    charged_dense_range(vm, target, units, 0..u64::MAX)
+}
+
+/// Like `charged_dense`, for an operation that touches only the elements in `range`. Looking for
+/// holes in the others would make each small change to a long array linear.
+pub(super) fn charged_dense_range(
+    vm: &mut Vm,
+    target: Value,
+    units: u64,
+    range: core::ops::Range<u64>,
+) -> R<Option<ObjectId>> {
     let Some(id) = target.as_object() else {
         return Ok(None);
     };
-    if !dense_mutable(vm, id) || elements_have_holes(vm, id) {
+    if !dense_mutable(vm, id) || range_has_holes(vm, id, range) {
         return Ok(None);
     }
     vm.charge_work(units)?;
@@ -409,6 +430,7 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
         {
             return false;
         }
+        let header = crate::vm::observe_closure_meta(vm, proto, header, atom);
         if own_has_element(vm, proto, header, index) || own_has_atom(vm, header, atom) {
             return false;
         }
@@ -710,7 +732,7 @@ pub(super) fn species_info(
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return Ok(Species::Array);
     }
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if crate::builtins::object::get_global(vm, "Array")
         .is_some_and(|array| array.to_bits() == ctor.to_bits())

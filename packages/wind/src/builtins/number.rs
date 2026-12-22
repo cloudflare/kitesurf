@@ -6,6 +6,7 @@
 
 use super::bigint_ops;
 use super::object::{define_data, get_global};
+use crate::atom::Atom;
 use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
@@ -67,30 +68,38 @@ fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
     }
     vm.heap.get_inline(id, 0)
 }
-/// Allocates a `String` exotic wrapper with own length and code-unit indices.
+/// Allocates a `String` exotic wrapper with an own length. Its characters become properties when
+/// something looks at one or lists the keys, which is rare.
 pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: StringId) -> R<Value> {
     with_roots(vm, |vm| {
         let value = boxed_wrapper(vm, proto, BOX_TAG_STRING, Value::from_string(id))?;
         vm.root_temp(value);
-        let Some(oid) = value.as_object() else {
+        let Some(object) = value.as_object() else {
             return Ok(value);
         };
-        let len = vm.heap.strings.len(id);
-        let length_atom = vm.atoms.intern("length");
-        define_data(
-            vm,
-            oid,
-            length_atom,
-            Value::from_number(f64::from(len)),
-            PropertyFlags::NONE,
-        )?;
-        for index in 0..len {
-            let atom = vm.atoms.intern(&index.to_string());
-            let unit = crate::builtins::object::str_idx(vm, id, index);
-            define_data(vm, oid, atom, unit, PropertyFlags::ENUMERABLE)?;
-        }
+        let length = Value::from_number(f64::from(vm.heap.strings.len(id)));
+        define_data(vm, object, Atom::LENGTH, length, PropertyFlags::NONE)?;
+        let mut header = vm.heap.header(object);
+        header.flags |= super::object::LAZY_TEXT_FLAG;
+        vm.heap.set_header(object, &header);
         Ok(value)
     })
+}
+/// Creates the properties that `make_string_wrapper` left out.
+pub(crate) fn define_characters(vm: &mut Vm, object: ObjectId) {
+    let mut header = vm.heap.header(object);
+    header.flags &= !super::object::LAZY_TEXT_FLAG;
+    vm.heap.set_header(object, &header);
+    let Some(id) = boxed_string_id(vm, Value::from_object(object)) else {
+        return;
+    };
+    for index in 0..vm.heap.strings.len(id) {
+        let atom = vm.atoms.intern(&index.to_string());
+        let unit = crate::builtins::object::str_idx(vm, id, index);
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+            dict.insert(atom, PropertyFlags::ENUMERABLE, unit, Value::UNDEFINED);
+        }
+    }
 }
 /// Allocates a `Number` wrapper with the given numeric value.
 pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: f64) -> R<Value> {
@@ -149,7 +158,7 @@ pub(crate) fn new_target_prototype(
     this: Value,
     fallback: Option<ObjectId>,
 ) -> R<Option<ObjectId>> {
-    let atom = vm.atoms.intern("prototype");
+    let atom = crate::atom::Atom::PROTOTYPE;
     let value = get_property(vm, host, this, atom)?;
     Ok(value.as_object().or(fallback))
 }
@@ -204,12 +213,12 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     let Some(proto) = vm.intrinsics.boolean_proto else {
         return Ok(());
     };
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
     crate::builtins::object::set_function_meta(vm, value, "Boolean", 1);
     let proto_value = Value::from_object(proto);
     if let Some(id) = value.as_object() {
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = crate::builtins::object::define_data(
             vm,
             id,
@@ -238,7 +247,7 @@ pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
     }
     if let Some(symbol) = source.as_symbol() {
         let proto = if let Some(ctor) = get_global(vm, "Symbol") {
-            let atom = vm.atoms.intern("prototype");
+            let atom = crate::atom::Atom::PROTOTYPE;
             get_property(vm, host, ctor, atom)
                 .ok()
                 .and_then(|proto| proto.as_object())
@@ -678,7 +687,7 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         set_function_metadata(vm, &mut host, constructor, "Number", 1);
         let proto_value = Value::from_object(proto);
         if let Some(constructor_id) = constructor.as_object() {
-            let prototype_atom = vm.atoms.intern("prototype");
+            let prototype_atom = crate::atom::Atom::PROTOTYPE;
             let _ = define_data(
                 vm,
                 constructor_id,
