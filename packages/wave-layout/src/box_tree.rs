@@ -394,6 +394,14 @@ impl BoxTree {
         self.styles.len()
     }
 
+    /// Whether any box in the tree uses or names an anchor.
+    #[inline]
+    pub fn uses_anchors(&self) -> bool {
+        self.styles
+            .iter()
+            .any(|style| style.anchor_rare().is_some())
+    }
+
     /// Store non-default metadata and return its side-table index.
     #[inline]
     pub fn push_meta(&mut self, meta: BoxMetadata) -> u32 {

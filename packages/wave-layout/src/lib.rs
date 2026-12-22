@@ -252,6 +252,10 @@ impl LayoutEngine {
         } else if reuse_allowed {
             sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
         }
+        if self.boxes.uses_anchors() {
+            reuse_allowed = false;
+            self.cache.clear();
+        }
         if !reuse_allowed {
             self.prev_fragments.clear();
         }

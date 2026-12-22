@@ -5,6 +5,7 @@
 //! Tests for the layout stage; they use crate internals.
 mod abs_filters_width;
 mod abspos_containing_block;
+mod anchor_position;
 mod attribute_sizes;
 mod block_align_content;
 mod block_alignment_and_margins;

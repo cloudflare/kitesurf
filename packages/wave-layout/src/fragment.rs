@@ -142,6 +142,8 @@ const FLAG_TABLE_PART: u32 = 1 << 13;
 const FLAG_IS_FIXED_POSITION: u32 = 1 << 14;
 const FLAG_IS_INLINE_LEVEL: u32 = 1 << 15;
 const FLAG_SKIPS_CONTENTS: u32 = 1 << 16;
+const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
+const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -370,6 +372,20 @@ impl Fragment {
     #[inline]
     pub fn set_fixed_position(&mut self, value: bool) {
         self.set_flag(FLAG_IS_FIXED_POSITION, value);
+    }
+
+    /// Record the axes whose auto insets and margins resolve to zero: bit 0 horizontal.
+    #[inline]
+    pub fn set_anchor_zero_axes(&mut self, axes: u8) {
+        self.set_flag(FLAG_ANCHOR_ZERO_X, axes & 1 != 0);
+        self.set_flag(FLAG_ANCHOR_ZERO_Y, axes & 2 != 0);
+    }
+
+    /// The axes an anchor placed the box in, as `set_anchor_zero_axes` recorded them.
+    #[inline]
+    pub fn anchor_zero_axes(&self) -> u8 {
+        u8::from(self.flags & FLAG_ANCHOR_ZERO_X != 0)
+            | (u8::from(self.flags & FLAG_ANCHOR_ZERO_Y != 0) << 1)
     }
 
     #[inline]

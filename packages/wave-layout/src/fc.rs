@@ -4,6 +4,7 @@
 
 //! Formatting context dispatch and shared mutable layout context.
 
+pub(crate) mod anchor;
 pub mod block;
 pub mod fieldset;
 pub mod flex;
@@ -62,6 +63,8 @@ pub struct LayoutCtx<'a> {
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
     flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
+    /// Anchor names of the box tree, built on the first anchor query of a pass.
+    pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -93,6 +96,7 @@ impl<'a> LayoutCtx<'a> {
             inline_scratch: None,
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
+            anchors: std::cell::OnceCell::new(),
         }
     }
 

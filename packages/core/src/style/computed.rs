@@ -891,6 +891,9 @@ impl DomHandle {
         if let Some(used) = self.sticky_inset_used_value(doc, node, styles, id, cx) {
             value = used;
         }
+        if let Some(used) = anchor_zero_inset_used_value(doc, node, id, &value, cx) {
+            value = used;
+        }
 
         let unresolved = unresolved_alternative(styles, id, &value);
         Some(CdpComputedProp::resolved(
@@ -1364,6 +1367,33 @@ fn is_margin_longhand(id: LonghandId) -> bool {
             | LonghandId::MarginInlineStart
             | LonghandId::MarginInlineEnd
     )
+}
+
+/// An inset or margin that an anchor places reports `auto` as `0px`.
+fn anchor_zero_inset_used_value(
+    doc: &WaveDoc,
+    node: NodeId,
+    id: LonghandId,
+    value: &str,
+    cx: &LonghandContext,
+) -> Option<String> {
+    if !cx.has_layout_box() || value != "auto" {
+        return None;
+    }
+    let horizontal = match id {
+        LonghandId::Left | LonghandId::Right | LonghandId::MarginLeft | LonghandId::MarginRight => {
+            true
+        }
+        LonghandId::Top | LonghandId::Bottom | LonghandId::MarginTop | LonghandId::MarginBottom => {
+            false
+        }
+        _ => return None,
+    };
+    let tree = doc.layout.fragments();
+    let &frag_id = tree.fragments_for_node(node).first()?;
+    let axes = tree.get(frag_id)?.anchor_zero_axes();
+    let bit = if horizontal { 1 } else { 2 };
+    (axes & bit != 0).then(|| "0px".to_string())
 }
 
 fn resolved_box_edge(

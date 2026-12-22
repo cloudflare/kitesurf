@@ -6,6 +6,7 @@
 
 use crate::box_tree::{BoxKind, BoxMetadata};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate};
+use crate::fc::anchor;
 use crate::fc::block::ratio_border_box;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
@@ -451,14 +452,30 @@ pub(crate) fn place_oof_candidates(
         let cb_direction = boxes
             .style(cb_box)
             .map_or(Direction::Ltr, |style| style.direction);
+        let anchors = anchor::Anchors::resolve(
+            ctx,
+            candidate.box_id,
+            cb_box,
+            cb_fragment,
+            cb_padding_rect,
+            PhysicalSize {
+                width: cb_w,
+                height: cb_h,
+            },
+            style,
+        );
         let mode = style.writing_mode;
         let basis = Some(if mode.is_vertical() { cb_h } else { cb_w });
         let padding = resolved_padding(style, basis);
         let border = resolved_border(style);
         let extra_w = padding.left + padding.right + border.left + border.right;
         let extra_h = padding.top + padding.bottom + border.top + border.bottom;
-        let margin = style.margin.map(|v| resolve_length(v, basis));
-        let [top, right, bottom, left] = style.inset;
+        let margin = anchors
+            .margins(style.margin)
+            .map(|v| resolve_length(v, basis));
+        let [top, right, bottom, left] = anchors.insets(style.inset);
+        let width_lp = anchors.width(style.width);
+        let height_lp = anchors.height(style.height);
         let h_insets = [
             resolve_length(left, Some(cb_w)),
             resolve_length(right, Some(cb_w)),
@@ -475,7 +492,7 @@ pub(crate) fn place_oof_candidates(
         let mut horizontal = AxisInput {
             cb: cb_w,
             insets: h_insets,
-            size: resolve_length(style.width, Some(cb_w))
+            size: resolve_length(width_lp, Some(cb_w))
                 .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing)),
             margins: [margin[3], margin[1]],
             static_offset: static_pos.x + origin.x - cb.x,
@@ -486,7 +503,7 @@ pub(crate) fn place_oof_candidates(
         let mut vertical = AxisInput {
             cb: cb_h,
             insets: v_insets,
-            size: resolve_length(style.height, Some(cb_h))
+            size: resolve_length(height_lp, Some(cb_h))
                 .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing)),
             margins: [margin[0], margin[2]],
             static_offset: static_pos.y + origin.y - cb.y,
@@ -494,8 +511,8 @@ pub(crate) fn place_oof_candidates(
             block: !mode.is_vertical(),
             static_end: static_pos.y_end,
         };
-        let spec_w = resolve_size(style.width, Some(cb_w), extra_w, style.box_sizing);
-        let spec_h = resolve_size(style.height, Some(cb_h), extra_h, style.box_sizing);
+        let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing);
+        let spec_h = resolve_size(height_lp, Some(cb_h), extra_h, style.box_sizing);
         let ratio = effective_ratio(style, &meta);
         let border_box = ratio_border_box(style);
         let (pref_w, pref_h) = match ratio {
@@ -517,15 +534,15 @@ pub(crate) fn place_oof_candidates(
         let mut content_w = pref_w;
         let mut content_h = pref_h;
         // Only `auto` stretches between insets; the content keywords keep their own size.
-        if !is_table && style.width.is_auto() {
+        if !is_table && width_lp.is_auto() && anchors.stretches(true) {
             content_w = content_w
                 .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
         }
-        if !is_table && style.height.is_auto() {
+        if !is_table && height_lp.is_auto() && anchors.stretches(false) {
             content_h = content_h
                 .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
         }
-        let both_auto = style.width.is_auto() && style.height.is_auto();
+        let both_auto = width_lp.is_auto() && height_lp.is_auto();
         if ratio.is_some() && both_auto {
             if mode.is_vertical() {
                 if let Some(h) = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h) {
@@ -640,7 +657,7 @@ pub(crate) fn place_oof_candidates(
         let block_stretched = v_insets[0].is_some() && v_insets[1].is_some();
         let ratio_auto_block = !mode.is_vertical()
             && kind != BoxKind::Replaced
-            && style.height.is_auto()
+            && height_lp.is_auto()
             && ratio.is_some()
             && !block_stretched
             && spec_h.is_none();
@@ -688,6 +705,22 @@ pub(crate) fn place_oof_candidates(
         if v_insets[0].is_none() && v_insets[1].is_none() {
             y += ancestor_y;
         }
+        if anchors.fallback_center(true) && h_insets[0].is_none() && h_insets[1].is_none() {
+            x = cb.x + (cb_w - width) * 0.5;
+        }
+        if anchors.fallback_center(false) && v_insets[0].is_none() && v_insets[1].is_none() {
+            y -= height * 0.5;
+        }
+        if let Some(area) = anchors.area() {
+            x = cb.x + area.x(width);
+            y = cb.y + area.y(height);
+        }
+        if let Some(center) = anchors.center(true) {
+            x = cb.x + center - width * 0.5;
+        }
+        if let Some(center) = anchors.center(false) {
+            y = cb.y + center - height * 0.5;
+        }
         let rect = PhysicalRect {
             x,
             y,
@@ -698,6 +731,7 @@ pub(crate) fn place_oof_candidates(
             fragment.border_rect = rect;
             fragment.set_positioned(true);
             fragment.set_fixed_position(viewport_fixed);
+            fragment.set_anchor_zero_axes(anchors.zero_axes());
         }
         ctx.fragments
             .set_margin(frag_id, edges(vm_start, hm_end, vm_end, hm_start));
@@ -831,7 +865,7 @@ fn oof_ancestor_offset(
     offset
 }
 
-fn fragment_origin_to(
+pub(crate) fn fragment_origin_to(
     ctx: &LayoutCtx<'_>,
     mut fragment: FragmentId,
     stop: FragmentId,

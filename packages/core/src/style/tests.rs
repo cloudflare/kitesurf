@@ -4,6 +4,7 @@
 
 //! Tests for the style stage; they use crate internals.
 
+mod anchor_position_computed;
 mod animated_iframe;
 mod animation_clock;
 mod animation_fill_mode;

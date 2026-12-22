@@ -16,7 +16,7 @@ use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::{FontStyle, GenericFamily};
 
 use style::counter_style::CounterStyle;
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, LonghandId};
 use style::Atom;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
@@ -44,8 +44,14 @@ use style::values::generics::length::LengthPercentageOrAuto as StyloLengthPercen
 use style::values::generics::grid::{
     RepeatCount, TrackBreadth, TrackListValue, TrackSize as StyloTrackSize,
 };
-use style::values::generics::position::PreferredRatio;
+use style::properties::style_structs::Position;
+use style::values::computed::position::{AnchorSide as StyloAnchorSide, PositionAreaAxis};
+use style::values::computed::PositionArea as StyloPositionArea;
+use style::values::generics::length::AnchorSizeKeyword;
+use style::values::generics::position::{AnchorSideKeyword, PreferredRatio, TreeScoped};
 use style::values::specified::align::AlignFlags;
+use style::values::specified::position::{PositionAnchorKeyword, PositionAreaTrack};
+use style::values::DashedIdent;
 use style::values::specified::text::TextOverflowSide;
 use style::values::CustomIdent;
 use style::OwnedSlice;
@@ -537,6 +543,93 @@ pub struct GridRareStyle {
     pub row_end: Option<NamedGridLine>,
 }
 
+/// Which side of the anchor an `anchor()` function asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorSide {
+    Inside,
+    Outside,
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+    Center,
+    /// A percentage between the axis's start and end sides.
+    Percent(f32),
+}
+
+/// Which size of the anchor an `anchor-size()` function asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnchorSizeKind {
+    /// No keyword: the axis of the property the function is used in.
+    PropertyAxis,
+    Width,
+    Height,
+    Block,
+    Inline,
+    SelfBlock,
+    SelfInline,
+}
+
+/// What an `anchor()` or `anchor-size()` function reads from its anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorFnKind {
+    Side(AnchorSide),
+    Size(AnchorSizeKind),
+}
+
+/// An `anchor()` or `anchor-size()` function kept for layout-time resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorFn {
+    /// The anchor name, or `None` for the default anchor of `position-anchor`.
+    pub name: Option<Atom>,
+    pub kind: AnchorFnKind,
+    /// The fallback length, or `None` when the property keeps its initial value.
+    pub fallback: Option<LengthPctAuto>,
+}
+
+/// One axis of `position-area`: which track around the anchor the box spans.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AreaTrack {
+    Start,
+    Center,
+    End,
+    SpanStart,
+    SpanEnd,
+    SpanAll,
+}
+
+/// `position-area` resolved to the two physical axes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnchorArea {
+    pub inline_track: AreaTrack,
+    pub block_track: AreaTrack,
+}
+
+/// Anchor properties kept for layout-time resolution, out of line on [`BoxStyle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorRare {
+    /// Anchor functions of top, right, bottom, and left.
+    pub insets: [Option<AnchorFn>; 4],
+    /// Anchor functions of margin top, right, bottom, and left.
+    pub margins: [Option<AnchorFn>; 4],
+    /// Anchor functions of width and height.
+    pub sizes: [Option<AnchorFn>; 2],
+    /// The names this box is an anchor for.
+    pub names: Box<[Atom]>,
+    /// The names `anchor-scope` scopes to this box's subtree.
+    pub scope: Box<[Atom]>,
+    pub scope_all: bool,
+    /// The `position-anchor` name, when it names one.
+    pub default_anchor: Option<Atom>,
+    pub area: Option<AnchorArea>,
+    pub justify_anchor_center: bool,
+    pub align_anchor_center: bool,
+}
+
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RareBoxStyle {
@@ -554,6 +647,7 @@ pub struct RareBoxStyle {
     pub text_overflow_ellipsis: bool,
     pub contain_intrinsic_width: Option<f32>,
     pub contain_intrinsic_height: Option<f32>,
+    pub anchor: Option<Box<AnchorRare>>,
 }
 
 /// Deferred transform coefficients in border-box width and height.
@@ -985,6 +1079,12 @@ impl BoxStyle {
     #[inline]
     pub fn grid_rare(&self) -> Option<&GridRareStyle> {
         self.rare.as_ref().and_then(|rare| rare.grid.as_deref())
+    }
+
+    /// Anchor properties when the box names, scopes, or uses an anchor.
+    #[inline]
+    pub fn anchor_rare(&self) -> Option<&AnchorRare> {
+        self.rare.as_ref().and_then(|rare| rare.anchor.as_deref())
     }
 
     /// Whether `text-transform` requests uppercase mapping.
@@ -1745,6 +1845,88 @@ impl StyleHasher {
         self.bool(rare.text_overflow_ellipsis);
         self.opt_f32(rare.contain_intrinsic_width);
         self.opt_f32(rare.contain_intrinsic_height);
+        match &rare.anchor {
+            Some(anchor) => {
+                self.u8(1);
+                self.anchor_rare(anchor);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn anchor_rare(&mut self, anchor: &AnchorRare) {
+        for slot in anchor
+            .insets
+            .iter()
+            .chain(anchor.margins.iter())
+            .chain(anchor.sizes.iter())
+        {
+            match slot {
+                Some(f) => {
+                    self.u8(1);
+                    match &f.name {
+                        Some(name) => {
+                            self.u8(1);
+                            self.str(name);
+                        }
+                        None => self.u8(0),
+                    }
+                    match f.kind {
+                        AnchorFnKind::Side(side) => {
+                            self.u8(1);
+                            match side {
+                                AnchorSide::Percent(p) => {
+                                    self.u8(1);
+                                    self.f32(p);
+                                }
+                                other => {
+                                    self.u8(0);
+                                    self.u8(anchor_side_tag(other));
+                                }
+                            }
+                        }
+                        AnchorFnKind::Size(kind) => {
+                            self.u8(2);
+                            self.u8(kind as u8);
+                        }
+                    }
+                    match f.fallback {
+                        Some(value) => {
+                            self.u8(1);
+                            self.lpa(value);
+                        }
+                        None => self.u8(0),
+                    }
+                }
+                None => self.u8(0),
+            }
+        }
+        self.u32(anchor.names.len() as u32);
+        for name in anchor.names.iter() {
+            self.str(name);
+        }
+        self.u32(anchor.scope.len() as u32);
+        for name in anchor.scope.iter() {
+            self.str(name);
+        }
+        self.bool(anchor.scope_all);
+        match &anchor.default_anchor {
+            Some(name) => {
+                self.u8(1);
+                self.str(name);
+            }
+            None => self.u8(0),
+        }
+        match anchor.area {
+            Some(area) => {
+                self.u8(1);
+                self.u8(area.inline_track as u8);
+                self.u8(area.block_track as u8);
+            }
+            None => self.u8(0),
+        }
+        self.bool(anchor.justify_anchor_center);
+        self.bool(anchor.align_anchor_center);
     }
 
     fn grid_rare(&mut self, grid: &GridRareStyle) {
@@ -2149,6 +2331,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content_pieces = content_pieces(cv.get_content());
     let contain_intrinsic_width = contain_intrinsic_length(pos.get_contain_intrinsic_width());
     let contain_intrinsic_height = contain_intrinsic_length(pos.get_contain_intrinsic_height());
+    let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
     let has_rare = transform.is_some()
         || transform_state.is_some()
         || transform_origin_pct != [0.5, 0.5]
@@ -2163,7 +2346,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || column_span != ColumnSpan::None
         || text_overflow_ellipsis
         || contain_intrinsic_width.is_some()
-        || contain_intrinsic_height.is_some();
+        || contain_intrinsic_height.is_some()
+        || anchor_rare_value.is_some();
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
@@ -2180,6 +2364,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             text_overflow_ellipsis,
             contain_intrinsic_width,
             contain_intrinsic_height,
+            anchor: anchor_rare_value,
         })
     });
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
@@ -3166,8 +3351,291 @@ fn calc_size_value(
 
 map_fn!(size_value(value: &Size) -> LengthPctAuto; Size::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), Size::Auto => LengthPctAuto::Auto, Size::Stretch | Size::WebkitFillAvailable => LengthPctAuto::Stretch, Size::MinContent => LengthPctAuto::MinContent, Size::MaxContent => LengthPctAuto::MaxContent, Size::FitContent | Size::FitContentFunction(_) => LengthPctAuto::FitContent, Size::CalcSizeFunction(f) => calc_size_value(f), Size::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, size_value), Size::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercentage(lp) => LengthPctAuto::from_lp(&lp.0), MaxSize::MinContent => LengthPctAuto::MinContent, MaxSize::MaxContent => LengthPctAuto::MaxContent, MaxSize::FitContent | MaxSize::FitContentFunction(_) => LengthPctAuto::FitContent, MaxSize::CalcSizeFunction(f) => calc_size_value(f), MaxSize::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, max_size_value), MaxSize::None | MaxSize::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto, MaxSize::Stretch | MaxSize::WebkitFillAvailable => LengthPctAuto::Stretch);
-map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Px(0.0), margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
+
+const MAX_ANCHOR_NAMES: usize = 64;
+
+fn anchor_fn_name(value: &TreeScoped<DashedIdent>) -> Option<Atom> {
+    (!value.value.0.is_empty()).then(|| value.value.0.clone())
+}
+
+fn anchor_side_value(side: &StyloAnchorSide) -> AnchorSide {
+    match side {
+        StyloAnchorSide::Percentage(p) => AnchorSide::Percent(p.0),
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Inside) => AnchorSide::Inside,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Outside) => AnchorSide::Outside,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Top) => AnchorSide::Top,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Right) => AnchorSide::Right,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Bottom) => AnchorSide::Bottom,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Left) => AnchorSide::Left,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Start) => AnchorSide::Start,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::End) => AnchorSide::End,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::SelfStart) => AnchorSide::SelfStart,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::SelfEnd) => AnchorSide::SelfEnd,
+        StyloAnchorSide::Keyword(AnchorSideKeyword::Center) => AnchorSide::Center,
+    }
+}
+
+fn anchor_side_tag(side: AnchorSide) -> u8 {
+    match side {
+        AnchorSide::Inside => 0,
+        AnchorSide::Outside => 1,
+        AnchorSide::Top => 2,
+        AnchorSide::Right => 3,
+        AnchorSide::Bottom => 4,
+        AnchorSide::Left => 5,
+        AnchorSide::Start => 6,
+        AnchorSide::End => 7,
+        AnchorSide::SelfStart => 8,
+        AnchorSide::SelfEnd => 9,
+        AnchorSide::Center => 10,
+        AnchorSide::Percent(_) => 11,
+    }
+}
+
+fn anchor_size_kind(size: AnchorSizeKeyword) -> AnchorSizeKind {
+    match size {
+        AnchorSizeKeyword::None => AnchorSizeKind::PropertyAxis,
+        AnchorSizeKeyword::Width => AnchorSizeKind::Width,
+        AnchorSizeKeyword::Height => AnchorSizeKind::Height,
+        AnchorSizeKeyword::Block => AnchorSizeKind::Block,
+        AnchorSizeKeyword::Inline => AnchorSizeKind::Inline,
+        AnchorSizeKeyword::SelfBlock => AnchorSizeKind::SelfBlock,
+        AnchorSizeKeyword::SelfInline => AnchorSizeKind::SelfInline,
+    }
+}
+
+fn inset_anchor_fn(value: &Inset) -> Option<AnchorFn> {
+    match value {
+        Inset::AnchorFunction(f) => Some(AnchorFn {
+            name: anchor_fn_name(&f.target_element),
+            kind: AnchorFnKind::Side(anchor_side_value(&f.side)),
+            fallback: f.fallback.as_ref().map(|fb| inset_value(fb)),
+        }),
+        Inset::AnchorSizeFunction(f) => Some(AnchorFn {
+            name: anchor_fn_name(&f.target_element),
+            kind: AnchorFnKind::Size(anchor_size_kind(f.size)),
+            fallback: f.fallback.as_ref().map(|fb| inset_value(fb)),
+        }),
+        Inset::LengthPercentage(_) | Inset::Auto | Inset::AnchorContainingCalcFunction(_) => None,
+    }
+}
+
+fn margin_anchor_fn(value: &Margin) -> Option<AnchorFn> {
+    match value {
+        Margin::AnchorSizeFunction(f) => Some(AnchorFn {
+            name: anchor_fn_name(&f.target_element),
+            kind: AnchorFnKind::Size(anchor_size_kind(f.size)),
+            fallback: f.fallback.as_ref().map(|fb| margin_value(fb)),
+        }),
+        _ => None,
+    }
+}
+
+fn size_anchor_fn(value: &Size) -> Option<AnchorFn> {
+    match value {
+        Size::AnchorSizeFunction(f) => Some(AnchorFn {
+            name: anchor_fn_name(&f.target_element),
+            kind: AnchorFnKind::Size(anchor_size_kind(f.size)),
+            fallback: f.fallback.as_ref().map(|fb| size_value(fb)),
+        }),
+        _ => None,
+    }
+}
+
+fn area_track(track: PositionAreaTrack) -> AreaTrack {
+    match track {
+        PositionAreaTrack::Start => AreaTrack::Start,
+        PositionAreaTrack::SpanStart => AreaTrack::SpanStart,
+        PositionAreaTrack::End => AreaTrack::End,
+        PositionAreaTrack::SpanEnd => AreaTrack::SpanEnd,
+        PositionAreaTrack::Center => AreaTrack::Center,
+        PositionAreaTrack::SpanAll => AreaTrack::SpanAll,
+    }
+}
+
+/// `position-area` as one track per physical axis, for a horizontal-tb containing block.
+fn anchor_area(value: &StyloPositionArea) -> Option<AnchorArea> {
+    if value.is_none() {
+        return None;
+    }
+    let mut inline = AreaTrack::SpanAll;
+    let mut block = AreaTrack::SpanAll;
+    let mut inline_set = false;
+    let mut block_set = false;
+    let mut inferred: Option<AreaTrack> = None;
+    for keyword in [value.first, value.second] {
+        let Some(track) = keyword.track().map(area_track) else {
+            continue;
+        };
+        match keyword.axis() {
+            PositionAreaAxis::None => {
+                inline = track;
+                block = track;
+                inline_set = true;
+                block_set = true;
+            }
+            PositionAreaAxis::Horizontal | PositionAreaAxis::X | PositionAreaAxis::Inline => {
+                inline = track;
+                inline_set = true;
+            }
+            PositionAreaAxis::Vertical | PositionAreaAxis::Y | PositionAreaAxis::Block => {
+                block = track;
+                block_set = true;
+            }
+            PositionAreaAxis::Inferred => inferred = Some(track),
+        }
+    }
+    if let Some(track) = inferred {
+        if !inline_set {
+            inline = track;
+        } else if !block_set {
+            block = track;
+        }
+    }
+    Some(AnchorArea {
+        inline_track: inline,
+        block_track: block,
+    })
+}
+
+fn anchor_rare(
+    cv: &ComputedValues,
+    pos: &Position,
+    align_self: AlignFlags,
+    justify_self: AlignFlags,
+) -> Option<Box<AnchorRare>> {
+    let name = cv.get_anchor_name();
+    let names: Box<[Atom]> = name
+        .value
+        .0
+        .iter()
+        .take(MAX_ANCHOR_NAMES)
+        .map(|ident| ident.0.clone())
+        .collect();
+    let (scope, scope_all) = anchor_scope_names(cv);
+    let default_anchor = match &cv.get_position_anchor().value {
+        PositionAnchorKeyword::Ident(ident) => Some(ident.0.clone()),
+        PositionAnchorKeyword::Normal
+        | PositionAnchorKeyword::None
+        | PositionAnchorKeyword::Auto => None,
+    };
+    let margin = cv.get_margin();
+    let anchor = AnchorRare {
+        insets: [
+            inset_anchor_fn(&pos.top),
+            inset_anchor_fn(&pos.right),
+            inset_anchor_fn(&pos.bottom),
+            inset_anchor_fn(&pos.left),
+        ],
+        margins: [
+            margin_anchor_fn(&margin.margin_top),
+            margin_anchor_fn(&margin.margin_right),
+            margin_anchor_fn(&margin.margin_bottom),
+            margin_anchor_fn(&margin.margin_left),
+        ],
+        sizes: [size_anchor_fn(&pos.width), size_anchor_fn(&pos.height)],
+        names,
+        scope,
+        scope_all,
+        default_anchor,
+        area: anchor_area(cv.get_position_area()),
+        justify_anchor_center: justify_self.contains(AlignFlags::ANCHOR_CENTER),
+        align_anchor_center: align_self.contains(AlignFlags::ANCHOR_CENTER),
+    };
+    let used = !anchor.names.is_empty()
+        || anchor.scope_all
+        || !anchor.scope.is_empty()
+        || anchor.default_anchor.is_some()
+        || anchor.area.is_some()
+        || anchor.justify_anchor_center
+        || anchor.align_anchor_center
+        || anchor.insets.iter().any(Option::is_some)
+        || anchor.margins.iter().any(Option::is_some)
+        || anchor.sizes.iter().any(Option::is_some);
+    used.then(|| Box::new(anchor))
+}
+
+fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
+    let mut text = String::new();
+    if cv
+        .computed_or_resolved_value(LonghandId::AnchorScope, None, &mut text)
+        .is_err()
+    {
+        return (Box::new([]), false);
+    }
+    let mut names: Vec<Atom> = Vec::new();
+    let mut scope_all = false;
+    for part in split_css_list(&text) {
+        let name = part.trim();
+        if name.is_empty() || name == "none" {
+            continue;
+        }
+        if name == "all" {
+            scope_all = true;
+        } else if names.len() < MAX_ANCHOR_NAMES {
+            names.push(Atom::from(unescape_css_ident(name).as_str()));
+        }
+    }
+    (names.into_boxed_slice(), scope_all)
+}
+
+fn split_css_list(value: &str) -> Vec<&str> {
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b',' {
+            parts.push(&value[start..index]);
+            start = index + 1;
+        }
+        index += 1;
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn unescape_css_ident(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(next) = chars.peek().copied() else {
+            break;
+        };
+        if next.is_ascii_hexdigit() {
+            let mut code = 0u32;
+            let mut digits = 0;
+            while digits < 6 {
+                let Some(hex) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                    break;
+                };
+                code = code * 16 + hex;
+                chars.next();
+                digits += 1;
+            }
+            if chars.peek() == Some(&' ') {
+                chars.next();
+            }
+            if let Some(decoded) = char::from_u32(code) {
+                out.push(decoded);
+            }
+        } else {
+            chars.next();
+            out.push(next);
+        }
+    }
+    out
+}
 fn aspect_ratio(value: AspectRatio) -> Option<f32> {
     match value.ratio {
         PreferredRatio::Ratio(ratio) if !ratio.is_degenerate() => Some(ratio.0 .0 / ratio.1 .0),
@@ -4048,6 +4516,59 @@ mod tests {
         assert_eq!(style.align_content, AlignValue::LastBaseline);
         assert_eq!(style.justify_content, AlignValue::FlexStart);
         assert_eq!(std::mem::size_of::<AlignValue>(), 1);
+    }
+
+    #[test]
+    fn extracts_anchor_functions_and_names() {
+        let style = style_for(
+            "position: absolute; anchor-name: --a, --b; anchor-scope: --a; \
+             position-anchor: --a; position-area: bottom right; \
+             justify-self: anchor-center; left: anchor(--a right, 12px); \
+             top: anchor(--b 25%); width: anchor-size(--a width); \
+             margin-left: anchor-size(--a height, 7px);",
+        );
+        let anchor = style.anchor_rare().expect("anchor style");
+        assert_eq!(
+            anchor
+                .names
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>(),
+            ["--a", "--b"]
+        );
+        assert_eq!(
+            anchor
+                .scope
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>(),
+            ["--a"]
+        );
+        assert_eq!(anchor.default_anchor.as_deref(), Some("--a"));
+        assert_eq!(
+            anchor.area,
+            Some(AnchorArea {
+                inline_track: AreaTrack::End,
+                block_track: AreaTrack::End,
+            })
+        );
+        assert!(anchor.justify_anchor_center && !anchor.align_anchor_center);
+        let left = anchor.insets[3].as_ref().expect("left anchor()");
+        assert_eq!(left.name.as_deref(), Some("--a"));
+        assert_eq!(left.kind, AnchorFnKind::Side(AnchorSide::Right));
+        assert_eq!(left.fallback, Some(LengthPctAuto::Px(12.0)));
+        let top = anchor.insets[0].as_ref().expect("top anchor()");
+        assert_eq!(top.kind, AnchorFnKind::Side(AnchorSide::Percent(0.25)));
+        assert_eq!(top.fallback, None);
+        let width = anchor.sizes[0].as_ref().expect("width anchor-size()");
+        assert_eq!(width.kind, AnchorFnKind::Size(AnchorSizeKind::Width));
+        let margin = anchor.margins[3].as_ref().expect("margin anchor-size()");
+        assert_eq!(margin.kind, AnchorFnKind::Size(AnchorSizeKind::Height));
+        assert_eq!(margin.fallback, Some(LengthPctAuto::Px(7.0)));
+        // A box with no anchor property allocates nothing.
+        assert!(style_for("position: absolute; left: 10px")
+            .anchor_rare()
+            .is_none());
     }
 
     #[test]
