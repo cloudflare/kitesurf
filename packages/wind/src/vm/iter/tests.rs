@@ -155,3 +155,117 @@ fn await_suspends_an_async_generator() {
         assert_eq!(run_settled(setup, query), expected, "{setup}");
     }
 }
+
+#[test]
+fn async_generator_return_rows_match_v8() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } catch(e){ log.push("caught"); yield 3; } finally { log.push("cleanup"); } }
+            var it=g();
+            (async function(){ out.push(await it.next()); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[1])+'|'+JSON.stringify(out[2])",
+            r#"cleanup|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } finally { log.push("cleanup "+await Promise.resolve(1)); } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[0])+'|'+JSON.stringify(out[1])",
+            r#"cleanup 1|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ try { yield 1; } finally { yield 9; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":9,"done":false}|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ try { yield 1; } finally { return 5; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":5,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var msg="";
+            async function* g(){ try { yield 1; } finally { throw new Error("fin"); } }
+            var it=g();
+            (async function(){ await it.next(); try { await it.return(8); } catch(e) { msg=e.message; } })();"#,
+            "msg",
+            "fin",
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } catch(e){ log.push("caught "+e.message); yield "caught:"+e.message; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(Promise.reject(new Error("rej")))); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[0])+'|'+JSON.stringify(out[1])",
+            r#"caught rej|{"value":"caught:rej","done":false}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ yield 1; yield 2; }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var log=[]; var ready=false;
+            async function* g(){ try { yield 1; } finally { log.push("fin"); } }
+            var it=g();
+            (async function(){
+              await it.next();
+              Promise.resolve().then(function(){ log.push("p1"); });
+              var r=it.return(8);
+              r.then(function(){ log.push("ret"); });
+              Promise.resolve().then(function(){ log.push("p2"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("p3"); }); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("p4"); }); }); });
+              await r;
+              await Promise.resolve().then(function(){ return Promise.resolve().then(function(){ return Promise.resolve().then(function(){}); }).then(function(){}); });
+              ready=true;
+            })();"#,
+            "log.join(',')",
+            "p1,fin,p2,ret,p3,p4",
+        ),
+        (
+            r#"var log=[];
+            async function* g(){ yield 1; }
+            var it=g();
+            (async function(){
+              await it.next();
+              var p=it.return({then:function(res){ log.push("then"); res(8); }});
+              p.then(function(){ log.push("resolved"); });
+              Promise.resolve().then(function(){ log.push("m1"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("m2"); }); });
+              await p;
+            })();"#,
+            "log.join(',')",
+            "then,m1,m2,resolved",
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } finally { return {then:function(res){ log.push("fthen"); res(5); }}; } }
+            var it=g();
+            (async function(){
+              await it.next();
+              var p=it.return(8);
+              p.then(function(r){ log.push("done:"+JSON.stringify(r)); });
+              Promise.resolve().then(function(){ log.push("m1"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("m2"); }); });
+              await p;
+            })();"#,
+            "log.join(',')",
+            r#"m1,fthen,m2,done:{"value":5,"done":true}"#,
+        ),
+    ];
+    for (setup, query, expected) in rows {
+        assert_eq!(run_settled(setup, query), *expected, "{setup}");
+    }
+}
