@@ -266,6 +266,9 @@ export interface FrameState {
   // the tab's history (session-history.ts); `adds`: the page has still to add a step for it.
   startedBy?: { origin: string; key?: string; adds?: boolean; loading?: boolean };
   historyLength?: number; // the history.length that the frame's isolate knows
+  // Counts the times that the workers of the frame's documents were ended. A document of an
+  // earlier count may start none.
+  workerEpoch?: number;
   // The guard against a frame that keeps navigating itself, as TargetState has for the page.
   // Absent until the frame does.
   autoReloadUrl?: string | null;
@@ -312,6 +315,7 @@ export interface StyleSheetEntry {
 }
 
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { MouseEventInit } from "@kitesurf/jsrpc-types/page-script";
 import type { LeavingHistory } from "./session-history.ts";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
@@ -435,6 +439,13 @@ export interface TargetState {
   screencastAckCount?: number;
   extraHttpHeaders: Record<string, string>;
   userAgentOverride: string;
+  mouseMove?: MouseMoveDebounce; // since the first move (input.ts)
+}
+
+export interface MouseMoveDebounce {
+  lastDispatchAt: number;
+  pending: { init: MouseEventInit; sessionId: string | undefined } | null;
+  timerHandle: ReturnType<typeof setTimeout> | 0;
 }
 
 export interface CompiledScriptMeta {

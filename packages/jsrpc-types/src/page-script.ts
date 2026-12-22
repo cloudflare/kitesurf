@@ -363,7 +363,9 @@ export interface PageScriptSession {
   syncCookies(cookies: string): Promise<OkReply>;
   webStorage(params: WebStorageParams): Promise<WebStorageReply>;
   installBindings(names: string[]): Promise<OkReply>;
-  installIframeContent(params: IframeContentParams): Promise<OkReply>;
+  // Not ok when the iframe is no longer in the document.
+  // The frame is then gone, and the engine drops it.
+  installIframeContent(params: IframeContentParams): Promise<{ ok: boolean }>;
   iframeInstallsSettled(): Promise<OkReply>;
   setFrameBitmap(params: FrameBitmapParams): Promise<FrameBitmapReply>;
   /** Clears a previously displayed child bitmap, e.g. when its next document is refused. */

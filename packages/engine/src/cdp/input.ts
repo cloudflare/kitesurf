@@ -35,19 +35,6 @@ import {
 
 const MOUSE_MOVE_THROTTLE_MS = 33;
 
-interface PendingMove {
-  init: MouseEventInit;
-  sessionId: string | undefined;
-}
-
-interface MouseMoveDebounce {
-  lastDispatchAt: number;
-  pending: PendingMove | null;
-  timerHandle: ReturnType<typeof setTimeout> | 0;
-}
-
-const mouseMoveDebounce = new Map<string, MouseMoveDebounce>();
-
 function currentWheelState(
   ctx: DispatchCtx,
   target: TargetState,
@@ -476,12 +463,7 @@ function scheduleMouseMove(
   init: MouseEventInit,
   sessionId: string | undefined,
 ): void {
-  const targetId = target.targetId;
-  let state = mouseMoveDebounce.get(targetId);
-  if (!state) {
-    state = { lastDispatchAt: 0, pending: null, timerHandle: 0 };
-    mouseMoveDebounce.set(targetId, state);
-  }
+  const state = (target.mouseMove ??= { lastDispatchAt: 0, pending: null, timerHandle: 0 });
 
   const now = Date.now();
   const sinceLast = now - state.lastDispatchAt;
@@ -506,7 +488,7 @@ function scheduleMouseMove(
 }
 
 async function flushPendingMove(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const state = mouseMoveDebounce.get(target.targetId);
+  const state = target.mouseMove;
   if (!state) return;
   if (state.timerHandle) {
     clearTimeout(state.timerHandle);

@@ -2138,6 +2138,9 @@ async function navigatePage(
     });
     // Drain Network completion before Page.frameNavigated for the main frame.
     ctx.browser.networkEvents.drain();
+    // The tab can close as the last bytes arrive, too late for its abort to fail the read. The
+    // frames found from here on would each start an isolate.
+    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
 
     {
       const mf = mainFrame(target);
@@ -2184,6 +2187,7 @@ async function navigatePage(
       exceptions,
       sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
+    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
@@ -2390,6 +2394,9 @@ async function pushNavigateToPageScriptInner(
     target.wheelTeardownDepth -= 1;
   }
 
+  // The tab can close while the old document unloads. The checks below would miss it: they
+  // compare the generation, which the next line makes this navigation's own.
+  if (!isOpen(ctx, target)) return { console: consoleAcc };
   // Invalidate late-result checks before clearing per-document state.
   target.navigateGeneration += 1;
   const generation = target.navigateGeneration;
@@ -3419,6 +3426,12 @@ function navigateReply(
     : { frameId, loaderId, errorText, isDownload: false };
 }
 
+// Nothing ends what a closed tab starts: Target.closeTarget has been through it, and the end of
+// the connection only goes through the tabs that are open.
+function isOpen(ctx: DispatchCtx, target: TargetState): boolean {
+  return ctx.browser.targets.get(target.targetId) === target;
+}
+
 function navErrorText(err: unknown, aborted: boolean): string | null {
   if (aborted) return "net::ERR_ABORTED";
   const name = err instanceof Error ? err.name : "";
@@ -3535,6 +3548,17 @@ function emitFrameNavigated(
   }
 }
 
+// A client can still use an id it had just before a navigation. Older ones are no longer told
+// apart from ids that never were, which gives an error too.
+function retireContextId(target: TargetState, id: number): void {
+  const MAX_RETIRED_CONTEXT_IDS = 100;
+  if (id <= 0) return;
+  const retired = (target.retiredContextIds ??= new Set());
+  retired.add(id);
+  const [oldest] = retired;
+  if (oldest !== undefined && retired.size > MAX_RETIRED_CONTEXT_IDS) retired.delete(oldest);
+}
+
 function emitContextsCleared(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3543,9 +3567,12 @@ function emitContextsCleared(
   if (target.defaultContextId === 0) return;
   target.defaultContextId = 0;
   for (const w of target.isolatedWorlds ?? []) {
-    if (w.id > 0) (target.retiredContextIds ??= new Set()).add(w.id);
+    retireContextId(target, w.id);
     w.id = 0;
   }
+  // The child frames went with the document, and the next one's have other ids, so their worlds
+  // would only pile up in a tab that navigates often.
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => target.frames.has(w.frameId));
   for (const s of targetSessions(target, sessionId)) {
     ctx.emit({ method: "Runtime.executionContextsCleared", sessionId: s });
   }
@@ -3664,6 +3691,7 @@ function scheduleLoadCompleteEmit(
           .catch(() => {})
           .then(async () => {
             const ps = target.pageScript;
+            let removed = false;
             try {
               if (
                 browser.wsClosing ||
@@ -3688,7 +3716,7 @@ function scheduleLoadCompleteEmit(
                   } catch {}
                 }
                 try {
-                  await ps.installIframeContent({
+                  const installed = await ps.installIframeContent({
                     frameId: f.frameId,
                     ownerBackendNodeId: f.ownerBackendNodeId,
                     html,
@@ -3700,6 +3728,7 @@ function scheduleLoadCompleteEmit(
                     sandbox: f.sandbox,
                     doctype: childFrameDoctypes.get(f) ?? null,
                   });
+                  removed = installed?.ok === false;
                 } catch (err) {
                   console.warn(
                     "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
@@ -3710,6 +3739,10 @@ function scheduleLoadCompleteEmit(
               releaseFrameDom(f);
             } finally {
               markInstalled();
+            }
+            if (removed) {
+              if (target.frames.get(f.frameId) === f) detachFrame(ctx, target, f, sessionId);
+              return;
             }
             if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
               await spawnOopifPipeline(ctx, target, f);
@@ -4519,7 +4552,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
       const sealedSandbox = f.sandbox;
       const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
         target,
-        f.frameId,
+        f,
         stub,
         url,
         f.loaderId,
@@ -4944,7 +4977,7 @@ function teardownOopifStubForFrame(
 ): void {
   discardOopifPrespawn(f, reason, atClose);
   if (ctx && f.parentFrameId !== null) {
-    ctx.browser.dedicatedWorkers.terminateFrame(target.targetId, f.frameId, reason);
+    ctx.browser.dedicatedWorkers.terminateFrame(f, reason);
   }
   if (ctx && f.parentFrameId !== null) {
     if (ctx.client.connectionMode === "browser" || f.sessions.size > 0) {
@@ -4953,6 +4986,7 @@ function teardownOopifStubForFrame(
       ctx.browser.networkEvents.deleteTargetAttribution(f.frameId);
     }
   }
+  if (ctx) dropTargetImages(ctx.connectionId, f.frameId);
   const destroyedCtxId = f.execContextId;
   f.execContextId = 0;
   if (ctx && destroyedCtxId > 0) {
@@ -5100,7 +5134,7 @@ export function installUpstreamEventHandler(
   if (typeof stub.setUpstreamEventHandler !== "function") return;
   const workerOwner = ctx.browser.dedicatedWorkers.ownerFor(
     target,
-    target.frameId,
+    null,
     stub,
     url,
     target.loaderId,
@@ -5552,6 +5586,41 @@ function setFrameUrl(target: TargetState, frame: FrameState, url: string): void 
   frame.isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
 }
 
+function detachFrame(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  sessionId: string | undefined,
+): void {
+  removeFrame(ctx, target, frame);
+  for (const s of targetSessions(target, sessionId)) {
+    ctx.emit({
+      method: "Page.frameDetached",
+      params: { frameId: frame.frameId, reason: "remove" },
+      sessionId: s,
+    });
+  }
+}
+
+// A frame that is gone takes its place in the tab with it, and what it holds elsewhere. A page can
+// go through any number of frames before it navigates.
+function removeFrame(ctx: DispatchCtx, target: TargetState, frame: FrameState): void {
+  removeChildFrames(ctx, target, frame);
+  frame.detached = true;
+  teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
+  releaseFrameDom(frame);
+  target.frames.delete(frame.frameId);
+  target.isolatedWorlds = target.isolatedWorlds?.filter((w) => w.frameId !== frame.frameId);
+}
+
+// For a document that leaves a frame. The engine found the frames under it in its markup, and
+// clients drop them with their parent, so no event names them.
+function removeChildFrames(ctx: DispatchCtx, target: TargetState, parent: FrameState): void {
+  for (const frame of [...target.frames.values()]) {
+    if (frame.parentFrameId === parent.frameId) removeFrame(ctx, target, frame);
+  }
+}
+
 // A frame's script set its location. The new document always gets an isolate: a document read by
 // the embedder's page, as a new src can be, is requested with the embedder's cookies and origin.
 async function navigateFrameFromScript(
@@ -5585,6 +5654,7 @@ async function loadFrameDocument(
   url: string,
   startedBy: NonNullable<FrameState["startedBy"]>,
 ): Promise<void> {
+  removeChildFrames(ctx, target, frame);
   teardownOopifStubForFrame(target, frame, "frame navigated itself", ctx);
   frame.startedBy = { ...startedBy, loading: true };
   frame.hasScript = true;
@@ -5809,14 +5879,10 @@ function handleUpstreamFrameEvent(
     }
     return;
   }
+  // Unknown when a load of the page ends after its iframe was removed. The frame does not come
+  // back then: an iframe that is inserted again is another frame.
   const frame = target.frames.get(frameId);
   if (!frame || frame.parentFrameId === null) return;
-  const revived = frame.detached;
-  if (revived) {
-    if (event !== "kitesurf.frameNavigated") return;
-    frame.detached = false;
-    frame.lifecycle = "init";
-  }
   if (event === "kitesurf.frameRestored") {
     const document = keptFrameDocument(target, params.key);
     if (!document) return;
@@ -5843,10 +5909,9 @@ function handleUpstreamFrameEvent(
     frame.startedBy = undefined;
     if (urlChanged) setFrameUrl(target, frame, url);
     emitFrameNavigated(ctx, target, frame, sessionId);
-    if (urlChanged && !revived) {
+    if (urlChanged) {
+      removeChildFrames(ctx, target, frame);
       teardownOopifStubForFrame(target, frame, "iframe src changed", ctx);
-    }
-    if (urlChanged || revived) {
       emitFrameTarget(ctx, frame);
     }
     if (!frame.pageScript && !frame.oopifSpawning) {
@@ -5897,17 +5962,7 @@ function handleUpstreamFrameEvent(
     return;
   }
   if (event === "kitesurf.frameDetached") {
-    frame.detached = true;
-    teardownOopifStubForFrame(target, frame, "iframe removed from DOM", ctx);
-    releaseFrameDom(frame);
-    const sessions = targetSessions(target, sessionId);
-    for (const s of sessions) {
-      ctx.emit({
-        method: "Page.frameDetached",
-        params: { frameId, reason: "remove" },
-        sessionId: s,
-      });
-    }
+    detachFrame(ctx, target, frame, sessionId);
     return;
   }
   console.warn(`[kitesurf-iframe] unknown upstream event: ${event}`);

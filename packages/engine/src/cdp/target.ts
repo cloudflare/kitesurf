@@ -31,7 +31,11 @@ import {
 } from "./dom-frontend.ts";
 import { detachWebMcpSession } from "./webmcp.ts";
 import { stopSceneStreams } from "./scene-stream.ts";
-import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./wheel-queue.ts";
+import {
+  cancelAndRemoveTargetWheelQueues,
+  findWheelQueues,
+  stopAndRemoveWheelQueue,
+} from "./wheel-queue.ts";
 import { unregisterIsolateLimitListenersForTarget } from "../eval/limit-registry.ts";
 import { registerCookieJar, unregisterCookieJar, cookieKeyFor } from "./cookie-jar-registry.ts";
 
@@ -68,12 +72,24 @@ export function detachSessions(ctx: DispatchCtx, sessions: Set<string>, targetId
       method: "Target.detachedFromTarget",
       params: { sessionId, targetId },
     });
-    ctx.browser.networkEvents.forgetSession(sessionId);
-    // A revived frame reuses its state, so a detached session must not keep its DOMStorage events.
-    for (const t of ctx.browser.targets.values()) t.domStorageSessions.delete(sessionId);
-    endSessionInterception(ctx.connectionId, sessionId);
+    forgetSession(ctx, sessionId);
   }
   sessions.clear();
+}
+
+// Every place that keeps a session id, whether the client detached or its tab or frame is gone.
+// One left behind stays for the connection, and events go on being sent to it.
+function forgetSession(ctx: DispatchCtx, sessionId: string): void {
+  ctx.browser.runtimeEnabledSessions?.delete(sessionId);
+  ctx.browser.networkEvents.forgetSession(sessionId);
+  endSessionInterception(ctx.connectionId, sessionId);
+  for (const t of ctx.browser.targets.values()) {
+    t.debuggerEnabledSessions.delete(sessionId);
+    t.cssEnabledSessions.delete(sessionId);
+    t.domStorageSessions.delete(sessionId);
+    detachWebMcpSession(t, sessionId);
+    forgetFrontendNodes(t, sessionId);
+  }
 }
 
 export function jarForTarget(ctx: DispatchCtx, target: TargetState | null | undefined): CookieJar {
@@ -305,26 +321,19 @@ export const targetDomain = defineDomain("Target", {
               Array.from(t.sessions),
             );
           }
-          detachWebMcpSession(t, sessionId);
-          forgetFrontendNodes(t, sessionId);
-          t.domStorageSessions.delete(sessionId);
           const stream = ctx.browser.screencasts.get(t.targetId);
           if (stream?.ownerSessionId === sessionId) {
             stream.stopped = true;
             ctx.browser.screencasts.delete(t.targetId);
-            stopAndRemoveWheelQueue(
-              ctx.browser,
-              t.targetId,
-              stream.ownerSessionId,
-              stream.wheelQueue,
-            );
+          }
+          for (const queue of [...findWheelQueues(ctx.browser, t.targetId, sessionId)]) {
+            stopAndRemoveWheelQueue(ctx.browser, t.targetId, sessionId, queue);
           }
           for (const frame of t.frames.values()) {
             updateFrameSessionAttribution(ctx, frame, sessionId);
           }
         }
-        ctx.browser.networkEvents.forgetSession(sessionId);
-        endSessionInterception(ctx.connectionId, sessionId);
+        forgetSession(ctx, sessionId);
         if (sessionId === ctx.browser.rendererSessionId) {
           ctx.browser.rendererSessionId = null;
         }
@@ -412,6 +421,7 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
     ctx.browser.screencasts.delete(id);
     void cancelAndRemoveTargetWheelQueues(ctx.browser, id);
     ctx.browser.dedicatedWorkers.terminateTarget(id, "Target.closeTarget");
+    ctx.browser.dedicatedWorkers.forgetTarget(id);
     if (target.retiringPageScript) {
       const retiring = target.retiringPageScript;
       target.retiringPageScript = null;
@@ -437,11 +447,9 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
       if (frame.frameId !== target.frameId) {
         ctx.browser.networkEvents.deleteTargetAttribution(frame.frameId);
       }
-      for (const sessionId of frame.sessions) {
-        ctx.browser.networkEvents.forgetSession(sessionId);
-        endSessionInterception(ctx.connectionId, sessionId);
-      }
+      for (const sessionId of frame.sessions) forgetSession(ctx, sessionId);
       frame.sessions.clear();
+      dropTargetImages(ctx.connectionId, frame.frameId);
       frame.detached = true;
       const prespawn = frame.oopifPrespawn;
       if (prespawn) {

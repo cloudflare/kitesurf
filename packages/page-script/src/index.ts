@@ -1194,7 +1194,7 @@ const framesReplacing = new WeakSet<object>();
 // Nothing is known of a document that the engine names neither by URL nor by key.
 function noteFrameDocument(iframeEl: object, url: string): void {
   const replaces = framesReplacing.delete(iframeEl);
-  if (!url) return;
+  if (!url || Reflect.get(iframeEl, "isConnected") !== true) return;
   const from = frameDocuments.get(iframeEl);
   frameDocuments.set(iframeEl, url);
   if (replaces || from === undefined || from === url) return;
@@ -1755,7 +1755,9 @@ function queueSrcdocLoad(
 
 function handleDynamicIframeInsert(iframeEl: any) {
   if (!iframeEl) return;
-  if (iframeEl.__ks_iframeContentWindow) {
+  // Null once the frame was removed: inserting the iframe again makes another frame.
+  // The engine has forgotten the first one, and clients have dropped it.
+  if (iframeEl.__ks_iframeContentWindow && iframeEl.__ks_iframeFrameId !== null) {
     handleIframeSrcChange(iframeEl);
     return;
   }
@@ -4540,6 +4542,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       try {
         const frameId = (iframeEl as { __ks_iframeFrameId?: unknown } | null)?.__ks_iframeFrameId;
         if (typeof frameId !== "string" || frameId.length === 0) return;
+        // A load that ends later must not enter the frame again, here or in the engine.
+        // It would keep the element and its document for as long as the page lives.
+        (iframeEl as { __ks_iframeFrameId: unknown }).__ks_iframeFrameId = null;
         unregisterIframe(frameId);
         sendUpstreamEvent({ event: "kitesurf.frameDetached", params: { frameId } });
       } catch {}
@@ -5465,7 +5470,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     return { ok: true };
   }
 
-  async installIframeContent(params: IframeContentParams): Promise<OkReply> {
+  async installIframeContent(params: IframeContentParams): Promise<{ ok: boolean }> {
     const {
       ownerBackendNodeId,
       html,
@@ -5483,6 +5488,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
       return { ok: true };
     }
+    // A script removed the iframe before the page learned the frame's id, with which it reports
+    // a removal.
+    if (Reflect.get(iframeElement, "isConnected") === false) return { ok: false };
     if (crossOrigin === true) {
       installCrossOriginFacade(iframeElement, typeof url === "string" ? url : "");
       (iframeElement as any).__ks_iframeFrameId = frameId;

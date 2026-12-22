@@ -644,7 +644,11 @@ export class NetworkEventTracker {
       const id = this.order.shift();
       if (id === undefined) continue;
       const rec = this.records.get(id);
-      if (rec) this.dropBody(rec);
+      if (!rec) continue;
+      // A stream that is still open: its end finds no record, and would leave the count up for
+      // good, so that no later page of the connection gets networkIdle in time.
+      if (!rec.completed) this.inFlightCount--;
+      this.dropBody(rec);
       this.records.delete(id);
     }
   }

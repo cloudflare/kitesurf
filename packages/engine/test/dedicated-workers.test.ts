@@ -86,7 +86,7 @@ function setup(env: Record<string, string> = {}) {
     client: testClient(),
   } as DispatchCtx;
   const page = fakeStub();
-  const owner = workers.ownerFor(target, "t1", page.stub, PAGE, "l1", PAGE_ORIGIN);
+  const owner = workers.ownerFor(target, null, page.stub, PAGE, "l1", PAGE_ORIGIN);
   const create = (workerId: number, own = owner, url = "blob:https://example.test/1") =>
     workers.handle(ctx, own, "kitesurf.workerCreate", {
       workerId,
@@ -300,7 +300,7 @@ describe("DedicatedWorkers", () => {
     create(1);
     await settle();
     workers.terminateTarget("t1", "parent navigate");
-    const next = workers.ownerFor(target, "t1", fakeStub().stub, PAGE, "l2", PAGE_ORIGIN);
+    const next = workers.ownerFor(target, null, fakeStub().stub, PAGE, "l2", PAGE_ORIGIN);
     create(1, next);
     await settle();
     expect(spawned).toHaveLength(2);
@@ -322,7 +322,7 @@ describe("DedicatedWorkers", () => {
     create(1);
     await settle();
     const newer = fakeStub();
-    workers.ownerFor(target, "t1", newer.stub, PAGE, "l2", PAGE_ORIGIN);
+    workers.ownerFor(target, null, newer.stub, PAGE, "l2", PAGE_ORIGIN);
     workers.handle(ctx, owner, "kitesurf.workerPostMessage", { workerId: 1, data: "x" });
     expect(spawned[0]!.deliverMessage).toHaveBeenCalledWith("x");
     spawned[0]!.opts.onUpstream({ event: "worker.message", params: { data: "reply" } });
