@@ -717,6 +717,7 @@ impl<'s> Lexer<'s> {
 
     pub(super) fn relex_regex(&mut self, start: usize) -> R<Token> {
         let bytes = self.bytes;
+        let src = self.src;
         let mut i = start + 1;
         let mut in_class = false;
         let pattern_end;
@@ -726,10 +727,29 @@ impl<'s> Lexer<'s> {
             };
             match b {
                 b'\\' => {
-                    if bytes.get(i + 1).is_none() {
+                    let Some(&esc) = bytes.get(i + 1) else {
+                        return Err(());
+                    };
+                    if esc == b'\n' || esc == b'\r' {
                         return Err(());
                     }
-                    i += 2;
+                    if esc >= 0x80 {
+                        let ch = src[i + 1..].chars().next().ok_or(())?;
+                        if matches!(ch, '\u{2028}' | '\u{2029}') {
+                            return Err(());
+                        }
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        i += 2;
+                    }
+                }
+                b'\n' | b'\r' => return Err(()),
+                b if b >= 0x80 => {
+                    let ch = src[i..].chars().next().ok_or(())?;
+                    if matches!(ch, '\u{2028}' | '\u{2029}') {
+                        return Err(());
+                    }
+                    i += ch.len_utf8();
                 }
                 b'[' => {
                     in_class = true;
@@ -744,7 +764,6 @@ impl<'s> Lexer<'s> {
                     i += 1;
                     break;
                 }
-                b'\n' | b'\r' => return Err(()),
                 _ => i += 1,
             }
         }
@@ -914,6 +933,14 @@ pub(crate) fn decode_string_units(src: &str, start: u32, end: u32) -> R<SmallVec
                 }
             }
             b'\n' => i += 1,
+            e if e >= 0x80 => {
+                let ch = src[i..].chars().next().ok_or(())?;
+                if !matches!(ch, '\u{2028}' | '\u{2029}') {
+                    let mut buf = [0u16; 2];
+                    out.extend_from_slice(ch.encode_utf16(&mut buf));
+                }
+                i += ch.len_utf8();
+            }
             other => {
                 out.push(u16::from(other));
                 i += 1;

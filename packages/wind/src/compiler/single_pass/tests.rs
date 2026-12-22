@@ -676,6 +676,43 @@ fn unsupported_named_evaluation_still_reaches_the_ast_compiler() {
 }
 
 #[test]
+fn single_pass_decodes_non_ascii_and_line_continuation_escapes() {
+    for (source, expected) in [
+        ("var s = \"\\\u{00e9}\"; s", "sé"),
+        ("var s = \"\\\u{1f600}\"; s", "s😀"),
+        ("var s = \"\\\u{fffd}\"; s", "s\u{fffd}"),
+        ("var s = \"a\\\u{2028}b\"; s", "sab"),
+        ("var s = \"a\\\u{2029}b\"; s", "sab"),
+        ("var s = \"\\\u{2028}\"; s", "s"),
+        ("var s = \"\\\\\u{00e9}\"; s", "s\\é"),
+        ("var s = \"a\u{2028}b\"; s", "sa\u{2028}b"),
+        ("var s = \"\\0\"; s", "s\0"),
+    ] {
+        assert_eq!(run_single(source).unwrap().unwrap(), expected, "{source:?}");
+        assert_eq!(run_ast(source).unwrap(), expected, "{source:?}");
+    }
+    for source in [
+        "var r = /a\\\n/;",
+        "var r = /a\\\r/;",
+        "var r = /a\\\u{2028}/;",
+        "var r = /a\\\u{2029}/;",
+        "var r = /a\u{2028}b/;",
+        "var r = /a\u{2029}b/;",
+        "var r = /a\\\\\u{2028}/;",
+    ] {
+        assert_bails(source);
+        assert!(run_ast(source).is_err(), "{source:?}");
+    }
+    assert_parity("var r = /a\\é/; r.source");
+    assert_eq!(
+        run_single("var r = /a\\é/; r.source").unwrap().unwrap(),
+        "sa\\é"
+    );
+    assert!(run_single("var s = `a\\é`;").is_none());
+    assert!(run_single("var \\u0061 = 1;").is_none());
+}
+
+#[test]
 fn single_pass_bailout_falls_back_to_ast_cleanly() {
     let source = "let a = 1; with ({ a: 2 }) { a; }";
     assert!(run_single(source).is_none());
