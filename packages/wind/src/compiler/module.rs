@@ -756,9 +756,17 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
             return Ok(());
         }
-        let idx = self.chunk_atom_idx(atom)?;
-        let payload = u32::from(obj) | (u32::from(value) << 8) | (u32::from(idx) << 16);
-        self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+        if let Some(idx) = self.property_atom_idx(atom) {
+            let payload = u32::from(obj) | (u32::from(value) << 8) | (u32::from(idx) << 16);
+            self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_name_const(atom, key, span)?;
+        let payload = u32::from(obj) | (u32::from(key) << 8) | (u32::from(value) << 16);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+        self.free_temps(mark);
         Ok(())
     }
 
@@ -866,9 +874,16 @@ impl<'a> Compiler<'a> {
             MethodKind::Set => ExtOp::DefineSetter,
             _ => return self.emit_literal_data(obj, value_reg, atom, span),
         };
-        let atom_idx = self.chunk_atom_idx(atom)?;
-        let payload = obj as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
-        self.emit_ext(op, 0, payload, span);
+        if let Some(atom_idx) = self.property_atom_idx(atom) {
+            let payload = obj as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
+            self.emit_ext(op, 0, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_name_const(atom, key, span)?;
+        self.emit_accessor(obj, key, kind, value_reg, true, span)?;
+        self.free_temps(mark);
         Ok(())
     }
 

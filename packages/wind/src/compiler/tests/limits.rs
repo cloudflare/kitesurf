@@ -746,3 +746,27 @@ fn impossible_24_bit_jump_reports_the_existing_error() {
         assert_eq!(error.message, "jump delta out of 24-bit range");
     });
 }
+
+#[test]
+fn a_full_name_table_keeps_room_for_global_names_and_then_fails() {
+    with_test_ctx(|compiler| {
+        let mut taken = 0;
+        while compiler.property_atom_idx(Atom(taken)).is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, 0xC000);
+        assert_eq!(compiler.property_atom_idx(Atom(9)), Some(9));
+        let limit = u32::from(u16::MAX);
+        for raw in taken..limit {
+            assert!(compiler.chunk_atom_idx(Atom(raw)).is_ok(), "{raw}");
+        }
+        assert_eq!(compiler.property_atom_idx(Atom(taken)), Some(0xC000));
+        assert_eq!(compiler.property_atom_idx(Atom(limit)), None);
+        let error = compiler
+            .chunk_atom_idx(Atom(limit))
+            .unwrap_err()
+            .into_inner();
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, "chunk atom table overflow");
+    });
+}
