@@ -187,8 +187,11 @@ impl HitWalk<'_> {
         let dy = f64::from(border.y) + f64::from(sticky.y);
         let unscrolled = (parent.unscrolled.0 + dx, parent.unscrolled.1 + dy);
         let Some((x, y)) = base.filter(|_| self.tree.transform(id).is_none()) else {
-            let scrolled = None;
-            return (true, HitOffset { scrolled, unscrolled });
+            let offset = HitOffset {
+                scrolled: None,
+                unscrolled,
+            };
+            return (true, offset);
         };
         let (x, y) = (x + dx, y + dy);
         let near = |at: f64, start: f64, size: f32| {
