@@ -1,0 +1,35 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The collections that the interpreter starts itself. Embedders that ask for one get a full
+//! collection, because they rely on dead host objects and weak references to be noticed.
+
+use super::Vm;
+use crate::gc::GcStats;
+use crate::host::HostHooks;
+
+impl Vm {
+    /// Makes room for new objects. Usually it is enough to look at the young ones.
+    pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.wants_full_collection() {
+            return self.collect_garbage(host);
+        }
+        self.collect_young(host)
+    }
+
+    pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        host.before_gc(self);
+        // Both kinds of collection must see the same roots. What `collect_garbage` does to them
+        // between these two steps, such as dropping unused registers, belongs here as well.
+        let mut roots = Vec::new();
+        self.visit_roots(&mut |value| {
+            // Test builds follow the old roots too, to check that nothing was freed too early.
+            // Otherwise they would only be queued to find out that they are old.
+            if cfg!(test) || !self.heap.is_settled(value) {
+                roots.push(value);
+            }
+        });
+        crate::gc::collect_young(&mut self.heap, &roots, host)
+    }
+}

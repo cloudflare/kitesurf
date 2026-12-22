@@ -682,7 +682,7 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
     // SAFETY: `pin.upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*pin.upvals.add(index)).raw() };
-    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
+    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };
     if !cell.open {
@@ -899,7 +899,7 @@ pub(super) fn backward_slow(
         }
     }
     if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
-        let _ = vm.collect_garbage(host);
+        let _ = vm.collect_due(host);
     }
     *back_edges = (*back_edges).wrapping_add(1);
     if *back_edges >= threshold {

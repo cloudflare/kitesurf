@@ -5,7 +5,7 @@
 //! Parameterized CacheIR-style inline caches for property, element, and global access.
 
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
-use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::dispatch_cold::Pin;
@@ -53,7 +53,7 @@ pub(crate) fn fast_pic_set(
             *view.cells.add((base + 3) as usize),
         )
     };
-    if word3 & u64::from(FLAG_IS_PROTO) != 0 {
+    if word3 & u64::from(FLAG_IS_PROTO | FLAG_CLEAN) != 0 && !vm.heap.admit_write(id) {
         return false;
     }
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
@@ -154,6 +154,9 @@ fn fast_transition_set(
     if !defines && !may_add(vm, proto, cache.atom) {
         return false;
     }
+    if word3 & u64::from(FLAG_CLEAN) != 0 {
+        vm.heap.record_write(id);
+    }
     // SAFETY: the shape and inline capacity were checked above and may_add
     // never reallocates or moves the cell.
     unsafe {
@@ -186,7 +189,7 @@ pub(super) fn fast_set_prop(
     };
     let kind = cache.aux & 0xFF;
     if kind == IcKind::OwnInline as u32 {
-        fast_own_inline_set(pin, cache, id, value)
+        fast_own_inline_set(vm, pin, cache, id, value)
     } else if kind == IcKind::TransitionInline as u32 {
         fast_transition_set(vm, pin, cache, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
@@ -216,7 +219,6 @@ fn set_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defi
 /// The new shape is stored last, when the value is already in its place. Objects whose kind
 /// has rules of its own for new properties are left to the slow path.
 fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
-    const SHAPE_WORD: u32 = 0;
     let header = vm.heap.header(id);
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let plain =
@@ -230,9 +232,7 @@ fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defi
     if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
         return false;
     }
-    let proto = header.proto.map_or(0, ObjectId::raw);
-    let word = (u64::from(proto) << 32) | u64::from(cache.slot_or_pic);
-    vm.heap.set_word(id.raw(), SHAPE_WORD, word);
+    vm.heap.set_shape(id, ShapeId(cache.slot_or_pic));
     true
 }
 
@@ -271,7 +271,13 @@ fn overwrite_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value
 }
 
 #[inline(always)]
-fn fast_own_inline_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
+fn fast_own_inline_set(
+    vm: &mut Vm,
+    pin: &Pin,
+    cache: InlineCache,
+    id: ObjectId,
+    value: Value,
+) -> bool {
     if cache.aux & (1 << 8) == 0 {
         return false;
     }
@@ -286,7 +292,7 @@ fn fast_own_inline_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value
             return false;
         }
         let word3 = *pin.cells.add((base + 3) as usize);
-        if word3 & u64::from(FLAG_IS_PROTO) != 0 {
+        if word3 & u64::from(FLAG_IS_PROTO | FLAG_CLEAN) != 0 && !vm.heap.admit_write(id) {
             return false;
         }
         if slot >= ((word3 >> 24) & 0xFF) as u32 {

@@ -185,7 +185,8 @@ fn small_slices_from_large_latin1_strings_do_not_keep_parents_alive() {
         let parent = heap.alloc_latin1(&vec![0xE9; 1024 * 1024]);
         let slice = heap.strings.slice(parent, 100, 10);
         heap.roots.push(crate::value::Value::from_string(slice));
-        heap.strings.free_dynamic(parent);
+        crate::gc::collect(&mut heap, &[], &mut crate::host::NoopHostHooks);
+        assert!(heap.strings.get(parent).is_none());
         last = slice;
     }
     assert!(heap.live_bytes() < 1024 * 1024);

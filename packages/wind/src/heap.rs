@@ -6,11 +6,15 @@
 
 pub(crate) mod accounting;
 pub(crate) mod arena;
+pub(crate) mod bits;
 pub mod data;
 mod elements;
 pub(crate) mod external;
 mod ordered;
+mod pace;
+mod pages;
 pub mod promise;
+mod trace;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +32,7 @@ pub(crate) use promise::{
     NativeSlots, Reaction, ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
+pub(crate) use trace::{Edges, Trace};
 
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -38,8 +43,7 @@ use crate::host::{HostHandle, HostHooks};
 use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
 use crate::value::{
-    BigIntId, DEAD_POISON_BITS, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId,
-    SymbolId, UpvalId, Value,
+    BigIntId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId, UpvalId, Value,
 };
 
 /// Bytes in one 16-byte memory granule.
@@ -136,8 +140,9 @@ pub const FLAG_EXTENSIBLE: u16 = 1 << 0;
 pub const FLAG_FROZEN: u16 = 1 << 1;
 /// Header flag: object is sealed.
 pub const FLAG_SEALED: u16 = 1 << 2;
-/// Header flag: object is in dictionary mode.
-pub const FLAG_DICT: u16 = 1 << 3;
+/// Header flag: the object is old and was not written to since the last collection. `ObjHeader`
+/// never shows it, because copies of a header are written to other objects and much later.
+pub(crate) const FLAG_CLEAN: u16 = 1 << 3;
 /// Header flag: object is callable.
 pub const FLAG_CALLABLE: u16 = 1 << 4;
 /// Header flag: object is a constructor.
@@ -301,13 +306,19 @@ impl ObjHeader {
 #[derive(Clone)]
 pub struct Heap {
     pub(crate) cells: Vec<[u64; 2]>,
+    /// The objects that the last collection reached. Those are old, and all others are young.
+    /// One that was written to since then is still old, but also in `written`.
+    pub(crate) marks: bits::BitSet,
+    pub(crate) written: Vec<ObjectId>,
     pub(crate) page_class: Vec<u8>,
     pub(crate) free_heads: [u32; 4],
     pub(crate) bump_next: [u32; 4],
     pub(crate) bump_end: [u32; 4],
+    pages: pages::Pages,
     pub(crate) allocs_since_gc: [u32; 4],
     pub(crate) strings: StringArena,
-    /// Strings made from property names. A collection may free them, so it empties this.
+    /// Strings made from property names. This does not keep them alive, so a collection drops
+    /// the ones that nothing else refers to.
     pub(crate) key_strings: FxHashMap<Atom, StringId>,
     pub shapes: ShapeTable,
     pub(crate) symbols: Arena<SymbolData>,
@@ -341,8 +352,10 @@ pub struct Heap {
     pub(crate) pending_finalizations: Vec<Value>,
     live_bytes: usize,
     alloc_count: u64,
+    freed_count: u64,
     gc_count: u64,
     gc_threshold: usize,
+    pace: pace::Pace,
 }
 
 impl Default for Heap {
@@ -356,10 +369,13 @@ impl Heap {
     pub fn new() -> Self {
         Self {
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
+            marks: bits::BitSet::default(),
+            written: Vec::new(),
             page_class: vec![PAGE_RESERVED],
             free_heads: [0; 4],
             bump_next: [0; 4],
             bump_end: [0; 4],
+            pages: pages::Pages::default(),
             allocs_since_gc: [0; 4],
             strings: StringArena::new(),
             key_strings: FxHashMap::default(),
@@ -395,8 +411,10 @@ impl Heap {
             pending_finalizations: Vec::new(),
             live_bytes: 0,
             alloc_count: 0,
+            freed_count: 0,
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
+            pace: pace::Pace::default(),
         }
     }
 
@@ -418,11 +436,82 @@ impl Heap {
         self.gc_threshold
     }
 
-    pub(crate) fn record_gc(&mut self) {
+    /// Returns the number of objects that no collection has freed yet.
+    pub(crate) fn object_count(&self) -> usize {
+        (self.alloc_count - self.freed_count) as usize
+    }
+
+    pub(crate) fn wants_full_collection(&self) -> bool {
+        self.pace.wants_full()
+    }
+
+    pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize) {
         self.gc_count += 1;
-        let external = self.external.bytes();
-        let owned = self.live_bytes() - external;
-        self.gc_threshold = (owned.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD) + external;
+        self.allocs_since_gc = [0; 4];
+        let live = self.live_bytes();
+        if full {
+            self.pace.after_full(live, self.external.bytes());
+        } else {
+            self.pace.after_young(bytes_before, live);
+        }
+        self.gc_threshold = self.pace.next_at();
+    }
+
+    /// Tells the next young collection to read an old object again. Only the first write after
+    /// a collection has to, whatever it stores.
+    #[inline(always)]
+    fn note_write(&mut self, id: ObjectId) {
+        if self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN) != 0 {
+            self.record_write(id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_write(&mut self, id: ObjectId) {
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1) {
+            cell[1] &= !u64::from(FLAG_CLEAN);
+            self.written.push(id);
+        }
+    }
+
+    /// Where an inline cache goes when `FLAG_IS_PROTO` or `FLAG_CLEAN` is set. The loop tests
+    /// both at once, so telling the collector about writes costs it nothing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn admit_write(&mut self, id: ObjectId) -> bool {
+        let word = self.get_word(id.raw(), 3);
+        if word & u64::from(FLAG_IS_PROTO) != 0 {
+            return false;
+        }
+        self.record_write(id);
+        true
+    }
+
+    /// Marks `id` and returns its header, unless the collection has seen it already. The mark
+    /// comes first, because that is all most references need.
+    #[inline]
+    pub(crate) fn settle_object(&mut self, id: ObjectId) -> Option<ObjHeader> {
+        if self.marks.contains(id.raw()) {
+            return None;
+        }
+        let header = self.header(id);
+        if header.kind == ObjectKind::Free || !self.marks.insert(id.raw()) {
+            return None;
+        }
+        self.mark_clean(id);
+        Some(header)
+    }
+
+    /// Most objects that a full collection reaches have the flag already. Writing it again would
+    /// send every cell of a large heap back to memory.
+    #[inline]
+    pub(crate) fn mark_clean(&mut self, id: ObjectId) {
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1)
+            && cell[1] & u64::from(FLAG_CLEAN) == 0
+        {
+            cell[1] |= u64::from(FLAG_CLEAN);
+        }
     }
 
     /// Returns per-class allocation counts since the last collection.
@@ -436,7 +525,7 @@ impl Heap {
         self.cells.get(index).map(|cell| cell[half]).unwrap_or(0)
     }
 
-    pub(crate) fn set_word(&mut self, granule: u32, word: u32, value: u64) {
+    fn set_word(&mut self, granule: u32, word: u32, value: u64) {
         let (index, half) = cell_word_index(granule, word);
         if let Some(cell) = self.cells.get_mut(index) {
             cell[half] = value;
@@ -456,14 +545,15 @@ impl Heap {
             elements: ElementsId::from_raw(word1 as u32),
             aux: (word1 >> 32) as u32,
             payload: word2,
-            flags: (word3 & 0xFFFF) as u16,
+            flags: word3 as u16 & !FLAG_CLEAN,
             kind: ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8),
             inline_cap: ((word3 >> 24) & 0xFF) as u8,
             aux_u32: (word3 >> 32) as u32,
         }
     }
 
-    pub(crate) fn write_header_raw(&mut self, granule: u32, header: &ObjHeader) {
+    fn write_header_raw(&mut self, granule: u32, header: &ObjHeader) {
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
         let proto = header.proto.map_or(0, ObjectId::raw);
         let elements = header.elements.map_or(0, ElementsId::raw);
         let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
@@ -519,6 +609,7 @@ impl Heap {
     /// Writes inline slot `slot` without rechecking the header capacity.
     #[inline]
     pub(crate) fn set_inline_value(&mut self, id: ObjectId, slot: u8, value: Value) {
+        self.note_write(id);
         self.set_word(id.raw(), 4 + u32::from(slot), value.0);
     }
 
@@ -546,7 +637,24 @@ impl Heap {
 
     /// Replaces the header of `id`.
     pub fn set_header(&mut self, id: ObjectId, header: &ObjHeader) {
+        self.note_write(id);
         self.write_header_raw(id.raw(), header);
+    }
+
+    /// Writes only `ObjHeader::shape`. The collector has to hear about it even though a shape is
+    /// no reference, because the shape tells whether the object has values outside its cell.
+    pub(crate) fn set_shape(&mut self, id: ObjectId, shape: ShapeId) {
+        self.note_write(id);
+        let word = self.get_word(id.raw(), 0);
+        self.set_word(id.raw(), 0, (word >> 32) << 32 | u64::from(shape.0));
+    }
+
+    /// Writes only `ObjHeader::payload`. That saves decoding and encoding the header of a new
+    /// closure once more.
+    #[inline]
+    pub(crate) fn set_payload(&mut self, id: ObjectId, payload: u64) {
+        self.note_write(id);
+        self.set_word(id.raw(), 2, payload);
     }
 
     /// Returns the hidden-class id of `id`.
@@ -592,7 +700,7 @@ impl Heap {
         if slot >= self.inline_cap(id) {
             return false;
         }
-        self.set_word(id.raw(), 4 + u32::from(slot), value.0);
+        self.set_inline_value(id, slot, value);
         true
     }
 
@@ -630,79 +738,13 @@ impl Heap {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn open_page(&mut self, class: SlabClass) {
-        let start = self.cells.len() as u32;
-        self.reserve_granules(PAGE_GRANULES as usize);
-        self.cells
-            .resize(start as usize + PAGE_GRANULES as usize, [0u64; 2]);
-        self.page_class.push(class as u8);
-        let stride = class.granules_per_cell();
-        let cells_per_page = PAGE_GRANULES / stride;
-        let index = class.index();
-        self.bump_next[index] = start;
-        self.bump_end[index] = start + cells_per_page * stride;
-    }
-
-    #[inline]
-    fn take_granule(&mut self, class: SlabClass) -> u32 {
-        let index = class.index();
-        let head = self.free_heads[index];
-        if head != 0 {
-            let next = self.cells[head as usize][0] as u32;
-            self.free_heads[index] = next;
-            return head;
-        }
-        let stride = class.granules_per_cell();
-        let next = self.bump_next[index];
-        if next == 0 || next + stride > self.bump_end[index] {
-            self.open_page(class);
-        }
-        let granule = self.bump_next[index];
-        self.bump_next[index] = granule + stride;
-        granule
-    }
-
-    fn free_granule(&mut self, granule: u32, class: SlabClass, poison: bool) {
-        let index = class.index();
-        let cell_words = class.granules_per_cell() * 2;
-        let word3 =
-            (u64::from(class.inline_slots()) << 24) | (u64::from(ObjectKind::Free.as_u8()) << 16);
-        self.set_word(granule, 0, u64::from(self.free_heads[index]));
-        if poison {
-            for word in 1..cell_words {
-                self.set_word(granule, word, DEAD_POISON_BITS);
-            }
-        } else {
-            for word in 1..cell_words {
-                self.set_word(granule, word, 0);
-            }
-        }
-        self.set_word(granule, 3, word3);
-        self.free_heads[index] = granule;
-    }
-
-    pub(crate) fn release_object(&mut self, id: ObjectId, poison: bool) -> bool {
-        let Some(class) = self.class_of_granule(id.raw()) else {
-            return false;
-        };
-        if !self.is_live(id) {
-            return false;
-        }
-        self.free_granule(id.raw(), class, poison);
-        self.live_bytes = self.live_bytes.saturating_sub(class.cell_bytes() as usize);
-        true
-    }
-
     /// Allocates an object cell of `class` with `header`.
-    /// Under `gc_zeal`, a full collection runs before every object allocation.
+    /// Under `gc_zeal`, a collection runs before every object allocation.
     #[inline]
     pub fn alloc_object(&mut self, class: SlabClass, mut header: ObjHeader) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
-        {
-            crate::gc::collect::<()>(self, &[], &mut crate::host::NoopHostHooks);
-        }
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
         header.inline_cap = class.inline_slots();
         let granule = self.take_granule(class);
         let proto = header.proto.map_or(0, ObjectId::raw);
@@ -771,10 +813,8 @@ impl Heap {
 
     /// Keeps a symbol alive for as long as the heap, because the host stores its id.
     pub fn pin_symbol(&mut self, id: SymbolId) {
-        if id.is_gc_managed()
-            && let Some(mut data) = self
-                .symbols
-                .get_raw_mut(id.0 - SymbolId::WELL_KNOWN_COUNT + 1)
+        if let Some(raw) = Self::symbol_slot(id)
+            && let Some(mut data) = self.symbols.get_raw_mut(raw)
         {
             data.pinned = true;
         }
@@ -782,10 +822,12 @@ impl Heap {
 
     /// Borrows the symbol payload for `id`.
     pub fn symbol(&self, id: SymbolId) -> Option<&SymbolData> {
-        if !id.is_gc_managed() {
-            return None;
-        }
-        self.symbols.get_raw(id.0 - SymbolId::WELL_KNOWN_COUNT + 1)
+        self.symbols.get_raw(Self::symbol_slot(id)?)
+    }
+
+    pub(crate) fn symbol_slot(id: SymbolId) -> Option<u32> {
+        id.is_gc_managed()
+            .then(|| id.0 - SymbolId::WELL_KNOWN_COUNT + 1)
     }
 
     /// Allocates a BigInt value.
@@ -814,14 +856,12 @@ impl Heap {
     }
 
     pub(crate) fn overflow_of(&self, header: &ObjHeader) -> Option<OverflowId> {
+        let overflow = OverflowId::from_raw(header.aux)?;
         if header.shape == ShapeId::DICT {
             return None;
         }
         let shape = self.shapes.shape(header.shape)?;
-        if shape.prop_count() <= u16::from(header.inline_cap) {
-            return None;
-        }
-        OverflowId::from_raw(header.aux)
+        (shape.prop_count() > u16::from(header.inline_cap)).then_some(overflow)
     }
 
     pub(crate) fn dict_of(&self, header: &ObjHeader) -> Option<DictId> {
@@ -829,161 +869,6 @@ impl Heap {
             return None;
         }
         DictId::from_raw(header.aux)
-    }
-
-    /// Visits every strong GC-managed value held by `id`, excluding weak edges.
-    pub(crate) fn visit_strong_values(&self, id: ObjectId, visit: &mut dyn FnMut(Value)) {
-        let header = self.header(id);
-        if header.kind == ObjectKind::Free {
-            return;
-        }
-        if let Some(proto) = header.proto {
-            visit(Value::from_object(proto));
-        }
-        for slot in 0..header.inline_cap {
-            if let Some(value) = self.get_inline(id, slot) {
-                visit(value);
-            }
-        }
-        self.visit_container_values(&header, visit);
-        self.visit_kind_values(id, &header, visit);
-    }
-
-    fn visit_container_values(&self, header: &ObjHeader, visit: &mut dyn FnMut(Value)) {
-        if let Some(elements_id) = header.elements
-            && let Some(kind) = self.elements.get(elements_id)
-        {
-            kind.for_each_value(visit);
-        }
-        if let Some(dict_id) = self.dict_of(header) {
-            if let Some(dict) = self.dicts.get_raw(dict_id.raw()) {
-                for entry in dict.iter() {
-                    visit(entry.value);
-                    visit(entry.setter);
-                }
-            }
-            return;
-        }
-        if let Some(overflow_id) = self.overflow_of(header)
-            && let Some(values) = self.overflows.get_raw(overflow_id.raw())
-        {
-            for &value in values {
-                visit(value);
-            }
-        }
-    }
-
-    fn visit_kind_values(&self, id: ObjectId, header: &ObjHeader, visit: &mut dyn FnMut(Value)) {
-        if header.flags & FLAG_TRACE != 0
-            && let Some(&slot) = self.stack_trace_objects.get(&id)
-            && let Some(trace) = self.stack_traces.get_raw(slot)
-        {
-            match trace {
-                StackTraceData::Text(text) => visit(Value::from_string(*text)),
-                StackTraceData::Override(value) => visit(*value),
-                StackTraceData::Frames(_) => {}
-            }
-        }
-        let index = header.payload as u32;
-        match header.kind {
-            ObjectKind::Closure => self.visit_closure_values(index, visit),
-            ObjectKind::TypedArray => {
-                if let Some(view) = self.typed_arrays.get_raw(index)
-                    && let Some(buffer) = view.buffer
-                {
-                    visit(Value::from_object(buffer));
-                }
-            }
-            ObjectKind::Map => self.visit_map_values(index, visit),
-            ObjectKind::Set => self.visit_set_values(index, visit),
-            ObjectKind::FinalizationRegistry => {
-                if let Some(registry) = self.finalization_registries.get_raw(index) {
-                    visit(registry.cleanup);
-                    for registration in registry.registrations.iter().chain(&registry.ready) {
-                        visit(registration.held);
-                    }
-                }
-            }
-            ObjectKind::Proxy => {
-                if let Some(proxy) = self.proxies.get_raw(index) {
-                    visit(proxy.target);
-                    visit(proxy.handler);
-                }
-            }
-            ObjectKind::RegExp => {
-                if let Some(regexp) = self.regexps.get_raw(index) {
-                    visit(Value::from_string(regexp.source));
-                    visit(Value::from_string(regexp.flags));
-                }
-            }
-            ObjectKind::Promise => {
-                if let Some(promise) = self.promises.get_raw(index) {
-                    promise.visit(visit);
-                }
-            }
-            ObjectKind::NativeFn if header.flags & FLAG_EXOTIC != 0 => {
-                if let Some(slots) = self.native_slots.get_raw(index) {
-                    slots.visit(visit);
-                }
-            }
-            ObjectKind::Generator => {
-                if let Some(generator) = self.generators.get_raw(index) {
-                    generator.visit(&self.upvalues, visit);
-                }
-            }
-            ObjectKind::Arguments => {
-                if let Some(data) = self.arguments.get_raw(index) {
-                    for upval in data.map.iter().flatten() {
-                        if let Some(cell) = self.upvalues.get_raw(upval.raw()) {
-                            visit(cell.value);
-                        }
-                    }
-                }
-            }
-            ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
-                if let Some(trace) = self.stack_traces.get_raw(index) {
-                    match trace {
-                        StackTraceData::Text(text) => visit(Value::from_string(*text)),
-                        StackTraceData::Override(value) => visit(*value),
-                        StackTraceData::Frames(_) => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_closure_values(&self, index: u32, visit: &mut dyn FnMut(Value)) {
-        let Some(closure) = self.closures.get_raw(index) else {
-            return;
-        };
-        for object in closure.env.into_iter().chain(closure.home) {
-            visit(Value::from_object(object));
-        }
-        for &upvalue in &closure.upvalues {
-            if let Some(cell) = self.upvalues.get_raw(upvalue.raw()) {
-                visit(cell.value);
-            }
-        }
-    }
-
-    fn visit_map_values(&self, index: u32, visit: &mut dyn FnMut(Value)) {
-        let Some(map) = self.maps.get_raw(index) else {
-            return;
-        };
-        for &(key, value) in map.entries() {
-            visit(key);
-            visit(value);
-        }
-    }
-
-    fn visit_set_values(&self, index: u32, visit: &mut dyn FnMut(Value)) {
-        let Some(set) = self.sets.get_raw(index) else {
-            return;
-        };
-        for &value in set.entries() {
-            visit(value);
-        }
     }
 
     /// Runs a full mark-sweep collection rooted at the heap root stack.
