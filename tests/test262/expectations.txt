@@ -330,7 +330,6 @@ F test/staging/sm/expressions/destructuring-array-default-simple.js
 F test/staging/sm/expressions/destructuring-array-default-yield.js
 F test/staging/sm/expressions/destructuring-pattern-parenthesized.js
 F test/staging/sm/expressions/nullish-coalescing.js
-F test/staging/sm/expressions/optional-chain.js
 F test/staging/sm/extensions/arguments-property-access-in-function.js
 F test/staging/sm/extensions/censor-strict-caller.js
 F test/staging/sm/extensions/function-caller-skips-eval-frames.js
