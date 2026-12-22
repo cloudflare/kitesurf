@@ -449,14 +449,16 @@ pub(crate) fn decode_data_url(url: &str) -> Result<Vec<u8>, &'static str> {
     let meta = &after_scheme[..comma_idx];
     let payload = &after_scheme[comma_idx + 1..];
     let is_base64 = meta.split(';').any(|s| s.eq_ignore_ascii_case("base64"));
+    let body = percent_decode(payload.as_bytes());
     if is_base64 {
-        let cleaned: Vec<u8> = payload
-            .bytes()
+        let cleaned: Vec<u8> = body
+            .iter()
+            .copied()
             .filter(|b| !b.is_ascii_whitespace())
             .collect();
         decode_base64(&cleaned)
     } else {
-        Ok(percent_decode(payload.as_bytes()))
+        Ok(body.into_owned())
     }
 }
 
@@ -485,7 +487,12 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn percent_decode(input: &[u8]) -> Vec<u8> {
+/// Decode percent-encoded bytes. A plus sign stays, because only form data uses it for a space,
+/// and a large base64 image without any escape is not copied.
+fn percent_decode(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !input.contains(&b'%') {
+        return input.into();
+    }
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
@@ -498,10 +505,10 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
                 continue;
             }
         }
-        out.push(if input[i] == b'+' { b' ' } else { input[i] });
+        out.push(input[i]);
         i += 1;
     }
-    out
+    out.into()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -583,6 +590,19 @@ mod tests {
     fn data_url_url_encoded() {
         let bytes = decode_data_url("data:text/plain,Hello%20world").unwrap();
         assert_eq!(bytes, b"Hello world");
+    }
+
+    #[test]
+    fn data_url_keeps_plus_and_unescapes_base64() {
+        for (url, expected) in [
+            ("data:text/css,i+b%2Bu%20p", "i+b+u p"),
+            ("data:text/plain;base64,SGVsbG8%3D", "Hello"),
+            ("data:text/plain;base64,Pj4+", ">>>"),
+            ("data:text/plain;base64,Pj4%2B", ">>>"),
+        ] {
+            let bytes = decode_data_url(url).unwrap();
+            assert_eq!(bytes, expected.as_bytes(), "{url}");
+        }
     }
 
     #[test]
