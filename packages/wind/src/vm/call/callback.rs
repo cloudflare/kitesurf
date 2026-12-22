@@ -89,12 +89,33 @@ impl Callback {
         host: &mut dyn HostHooks<Vm>,
         args: [Value; N],
     ) -> Result<Value, JsError> {
+        self.run(vm, host, &args)
+    }
+
+    /// Does the same for a replacer, which gets one argument for each group of its pattern. If
+    /// `call` used this, all callbacks would share one large function.
+    pub(crate) fn call_all(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        self.run(vm, host, args)
+    }
+
+    #[inline(always)]
+    fn run(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
         let Some(direct) = &self.direct else {
-            return vm.call_value(self.callee, self.this, &args, host);
+            return vm.call_value(self.callee, self.this, args, host);
         };
         vm.clear_pending_thrown();
         let roots = vm.heap.roots.len();
-        direct.push(vm, &args)?;
+        direct.push(vm, args)?;
         let result = vm.run_top_frame(host);
         vm.heap.roots.truncate(roots);
         result

@@ -34,6 +34,7 @@ mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) mod known_error;
+mod name_lists;
 pub(crate) mod property_errors;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
@@ -313,6 +314,7 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
     pub(crate) private_names: private_ops::PrivateNames,
@@ -382,6 +384,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
             private_names: private_ops::PrivateNames::default(),

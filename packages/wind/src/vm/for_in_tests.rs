@@ -5,6 +5,7 @@
 //! A for-in loop can end in many ways, and none of them may keep its state alive.
 
 use crate::Engine;
+use crate::counters::{Event, total};
 
 fn eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -154,6 +155,268 @@ fn for_in_follows_names_through_prototypes_and_changes() {
         ),
     ] {
         assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+/// Returns the result of `script` and the number of lists it needed. The count is exact, so it
+/// also shows when a single loop has made one of its own.
+fn lists_needed(setup: &str, script: &str) -> (String, u32) {
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(setup).expect(setup);
+    // A collection during the script would end the life of every list.
+    // This one also moves the threshold for the next further away.
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    let before = total(Event::NameList);
+    let result = engine.eval_script(script).expect(script);
+    (result, total(Event::NameList) - before)
+}
+
+/// The other build collects before every allocation, so there no list lives until the next loop.
+/// Everything else in this file also runs there.
+#[test]
+fn loops_over_objects_of_one_shape_share_their_list() {
+    if cfg!(feature = "gc_zeal") {
+        return;
+    }
+    let setup = "class P { constructor(n) { this.n = n; this.m = n } get g() { return 1 } } \
+        class Fields { a = 1; b = 2 } \
+        function Old() { this.own = 1 } Old.prototype.method = function () {}; \
+        function names(o) { var s = ''; for (var k in o) s += k; return s } \
+        function times(n, make) { var s = ''; for (var i = 0; i < n; i++) s = names(make(i)); \
+        return s }";
+    for (script, expected) in [
+        ("times(50, (i) => ({ a: i, b: 1 }))", "ab"),
+        ("times(50, (i) => new P(i))", "nm"),
+        ("times(50, () => new Old())", "ownmethod"),
+        ("times(50, () => new Fields())", "ab"),
+        ("times(50, (i) => [i, i, i])", "012"),
+        ("times(50, (i) => ({ x: 1, 7: i, y: 2, 3: i }))", "37xy"),
+        (
+            "times(50, (i) => { var o = { x: 1 }; o[i] = i; o.y = 2; return o })",
+            "49xy",
+        ),
+        ("times(50, () => ({}))", ""),
+    ] {
+        let (result, lists) = lists_needed(setup, script);
+        assert_eq!((result.as_str(), lists), (expected, 1), "{script}");
+    }
+    let changing = "times(3, (i) => { P.prototype['p' + i] = i; return new P(1) })";
+    let (result, lists) = lists_needed(setup, changing);
+    assert_eq!((result.as_str(), lists), ("nmp0p1p2", 3));
+}
+
+/// Nothing keeps a list alive between two loops, and each kind of collection frees another part of
+/// them. What takes the place of a list or its names must never show up in a loop.
+#[test]
+fn a_shared_list_is_never_used_after_a_collection_freed_it() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "function names(o) { var r = []; for (var k in o) r.push(k); return r.join() } \
+        function* walk(o) { for (var k in o) yield k } var walks = [], filler; 0";
+    engine.eval_script(setup).expect(setup);
+    let make = "({ first_name: 1, second_name: 2 })";
+    let wait = format!("walks.push(walk({make})); walks.at(-1).next().value");
+    let resume = "walks.map((walk) => walk.next().value).join()";
+    let fill =
+        "filler = []; for (let i = 0; i < 60; i++) filler.push(['wrong' + i, { ['w' + i]: i }]); 0";
+    // Zeal collects before each of the allocations above, so more rounds only repeat the first.
+    // The other build needs one kind of collection after each of the two.
+    let order = [false, true, false, false, true, true, false];
+    let rounds = if cfg!(feature = "gc_zeal") { 2 } else { 7 };
+    for full in order.into_iter().take(rounds) {
+        let mut run = |source: &str| engine.eval_script(source).expect("script");
+        assert_eq!(run(&format!("names({make})")), "first_name,second_name");
+        assert_eq!(run(&wait), "first_name");
+        let vm = &mut engine.realm_mut().vm;
+        if full {
+            vm.collect_garbage(&mut crate::DefaultHost);
+        } else {
+            vm.collect_young(&mut crate::DefaultHost);
+        }
+        let mut run = |source: &str| engine.eval_script(source).expect("script");
+        run(fill);
+        assert_eq!(run(&format!("names({make})")), "first_name,second_name");
+        assert_eq!(run(resume), "second_name");
+        run("walks = []; 0");
+    }
+}
+
+/// A proxy is asked about every key, so it knows what the short path has to find. Every object is
+/// listed twice, as the second loop can use the list of the first.
+#[test]
+fn arrays_have_the_same_names_as_through_a_proxy() {
+    let source = "const names = (o) => { const r = []; for (const k in o) r.push(k); return r.join() };
+        class Sub extends Array { x = 1; get y() { return 1 } }
+        class Fields { a = 1; #b = 2; c = 3 }
+        const define = (o, key, desc) => Object.defineProperty(o, key, desc);
+        const makers = [() => [], () => [1, 2, 3], () => [1.5, , 'a', ,], () => new Array(3),
+            () => Object.assign([1], { x: 2, '01': 3, '-1': 4, 5: 6 }), () => Object.freeze([1, 2]),
+            () => define([1, 2, 3], 1, { enumerable: false }), () => define([1, 2], 1, { get: () => 1 }),
+            () => define([1], 'x', { value: 1 }), () => define([1, 2], 'length', { writable: false }),
+            () => { const a = [1]; a[5000000] = 1; return a }, () => Sub.of(1, 2),
+            () => Object.create([7, 8]), () => Object.setPrototypeOf([1], [2, 3]),
+            () => Object.setPrototypeOf([1], { 0: 'a', 1: 'b', z: 1 }), () => Object.setPrototypeOf([1], null),
+            () => new Fields(), () => Object.create(new Fields())];
+        const bad = [], compare = (step) => makers.forEach((make, at) => {
+            for (const round of ROUNDS) {
+                const [got, expected] = [names(make()), names(new Proxy(make(), {}))];
+                if (got !== expected) bad.push([step, at, round, got, expected].join(' '));
+            } });
+        compare('plain');
+        Array.prototype.late = 1; Fields.prototype.late = 1; compare('late');
+        const late = names([1, 2]);
+        delete Array.prototype.late; delete Fields.prototype.late; compare('deleted');
+        Array.prototype[1] = 9; compare('element'); Array.prototype.length = 0; compare('empty');
+        [late, names([1, 2]), names(new Fields()), ...bad].join('|')";
+    // Under zeal no list lives until the second round, which then only does the same again.
+    // That build is slow enough to notice it.
+    let rounds = if cfg!(feature = "gc_zeal") {
+        "[1]"
+    } else {
+        "[1, 2]"
+    };
+    let source = source.replace("ROUNDS", rounds);
+    assert_eq!(eval(&source), "0,1,late|0,1|a,c");
+}
+
+/// Every change comes between two loops over objects that would otherwise share a list, or
+/// inside the second one.
+#[test]
+fn a_shared_list_notices_what_changes() {
+    let names = "const names = (o) => { const r = []; for (const k in o) r.push(k); \
+        return r.join() }; \
+        const make = (p) => { const o = Object.create(p); o.a = 1; o.b = 2; return o };";
+    for (body, expected) in [
+        (
+            "const p = {}, r = [names(make(p))]; p.c = 1; r.push(names(make(p))); delete p.c; \
+            r.push(names(make(p))); return r.join('|')",
+            "a,b|a,b,c|a,b",
+        ),
+        (
+            "const p = { c: 1 }, r = [names(make(p))]; \
+            Object.defineProperty(p, 'c', { enumerable: false }); r.push(names(make(p))); \
+            Object.setPrototypeOf(p, { d: 1 }); r.push(names(make(p))); return r.join('|')",
+            "a,b,c|a,b|a,b,d",
+        ),
+        (
+            "const p = {}, r = [names(make(p))]; p[3] = 1; r.push(names(make(p))); \
+            delete p[3]; Array.prototype.push.call(p, 1); r.push(names(make(p))); \
+            return r.join('|')",
+            "a,b|a,b,3|a,b,0,length",
+        ),
+        (
+            "const q = {}, p = Object.create(q), r = [names(make(p))]; q.deep = 1; \
+            r.push(names(make(p)), names(make({})), names(make(null))); return r.join('|')",
+            "a,b|a,b,deep|a,b|a,b",
+        ),
+        (
+            "const r = [names({ a: 1, b: 2 })]; Object.prototype.late = 1; \
+            r.push(names({ a: 1, b: 2 }), names([5])); delete Object.prototype.late; \
+            r.push(names({ a: 1, b: 2 }), names([5])); return r.join('|')",
+            "a,b|a,b,late|0,late|a,b|0",
+        ),
+        (
+            "const o = { a: 1, b: 2, c: 3 }, r = [names(o)]; \
+            for (const k in o) { r.push(k); delete o.b; o.b = 1 } r.push(names(o)); \
+            return r.join('|')",
+            "a,b,c|a|b|c|a,c,b",
+        ),
+        (
+            "const o = { a: 1, b: 2 }, r = [names(o)]; Object.freeze(o); r.push(names(o)); \
+            Object.defineProperty(r, 'x', { value: 1 }); r.push(names(r)); return r.join('|')",
+            "a,b|a,b|0,1",
+        ),
+        (
+            "const p = { a: 1, b: 2 }, o = Object.create(p); let seen = []; \
+            for (const k in o) { seen.push(k); Object.setPrototypeOf(o, {}) } return seen.join()",
+            "a",
+        ),
+    ] {
+        let source = format!("(() => {{ {names} {body} }})()");
+        assert_eq!(eval(&source), expected, "{body}");
+    }
+}
+
+#[test]
+fn for_in_visits_the_indices_an_object_still_has() {
+    for (body, expected) in [
+        ("var a = [1, , 3]; a.x = 1; for (k in a) r.push(k)", "0,2,x"),
+        (
+            "var a = [1.5, 2.5]; for (k in a) r.push(typeof k + k)",
+            "string0,string1",
+        ),
+        (
+            "var a = []; a[5000] = 1; a[70000] = 2; a[9] = 3; for (k in a) r.push(k)",
+            "9,5000,70000",
+        ),
+        (
+            "var a = [1, 2, 3, 4]; for (k in a) { r.push(k); if (k == 1) a.length = 2 }",
+            "0,1",
+        ),
+        (
+            "var a = [1, 2, 3]; for (k in a) { r.push(k); delete a[1]; a.push(9) }",
+            "0,2",
+        ),
+        (
+            "var a = [1, 2]; for (k in a) { r.push(k); Object.freeze(a) }",
+            "0,1",
+        ),
+        (
+            "var a = [1, 2, 3]; for (k in a) { r.push(k); \
+            Object.defineProperty(a, 2, { get() { return 1 }, enumerable: true }) }",
+            "0,1,2",
+        ),
+        (
+            "var o = { 7: 1, 3: 1, b: 1, a: 1 }; for (k in o) { r.push(k); delete o[7]; \
+            delete o.b }",
+            "3,a",
+        ),
+        (
+            "var o = { 7: 1, b: 1, 3: 1 }; o[5] = 1; o[1] = 1; for (k in o) r.push(k)",
+            "1,3,5,7,b",
+        ),
+        (
+            "var o = Object.create({ 1: 1, z: 1 }); o.a = 1; o[2] = 1; for (k in o) r.push(k)",
+            "2,a,1,z",
+        ),
+        (
+            "var a = [1, 2]; Object.prototype[1] = 0; for (k in a) r.push(k); \
+            delete Object.prototype[1]",
+            "0,1",
+        ),
+        (
+            "var a = [1]; Object.prototype[4] = 0; for (k in a) r.push(k); \
+            delete Object.prototype[4]",
+            "0,4",
+        ),
+        (
+            "Object.prototype.length = 1; for (k in [1]) r.push(k); delete Object.prototype.length",
+            "0",
+        ),
+        (
+            "for (k in new Uint8Array(2)) r.push(k); (function () { \
+            for (k in arguments) r.push(k) })(5)",
+            "0,1,0",
+        ),
+        (
+            "function f() {} f.x = 1; for (k in f) r.push(k); for (k in /a/) r.push(k)",
+            "x",
+        ),
+        (
+            "var s = new String('ab'); s.x = 1; for (k in s) { r.push(k); delete s.x }",
+            "0,1",
+        ),
+        (
+            "var o = Object.create(new String('ab')); o.z = 1; for (k in o) r.push(k)",
+            "z,0,1",
+        ),
+        (
+            "var a = [1, 2, 3]; for (k in a) for (j in a) if (k == j) r.push(k + j)",
+            "00,11,22",
+        ),
+    ] {
+        let source = format!("var r = [], k, j; {body}; r.join()");
+        assert_eq!(eval(&source), expected, "{body}");
     }
 }
 

@@ -217,9 +217,18 @@ impl RegExpData {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RegExpLookups {
     pub(crate) last_index: Option<Atom>,
+    pub(crate) object_shape: Option<ShapeId>,
     pub(crate) match_shape: Option<ShapeId>,
-    pub(crate) protocol: Option<(u32, ObjectId, bool)>,
+    pub(crate) protocol: Option<(u32, ObjectId, RegExpProtocol)>,
     pub(crate) legacy: Option<(ObjectId, ObjectId)>,
+}
+
+/// Which of the methods that scripts can replace are still built in. Without the ones for
+/// `replace`, all other operations can still take their short path.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RegExpProtocol {
+    pub(crate) exec: bool,
+    pub(crate) replace: bool,
 }
 
 /// Generator execution state.

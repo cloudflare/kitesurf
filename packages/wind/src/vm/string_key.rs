@@ -10,7 +10,7 @@ use crate::value::StringId;
 
 use super::Vm;
 
-#[inline]
+#[inline(always)]
 pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
     match vm.heap.strings.key_atom(id) {
         Some(atom) => atom,

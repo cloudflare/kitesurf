@@ -11,7 +11,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_text::not_constructible;
-use crate::vm::plain_object::allows_any_answer;
+use crate::vm::plain_object;
 use crate::vm::{Vm, ops, unwrap_proxy};
 use super::reflect::{
     atom_key, bool_value, complete_descriptor, desc_is_accessor, desc_is_data, desc_is_generic,
@@ -24,6 +24,7 @@ use super::{
     sval, to_bool, to_num, with_roots,
 };
 mod array_like;
+pub(crate) mod checks;
 use array_like::MAX_ITEMS;
 pub(crate) use array_like::copy_elements;
 const DF: &str = "enumerable,configurable,value,writable,get,set";
@@ -356,6 +357,26 @@ fn get_trap(
     }
     Ok(Some(value))
 }
+/// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
+/// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
+pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
+    let proxy = receiver.as_object().map(|id| vm.heap.kind_payload_of(id));
+    let Some((ObjectKind::Proxy, raw)) = proxy else {
+        return false;
+    };
+    let data = vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked);
+    let Some((data, handler)) = data.and_then(|data| Some((data, data.handler.as_object()?)))
+    else {
+        return false;
+    };
+    let has_no_trap = |atom| {
+        let trap = plain_object::read(vm, handler, atom);
+        trap.is_some_and(|trap| trap.is_none_or(Value::is_nullish))
+    };
+    data.target.as_object() == Some(target)
+        && has_no_trap(Atom::GET_OWN_PROPERTY_DESCRIPTOR)
+        && has_no_trap(Atom::DEFINE_PROPERTY)
+}
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
         Some(id) if vm.heap.kind_of(id) == ObjectKind::Proxy => {
@@ -574,21 +595,7 @@ pub fn proxy_get(
         vm.root_temp(key);
         let trap_args = [data.target, key, receiver];
         let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
-        vm.root_temp(result);
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, result, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                return Err(type_error("proxy get invariant violated"));
-            }
-        }
+        checks::get(vm, host, data.target, atom, result)?;
         Ok(result)
     })
 }
@@ -618,20 +625,7 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, value, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                return Err(type_error("proxy set invariant violated"));
-            }
-        }
+        checks::set(vm, host, data.target, atom, value)?;
         Ok(true)
     })
 }
@@ -649,20 +643,8 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
         let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
         vm.root_temp(result);
         let present = to_bool(vm, result);
-        let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
-        if !present {
-            if let Some(target_desc) = target_desc
-                && (!target_desc.configurable.unwrap_or(false)
-                    || !object_is_extensible(vm, host, data.target)?)
-            {
-                return Err(type_error("proxy has invariant violated"));
-            }
-            return Ok(false);
-        }
-        if target_desc.is_none() && !object_is_extensible(vm, host, data.target)? {
-            return Err(type_error("proxy has invariant violated"));
-        }
-        Ok(true)
+        checks::has(vm, host, data.target, atom, present)?;
+        Ok(present)
     })
 }
 /// Implements the `Proxy` `[[Delete]]` internal method and its trap.

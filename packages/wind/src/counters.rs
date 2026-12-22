@@ -21,10 +21,11 @@ pub(crate) enum Event {
     ArgumentsObject,
     BuiltinCall,
     UnusualStep,
+    NameList,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u32>; 12] = const { [const { Cell::new(0) }; 12] };
+    static COUNTS: [Cell<u32>; 13] = const { [const { Cell::new(0) }; 13] };
 }
 
 pub(crate) fn count(event: Event) {
