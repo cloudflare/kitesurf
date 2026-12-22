@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError};
 
 const MAX_BIGINT_BITS: u64 = 1_000_000_000;
@@ -64,19 +65,27 @@ pub fn mul(x: &BigInt, y: &BigInt) -> BigInt {
 }
 
 /// Divides two BigInts, truncating toward zero.
-pub fn div(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+pub(crate) fn div(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+) -> Result<BigInt, JsError> {
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(x / y)
+    Ok(bigint_div::div(scratch, x, y))
 }
 
 /// Returns the remainder of BigInt division.
-pub fn rem(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+pub(crate) fn rem(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+) -> Result<BigInt, JsError> {
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(x % y)
+    Ok(bigint_div::rem(scratch, x, y))
 }
 
 /// Computes `base ** exponent`; negative exponents throw a RangeError.
@@ -416,21 +425,31 @@ mod tests {
 
     #[test]
     fn arithmetic_and_division_errors() {
+        let mut scratch = DivisionScratch::default();
         assert_eq!(add(&int("10000"), &int("1000")), int("11000"));
         assert_eq!(sub(&int("10000"), &int("1000")), int("9000"));
         assert_eq!(
             mul(&int("123456789"), &int("102030")),
             int("12596296181670")
         );
-        assert_eq!(div(&int("15001"), &int("50")).unwrap(), int("300"));
-        assert_eq!(div(&int("15001"), &int("-50")).unwrap(), int("-300"));
-        assert_eq!(rem(&int("-15007"), &int("10")).unwrap(), int("-7"));
         assert_eq!(
-            div(&int("1"), &int("0")).unwrap_err().kind,
+            div(&mut scratch, &int("15001"), &int("50")).unwrap(),
+            int("300")
+        );
+        assert_eq!(
+            div(&mut scratch, &int("15001"), &int("-50")).unwrap(),
+            int("-300")
+        );
+        assert_eq!(
+            rem(&mut scratch, &int("-15007"), &int("10")).unwrap(),
+            int("-7")
+        );
+        assert_eq!(
+            div(&mut scratch, &int("1"), &int("0")).unwrap_err().kind,
             ErrorKind::RangeError
         );
         assert_eq!(
-            rem(&int("1"), &int("0")).unwrap_err().kind,
+            rem(&mut scratch, &int("1"), &int("0")).unwrap_err().kind,
             ErrorKind::RangeError
         );
     }

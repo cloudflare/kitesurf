@@ -9,6 +9,7 @@ pub mod array;
 pub mod array_ops;
 pub mod atomics;
 pub mod bigint;
+pub(crate) mod bigint_div;
 pub mod bigint_ops;
 pub mod bootstrap;
 pub mod collections;
