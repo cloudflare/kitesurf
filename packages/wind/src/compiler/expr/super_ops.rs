@@ -91,6 +91,13 @@ impl<'a> Compiler<'a> {
         name: Atom,
         span: Span,
     ) -> Result<(), JsError> {
+        let child = self.ctx().last_closure(value_reg);
+        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child))
+            && let Some(body) = chunk.as_resident_mut()
+            && body.infer_name(name)
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let text = self.alloc_temp(span)?;
         self.emit_atom_key_const(name, text, span)?;

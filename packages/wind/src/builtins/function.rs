@@ -482,7 +482,7 @@ fn untouched_meta(vm: &Vm, target: Value) -> Option<(f64, Atom)> {
         && header.shape == ShapeId::EMPTY;
     let chunk = closure_chunk(vm, target).filter(|_| untouched)?;
     let body = vm.chunks.get(chunk)?.as_resident()?;
-    Some((f64::from(body.length), body.name))
+    Some((f64::from(body.length), body.property_name()))
 }
 
 /// Returns `name` with the prefix of bound functions. Both parts are strings that already
