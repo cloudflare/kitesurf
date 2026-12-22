@@ -1462,10 +1462,7 @@ export function registerBridgeCases({ run, check }) {
         };
       },
       verify: ({ result }) =>
-        check(
-          result === expectedDomLike,
-          `js.bridge-dom-like: ${result} !== ${expectedDomLike}`,
-        ),
+        check(result === expectedDomLike, `js.bridge-dom-like: ${result} !== ${expectedDomLike}`),
       batch: 4,
     },
   );

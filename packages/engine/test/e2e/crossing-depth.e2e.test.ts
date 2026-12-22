@@ -50,9 +50,10 @@ const CASES: CrossingCase[] = [
 const SAFE_EVENT_DEPTH = 43;
 
 function endlessExpression(c: CrossingCase, prefix = 0): string {
-  const run = prefix === 0
-    ? `runBody();`
-    : `(function(){ function wind(n){ if (n <= 0) { runBody(); return; } wind(n - 1); } wind(${prefix}); })();`;
+  const run =
+    prefix === 0
+      ? `runBody();`
+      : `(function(){ function wind(n){ if (n <= 0) { runBody(); return; } wind(n - 1); } wind(${prefix}); })();`;
   return `(function(){
     let d = 0;
     let caught = "none";

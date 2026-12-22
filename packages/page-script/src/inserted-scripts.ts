@@ -223,10 +223,7 @@ export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   moduleRequestAttributes.clear();
 }
 
-function moduleGateAttributes(
-  url: string,
-  referrer: string | undefined,
-): ModuleGateAttributes {
+function moduleGateAttributes(url: string, referrer: string | undefined): ModuleGateAttributes {
   const entry = entryModuleGateAttributes(url);
   const nonce = entry
     ? entry.nonce

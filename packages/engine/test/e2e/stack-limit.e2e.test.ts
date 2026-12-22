@@ -3,7 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Endless recursion in Wind must throw a RangeError that the page catches, and the page must stay
-// usable. Each case runs in a fresh page, three times, and with V8/Wind frames already on the stack.
+// usable. Each case runs in a fresh page, three times, and with V8 and Wind frames already on
+// the stack.
 import type { Browser, CDPSession } from "@cloudflare/puppeteer";
 
 import { expect, test } from "./harness";

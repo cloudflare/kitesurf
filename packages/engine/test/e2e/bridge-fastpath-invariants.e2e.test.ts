@@ -424,9 +424,7 @@ test("wrapped Boa callables keep length 0 and construct through Boa", async ({ p
     };
   });
   expect(out.lengths, "arity dispatch must not inflate wrapper length").toBe("0|0|true|true");
-  expect(out.constructed, "new BoaCtor(10, 32) runs Boa [[Construct]]").toBe(
-    "10|32|42|true",
-  );
+  expect(out.constructed, "new BoaCtor(10, 32) runs Boa [[Construct]]").toBe("10|32|42|true");
 });
 
 test("errors from Boa functions and methods propagate across the bridge", async ({ page }) => {
@@ -660,9 +658,7 @@ test("V8 reads and writes Boa object properties through the proxy traps", async 
   expect(out.childOwnInherited, "writing inherited data creates an own property").toBe(true);
   expect(out.protoInherited).toBe("from-proto");
   expect(out.deleted).toBe("true|false|false|true|stay");
-  expect(out.getters).toBe(
-    "child|child|true|via-reflect|true|other-set|direct-set|v8-other",
-  );
+  expect(out.getters).toBe("child|child|true|via-reflect|true|other-set|direct-set|v8-other");
   expect(out.childName).toBe("via-reflect");
   expect(out.otherName).toBe("direct-set");
   expect(out.protoName === undefined, "explicit receiver setter never writes the proto").toBe(true);
@@ -953,9 +949,7 @@ function expectedSum(level: number): number {
   return sum;
 }
 
-test("re-entrant callbacks stay exact and chaperoned while Boa memory grows", async ({
-  page,
-}) => {
+test("re-entrant callbacks stay exact and chaperoned while Boa memory grows", async ({ page }) => {
   await setContent(page, V8_HELPERS, { waitUntil: "domcontentloaded" });
   const before = await bridgeStats(page);
   expect(before.ctxUnchaperoned, "baseline is clean").toBe(0);
@@ -995,12 +989,7 @@ test("re-entrant callbacks stay exact and chaperoned while Boa memory grows", as
       if (isObject(sharedBoaState)) Reflect.set(sharedBoaState, "boaVisits", nextVisits);
       let next: unknown = null;
       if (level > 0) {
-        next = Reflect.apply(callLevel, undefined, [
-          level - 1,
-          v8State,
-          sharedBoaState,
-          boaStep,
-        ]);
+        next = Reflect.apply(callLevel, undefined, [level - 1, v8State, sharedBoaState, boaStep]);
       }
       let afterHash = 0;
       for (let i = 0; i < chunk.length; i += 997) {
@@ -1056,9 +1045,10 @@ test("re-entrant callbacks stay exact and chaperoned while Boa memory grows", as
   expect(out.dones).toEqual([false, false, false, false, false, false, true]);
   expect(out.seens).toEqual([1, 2, 3, 4, 5, 6, 7]);
   expect(out.log.map((entry) => entry.level)).toEqual([0, 1, 2, 3, 4, 5, 6]);
-  expect(out.log.every((entry) => entry.intact), "locals survive linear memory growth").toBe(
-    true,
-  );
+  expect(
+    out.log.every((entry) => entry.intact),
+    "locals survive linear memory growth",
+  ).toBe(true);
   expect(out.log.map((entry) => entry.sum)).toEqual([0, 1, 2, 3, 4, 5, 6].map(expectedSum));
   expect(out.stateCalls).toBe(7);
   expect(out.stateBoaCalls).toBe(7);

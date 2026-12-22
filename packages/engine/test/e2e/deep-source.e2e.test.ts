@@ -29,16 +29,14 @@ const SHAPES: Shape[] = [
     workingDepth: 509,
     expected: "1",
     source: (d) => `${"(".repeat(d)}1${")".repeat(d)}`,
-    inline: (d) =>
-      `window.__result = String((${"(".repeat(d)}1${")".repeat(d)}));`,
+    inline: (d) => `window.__result = String((${"(".repeat(d)}1${")".repeat(d)}));`,
   },
   {
     name: "arrays",
     workingDepth: 252,
     expected: "1",
     source: (d) => `${"[".repeat(d)}1${"]".repeat(d)}.length`,
-    inline: (d) =>
-      `window.__result = String((${"[".repeat(d)}1${"]".repeat(d)}.length));`,
+    inline: (d) => `window.__result = String((${"[".repeat(d)}1${"]".repeat(d)}.length));`,
   },
   {
     name: "objects",
@@ -68,15 +66,13 @@ const SHAPES: Shape[] = [
     workingDepth: 221,
     expected: "1",
     source: (d) => `${"(()=>".repeat(d)}1${")()".repeat(d)}`,
-    inline: (d) =>
-      `window.__result = String((${"(()=>".repeat(d)}1${")()".repeat(d)}));`,
+    inline: (d) => `window.__result = String((${"(()=>".repeat(d)}1${")()".repeat(d)}));`,
   },
   {
     name: "classes",
     workingDepth: 250,
     expected: "function",
-    source: (d) =>
-      `typeof (${"(class extends ".repeat(d)}Object${" {})".repeat(d)})`,
+    source: (d) => `typeof (${"(class extends ".repeat(d)}Object${" {})".repeat(d)})`,
     inline: (d) =>
       `window.__result = String((typeof (` +
       `${"(class extends ".repeat(d)}Object${" {})".repeat(d)})));`,
@@ -100,24 +96,21 @@ const SHAPES: Shape[] = [
     workingDepth: 107,
     expected: "1",
     source: (d) => `${"`${".repeat(d)}1${"}`".repeat(d)}`,
-    inline: (d) =>
-      `window.__result = String((${"`${".repeat(d)}1${"}`".repeat(d)}));`,
+    inline: (d) => `window.__result = String((${"`${".repeat(d)}1${"}`".repeat(d)}));`,
   },
   {
     name: "ifs",
     workingDepth: 406,
     expected: "1",
     source: (d) => `${"if (1) {".repeat(d)}1;${"}".repeat(d)}`,
-    inline: (d) =>
-      `${"if (1) {".repeat(d)}window.__result = "1";${"}".repeat(d)}`,
+    inline: (d) => `${"if (1) {".repeat(d)}window.__result = "1";${"}".repeat(d)}`,
   },
   {
     name: "loops",
     workingDepth: 356,
     expected: "1",
     source: (d) => `${"for (;;) {".repeat(d)}1;${"break;}".repeat(d)}`,
-    inline: (d) =>
-      `${"for (;;) {".repeat(d)}window.__result = "1";${"break;}".repeat(d)}`,
+    inline: (d) => `${"for (;;) {".repeat(d)}window.__result = "1";${"break;}".repeat(d)}`,
   },
   {
     name: "destr",
@@ -135,8 +128,7 @@ const SHAPES: Shape[] = [
     workingDepth: 126,
     expected: "1",
     source: (d) => `${"f(".repeat(d)}1${")".repeat(d)}`,
-    inline: (d) =>
-      `window.__result = String((${"f(".repeat(d)}1${")".repeat(d)}));`,
+    inline: (d) => `window.__result = String((${"f(".repeat(d)}1${")".repeat(d)}));`,
   },
 ];
 
@@ -210,11 +202,7 @@ async function checkPageAlive(page: Awaited<ReturnType<Browser["newPage"]>>) {
   expect(await page.evaluate("[1, 2].map((x) => x * 2).join()")).toBe("2,4");
 }
 
-async function runEval(
-  browser: Browser,
-  source: string,
-  nested: boolean,
-): Promise<string> {
+async function runEval(browser: Browser, source: string, nested: boolean): Promise<string> {
   const page = await browser.newPage();
   try {
     await setContent(page, EVAL_HARNESS);
@@ -239,14 +227,8 @@ async function runEvalIn(
   try {
     await setContent(page, EVAL_HARNESS);
     const fn = kind === "forEach" ? "runForEach" : "runDirectEval";
-    const result = String(
-      await page.evaluate(
-        `window.${fn}(${JSON.stringify(source)}, ${depth})`,
-      ),
-    );
-    expect(await page.evaluate("window.__recReached"), `${kind} reached base`).toBe(
-      true,
-    );
+    const result = String(await page.evaluate(`window.${fn}(${JSON.stringify(source)}, ${depth})`));
+    expect(await page.evaluate("window.__recReached"), `${kind} reached base`).toBe(true);
     await checkPageAlive(page);
     return result;
   } finally {
@@ -254,11 +236,7 @@ async function runEvalIn(
   }
 }
 
-async function runInline(
-  browser: Browser,
-  source: string,
-  nested: boolean,
-): Promise<string> {
+async function runInline(browser: Browser, source: string, nested: boolean): Promise<string> {
   const page = await browser.newPage();
   try {
     const target = nested
@@ -276,42 +254,36 @@ async function runInline(
 }
 
 for (const shape of SHAPES) {
-  test(
-    `deep source ${shape.name} compiles or throws and the page survives`,
-    async ({ browser }) => {
-      const cases: Array<[label: string, depth: number]> = [
-        ["working", shape.workingDepth],
-        ...DEEP_DEPTHS.map((depth) => [`${depth}`, depth] as [string, number]),
-      ];
-      for (const [label, depth] of cases) {
-        const inlineSource = shape.inline(depth);
-        const evalSource = shape.source(depth);
-        for (const nested of [false, true]) {
-          for (const mode of ["eval", "inline"] as const) {
-            const result =
-              mode === "eval"
-                ? await runEval(browser, evalSource, nested)
-                : await runInline(browser, inlineSource, nested);
-            const context = `${shape.name} ${label} ${mode} nested=${nested}`;
-            if (label === "working") {
-              expect(result, context).toBe(shape.expected);
-            } else if (mode === "eval") {
-              expect(result, context).toMatch(
-                new RegExp(
-                  `^(SyntaxError|RangeError|${escapeRegExp(shape.expected)})$`,
-                ),
-              );
-            } else {
-              expect([shape.expected, ...INLINE_ERRORS], context).toContain(
-                result,
-              );
-            }
+  test(`deep source ${shape.name} compiles or throws and the page survives`, async ({
+    browser,
+  }) => {
+    const cases: Array<[label: string, depth: number]> = [
+      ["working", shape.workingDepth],
+      ...DEEP_DEPTHS.map((depth) => [`${depth}`, depth] as [string, number]),
+    ];
+    for (const [label, depth] of cases) {
+      const inlineSource = shape.inline(depth);
+      const evalSource = shape.source(depth);
+      for (const nested of [false, true]) {
+        for (const mode of ["eval", "inline"] as const) {
+          const result =
+            mode === "eval"
+              ? await runEval(browser, evalSource, nested)
+              : await runInline(browser, inlineSource, nested);
+          const context = `${shape.name} ${label} ${mode} nested=${nested}`;
+          if (label === "working") {
+            expect(result, context).toBe(shape.expected);
+          } else if (mode === "eval") {
+            expect(result, context).toMatch(
+              new RegExp(`^(SyntaxError|RangeError|${escapeRegExp(shape.expected)})$`),
+            );
+          } else {
+            expect([shape.expected, ...INLINE_ERRORS], context).toContain(result);
           }
         }
       }
-    },
-    300_000,
-  );
+    }
+  }, 300_000);
 }
 
 const RECURSION_SHAPES = ["blocks", "ifs", "calls", "functions"] as const;
@@ -320,33 +292,27 @@ for (const name of RECURSION_SHAPES) {
   const shape = SHAPES.find((candidate) => candidate.name === name);
   if (!shape) throw new Error(`missing shape ${name}`);
 
-  test(
-    `deep source ${name} at its limit inside JS recursion stays safe`,
-    async ({ browser }) => {
-      const limitSource = shape.source(shape.workingDepth);
-      const deepSource = shape.source(20_000);
-      const allowed = new RegExp(
-        `^(SyntaxError|RangeError|${escapeRegExp(shape.expected)})$`,
-      );
+  test(`deep source ${name} at its limit inside JS recursion stays safe`, async ({ browser }) => {
+    const limitSource = shape.source(shape.workingDepth);
+    const deepSource = shape.source(20_000);
+    const allowed = new RegExp(`^(SyntaxError|RangeError|${escapeRegExp(shape.expected)})$`);
 
-      const topLevel = await runEval(browser, limitSource, false);
-      expect(topLevel, `${name} top-level limit`).toBe(shape.expected);
+    const topLevel = await runEval(browser, limitSource, false);
+    expect(topLevel, `${name} top-level limit`).toBe(shape.expected);
 
-      for (const [label, source] of [
-        ["limit", limitSource],
-        ["deep", deepSource],
+    for (const [label, source] of [
+      ["limit", limitSource],
+      ["deep", deepSource],
+    ] as const) {
+      for (const [kind, depth] of [
+        ["forEach", FOR_EACH_RECURSION],
+        ["directEval", DIRECT_EVAL_RECURSION],
       ] as const) {
-        for (const [kind, depth] of [
-          ["forEach", FOR_EACH_RECURSION],
-          ["directEval", DIRECT_EVAL_RECURSION],
-        ] as const) {
-          const result = await runEvalIn(browser, kind, depth, source);
-          expect(result, `${name} ${label} ${kind}=${depth}`).toMatch(allowed);
-        }
+        const result = await runEvalIn(browser, kind, depth, source);
+        expect(result, `${name} ${label} ${kind}=${depth}`).toMatch(allowed);
       }
-    },
-    300_000,
-  );
+    }
+  }, 300_000);
 }
 
 function escapeRegExp(text: string): string {

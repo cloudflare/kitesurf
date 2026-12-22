@@ -15,8 +15,6 @@ test("an endless regular expression stops with an error and the page stays alive
       window.eval("/(a*)*$/.test('a'.repeat(5000) + '!')");
     }),
   ).rejects.toThrow(/RuntimeLimitError: reached the maximum number of iteration loops/);
-  expect(
-    await page.evaluate(() => window.eval("/x*y/.test('x'.repeat(1000000))")),
-  ).toBe(false);
+  expect(await page.evaluate(() => window.eval("/x*y/.test('x'.repeat(1000000))"))).toBe(false);
   expect(await page.evaluate(() => document.title)).toBe("alive");
 }, 60_000);

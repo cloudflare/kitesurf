@@ -410,14 +410,8 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
     }
     const replaced = original
       .replace(VIEW, "cachedUint8ArrayMemory0 = new __ksUint8Array(wasm.memory.buffer);")
-      .replace(
-        COPY,
-        "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);",
-      )
-      .replace(
-        U32_VIEW,
-        "cachedUint32ArrayMemory0 = new __ksUint32Array(wasm.memory.buffer);",
-      );
+      .replace(COPY, "__ksReflectApply(__ksUint8ArraySet, getUint8ArrayMemory0(), [arg, ptr / 1]);")
+      .replace(U32_VIEW, "cachedUint32ArrayMemory0 = new __ksUint32Array(wasm.memory.buffer);");
     writeFileSync(gluePath, preamble + replaced);
     console.log("[build-wasm]   captured Uint8Array + set for passArray8ToWasm0 and Uint32Array");
   }

@@ -74,6 +74,9 @@ const EXPECTED = {
 };
 
 test("replacing a platform global is visible through every name", async ({ page }) => {
-  await setContent(page, `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(SOURCE)});</script>`);
+  await setContent(
+    page,
+    `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(SOURCE)});</script>`,
+  );
   expect(JSON.parse(await page.evaluate("window.__out"))).toEqual(EXPECTED);
 });

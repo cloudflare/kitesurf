@@ -52,7 +52,9 @@ test("a Boa class chain deeper than the bridge's bound still links its nearest p
   expect(out).toBe(true);
 });
 
-test("async functions and generators inherit from V8's Function.prototype as in Chrome", async ({ page }) => {
+test("async functions and generators inherit from V8's Function.prototype as in Chrome", async ({
+  page,
+}) => {
   await setContent(
     page,
     `<script>

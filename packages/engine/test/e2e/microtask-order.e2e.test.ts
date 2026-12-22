@@ -280,7 +280,9 @@ document.head.appendChild(s);
 </body></html>`;
 }
 
-async function collectOrder(page: Page): Promise<{ result: Record<string, string[]>; errors: string[] }> {
+async function collectOrder(
+  page: Page,
+): Promise<{ result: Record<string, string[]>; errors: string[] }> {
   await page.waitForFunction("document.title === 'DONE'", { timeout: 25_000 });
   const result = JSON.parse((await page.evaluate("window.__result")) as string) as Record<
     string,

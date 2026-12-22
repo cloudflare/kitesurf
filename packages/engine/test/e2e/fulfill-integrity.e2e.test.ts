@@ -28,7 +28,8 @@ async function runFulfilled(
   cdp: CDPSession,
   kind: "classic" | "module",
 ): Promise<{ events: string[]; ran: boolean }> {
-  const source = kind === "classic" ? "window.__FULFILLED_CLASSIC = 1;\n" : "window.__FULFILLED_MODULE = 1;\n";
+  const source =
+    kind === "classic" ? "window.__FULFILLED_CLASSIC = 1;\n" : "window.__FULFILLED_MODULE = 1;\n";
   const url = `${BASE}/${kind}.js`;
   const integrity = await sri(source);
   const marker = kind === "classic" ? "__FULFILLED_CLASSIC" : "__FULFILLED_MODULE";
@@ -72,10 +73,7 @@ async function runFulfilled(
     const events = (await page.evaluate(
       () => (globalThis as { __events?: string[] }).__events ?? [],
     )) as string[];
-    const ran = await page.evaluate(
-      (key: string) => Boolean(Reflect.get(globalThis, key)),
-      marker,
-    );
+    const ran = await page.evaluate((key: string) => Boolean(Reflect.get(globalThis, key)), marker);
     return { events, ran };
   } finally {
     await cdp.send("Fetch.disable");

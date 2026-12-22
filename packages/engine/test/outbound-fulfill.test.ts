@@ -51,10 +51,7 @@ async function fulfilled(
     });
   };
   try {
-    return await gateway(
-      { interceptConnectionId: connection },
-      request,
-    );
+    return await gateway({ interceptConnectionId: connection }, request);
   } finally {
     unregisterInterception(connection);
   }

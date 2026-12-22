@@ -79,12 +79,12 @@ test("Wind builtins convert host objects through the bridge", async ({ page }) =
     </script></body>`,
   );
   const result = await page.evaluate(() => {
-    const scope = globalThis as unknown as Record<string, string>;
+    const read = (name: string): string => String(Reflect.get(globalThis, name));
     return {
-      expectedDocument: scope.__ksExpectedDocument,
-      expectedElement: scope.__ksExpectedElement,
-      windDocument: scope.__ksWindDocument,
-      windElement: scope.__ksWindElement,
+      expectedDocument: read("__ksExpectedDocument"),
+      expectedElement: read("__ksExpectedElement"),
+      windDocument: read("__ksWindDocument"),
+      windElement: read("__ksWindElement"),
     };
   });
   expect(result.expectedDocument).toBe(DOCUMENT_EXPECTED);

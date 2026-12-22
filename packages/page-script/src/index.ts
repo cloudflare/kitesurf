@@ -4086,7 +4086,7 @@ function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
 }
 
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
-  async fetch(_req: Request) {
+  async fetch(_req: Request): Promise<Response> {
     return new Response("PageScript", { status: 404 });
   }
 

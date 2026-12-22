@@ -711,9 +711,7 @@ function observableTarget(target: Idl.Node): ObservableTarget | null {
 // Attr is a Node; browsers accept it as an observe target and deliver no records for it.
 function isAttrNode(value: unknown): boolean {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    Reflect.get(value, "nodeType") === ATTRIBUTE_NODE
+    typeof value === "object" && value !== null && Reflect.get(value, "nodeType") === ATTRIBUTE_NODE
   );
 }
 

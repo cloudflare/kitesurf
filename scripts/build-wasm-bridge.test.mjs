@@ -239,10 +239,12 @@ function loadBridgePreamble(options = {}) {
     },
   };
   assert.ok((state.planOffset >>> 2) + PLAN_BUF_WORDS <= state.memory.length);
-  const stub = (name) => (...args) => {
-    state.calls.push({ name, args });
-    return state.fns[name](...args);
-  };
+  const stub =
+    (name) =>
+    (...args) => {
+      state.calls.push({ name, args });
+      return state.fns[name](...args);
+    };
   const wasm = {
     ks_bridge_ret_meta_ptr: () => {
       if (options.metaPtr) options.metaPtr(state);
@@ -461,7 +463,12 @@ test("direct string setters preserve UTF-16, failed writes and thrown setters", 
   Object.defineProperty(object, "value", { value: "", writable: false, configurable: true });
   assert.ok([2, 3].includes(env.__ks_v8_set_id_str_id(1, 1, 2)));
   const error = new Error("setter");
-  Object.defineProperty(object, "value", { set() { throw error; }, configurable: true });
+  Object.defineProperty(object, "value", {
+    set() {
+      throw error;
+    },
+    configurable: true,
+  });
   assert.ok(Number.isNaN(env.__ks_v8_set_id_str_id(1, 1, 2)));
   assert.equal(env.__ks_host_take_val(), error);
   assert.equal(state.memory[LEASE_FLAGS_IDX], 1);
@@ -530,10 +537,7 @@ test("short ASCII decode uses direct fromCharCode and preserves bytes", () => {
   const longOffset = 1024;
   const longBytes = Array.from({ length: longLen }, (_, i) => (i * 37 + longLen) & 0x7f);
   mem.set(longBytes, state.stringOffset + longOffset);
-  assert.equal(
-    env.__ksDecodeAscii(longOffset, longLen),
-    String.fromCharCode(...longBytes),
-  );
+  assert.equal(env.__ksDecodeAscii(longOffset, longLen), String.fromCharCode(...longBytes));
   assert.equal(env.__ksDecodeAscii(0, 0), "");
 });
 
@@ -650,12 +654,17 @@ test("scalar method calls decode mixed scratch strings before re-entrant getters
       grown.set(state.memory);
       state.memory = grown;
       new Uint8Array(grown.buffer, base, 12).fill(0);
-      return (...args) => { seen.push(args); return 7; };
+      return (...args) => {
+        seen.push(args);
+        return 7;
+      };
     },
   });
   env.__ks_v8_key_set(1, "method");
-  assert.equal(env.__ks_v8_call_method_s3(1, 1, 10 | (11 << 4) | (10 << 8),
-    3, (4 << 16) | 3, 8 << 16), 7);
+  assert.equal(
+    env.__ks_v8_call_method_s3(1, 1, 10 | (11 << 4) | (10 << 8), 3, (4 << 16) | 3, 8 << 16),
+    7,
+  );
   assert.deepEqual(seen, [["A\0B", "😀\ud800", ""]]);
 });
 
@@ -668,7 +677,10 @@ test("scratch string calls preserve scalar arguments and missing-slot behavior",
   env.__ks_v8_mirror_set(1, {
     get method() {
       reads++;
-      return (text, number) => { calls++; return text === "hello" && number === 42 ? 1 : 0; };
+      return (text, number) => {
+        calls++;
+        return text === "hello" && number === 42 ? 1 : 0;
+      };
     },
   });
   env.__ks_v8_key_set(1, "method");
@@ -690,9 +702,10 @@ test("string proxy writes use raw scalar exports and preserve code units", () =>
     ks_bridge_set_id_str_buf: (handle, key, flag) => {
       const len = flag & 0x7fff;
       const ptr = state.stringOffset + 2048;
-      const units = flag & 0x8000
-        ? Array.from(new Uint16Array(state.memory.buffer, ptr, len))
-        : Array.from(new Uint8Array(state.memory.buffer, ptr, len));
+      const units =
+        flag & 0x8000
+          ? Array.from(new Uint16Array(state.memory.buffer, ptr, len))
+          : Array.from(new Uint8Array(state.memory.buffer, ptr, len));
       seen.push([handle, key, flag, units]);
       return 1;
     },
@@ -712,7 +725,10 @@ test("string proxy writes use raw scalar exports and preserve code units", () =>
     assert.equal(handle, 17);
     assert.equal(gotKey, key);
     assert.equal(flag, value.length | (value === "abc" ? 0 : 0x8000));
-    assert.deepEqual(units, Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)));
+    assert.deepEqual(
+      units,
+      Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)),
+    );
   }
   state.fns.shimSet = () => true;
   assert.equal(env.__ksBridgeTrapSet(target, "value", "é".repeat(1025), undefined), true);
@@ -749,7 +765,7 @@ test("scalar slot misses do not call functions or evaluate method getters", () =
   assert.equal(env.__ks_v8_call_s1(1, 0, 0, 0), 1);
   const live = { live: true };
   env.__ks_v8_boa_slot_set(5, live);
-  env.__ks_v8_mirror_set(3, (value) => value === live ? 7 : 0);
+  env.__ks_v8_mirror_set(3, (value) => (value === live ? 7 : 0));
   assert.equal(env.__ks_v8_call_s1(3, 12 << 4, 0, 5), 7);
 });
 
@@ -775,7 +791,10 @@ test("long scalar calls and constructors preserve arguments and avoid side effec
   };
   env.__ks_v8_mirror_set(1, Example);
   env.__ks_v8_mirror_set(2, obj);
-  env.__ks_v8_mirror_set(3, function (...args) { calls++; return args.length; });
+  env.__ks_v8_mirror_set(3, function (...args) {
+    calls++;
+    return args.length;
+  });
   env.__ks_v8_key_set(1, "method");
   const constructors = [
     () => env.__ks_v8_construct_s0(1),
@@ -866,9 +885,12 @@ test("fresh host objects are classified without repeating Proxy traps", () => {
     assert.equal(env.__ks_host_take_val(), value);
   };
   check({}, 0);
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([
-    [Object.prototype, 0], [Promise.prototype, 1],
-  ]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   check(Object.prototype, 0);
   check(Promise.prototype, 0);
   check(Promise.resolve(), 1);
@@ -881,42 +903,54 @@ test("fresh host objects are classified without repeating Proxy traps", () => {
   assert.ok(env.__ks_host_take_val() instanceof Example);
 
   let traps = 0;
-  const proxy = new Proxy({}, {
-    getPrototypeOf() {
-      traps++;
-      env.__ksPackHostRet({ nested: true });
-      return Object.prototype;
+  const proxy = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        traps++;
+        env.__ksPackHostRet({ nested: true });
+        return Object.prototype;
+      },
     },
-  });
+  );
   check(proxy, 2);
   assert.equal(traps, 1);
 
-  const promiseProxy = new Proxy({}, {
-    getPrototypeOf() {
-      traps++;
-      return Promise.prototype;
+  const promiseProxy = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        traps++;
+        return Promise.prototype;
+      },
     },
-  });
+  );
   check(promiseProxy, 1);
   assert.equal(traps, 2);
 
-  const cached = new Proxy({}, {
-    getPrototypeOf() {
-      env.__ksV8BoaCache.set(cached, 17);
-      return Object.prototype;
+  const cached = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        env.__ksV8BoaCache.set(cached, 17);
+        return Object.prototype;
+      },
     },
-  });
+  );
   env.__ksPackHostRet(cached);
   assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 10, gen: 0, handle: 17 });
   assert.equal(env.__ks_host_take_val(), cached);
 
   const error = new Error("getPrototypeOf");
-  const throwing = new Proxy({}, {
-    getPrototypeOf() {
-      traps++;
-      throw error;
+  const throwing = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        traps++;
+        throw error;
+      },
     },
-  });
+  );
   env.__ks_v8_mirror_set(1, { throwing });
   env.__ks_v8_key_set(1, "throwing");
   assert.ok(Number.isNaN(env.__ks_v8_get_id(1, 1)));
@@ -937,7 +971,9 @@ test("fused host take survives a later setter without numeric setter exposure", 
   let result;
   Object.defineProperty(Array.prototype, "0", {
     configurable: true,
-    set() { intercepted = true; },
+    set() {
+      intercepted = true;
+    },
   });
   try {
     result = env.__ks_v8_take_and_pin(0, 2 * U32 + 5);
@@ -1172,7 +1208,10 @@ test("fused 0..3-arg calls pass this and arguments by tag", () => {
   const sum3 = (a, b, c) => a + b + c;
   env.__ks_v8_mirror_set(5, sum3);
   const tags = 4 | (4 << 4) | (4 << 8) | (4 << 12);
-  assert.equal(env.__ks_v8_call3(5, tags, 1, undefined, 1, undefined, 2, undefined, 3, undefined), 6);
+  assert.equal(
+    env.__ks_v8_call3(5, tags, 1, undefined, 1, undefined, 2, undefined, 3, undefined),
+    6,
+  );
 
   // Non-number returns pack into the host channel; strings use tag 5.
   const greet = function () {
@@ -1300,7 +1339,10 @@ test("v8-to-boa ret meta decodes tags, slots, proxy cache and throws", () => {
   const error = new RangeError("meta throw");
   writeMeta(state, V8_META_IDX, 8, 0);
   state.fns.takeRet = () => error;
-  assert.throws(() => env.__ksV8Ret(Number.NaN), (e) => e === error);
+  assert.throws(
+    () => env.__ksV8Ret(Number.NaN),
+    (e) => e === error,
+  );
 });
 
 test("scratch return strings preserve exact UTF-16 code units", () => {
@@ -1578,10 +1620,7 @@ test("fused method call helpers get then call with the object as this", () => {
 
   assert.equal(env.__ks_v8_call_method0(0, 1), 10);
   assert.deepEqual(order, ["get", "call"]);
-  assert.equal(
-    env.__ks_v8_call_method2(0, 1, 4, 2, undefined, 4, 3, undefined),
-    15,
-  );
+  assert.equal(env.__ks_v8_call_method2(0, 1, 4, 2, undefined, 4, 3, undefined), 15);
   const strResult = env.__ks_v8_call_method1(0, 1, 15, 7, undefined);
   assert.ok(Number.isNaN(strResult));
   assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 13, gen: 0, handle: 7 });
@@ -1609,7 +1648,7 @@ test("batched enumerable own keys write packed key ids in trap order", () => {
 
   const trapOrder = [];
   const proxy = new Proxy(obj, {
-    ownKeys(target) {
+    ownKeys() {
       trapOrder.push("ownKeys");
       return ["beta", "alpha", "hidden"];
     },
@@ -1621,12 +1660,7 @@ test("batched enumerable own keys write packed key ids in trap order", () => {
   assert.equal(env.__ks_v8_own_enum_keys_buf(proxy), 1);
   assert.equal(state.memory[keysIdx], 2);
   assert.deepEqual([...state.memory.slice(keysIdx + 1, keysIdx + 3)], [4, 3]);
-  assert.deepEqual(trapOrder, [
-    "ownKeys",
-    "gopd:beta",
-    "gopd:alpha",
-    "gopd:hidden",
-  ]);
+  assert.deepEqual(trapOrder, ["ownKeys", "gopd:beta", "gopd:alpha", "gopd:hidden"]);
 
   assert.equal(env.__ks_v8_own_enum_keys_buf({ unknown: 1 }), 0);
 });
@@ -1766,7 +1800,7 @@ test("for-in keys snapshot skips symbols, non-enumerables and custom prototypes"
 });
 
 test("indexed get and Float32Array set use direct property access", () => {
-  const { env, state } = loadBridgePreamble();
+  const { env } = loadBridgePreamble();
   const f32 = new Float32Array([1.5, -2.25, 3.5]);
   env.__ks_v8_mirror_set(0, f32);
   env.__ks_v8_key_set(1, "0");
@@ -2152,7 +2186,10 @@ test("v8-to-boa lease serves repeated reads without crossing", () => {
   assert.equal(env.__ksBridgeTrapGet(shell, "prop", undefined), 4.5);
   assert.equal(env.__ksBridgeTrapGet(shell, "prop", undefined), 4.5);
   assert.equal(calls, 1);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimGetId"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId]);
   const lease = env.__ksBoaLease.get(handle);
   assert.ok(lease);
@@ -2187,7 +2224,10 @@ test("descriptor leases accept 512 UTF-16 units but not longer strings", () => {
     const shell = targetForHandle(env, 8);
     const keyId = internKeyId(env, "label");
     state.fns.shimGopd = () => ({
-      value, configurable: true, enumerable: true, writable: true,
+      value,
+      configurable: true,
+      enumerable: true,
+      writable: true,
     });
     assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "label").value, value);
     assert.equal(env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "label").value, value);
@@ -2233,7 +2273,10 @@ test("v8-to-boa lease defers scalar writes and flushes before Boa entries", () =
   state.fns.shimHas = () => false;
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapHas(shell, "count"), false);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId", "shimHas"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId", "shimHas"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 6]);
   assert.equal(state.memory[LEASE_STATE_IDX], 0);
   assert.equal(env.__ksDirtyLeases.size, 0);
@@ -2245,7 +2288,10 @@ test("v8-to-boa lease defers scalar writes and flushes before Boa entries", () =
   state.fns.methodS0 = () => 4;
   state.calls.length = 0;
   assert.equal(callDispatch.c0(handle, undefined), 9);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId", "callS0"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId", "callS0"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 7]);
   assert.equal(env.__ksDirtyLeases.size, 0);
 
@@ -2253,7 +2299,10 @@ test("v8-to-boa lease defers scalar writes and flushes before Boa entries", () =
   assert.equal(env.__ksBridgeTrapSet(shell, "count", 8, undefined), true);
   state.calls.length = 0;
   env.__ks_boa_lease_flush();
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 8]);
   assert.equal(state.memory[LEASE_STATE_IDX], 0);
 
@@ -2261,7 +2310,10 @@ test("v8-to-boa lease defers scalar writes and flushes before Boa entries", () =
   assert.equal(env.__ksBridgeTrapSet(shell, "count", 9, undefined), true);
   state.calls.length = 0;
   assert.equal(methodDispatch.m0(handle, handle, undefined), 4);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId", "methodS0"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId", "methodS0"],
+  );
   assert.equal(env.__ksDirtyLeases.size, 0);
 });
 
@@ -2278,9 +2330,10 @@ test("v8-to-boa string leases defer writes and flush exact UTF-16 code units", (
   state.fns.setIdStrBuf = (handle, key, flag) => {
     const len = flag & 0x7fff;
     const ptr = state.stringOffset + 2048;
-    const units = flag & 0x8000
-      ? new Uint16Array(state.memory.buffer, ptr, len)
-      : new Uint8Array(state.memory.buffer, ptr, len);
+    const units =
+      flag & 0x8000
+        ? new Uint16Array(state.memory.buffer, ptr, len)
+        : new Uint8Array(state.memory.buffer, ptr, len);
     writes.push([handle, key, String.fromCharCode(...units)]);
     const grown = new Uint32Array(state.memory.length * 2);
     grown.set(state.memory);
@@ -2353,7 +2406,10 @@ test("lease state word packs live and dirty bits", () => {
   state.calls.length = 0;
   env.__ksFlushDirtyLeases();
   assert.equal(state.memory[LEASE_STATE_IDX], 2);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId"],
+  );
   env.__ks_boa_lease_flush();
   assert.equal(state.memory[LEASE_STATE_IDX], 0);
 
@@ -2364,7 +2420,10 @@ test("lease state word packs live and dirty bits", () => {
   const thrown = new Error("flush failed");
   state.fns.shimSetId = () => 2;
   state.fns.takeRet = () => thrown;
-  assert.throws(() => env.__ksFlushDirtyLeases(), (e) => e === thrown);
+  assert.throws(
+    () => env.__ksFlushDirtyLeases(),
+    (e) => e === thrown,
+  );
   assert.equal(state.memory[LEASE_STATE_IDX], 3);
 });
 
@@ -2401,7 +2460,10 @@ test("non-writable lease never caches writes", () => {
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapSet(shell, "fixed", 4, undefined), false);
   assert.equal(env.__ksBridgeTrapSet(shell, "fixed", 5, undefined), false);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId", "shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId", "shimSetId"],
+  );
   assert.equal(env.__ksDirtyLeases.size, 0);
   assert.equal(env.__ksBoaLease.get(handle).dirty, null);
 });
@@ -2623,7 +2685,10 @@ test("page prototype tampering cannot break or observe lease internals", () => {
     assert.equal(state.calls.length, 0);
     state.fns.shimSetId = () => 1;
     env.__ks_boa_lease_flush();
-    assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId"]);
+    assert.deepEqual(
+      state.calls.map((c) => c.name),
+      ["shimSetId"],
+    );
     assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 11]);
   } finally {
     delete Uint32Array.prototype[9];
@@ -2684,14 +2749,8 @@ test("post-pass injects lease flush into Boa entry exports only", () => {
     run();
     const once = readFileSync(gluePath, "utf8");
     assert.match(once, /^\/\/ BOA-LEASE-FLUSH-MARKER-v1/);
-    assert.match(
-      once,
-      /export function ks_eval_page\(src\) \{\n    __ksFlushBoaLeases\(\);/,
-    );
-    assert.match(
-      once,
-      /export function ks_eval_sync\(src\) \{\n    __ksFlushBoaLeases\(\);/,
-    );
+    assert.match(once, /export function ks_eval_page\(src\) \{\n    __ksFlushBoaLeases\(\);/);
+    assert.match(once, /export function ks_eval_sync\(src\) \{\n    __ksFlushBoaLeases\(\);/);
     assert.match(once, /export function ks_bridge_pins\(\) \{\n    __ksFlushBoaLeases\(\);/);
     const bodyOf = (name) => {
       const match = new RegExp(`export function ${name}\\([^)]*\\) \\{\\n([\\s\\S]*?)\\n\\}`).exec(
@@ -2867,8 +2926,7 @@ function writeNewObjEntry(state, buf, index, key, tag, lo, hi) {
   state.memory[base + 2] = hi;
   state.memory[base + 3] = key.length;
   for (let j = 0; j < key.length; j += 2) {
-    state.memory[base + 4 + j / 2] =
-      key.charCodeAt(j) | ((key.charCodeAt(j + 1) || 0) << 16);
+    state.memory[base + 4 + j / 2] = key.charCodeAt(j) | ((key.charCodeAt(j + 1) || 0) << 16);
   }
 }
 
@@ -2988,7 +3046,12 @@ test("prop lease accepts plain data and rejects proxies and accessors", () => {
   assert.deepEqual(readMeta(state, HOST_META_IDX), { tag: 3, gen: 0, handle: 0 });
 
   const fixed = {};
-  Object.defineProperty(fixed, "k", { value: 9, writable: false, enumerable: true, configurable: false });
+  Object.defineProperty(fixed, "k", {
+    value: 9,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
   env.__ks_v8_mirror_set(1, fixed);
   env.__ks_v8_key_set(4, "k");
   assert.equal(env.__ks_v8_get_id_lease(1, 4), 9);
@@ -3076,7 +3139,12 @@ test("inherited leases reject accessors and proxy prototypes", () => {
   const { env, state } = loadBridgePreamble();
   let calls = 0;
   const proto = {};
-  Object.defineProperty(proto, "value", { get() { calls++; return 7; } });
+  Object.defineProperty(proto, "value", {
+    get() {
+      calls++;
+      return 7;
+    },
+  });
   env.__ks_v8_key_set(1, "value");
   env.__ks_v8_mirror_set(0, Object.create(proto));
   assert.equal(env.__ks_v8_get_id_lease(0, 1, 0), 0);
@@ -3084,9 +3152,15 @@ test("inherited leases reject accessors and proxy prototypes", () => {
   assert.equal(env.__ks_v8_get_id_lease(0, 1, 1), 7);
   assert.equal(calls, 1);
   assert.equal(readLeaseFlags(state), 16 | 64);
-  const proxy = new env.__ksProxyWrapper({ value: 9 }, {
-    getOwnPropertyDescriptor() { calls++; throw Error("trap"); },
-  });
+  const proxy = new env.__ksProxyWrapper(
+    { value: 9 },
+    {
+      getOwnPropertyDescriptor() {
+        calls++;
+        throw Error("trap");
+      },
+    },
+  );
   env.__ks_v8_mirror_set(1, Object.create(proxy));
   assert.equal(env.__ks_v8_get_id_lease(1, 1, 0), 0);
   assert.equal(calls, 1);
@@ -3105,12 +3179,15 @@ test("class instance own data leases reject proxy prototype chains", () => {
   assert.equal(readLeaseFlags(state), 15);
 
   let traps = 0;
-  const proto = new env.__ksProxyWrapper({}, {
-    getPrototypeOf() {
-      traps++;
-      return null;
+  const proto = new env.__ksProxyWrapper(
+    {},
+    {
+      getPrototypeOf() {
+        traps++;
+        return null;
+      },
     },
-  });
+  );
   env.__ks_v8_mirror_set(1, Object.assign(Object.create(proto), { value: 4 }));
   assert.equal(env.__ks_v8_get_id_lease(1, 1), 0);
   assert.equal(traps, 0);
@@ -3297,7 +3374,12 @@ test("index snapshot leases dense numeric Arrays and rejects holes, accessors an
   assert.equal(getterCalls, 0);
 
   const nonWritable = [1, 2];
-  Object.defineProperty(nonWritable, 0, { value: 1, writable: false, enumerable: true, configurable: true });
+  Object.defineProperty(nonWritable, 0, {
+    value: 1,
+    writable: false,
+    enumerable: true,
+    configurable: true,
+  });
   env.__ks_v8_mirror_set(3, nonWritable);
   assert.equal(env.__ks_v8_index_snapshot(3), 0);
 
@@ -3331,7 +3413,10 @@ test("object array snapshots require dense cached weak handles and safe prototyp
   const arr = [a, b];
   env.__ks_v8_mirror_set(0, arr);
   assert.equal(env.__ks_v8_index_snapshot(0), 11 | (2 << 8));
-  assert.deepEqual([...new Float64Array(state.memory.buffer, state.scratchOffset, 2)], [U32 + 7, 42]);
+  assert.deepEqual(
+    [...new Float64Array(state.memory.buffer, state.scratchOffset, 2)],
+    [U32 + 7, 42],
+  );
 
   delete arr[1];
   assert.equal(env.__ks_v8_index_snapshot(0), 0);
@@ -3342,7 +3427,12 @@ test("object array snapshots require dense cached weak handles and safe prototyp
   assert.equal(env.__ks_v8_index_snapshot(0), 0);
   env.__ksV8BoaCache.set(b, 42);
   arr[1] = b;
-  Object.defineProperty(arr, "1", { get() { throw Error("getter"); }, configurable: true });
+  Object.defineProperty(arr, "1", {
+    get() {
+      throw Error("getter");
+    },
+    configurable: true,
+  });
   assert.equal(env.__ks_v8_index_snapshot(0), 0);
   const proxy = new env.__ksProxyWrapper([a, b], {});
   env.__ks_v8_mirror_set(1, proxy);
@@ -3421,17 +3511,24 @@ test("enum snapshot lists own enumerable string data keys and rejects unsafe sha
   assert.equal(env.__ks_v8_enum_snapshot(5), 0);
 
   let trapCalls = 0;
-  const proxy = new env.__ksProxyWrapper({ a: 1 }, {
-    ownKeys(t) {
-      trapCalls += 1;
-      return Reflect.ownKeys(t);
+  const proxy = new env.__ksProxyWrapper(
+    { a: 1 },
+    {
+      ownKeys(t) {
+        trapCalls += 1;
+        return Reflect.ownKeys(t);
+      },
     },
-  });
+  );
   env.__ks_v8_mirror_set(6, proxy);
   assert.equal(env.__ks_v8_enum_snapshot(6), 0);
   assert.equal(trapCalls, 0);
 
-  Object.defineProperty(Object.prototype, "polluted", { value: 1, enumerable: true, configurable: true });
+  Object.defineProperty(Object.prototype, "polluted", {
+    value: 1,
+    enumerable: true,
+    configurable: true,
+  });
   try {
     env.__ks_v8_mirror_set(7, { a: 1 });
     assert.equal(env.__ks_v8_enum_snapshot(7), 0);
@@ -3612,8 +3709,7 @@ test("new Boa returns register weak proxies and hydrate scalar reads until mutat
     state.memory[base + 2] = hi;
     state.memory[base + 3] = key.length;
     for (let j = 0; j < key.length; j += 2) {
-      state.memory[base + 4 + j / 2] =
-        key.charCodeAt(j) | ((key.charCodeAt(j + 1) || 0) << 16);
+      state.memory[base + 4 + j / 2] = key.charCodeAt(j) | ((key.charCodeAt(j + 1) || 0) << 16);
     }
   }
   state.calls.length = 0;
@@ -3627,7 +3723,9 @@ test("new Boa returns register weak proxies and hydrate scalar reads until mutat
   assert.equal(Array.isArray(registered[0].held), false);
   const oldDeref = WeakRef.prototype.deref;
   try {
-    WeakRef.prototype.deref = () => { throw new Error("page patched deref"); };
+    WeakRef.prototype.deref = () => {
+      throw new Error("page patched deref");
+    };
     assert.equal(env.__ks_v8_boa_slot_deref(slot), proxy);
   } finally {
     WeakRef.prototype.deref = oldDeref;
@@ -3645,12 +3743,18 @@ test("new Boa returns register weak proxies and hydrate scalar reads until mutat
   assert.equal("missing" in proxy, false);
   assert.equal("missing" in proxy, false);
   assert.equal(Symbol.iterator in proxy, false);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimHas", "shimHas", "shimHas"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimHas", "shimHas", "shimHas"],
+  );
   state.calls.length = 0;
   state.memory[LEASE_EPOCH_IDX]++;
   assert.equal("a" in proxy, false);
   assert.equal(proxy.a, 99);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimHas", "shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimHas", "shimGetId"],
+  );
 
   state.memory[V8_META_IDX] = 11;
   state.memory[V8_META_IDX + 1] = buf * 4;
@@ -3697,7 +3801,11 @@ test("new Boa method returns keep their weak identity, name and dispatch", () =>
   const fnHandle = 2 * U32 + 12;
   const receiver = 3 * U32 + 13;
   const slot = 4 * U32 + 14;
-  const names = [["named", 10], ["méthod😀", 9], ["", 0]];
+  const names = [
+    ["named", 10],
+    ["méthod😀", 9],
+    ["", 0],
+  ];
   for (const [index, [name, tag]] of names.entries()) {
     state.memory.set([12, buf * 4], V8_META_IDX);
     state.memory.set([12, 2, 13, 3, 14 + index, 4, tag, name.length], buf);
@@ -3712,7 +3820,10 @@ test("new Boa method returns keep their weak identity, name and dispatch", () =>
     assert.equal(fn.length, 0);
     assert.equal(fn.name, name);
     assert.deepEqual(Object.getOwnPropertyDescriptor(fn, "name"), {
-      value: name, writable: false, enumerable: false, configurable: true,
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
     });
     assert.equal(fn.__ks_boa_handle_unwrap_7f2a__, fnHandle);
     assert.equal(env.__ksOurV8.get(fn), fnHandle);
@@ -3766,15 +3877,22 @@ test("new method minting ignores inherited setters and descriptor getters", () =
   let descriptorCalls = 0;
   Object.defineProperty(Function.prototype, "__ks_boa_handle_unwrap_7f2a__", {
     configurable: true,
-    set() { calls++; },
+    set() {
+      calls++;
+    },
   });
   Object.defineProperty(Function.prototype, "m0", {
     configurable: true,
-    set() { dispatchCalls++; },
+    set() {
+      dispatchCalls++;
+    },
   });
   Object.defineProperty(Object.prototype, "get", {
     configurable: true,
-    get() { descriptorCalls++; return undefined; },
+    get() {
+      descriptorCalls++;
+      return undefined;
+    },
   });
   let method;
   try {
@@ -3798,9 +3916,10 @@ test("scalar constructor dispatch uses raw arities and retries misses with origi
   assert.equal(construct.c1(5, 1), 21);
   assert.equal(construct.c2(5, 1, 2), 22);
   assert.equal(construct.c3(5, 1, 2, 3), 23);
-  assert.deepEqual(state.calls.map((c) => c.args), [
-    [5], [5, 4, 1], [5, 0x44, 1, 2], [5, 0x444, 1, 2, 3],
-  ]);
+  assert.deepEqual(
+    state.calls.map((c) => c.args),
+    [[5], [5, 4, 1], [5, 0x44, 1, 2], [5, 0x444, 1, 2, 3]],
+  );
   assert.equal(construct(5, [1, 2]), 22);
   const arg = {};
   env.__ksV8BoaCache.set(arg, 9);
@@ -3810,14 +3929,20 @@ test("scalar constructor dispatch uses raw arities and retries misses with origi
   };
   state.fns.constructVar = (_handle, args) => args[0];
   assert.equal(construct.c1(5, arg), arg);
-  assert.deepEqual(state.calls.slice(-2).map((c) => c.name), ["constructS1", "constructVar"]);
+  assert.deepEqual(
+    state.calls.slice(-2).map((c) => c.name),
+    ["constructS1", "constructVar"],
+  );
   state.fns.constructS0 = () => {
     state.memory[V8_META_IDX] = 8;
     return NaN;
   };
   const error = new Error("constructor failed");
   state.fns.takeRet = () => error;
-  assert.throws(() => construct.c0(5), (e) => e === error);
+  assert.throws(
+    () => construct.c0(5),
+    (e) => e === error,
+  );
 });
 
 test("scalar constructor dispatch binds raw wasm exports", () => {
@@ -3846,10 +3971,13 @@ test("long scalar call dispatch preserves arguments and retries misses", () => {
   state.fns.callS5 = () => 5;
   assert.equal(call.c4(8, undefined, 1, 2, 3, 4), 4);
   assert.equal(call.c5(8, undefined, 1, 2, 3, 4, 5), 5);
-  assert.deepEqual(state.calls.map((c) => c.args), [
-    [8, 0x44440, 0, 1, 2, 3, 4],
-    [8, 0x444440, 0, 1, 2, 3, 4, 5],
-  ]);
+  assert.deepEqual(
+    state.calls.map((c) => c.args),
+    [
+      [8, 0x44440, 0, 1, 2, 3, 4],
+      [8, 0x444440, 0, 1, 2, 3, 4, 5],
+    ],
+  );
   const arg = {};
   env.__ksV8BoaCache.set(arg, 9);
   state.fns.callS4 = () => {
@@ -3858,7 +3986,10 @@ test("long scalar call dispatch preserves arguments and retries misses", () => {
   };
   state.fns.callVar = (_handle, _receiver, args) => args[0];
   assert.equal(call.c4(8, undefined, arg, 2, 3, 4), arg);
-  assert.deepEqual(state.calls.slice(-2).map((c) => c.name), ["callS4", "callVar"]);
+  assert.deepEqual(
+    state.calls.slice(-2).map((c) => c.name),
+    ["callS4", "callVar"],
+  );
 });
 
 function writePrehydrateHeader(state, count, handle) {
@@ -3873,8 +4004,7 @@ function writePrehydrateHeader(state, count, handle) {
 function writePrehydrateEntry(state, index, entry) {
   const base = PREHYDRATE_IDX + 4 + index * 4;
   state.memory[base] = entry.boaKeyId;
-  state.memory[base + 1] =
-    entry.tag | (entry.writable ? 16 : 0) | (entry.enum_cfg ? 32 : 0);
+  state.memory[base + 1] = entry.tag | (entry.writable ? 16 : 0) | (entry.enum_cfg ? 32 : 0);
   state.memory[base + 2] = (entry.w2 ?? 0) >>> 0;
   state.memory[base + 3] = (entry.w3 ?? 0) >>> 0;
 }
@@ -3939,7 +4069,13 @@ test("prehydrate resets stale leases and epoch changes invalidate it", () => {
   env.__ks_v8_key_set(2, "value");
   const keyId = internKeyId(env, "value");
   writePrehydrateHeader(state, 1, handle);
-  writePrehydrateEntry(state, 0, { boaKeyId: 2, tag: 4, writable: true, w2: f64Words(1)[0], w3: f64Words(1)[1] });
+  writePrehydrateEntry(state, 0, {
+    boaKeyId: 2,
+    tag: 4,
+    writable: true,
+    w2: f64Words(1)[0],
+    w3: f64Words(1)[1],
+  });
   env.__ksMaybeApplyPrehydrate();
   assert.equal(env.__ksBridgeTrapGet(shell, "value", undefined), 1);
   state.memory[LEASE_EPOCH_IDX] = (state.memory[LEASE_EPOCH_IDX] + 1) >>> 0;
@@ -3980,7 +4116,10 @@ test("prehydrate dirty mutation writes back through the lease", () => {
   assert.equal(state.memory[LEASE_STATE_IDX], 3);
   state.fns.shimSetId = () => 1;
   env.__ksFlushDirtyLeases();
-  assert.deepEqual(state.calls.map((call) => call.name), ["shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((call) => call.name),
+    ["shimSetId"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 6]);
   assert.equal(state.memory[LEASE_STATE_IDX], 2);
   assert.equal(env.__ksBoaLease.get(handle).dirty, null);
@@ -4617,7 +4756,10 @@ test("v8-to-boa index leases defer scalar writes and preserve flags", () => {
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapGet(shell, "0", undefined), 3);
   const keyId = internKeyId(env, "0");
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexSnapshot", "shimGet"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimIndexSnapshot", "shimGet"],
+  );
   assert.equal(env.__ksBoaLease.get(handle).flags[keyId], 61);
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapGet(shell, "0", undefined), 3);
@@ -4628,7 +4770,10 @@ test("v8-to-boa index leases defer scalar writes and preserve flags", () => {
   assert.equal(state.calls.length, 0);
   state.fns.shimSetId = () => 1;
   env.__ks_boa_lease_flush();
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId"],
+  );
   assert.deepEqual(state.calls[0].args, [handle, keyId, 4, 4]);
   assert.equal(env.__ksBoaLease.get(handle).dirty, null);
 
@@ -4655,7 +4800,10 @@ test("v8-to-boa index leases defer scalar writes and preserve flags", () => {
   state.calls.length = 0;
   state.fns.shimSetId = () => 0;
   assert.equal(env.__ksBridgeTrapSet(shell, "2", 10, undefined), false);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId"],
+  );
 });
 
 test("direct Boa-to-V8 has, delete, prototype and set helpers report jsRan", () => {
@@ -5037,7 +5185,10 @@ test("deferred string lease writes reuse interned ids", () => {
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapSet(shell, "text", "interned", undefined), true);
   env.__ksFlushDirtyLeases();
-  assert.deepEqual(state.calls.map((c) => c.name), ["setIdStrId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["setIdStrId"],
+  );
   assert.deepEqual(state.calls[0].args, [33, keyId, 9]);
 });
 
@@ -5064,7 +5215,10 @@ test("numeric index leases snapshot matching typed kind and flush in one bulk ca
   assert.equal(lease.idxKind, 1);
   assert.equal(lease.idxLen, 4);
   assert.equal(lease.idxTried, true);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexSnapshot"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimIndexSnapshot"],
+  );
   assert.equal(env.__ksBridgeTrapGet(shell, "1", undefined), Math.fround(1e40));
   assert.equal(env.__ksBridgeTrapGet(shell, "2", undefined), -1.5);
   assert.equal(env.__ksBridgeTrapGet(shell, "3", undefined), Math.fround(3.7));
@@ -5189,7 +5343,10 @@ test("numeric index leases fall back on OOB and detached targets after flushing"
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapGet(shell, "5", undefined), 42);
   assert.deepEqual(flushes, [[handle, 1, 2]]);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexFlush", "shimGet"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimIndexFlush", "shimGet"],
+  );
   assert.equal(env.__ksBridgeTrapGet(shell, "0", undefined), 3);
 
   const shell2 = targetForHandle(env, 111);
@@ -5216,7 +5373,10 @@ test("numeric index leases fall back on OOB and detached targets after flushing"
   };
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapGet(shell3, "0", undefined), 7);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexSnapshot", "shimGet"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimIndexSnapshot", "shimGet"],
+  );
   assert.equal(env.__ksBoaLease.get(112).idxKind, 0);
 });
 
@@ -5244,7 +5404,10 @@ test("Array.prototype numeric setters block arming dense Array index leases", ()
     const lease = env.__ksBoaLease.get(120);
     assert.equal(lease.idxKind, 0);
     assert.equal(lease.idxTried, true);
-    assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexSnapshot", "shimGet"]);
+    assert.deepEqual(
+      state.calls.map((c) => c.name),
+      ["shimIndexSnapshot", "shimGet"],
+    );
     state.calls.length = 0;
     assert.equal(env.__ksBridgeTrapGet(shell, "0", undefined), 7);
     assert.equal(state.calls.length, 0);
@@ -5254,7 +5417,10 @@ test("Array.prototype numeric setters block arming dense Array index leases", ()
     state.calls.length = 0;
     assert.equal(env.__ksBridgeTrapGet(shell, "0", undefined), 1);
     assert.equal(env.__ksBoaLease.get(120).idxKind, 10);
-    assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexSnapshot"]);
+    assert.deepEqual(
+      state.calls.map((c) => c.name),
+      ["shimIndexSnapshot"],
+    );
     assert.equal(setterHits, 0);
   } finally {
     delete Array.prototype[3];
@@ -5294,7 +5460,10 @@ test("clean ownKeys and gopd leases survive dirty index flushes", () => {
   const epoch = state.memory[LEASE_EPOCH_IDX];
   state.calls.length = 0;
   env.__ks_boa_lease_flush_dirty();
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimIndexFlush"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimIndexFlush"],
+  );
   assert.deepEqual(flushes, [[idxHandle, 1, 2]]);
   assert.equal(state.memory[LEASE_EPOCH_IDX], epoch);
   assert.equal(state.memory[LEASE_STATE_IDX], 2);
@@ -5308,7 +5477,10 @@ test("clean ownKeys and gopd leases survive dirty index flushes", () => {
   assert.equal(state.memory[LEASE_STATE_IDX], 0);
   state.calls.length = 0;
   assert.deepEqual(env.__ksBridgeTrapOwnKeys(shell), ["world"]);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimOwnKeys"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimOwnKeys"],
+  );
 });
 
 test("direct negative-lease getter reads cross once without descriptor probes", () => {
@@ -5459,7 +5631,10 @@ test("V8->Boa getter and setter cross once for numbers and short strings", () =>
   assert.equal(env.__ksBridgeTrapGet(shell, "next", undefined), 7);
   assert.equal(env.__ksBridgeTrapGet(shell, "label", undefined), "v5");
   assert.equal(calls, 2);
-  assert.deepEqual(state.calls.map((call) => call.name), ["shimGetId", "shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((call) => call.name),
+    ["shimGetId", "shimGetId"],
+  );
 
   labelRaw = true;
   assert.equal(env.__ksBridgeTrapGet(shell, "label", undefined), "\ud800");
@@ -5508,7 +5683,10 @@ test("accessor get on a Boa object invalidates a live positive lease", () => {
   assert.notEqual(state.memory[LEASE_EPOCH_IDX], epoch);
   state.calls.length = 0;
   assert.equal(env.__ksBridgeTrapGet(shell, "data", undefined), 11);
-  assert.deepEqual(state.calls.map((call) => call.name), ["shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((call) => call.name),
+    ["shimGetId"],
+  );
   assert.equal(state.calls[0].args[1], dataKey);
   assert.notEqual(dataKey, accessorKey);
 });
@@ -5610,7 +5788,12 @@ test("construct hot result packs own primitive props and verifies prototype meth
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "b");
   env.__ks_v8_key_set(3, "total");
@@ -5665,7 +5848,10 @@ test("pure construct result writes ctor source only for immutable class prototyp
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
   env.__ks_bridge_set_intrinsic_protos(
-    new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]),
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
   );
   env.__ks_v8_key_set(1, "a");
   class ImmutableCtor {
@@ -5797,7 +5983,12 @@ test("construct hot result skips prototype method hint when an own key shadows i
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "total");
   class Shade {
@@ -5836,7 +6027,12 @@ test("construct hot result rejects mutated prototype methods without invoking ge
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "total");
   class Mut {
@@ -5899,7 +6095,10 @@ test("construct hot result skips packing through proxy prototypes or proxy insta
   try {
     env.__ks_bridge_tramp_shims();
     env.__ks_bridge_set_intrinsic_protos(
-      new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]),
+      new WeakMap([
+        [Object.prototype, 0],
+        [Promise.prototype, 1],
+      ]),
     );
     env.__ks_v8_key_set(1, "a");
     let traps = 0;
@@ -5971,7 +6170,10 @@ test("construct hot result skips packing through proxy prototypes or proxy insta
 test("construct fast path stays cold for promise, array, intrinsic, existing and throwing returns", () => {
   const { env, state } = loadBridgePreamble();
   env.__ks_bridge_set_intrinsic_protos(
-    new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]),
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
   );
   const shared = { shared: true };
   env.__ksV8BoaCache.set(shared, 21);
@@ -6013,7 +6215,12 @@ test("pure ES6 constructor takes zero-epoch outcome 5 and packs props plus verif
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "b");
   env.__ks_v8_key_set(3, "total");
@@ -6065,7 +6272,12 @@ test("pure function constructor takes zero-epoch outcome 5", () => {
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "x");
   env.__ks_v8_key_set(2, "y");
   function Point(x, y) {
@@ -6105,7 +6317,12 @@ test("pure constructor parser rejects fields, setters, free identifiers, derived
   const { env } = loaded;
   try {
     env.__ks_bridge_tramp_shims();
-    env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+    env.__ks_bridge_set_intrinsic_protos(
+      new WeakMap([
+        [Object.prototype, 0],
+        [Promise.prototype, 1],
+      ]),
+    );
     env.__ks_v8_key_set(1, "a");
     env.__ks_v8_key_set(2, "b");
     env.__ks_v8_key_set(3, "total");
@@ -6203,7 +6420,12 @@ test("pure constructor cache revalidates mutated prototypes and non-numeric args
   const { env } = loaded;
   try {
     env.__ks_bridge_tramp_shims();
-    env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+    env.__ks_bridge_set_intrinsic_protos(
+      new WeakMap([
+        [Object.prototype, 0],
+        [Promise.prototype, 1],
+      ]),
+    );
     env.__ks_v8_key_set(1, "a");
     env.__ks_v8_key_set(2, "b");
 
@@ -6313,7 +6535,12 @@ test("pure constructor epoch cache hits pack props with zero descriptor probes",
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "b");
   env.__ks_v8_key_set(3, "total");
@@ -6402,7 +6629,12 @@ test("pure constructor epoch cache invalidates on mirror slot overwrite within s
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "b");
   class First {
@@ -6465,7 +6697,12 @@ test("pure constructor epoch cache invalidates on prototype method hint", () => 
   state = loaded.state;
   const { env } = loaded;
   env.__ks_bridge_tramp_shims();
-  env.__ks_bridge_set_intrinsic_protos(new WeakMap([[Object.prototype, 0], [Promise.prototype, 1]]));
+  env.__ks_bridge_set_intrinsic_protos(
+    new WeakMap([
+      [Object.prototype, 0],
+      [Promise.prototype, 1],
+    ]),
+  );
   env.__ks_v8_key_set(1, "a");
   env.__ks_v8_key_set(2, "b");
   env.__ks_v8_key_set(3, "total");
@@ -6514,7 +6751,11 @@ test("pure constructor epoch cache invalidates on prototype method hint", () => 
 
 test("new Boa hydration serves inherited methods without a crossing and expires on mutation", () => {
   const { env, state } = loadBridgePreamble();
-  const handler = { get: env.__ksBridgeTrapGet, set: env.__ksBridgeTrapSet, has: env.__ksBridgeTrapHas };
+  const handler = {
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+    has: env.__ksBridgeTrapHas,
+  };
   env.__ks_bridge_set_handler(handler);
   assert.equal(env.__ks_bridge_set_fr(new FinalizationRegistry(() => {})), true);
   const methodFn = function total() {
@@ -6544,7 +6785,10 @@ test("new Boa hydration serves inherited methods without a crossing and expires 
 
   const protoShell = targetForHandle(env, 99);
   state.fns.shimSet = () => true;
-  assert.equal(env.__ksBridgeTrapSet(protoShell, "total", () => 7, undefined), true);
+  assert.equal(
+    env.__ksBridgeTrapSet(protoShell, "total", () => 7, undefined),
+    true,
+  );
   let crossings = 0;
   state.fns.shimGetId = () => {
     crossings += 1;
@@ -6554,7 +6798,10 @@ test("new Boa hydration serves inherited methods without a crossing and expires 
   state.calls.length = 0;
   assert.equal(proxy.total, 77);
   assert.equal(crossings, 1);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimGetId"],
+  );
   assert.equal(proxy.total, 77);
   assert.equal(crossings, 1);
 
@@ -6570,12 +6817,19 @@ test("new Boa hydration serves inherited methods without a crossing and expires 
   state.calls.length = 0;
   assert.equal(proxy.a, 9);
   assert.equal(crossings, 1);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimGetId"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimGetId"],
+  );
 });
 
 test("own-data writes preserve other leases while prototype mutation invalidates hydrated methods", () => {
   const { env, state } = loadBridgePreamble();
-  const handler = { get: env.__ksBridgeTrapGet, set: env.__ksBridgeTrapSet, has: env.__ksBridgeTrapHas };
+  const handler = {
+    get: env.__ksBridgeTrapGet,
+    set: env.__ksBridgeTrapSet,
+    has: env.__ksBridgeTrapHas,
+  };
   env.__ks_bridge_set_handler(handler);
   assert.equal(env.__ks_bridge_set_fr(new FinalizationRegistry(() => {})), true);
   const methodFn = function total() {
@@ -6626,7 +6880,10 @@ test("own-data writes preserve other leases while prototype mutation invalidates
   state.calls.length = 0;
   const protoShell = targetForHandle(env, 99);
   state.fns.shimSet = () => true;
-  assert.equal(env.__ksBridgeTrapSet(protoShell, "total", () => 7, undefined), true);
+  assert.equal(
+    env.__ksBridgeTrapSet(protoShell, "total", () => 7, undefined),
+    true,
+  );
   assert.equal(hydrated.newVals, null);
   state.fns.shimGetId = () => {
     setLeaseFlags(state, 1);
@@ -6772,7 +7029,10 @@ test("non-prehydrated getter reads still cross, and V8 mutations flush before ca
   state.fns.callS2 = () => 11;
   state.calls.length = 0;
   assert.equal(callDispatch.c2(handle, undefined, 2, 3), 11);
-  assert.deepEqual(state.calls.map((c) => c.name), ["shimSetId", "callS2"]);
+  assert.deepEqual(
+    state.calls.map((c) => c.name),
+    ["shimSetId", "callS2"],
+  );
   assert.deepEqual(flushed, [handle, idKey, 4, 9]);
   assert.equal(env.__ksBoaLease.get(handle).dirty, null);
 });
@@ -6947,7 +7207,7 @@ test("enum snapshot interns first-pass keys and preserves unsafe-shape rejection
   const loaded = loadBridgePreamble({ ascii: true, rawWasm });
   env = loaded.env;
   state = loaded.state;
-  const obj = { world: 1, "café": 2, "": 3 };
+  const obj = { world: 1, café: 2, "": 3 };
   Object.defineProperty(obj, "hidden", { value: 4, enumerable: false });
   obj[Symbol("s")] = 5;
   env.__ks_v8_mirror_set(0, obj);
@@ -7014,10 +7274,12 @@ function writeSmallPlan(state, plan) {
   mem[base] = flags >>> 0;
   mem[base + 170] = (plan.planEpoch ?? 1) >>> 0;
   mem[base + 171] = (plan.mathImulOk ?? 1) >>> 0;
-  mem[base + 1] = (((plan.regCount ?? 0) |
-    (steps.length << 8) |
-    (props.length << 16) |
-    (strConsts.length << 24)) >>> 0);
+  mem[base + 1] =
+    ((plan.regCount ?? 0) |
+      (steps.length << 8) |
+      (props.length << 16) |
+      (strConsts.length << 24)) >>>
+    0;
   mem[base + 2] = consts.length;
   mem[base + 3] = envHandle >>> 0;
   mem[base + 4] = envHandle >= U32 ? Math.floor(envHandle / U32) : 0;
@@ -7026,14 +7288,13 @@ function writeSmallPlan(state, plan) {
   for (let i = 0; i < props.length; i++) mem[base + 22 + i] = props[i] >>> 0;
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    mem[base + 26 + i] =
-      (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
+    mem[base + 26 + i] = (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
   }
   for (let i = 0; i < envProps.length; i++) {
     const entry = envProps[i];
     const eb = base + 58 + i * 4;
     mem[eb] = entry.boaKeyId >>> 0;
-    mem[eb + 1] = ((entry.tag | (entry.writable ? 16 : 0)) >>> 0);
+    mem[eb + 1] = (entry.tag | (entry.writable ? 16 : 0)) >>> 0;
     mem[eb + 2] = (entry.w2 ?? 0) >>> 0;
     mem[eb + 3] = (entry.w3 ?? 0) >>> 0;
   }
@@ -7061,10 +7322,12 @@ function writeCtorPlan(state, plan) {
   mem[base] = ((plan.flags ?? 64) | 64) >>> 0;
   mem[base + 170] = (plan.planEpoch ?? (prevPlanEpoch || 1)) >>> 0;
   mem[base + 171] = (plan.mathImulOk ?? 1) >>> 0;
-  mem[base + 1] = (((plan.regCount ?? 0) |
-    (steps.length << 8) |
-    (props.length << 16) |
-    ((plan.strConsts ?? []).length << 24)) >>> 0);
+  mem[base + 1] =
+    ((plan.regCount ?? 0) |
+      (steps.length << 8) |
+      (props.length << 16) |
+      ((plan.strConsts ?? []).length << 24)) >>>
+    0;
   mem[base + 2] = consts.length;
   const protoSlot = plan.protoSlot ?? 0;
   mem[base + 3] = protoSlot >>> 0;
@@ -7074,8 +7337,7 @@ function writeCtorPlan(state, plan) {
   for (let i = 0; i < props.length; i++) mem[base + 22 + i] = props[i] >>> 0;
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    mem[base + 26 + i] =
-      (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
+    mem[base + 26 + i] = (step[0] | (step[1] << 8) | (step[2] << 16) | (step[3] << 24)) >>> 0;
   }
   for (let i = 0; i < methods.length; i++) {
     const entry = methods[i];
@@ -7287,17 +7549,7 @@ test("small plan env hydration and accessor plans stay atomic and epoch bound", 
   assert.equal(lease.flags[countKey], 5);
   assert.equal(lease.vals[countKey], 10);
   const run = (p, args, ep = epoch) =>
-    env.__ksRunSmallPlan(
-      p,
-      0,
-      args[0],
-      args[1],
-      args[2],
-      args[3],
-      args[4],
-      args.length,
-      ep,
-    );
+    env.__ksRunSmallPlan(p, 0, args[0], args[1], args[2], args[3], args[4], args.length, ep);
   assert.equal(run(getPlan, []), 10);
   state.memory[LEASE_EPOCH_IDX] = (epoch + 1) >>> 0;
   assert.equal(run(getPlan, [], epoch + 1), env.__ksPlanBail);
@@ -7347,14 +7599,8 @@ test("small plan strict equality, jump and imul match pingpong cb semantics", ()
     setLeaseFlags(state, 1);
     return 5;
   };
-  assert.equal(
-    env.__ksBridgeTrapGet(targetForHandle(env, evtHandle), "id", undefined),
-    5,
-  );
-  assert.equal(
-    env.__ksBridgeTrapGet(targetForHandle(env, otherHandle), "id", undefined),
-    5,
-  );
+  assert.equal(env.__ksBridgeTrapGet(targetForHandle(env, evtHandle), "id", undefined), 5);
+  assert.equal(env.__ksBridgeTrapGet(targetForHandle(env, otherHandle), "id", undefined), 5);
   assert.equal(env.__ksBoaLease.get(evtHandle).flags[idKey], 1);
   const epoch = state.memory[LEASE_EPOCH_IDX];
   writeSmallPlan(state, {
@@ -7379,17 +7625,7 @@ test("small plan strict equality, jump and imul match pingpong cb semantics", ()
   const plan = env.__ksDecodeSmallPlan(epoch);
   assert.ok(plan);
   const run = (args, ep = epoch) =>
-    env.__ksRunSmallPlan(
-      plan,
-      0,
-      args[0],
-      args[1],
-      args[2],
-      args[3],
-      args[4],
-      args.length,
-      ep,
-    );
+    env.__ksRunSmallPlan(plan, 0, args[0], args[1], args[2], args[3], args[4], args.length, ep);
   assert.equal(run([evtProxy, 3]), 16);
   assert.equal(run([otherProxy, 3]), 15);
   assert.equal(run([{}, 3]), env.__ksPlanBail);
@@ -7414,17 +7650,7 @@ test("small plan imul uses captured Math.imul across page overwrites", () => {
   const plan = env.__ksDecodeSmallPlan(epoch);
   assert.ok(plan);
   const run = (x, y, ep = epoch) =>
-    env.__ksRunSmallPlan(
-      plan,
-      0,
-      x,
-      y,
-      undefined,
-      undefined,
-      undefined,
-      2,
-      ep,
-    );
+    env.__ksRunSmallPlan(plan, 0, x, y, undefined, undefined, undefined, 2, ep);
   assert.equal(run(7, 6), 42);
   const saved = Math.imul;
   const base = state.planOffset >>> 2;
@@ -7562,17 +7788,7 @@ test("small plan ENV_IMMUTABLE survives V8 lease epoch bump and follows PLAN_EPO
   assert.equal(env.__ksBridgeTrapGet(targetForHandle(env, evtHandle), "id", undefined), 5);
   assert.equal(env.__ksBoaLease.get(evtHandle).flags[idKey], 1);
   const run = (args, ep) =>
-    env.__ksRunSmallPlan(
-      plan,
-      0,
-      args[0],
-      args[1],
-      args[2],
-      args[3],
-      args[4],
-      args.length,
-      ep,
-    );
+    env.__ksRunSmallPlan(plan, 0, args[0], args[1], args[2], args[3], args[4], args.length, ep);
   assert.equal(run([evtProxy, 3], epoch + 1), 10);
   state.memory[base + 170] = 2;
   assert.equal(run([evtProxy, 3], epoch + 1), env.__ksPlanBail);
@@ -7748,7 +7964,10 @@ test("USES_THIS plan with env props hydrates recvHandle lease without V8 reads",
   assert.ok(lease);
   assert.equal(lease.epoch, state.memory[LEASE_EPOCH_IDX]);
   assert.equal(lease.flags[internKeyId(env, "seed")], 5);
-  assert.equal(state.calls.some((c) => c.name === "shimGetId"), false);
+  assert.equal(
+    state.calls.some((c) => c.name === "shimGetId"),
+    false,
+  );
 });
 
 test("WeakRef deref uses the captured intrinsic after prototype tampering", () => {
@@ -7947,7 +8166,7 @@ test("fast2 lazy constructor serves writes, method plans, delete and call dispat
     writes.push([handle, keyId, tag, val]);
     return 1;
   };
-  state.fns.methodS0 = (fh, rh, thisTag, thisNum) => {
+  state.fns.methodS0 = () => {
     methodCrossings += 1;
     return 0;
   };
@@ -8036,9 +8255,7 @@ test("512-byte ASCII encode and decode use direct JS loops and reject wide strin
   assert.equal(text.length, 300);
   assert.equal(env.__ks_str_to_ascii_buf(text), 300);
   assert.equal(
-    new TextDecoder().decode(
-      new Uint8Array(state.memory.buffer, state.stringOffset + 2048, 300),
-    ),
+    new TextDecoder().decode(new Uint8Array(state.memory.buffer, state.stringOffset + 2048, 300)),
     text,
   );
   assert.equal(env.__ks_str_from_ascii_buf(300), text);
@@ -8215,7 +8432,7 @@ test("lazy class constructor plans construct in JS and materialize on escape", (
   assert.equal(typeof inst4, "object");
   assert.equal(materializeCalls, 3);
   const planBase = state.planOffset >>> 2;
-  state.memory[planBase + 170] = ((state.memory[planBase + 170] + 1) >>> 0) || 1;
+  state.memory[planBase + 170] = (state.memory[planBase + 170] + 1) >>> 0 || 1;
   const crossingsBeforePlanBump = constructCrossings;
   assert.equal(constructDispatch.c2(ctorHandle, 1, 2), 123);
   assert.equal(constructCrossings, crossingsBeforePlanBump + 1);
@@ -8805,7 +9022,11 @@ test("v8 probe fn plan syncs String.prototype.slice freshness without invoking g
   const { env } = loaded;
   env.__ks_bridge_proxy_traps();
   const okWord = (state.planOffset >>> 2) + 172;
-  const obj = { ping() { return 1; } };
+  const obj = {
+    ping() {
+      return 1;
+    },
+  };
   env.__ks_v8_mirror_set(0, obj);
   env.__ks_v8_key_set(1, "ping");
   const origDesc = Object.getOwnPropertyDescriptor(String.prototype, "slice");
@@ -8813,7 +9034,9 @@ test("v8 probe fn plan syncs String.prototype.slice freshness without invoking g
   try {
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
     assert.equal(state.memory[okWord], 7);
-    String.prototype.slice = function slice() { return ""; };
+    String.prototype.slice = function slice() {
+      return "";
+    };
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
     assert.equal(state.memory[okWord], 6);
     Object.defineProperty(String.prototype, "slice", {
@@ -8844,7 +9067,11 @@ test("v8 probe fn plan syncs Math.imul freshness without invoking getters", () =
   const { env } = loaded;
   env.__ks_bridge_proxy_traps();
   const okWord = (state.planOffset >>> 2) + 173;
-  const obj = { ping() { return 1; } };
+  const obj = {
+    ping() {
+      return 1;
+    },
+  };
   env.__ks_v8_mirror_set(0, obj);
   env.__ks_v8_key_set(1, "ping");
   const origMathDesc = Object.getOwnPropertyDescriptor(globalThis, "Math");
@@ -8853,7 +9080,9 @@ test("v8 probe fn plan syncs Math.imul freshness without invoking getters", () =
   try {
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
     assert.equal(state.memory[okWord], 1);
-    Math.imul = function imul() { return 0; };
+    Math.imul = function imul() {
+      return 0;
+    };
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
     Object.defineProperty(Math, "imul", origImulDesc);
     assert.equal(state.memory[okWord], 0);
@@ -8906,7 +9135,11 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   env.__ks_bridge_proxy_traps();
   let traps = 0;
   try {
-    const real = { method() { return 1; } };
+    const real = {
+      method() {
+        return 1;
+      },
+    };
     const proxy = new Proxy(real, {
       get(t, k, r) {
         traps += 1;
@@ -8931,24 +9164,37 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
     assert.equal(env.__ks_v8_probe_fn_plan(1, 1, 0), 0);
     assert.equal(traps, 0);
 
-    const proxyFn = new Proxy(function target() { return 1; }, {
-      getPrototypeOf(t) {
-        traps += 1;
-        return Reflect.getPrototypeOf(t);
+    const proxyFn = new Proxy(
+      function target() {
+        return 1;
       },
-    });
+      {
+        getPrototypeOf(t) {
+          traps += 1;
+          return Reflect.getPrototypeOf(t);
+        },
+      },
+    );
     const holder = { proxyFn };
     env.__ks_v8_mirror_set(2, holder);
     env.__ks_v8_key_set(2, "proxyFn");
     assert.equal(env.__ks_v8_probe_fn_plan(2, 2, 0), 0);
     assert.equal(traps, 0);
 
-    const asyncHolder = { run: async function run() { return 1; } };
+    const asyncHolder = {
+      run: async function run() {
+        return 1;
+      },
+    };
     env.__ks_v8_mirror_set(3, asyncHolder);
     env.__ks_v8_key_set(3, "run");
     assert.equal(env.__ks_v8_probe_fn_plan(3, 3, 0), 0);
 
-    const genHolder = { steps: function* steps() { yield 1; } };
+    const genHolder = {
+      steps: function* steps() {
+        yield 1;
+      },
+    };
     env.__ks_v8_mirror_set(4, genHolder);
     env.__ks_v8_key_set(4, "steps");
     assert.equal(env.__ks_v8_probe_fn_plan(4, 4, 0), 0);
@@ -8959,7 +9205,9 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
       configurable: true,
       get() {
         getterCalls += 1;
-        return function backed() { return 2; };
+        return function backed() {
+          return 2;
+        };
       },
     });
     env.__ks_v8_mirror_set(5, getterHolder);
@@ -8967,7 +9215,11 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
     assert.equal(env.__ks_v8_probe_fn_plan(5, 5, 0), 0);
     assert.equal(getterCalls, 0);
 
-    const dataHolder = { data: function data() { return 3; } };
+    const dataHolder = {
+      data: function data() {
+        return 3;
+      },
+    };
     env.__ks_v8_mirror_set(6, dataHolder);
     env.__ks_v8_key_set(6, "data");
     assert.equal(env.__ks_v8_probe_fn_plan(6, 6, 1), 0);
@@ -8977,6 +9229,7 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   }
 });
 
+// oxlint-disable-next-line max-params -- It mirrors the layout of the shared buffer.
 function writeRevalidateBuf(
   state,
   binds,
@@ -9011,9 +9264,13 @@ function writeRevalidateBuf(
 
 test("v8 revalidate slot validates methods/getters/setters and packs primitive own data props", () => {
   const { env, state } = loadPlanEnv();
-  const fnStep = function step(a) { return a; };
-  const fnGet = function getNext() { return 1; };
-  const fnSet = function setNext(v) {};
+  const fnStep = function step(a) {
+    return a;
+  };
+  const fnGet = function getNext() {
+    return 1;
+  };
+  const fnSet = function setNext(_v) {};
   const fnInc = function inc() {};
   const fnCombine = function combine() {};
   env.__ksV8FnPlanId.set(fnStep, 3);
@@ -9052,7 +9309,10 @@ test("v8 revalidate slot validates methods/getters/setters and packs primitive o
     [5, 6],
     true,
   );
-  assert.equal(env.__ks_v8_revalidate_slot(7), (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9));
+  assert.equal(
+    env.__ks_v8_revalidate_slot(7),
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9),
+  );
   assert.equal(state.memory[base + 172], 1);
   assert.equal(state.memory[base + 30], (7 << 8) | 4);
   const f64 = new Float64Array(1);
@@ -9067,22 +9327,18 @@ test("v8 revalidate slot validates methods/getters/setters and packs primitive o
   obj.step = function replacement() {};
   Object.defineProperty(proto, "next", { configurable: true, get: fnGet, set: undefined });
   obj.combine = 123;
-  assert.equal(
-    env.__ks_v8_revalidate_slot(7),
-    (1 << 1) | (1 << 8) | (1 << 9),
-  );
+  assert.equal(env.__ks_v8_revalidate_slot(7), (1 << 1) | (1 << 8) | (1 << 9));
   Object.defineProperty(proto, "next", {
     configurable: true,
     writable: true,
     value: 5,
   });
-  assert.equal(
-    env.__ks_v8_revalidate_slot(7),
-    (1 << 8) | (1 << 9),
-  );
+  assert.equal(env.__ks_v8_revalidate_slot(7), (1 << 8) | (1 << 9));
   const origSliceDesc = Object.getOwnPropertyDescriptor(String.prototype, "slice");
   try {
-    String.prototype.slice = function slice() { return ""; };
+    String.prototype.slice = function slice() {
+      return "";
+    };
     env.__ks_v8_revalidate_slot(7);
     assert.equal(state.memory[base + 172], 0);
   } finally {
@@ -9113,13 +9369,27 @@ test("v8 revalidate slot rejects proxies and proxy prototypes without traps", ()
   };
   const proxy = new env.__ksProxyWrapper({ method: fn }, handler);
   env.__ks_v8_mirror_set(8, proxy);
-  writeRevalidateBuf(state, [[1, 0, 9], [1, 0, 9]], []);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 9],
+      [1, 0, 9],
+    ],
+    [],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(8), 0);
   assert.equal(traps, 0);
   const child = Object.create(proxy);
   child.other = fn;
   env.__ks_v8_mirror_set(9, child);
-  writeRevalidateBuf(state, [[2, 0, 9], [2, 0, 9]], []);
+  writeRevalidateBuf(
+    state,
+    [
+      [2, 0, 9],
+      [2, 0, 9],
+    ],
+    [],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(9), 0);
   assert.equal(traps, 0);
 });
@@ -9150,17 +9420,38 @@ test("v8 revalidate slot skips accessor, inherited and non-primitive props witho
   env.__ks_v8_key_set(4, "first");
   env.__ks_v8_key_set(5, "second");
   env.__ks_v8_key_set(6, "num");
-  const base = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [1, 2]);
+  const base = writeRevalidateBuf(
+    state,
+    [
+      [4, 0, 2],
+      [5, 0, 2],
+    ],
+    [1, 2],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
   assert.equal(getterCalls, 0);
   assert.equal(state.memory[base + 30], 0);
   assert.equal(state.memory[base + 34], 0);
-  const badBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 3]);
+  const badBase = writeRevalidateBuf(
+    state,
+    [
+      [4, 0, 2],
+      [5, 0, 2],
+    ],
+    [2, 3],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
   assert.equal(getterCalls, 0);
   assert.equal(state.memory[badBase + 30], 0);
   assert.equal(state.memory[badBase + 34], 0);
-  const goodBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 6]);
+  const goodBase = writeRevalidateBuf(
+    state,
+    [
+      [4, 0, 2],
+      [5, 0, 2],
+    ],
+    [2, 6],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(10), (1 << 0) | (1 << 1) | (1 << 9));
   assert.equal(getterCalls, 0);
   assert.equal(state.memory[goodBase + 30], 0);
@@ -9178,7 +9469,14 @@ test("v8 revalidate slot skips accessor, inherited and non-primitive props witho
   boaCache.set(children, 99);
   env.__ks_v8_key_set(7, "tag");
   env.__ks_v8_key_set(8, "children");
-  const packBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [7, 3, 8]);
+  const packBase = writeRevalidateBuf(
+    state,
+    [
+      [4, 0, 2],
+      [5, 0, 2],
+    ],
+    [7, 3, 8],
+  );
   assert.equal(env.__ks_v8_revalidate_slot(10), 0b11 | (1 << 8) | (1 << 9) | (1 << 10));
   assert.equal(state.memory[packBase + 30] & 0xff, 5);
   assert.equal(state.memory[packBase + 31], 7);
@@ -9392,7 +9690,7 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
     getCalls += 1;
     return 1;
   };
-  const fnSet = function setNext(v) {
+  const fnSet = function setNext(_v) {
     setCalls += 1;
   };
   env.__ksV8FnPlanId.set(fnGet, 4);
@@ -9408,13 +9706,29 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
   env.__ks_v8_key_set(1, "next");
   const okWord = (state.planOffset >>> 2) + 172;
 
-  writeRevalidateBuf(state, [[1, 1, 4], [1, 2, 5]], [], false);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 1, 4],
+      [1, 2, 5],
+    ],
+    [],
+    false,
+  );
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 7);
   assert.equal(nextReads, 1);
 
-  writeRevalidateBuf(state, [[1, 1, 4], [1, 2, 5]], [], true);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 1, 4],
+      [1, 2, 5],
+    ],
+    [],
+    true,
+  );
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 7);
@@ -9424,7 +9738,9 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
 
   const origSlice = Object.getOwnPropertyDescriptor(String.prototype, "slice");
   try {
-    String.prototype.slice = function slice() { return ""; };
+    String.prototype.slice = function slice() {
+      return "";
+    };
     state.memory[okWord] = 7;
     assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
     assert.equal(state.memory[okWord], 6);
@@ -9444,24 +9760,53 @@ test("v8 revalidate slot gates Math.imul check on bind flag bit", () => {
   env.__ks_v8_mirror_set(7, obj);
   env.__ks_v8_key_set(1, "method");
   const okWord = (state.planOffset >>> 2) + 173;
-  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], false, false);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 1],
+      [1, 0, 1],
+    ],
+    [],
+    false,
+    false,
+  );
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 7);
-  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], false, true);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 1],
+      [1, 0, 1],
+    ],
+    [],
+    false,
+    true,
+  );
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 1);
   const savedImul = Math.imul;
   try {
-    Math.imul = function fake() { return 0; };
+    Math.imul = function fake() {
+      return 0;
+    };
     state.memory[okWord] = 7;
     assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
     assert.equal(state.memory[okWord], 0);
   } finally {
     Math.imul = savedImul;
   }
-  writeRevalidateBuf(state, [[1, 0, 1], [1, 0, 1]], [], true, true);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 1],
+      [1, 0, 1],
+    ],
+    [],
+    true,
+    true,
+  );
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 1);
@@ -10084,7 +10429,7 @@ test("__ks_v8_ta_set copies aliased subarray views sharing one buffer id", () =>
   env.__ks_v8_mirror_set(1, bytes);
   const view = env.__ks_v8_ta_subarray(1, 0, 64, 1, 2, 2 * U32 + 2);
   const viewBufId = state.memory[HOST_META_IDX + 7];
-  const src = env.__ks_v8_ta_subarray(1, 64, 80, 1, 3, 2 * U32 + 3);
+  env.__ks_v8_ta_subarray(1, 64, 80, 1, 3, 2 * U32 + 3);
   const srcBufId = state.memory[HOST_META_IDX + 7];
   assert.notEqual(viewBufId, 0);
   assert.equal(viewBufId, srcBufId);

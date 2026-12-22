@@ -90,7 +90,9 @@ test("100,000 Wind jobs release their job storage and roots", async ({ page }) =
   console.log(
     `100k jobs memory: live ${liveBefore} -> ${liveAfter}, boaHeap ${heapBefore} -> ${heapAfter}, wasm ${before.wasmBytes} -> ${after.wasmBytes}`,
   );
-  expect(liveAfter - liveBefore, "wasm live bytes return near the baseline").toBeLessThan(2_000_000);
+  expect(liveAfter - liveBefore, "wasm live bytes return near the baseline").toBeLessThan(
+    2_000_000,
+  );
   expect(heapAfter - heapBefore, "Wind heap bytes return near the baseline").toBeLessThan(
     2_000_000,
   );
@@ -137,9 +139,7 @@ document.head.appendChild(s);
 })();
 </script></body></html>`;
 
-test("10,000 Wind jobs do not depend on the number of live bridge objects", async ({
-  browser,
-}) => {
+test("10,000 Wind jobs do not depend on the number of live bridge objects", async ({ browser }) => {
   const basePage = await browser.newPage();
   const loadedPage = await browser.newPage();
   try {

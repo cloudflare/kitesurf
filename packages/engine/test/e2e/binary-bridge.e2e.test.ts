@@ -102,14 +102,7 @@ test("views on one buffer keep one buffer identity in Wind and V8", async ({ pag
       window.__v8Same(w1, w2),
     ];
   })()`;
-  expect(await compareWithV8(page, source, setup)).toEqual([
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-  ]);
+  expect(await compareWithV8(page, source, setup)).toEqual([true, true, true, true, true, true]);
 });
 
 test("tampered byteLength and prototype set do not affect Wind buffer operations", async ({
@@ -144,9 +137,7 @@ test("tampered byteLength and prototype set do not affect Wind buffer operations
   expect(JSON.parse(String(wind))).toEqual(JSON.parse(String(expected)));
 });
 
-test("WebAssembly.Memory.grow detaches old views and exposes the new buffer", async ({
-  page,
-}) => {
+test("WebAssembly.Memory.grow detaches old views and exposes the new buffer", async ({ page }) => {
   const setup = `window.__makeMemory = function (initial) {
     return new WebAssembly.Memory({ initial });
   };`;
@@ -200,7 +191,22 @@ test("ArrayBuffer resize updates a length-tracking view and keeps bytes", async 
     return out.concat([rv[0], rb.byteLength]);
   })()`;
   expect(await compareWithV8(page, source, setup)).toEqual([
-    8, 8, 0, 12, 12, 0, 4, 4, 4, false, true, 16, 16, 0, 5, 16,
+    8,
+    8,
+    0,
+    12,
+    12,
+    0,
+    4,
+    4,
+    4,
+    false,
+    true,
+    16,
+    16,
+    0,
+    5,
+    16,
   ]);
 });
 
@@ -289,7 +295,17 @@ test("external Uint32Array methods and DataView scalar writes match V8", async (
     ];
   })()`;
   expect(await compareWithV8(page, source, setup)).toEqual([
-    1, 2, 3, 7, 7, 7, 7, 287454020, 287454020, true, 287454020,
+    1,
+    2,
+    3,
+    7,
+    7,
+    7,
+    7,
+    287454020,
+    287454020,
+    true,
+    287454020,
   ]);
 });
 

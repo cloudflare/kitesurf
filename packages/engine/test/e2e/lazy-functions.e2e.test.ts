@@ -83,10 +83,10 @@ const PROMISE_SOURCE = `(function (value) { ${PAD} document.body.setAttribute("d
 
 test("deferred functions through window.eval match eager behavior", async ({ page }) => {
   await setContent(page, `<!doctype html><html><body></body></html>`);
-  const sync = (await page.evaluate((source) => window.eval(source), SYNC_LINES.join("\n"))) as Record<
-    string,
-    string
-  >;
+  const sync = (await page.evaluate(
+    (source) => window.eval(source),
+    SYNC_LINES.join("\n"),
+  )) as Record<string, string>;
   expect(sync).toMatchObject({
     closure: "3,2,0,5,6|5,1,0,7,",
     recursion: "720",

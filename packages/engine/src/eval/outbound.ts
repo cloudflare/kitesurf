@@ -1200,8 +1200,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
     }
 
-    isRedirect =
-      REDIRECT_STATUSES.has(resp.status) && (resp.headers.get("location") ?? "") !== "";
+    isRedirect = REDIRECT_STATUSES.has(resp.status) && (resp.headers.get("location") ?? "") !== "";
     emptyLocationRedirect =
       REDIRECT_STATUSES.has(resp.status) && resp.headers.get("location") === "";
     corsVerdict = computeCorsVerdict(resp.headers);

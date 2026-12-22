@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Runs before every workload, on Wind and on V8: the parts of a browser shell that JetStream needs.
+/* oxlint-disable no-unused-vars -- The workloads use these names. */
 
 var self = globalThis;
 var performance = {

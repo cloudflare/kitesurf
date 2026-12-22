@@ -95,7 +95,7 @@ test("Reflect.set on a host object writes to the receiver, not the host", async 
     hostWritable: 4,
     childOwnAssigned: true,
     childAssigned: 3,
-    hostOwnAssigned: false
+    hostOwnAssigned: false,
   });
 });
 
@@ -127,6 +127,6 @@ test("Reflect.set through a custom element prototype chain writes to the receive
     elementOwn: false,
     elementValue: null,
     prototypeOwn: false,
-    chainReachesHTMLElement: true
+    chainReachesHTMLElement: true,
   });
 });
