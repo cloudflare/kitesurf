@@ -491,6 +491,7 @@ mod inner {
         // Children are placed from this box's own inline start; `edges` follow the parent's
         // direction, which puts the inline-start padding on the wrong side when they differ.
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
+        let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
@@ -590,6 +591,8 @@ mod inner {
                 boxes,
                 &mut *ctx.fragments,
                 fragment_id,
+                &mut ctx.oof_candidates[oof_mark..],
+                content_block_origin,
                 style,
                 spec,
                 explicit_content,
