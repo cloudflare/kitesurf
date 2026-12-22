@@ -103,10 +103,17 @@ thread_local! {
     static QUERY_LIGHT_TREE: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    static RESTYLED_ITEMS: RefCell<Vec<(NodeId, Option<ServoArc<ComputedValues>>)>> =
+        const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARKER_PROBES: Cell<u32> = const { Cell::new(0) };
 }
 
 struct PartCollectionGuard;
@@ -1566,6 +1573,53 @@ fn pseudo_style_needs_rebuild(
     }
 }
 
+/// What a change of a `::marker` style asks for. No fragment of a marker stores a transform or a
+/// stacking context, so a change that stylo answers with a new one of those only repaints.
+fn marker_damage(old: &ServoArc<ComputedValues>, new: &ServoArc<ComputedValues>) -> Damage {
+    if pseudo_style_needs_rebuild(Some(old), Some(new)) {
+        return Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT;
+    }
+    let damage = ServoRestyleDamage::compute_style_difference::<WaveNode<'_>>(old, new).damage;
+    if damage.contains(ServoRestyleDamage::RELAYOUT) {
+        Damage::LAYOUT | Damage::PAINT
+    } else if damage.is_empty() {
+        Damage::NONE
+    } else {
+        Damage::PAINT
+    }
+}
+
+/// Store the `::marker` styles of the restyled list items and report which ones changed. Stylo
+/// cascades them on demand, so it does not notice a change that leaves the item itself alone.
+fn restyle_markers(doc: &mut Document) -> Vec<(NodeId, Damage)> {
+    let items = RESTYLED_ITEMS.with(|items| std::mem::take(&mut *items.borrow_mut()));
+    let mut changed = Vec::new();
+    for (item, old_parent) in items {
+        let Some(new_parent) = computed_style(doc, item) else {
+            continue;
+        };
+        let is_item = new_parent.get_box().display.is_list_item();
+        let probe = || doc.lazy_pseudo_style(item, PseudoElement::Marker, true);
+        let new = is_item.then(probe).flatten();
+        let old = doc.replace_marker_style(item, new.clone());
+        let Some(old_parent) = old_parent else {
+            continue;
+        };
+        if old.is_none() && new.is_none() {
+            continue;
+        }
+        // Without a rule a marker only inherits, from the style that its item had at that time.
+        // Comparing with that lets a rule that just sets a color come and go without a layout.
+        let old = old.unwrap_or_else(|| doc.unmatched_marker_style(item, &old_parent));
+        let new = new.unwrap_or_else(|| doc.unmatched_marker_style(item, &new_parent));
+        let damage = marker_damage(&old, &new);
+        if !damage.is_empty() {
+            changed.push((item, damage));
+        }
+    }
+    changed
+}
+
 struct NoPainters;
 
 impl RegisteredSpeculativePainters for NoPainters {
@@ -1582,6 +1636,7 @@ static NO_PAINTERS: NoPainters = NoPainters;
 
 struct RecalcStyle<'a> {
     shared: SharedStyleContext<'a>,
+    tracks_markers: bool,
 }
 
 impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
@@ -1620,6 +1675,11 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
+        // When an outer font changes, stylo restyles only what uses font-relative units. It does
+        // not see those of a lazy `::marker`, so remember that the item got the hint.
+        let has_font_hint = data
+            .hint
+            .intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT);
         recalc_style_at(self, context, element, &mut data, note_child);
         let bits = data.damage.bits();
         let layout_changed =
@@ -1639,6 +1699,12 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .get_container_type()
                 .is_size_container_type()
         });
+        let is_item = |style: Option<&ServoArc<ComputedValues>>| {
+            style.is_some_and(|style| style.get_box().display.is_list_item())
+        };
+        let is_restyled_item = self.tracks_markers
+            && (!had_style || data.is_restyle() || has_font_hint)
+            && (is_item(old_styles.get_primary()) || is_item(primary));
         let counters_changed = match (old_styles.get_primary(), primary) {
             (Some(old), Some(new)) => {
                 !old.content_equals(new)
@@ -1697,6 +1763,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         }
         if is_container {
             SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().push(node_id));
+        }
+        if is_restyled_item {
+            let old_primary = old_styles.get_primary().cloned();
+            RESTYLED_ITEMS.with(|items| items.borrow_mut().push((node_id, old_primary)));
         }
     }
 
@@ -1944,6 +2014,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
     BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
     SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().clear());
+    RESTYLED_ITEMS.with(|items| items.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
     let prior_damage = doc.take_damage();
@@ -2066,13 +2137,29 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,
         };
-        let recalc = RecalcStyle { shared };
+        let recalc = RecalcStyle {
+            shared,
+            tracks_markers: doc_ref.has_marker_styles()
+                || doc_ref.may_have_pseudo_rules(&PseudoElement::Marker),
+        };
         let token =
             <RecalcStyle<'_> as DomTraversal<WaveNode<'_>>>::pre_traverse(root, &recalc.shared);
         if token.should_traverse() {
             traverse_dom(&recalc, token, None);
         }
     }
+    let markers = restyle_markers(doc);
+    for &(item, damage) in &markers {
+        RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
+        if damage.contains(Damage::LAYOUT) {
+            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(item));
+            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
+        }
+        if damage.contains(Damage::CONSTRUCT_BOX) {
+            RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
+        }
+    }
+    doc.note_restyled_markers(markers);
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     let had_restyled = !restyled.is_empty();
     for id in restyled {
@@ -2727,9 +2814,10 @@ impl Document {
 mod tests {
     use super::{computed_style, matches_selector, query_selector, query_selector_all, resolve_styles};
     use crate::element::{NamespaceId, ShadowRootMode};
-    use crate::{Document, NodeId, NodeKind, Viewport};
+    use crate::{Damage, Document, NodeId, NodeKind, Viewport};
     use markup5ever::LocalName;
     use style::color::AbsoluteColor;
+    use style::selector_parser::PseudoElement;
     use style::values::computed::length_percentage::Unpacked;
     use style::values::computed::{BoxSizing, DirectionProperty, Display, Size, TextAlign};
     use stylo_dom::ElementState;
@@ -3381,6 +3469,131 @@ mod tests {
             AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
         );
         assert!(doc.collect_font_face_rules().is_empty());
+    }
+
+    fn list_doc(css: &str) -> (Document, NodeId, Vec<NodeId>) {
+        let mut doc = Document::new();
+        let html = create(&mut doc, "html", &[]);
+        let body = create(&mut doc, "body", &[]);
+        let list = create(&mut doc, "ul", &[]);
+        doc.append_child(doc.root(), html);
+        doc.append_child(html, body);
+        doc.append_child(body, list);
+        let mut items = Vec::new();
+        for _ in 0..60 {
+            let item = create(&mut doc, "li", &[]);
+            doc.append_child(list, item);
+            items.push(item);
+        }
+        doc.add_author_stylesheet(css);
+        (doc, body, items)
+    }
+
+    fn set_class(doc: &mut Document, node: NodeId, class: &str) {
+        let name = LocalName::from("class");
+        doc.set_attr(node, name, NamespaceId::None, None, class);
+    }
+
+    fn marker_probes(doc: &mut Document) -> u32 {
+        super::MARKER_PROBES.with(|count| count.set(0));
+        doc.resolve_styles();
+        super::MARKER_PROBES.with(|count| count.get())
+    }
+
+    #[test]
+    fn a_page_without_marker_rules_probes_no_marker() {
+        let (mut doc, body, items) = list_doc("li.on{color:red} li::before{content:'x'}");
+        let host = create(&mut doc, "div", &[]);
+        doc.append_child(body, host);
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        let shadow = shadow.expect("shadow root");
+        doc.add_shadow_stylesheet(shadow, "p::before{content:'x'}");
+        assert_eq!(marker_probes(&mut doc), 0, "first style");
+        set_class(&mut doc, items[30], "on");
+        assert_eq!(marker_probes(&mut doc), 0, "restyled item");
+        doc.add_shadow_stylesheet(shadow, "::slotted(li)::marker{color:red}");
+        assert_eq!(
+            marker_probes(&mut doc),
+            60,
+            "a rule in a shadow tree counts"
+        );
+    }
+
+    #[test]
+    fn a_restyle_probes_only_the_markers_of_restyled_items() {
+        let css = "li::marker{color:red} li.on::marker{color:lime} li.wide{width:9px}";
+        let (mut doc, body, items) = list_doc(css);
+        let other = create(&mut doc, "p", &[]);
+        doc.append_child(body, other);
+        assert_eq!(marker_probes(&mut doc), 60);
+        set_class(&mut doc, items[30], "on");
+        assert_eq!(marker_probes(&mut doc), 1);
+        assert_eq!(doc.restyled_markers(), [(items[30], Damage::PAINT)]);
+        set_class(&mut doc, items[30], "on wide");
+        assert_eq!(marker_probes(&mut doc), 1);
+        assert!(doc.restyled_markers().is_empty(), "the marker is the same");
+        set_class(&mut doc, other, "on");
+        assert_eq!(marker_probes(&mut doc), 0, "no item is restyled");
+
+        super::MARKER_PROBES.with(|count| count.set(0));
+        for &item in &items {
+            let style = doc.probe_pseudo_style(item, PseudoElement::Marker);
+            assert!(style.is_some());
+        }
+        assert_eq!(super::MARKER_PROBES.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn a_marker_change_asks_only_for_the_work_it_needs() {
+        let css = "li.color::marker{color:red} li.size::marker{font-size:40px} \
+                   li.both,li.both::marker{color:red} \
+                   li.text::marker{content:'x'} li.none::marker{content:none}";
+        let (mut doc, _, items) = list_doc(css);
+        doc.resolve_styles();
+        let repaint = Damage::PAINT;
+        let relayout = Damage::LAYOUT | Damage::PAINT;
+        let rebuild = Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT;
+        for (class, expected) in [
+            ("color", repaint),
+            ("", repaint),
+            ("both", repaint),
+            ("", repaint),
+            ("size", relayout),
+            ("color", relayout),
+            ("text", rebuild),
+            ("none", rebuild),
+            ("", rebuild),
+        ] {
+            let _ = doc.take_damage();
+            doc.clear_all_layout_dirty();
+            set_class(&mut doc, items[30], class);
+            doc.resolve_styles();
+            let changed = doc.restyled_markers();
+            assert_eq!(changed, [(items[30], expected)], "class {class:?}");
+            assert_eq!(doc.damage(), expected, "class {class:?}");
+            let is_dirty = doc.is_layout_dirty(items[30]);
+            assert_eq!(is_dirty, expected != repaint, "class {class:?}");
+            assert!(!doc.is_layout_dirty(items[31]), "class {class:?}");
+        }
+    }
+
+    #[test]
+    fn a_marker_follows_a_root_font_size_that_its_item_ignores() {
+        let (mut doc, body, items) = list_doc("body{font-size:16px} li::marker{font-size:2rem}");
+        let link = create(&mut doc, "link", &[]);
+        doc.append_child(body, link);
+        doc.add_linked_stylesheet(link, "html{font-size:30px}", None);
+        doc.resolve_styles();
+        let size = |doc: &Document| {
+            let style = doc.probe_pseudo_style(items[0], PseudoElement::Marker);
+            let style = style.expect("marker style");
+            style.get_font().font_size.computed_size().px()
+        };
+        assert_eq!(size(&doc), 60.0);
+        assert!(doc.remove_stylesheet_for_node(link));
+        doc.resolve_styles();
+        assert_eq!(size(&doc), 32.0);
+        assert_eq!(doc.restyled_markers().len(), items.len());
     }
 
     #[test]

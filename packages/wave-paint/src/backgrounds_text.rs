@@ -1699,8 +1699,8 @@ fn resolve_generated_text(
     })
 }
 
-/// Resolve the pseudo-element behind `item`, keeping the last one in `last`: a `::marker` style
-/// costs a cascade, and one box yields a run per font and per line.
+/// Resolve the pseudo-element behind `item`, keeping the last one in `last`: a nested
+/// `::first-letter` costs a cascade, and one box yields a run per font and per line.
 fn generated_text_for<'a>(
     ctx: &LinePaintContext<'_>,
     frag: &Fragment,

@@ -51,7 +51,7 @@ use style::stylesheets::{
     AllowImportRules, CounterStyleRule, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces,
     Origin, Stylesheet, UrlExtraData,
 };
-use style::stylist::{CascadeDataDifference, LayerOrderedMap};
+use style::stylist::{CascadeData, CascadeDataDifference, LayerOrderedMap};
 pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
@@ -345,6 +345,8 @@ pub(crate) struct RareDocumentData {
     pub style_text_epoch: u32,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
+    pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
+    pub restyled_markers: Vec<(NodeId, Damage)>,
     pub id_index: FxHashMap<String, Vec<NodeId>>,
     pub url_target_node_id: Option<NodeId>,
     pub url_target_dirty: bool,
@@ -388,6 +390,8 @@ impl Default for RareDocumentData {
             style_text_epoch: 0,
             linked_stylesheet_urls: FxHashMap::default(),
             marker_image_sizes: FxHashMap::default(),
+            marker_styles: FxHashMap::default(),
+            restyled_markers: Vec::new(),
             id_index: FxHashMap::default(),
             url_target_node_id: None,
             url_target_dirty: false,
@@ -5728,8 +5732,8 @@ impl Document {
         self.lazy_pseudo_style(node, pseudo, false)
     }
 
-    /// Like `pseudo_style`, but `None` when no rule matches the pseudo, so callers that run
-    /// once per element (such as `::marker` per list item) skip the cascade when unstyled.
+    /// Like `pseudo_style`, but `None` when no rule matches the pseudo. A `::marker` comes from
+    /// the last restyle of its list item, so that boxes and paint agree on it and cascade nothing.
     pub fn probe_pseudo_style(
         &self,
         node: NodeId,
@@ -5738,6 +5742,10 @@ impl Document {
         if pseudo.is_eager() {
             let data = self.element(node)?.stylo_data.borrow();
             return data.styles.pseudos.get(&pseudo).cloned();
+        }
+        if pseudo.is_marker() {
+            let rare = self.rare_doc.as_deref()?;
+            return rare.marker_styles.get(&node).cloned();
         }
         if !self.may_have_pseudo_rules(&pseudo) {
             return None;
@@ -5748,7 +5756,46 @@ impl Document {
     /// Whether any rule may target `pseudo`, so that a pass over the document can ask once and
     /// skip an unused pseudo-element. Shadow trees bring rules of their own, so they count.
     pub fn may_have_pseudo_rules(&self, pseudo: &PseudoElement) -> bool {
-        self.has_shadow_roots() || self.stylist.has_any_document_rules_for_pseudo(pseudo)
+        let mut origins = self.stylist.iter_origins();
+        origins.any(|(data, _)| has_pseudo_rules(data, pseudo))
+            || (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .any(|shadow| has_pseudo_rules(&shadow.cascade_data, pseudo))
+    }
+
+    /// Whether any list item has a stored `::marker` style. A page that just lost its last rule
+    /// still has some, and has to restyle those markers.
+    pub(crate) fn has_marker_styles(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| !rare.marker_styles.is_empty())
+    }
+
+    /// Store the `::marker` style of a list item, `None` when no rule matches, and return the
+    /// style that its boxes were built with.
+    pub(crate) fn replace_marker_style(
+        &mut self,
+        item: NodeId,
+        style: Option<ServoArc<style::properties::ComputedValues>>,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        let styles = &mut self.rare_doc_mut().marker_styles;
+        match style {
+            Some(style) => styles.insert(item, style),
+            None => styles.remove(&item),
+        }
+    }
+
+    pub(crate) fn note_restyled_markers(&mut self, markers: Vec<(NodeId, Damage)>) {
+        self.rare_doc_mut().restyled_markers = markers;
+    }
+
+    /// The list items whose `::marker` style changed in the last style resolution, with the
+    /// damage of that change alone. Comparing the styles of the items does not show it.
+    pub fn restyled_markers(&self) -> &[(NodeId, Damage)] {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return &[];
+        };
+        &rare.restyled_markers
     }
 
     /// Like `probe_pseudo_style`, for an eager pseudo-element whose box is not directly inside
@@ -5760,16 +5807,38 @@ impl Document {
         parent: &style::properties::ComputedValues,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
         let own = self.probe_pseudo_style(node, pseudo)?;
+        let inputs = style::context::CascadeInputs::new_from_style(&own);
+        Some(self.cascade_pseudo_style(node, &pseudo, inputs, parent))
+    }
+
+    /// The style of a `::marker` that no rule matches, when its item has the style `parent`. The
+    /// marker boxes use the item's own style then, which has the same inherited values.
+    pub(crate) fn unmatched_marker_style(
+        &self,
+        item: NodeId,
+        parent: &style::properties::ComputedValues,
+    ) -> ServoArc<style::properties::ComputedValues> {
+        let inputs = style::context::CascadeInputs::default();
+        self.cascade_pseudo_style(item, &PseudoElement::Marker, inputs, parent)
+    }
+
+    fn cascade_pseudo_style(
+        &self,
+        node: NodeId,
+        pseudo: &PseudoElement,
+        inputs: style::context::CascadeInputs,
+        parent: &style::properties::ComputedValues,
+    ) -> ServoArc<style::properties::ComputedValues> {
         let guard = self.shared_lock.read();
         let guards = style::shared_lock::StylesheetGuards::same(&guard);
         let _doc_guard = stylo_bridge::DocGuard::set(self);
-        Some(self.stylist.compute_pseudo_element_style_with_inputs(
-            style::context::CascadeInputs::new_from_style(&own),
-            &pseudo,
+        self.stylist.compute_pseudo_element_style_with_inputs(
+            inputs,
+            pseudo,
             &guards,
             Some(parent),
             Some(stylo_bridge::WaveNode::new(node)),
-        ))
+        )
     }
 
     fn lazy_pseudo_style(
@@ -5778,6 +5847,10 @@ impl Document {
         pseudo: PseudoElement,
         is_probe: bool,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        #[cfg(test)]
+        if pseudo.is_marker() {
+            stylo_bridge::MARKER_PROBES.with(|count| count.set(count.get() + 1));
+        }
         let primary = stylo_bridge::computed_style(self, node)?;
         let guard = self.shared_lock.read();
         let guards = style::shared_lock::StylesheetGuards::same(&guard);
@@ -6467,6 +6540,7 @@ impl Document {
                         rare.dynamic_state.remove(&node);
                         rare.dirty_controls.remove(&node);
                         rare.linked_stylesheet_urls.remove(&node);
+                        rare.marker_styles.remove(&node);
                         if rare.focus_node == Some(node) {
                             rare.focus_node = None;
                         }
@@ -6557,6 +6631,16 @@ impl Document {
 
 fn is_slot_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && (local == &local_name!("slot") || local == &local_name!("name"))
+}
+
+/// Whether any rule in `data` ends in `pseudo`. Rules for hosts, slotted nodes and parts are kept
+/// apart from the others, and can style the list items or letters of another tree.
+fn has_pseudo_rules(data: &CascadeData, pseudo: &PseudoElement) -> bool {
+    let pseudo = std::slice::from_ref(pseudo);
+    data.normal_rules(pseudo).is_some()
+        || data.featureless_host_rules(pseudo).is_some()
+        || data.slotted_rules(pseudo).is_some()
+        || data.part_rules(pseudo).is_some()
 }
 
 fn stylesheet_has_attr_content(css: &str) -> bool {
