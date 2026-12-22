@@ -1113,6 +1113,11 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
     let root_node_id = ctx.boxes.get(root).and_then(|b| b.node_id);
     if let Some(root_node) = ctx.boxes.get(root) {
         if root_node.kind == BoxKind::Text {
+            if root_node.is_placeholder_line() {
+                push_break(s, root_node.style_id);
+                prune(ctx.boxes, s);
+                return;
+            }
             let node_style = ctx.boxes.style_by_id(root_node.style_id);
             let (mut seen, mut prior_space) = (false, false);
             push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default());
@@ -1147,6 +1152,12 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
         }
         match node.kind {
             BoxKind::Text => {
+                if node.is_placeholder_line() {
+                    push_break(s, node.style_id);
+                    seen = false;
+                    prior_space = false;
+                    continue;
+                }
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
                 let start = s.collapsed_buf.len();
                 push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base);

@@ -2182,10 +2182,10 @@ impl Document {
 
     // Layout hides a closed details' content whatever its display, so toggling `open` must
     // rebuild boxes even when the restyle changes no computed display.
-    fn attr_toggles_details(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+    fn attr_changes_boxes(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
         ns == NamespaceId::None
-            && *local == local_name!("open")
-            && self.is_html_tag(node, "details")
+            && (*local == local_name!("contenteditable")
+                || (*local == local_name!("open") && self.is_html_tag(node, "details")))
     }
 
     /// Borrow the text slice of a Text or Comment node.
@@ -2567,7 +2567,7 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content || self.attr_toggles_details(node, &local, ns) {
+        if affects_generated_content || self.attr_changes_boxes(node, &local, ns) {
             self.mark_preserve_damage();
         }
         self.damage.insert(
@@ -2704,7 +2704,7 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content || self.attr_toggles_details(node, local, ns) {
+        if affects_generated_content || self.attr_changes_boxes(node, local, ns) {
             self.mark_preserve_damage();
         }
         self.damage.insert(Damage::ALL);

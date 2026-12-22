@@ -22,6 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::box_tree::{
     is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
     BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER,
+    BOX_FLAG_PLACEHOLDER_LINE,
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
@@ -396,7 +397,11 @@ impl Builder<'_> {
         let extra_idx = self.element_meta_idx(node, el, kind, style);
         let needs_full =
             is_list_item || self.has_generated_pseudo(node) || self.first_letter.is_searching();
-        if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
+        if is_direct_inline_host(kind)
+            && !needs_full
+            && !is_editing_host(self.doc, node)
+            && self.is_pure_inline_dom_subtree(node, 0)
+        {
             let mut box_node = BoxNode::new(kind, Some(node), style);
             box_node.extra_idx = extra_idx;
             box_node.flags = BOX_FLAG_INLINE_DOM_DIRECT;
@@ -411,6 +416,15 @@ impl Builder<'_> {
         }
         self.build_children(node, style, kind);
         self.push_pseudo(node, PseudoElement::After);
+        if holds_placeholder_line(kind)
+            && el.local_name != local_name!("fieldset")
+            && is_editing_host(self.doc, node)
+            && !self.child_stack[mark..]
+                .iter()
+                .any(|&child| self.makes_line_or_block(child))
+        {
+            self.append_placeholder_line(style);
+        }
         self.normalize_children(kind, mark, style);
         if kind == BoxKind::Inline {
             self.push_inline_element(node, style, mark);
@@ -556,6 +570,64 @@ impl Builder<'_> {
         });
         self.default_display_cache.insert(display, id);
         id
+    }
+
+    fn makes_line_or_block(&self, id: BoxId) -> bool {
+        let Some(node) = self.tree.get(id) else {
+            return false;
+        };
+        let style = self.tree.style_by_id(node.style_id);
+        let out_of_flow = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            || style.float != FloatSide::None;
+        if out_of_flow {
+            return false;
+        }
+        if !is_inline_level_box(node.kind, style.display) {
+            return true;
+        }
+        match node.kind {
+            BoxKind::Text => self.text_makes_line(node, style.white_space),
+            BoxKind::Inline => self.inline_makes_line(id, node),
+            _ => true,
+        }
+    }
+
+    fn inline_makes_line(&self, id: BoxId, node: &BoxNode) -> bool {
+        let is_br = node.node_id.is_some_and(|nid| {
+            self.doc
+                .element(nid)
+                .is_some_and(|el| &*el.local_name == "br")
+        });
+        is_br
+            || self
+                .tree
+                .children(id)
+                .any(|child| self.makes_line_or_block(child))
+    }
+
+    fn text_makes_line(&self, node: &BoxNode, white_space: WhiteSpaceMode) -> bool {
+        let Some(text) = self.tree.text_of(node, self.doc) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        if !white_space.collapses_spaces() {
+            return true;
+        }
+        text.bytes()
+            .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+    }
+
+    fn append_placeholder_line(&mut self, style: StyleId) {
+        let text_style = self.text_style_for(style);
+        let id = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Text, None, text_style));
+        if let Some(node) = self.tree.get_mut(id) {
+            node.flags = BOX_FLAG_PLACEHOLDER_LINE;
+        }
+        self.child_stack.push(id);
     }
 
     fn normalize_children(&mut self, kind: BoxKind, mark: usize, style: StyleId) {
@@ -1288,6 +1360,19 @@ impl Builder<'_> {
         self.tree.append_child(wrapper, child);
         wrapper
     }
+}
+
+fn holds_placeholder_line(kind: BoxKind) -> bool {
+    is_block_container(kind) || matches!(kind, BoxKind::Flex | BoxKind::Grid)
+}
+
+fn is_editing_host(doc: &Document, node: NodeId) -> bool {
+    let Some(value) = doc.attr(node, &local_name!("contenteditable")) else {
+        return false;
+    };
+    value.is_empty()
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("plaintext-only")
 }
 
 fn is_closed_details(doc: &Document, node: NodeId) -> bool {

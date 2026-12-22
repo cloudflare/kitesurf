@@ -179,6 +179,10 @@ const BOX_FLAG_TEXT_SLICE: u8 = 8;
 /// Flag on [`BoxNode::flags`] of an inline box that puts something on its line.
 pub const BOX_FLAG_INLINE_CONTENT: u8 = 16;
 
+/// Flag on [`BoxNode::flags`] for the anonymous text box that stands for the line of an empty
+/// editing host. It creates one line with the parent's strut and nothing visible.
+pub const BOX_FLAG_PLACEHOLDER_LINE: u8 = 128;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -228,6 +232,12 @@ impl BoxNode {
     #[inline]
     pub const fn is_marker_image(&self) -> bool {
         self.flags & BOX_FLAG_MARKER_IMAGE != 0
+    }
+
+    /// Whether this box is the placeholder line of an empty editing host.
+    #[inline]
+    pub const fn is_placeholder_line(&self) -> bool {
+        self.flags & BOX_FLAG_PLACEHOLDER_LINE != 0
     }
 }
 

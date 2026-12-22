@@ -16,6 +16,7 @@ mod counter_reversed_and_overflow;
 mod counters_scope;
 mod cssom_view_geometry;
 mod display_none_release;
+mod editing_host_line;
 mod float_cache_incremental;
 mod float_placement;
 mod float_relative_insets;
