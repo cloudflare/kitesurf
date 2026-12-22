@@ -181,6 +181,7 @@ input[type="checkbox" i], input[type="radio" i] {
     padding: 0;
     border: 0;
     background-color: transparent;
+    overflow: visible;
 }
 input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
 input[type="radio" i] { margin: 3px 3px 0 5px; border-radius: 50%; }
@@ -189,6 +190,7 @@ input[type="range" i] {
     border: 0;
     margin: 2px;
     background-color: Field;
+    overflow: visible;
 }
 input[type="button" i], input[type="submit" i], input[type="reset" i], button {
     box-sizing: border-box;

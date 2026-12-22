@@ -97,6 +97,7 @@ thread_local! {
     static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
+    static QUERY_LIGHT_TREE: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
@@ -1202,6 +1203,10 @@ impl<'doc> TElement for WaveNode<'doc> {
                 return LayoutIterator(TraversalChildren { doc, next, assigned: None });
             }
         }
+        if QUERY_LIGHT_TREE.with(|flag| flag.get()) {
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            return LayoutIterator(TraversalChildren { doc, next, assigned: None });
+        }
         if !doc.has_shadow_roots() && doc.slot_assignments.is_empty() {
             let next = doc.links(self.node_id()).and_then(|links| links.first_child);
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
@@ -2144,6 +2149,21 @@ pub fn try_parse_selector_list_with_namespaces(
 
 struct QueryTemplateContentsGuard(bool);
 
+struct QueryLightTreeGuard(bool);
+
+impl QueryLightTreeGuard {
+    fn enter() -> Self {
+        let previous = QUERY_LIGHT_TREE.with(|flag| flag.replace(true));
+        Self(previous)
+    }
+}
+
+impl Drop for QueryLightTreeGuard {
+    fn drop(&mut self) {
+        QUERY_LIGHT_TREE.with(|flag| flag.set(self.0));
+    }
+}
+
 impl QueryTemplateContentsGuard {
     fn enter() -> Self {
         let previous = QUERY_TEMPLATE_CONTENTS.with(|flag| flag.replace(true));
@@ -2165,6 +2185,7 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
 ) {
     let _doc_guard = DocGuard::set(doc);
     let _query_guard = QueryTemplateContentsGuard::enter();
+    let _light_guard = QueryLightTreeGuard::enter();
     let root = handle(scope);
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }
@@ -2829,6 +2850,39 @@ mod tests {
         doc.resolve_styles();
         assert_ne!(
             *computed_style(&doc, span).expect("span style").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn queries_stay_in_the_light_tree_while_style_matches_the_flat_tree() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><div id=host></div><a name=x id=doc>doc</a></body>",
+        );
+        let host = doc.get_element_by_id("host").expect("host");
+        let doc_anchor = doc.get_element_by_id("doc").expect("doc anchor");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let shadow_anchor = create(&mut doc, "a", &[("name", "x"), ("id", "shadow")]);
+        doc.append_child(shadow, shadow_anchor);
+        doc.add_shadow_stylesheet(shadow, "a[name=x] { color: rgb(255, 0, 0); }");
+        doc.resolve_styles();
+        assert_eq!(
+            query_selector_all(&doc, doc.root(), "[name=x]"),
+            Ok(vec![doc_anchor])
+        );
+        assert_eq!(query_selector_all(&doc, doc.root(), "#shadow"), Ok(vec![]));
+        assert_eq!(query_selector_all(&doc, host, "[name=x]"), Ok(vec![]));
+        assert_eq!(
+            query_selector_all(&doc, shadow, "[name=x]"),
+            Ok(vec![shadow_anchor])
+        );
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, shadow_anchor)
+                .expect("shadow anchor style")
+                .get_color(),
             AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
         );
     }

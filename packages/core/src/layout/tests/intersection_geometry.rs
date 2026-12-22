@@ -50,6 +50,29 @@ fn a_boxless_target_has_no_intersection_geometry() {
     }
 }
 
+const IO_PRECISION_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><style>
+body { margin: 0 }
+#t { display: inline-block; width: 100px; height: 100px }
+</style></head><body>
+<div style="white-space:nowrap"><span style="display:inline-block;width:972.15625px;height:10px"></span><div id="t"></div></div>
+</body></html>"#;
+
+#[test]
+fn intersection_geometry_json_preserves_f32_precision() {
+    let dom = DomHandle::new(IO_PRECISION_PAGE, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+
+    let target = dom.query_selector("#t").expect("#t") as u32;
+    let g = geometry(&dom, target, -1);
+    assert_eq!(
+        g["target"]["right"].as_f64(),
+        Some(1072.15625_f32 as f64),
+        "{g}"
+    );
+}
+
 const IO_SHADOW_PAGE: &str = r#"<!DOCTYPE html>
 <html><head><style>
 html, body { margin: 0 }

@@ -79,14 +79,14 @@ pub(crate) struct Rect {
 
 #[derive(Serialize)]
 struct GeometryRect {
-    x: f32,
-    y: f32,
-    top: f32,
-    left: f32,
-    right: f32,
-    bottom: f32,
-    width: f32,
-    height: f32,
+    x: f64,
+    y: f64,
+    top: f64,
+    left: f64,
+    right: f64,
+    bottom: f64,
+    width: f64,
+    height: f64,
 }
 
 impl GeometryRect {
@@ -102,15 +102,27 @@ impl GeometryRect {
     };
 
     fn from_rect(rect: &Rect, scroll_x: f32, scroll_y: f32) -> Self {
-        Self::from_edges(
-            rect.x - scroll_x,
-            rect.y - scroll_y,
-            rect.x - scroll_x + rect.width,
-            rect.y - scroll_y + rect.height,
-        )
+        let x = f64::from(rect.x) - f64::from(scroll_x);
+        let y = f64::from(rect.y) - f64::from(scroll_y);
+        Self {
+            x,
+            y,
+            top: y,
+            left: x,
+            right: x + f64::from(rect.width),
+            bottom: y + f64::from(rect.height),
+            width: f64::from(rect.width),
+            height: f64::from(rect.height),
+        }
     }
 
     fn from_edges(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        let (left, top, right, bottom) = (
+            f64::from(left),
+            f64::from(top),
+            f64::from(right),
+            f64::from(bottom),
+        );
         Self {
             x: left,
             y: top,
