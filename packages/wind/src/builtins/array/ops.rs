@@ -819,7 +819,7 @@ pub(super) fn make_array_iterator(
         let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
         let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
         let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
-        // Other attributes would turn the iterator into a dictionary. Scripts cannot see the fields.
+        // Other attributes would turn the iterator into a dictionary. No script sees the fields.
         let flags = PropertyFlags::DEFAULT;
         crate::builtins::object::define_data(vm, id, target_slot, this, flags)?;
         crate::builtins::object::define_data(vm, id, index_slot, Value::from_i32(0), flags)?;
