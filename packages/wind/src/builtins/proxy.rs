@@ -847,7 +847,7 @@ pub fn proxy_get_own_property_descriptor(
         let target_writable = target_desc
             .as_ref()
             .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
-        if drops_writable && target_writable {
+        if drops_writable && target_writable && full.configurable != Some(true) {
             return Err(type_error("proxy gOPD invariant violated"));
         }
         Ok(Some(full))

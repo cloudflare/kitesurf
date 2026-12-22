@@ -56,3 +56,18 @@ fn proxy_constructor_through_reflect_construct_uses_new_target_without_mutating(
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn a_descriptor_trap_may_hide_that_a_configurable_property_is_writable() {
+    let source = "function read(config, target) { \
+           var t = Object.defineProperty({}, 'a', { value: 1, writable: true, configurable: target }); \
+           var p = new Proxy(t, { getOwnPropertyDescriptor: () => \
+             ({ value: 1, enumerable: false, configurable: config }) }); \
+           try { return Object.getOwnPropertyDescriptor(p, 'a').writable; } \
+           catch (e) { return e.name; } } \
+         [read(true, true), read(false, false), read(false, true), read(true, false)].join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("trap"),
+        "false,TypeError,TypeError,TypeError"
+    );
+}
