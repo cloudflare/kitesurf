@@ -340,6 +340,7 @@ console.log("[build-wasm] post-pass: terminated hook");
     const preamble =
       "// TERMINATED-HOOK-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
       "let __ksOnTerminated = null;\n" +
+      "let __ksTrapped = false;\n" +
       "export function __setOnTerminated(fn) {\n" +
       "  __ksOnTerminated = fn;\n" +
       "}\n";
@@ -359,7 +360,8 @@ console.log("[build-wasm] post-pass: terminated hook");
       );
       process.exit(1);
     } else {
-      const hook = " try { if (__ksOnTerminated) __ksOnTerminated(e); } catch (_) {}";
+      const hook =
+        " __ksTrapped = true; try { if (__ksOnTerminated) __ksOnTerminated(e); } catch (_) {}";
       const end = at + FLAG_STORE.length;
       writeFileSync(gluePath, preamble + original.slice(0, end) + hook + original.slice(end));
       console.log("[build-wasm]   hooked __wbg_handle_catch");
@@ -11295,6 +11297,41 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
   }
 }
 // BOA-DIRECT-IMPORTS-PASS-END
+
+// V8 marks the error of its own stack overflow so that no wasm frame can catch it, and it would
+// unwind Rust without running a destructor. Each import throws a new error in its place, unless
+// wasm itself overflowed, which has already ended the page.
+console.log("[build-wasm] post-pass: let wasm catch a stack overflow in JavaScript");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// CATCHABLE-OVERFLOW-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const preamble =
+      "// CATCHABLE-OVERFLOW-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "const __ksRangeError = RangeError;\n" +
+      "function __ksCatchable(e) {\n" +
+      "  if (__ksTrapped || !(e instanceof __ksRangeError)) return e;\n" +
+      '  const overflow = "Maximum call stack size exceeded";\n' +
+      "  return e.message === overflow ? new __ksRangeError(overflow) : e;\n" +
+      "}\n";
+    let imports = 0;
+    const replaced = original.replace(
+      /^( {8}__wbg_\w+: function\([^)]*\) \{\n)([\s\S]*?)^ {8}\},$/gm,
+      (_, head, body) => {
+        imports += 1;
+        return `${head}            try {\n${body}            } catch (e) { throw __ksCatchable(e); }\n        },`;
+      },
+    );
+    if (imports === 0) {
+      console.error("[build-wasm] FATAL: found no import in the glue; revisit the post-pass.");
+      process.exit(1);
+    }
+    writeFileSync(gluePath, preamble + replaced);
+    console.log(`[build-wasm]   wrapped ${imports} imports`);
+  }
+}
 
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
 copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
