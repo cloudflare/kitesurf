@@ -686,7 +686,9 @@ fn set_ordinary_index(
         Inherited::Absent => {}
     }
     let header = vm.heap.header(id);
-    if !header.is_extensible() {
+    let grows = header.kind == ObjectKind::Array && index >= array_length(vm, id);
+    if !header.is_extensible() || grows && !super::reflect_api::is_array_length_writable(vm, header)
+    {
         if strict {
             return Err(type_error("cannot add element to non-extensible object"));
         }
