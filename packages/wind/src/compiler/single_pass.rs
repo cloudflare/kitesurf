@@ -305,6 +305,7 @@ impl<'a> SinglePass<'a> {
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
             atom_map: FxHashMap::default(),
+            name_consts: FxHashMap::default(),
             ics: Vec::new(),
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
