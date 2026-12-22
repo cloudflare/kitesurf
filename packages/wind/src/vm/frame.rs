@@ -24,6 +24,9 @@ pub const FRAME_IS_ENTRY: u16 = 1 << 4;
 pub const FRAME_IS_INVOKE: u16 = 1 << 5;
 /// Frame flag: frame was entered under a native stack guard.
 pub const FRAME_IS_GUARDED: u16 = 1 << 6;
+/// Constructs for `super(...)`, so the caller also gets the result as its `this`. The other
+/// callers of a constructor only want it in a register.
+pub const FRAME_IS_SUPER: u16 = 1 << 7;
 
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
