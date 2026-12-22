@@ -30,6 +30,7 @@ import {
   isShadowRootNode,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   filterByQualifiedName,
   windowObj,
   liveWindow,
@@ -2107,7 +2108,7 @@ class Element extends NodeBase implements Idl.Element {
     const qname = String(name);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(id, "*"));
+        const cand = scopedQueryElements(id, "*");
         if (qname === "*") return cand;
         return filterByQualifiedName(cand, qname);
       } catch {
@@ -2122,7 +2123,7 @@ class Element extends NodeBase implements Idl.Element {
     const ln = String(localName);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(id, "*"));
+        const cand = scopedQueryElements(id, "*");
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;
@@ -2143,7 +2144,7 @@ class Element extends NodeBase implements Idl.Element {
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
     return makeHtmlCollection(() => {
       try {
-        return Array.from<Element>(scopedQuerySelectorAll(id, sel));
+        return scopedQueryElements(id, sel);
       } catch {
         return [];
       }
