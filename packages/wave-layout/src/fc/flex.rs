@@ -931,8 +931,8 @@ mod helpers {
         Tried { own: Some(own), abs_block_y: cs.abs_block_y, trial }
     }
 
-    /// The stretched item with the most boxes in it, by the numbers that boxes get from the inside
-    /// out. Another choice costs time and nothing else.
+    /// The stretched item with the most boxes in it. Another choice costs time and nothing else.
+    /// This one costs the most if it has to be laid out again.
     pub(super) fn largest_stretched_item(ctx: &Ctx<'_>, cfg: &Cfg<'_>, items: &[Item]) -> Option<usize> {
         let boxes = ctx.boxes;
         let is_stretched = |item: &Item| {
@@ -942,13 +942,8 @@ mod helpers {
                 && item.cross_prop.is_none() && item.ortho_cross.is_none() && item.ratio.is_none()
                 && boxes.get(item.box_id).is_some_and(|node| !is_table(node.kind))
         };
-        let size = |item: &Item| {
-            let first_child = |&id: &BoxId| boxes.get(id)?.first_child;
-            let innermost = std::iter::successors(Some(item.box_id), first_child).last();
-            innermost.map_or(0, |innermost| item.box_id.index().saturating_sub(innermost.index()))
-        };
         let stretched = items.iter().enumerate().filter(|(_, item)| is_stretched(item));
-        stretched.max_by_key(|(_, item)| size(item)).map(|(index, _)| index)
+        stretched.max_by_key(|(_, item)| ctx.boxes_inside(item.box_id)).map(|(index, _)| index)
     }
 
     /// Whether the item notices the difference between its trial layout and the one that it would

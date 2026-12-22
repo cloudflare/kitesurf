@@ -52,6 +52,12 @@ impl LayoutCtx<'_> {
     /// Whether the box looks different if a container gives it the height that it has anyway. Only
     /// blocks and simple flex containers are known not to.
     pub(super) fn reads_own_height(&self, id: BoxId, space: &ConstraintSpace) -> bool {
+        #[cfg(test)]
+        {
+            if ALWAYS_NOTICED.get() {
+                return true;
+            }
+        }
         let Some(node) = self.boxes.get(id) else {
             return true;
         };
@@ -117,6 +123,14 @@ impl LayoutCtx<'_> {
                 .children(id)
                 .any(|child| self.reads_outer_height(child)),
         }
+    }
+
+    /// About how many boxes there are in a box. They get their numbers from the inside out, so this
+    /// takes no walk through all of them.
+    pub(super) fn boxes_inside(&self, id: BoxId) -> u32 {
+        let first_child = |&id: &BoxId| self.boxes.get(id)?.first_child;
+        let innermost = std::iter::successors(Some(id), first_child).last();
+        innermost.map_or(0, |innermost| id.index().saturating_sub(innermost.index()))
     }
 
     fn is_placed(&self, id: BoxId) -> bool {

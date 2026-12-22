@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Items that a flex container lays out to see how high they are. If that is the height they get,
-//! the first layout has to stay, and be the one that a second one would have been.
+//! Items that a flex or grid container lays out to see how high they are. If that is the height
+//! they get, the first layout has to stay, and be the one that a second one would have been.
 
 use super::in_place::visits_of_layout;
 use super::left_behind::{change_page, show_all, Moving, MOVING};
@@ -14,7 +14,7 @@ use crate::fc::LAID_OUT;
 
 /// Only their content makes these as high as they are, so that no item grows. An item that does is
 /// laid out again at its new height.
-const CONTAINERS: [(&str, &str); 7] = [
+const CONTAINERS: [(&str, &str); 10] = [
     ("a row", "body{display:flex} main{flex:1;min-width:0}"),
     ("a column", "body{display:flex;flex-direction:column}"),
     (
@@ -38,6 +38,19 @@ const CONTAINERS: [(&str, &str); 7] = [
         "a column with a limit",
         "body{display:flex;flex-direction:column;min-height:50px} main{flex:1 0 auto}",
     ),
+    (
+        "a grid",
+        "body{display:grid;grid-template-columns:50px 1fr}",
+    ),
+    (
+        "a grid with rows",
+        "body{display:grid;gap:3px;align-items:start;padding:5px}",
+    ),
+    (
+        "a column in a grid",
+        "body{display:grid;grid-template-columns:50px 1fr}\
+         main{display:flex;flex-direction:column;min-width:0}",
+    ),
 ];
 
 fn article_page(rows: &str) -> String {
@@ -58,6 +71,19 @@ fn the_first_load_lays_every_row_out_once() {
         assert_eq!(large - small, 192, "{name}: one layout for each row");
         assert!(small - 64 <= 24, "{name}: {small} boxes for 64 rows");
     }
+}
+
+/// A trial has to guess where its item will be. Next to nothing may be missing from the guess, or
+/// the item is laid out again there.
+#[test]
+fn a_grid_knows_where_the_rows_above_a_trial_end() {
+    let css = "body{display:grid;gap:3px} nav{height:2500px;margin:5px 0} main{margin:7px 0}";
+    let [small, large] = [64, 256].map(|count| {
+        LAID_OUT.set(0);
+        Page::new(css, &article_page(&thin_rows(count)));
+        LAID_OUT.get()
+    });
+    assert_eq!(large - small, 192, "one layout for each row");
 }
 
 #[test]
