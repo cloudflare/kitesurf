@@ -849,10 +849,9 @@ function buildWindow(document: DocumentImpl) {
         },
         getOwnPropertyDescriptor(_t, prop) {
           if (typeof prop !== "string") return undefined;
-          const map = resolve();
-          if (!map) return undefined;
           const value = lookup(prop);
-          if (value === "" && !map.has(prop)) return undefined;
+          // Wind asks for the descriptor of each property it reads, and `resolve` computes them all.
+          if (value === "" && !resolve()?.has(prop)) return undefined;
           return {
             value,
             writable: false,
