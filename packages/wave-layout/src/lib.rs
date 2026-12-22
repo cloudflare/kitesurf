@@ -277,12 +277,15 @@ impl LayoutEngine {
             self.inline_keep_extent
         };
         let mut exclusions = ExclusionSpace::new();
+        let first_line_sources =
+            crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
         let (root_frag, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
             let cache = &mut self.cache;
             let prev = &self.prev_fragments;
             let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
+            ctx.first_line_sources = first_line_sources;
             ctx.cache_enabled = reuse_allowed || incremental;
             ctx.has_cell_rows = self.round_grid.is_some();
             if reuse_allowed {

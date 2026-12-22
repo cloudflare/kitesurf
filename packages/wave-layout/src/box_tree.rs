@@ -272,6 +272,7 @@ pub struct BoxTree {
     synthetic_texts: Vec<String>,
     text_slices: Vec<TextSlice>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
+    first_line_boxes: FxHashMap<NodeId, BoxId>,
     synthetic_non_ascii: FxHashSet<char>,
     /// Anonymous blocks around the block children of an inline element, and that element.
     split_blocks: FxHashMap<BoxId, NodeId>,
@@ -300,6 +301,7 @@ impl BoxTree {
         self.synthetic_texts.clear();
         self.text_slices.clear();
         self.pseudo_sources.clear();
+        self.first_line_boxes.clear();
         self.synthetic_non_ascii.clear();
         self.split_blocks.clear();
         self.split_nodes.clear();
@@ -497,6 +499,29 @@ impl BoxTree {
         let id = self.alloc_box(BoxNode::new(kind, None, style_id));
         self.pseudo_sources.insert(id, source);
         id
+    }
+
+    /// Allocate the detached pseudo box paint uses to resolve a `::first-line` style.
+    pub fn alloc_first_line_box(&mut self, origin: NodeId, style_id: StyleId) -> BoxId {
+        if let Some(&id) = self.first_line_boxes.get(&origin) {
+            return id;
+        }
+        let id = self.alloc_box(BoxNode::new(BoxKind::Inline, None, style_id));
+        self.pseudo_sources.insert(
+            id,
+            PseudoSource {
+                origin,
+                pseudo: PseudoElement::FirstLine,
+                parent: None,
+            },
+        );
+        self.first_line_boxes.insert(origin, id);
+        id
+    }
+
+    /// The detached `::first-line` pseudo box of `origin`, if it has one.
+    pub fn first_line_box(&self, origin: NodeId) -> Option<BoxId> {
+        self.first_line_boxes.get(&origin).copied()
     }
 
     /// The `::first-letter` box that text box `node` fills, if any. Runs of that text have a DOM

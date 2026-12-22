@@ -5654,6 +5654,24 @@ impl Document {
         stylo_bridge::with_computed_style(self, node, f)
     }
 
+    /// Resolve the `::first-line` pseudo style of `node`, when a rule matches it.
+    pub fn first_line_style(
+        &self,
+        node: NodeId,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        self.probe_pseudo_style(node, PseudoElement::FirstLine)
+    }
+
+    /// Resolve `node` with a different inheritance parent for `::first-line` reparenting.
+    pub fn style_with_parent(
+        &self,
+        node: NodeId,
+        parent: &ServoArc<style::properties::ComputedValues>,
+        layout_parent: Option<&ServoArc<style::properties::ComputedValues>>,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        stylo_bridge::style_with_parent(self, node, parent, layout_parent)
+    }
+
     /// Resolve a lazy pseudo-element style for `node` against current DOM state.
     pub fn pseudo_style(
         &self,

@@ -20,6 +20,7 @@ mod editing_host_line;
 mod float_cache_incremental;
 mod float_placement;
 mod float_relative_insets;
+mod first_line;
 mod float_with_trailing_comment;
 mod font_size_steps;
 mod form_control_defaults;

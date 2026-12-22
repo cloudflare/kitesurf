@@ -1528,6 +1528,25 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
 }
 
+fn first_line_style_changed(
+    old: Option<&ComputedValues>,
+    new: Option<&ComputedValues>,
+) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(old), Some(new)) => {
+            !std::ptr::eq(old, new)
+                && (old.get_font() != new.get_font()
+                    || old.get_inherited_text() != new.get_inherited_text()
+                    || old.get_text() != new.get_text()
+                    || old.get_background() != new.get_background()
+                    || old.get_inherited_box() != new.get_inherited_box()
+                    || old.get_effects() != new.get_effects())
+        }
+        _ => true,
+    }
+}
+
 fn pseudo_style_needs_rebuild(
     old: Option<&ServoArc<ComputedValues>>,
     new: Option<&ServoArc<ComputedValues>>,
@@ -1575,7 +1594,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let Some(element) = node.as_element() else {
             return;
         };
-        let (old_styles, had_style, old_display, old_position, old_float, old_fixed_bg) =
+        let (old_styles, had_style, old_display, old_position, old_float, old_fixed_bg, old_first_line) =
             match element.borrow_data() {
                 Some(data) => {
                     let old_styles = data.styles.clone();
@@ -1585,9 +1604,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                     let position = primary.map(|style| *style.get_box().get_position());
                     let float = primary.map(|style| *style.get_box().get_float());
                     let fixed_bg = paints_fixed_background(&old_styles);
-                    (old_styles, had_style, display, position, float, fixed_bg)
+                    let first_line = old_styles.pseudos.get(&PseudoElement::FirstLine).cloned();
+                    (old_styles, had_style, display, position, float, fixed_bg, first_line)
                 }
-                None => (Default::default(), false, None, None, None, false),
+                None => (Default::default(), false, None, None, None, false, None),
             };
         // SAFETY: the single-threaded traversal owns exclusive access to each node.
         let mut data = unsafe { element.ensure_data() };
@@ -1601,6 +1621,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let new_position = primary.map(|style| *style.get_box().get_position());
         let new_float = primary.map(|style| *style.get_box().get_float());
         let new_fixed_bg = paints_fixed_background(&data.styles);
+        let new_first_line = data.styles.pseudos.get(&PseudoElement::FirstLine).cloned();
+        let first_line_changed =
+            first_line_style_changed(old_first_line.as_deref(), new_first_line.as_deref());
         let is_container = primary.is_some_and(|style| {
             style
                 .get_box()
@@ -1635,7 +1658,8 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .zip(new_generated.into_iter().chain([primary]))
                 .filter_map(|(old, new)| old.zip(new))
                 .any(|(old, new)| fragment_state_changed(old, new));
-        let paint_changed = bits != 0 || !had_style || old_fixed_bg != new_fixed_bg;
+        let paint_changed =
+            bits != 0 || !had_style || old_fixed_bg != new_fixed_bg || first_line_changed;
         let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();
         drop(data);
@@ -1645,6 +1669,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         } else if fragment_changed {
             // The boxes stay, but the fragment transform and stacking order must sync.
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
+        }
+        if first_line_changed {
+            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
+            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
         }
         if construct_changed {
             RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
@@ -2313,6 +2341,54 @@ pub fn closest_raw(doc: &Document, node: NodeId, selector_list: &SelectorList) -
     let _doc_guard = DocGuard::set(doc);
     let node = handle(node);
     element_closest(node, selector_list, doc.quirks_mode()).map(|matched| matched.node_id())
+}
+
+/// Resolve `node`'s own rules with `parent` as its inheritance parent. Used for inline content
+/// of a `::first-line`, which inherits from the pseudo-element, not from its DOM parent.
+pub fn style_with_parent(
+    doc: &Document,
+    node: NodeId,
+    parent: &ServoArc<ComputedValues>,
+    layout_parent: Option<&ServoArc<ComputedValues>>,
+) -> Option<ServoArc<ComputedValues>> {
+    crate::init_style_prefs();
+    init_extra_style_prefs();
+    if doc.element(node).is_none() || !doc.is_in_document(node) {
+        return None;
+    }
+    let _thread_guard = ThreadStateGuard::enter_layout();
+    let _doc_guard = DocGuard::set(doc);
+    let guard = doc.shared_lock.read();
+    let guards = StylesheetGuards::same(&guard);
+    let snapshots = SnapshotMap::new();
+    let shared = SharedStyleContext {
+        stylist: doc.stylist(),
+        visited_styles_enabled: false,
+        options: GLOBAL_STYLE_DATA.options.clone(),
+        guards,
+        current_time_for_animations: 0.0,
+        traversal_flags: TraversalFlags::empty(),
+        snapshot_map: &snapshots,
+        animations: doc.animations().clone(),
+        registered_speculative_painters: &NO_PAINTERS,
+    };
+    let mut thread_local = ThreadLocalStyleContext::new();
+    let mut context = StyleContext {
+        shared: &shared,
+        thread_local: &mut thread_local,
+    };
+    let element = handle(node);
+    context.thread_local.bloom_filter.rebuild(element);
+    context.thread_local.current_dom_depth =
+        context.thread_local.bloom_filter.matching_depth();
+    let primary = style::style_resolver::StyleResolverForElement::new(
+        element,
+        &mut context,
+        RuleInclusion::All,
+        style::style_resolver::PseudoElementResolution::IfApplicable,
+    )
+    .resolve_primary_style(Some(parent), layout_parent);
+    Some(primary.style.0)
 }
 
 /// Compute the style of an undisplayed element without storing it.

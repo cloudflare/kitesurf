@@ -1688,6 +1688,7 @@ struct GeneratedText {
     origin: NodeId,
     style: Option<ServoArc<ComputedValues>>,
     is_marker: bool,
+    is_first_line: bool,
     owns_fragment: bool,
 }
 
@@ -1702,6 +1703,7 @@ fn resolve_generated_text(
         origin: source.origin,
         style: source.style(ctx.doc?),
         is_marker: source.pseudo.is_marker(),
+        is_first_line: source.pseudo.is_first_line(),
         owns_fragment: provider.generating_pseudo(frag.box_id) == Some(source),
     })
 }
@@ -1761,6 +1763,46 @@ fn glyph_run_style(ctx: &LinePaintContext<'_>, cv: &ComputedValues) -> GlyphRunS
     }
 }
 
+fn first_line_run_style(
+    doc: &Document,
+    element: NodeId,
+    origin: NodeId,
+    pseudo: &ServoArc<ComputedValues>,
+) -> ServoArc<ComputedValues> {
+    let is_inline = |node: NodeId| {
+        doc.with_computed_style(node, |cv| {
+            let display = *cv.get_box().get_display();
+            display.outside() == style::values::specified::box_::DisplayOutside::Inline
+                || display.is_contents()
+        })
+        .unwrap_or(false)
+    };
+    if element == origin || !is_inline(element) {
+        return pseudo.clone();
+    }
+    let mut chain = Vec::new();
+    let mut current = element;
+    loop {
+        let Some(parent) = flat_parent(doc, current) else {
+            return pseudo.clone();
+        };
+        chain.push(current);
+        if parent == origin || !is_inline(parent) {
+            break;
+        }
+        current = parent;
+    }
+    let mut parent_style = pseudo.clone();
+    for &node in chain.iter().rev() {
+        let layout_parent = flat_parent(doc, node).and_then(|parent| doc.computed_style(parent));
+        let Some(style) = doc.style_with_parent(node, &parent_style, layout_parent.as_ref()) else {
+            return pseudo.clone();
+        };
+        parent_style = style;
+    }
+    parent_style
+}
+
 fn resolve_text_run_style(
     ctx: &LinePaintContext<'_>,
     generated: Option<&GeneratedText>,
@@ -1799,7 +1841,14 @@ fn resolve_text_run_style(
     let Some(element) = resolve_element_node(doc, node) else {
         return Some(fallback(fallback_decorations(ctx.decoration)));
     };
-    let pseudo_style = generated.and_then(|text| text.style.as_deref());
+    let pseudo_style: Option<ServoArc<ComputedValues>> = match generated {
+        Some(text) if text.is_first_line => text
+            .style
+            .as_ref()
+            .map(|pseudo| first_line_run_style(doc, element, text.origin, pseudo)),
+        Some(text) => text.style.clone(),
+        None => None,
+    };
     let run_style = |cv: &ComputedValues| {
         (
             matches!(
@@ -1815,7 +1864,7 @@ fn resolve_text_run_style(
             glyph_run_style(ctx, cv),
         )
     };
-    let resolved = match pseudo_style {
+    let resolved = match pseudo_style.as_deref() {
         Some(cv) => Some(run_style(cv)),
         None => doc.with_computed_style(element, run_style),
     };
@@ -1831,7 +1880,7 @@ fn resolve_text_run_style(
     // line owner the origin's opacity is already an enclosing scope.
     let mut below_frag = generated.is_none() || node_id.is_some() || ctx.frag_node.is_some();
     let mut is_detached = generated.is_some_and(|text| text.is_marker && text.owns_fragment);
-    if let Some(cv) = pseudo_style {
+    if let Some(cv) = pseudo_style.as_deref() {
         if generated.is_some_and(|text| !text.owns_fragment) {
             inline_opacity = box_opacity(cv);
         }

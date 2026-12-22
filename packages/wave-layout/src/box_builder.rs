@@ -84,6 +84,7 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         prescan_budget: PRESCAN_BUDGET,
         first_letter: first_letter::FirstLetterState::new(doc),
         inline_split: inline_split::InlineSplitState::default(),
+        has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
     };
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
@@ -135,6 +136,7 @@ struct Builder<'a> {
     prescan_budget: usize,
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
+    has_first_line: bool,
 }
 
 struct ElementCounterState {
@@ -381,6 +383,20 @@ impl Builder<'_> {
             };
             kind
         };
+        if self.has_first_line
+            && self.doc.first_line_style(node).is_some()
+            && matches!(
+                display,
+                DisplayMode::Block
+                    | DisplayMode::ListItem
+                    | DisplayMode::FlowRoot
+                    | DisplayMode::InlineBlock
+                    | DisplayMode::TableCell
+                    | DisplayMode::TableCaption
+            )
+        {
+            self.tree.alloc_first_line_box(node, style);
+        }
         let scope = self.enter_letter_scope(Some(node), kind, style);
         self.build_element_box(node, el, style, kind, is_list_item);
         self.leave_letter_scope(scope);

@@ -5,11 +5,13 @@
 //! Inline formatting, intrinsic sizing, line breaking, and glyph placement.
 mod baseline;
 mod floats;
+pub mod first_line;
 
 #[rustfmt::skip]
 mod inner {
 use super::baseline::{BaselineShift, BoxExtents, LineExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
+use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
 use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -155,23 +157,23 @@ struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, source_o
 #[derive(Default)]
 pub struct InlineScratch {
     ascii_font_cache: AsciiFontCache,
-    collapsed_buf: String,
+    pub(super) collapsed_buf: String,
     text_pieces: Vec<TextPiece>,
     /// Start in `collapsed_buf` and box of each generated text, ascending. A side table
     /// because DOM text far outnumbers it and need not carry a box in every `Part`.
-    generated_texts: Vec<(u32, BoxId)>,
-    raw: Vec<Raw>,
+    pub(super) generated_texts: Vec<(u32, BoxId)>,
+    pub(super) raw: Vec<Raw>,
     visit_stack: Vec<Visit>,
     dom_stack: Vec<DomVisit>,
     dom_child_buf: Vec<NodeId>,
     child_buf: Vec<BoxId>,
     keep_buf: Vec<bool>,
     prune_stack: Vec<(usize, bool)>,
-    items: Vec<Item>,
-    floats: Vec<LineFloat>,
-    float_atoms: Vec<Atomic>,
+    pub(super) items: Vec<Item>,
+    pub(super) floats: Vec<LineFloat>,
+    pub(super) float_atoms: Vec<Atomic>,
     float_sizes: Vec<IntrinsicSizes>,
-    parts_pool: Vec<Part>,
+    pub(super) parts_pool: Vec<Part>,
     shaped: ShapedBuffer,
     bidi: Vec<BidiRun>,
     para_bidi: Vec<BidiRun>,
@@ -194,9 +196,13 @@ pub struct InlineScratch {
     active_spans: Vec<ActiveSpan>,
     relative_owners: FxHashMap<NodeId, RelativeOwner>,
     relative_line_owners: Vec<NodeId>,
-    dom_styles: Vec<BoxStyle>,
+    pub(super) dom_styles: Vec<BoxStyle>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
     central_baseline: bool,
+    pub(super) first_line: Option<FirstLineRun>,
+    pub(super) first_line_break_inserted: bool,
+    pub(super) first_line_styles: FxHashMap<NodeId, StyleId>,
+    pub(super) first_line_computed: FxHashMap<NodeId, style::servo_arc::Arc<style::properties::ComputedValues>>,
 }
 
 impl InlineScratch {
@@ -241,6 +247,10 @@ impl InlineScratch {
         self.ascii_font_cache.clear_slots();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
+        self.first_line = None;
+        self.first_line_break_inserted = false;
+        self.first_line_styles.clear();
+        self.first_line_computed.clear();
     }
     // A collapsed piece adds nothing to the buffer, so the next one starts at the same offset.
     // The later piece is then the one that has the text.
@@ -252,7 +262,7 @@ impl InlineScratch {
         let index = self.generated_texts.binary_search_by_key(&part.text_base, |&(start, _)| start).ok()?;
         Some(self.generated_texts[index].1)
     }
-    fn push_dom_style(&mut self, boxes: &BoxTree, style: BoxStyle) -> StyleId {
+    pub(super) fn push_dom_style(&mut self, boxes: &BoxTree, style: BoxStyle) -> StyleId {
         let index = boxes.style_count() + self.dom_styles.len();
         self.dom_styles.push(style);
         StyleId(u32::try_from(index).unwrap_or(u32::MAX))
@@ -260,7 +270,7 @@ impl InlineScratch {
 }
 
 #[inline]
-fn style_by_id<'a>(boxes: &'a BoxTree, dom_styles: &'a [BoxStyle], id: StyleId) -> &'a BoxStyle {
+pub(super) fn style_by_id<'a>(boxes: &'a BoxTree, dom_styles: &'a [BoxStyle], id: StyleId) -> &'a BoxStyle {
     let index = id.0 as usize;
     if index < boxes.style_count() {
         boxes.style_by_id(id)
@@ -270,7 +280,7 @@ fn style_by_id<'a>(boxes: &'a BoxTree, dom_styles: &'a [BoxStyle], id: StyleId) 
 }
 
 #[derive(Clone, Copy)]
-struct Edge {
+pub(super) struct Edge {
     node_id: Option<NodeId>,
     generated_by: Option<BoxId>,
     width: f32,
@@ -297,9 +307,9 @@ impl Edge {
     fn is_line_left(self) -> bool { self.start != self.rtl }
 }
 #[derive(Clone, Copy)]
-struct RawText { node_id: Option<NodeId>, start: u32, len: u32, style_id: StyleId, is_ascii: bool, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, base: BaselineShift }
+pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId> }
 #[derive(Clone, Copy)]
-enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), Float(BoxId, f32, f32), Break(StyleId) }
+pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), Float(BoxId, f32, f32), Break(StyleId), FirstLineBreak(StyleId) }
 #[derive(Clone, Copy)]
 enum Visit { Enter(BoxId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
@@ -307,8 +317,8 @@ enum DomVisit { Enter(NodeId, StyleId, f32, f32, BaselineShift), Exit(Edge, &'st
 #[derive(Clone, Copy)]
 struct Tab { space: f32, size: f32, length: bool }
 #[derive(Clone, Copy)]
-struct Part {
-    run: ShapedRun,
+pub(super) struct Part {
+    pub(super) run: ShapedRun,
     node_id: Option<NodeId>,
     level: u8,
     tab: Option<Tab>,
@@ -322,17 +332,18 @@ struct Part {
     offset_x: f32,
     offset_y: f32,
     soft_hyphen: bool,
-    text_base: u32,
+    pub(super) text_base: u32,
     span_owner: Option<NodeId>,
-    bidi_only: bool,
+    pub(super) bidi_only: bool,
     hidden: bool,
+    first_line: Option<BoxId>,
 }
 #[derive(Clone, Copy)]
-struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32) }
+pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, forced_break: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32) }
 #[derive(Clone, Copy)]
-struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift }
+pub(super) struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift }
 #[derive(Clone, Copy)]
-enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), PendingFloat(BoxId, f32, f32), Float(u32) }
+pub(super) enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), PendingFloat(BoxId, f32, f32), Float(u32) }
 
 impl Part {
     #[inline]
@@ -397,11 +408,12 @@ fn bidi_part(
         span_owner: None,
         bidi_only: true,
         hidden: false,
+        first_line: None,
     }
 }
 impl TextAtom {
     #[inline]
-    fn parts<'a>(&self, pool: &'a [Part]) -> &'a [Part] {
+    pub(super) fn parts<'a>(&self, pool: &'a [Part]) -> &'a [Part] {
         let s = self.part_start as usize;
         &pool[s..s + self.part_len as usize]
     }
@@ -451,6 +463,8 @@ impl Item {
     #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
     #[inline]
+    fn is_forced_break(&self) -> bool { matches!(self, Self::Text(TextAtom { forced_break: true, .. })) }
+    #[inline]
     fn is_bidi_marker(&self, pool: &[Part]) -> bool {
         matches!(self, Self::Text(text) if text.part_len > 0 && text.parts(pool).iter().all(|part| part.bidi_only))
     }
@@ -458,7 +472,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
 #[derive(Clone, Copy)]
-struct Plan { start: usize, end: usize, block: f32, height: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, truncated: bool }
+struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, truncated: bool }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]
@@ -503,6 +517,7 @@ struct ShapeInput<'a> {
     base: BaselineShift,
     joins: Option<&'a Joins<'a>>,
     continues_word: bool,
+    first_line: Option<BoxId>,
 }
 struct PlanInput<'a> {
     items: &'a [Item],
@@ -515,6 +530,7 @@ struct PlanInput<'a> {
     exclusion_container_inline: f32,
     indent: f32,
     strut_height: f32,
+    first_line_style: Option<&'a BoxStyle>,
     wrap: bool,
     quirks: bool,
 }
@@ -753,7 +769,98 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     s.central_baseline = style.uses_central_baseline();
     // An anonymous block is no containing block: percentages look through it.
     let relative_block = if root.kind == BoxKind::AnonymousBlock { space.pct_block } else { definite_block };
-    collect(ctx, box_id, &child_space, relative_block, &mut s);
+    if let Some(source) = ctx.first_line_sources.get(&box_id).cloned() {
+        let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
+        let base_line = FirstLineRun::new(
+            source.origin,
+            source.target,
+            source.style.clone(),
+            pseudo_style,
+            source.pseudo_box,
+            root.style_id,
+        );
+        s.first_line = Some(base_line.measuring(inline));
+        collect(ctx, box_id, &child_space, relative_block, &mut s);
+        shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
+        for idx in 0..s.items.len() {
+            match s.items[idx] {
+                Item::Pending(id, owner, base, bidi_offset, (offset_x, offset_y)) => {
+                    let mut atom = Atomic {
+                        span_owner: owner,
+                        base,
+                        bidi_offset,
+                        level: bidi_level_at(&s.para_bidi, bidi_offset),
+                        ..atomic_dimensions(ctx, id, &child_space, mode)
+                    };
+                    atom.offset_x += offset_x;
+                    atom.offset_y += offset_y;
+                    s.items[idx] = Item::Atomic(atom);
+                }
+                Item::PendingFloat(id, offset_x, offset_y) => {
+                    let mut atom = atomic_dimensions(ctx, id, &child_space, mode);
+                    atom.offset_x += offset_x;
+                    atom.offset_y += offset_y;
+                    let float_style = ctx.boxes.style(id).unwrap_or(style);
+                    let size = LogicalSize { inline: atom.inline, block: atom.block };
+                    let margin = LogicalEdges {
+                        inline_start: atom.margin_start,
+                        inline_end: atom.margin_end,
+                        block_start: atom.margin_before,
+                        block_end: atom.margin_after,
+                    };
+                    s.items[idx] = Item::Float(
+                        u32::try_from(s.floats.len()).unwrap_or(u32::MAX),
+                    );
+                    s.floats.push(LineFloat::new(size, margin, float_style, direction));
+                    s.float_atoms.push(atom);
+                }
+                _ => {}
+            }
+        }
+        let indent = style.text_indent.resolve_or_zero(Some(inline));
+        let strut_height = strut_line_height(style, &ctx.text.fonts);
+        let mut measuring_exclusions = ExclusionSpace::new();
+        make_plans(
+            PlanInput {
+                items: &s.items,
+                parts_pool: &s.parts_pool,
+                fonts: &ctx.text.fonts,
+                style,
+                inline,
+                block_origin: 0.0,
+                exclusion_inline_origin: 0.0,
+                exclusion_container_inline: inline,
+                indent,
+                strut_height,
+                first_line_style: None,
+                wrap: style.white_space.allows_wrap(),
+                quirks: strut_quirks,
+            },
+            &mut s.floats,
+            &mut measuring_exclusions,
+            &mut s.plans,
+        );
+        let cutoff = s
+            .plans
+            .iter()
+            .find(|plan| plan.visible)
+            .map_or(0, |plan| first_line_cutoff(&s, plan.start, plan.end));
+        let cutoff = if cutoff > 0 && cutoff < s.collapsed_buf.len() as u32 {
+            cutoff
+        } else {
+            u32::MAX
+        };
+        s.clear_for_pass();
+        let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
+        s.first_line = Some(FirstLineRun {
+            pseudo_style,
+            cutoff,
+            ..base_line
+        });
+        collect(ctx, box_id, &child_space, relative_block, &mut s);
+    } else {
+        collect(ctx, box_id, &child_space, relative_block, &mut s);
+    }
     shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
         let (id, owner, base, bidi_offset, (offset_x, offset_y), is_float) = match s.items[idx] {
@@ -850,6 +957,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         .any(|item| matches!(item, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)));
     let indent = style.text_indent.resolve_or_zero(Some(inline));
     let strut_height = strut_line_height(style, &ctx.text.fonts);
+    let first_line_style = s.first_line.as_ref().map(|line| {
+        style_by_id(ctx.boxes, &s.dom_styles, line.pseudo_style).clone()
+    });
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
     let exclusion_container_inline = if establishes_bfc { inline } else if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { inline };
@@ -865,6 +975,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             exclusion_container_inline,
             indent,
             strut_height,
+            first_line_style: first_line_style.as_ref(),
             wrap: style.white_space.allows_wrap(),
             quirks: strut_quirks,
         },
@@ -1120,10 +1231,17 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
                 prune(ctx.boxes, s);
                 return;
             }
-            let node_style = ctx.boxes.style_by_id(root_node.style_id);
+            let original = root_node.style_id;
+            let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+            first_line_break_before(s, offset);
+            let style_id = first_line_style_at(ctx, s, root_node.node_id, original, offset);
+            let white_space = style_by_id(ctx.boxes, &s.dom_styles, style_id).white_space;
+            let first_line = first_line_marker(s, offset);
+            let start = s.collapsed_buf.len();
             let (mut seen, mut prior_space) = (false, false);
-            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), root_node.style_id, node_style.white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default());
-            note_text_piece(ctx, s, root_node, ctx.box_text(root), 0);
+            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line);
+            split_first_line_text(s, original, start);
+            note_text_piece(ctx, s, root_node, ctx.box_text(root), start);
             prune(ctx.boxes, s);
             return;
         }
@@ -1143,6 +1261,10 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
             Visit::Enter(id, x, y, base) => (id, x, y, base),
         };
         let Some(node) = ctx.boxes.get(id) else { continue };
+        let is_break = node.kind == BoxKind::Inline && is_br_node(ctx, node.node_id);
+        if !is_break {
+            first_line_break_before(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
+        }
         let node_style = ctx.boxes.style_by_id(node.style_id);
         if oof(node_style) {
             if node.is_outside_marker() { continue; }
@@ -1161,17 +1283,29 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
                     continue;
                 }
                 let owner = inline_cb_owner(ctx, node.node_id, root_node_id, false, s);
+                let original = node.style_id;
+                let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+                let style_id = first_line_style_at(ctx, s, node.node_id, original, offset);
+                let white_space = style_by_id(ctx.boxes, &s.dom_styles, style_id).white_space;
+                let first_line = first_line_marker(s, offset);
                 let start = s.collapsed_buf.len();
-                push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), node.style_id, node_style.white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base);
+                push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), style_id, white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base, first_line);
+                split_first_line_text(s, original, start);
                 note_text_piece(ctx, s, node, ctx.box_text(id), start);
             }
             BoxKind::Inline => {
                 if is_br_node(ctx, node.node_id) {
+                    first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
                     push_break(s, node.style_id);
                     seen = false;
                     prior_space = false;
                     continue;
                 }
+                let original_style = node.style_id;
+                let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+                let style_id = first_line_style_at(ctx, s, node.node_id, original_style, offset);
+                let effective_style = (style_id != original_style).then(|| style_by_id(ctx.boxes, &s.dom_styles, style_id).clone());
+                let node_style = effective_style.as_ref().unwrap_or(node_style);
                 let (rx, ry) = relative_inline_offset(node_style, basis, relative_block);
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                 let metrics = style_font_metrics(&ctx.text.fonts, node_style);
@@ -1332,6 +1466,7 @@ fn push_collapsed_text(
     offset_y: f32,
     span_owner: Option<NodeId>,
     base: BaselineShift,
+    first_line: Option<BoxId>,
 ) {
     let start = s.collapsed_buf.len();
     let (bidi_only, is_ascii) = collapse_whitespace_into_ascii_flag(
@@ -1360,6 +1495,7 @@ fn push_collapsed_text(
             offset_y,
             span_owner,
             base,
+            first_line,
         }));
     } else if len > 0 {
         s.raw.push(Raw::Bidi {
@@ -1393,22 +1529,42 @@ fn collect_direct_dom(
             DomVisit::Enter(nid, parent, x, y, base) => (nid, parent, x, y, base),
         };
         let Some(links) = doc.links(nid) else { continue };
+        let is_break = links.kind == NodeKind::Element
+            && doc
+                .element(nid)
+                .is_some_and(|el| &*el.local_name == "br");
+        if !is_break {
+            first_line_break_before(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
+        }
         match links.kind {
             NodeKind::Text => {
                 if let Some(raw_text) = doc.text(nid) {
-                    let text_style = dom_inline_text_style(ctx.boxes, s, parent_style);
+                    let original_style = dom_inline_text_style(ctx.boxes, s, parent_style);
+                    let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+                    let text_style = first_line_style_at(ctx, s, Some(nid), original_style, offset);
                     let white_space = style_by_id(ctx.boxes, &s.dom_styles, text_style).white_space;
-                    push_collapsed_text(s, raw_text, Some(nid), None, text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, base);
+                    let first_line = first_line_marker(s, offset);
+                    let start = s.collapsed_buf.len();
+                    push_collapsed_text(s, raw_text, Some(nid), None, text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, base, first_line);
+                    split_first_line_text(s, original_style, start);
                 }
             }
             NodeKind::Element => {
                 let sid = resolve_dom_style(doc, ctx.boxes, s, nid).unwrap_or(parent_style);
                 if doc.element(nid).is_some_and(|el| &*el.local_name == "br") {
+                    first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
                     push_break(s, sid);
                     seen = false;
                     prior_space = false;
                     continue;
                 }
+                let display = style_by_id(ctx.boxes, &s.dom_styles, sid).display;
+                let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+                let sid = if display == DisplayMode::Inline {
+                    first_line_style_at(ctx, s, Some(nid), sid, offset)
+                } else {
+                    sid
+                };
                 let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
                 let (display, direction, rx, ry, base, start, end, skip_edges) = {
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
@@ -1503,7 +1659,7 @@ fn prune(boxes: &BoxTree, s: &mut InlineScratch) {
                 }
             }
             Raw::Atomic(..) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
-            Raw::Break(_) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
+            Raw::Break(_) | Raw::FirstLineBreak(_) => if let Some(parent) = s.prune_stack.last_mut() { parent.1 = true; },
             _ => {}
         }
     }
@@ -1663,6 +1819,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     visible: false,
                     break_after: false,
                     mandatory: false,
+                    forced_break: false,
                     conditional_hyphen: false,
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
@@ -1678,7 +1835,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             Raw::Float(id, offset_x, offset_y) => s.items.push(Item::PendingFloat(id, offset_x, offset_y)),
             Raw::Oof(id, fixed, owner) => s.items.push(Item::Oof(id, fixed, owner)),
             Raw::OofBlock(id, fixed, owner) => s.items.push(Item::OofBlock(id, fixed, owner)),
-            Raw::Break(style_id) => {
+            Raw::Break(style_id) | Raw::FirstLineBreak(style_id) => {
+                let forced_break = matches!(s.raw[ri], Raw::FirstLineBreak(_));
                 let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
                 let (ba, bd, clear) = {
                     let st = style_by_id(boxes, &s.dom_styles, style_id);
@@ -1692,6 +1850,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     visible: false,
                     break_after: false,
                     mandatory: true,
+                    forced_break,
                     conditional_hyphen: false,
                     clear,
                     break_metrics: (ba, bd),
@@ -1935,6 +2094,7 @@ fn shape_text(
                     base: text.base,
                     joins: joins.as_ref(),
                     continues_word,
+                    first_line: text.first_line,
                 }
             };
         }
@@ -2002,6 +2162,7 @@ fn shape_text(
                     visible,
                     break_after: style.white_space.allows_wrap() && !br.mandatory && (!is_sentinel || char_end < visible_end || boundary_break),
                     mandatory: false,
+                    forced_break: false,
                     conditional_hyphen: false,
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
@@ -2027,6 +2188,7 @@ fn shape_text(
                 visible,
                 break_after: text_break_after,
                 mandatory: br.mandatory,
+                forced_break: false,
                 conditional_hyphen: false,
                 clear: ClearSide::None,
                 break_metrics,
@@ -2073,6 +2235,7 @@ fn shape_text(
                     span_owner: text.span_owner,
                     bidi_only: false,
                     hidden: style.visibility_hidden,
+                    first_line: text.first_line,
                 });
             }
             let hyphen_len = u16::try_from(parts_pool.len() - hyphen_part_start as usize).unwrap_or(u16::MAX);
@@ -2083,6 +2246,7 @@ fn shape_text(
                 visible: false,
                 break_after: style.white_space.allows_wrap() && !br.mandatory,
                 mandatory: false,
+                forced_break: false,
                 conditional_hyphen: true,
                 clear: ClearSide::None,
                 break_metrics: (0.0, 0.0),
@@ -2433,6 +2597,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             span_owner: input.span_owner,
             bidi_only: false,
             hidden: style.visibility_hidden,
+            first_line: input.first_line,
         });
         return;
     }
@@ -2484,6 +2649,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         span_owner: input.span_owner,
         bidi_only: false,
         hidden: style.visibility_hidden,
+        first_line: input.first_line,
     });
 }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
@@ -2649,10 +2815,10 @@ fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
 }
 
 fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, wrap, quirks } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks } = input;
     plans.clear();
     let container_bfc = exclusion_container_inline.max(inline);
-    let line_strut = if quirks && style.display != DisplayMode::ListItem { 0.0 } else { strut_height };
+    let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
     let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, container_bfc, direction: style.direction };
     // Floats that did not fit on their line, as a range of `items` that also covers other items.
     let mut waiting: Option<(usize, usize)> = None;
@@ -2675,6 +2841,14 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
         // The first start edge after a break moves to the next line with the content it opens.
         let mut open_edge: Option<(usize, f32, f32)> = None;
+        let strut_style = if count == 0 { first_line_style.unwrap_or(style) } else { style };
+        let line_strut = if quirks && style.display != DisplayMode::ListItem {
+            0.0
+        } else if count == 0 {
+            first_line_strut.unwrap_or(strut_height)
+        } else {
+            strut_height
+        };
         let mut plan_height = line_strut.max(0.0);
         let first_indent = if count == 0 { indent } else { 0.0 };
         let mut retry_advance = None;
@@ -2703,7 +2877,8 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
                 }
             }
             let trailing_break = item.trailing();
-            let over = used + width - trailing_break > band_width - first_indent + FIT_SLACK;
+            let over = !item.is_forced_break()
+                && used + width - trailing_break > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
                 if prev_break_after {
                     (index, used, plan_height) = open_edge.unwrap_or((index, used, plan_height));
@@ -2755,9 +2930,11 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             used += items[index - 1].hyphen_width(first_indent + used, parts_pool);
         }
         let visible = shown || forced;
-        let mut plan = Plan { start, end: index, block, height: plan_height, band, indent: first_indent, used, trailing: tail, visible, wrapped, truncated: false };
-        let (ascent, descent) = line_metrics(fonts, items, parts_pool, plan, style, plan_height, quirks);
+        let mut plan = Plan { start, end: index, block, height: plan_height, ascent: 0.0, descent: 0.0, band, indent: first_indent, used, trailing: tail, visible, wrapped, truncated: false };
+        let (ascent, descent) = line_metrics(fonts, items, parts_pool, plan, style, strut_style, plan_height, quirks);
         plan.height = (ascent + descent).max(plan_height);
+        plan.ascent = ascent;
+        plan.descent = descent;
         plans.push(plan);
         if visible { count += 1; block += plan.height.max(FIT_SLACK); }
         if forced && index > 0 {
@@ -2836,7 +3013,7 @@ fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch,
     let Some(marker) = ctx.line_marker(item) else { return 0.0 };
     let Some(first) = s.plans.iter().find(|plan| plan.visible).copied() else { return ctx.marker_strut(marker).size };
     if ctx.shares_strut(marker, item) { return 0.0; }
-    let (ascent, descent) = metrics(ctx, &s.items, &s.parts_pool, first, style, first.height, quirks);
+    let (ascent, descent) = (first.ascent, first.descent);
     let ascent = if style.writing_mode.is_vertical() { (ascent + descent).max(first.height) * 0.5 } else { ascent };
     let push = (ctx.marker_strut(marker).ascent - ascent).max(0.0);
     for plan in &mut s.plans { plan.block += push; }
@@ -2853,7 +3030,7 @@ fn plan_baseline(
     quirks: bool,
     plan: Plan,
 ) -> f32 {
-    let (over, under) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
+    let (over, under) = (plan.ascent, plan.descent);
     let block_baseline = block_baseline(style.writing_mode, over, under);
     edges.logical.block_start + plan.block + block_baseline
 }
@@ -2867,7 +3044,7 @@ fn render_line(
     let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines, offset } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
     let block = edges.logical.block_start + plan.block + offset.1;
-    let (ascent, descent) = metrics(ctx, &s.items, &s.parts_pool, plan, style, height, quirks);
+    let (ascent, descent) = (plan.ascent, plan.descent);
     let line_height = (ascent + descent).max(height);
     extend_scroll_for_plan(scroll, plan, style, edges, container, line_height);
     let has_atomic_or_oof = s.items[plan.start..plan.end]
@@ -3541,7 +3718,7 @@ fn emit_text_visual(
     let rect = physical_inline_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
-    let generated_by = s.generated_text_box(&part);
+    let generated_by = s.generated_text_box(&part).or(part.first_line);
     if let Some(piece) = s.text_piece(part.node_id, part.text_base) {
         ctx.fragments.shift_glyph_clusters(glyph_start, glyph_len, piece.source_offset);
         part.run.source_start = part.run.source_start.saturating_add(piece.source_offset);
@@ -3844,10 +4021,10 @@ fn parent_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> P
     ParentMetrics { ascent, descent, x_height: m.x_height, font_size: style.font_size }
 }
 
-fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
+fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, strut_style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
     if quirks && plan.start == plan.end { return (0.0, 0.0); }
-    let central = style.uses_central_baseline();
-    let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, style) };
+    let central = strut_style.uses_central_baseline();
+    let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
     let (base_ascent, base_descent) = if central {
         central_split(base_ascent, base_descent)
     } else {
@@ -3896,9 +4073,6 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     let (ascent, descent) = extents.finish();
     let extra = (height - (ascent + descent)).max(0.0) * 0.5;
     (ascent + extra, descent + extra)
-}
-fn metrics(ctx: &LayoutCtx<'_>, items: &[Item], pool: &[Part], plan: Plan, style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
-    line_metrics(&ctx.text.fonts, items, pool, plan, style, height, quirks)
 }
 fn align(style: &BoxStyle, plan: Plan) -> f32 {
     let free = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0);

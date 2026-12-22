@@ -53,6 +53,8 @@ pub struct LayoutCtx<'a> {
     pub cache_hits: u32,
     pub cache_misses: u32,
     pub oof_candidates: Vec<OofCandidate>,
+    pub first_line_sources:
+        rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
     probes: rustc_hash::FxHashMap<(BoxId, u64), probe::Probed>,
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
@@ -83,6 +85,7 @@ impl<'a> LayoutCtx<'a> {
             cache_hits: 0,
             cache_misses: 0,
             oof_candidates: Vec::new(),
+            first_line_sources: rustc_hash::FxHashMap::default(),
             probes: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
@@ -165,7 +168,13 @@ impl<'a> LayoutCtx<'a> {
         let exclusions_before = exclusions.len();
         let exclusions_empty = exclusions_before == 0;
         let style_hash = self.boxes.style_hash(style_id);
-        let cache_hash = combine_cache_hash(space.layout_cache_hash(), style_hash);
+        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
+            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
+        });
+        let cache_hash = combine_cache_hash(
+            combine_cache_hash(space.layout_cache_hash(), style_hash),
+            first_line_hash,
+        );
         let style_changed =
             self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;

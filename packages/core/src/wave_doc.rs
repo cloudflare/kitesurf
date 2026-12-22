@@ -17,6 +17,7 @@ use style::font_face::{
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclarationId};
+use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
@@ -3661,14 +3662,21 @@ fn same_style_struct<T: PartialEq>(old: &T, new: &T) -> bool {
     std::ptr::eq(old, new) || old == new
 }
 
-type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len()];
+type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len() + 1];
 
 fn box_pseudo_styles(dom: &Document, id: NodeId) -> PseudoStyles {
     let Some(el) = dom.element(id) else {
         return PseudoStyles::default();
     };
     let data = el.stylo_data.borrow();
-    let styles = BOX_PSEUDOS.map(|pseudo| data.styles.pseudos.get(&pseudo).cloned());
+    let mut styles = PseudoStyles::default();
+    for (slot, pseudo) in BOX_PSEUDOS
+        .iter()
+        .chain([&PseudoElement::FirstLine])
+        .enumerate()
+    {
+        styles[slot] = data.styles.pseudos.get(pseudo).cloned();
+    }
     drop(data);
     styles
 }
