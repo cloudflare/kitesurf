@@ -69,6 +69,20 @@ fn orphans_widows_and_color_interpolation_filters_inherit() {
 }
 
 #[test]
+fn column_height_and_column_wrap_compute() {
+    assert_eq!(value("", "column-height"), "auto");
+    assert_eq!(value("", "column-wrap"), "auto");
+    assert_eq!(
+        value("column-height: 45px; column-wrap: wrap", "column-height"),
+        "45px"
+    );
+    assert_eq!(
+        value("column-height: 45px; column-wrap: wrap", "column-wrap"),
+        "wrap"
+    );
+}
+
+#[test]
 fn text_indent_parses_hanging_and_each_line() {
     assert_eq!(
         value("text-indent: 10px hanging each-line", "text-indent"),

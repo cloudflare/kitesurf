@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 10:57:40 +0000
+Subject: [PATCH] Add column-height and column-wrap
+
+---
+ properties/data.py         |  1 +
+ properties/longhands.toml  | 15 +++++++++++++++
+ values/computed/column.rs  |  2 +-
+ values/computed/mod.rs     |  2 +-
+ values/specified/column.rs | 28 ++++++++++++++++++++++++++++
+ values/specified/mod.rs    |  2 +-
+ 6 files changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/properties/data.py b/properties/data.py
+index 94d4fdc..cd58cea 100644
+--- a/properties/data.py
++++ b/properties/data.py
+@@ -612,6 +612,7 @@ class Longhand(Property):
+                 "MathShift",
+                 "ColumnSpan",
+                 "ColumnFill",
++                "ColumnWrap",
+                 "Orient",
+                 "BackfaceVisibility",
+                 "Isolation",
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 26797d2..8afb84e 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -663,6 +663,21 @@ spec = "https://drafts.csswg.org/css-multicol/#propdef-column-count"
+ servo_restyle_damage = "rebuild_box"
+ affects = "layout"
+
++[column-height]
++type = "length::NonNegativeLengthOrAuto"
++initial = "computed::length::NonNegativeLengthOrAuto::auto()"
++struct = "column"
++spec = "https://drafts.csswg.org/css-multicol/#propdef-column-height"
++affects = "layout"
++
++[column-wrap]
++type = "ColumnWrap"
++initial = "computed::ColumnWrap::Auto"
++struct = "column"
++animation_type = "discrete"
++spec = "https://drafts.csswg.org/css-multicol/#propdef-column-wrap"
++affects = "layout"
++
+ [column-gap]
+ type = "length::NonNegativeLengthPercentageOrNormal"
+ initial = "computed::length::NonNegativeLengthPercentageOrNormal::normal()"
+diff --git a/values/computed/column.rs b/values/computed/column.rs
+index d233c93..028f356 100644
+--- a/values/computed/column.rs
++++ b/values/computed/column.rs
+@@ -6,7 +6,7 @@
+
+ use crate::values::computed::PositiveInteger;
+ use crate::values::generics::column::GenericColumnCount;
+-pub use crate::values::specified::column::{ColumnFill, ColumnSpan};
++pub use crate::values::specified::column::{ColumnFill, ColumnSpan, ColumnWrap};
+
+ /// A computed type for `column-count` values.
+ pub type ColumnCount = GenericColumnCount<PositiveInteger>;
+diff --git a/values/computed/mod.rs b/values/computed/mod.rs
+index 4d3f1ac..e8ab539 100644
+--- a/values/computed/mod.rs
++++ b/values/computed/mod.rs
+@@ -76,7 +76,7 @@ pub use self::box_::{
+ pub use self::color::{
+     Color, ColorOrAuto, ColorPropertyValue, ColorScheme, ForcedColorAdjust, PrintColorAdjust,
+ };
+-pub use self::column::{ColumnCount, ColumnFill, ColumnSpan};
++pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
+ pub use self::corner_shape::{CornerShape, CornerShapeRect};
+ pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
+ pub use self::easing::TimingFunction;
+diff --git a/values/specified/column.rs b/values/specified/column.rs
+index 03c7828..d56de67 100644
+--- a/values/specified/column.rs
++++ b/values/specified/column.rs
+@@ -39,6 +39,34 @@ pub enum ColumnFill {
+     BalanceAll,
+ }
+
++/// https://drafts.csswg.org/css-multicol/#propdef-column-wrap
++#[allow(missing_docs)]
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Deserialize,
++    Eq,
++    FromPrimitive,
++    Hash,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum ColumnWrap {
++    Auto,
++    Nowrap,
++    Wrap,
++}
++
+ /// https://drafts.csswg.org/css-multicol/#propdef-column-span
+ #[allow(missing_docs)]
+ #[derive(
+diff --git a/values/specified/mod.rs b/values/specified/mod.rs
+index bd3edff..bf6ea9e 100644
+--- a/values/specified/mod.rs
++++ b/values/specified/mod.rs
+@@ -57,7 +57,7 @@ pub use self::calc::{CalcLengthPercentage, CalcNumeric};
+ pub use self::color::{
+     Color, ColorOrAuto, ColorPropertyValue, ColorScheme, ForcedColorAdjust, PrintColorAdjust,
+ };
+-pub use self::column::{ColumnCount, ColumnFill, ColumnSpan};
++pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
+ pub use self::corner_shape::{CornerShape, CornerShapeRect, SuperellipseArg};
+ pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
+ pub use self::easing::TimingFunction;

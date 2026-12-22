@@ -49,10 +49,10 @@ index 58cc911..1f9c974 100644
      #[inline]
      fn to_animated_zero(&self) -> Result<Self, ()> {
 diff --git a/properties/longhands.toml b/properties/longhands.toml
-index 1a8b5a5..1401a97 100644
+index 1dc81d3..26797d2 100644
 --- a/properties/longhands.toml
 +++ b/properties/longhands.toml
-@@ -701,6 +701,5 @@ affects = "layout"
+@@ -779,6 +779,5 @@ affects = "layout"
  type = "ContentVisibility"
  initial = "computed::ContentVisibility::Visible"
  struct = "box"

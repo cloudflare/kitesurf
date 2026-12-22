@@ -39,6 +39,7 @@ use style::values::computed::{
     TransformOperation, Translate, Visibility, WhiteSpaceCollapse, WillChange,
     WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
+use style::values::computed::ColumnWrap as StyloColumnWrap;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::length::LengthPercentageOrAuto as StyloLengthPercentageOrAuto;
@@ -99,6 +100,7 @@ simple_enums! {
     #[doc = "Table caption side."] CaptionSide default Top { Top, Bottom };
     #[doc = "Fragmentation break behavior."] BreakValue default Auto { Auto, Avoid, Always, Page, Column };
     #[doc = "Multi-column fill mode."] ColumnFill default Balance { Balance, Auto };
+    #[doc = "Multi-column wrapping mode."] ColumnWrap default Auto { Auto, Nowrap, Wrap };
     #[doc = "Whether an element spans all columns."] ColumnSpan default None { None, All };
     #[doc = "List marker style."] ListStyleType default Disc { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other };
     #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
@@ -646,7 +648,9 @@ pub struct RareBoxStyle {
     pub grid: Option<Box<GridRareStyle>>,
     pub column_count: u16,
     pub column_width: Option<f32>,
+    pub column_height: Option<f32>,
     pub column_fill: ColumnFill,
+    pub column_wrap: ColumnWrap,
     pub column_span: ColumnSpan,
     pub text_overflow_ellipsis: bool,
     pub contain_intrinsic_width: Option<f32>,
@@ -1155,12 +1159,26 @@ impl BoxStyle {
         self.rare.as_ref().and_then(|rare| rare.column_width)
     }
 
+    /// Requested `column-height` in px, or `None` for `auto`.
+    #[inline]
+    pub fn column_height(&self) -> Option<f32> {
+        self.rare.as_ref().and_then(|rare| rare.column_height)
+    }
+
     /// Requested `column-fill` mode.
     #[inline]
     pub fn column_fill(&self) -> ColumnFill {
         self.rare
             .as_ref()
             .map_or(ColumnFill::Balance, |rare| rare.column_fill)
+    }
+
+    /// Requested `column-wrap` mode.
+    #[inline]
+    pub fn column_wrap(&self) -> ColumnWrap {
+        self.rare
+            .as_ref()
+            .map_or(ColumnWrap::Auto, |rare| rare.column_wrap)
     }
 
     /// Whether the element spans all columns.
@@ -1863,7 +1881,9 @@ impl StyleHasher {
         }
         self.u32(u32::from(rare.column_count));
         self.opt_f32(rare.column_width);
+        self.opt_f32(rare.column_height);
         self.u8(rare.column_fill as u8);
+        self.u8(rare.column_wrap as u8);
         self.u8(rare.column_span as u8);
         self.bool(rare.text_overflow_ellipsis);
         self.opt_f32(rare.contain_intrinsic_width);
@@ -2017,9 +2037,18 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)),
         StyloLengthPercentageOrAuto::Auto => None,
     };
+    let column_height = match column.column_height {
+        StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)),
+        StyloLengthPercentageOrAuto::Auto => None,
+    };
     let column_fill = match column.column_fill {
         StyloColumnFill::Auto => ColumnFill::Auto,
         StyloColumnFill::Balance | StyloColumnFill::BalanceAll => ColumnFill::Balance,
+    };
+    let column_wrap = match column.column_wrap {
+        StyloColumnWrap::Auto => ColumnWrap::Auto,
+        StyloColumnWrap::Nowrap => ColumnWrap::Nowrap,
+        StyloColumnWrap::Wrap => ColumnWrap::Wrap,
     };
     let column_span = match column.column_span {
         StyloColumnSpan::All => ColumnSpan::All,
@@ -2367,7 +2396,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || grid_rare.is_some()
         || column_count > 0
         || column_width.is_some()
+        || column_height.is_some()
         || column_fill != ColumnFill::Balance
+        || column_wrap != ColumnWrap::Auto
         || column_span != ColumnSpan::None
         || text_overflow_ellipsis
         || contain_intrinsic_width.is_some()
@@ -2385,7 +2416,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             grid: grid_rare,
             column_count,
             column_width,
+            column_height,
             column_fill,
+            column_wrap,
             column_span,
             text_overflow_ellipsis,
             contain_intrinsic_width,
@@ -4516,6 +4549,20 @@ mod tests {
                 ContentPiece::String("b".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_column_height_and_wrap() {
+        let style = style_for("column-height: 45px; column-wrap: wrap;");
+        assert_eq!(style.column_height(), Some(45.0));
+        assert_eq!(style.column_wrap(), ColumnWrap::Wrap);
+
+        let invalid = style_for("column-height: -1px;");
+        assert_eq!(invalid.column_height(), None);
+
+        let defaults = style_for("");
+        assert_eq!(defaults.column_height(), None);
+        assert_eq!(defaults.column_wrap(), ColumnWrap::Auto);
     }
 
     #[test]
