@@ -143,6 +143,7 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  isEqualNode,
   nodeHandle,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
@@ -2413,19 +2414,7 @@ class DetachedDocument implements Idl.Document {
     return this.lookupNamespaceURI(null) === ns;
   }
   isEqualNode(other: Idl.Node | null) {
-    if (!other || other.nodeType !== DOCUMENT_NODE) return false;
-    // Documents compare by children only, not by URL or other metadata.
-    const a = this.childNodes;
-    const b = other.childNodes;
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      const ai = a[i],
-        bi = b[i];
-      if (!ai || !bi) return ai === bi;
-      if (typeof ai.isEqualNode !== "function") return false;
-      if (!ai.isEqualNode(bi)) return false;
-    }
-    return true;
+    return isEqualNode(this, other);
   }
   cloneNode(deep?: boolean): DetachedDocument {
     const c = new DetachedDocument();

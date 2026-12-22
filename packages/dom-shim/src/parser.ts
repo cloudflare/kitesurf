@@ -47,6 +47,7 @@ import {
   adoptIntoDom,
   assertCanHaveChildren,
   copyNodeAcross,
+  isEqualNode,
   nodeHandle,
   parsedAttrs,
   type AdoptableNode,
@@ -346,7 +347,7 @@ class ParsedElement {
       })();
       this.namespaceURI = xmlnsAttr;
     } else {
-      this.namespaceURI = HTML_NS;
+      this.namespaceURI = info?.namespaceURI || HTML_NS;
     }
   }
   get textContent(): string {
@@ -403,6 +404,17 @@ class ParsedElement {
     if (!updated) {
       throw new Error("CharacterData.nodeValue: stale parsed node");
     }
+  }
+  // Character data has it, and an element reads undefined.
+  // The one wrapper class stands for every kind of parsed node.
+  get data(): string | undefined {
+    return this.nodeValue ?? undefined;
+  }
+  set data(value: string | undefined) {
+    this.nodeValue = value ?? null;
+  }
+  isEqualNode(other: Idl.Node | null): boolean {
+    return isEqualNode(this, other);
   }
   getAttribute(name: string): string | null {
     if (this.nodeType !== ELEMENT_NODE) return null;
@@ -744,6 +756,9 @@ class ParsedFragment {
   }
   lookupNamespaceURI(prefix: string | null): string | null {
     return lookupParsedNamespaceURI(this, prefix);
+  }
+  isEqualNode(other: Idl.Node | null): boolean {
+    return isEqualNode(this, other);
   }
   get childNodes(): Array<ParsedElement | null> {
     let kids;
@@ -1156,6 +1171,9 @@ class ParsedDocument {
   }
   normalize(): void {
     normalizeParsedSubtree(this);
+  }
+  isEqualNode(other: Idl.Node | null): boolean {
+    return isEqualNode(this, other);
   }
   get childNodes(): Array<ParsedElement | null> {
     const source = requireParsedSource(this);

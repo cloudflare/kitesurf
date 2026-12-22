@@ -26,8 +26,8 @@ interface FakeNode {
 export const BODY_ID = 2;
 export const FIRST_ID = 3;
 
-// A wasm DOM of well-formed tags and text. Like the core, each document counts its ids from zero
-// and never reuses one, so nodes of two documents have equal ids.
+// A wasm DOM of well-formed tags and text, which drops a leading doctype. Like the core, each
+// document counts its ids from zero, so nodes of two documents have equal ids.
 export class FakeDom {
   static live = 0;
   nodes: FakeNode[] = [];
@@ -38,7 +38,7 @@ export class FakeDom {
     this.add(DOCUMENT_NODE, "#document");
     this.appendChildNode(0, this.createElement("html"));
     this.appendChildNode(1, this.createElement("body"));
-    this.parse(html, BODY_ID);
+    this.parse(html.replace(/^<!doctype[^>]*>/, ""), BODY_ID);
   }
   private parse(html: string, root: number): void {
     let parent = root;
@@ -88,6 +88,10 @@ export class FakeDom {
   }
   setAttribute(id: number, name: string, value: string): boolean {
     return this.nodes[id].attributes.push(name, value) > 0;
+  }
+  setNodeText(id: number, text: string): boolean {
+    this.nodes[id].nodeValue = text;
+    return true;
   }
   removeAttribute(_id: number, _name: string): boolean {
     return false;
