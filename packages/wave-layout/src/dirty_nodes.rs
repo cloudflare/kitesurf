@@ -10,6 +10,8 @@ use style::selector_parser::PseudoElement;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 
+use crate::box_tree::BoxTree;
+
 pub(crate) struct DirtyNodes<'a> {
     doc: &'a Document,
     nodes: Vec<NodeId>,
@@ -32,11 +34,27 @@ impl<'a> DirtyNodes<'a> {
     }
 
     /// The state of a control changes its natural size, which its box holds. No style change
-    /// tells about that.
-    pub(crate) fn have_form_control(&self) -> bool {
-        let elements = self.nodes.iter().filter_map(|&node| self.doc.element(node));
-        let mut names = elements.map(|element| &*element.local_name);
-        names.any(|name| matches!(name, "input" | "textarea" | "select"))
+    /// tells about that. A new control is not here yet: its box is built from its present state.
+    pub(crate) fn have_form_control(&self, boxes: &BoxTree) -> bool {
+        let mut controls: FxHashSet<NodeId> = self
+            .nodes
+            .iter()
+            .copied()
+            .filter(|&node| {
+                self.doc.element(node).is_some_and(|element| {
+                    matches!(&*element.local_name, "input" | "textarea" | "select")
+                })
+            })
+            .collect();
+        if controls.is_empty() {
+            return false;
+        }
+        boxes.form_controls().iter().any(|&id| {
+            boxes
+                .get(id)
+                .and_then(|node| node.node_id)
+                .is_some_and(|node| controls.remove(&node))
+        })
     }
 
     /// Whether a changed text is in an element with a `::first-letter`. The boxes do not tell where

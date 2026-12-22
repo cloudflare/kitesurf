@@ -275,8 +275,9 @@ impl LayoutEngine {
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
         let dirty = DirtyNodes::of(doc);
-        let needs_other_boxes =
-            dirty.have_form_control() || dirty.may_move_first_letter() || metadata_changed;
+        let needs_other_boxes = dirty.have_form_control(&self.boxes)
+            || dirty.may_move_first_letter()
+            || metadata_changed;
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
@@ -291,15 +292,21 @@ impl LayoutEngine {
         // New children ask for new boxes too, but it is known where those go. All other damage of
         // that kind can be anywhere.
         let changes = doc.child_changes().filter(|_| !needs_boxes);
-        needs_boxes |=
-            doc.damage().contains(Damage::CONSTRUCT_BOX) || doc.damage().contains(Damage::COUNTERS);
-        if !needs_boxes || changes.is_some() {
+        let has_known_changes = changes.is_some();
+        if !has_known_changes {
+            needs_boxes |= doc.damage().contains(Damage::CONSTRUCT_BOX)
+                || doc.damage().contains(Damage::COUNTERS);
+        }
+        if !needs_boxes || has_known_changes {
             self.boxes.rename_texts(doc.replaced_texts());
             let can_stay = incremental && has_same_inputs && !font_generation_changed;
             let changes = changes.unwrap_or(&[]);
             if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
                 return &self.fragments;
             }
+        }
+        if !needs_boxes && has_known_changes && doc.child_changes_make_boxes() {
+            needs_boxes = true;
         }
         let mut added_text = self.added_text();
         let page_scroll = self.capture_scroll_offsets();
