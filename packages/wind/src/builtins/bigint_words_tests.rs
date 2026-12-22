@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::builtins::bigint_ops;
 
 struct Dice(u64);
 
@@ -71,6 +72,19 @@ fn every_operation_agrees_with_the_general_one() {
             if let Some(shifted) = run(shl, &a, &amount) {
                 assert_eq!(shifted, &a << shift, "{a} << {shift}");
             }
+            let bits = [shift, 32 * (shift % 40), 0, 1][dice.roll() as usize % 4];
+            let unsigned = bigint_ops::as_uint_n(bits, &a).ok();
+            assert_eq!(
+                value(|out| as_uint_n(&a, bits, out)),
+                unsigned,
+                "{bits} of {a}"
+            );
+            let signed = bigint_ops::as_int_n(bits, &a).ok();
+            assert_eq!(
+                value(|out| as_int_n(&a, bits, out)),
+                signed,
+                "{bits} of {a}, signed"
+            );
             let (a, b) = (
                 BigInt::from(a.into_parts().1),
                 BigInt::from(b.into_parts().1),

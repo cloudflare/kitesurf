@@ -7,6 +7,7 @@
 use num_bigint::BigInt;
 
 use super::convert::to_primitive;
+use super::bigint_words::{self, Words};
 use super::{arg, bigint_ops, err, number_ops, sval, with_roots, Host, R};
 use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
@@ -121,12 +122,28 @@ fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigIn
     Ok((width, value))
 }
 
+/// Returns `None` when an argument needs a conversion or the value is large. That is hardly ever
+/// so, and copying the value for the general code would take longer than the operation.
+fn cut_to_width(
+    vm: &mut Vm,
+    args: &[Value],
+    kernel: fn(&BigInt, u32, &mut Words) -> Option<()>,
+) -> Option<Value> {
+    let bits = u32::try_from(arg(args, 0).as_i32()?).ok()?;
+    let value = arg(args, 1).as_bigint()?;
+    let cut = vm.heap.cut_bigint(value, bits, kernel)?;
+    Some(Value::from_bigint(cut))
+}
+
 fn bigint_as_int_n(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(result) = cut_to_width(vm, args, bigint_words::as_int_n) {
+        return Ok(result);
+    }
     let (width, value) = parse_as_n_args(vm, host, args)?;
     let result = bigint_ops::as_int_n(width, &value)?;
     Ok(alloc_bigint(vm, result))
@@ -138,6 +155,9 @@ fn bigint_as_uint_n(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(result) = cut_to_width(vm, args, bigint_words::as_uint_n) {
+        return Ok(result);
+    }
     let (width, value) = parse_as_n_args(vm, host, args)?;
     let result = bigint_ops::as_uint_n(width, &value)?;
     Ok(alloc_bigint(vm, result))

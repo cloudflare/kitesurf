@@ -54,7 +54,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
         return vm
             .heap
             .bigint(id)
-            .is_some_and(|big| big != &num_bigint::BigInt::from(0));
+            .is_some_and(|big| big.sign() != num_bigint::Sign::NoSign);
     }
     !value.is_undetectable()
 }

@@ -386,6 +386,44 @@ fn combine(a: &BigInt, b: &BigInt, out: &mut Words, merge: impl Fn(u32, u32) -> 
     out.finish(len, false)
 }
 
+pub(crate) fn as_uint_n(value: &BigInt, bits: u32, out: &mut Words) -> Option<()> {
+    let len = bits.div_ceil(WORD_BITS) as usize;
+    if len > MAX_WORDS {
+        return None;
+    }
+    let mut digits = value.iter_u32_digits();
+    for slot in &mut out.words[..len] {
+        *slot = digits.next().unwrap_or(0);
+    }
+    if is_negative(value) {
+        negate(&mut out.words[..len]);
+    }
+    cut(&mut out.words[..len], bits);
+    out.finish(len, false)
+}
+
+pub(crate) fn as_int_n(value: &BigInt, bits: u32, out: &mut Words) -> Option<()> {
+    as_uint_n(value, bits, out)?;
+    let Some(last) = bits.checked_sub(1) else {
+        return Some(());
+    };
+    let len = (last / WORD_BITS) as usize + 1;
+    if out.words[len - 1] >> (last % WORD_BITS) & 1 == 0 {
+        return Some(());
+    }
+    negate(&mut out.words[..len]);
+    cut(&mut out.words[..len], bits);
+    out.finish(len, true)
+}
+
+fn cut(words: &mut [u32], bits: u32) {
+    if let Some(last) = words.last_mut()
+        && !bits.is_multiple_of(WORD_BITS)
+    {
+        *last &= (1 << (bits % WORD_BITS)) - 1;
+    }
+}
+
 #[cfg(test)]
 #[path = "bigint_words_tests.rs"]
 mod tests;

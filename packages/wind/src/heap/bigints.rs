@@ -69,6 +69,17 @@ impl Heap {
         Some(self.store_words())
     }
 
+    pub(crate) fn cut_bigint(
+        &mut self,
+        value: BigIntId,
+        bits: u32,
+        kernel: fn(&BigInt, u32, &mut Words) -> Option<()>,
+    ) -> Option<BigIntId> {
+        let Self { bigints, words, .. } = self;
+        kernel(bigints.get_raw(value.raw())?, bits, words)?;
+        Some(self.store_words())
+    }
+
     fn store_words(&mut self) -> BigIntId {
         let value = self.spare_bigints.fill(&self.words);
         self.alloc_bigint(value)
