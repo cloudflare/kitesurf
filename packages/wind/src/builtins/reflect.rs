@@ -469,7 +469,11 @@ pub(crate) fn object_define_own(
         let key = super::object::key_value(vm, super::object::KeyKind::Atom(atom));
         return host.host_define_own_prop(vm, vm.heap.header(id).host_handle(), key, *desc);
     }
-    ordinary_define_own(vm, host, id, atom, desc)
+    let defined = ordinary_define_own(vm, host, id, atom, desc)?;
+    if defined {
+        crate::vm::sync_global_definition(vm, id, atom);
+    }
+    Ok(defined)
 }
 pub(crate) fn object_set(
     vm: &mut Vm,

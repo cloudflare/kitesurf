@@ -11,6 +11,7 @@ pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use call_cold::is_private_atom;
 mod cold_ops;
+pub(crate) use cold_ops::sync_global_definition;
 mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;

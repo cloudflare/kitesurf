@@ -310,6 +310,18 @@ pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
+/// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
+/// also turn the property into a getter, which every read of the name has to call.
+pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
+    let global = vm.global_object == Some(id);
+    if !global || vm.is_hidden_global_atom(atom) || is_lexical_global(vm, atom) {
+        return;
+    }
+    match property::own_private(vm, id, atom) {
+        Some((flags, value, _)) if !flags.is_accessor() => vm.declare_global(atom, value, true),
+        _ => clear_global_identifier(vm, atom),
+    }
+}
 /// Keeps a binding for a written global, except when the value went to the page's window. It can
 /// change there without a write that Wind sees.
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {

@@ -375,7 +375,11 @@ pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind
                     vm, host, id, atom, desc,
                 );
             }
-            define_atom(vm, id, atom, desc)
+            let defined = define_atom(vm, id, atom, desc)?;
+            if defined {
+                crate::vm::sync_global_definition(vm, id, atom);
+            }
+            Ok(defined)
         }
     }
 }
