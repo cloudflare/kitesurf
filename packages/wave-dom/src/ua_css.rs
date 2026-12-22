@@ -139,11 +139,87 @@ table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i
 table[rules="groups" i] > colgroup { border: solid; border-width: 0 1px; }
 table[rules="groups" i] > :is(thead, tbody, tfoot) { border: solid; border-width: 1px 0; }
 button, input, select, textarea { display: inline-block; }
-button, select { box-sizing: border-box; }
-select:is([multiple], [size]:not([size="0"], [size="1"])) {
-    overflow: auto;
+button, input, select {
     font: 13.3333px Arial, sans-serif;
-    border: 1px solid gray;
+    color: FieldText;
+    margin: 0;
+}
+textarea {
+    font: 13.3333px monospace;
+    color: FieldText;
+    margin: 0;
+}
+button, select { box-sizing: border-box; }
+input, textarea { box-sizing: content-box; }
+input, select, textarea { background-color: Field; }
+input {
+    padding: 1px 2px;
+    border: 2px inset #767676;
+    overflow: clip;
+}
+input[type="hidden" i] { padding: 0; border: 0; background-color: transparent; }
+input[type="search" i] { box-sizing: border-box; }
+input[type="date" i], input[type="time" i], input[type="datetime-local" i],
+input[type="month" i], input[type="week" i] {
+    font-family: monospace;
+    padding: 0 0 0 1px;
+}
+input[type="color" i] {
+    box-sizing: border-box;
+    padding: 1px 2px;
+    border: 1px solid #000000;
+    background-color: ButtonFace;
+}
+input[type="file" i] {
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    white-space: pre;
+}
+input[type="checkbox" i], input[type="radio" i] {
+    box-sizing: border-box;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+}
+input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
+input[type="radio" i] { margin: 3px 3px 0 5px; border-radius: 50%; }
+input[type="range" i] {
+    padding: 0;
+    border: 0;
+    margin: 2px;
+    background-color: Field;
+}
+input[type="button" i], input[type="submit" i], input[type="reset" i], button {
+    box-sizing: border-box;
+    padding: 1px 6px;
+    border: 2px outset #000000;
+    background-color: ButtonFace;
+    color: ButtonText;
+    text-align: center;
+}
+input[type="button" i], input[type="submit" i], input[type="reset" i] { white-space: pre; }
+textarea {
+    padding: 2px;
+    border: 1px solid #767676;
+    overflow: auto;
+    white-space: pre-wrap;
+}
+select {
+    border: 1px solid #767676;
+    background-color: Field;
+    color: FieldText;
+    white-space: pre;
+    overflow: clip;
+}
+select:is([multiple], [size]:not([size="0"], [size="1"])) {
+    overflow-x: hidden;
+    overflow-y: scroll;
+    font: 13.3333px Arial, sans-serif;
+    border: 1px solid #767676;
+    border-radius: 2px;
+    vertical-align: text-bottom;
+    white-space: nowrap;
 }
 select:is([multiple], [size]:not([size="0"], [size="1"])) option {
     display: block;
@@ -154,14 +230,6 @@ select:is([multiple], [size]:not([size="0"], [size="1"])) option:checked { backg
 select:is([multiple], [size]:not([size="0"], [size="1"])):focus option:checked { background-color: #1967d2; color: white; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) optgroup { display: block; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) hr { border: none; margin: 0.5em 0 0; }
-input, textarea { box-sizing: content-box; }
-input[type="button" i], input[type="submit" i], input[type="reset" i] {
-    box-sizing: border-box;
-    font: 13.3333px Arial, sans-serif;
-    padding: 1px 6px;
-    border: 2px outset ButtonBorder;
-}
-textarea { white-space: pre-wrap; }
 img, *|svg, canvas, video, iframe, embed, object { display: inline; }
 iframe { border: 2px inset; }
 *|svg:not(:root) { overflow: hidden; }

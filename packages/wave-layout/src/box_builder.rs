@@ -15,6 +15,7 @@ use wave_dom::element::{ElementData, FormControlState, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
+use wave_text::fonts::FontRegistry;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -34,9 +35,9 @@ use style::values::specified::box_::DisplayInside;
 mod first_letter;
 
 const MAX_TABLE_SPAN: i64 = 1000;
-const CHECKBOX_SIZE: (f32, f32) = (14.0, 14.0);
+const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
 const RANGE_WIDTH: f32 = 129.0;
-const RANGE_HEIGHT_EM: f32 = 1.3;
+const RANGE_HEIGHT: f32 = 16.0;
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
@@ -47,6 +48,11 @@ const PRESCAN_BUDGET: usize = 100_000;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
+    build_box_tree_with_fonts(doc, None)
+}
+
+/// Build a CSS box tree using `fonts` for form control intrinsic sizes.
+pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
     let mut tree = BoxTree::new();
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
@@ -62,6 +68,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
     let counter_styles = AuthorCounterStyles::new(doc);
     let mut builder = Builder {
         doc,
+        fonts,
         tree,
         counter_rules,
         counter_styles,
@@ -111,6 +118,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 
 struct Builder<'a> {
     doc: &'a Document,
+    fonts: Option<&'a FontRegistry>,
     tree: BoxTree,
     counter_rules: Vec<CounterRule>,
     counter_styles: AuthorCounterStyles<'a>,
@@ -383,8 +391,7 @@ impl Builder<'_> {
         parent_kind: BoxKind,
         is_list_item: bool,
     ) {
-        let font_size = self.tree.style_by_id(style).font_size;
-        let extra_idx = self.element_meta_idx(node, el, kind, font_size);
+        let extra_idx = self.element_meta_idx(node, el, kind, style);
         let needs_full =
             is_list_item || self.has_generated_pseudo(node) || self.first_letter.is_searching();
         if is_direct_inline_host(kind) && !needs_full && self.is_pure_inline_dom_subtree(node, 0) {
@@ -502,7 +509,7 @@ impl Builder<'_> {
         node: NodeId,
         el: &ElementData,
         kind: BoxKind,
-        font_size: f32,
+        style: StyleId,
     ) -> u32 {
         if kind != BoxKind::TableCell && kind != BoxKind::Replaced {
             return crate::box_tree::NO_EXTRA;
@@ -516,7 +523,8 @@ impl Builder<'_> {
             meta.col_span = parse_table_span(self.doc, node, "colspan");
             meta.row_span = parse_table_span(self.doc, node, "rowspan");
         } else {
-            populate_replaced_metadata(self.doc, node, el, &mut meta, font_size);
+            let style_data = self.tree.style_by_id(style).clone();
+            populate_replaced_metadata(self.doc, node, el, &mut meta, &style_data, self.fonts);
         }
         self.tree.push_meta(meta)
     }
@@ -1400,11 +1408,6 @@ fn is_replaced_tag(el: &ElementData) -> bool {
 }
 
 const CANVAS_SIZE: (u32, u32) = (300, 150);
-const TEXT_FIELD_AVG_CHAR_EM: f32 = 0.5625;
-const TEXT_FIELD_WIDEST_CHAR_EM: f32 = 3.4375;
-const TEXT_FIELD_UA_EXTRA: f32 = 6.0;
-const TEXT_FIELD_INPUT_HEIGHT_EM: f32 = 1.3125;
-const TEXT_FIELD_LINE_HEIGHT_EM: f32 = 1.125;
 
 fn parse_html_integer(value: Option<&str>, default: u32) -> u32 {
     let Some(value) = value else {
@@ -1422,31 +1425,41 @@ fn parse_html_integer(value: Option<&str>, default: u32) -> u32 {
     }
 }
 
-fn text_field_width(font_size: f32, chars: u32) -> f32 {
-    let size = font_size.max(0.0);
-    let average = (size * TEXT_FIELD_AVG_CHAR_EM).round();
-    let widest = (size * TEXT_FIELD_WIDEST_CHAR_EM).round();
-    let mut width = (average * chars as f32).ceil();
-    if widest > 0.0 {
-        width += widest - average;
-    }
-    let width = width + TEXT_FIELD_UA_EXTRA;
+fn text_field_width(average: f32, ascent: f32, chars: u32) -> f32 {
+    let chars = chars.max(1) as f32;
+    let width = (average * (chars - 1.0)).ceil() + ascent;
     width.is_finite().then_some(width).unwrap_or(0.0)
 }
 
-fn text_input_intrinsic(doc: &Document, node: NodeId, font_size: f32) -> (f32, f32) {
+fn text_input_intrinsic(
+    doc: &Document,
+    node: NodeId,
+    style: &BoxStyle,
+    fonts: Option<&FontRegistry>,
+) -> (f32, f32) {
     let size = parse_html_integer(doc.attr(node, &LocalName::from("size")), 20);
-    let width = text_field_width(font_size, size);
-    let height = (font_size.max(0.0) * TEXT_FIELD_INPUT_HEIGHT_EM).round();
-    (width, height)
+    let (average, ascent, height) = crate::fc::inline::text_field_metrics(fonts, style);
+    (text_field_width(average, ascent, size), height)
 }
 
-fn textarea_intrinsic(doc: &Document, node: NodeId, font_size: f32) -> (f32, f32) {
+fn textarea_intrinsic(
+    doc: &Document,
+    node: NodeId,
+    style: &BoxStyle,
+    fonts: Option<&FontRegistry>,
+) -> (f32, f32) {
     let cols = parse_html_integer(doc.attr(node, &LocalName::from("cols")), 20);
     let rows = parse_html_integer(doc.attr(node, &LocalName::from("rows")), 2);
-    let width = text_field_width(font_size, cols);
-    let height = (font_size.max(0.0) * TEXT_FIELD_LINE_HEIGHT_EM * rows as f32).round();
-    (width, height)
+    let (average, _ascent, height) = crate::fc::inline::text_field_metrics(fonts, style);
+    let gutter = match style.overflow_y {
+        crate::style_extract::OverflowMode::Auto | crate::style_extract::OverflowMode::Scroll => {
+            16.0
+        }
+        _ => 0.0,
+    };
+    let width = (average * cols as f32).ceil() + gutter;
+    let width = width.is_finite().then_some(width).unwrap_or(0.0);
+    (width, height * rows as f32)
 }
 
 fn populate_replaced_metadata(
@@ -1454,7 +1467,8 @@ fn populate_replaced_metadata(
     node: NodeId,
     el: &ElementData,
     meta: &mut BoxMetadata,
-    font_size: f32,
+    style: &BoxStyle,
+    fonts: Option<&FontRegistry>,
 ) {
     let has_natural_size = match el.replaced() {
         Some(ReplacedData::Image(image)) => {
@@ -1477,7 +1491,7 @@ fn populate_replaced_metadata(
         }
         Some(ReplacedData::FormControl(state)) => {
             meta.is_form_control = true;
-            let (width, height) = form_control_intrinsic(doc, node, state, font_size);
+            let (width, height) = form_control_intrinsic(doc, node, state, style, fonts);
             set_natural_dimensions(meta, width, height);
             width > 0.0 && height > 0.0
         }
@@ -1490,7 +1504,7 @@ fn populate_replaced_metadata(
             true
         }
         None => {
-            apply_default_form_control(doc, node, el, meta, font_size);
+            apply_default_form_control(doc, node, el, meta, style, fonts);
             meta.is_form_control && meta.natural_width.is_some() && meta.natural_height.is_some()
         }
     };
@@ -1522,7 +1536,8 @@ fn apply_default_form_control(
     node: NodeId,
     el: &ElementData,
     meta: &mut BoxMetadata,
-    font_size: f32,
+    style: &BoxStyle,
+    fonts: Option<&FontRegistry>,
 ) {
     let input_type = doc.attr(node, &LocalName::from("type")).unwrap_or("");
     let input_type = input_type.to_ascii_lowercase();
@@ -1531,10 +1546,10 @@ fn apply_default_form_control(
     }
     let size = match (&*el.local_name, input_type.as_str()) {
         ("input", "checkbox" | "radio") => CHECKBOX_SIZE,
-        ("input", "range") => range_size(font_size),
+        ("input", "range") => range_size(),
         ("input", "button" | "submit" | "reset") => BUTTON_SIZE,
-        ("input", _) => text_input_intrinsic(doc, node, font_size),
-        ("textarea", _) => textarea_intrinsic(doc, node, font_size),
+        ("input", _) => text_input_intrinsic(doc, node, style, fonts),
+        ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),
         ("select", _) => SELECT_SIZE,
         ("button", _) => BUTTON_SIZE,
         _ => return,
@@ -1547,20 +1562,21 @@ fn form_control_intrinsic(
     doc: &Document,
     node: NodeId,
     state: &FormControlState,
-    font_size: f32,
+    style: &BoxStyle,
+    fonts: Option<&FontRegistry>,
 ) -> (f32, f32) {
     match state {
-        FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, font_size),
-        FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, font_size),
+        FormControlState::TextInput { .. } => text_input_intrinsic(doc, node, style, fonts),
+        FormControlState::TextArea { .. } => textarea_intrinsic(doc, node, style, fonts),
         FormControlState::Checkbox { .. } | FormControlState::Radio { .. } => CHECKBOX_SIZE,
-        FormControlState::Range { .. } => range_size(font_size),
+        FormControlState::Range { .. } => range_size(),
         FormControlState::Select { .. } => SELECT_SIZE,
         FormControlState::Button { .. } => BUTTON_SIZE,
     }
 }
 
-fn range_size(font_size: f32) -> (f32, f32) {
-    (RANGE_WIDTH, (font_size.max(0.0) * RANGE_HEIGHT_EM).round())
+fn range_size() -> (f32, f32) {
+    (RANGE_WIDTH, RANGE_HEIGHT)
 }
 
 fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
@@ -2263,7 +2279,11 @@ fn collect_style_text(doc: &Document) -> String {
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
 /// Whether any laid-out form control's intrinsic metadata disagrees with the DOM.
-pub fn form_control_metadata_changed(tree: &BoxTree, doc: &Document) -> bool {
+pub fn form_control_metadata_changed(
+    tree: &BoxTree,
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+) -> bool {
     let Some(root) = tree.root() else {
         return false;
     };
@@ -2282,13 +2302,13 @@ pub fn form_control_metadata_changed(tree: &BoxTree, doc: &Document) -> bool {
         let Some(el) = doc.element(nid) else {
             continue;
         };
-        let font_size = tree.style_by_id(node.style_id).font_size;
+        let style = tree.style_by_id(node.style_id);
         let mut fresh = BoxMetadata {
             col_span: 1,
             row_span: 1,
             ..BoxMetadata::default()
         };
-        populate_replaced_metadata(doc, nid, el, &mut fresh, font_size);
+        populate_replaced_metadata(doc, nid, el, &mut fresh, style, fonts);
         let old = tree.meta_of(node);
         if old.natural_width != fresh.natural_width
             || old.natural_height != fresh.natural_height
@@ -2355,10 +2375,10 @@ fn is_anonymous_table_box(kind: BoxKind) -> bool {
     )
 }
 
-pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
+pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document, fonts: Option<&FontRegistry>) {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
-        *tree = build_box_tree(doc);
+        *tree = build_box_tree_with_fonts(doc, fonts);
         return;
     }
     let Some(root) = tree.root() else {
@@ -2423,7 +2443,7 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) {
         }
     }
     if rebuild {
-        *tree = build_box_tree(doc);
+        *tree = build_box_tree_with_fonts(doc, fonts);
         return;
     }
     for (id, sid) in updates {
@@ -2682,9 +2702,9 @@ mod tests {
         };
         let txt = meta_for(&tree, &doc, "txt");
         assert!(txt.is_form_control);
-        assert_eq!(dims("txt"), (Some(232.0), Some(21.0)));
-        assert_eq!(dims("box"), (Some(14.0), Some(14.0)));
-        assert_eq!(dims("range"), (Some(129.0), Some(21.0)));
+        assert_eq!(dims("txt"), (Some(163.0), Some(14.0)));
+        assert_eq!(dims("box"), (Some(13.0), Some(13.0)));
+        assert_eq!(dims("range"), (Some(129.0), Some(16.0)));
         assert_eq!(meta_for(&tree, &doc, "icon").aspect_ratio, Some(2.0));
     }
 
@@ -2921,7 +2941,7 @@ mod tests {
         doc.resolve_styles();
         doc.mark_node_dirty(text_node, true, true);
         let before = tree.style_count();
-        sync_dirty_styles(&mut tree, &doc);
+        sync_dirty_styles(&mut tree, &doc, None);
         let mut stack = vec![tree.root().expect("root")];
         let mut text_box = None;
         while let Some(id) = stack.pop() {
@@ -2940,7 +2960,7 @@ mod tests {
             "text style should come from DOM parent"
         );
         let after_first = tree.style_count();
-        sync_dirty_styles(&mut tree, &doc);
+        sync_dirty_styles(&mut tree, &doc, None);
         assert_eq!(tree.style_count(), after_first, "no duplicate styles");
         assert!(after_first <= before + 3);
     }

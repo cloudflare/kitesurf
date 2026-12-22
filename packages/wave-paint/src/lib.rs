@@ -2771,6 +2771,33 @@ mod tests {
         assert_ne!(flags & (1 << 1), 0, "filter flag must be set");
     }
 
+    #[test]
+    fn a_styled_input_paints_its_computed_border_once() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head>\
+             <body><input id='f'></body></html>",
+        );
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut layout = LayoutEngine::new();
+        layout.layout_document(&doc, &mut text);
+        let mut builder = DisplayListBuilder::new();
+        let mut sink = RecordingSink::default();
+        builder.paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        let borders = sink
+            .parts
+            .iter()
+            .filter(|part| matches!(part, PaintPartKind::Border))
+            .count();
+        assert_eq!(borders, 1);
+    }
+
     struct TestProvider {
         resources: HashMap<NodeId, ReplacedResource>,
     }

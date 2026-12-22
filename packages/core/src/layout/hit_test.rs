@@ -643,7 +643,13 @@ fn form_control_caret(
             (border.width - edges.left - edges.right - padding.left - padding.right).max(0.0);
         let content_height =
             (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0);
-        let inset = content_width.min(content_height) * 0.25;
+        let painted_box =
+            edges.left > 0.0 || edges.right > 0.0 || edges.bottom > 0.0 || edges.top > 0.0;
+        let inset = if painted_box {
+            0.0
+        } else {
+            content_width.min(content_height) * 0.25
+        };
         let text_rect = physical_rect(
             border.x + edges.left + padding.left + inset,
             border.y + edges.top + padding.top + inset,

@@ -31,7 +31,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_changed, sync_dirty_styles};
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
@@ -192,7 +192,7 @@ impl LayoutEngine {
         let viewport = doc.viewport();
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let metadata_changed = form_control_metadata_changed(&self.boxes, doc);
+        let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
         let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
             || doc.damage().contains(Damage::COUNTERS)
             || has_dirty_form_control(doc)
@@ -216,7 +216,7 @@ impl LayoutEngine {
             self.cache.clear();
         }
         if structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none() {
-            let new_boxes = build_box_tree(doc);
+            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
             if reuse_allowed && (!self.boxes.same_structure(&new_boxes) || metadata_changed) {
                 reuse_allowed = false;
             }
@@ -228,7 +228,7 @@ impl LayoutEngine {
                 self.cache.clear();
             }
         } else if reuse_allowed {
-            sync_dirty_styles(&mut self.boxes, doc);
+            sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
         }
         if !reuse_allowed {
             self.prev_fragments.clear();

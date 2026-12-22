@@ -2879,6 +2879,16 @@ mod tests {
         };
         let field = paint_control(5, rect(0.0, 0.0, 100.0, 20.0), &text_spec);
         assert_eq!(field.form_texts.len(), 1); assert_eq!(field.form_texts[0].1, "hello");
+        let painted_spec = FormControlPaintSpec::TextField {
+            text: "hello".to_owned(), placeholder: "hint".to_owned(), is_placeholder: false, accent,
+            text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,
+            selection: None, font_size: 16.0, line_height: 19.2, multiline: false,
+            bidi: super::TextControlBidi::Ltr, draw_box: false, caret_x: None, selection_x: None,
+        };
+        let painted = paint_control(5, rect(0.0, 0.0, 100.0, 20.0), &painted_spec);
+        assert!(painted.fills.is_empty());
+        assert_eq!(painted.form_texts.len(), 1);
+        assert_eq!(painted.form_texts[0].1, "hello");
         let placeholder_spec = FormControlPaintSpec::TextField {
             text: String::new(), placeholder: "hint".to_owned(), is_placeholder: true, accent,
             text_color: Rgba8::BLACK, placeholder_color: super::PLACEHOLDER_COLOR, caret: None,

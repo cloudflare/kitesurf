@@ -3558,6 +3558,26 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
     PhysicalSize { width, height }
 }
 
+pub(crate) fn text_field_metrics(
+    fonts: Option<&wave_text::fonts::FontRegistry>,
+    style: &BoxStyle,
+) -> (f32, f32, f32) {
+    let font_size = style.font_size.max(0.0);
+    let id = fonts.and_then(|fonts| resolve_style_font(fonts, style, Some('x')).map(|r| r.id));
+    let metrics = fonts
+        .zip(id)
+        .and_then(|(fonts, id)| fonts.metrics(id, font_size))
+        .unwrap_or_else(|| wave_text::fonts::FontRegistry::fallback_metrics(font_size));
+    let ascent = metrics.ascent.round();
+    let height = ascent + metrics.descent.round() + metrics.line_gap.round();
+    let raw = fonts
+        .zip(id)
+        .and_then(|(fonts, id)| fonts.char_advance_per_em(id, 'x'))
+        .unwrap_or(0.6) * font_size;
+    let average = if raw.fract() >= 0.5 { raw.ceil() } else { raw };
+    (average, ascent, height)
+}
+
 fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
     let mut buf = [0u8; 4];
     let text: &str = match ch {
@@ -4714,5 +4734,5 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{control_text_size, style_font_metrics, style_metrics};
+pub(crate) use inner::{control_text_size, style_font_metrics, style_metrics, text_field_metrics};
 pub use inner::{layout_inline, measure_inline, InlineScratch};

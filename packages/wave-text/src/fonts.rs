@@ -680,6 +680,20 @@ impl FontRegistry {
         mono_advance_for_font(&font).unwrap_or(0.0)
     }
 
+    /// Return the advance of `ch` per em for a registered face.
+    pub fn char_advance_per_em(&self, id: FontId, ch: char) -> Option<f32> {
+        let face = self.active_font(id)?;
+        let font = FontRef::from_index(face.blob.data(), face.face_index).ok()?;
+        let glyph_id = font.charmap().map(ch)?;
+        let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
+        let advance = metrics.advance_width(glyph_id)?;
+        let upem = Metrics::new(&font, Size::unscaled(), LocationRef::default()).units_per_em;
+        if upem == 0 || advance <= 0.0 {
+            return None;
+        }
+        Some(advance / f32::from(upem))
+    }
+
     /// Resolve normalized variation coordinates for weight and optical size.
     pub fn normalized_coords(
         &self,

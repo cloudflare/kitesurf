@@ -42,6 +42,16 @@ sub {
   border-right-width: 0 !important;
 }
 
+input,
+textarea,
+select,
+button {
+  border: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background-color: transparent !important;
+}
+
 body {
   margin: 0 !important;
 }

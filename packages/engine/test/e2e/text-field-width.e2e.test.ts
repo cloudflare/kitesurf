@@ -5,8 +5,8 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-// Noto Sans at 16px averages 9px a character and spans 55px: 20 characters give 9 * 20 + 55 - 9,
-// plus the UA sheet's 2px padding and 1px border on each side.
+// At 13.3333px the default sans face has a 0.529em average character advance and a 14px
+// ascent: 20 characters give ceil(7.0533 * 19) + 14, plus 2px padding and 2px border per side.
 test("a text field with no width is as wide as its size attribute", async ({ page }) => {
   await setContent(
     page,
@@ -28,7 +28,7 @@ test("a text field with no width is as wide as its size attribute", async ({ pag
         ]),
       ),
     ),
-  ).resolves.toEqual({ default: 232, ten: 142, zero: 232, search: 142 });
+  ).resolves.toEqual({ default: 157, ten: 86, zero: 157, search: 86 });
 }, 120_000);
 
 test("a size set after the first layout resizes the field", async ({ page }) => {
@@ -53,7 +53,7 @@ test("a size set after the first layout resizes the field", async ({ page }) => 
       late.removeAttribute("size");
       return { before, resized, early: width("early"), restored: width("late") };
     }),
-  ).resolves.toEqual({ before: 232, resized: 97, early: 97, restored: 232 });
+  ).resolves.toEqual({ before: 157, resized: 51, early: 51, restored: 157 });
 
   // A field wider than its container shrinks to it with its padding and border inside: sized
   // against the container's border box it came out 6px too wide.
