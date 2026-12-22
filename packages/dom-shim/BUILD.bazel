@@ -40,11 +40,21 @@ js_library(
     visibility = ["//scripts:__pkg__"],
 )
 
+js_library(
+    name = "minify",
+    srcs = ["scripts/minify.mjs"],
+    visibility = [
+        "//packages/page-script:__pkg__",
+        "//scripts:__pkg__",
+    ],
+    deps = [":node_modules/vite"],
+)
+
 js_binary(
     name = "build_tool",
     data = [
         "scripts/editing-implementation.mjs",
-        ":node_modules/esbuild",
+        ":minify",
         ":node_modules/vite",
         "//scripts:declaration_twin_guard",
     ],

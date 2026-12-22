@@ -15,9 +15,9 @@ import {
   renameSync,
 } from "node:fs";
 import { copyFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { minifyBundle } from "../packages/dom-shim/scripts/minify.mjs";
 import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
@@ -518,13 +518,8 @@ console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
 // REFLECT-INTRINSICS-PASS-END
 
 console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
-{
-  // V8 parses this file again for each page, so its comments and long names cost time.
-  const { transformSync } = createRequire(resolve(ROOT, "packages/page-script/package.json"))("esbuild");
-  const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
-  const options = { minify: true, keepNames: true, target: "esnext", format: "esm" };
-  writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), transformSync(glue, options).code);
-}
+const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
+writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), minifyBundle(glue));
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
 const glueDts = `// Companion declaration for kitesurf_core.glue.js (minified copy of
