@@ -15,9 +15,7 @@ use crate::parser::ast::*;
 use crate::shape::PropertyFlags;
 use crate::value::ChunkId;
 
-use super::class_fields_patch::{
-    hidden_field_load, insert_fields_after_super, prepend_code, push_chunk_atom,
-};
+use super::class_fields_patch::{insert_fields_after_super, prepend_code};
 use super::private_atom;
 
 #[derive(Clone, Copy)]
@@ -422,53 +420,29 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    /// Makes a constructor set the fields. That comes before its parameters are looked at, or
+    /// right after `super()`, which an implicit constructor calls with its own arguments.
     pub(super) fn patch_constructor_fields(
         &mut self,
         chunk: ChunkId,
-        hidden: Atom,
         empty_derived: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        let fast_regs = self.chunks.fast_regs(chunk).ok_or_else(|| {
-            JsError::new(
-                ErrorKind::InternalError,
-                "missing constructor fast register high-water",
-            )
-        })?;
         let body = self
             .chunks
             .get_mut(chunk)
             .and_then(|entry| entry.as_resident_mut())
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constructor chunk missing"))?;
-        let atom_idx = push_chunk_atom(body, hidden)?;
-        let scratch1 = fast_regs.max(1);
-        let scratch2 = scratch1 + 1;
-        let scratch3 = scratch1 + 2;
-        if scratch3 >= 254 {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "class constructor register overflow",
-            ));
-        }
-        body.max_regs = body.max_regs.max(scratch3 + 1);
-        let load = hidden_field_load(scratch3 as u8, atom_idx);
-        let insert = [
-            load[0],
-            load[1],
-            encode_abx(Opcode::Mov, scratch1 as u8, scratch3),
-            encode_abx(Opcode::Mov, scratch2 as u8, 0),
-            encode_abc(Opcode::Call, scratch1 as u8, 0, 0),
-        ];
+        let init = [encode_abx(Opcode::Ext, ExtOp::InitFields as u8, 0), 0];
         if empty_derived {
-            prepend_code(body, &insert, span);
             let super_call = encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0);
-            prepend_code(body, &[super_call, 0], span);
+            prepend_code(body, &[super_call, 0, init[0], init[1]], span);
             return Ok(());
         }
         if body.flags.has(ChunkFlags::DERIVED_CTOR) {
-            return insert_fields_after_super(body, &insert, span);
+            return insert_fields_after_super(body, &init, span);
         }
-        prepend_code(body, &insert, span);
+        prepend_code(body, &init, span);
         Ok(())
     }
 
@@ -653,6 +627,79 @@ mod tests {
             [calls.join("/"), count, C.name, C.tag, a.n, b.n, d.enumerable, d.configurable].join()
         "#;
         assert_eq!(run(src), ",1,C,2,3,1,false,true");
+    }
+
+    /// Constructors get more arguments here than they have registers, and the fields are set
+    /// before some of them have looked at any.
+    #[test]
+    fn setting_the_fields_leaves_all_arguments_in_place() {
+        const SETUP: &str = "class Rest { constructor(...a) { this.a = a.join('') } } \
+            class List { constructor() { this.a = [...arguments].join('') } } \
+            const nine = [1, 2, 3, 4, 5, 6, 7, 8, 9], twelve = [...nine, 'a', 'b', 'c']; \
+            const show = (o) => o.a + '/' + Object.keys(o).join('');";
+        for (classes, call, expected) in [
+            (
+                "class B extends Rest { f = 7 }",
+                "new B(...nine)",
+                "123456789/af",
+            ),
+            (
+                "class B extends List { f = 7 }",
+                "new B(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "123456789/af",
+            ),
+            (
+                "class B extends List { f = 7; #p = 1; m = () => this.#p } class C extends B { g = [1, 2].map((v) => v * 2) }",
+                "new C(...twelve)",
+                "123456789abc/afmg",
+            ),
+            (
+                "class B extends Rest { f = 7 } class C extends B { g = 8; constructor(...args) { super(...args, 'z') } }",
+                "new C(...twelve)",
+                "123456789abcz/afg",
+            ),
+            (
+                "class B { f = [1, 2, 3].map((v) => v + 1); constructor(...a) { this.a = a.join('') } }",
+                "new B(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "123456789/fa",
+            ),
+            (
+                "class B { f = 7; g = this.f; constructor() { this.a = [...arguments].join('') } }",
+                "new B(...twelve)",
+                "123456789abc/fga",
+            ),
+            (
+                "class B { f = 7; constructor(x, y = this.f, ...r) { this.a = [x, y, ...r].join('') } }",
+                "new B(1, undefined, 3, 4, 5, 6, 7, 8, 9)",
+                "173456789/fa",
+            ),
+            (
+                "class P { set(...a) { this.a = a.join('') } } class B extends P { f = 7; constructor() { super(); super.set.apply(this, arguments) } }",
+                "new B(...twelve)",
+                "123456789abc/fa",
+            ),
+            (
+                "class B { f = 7; constructor() { this.set.apply(this, arguments) } set(...a) { this.a = a.join('') } }",
+                "new B(...twelve)",
+                "123456789abc/fa",
+            ),
+        ] {
+            let source = format!(
+                "(() => {{ {SETUP} {classes} let r; for (let i = 0; i < 3; i++) r = show({call}); return r }})()"
+            );
+            assert_eq!(run(&source), expected, "{classes} {call}");
+        }
+    }
+
+    #[test]
+    fn errors_in_a_field_reach_the_caller_of_the_constructor() {
+        let src = "const seen = []; class A { f = (() => { throw 'base' })() } \
+            class B extends Object { f = (() => { throw 'derived' })(); \
+                constructor() { try { super() } catch (e) { seen.push('inner ' + e); throw e } } } \
+            class D { f = new D } \
+            for (const C of [A, B, D]) try { new C(1, 2, 3) } catch (e) { seen.push(e.name ?? e) } \
+            seen.join()";
+        assert_eq!(run(src), "base,inner derived,derived,RangeError");
     }
 
     #[test]

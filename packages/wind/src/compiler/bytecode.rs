@@ -4,11 +4,12 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
-use rustc_hash::FxHashMap;
-
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::{ChunkId, ShapeId, Value};
+
+mod entry;
+pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
 
 /// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
 #[repr(u8)]
@@ -210,7 +211,7 @@ impl ExtOp {
             37 => Self::GetSuperProp,
             38 => Self::SetHomeObject,
             39 => Self::SuperConstruct,
-            40 => Self::GetFieldInit,
+            40 => Self::InitFields,
             43 => Self::CallSpread,
             44 => Self::ConstructSpread,
             45 => Self::CallDirectEval,
@@ -369,8 +370,9 @@ pub enum ExtOp {
     GetSuperProp = 37,
     SetHomeObject = 38,
     SuperConstruct = 39,
-    /// Reads the field initializer of the class whose constructor is running.
-    GetFieldInit = 40,
+    /// Runs the field initializer of the class whose constructor is running. It names no
+    /// register, as each may still hold an argument that the constructor has not looked at.
+    InitFields = 40,
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,
@@ -685,6 +687,9 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
+    /// The two never meet, so they share the bit.
+    pub(crate) const BOUND: u16 = 1 << 15;
 
     /// Returns `true` when `flag` is set.
     #[inline]
@@ -766,13 +771,11 @@ pub enum ChunkStorage {
     Swapped(Box<SwappedChunk>),
 }
 
-/// Arena slot holding a compiled chunk and its active frame pin count.
+/// Arena slot holding a compiled chunk. The running frames are what protects one from eviction,
+/// because counting them here would add two writes to every call.
 #[derive(Clone, Debug)]
 pub struct Chunk {
-    pub active_frames: u32,
-    /// Whether a frame has checked that the code cannot run past its end. It is not part of the
-    /// body, so code that comes back from storage is checked again.
-    pub(crate) checked: bool,
+    pub(crate) entry: Entry,
     pub source_url: Option<String>,
     pub storage: ChunkStorage,
 }
@@ -781,8 +784,7 @@ impl Chunk {
     /// Wraps a resident `ChunkBody`.
     pub fn resident(body: ChunkBody) -> Self {
         Self {
-            active_frames: 0,
-            checked: false,
+            entry: Entry::default(),
             source_url: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }
@@ -821,7 +823,6 @@ impl Chunk {
 pub struct ChunkArena {
     chunks: Vec<Chunk>,
     builtin_len: usize,
-    fast_regs: FxHashMap<ChunkId, u16>,
 }
 
 impl ChunkArena {
@@ -830,7 +831,6 @@ impl ChunkArena {
         Self {
             chunks: Vec::new(),
             builtin_len: 0,
-            fast_regs: FxHashMap::default(),
         }
     }
 
@@ -847,7 +847,6 @@ impl ChunkArena {
     /// Drops the chunks added since there were `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
         self.chunks.truncate(len);
-        self.fast_regs.retain(|id, _| id.0.get() as usize <= len);
     }
 
     /// Marks every chunk compiled so far as engine code. Builtins written in JS
@@ -858,11 +857,6 @@ impl ChunkArena {
 
     pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
         id.0.get() as usize <= self.builtin_len
-    }
-
-    /// Records the fast-register high-water mark used while compiling `id`.
-    pub(crate) fn set_fast_regs(&mut self, id: ChunkId, high: u16) {
-        self.fast_regs.insert(id, high);
     }
 
     /// Replaces a stub chunk in place with the newly compiled root popped from the end.
@@ -885,9 +879,6 @@ impl ChunkArena {
             self.chunks.push(last);
             return false;
         }
-        if let Some(value) = self.fast_regs.remove(&root) {
-            self.fast_regs.insert(target, value);
-        }
         let mut storage = last.storage;
         if let ChunkStorage::Resident(body) = &mut storage {
             body.flags.0 |= ChunkFlags::HAS_RUN;
@@ -896,6 +887,8 @@ impl ChunkArena {
             return false;
         };
         slot.storage = storage;
+        // The stub had fewer registers. Whatever a call wants to know is worked out again.
+        slot.entry = Entry::default();
         true
     }
 
@@ -904,11 +897,6 @@ impl ChunkArena {
         for chunk in self.chunks.iter_mut().skip(first) {
             chunk.source_url = Some(url.to_owned());
         }
-    }
-
-    /// Returns the fast-register high-water mark for chunk `id`, when known.
-    pub(crate) fn fast_regs(&self, id: ChunkId) -> Option<u16> {
-        self.fast_regs.get(&id).copied()
     }
 
     /// Returns a shared reference to `id`.

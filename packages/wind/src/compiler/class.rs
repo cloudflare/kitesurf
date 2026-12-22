@@ -214,8 +214,9 @@ impl<'a> Compiler<'a> {
                 Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
                 None => 0,
             };
+            let has_fields = hidden_fields.is_some();
             let ctor_chunk =
-                self.compile_constructor_chunk(parent, ctor_func, derived, hidden_fields, span)?;
+                self.compile_constructor_chunk(parent, ctor_func, derived, has_fields, span)?;
             let ctor_idx = self.push_child_chunk(ctor_chunk)?;
             let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
             self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
@@ -571,8 +572,7 @@ impl<'a> Compiler<'a> {
             self.begin_synthetic_function(parent, span)?;
             for (atom, kind) in collect_function_vars(self.arena, &stmts, false) {
                 if self.local_binding(atom).is_none() {
-                    let (reg, wide) = self.alloc_local_slot(span)?;
-                    self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+                    self.declare_undefined_var(atom, kind, span)?;
                 }
             }
             let mut lexicals = collect_block_lexicals(self.arena, &stmts);
@@ -640,7 +640,7 @@ impl<'a> Compiler<'a> {
         parent: usize,
         func: Option<FnId>,
         derived: bool,
-        hidden_fields: Option<Atom>,
+        has_fields: bool,
         span: Span,
     ) -> Result<ChunkId, JsError> {
         let flags = if derived {
@@ -653,8 +653,8 @@ impl<'a> Compiler<'a> {
             Some(id) => self.compile_child_function(id, parent, flags)?,
             None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
         };
-        if let Some(hidden) = hidden_fields {
-            self.patch_constructor_fields(chunk, hidden, derived && !explicit, span)?;
+        if has_fields {
+            self.patch_constructor_fields(chunk, derived && !explicit, span)?;
         }
         Ok(chunk)
     }

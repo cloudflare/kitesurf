@@ -522,17 +522,12 @@ fn run_prologue_frame_inner(
 ) -> Result<(), JsError> {
     let frames_len = vm.frames.len();
     let handles_len = vm.handle_stack.len();
-    let (max_regs, strict) = vm
-        .chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .map_or((1, false), |body| {
-            (
-                usize::from(body.max_regs).max(1).max(args.len() + 1),
-                body.flags.has(ChunkFlags::STRICT),
-            )
-        });
-    crate::vm::call::push_invoke_frame(vm, closure, chunk, max_regs, strict, this, args)?;
+    crate::vm::call::push_invoke_frame(vm, closure, chunk, this, args)?;
+    // The generator takes over all registers of this frame. What earlier calls left in them
+    // would then stay alive for as long as the generator does.
+    let first_free = vm.top_reg_base() + 1 + args.len();
+    let end = vm.register_top();
+    vm.regs[first_free..end].fill(Value::UNDEFINED);
     if let Some(gen_id) = gen_id {
         let cold_idx = vm.cold_frames.len() as u16;
         let mut cold = CallFrameCold::new();

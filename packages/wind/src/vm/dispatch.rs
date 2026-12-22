@@ -5,19 +5,21 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, IcKind, JUMP_WHEN_TRUE, Opcode, PrimKind,
-    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, IcKind, JUMP_WHEN_TRUE, NO_RECEIVER,
+    Opcode, PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx,
 };
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ObjectId, Value};
+use crate::value::{ObjectId, Value};
 
 use super::dispatch_cold::{
     BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
     compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
     fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
-    fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
-    own_inline_get, strict_eq_fast,
+    fast_read_upval, fast_set_elem, fast_sub, fast_write_upval, mod_op, own_inline_get,
+    strict_eq_fast,
 };
+use super::call::fast_return;
 use super::compare_jumps::{compare_slow, compare_values, is_prim};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop};
@@ -25,7 +27,7 @@ use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 macro_rules! reload_top {
     ($vm:expr, $pin:expr, $pc:expr, $chunk:expr, $base:expr) => {
-        if !$pin.reload_after_exception($vm, &mut $chunk, &mut $pc, &mut $base) {
+        if !$pin.reload_top($vm, &mut $chunk, &mut $pc, &mut $base) {
             return RunStep::Return(Value::UNDEFINED);
         }
     };
@@ -64,12 +66,6 @@ macro_rules! apply_void_result {
 macro_rules! apply_call_result {
     ($vm:expr, $pin:expr, $result:expr, $pc:expr, $chunk:expr, $base:expr, $dest:expr) => {
         match $result {
-            CallOutcome::Pushed => {
-                if !$pin.reload_chunk_into($vm, &mut $chunk, &mut $pc, &mut $base) {
-                    exception::fetch_error($vm, $chunk, $pc);
-                    return RunStep::Return(Value::UNDEFINED);
-                }
-            }
             CallOutcome::Value(value) => {
                 $pin.reload_regs($vm);
                 $pin.reload_cells($vm);
@@ -78,7 +74,9 @@ macro_rules! apply_call_result {
                     $pin.set_reg(index, value);
                 }
             }
-            CallOutcome::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
+            CallOutcome::Pushed | CallOutcome::Caught => {
+                reload_top!($vm, $pin, $pc, $chunk, $base)
+            }
             CallOutcome::Unhandled => return RunStep::Return(Value::UNDEFINED),
         }
     };
@@ -145,29 +143,6 @@ macro_rules! jump_delta {
 use super::cold_ops;
 use super::exception;
 
-impl Pin {
-    #[inline(always)]
-    fn reload_chunk_into(
-        &mut self,
-        vm: &mut Vm,
-        chunk: &mut ChunkId,
-        pc: &mut u32,
-        base: &mut usize,
-    ) -> bool {
-        let Some(frame) = vm.frames.last().copied() else {
-            return false;
-        };
-        *pc = frame.pc;
-        *chunk = frame.chunk;
-        *base = frame.reg_base as usize;
-        let ok = self.reload_chunk(vm, frame.chunk);
-        self.reload_regs(vm);
-        self.reload_cells(vm);
-        self.reload_closure(vm, frame.closure);
-        ok
-    }
-}
-
 macro_rules! bit_arm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $reg_base:expr, $ipc:expr,
      $pc:expr, $chunk:expr) => {{
@@ -222,7 +197,7 @@ impl Vm {
         let mut pc = top.pc;
         let tier_threshold = self.tier_up.threshold;
         let mut back_edges: u32 = 0;
-        let Some(mut pin) = Pin::new(self, chunk_id) else {
+        let Some(mut pin) = Pin::new(self) else {
             exception::fetch_error(self, chunk_id, pc);
             return RunStep::Return(Value::UNDEFINED);
         };
@@ -230,7 +205,7 @@ impl Vm {
         loop {
             let ipc = pc;
             // SAFETY: verify_chunk bounds every jump target and instruction
-            // stream inside code, reload_chunk checks a terminal Return, and
+            // stream inside code, Entry::of checks a terminal Return, and
             // the active frame pins the chunk so code stays resident.
             let word = unsafe { *pin.code.add(ipc as usize) };
             pc = ipc + 1;
@@ -618,6 +593,9 @@ impl Vm {
                 Opcode::Call => {
                     let a = decode_a(word);
                     let argc = decode_b(word);
+                    if decode_c(word) == NO_RECEIVER {
+                        pin.set_reg(reg_base + usize::from(a) + 1, Value::UNDEFINED);
+                    }
                     let callee = pin.reg(reg_base + usize::from(a));
                     if let Some(callee_id) = callee.as_object()
                         && let Some((chunk, new_base)) = super::call::push_closure_fast(
@@ -629,11 +607,7 @@ impl Vm {
                         pc = 0;
                         continue;
                     }
-                    let result = if callee.is_object() {
-                        super::call::call_known(self, host, callee, a, argc, ipc, pc)
-                    } else {
-                        super::call::call_ic(self, host, a, argc, ipc, pc)
-                    };
+                    let result = super::call::call_known(self, host, callee, a, argc, ipc, pc);
                     apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::CallMethodIc => {
@@ -700,7 +674,11 @@ impl Vm {
                 }
                 Opcode::Return => {
                     let a = decode_a(word);
-                    let value = pin.reg(reg_base + usize::from(a));
+                    let value = if decode_bx(word) == RETURN_UNDEFINED {
+                        Value::UNDEFINED
+                    } else {
+                        pin.reg(reg_base + usize::from(a))
+                    };
                     if fast_return(self, &mut pin, value, &mut pc, &mut chunk_id, &mut reg_base) {
                         continue;
                     }

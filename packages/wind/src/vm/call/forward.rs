@@ -18,9 +18,23 @@ use super::super::dispatch_cold::Pin;
 use super::super::frame::CallFrame;
 use super::super::property::is_callable;
 use super::super::{CallOutcome, Vm, arguments};
-use super::{CallSite, body_of, call_ic, current_site, ensure_regs, fail_call, push_closure_fast};
+use super::{CallSite, body_of, call_ic, current_site, fail_call, push_closure_fast};
 
 type Args = SmallVec<[Value; 8]>;
+
+/// Whether `resolve` has anything to look at. Most calls that get this far are of other
+/// built-ins, and reading their arguments twice would be a good part of a short one.
+#[inline]
+pub(super) fn may_forward(vm: &Vm, callee: ObjectId) -> bool {
+    match vm.heap.kind_of(callee) {
+        ObjectKind::Closure => true,
+        ObjectKind::NativeFn => {
+            let forwarding = [vm.intrinsics.function_call, vm.intrinsics.function_apply];
+            forwarding.contains(&Some(callee))
+        }
+        _ => false,
+    }
+}
 
 /// Returns the function that a call of `callee` ends up calling. `apply` can be given itself
 /// and its own arguments, so this stops early and leaves the rest to the native functions.
@@ -148,7 +162,7 @@ fn make_room(vm: &mut Vm, site: CallSite, argc: usize) -> Option<()> {
     if end > usize::from(u8::MAX) {
         return None;
     }
-    ensure_regs(vm, site.caller_base + end);
+    vm.claim_registers(site.caller_base + end);
     Some(())
 }
 

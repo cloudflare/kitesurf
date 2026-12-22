@@ -876,11 +876,7 @@ impl<'a> Compiler<'a> {
                 .last()
                 .is_some_and(|&stmt| stmt_terminates(arena, stmt))
             {
-                let mark = self.temp_mark();
-                let dst = self.alloc_temp(span)?;
-                self.emit_undefined(dst, span);
-                self.emit_abx(Opcode::Return, dst, 0, span);
-                self.free_temps(mark);
+                self.emit_implicit_return(is_generator, span)?;
             }
         }
         self.finalize_function(params_range)

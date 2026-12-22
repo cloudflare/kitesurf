@@ -291,7 +291,6 @@ pub struct Vm {
     work_remainder: u64,
     regex_work_remainder: u64,
     pub tier_up: TierUpState,
-    pub active_frames: u32,
     pub(crate) native_depth: u32,
     pub(crate) stack_base: usize,
     pub(crate) stack_weight: u32,
@@ -359,7 +358,6 @@ impl Vm {
             work_remainder: 0,
             regex_work_remainder: 0,
             tier_up: TierUpState::default(),
-            active_frames: 0,
             native_depth: 0,
             stack_base: 0,
             stack_weight: 0,
@@ -556,7 +554,7 @@ impl Vm {
     }
 
     fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
-        for &value in &self.regs {
+        for &value in self.live_registers() {
             visit(value);
         }
         for frame in &self.frames {
@@ -656,6 +654,7 @@ impl Vm {
     /// Runs a full mark-sweep collection rooted at VM state.
     pub fn collect_garbage(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
+        self.drop_unused_registers();
         let roots = self.collect_roots();
         crate::gc::collect(&mut self.heap, &roots, host)
     }
@@ -925,18 +924,10 @@ impl Drop for VmRunGuard<'_> {
         while self.vm.frames.len() > self.frames_len {
             call::pop_frame_after_panic(self.vm);
         }
-        if let Some(caller) = self.vm.frames.last().copied() {
-            let top = call::caller_top(self.vm, caller);
-            if self.vm.regs.len() < top {
-                self.vm.regs.resize(top, Value::UNDEFINED);
-            } else {
-                self.vm.regs.truncate(top);
-            }
-        } else {
-            self.vm.regs.clear();
-        }
+        // A function further down can own more registers than the one that is on top now, which
+        // got its own in the middle of those.
+        self.vm.drop_unused_registers();
         self.vm.handle_stack.truncate(self.handle_len);
-        self.vm.active_frames = self.vm.frames.len() as u32;
         self.vm.clear_pending();
     }
 }
@@ -964,9 +955,10 @@ impl Vm {
         let base = self.enter_roots();
         let id = self.heap.alloc_object(SlabClass::Class0, *header);
         self.heap.roots.push(Value::from_object(id));
+        let chunk = data.chunk;
         let index = self.heap.alloc_closure(data);
         let mut patched = self.heap.header(id);
-        patched.payload = u64::from(index);
+        patched.payload = call::closure_payload(index, chunk);
         self.heap.set_header(id, &patched);
         self.exit_roots(base);
         id

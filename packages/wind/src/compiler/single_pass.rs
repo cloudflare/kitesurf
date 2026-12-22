@@ -317,7 +317,6 @@ impl<'a> SinglePass<'a> {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
             used_scratch: false,
@@ -662,11 +661,7 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn finish_block_function(&mut self, parent: usize, terminated: bool) -> R<ChunkId> {
         if !terminated {
-            let mark = self.temp_mark();
-            let dst = self.alloc_temp()?;
-            self.emit_undefined(dst, Span::default());
-            self.emit_abx(Opcode::Return, dst, 0, Span::default());
-            self.free_temps(mark);
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, Span::default());
         }
         self.finish_function(parent)
     }

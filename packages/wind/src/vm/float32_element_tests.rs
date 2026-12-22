@@ -8,13 +8,13 @@
 use crate::DefaultHost;
 use crate::compiler::bytecode::{Opcode, encode_abx};
 use crate::realm::Realm;
-use crate::value::{CANON_NAN, ChunkId, ObjectId, Value};
+use crate::value::{CANON_NAN, ObjectId, Value};
+use crate::vm::call::push_entry_frame;
 use crate::vm::dispatch_cold::{Pin, fast_get_elem, fast_set_elem};
 use crate::vm::property::{typed_array_get, typed_array_set_numeric};
 
 struct Fixture {
     realm: Realm,
-    chunk: ChunkId,
     floats: ObjectId,
     words: ObjectId,
 }
@@ -30,9 +30,9 @@ impl Fixture {
         let words = global("var words = new Uint32Array(floats.buffer); words");
         let code = vec![encode_abx(Opcode::Return, 0, 0)];
         let chunk = realm.vm.register_chunk(super::body(1, code));
+        push_entry_frame(&mut realm.vm, chunk, Value::UNDEFINED, &[]).expect("frame");
         Self {
             realm,
-            chunk,
             floats,
             words,
         }
@@ -40,14 +40,14 @@ impl Fixture {
 
     fn fast_get(&mut self, index: i32) -> Option<Value> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm, self.chunk).expect("pin");
+        let pin = Pin::new(vm).expect("pin");
         let target = Value::from_object(self.floats);
         fast_get_elem(&pin, vm, target, Value::from_i32(index))
     }
 
     fn fast_set(&mut self, index: i32, value: Value) -> Option<bool> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm, self.chunk).expect("pin");
+        let pin = Pin::new(vm).expect("pin");
         let target = Value::from_object(self.floats);
         fast_set_elem(&pin, vm, target, Value::from_i32(index), value)
     }

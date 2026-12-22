@@ -709,11 +709,11 @@ fn spilled_parameters_bind_wide_slots() {
         if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
             && atoms.resolve(body.name) == Some("f")
         {
-            found = Some((id, body));
+            found = Some(body);
             break;
         }
     }
-    let (id, body) = found.expect("function f chunk");
+    let body = found.expect("function f chunk");
     let mut get_wide = 0;
     let mut set_wide = 0;
     let mut pc = 0;
@@ -734,8 +734,6 @@ fn spilled_parameters_bind_wide_slots() {
     }
     assert!(get_wide > 0);
     assert!(set_wide > 0);
-    let fast_regs = chunks.fast_regs(id).expect("fast_regs");
-    assert!(fast_regs <= 65, "fast_regs {fast_regs}");
 }
 
 #[test]

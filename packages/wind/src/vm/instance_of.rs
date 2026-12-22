@@ -11,7 +11,7 @@ use crate::heap::{ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
-use super::call::closure_flags;
+use super::call::{closure_flags, fast_prototype};
 use super::call_cold::BOUND_CHUNK_FLAG;
 use super::property::read_own_slot;
 
@@ -102,6 +102,20 @@ fn own_prototype(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> 
         remember(vm, header.shape)?
     };
     Some(read_own_slot(vm, id, header, slot))
+}
+
+/// Reads the prototype that `new` gives an instance, which is `Some(None)` when `prototype` is
+/// not an object. `None` means that reading it could run code of the page.
+#[inline]
+pub(super) fn constructor_prototype(vm: &mut Vm, id: ObjectId) -> Option<Option<ObjectId>> {
+    let header = vm.heap.header(id);
+    let known = vm.constructor_shapes.0[header.shape.0 as usize % REMEMBERED];
+    if known.shape == header.shape {
+        return Some(read_own_slot(vm, id, header, known.prototype).as_object());
+    }
+    let found = fast_prototype(vm, id, Atom::PROTOTYPE)?;
+    let _ = remember(vm, header.shape);
+    Some(found)
 }
 
 #[cold]
