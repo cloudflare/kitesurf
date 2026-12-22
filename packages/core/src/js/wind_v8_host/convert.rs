@@ -25,7 +25,7 @@ use crate::js::wind_bridge::WindBridgeHost;
 mod helpers;
 
 pub(super) use helpers::host_object_for_slot;
-use helpers::{attach_host_proto, js_has_surrogates, wind_string_lossy};
+use helpers::{attach_host_proto, js_has_surrogates};
 
 const MAX_DEPTH: u32 = 32;
 const UTF16_CHUNK_UNITS: usize = 8192;
@@ -36,6 +36,7 @@ pub(super) fn with_active_host<T>(
     fallback: T,
     run: impl FnOnce(&mut Vm, &mut WindBridgeHost<V8Host>) -> T,
 ) -> T {
+    super::buffers::after_v8_call(shared);
     with_active_vm(shared, fallback, |vm| with_nested_host(vm, shared, run))
 }
 
@@ -337,172 +338,15 @@ pub(super) fn v8_intrinsic_proto(
     classes::v8_class_to_wind(vm, shared, value)
 }
 
-fn read_wind_bytes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, view: Value) -> Option<Vec<u8>> {
-    let length = prop_named(vm, host, view, "length")?.as_f64()? as usize;
-    let mut bytes = Vec::with_capacity(length);
-    for index in 0..length {
-        let key = Value::from_i32(index as i32);
-        let value = get_element(vm, host, view, key).ok()?;
-        bytes.push(value.as_f64()? as u8);
-    }
-    Some(bytes)
-}
-
-fn wind_bytes(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    id: ObjectId,
-) -> Option<Vec<u8>> {
-    let kind = vm.heap.kind_of(id);
-    let ctor = global_value(vm, "Uint8Array")?;
-    if kind == wind::heap::ObjectKind::ArrayBuffer {
-        let view = vm.construct_value(host, ctor, &[value]).ok()?;
-        return read_wind_bytes(vm, host, view);
-    }
-    if kind != wind::heap::ObjectKind::TypedArray {
-        return None;
-    }
-    let buffer = prop_named(vm, host, value, "buffer")?;
-    let offset = prop_named(vm, host, value, "byteOffset")?.as_f64()? as i32;
-    let length = prop_named(vm, host, value, "byteLength")?.as_f64()? as i32;
-    let view = vm
-        .construct_value(
-            host,
-            ctor,
-            &[buffer, Value::from_i32(offset), Value::from_i32(length)],
-        )
-        .or_else(|_| vm.construct_value(host, ctor, &[value]))
-        .ok()?;
-    read_wind_bytes(vm, host, view)
-}
-
-#[derive(Clone, Copy)]
-enum V8TypedArray {
-    Int8,
-    Uint8,
-    Uint8Clamped,
-    Int16,
-    Uint16,
-    Int32,
-    Uint32,
-    Float32,
-    Float64,
-    Float16,
-    BigInt64,
-    BigUint64,
-}
-
-impl V8TypedArray {
-    fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "Int8Array" => Self::Int8,
-            "Uint8Array" => Self::Uint8,
-            "Uint8ClampedArray" => Self::Uint8Clamped,
-            "Int16Array" => Self::Int16,
-            "Uint16Array" => Self::Uint16,
-            "Int32Array" => Self::Int32,
-            "Uint32Array" => Self::Uint32,
-            "Float32Array" => Self::Float32,
-            "Float64Array" => Self::Float64,
-            "Float16Array" => Self::Float16,
-            "BigInt64Array" => Self::BigInt64,
-            "BigUint64Array" => Self::BigUint64,
-            _ => return None,
-        })
-    }
-
-    fn elem_size(self) -> usize {
-        match self {
-            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
-            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
-            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
-        }
-    }
-
-    fn view(self, buffer: &JsValue, length: u32) -> JsValue {
-        match self {
-            Self::Int8 => {
-                js_sys::Int8Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Uint8 => {
-                js_sys::Uint8Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Uint8Clamped => {
-                js_sys::Uint8ClampedArray::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Int16 => {
-                js_sys::Int16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Uint16 => {
-                js_sys::Uint16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Int32 => {
-                js_sys::Int32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Uint32 => {
-                js_sys::Uint32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Float32 => {
-                js_sys::Float32Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Float64 => {
-                js_sys::Float64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::Float16 => {
-                js_sys::Float16Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::BigInt64 => {
-                js_sys::BigInt64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-            Self::BigUint64 => {
-                js_sys::BigUint64Array::new_with_byte_offset_and_length(buffer, 0, length).into()
-            }
-        }
-    }
-}
-
-fn wind_typed_array_kind(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Option<V8TypedArray> {
-    let ctor = prop_named(vm, host, value, "constructor")?;
-    let name_value = prop_named(vm, host, ctor, "name")?;
-    let name = wind_string_lossy(vm, name_value)?;
-    V8TypedArray::from_name(&name)
-}
-
-fn wind_uint8_to_v8(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    id: ObjectId,
-) -> Option<JsValue> {
-    let bytes = wind_bytes(vm, host, value, id)?;
-    let byte_len = u32::try_from(bytes.len()).ok()?;
-    let buffer_js: JsValue = js_sys::ArrayBuffer::new(byte_len).into();
-    let bytes_view = js_sys::Uint8Array::new(&buffer_js);
-    bytes_view.copy_from(&bytes);
-    if vm.heap.kind_of(id) == wind::heap::ObjectKind::ArrayBuffer {
-        return Some(buffer_js);
-    }
-    let Some(kind) = wind_typed_array_kind(vm, host, value) else {
-        return Some(bytes_view.into());
-    };
-    let length = u32::try_from(bytes.len() / kind.elem_size()).ok()?;
-    Some(kind.view(&buffer_js, length))
-}
-
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
+    let _guard = super::buffers::BinaryCrossing::enter(shared, false);
     v8_to_wind_in(vm, &mut DefaultHost, shared, value, 0)
 }
 
 pub(super) fn v8_to_wind_in(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     shared: &SharedRef,
     value: &JsValue,
     _depth: u32,
@@ -546,6 +390,11 @@ pub(super) fn v8_to_wind_in(
     if let Some(proto) = v8_intrinsic_proto(vm, shared, value) {
         return proto;
     }
+    if !value.is_function() {
+        if let Some(binary) = super::buffers::v8_binary_to_wind(vm, host, shared, value) {
+            return binary;
+        }
+    }
     if value.is_function() {
         return host_object_value(vm, shared, value, true);
     }
@@ -557,6 +406,7 @@ pub(crate) fn wind_to_v8(vm: &mut Vm, shared: &SharedRef, value: Value) -> JsVal
     if let Some(converted) = wind_fast_to_v8(vm, shared, value) {
         return converted;
     }
+    let _guard = super::buffers::BinaryCrossing::enter(shared, true);
     with_nested_host(vm, shared, |vm, host| {
         wind_to_v8_in(vm, host, shared, value, 0)
     })
@@ -617,7 +467,7 @@ pub(super) fn wind_to_v8_in(
         wind::heap::ObjectKind::ArrayBuffer | wind::heap::ObjectKind::TypedArray
     );
     if bytes && depth < MAX_DEPTH {
-        if let Some(converted) = wind_uint8_to_v8(vm, host, value, id) {
+        if let Some(converted) = super::buffers::wind_binary_to_v8(vm, host, shared, id, kind) {
             return converted;
         }
     }

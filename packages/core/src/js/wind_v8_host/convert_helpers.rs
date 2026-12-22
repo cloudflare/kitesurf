@@ -10,11 +10,6 @@ use wind::vm::Vm;
 
 use super::super::handles::{SharedRef, VmSwap};
 
-pub(super) fn wind_string_lossy(vm: &Vm, value: Value) -> Option<String> {
-    let id = value.as_string()?;
-    Some(String::from_utf16_lossy(&vm.heap.string_code_units(id)))
-}
-
 pub(super) fn js_has_surrogates(value: &JsValue) -> bool {
     let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
     let Ok(test) = Reflect::get(&regexp, &JsValue::from_str("test")) else {

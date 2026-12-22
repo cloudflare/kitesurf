@@ -15,6 +15,7 @@ use wind::error::JsError;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
+use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
@@ -83,6 +84,7 @@ pub(crate) struct Shared {
     keys: Vec<Rc<str>>,
     key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
+    pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
     pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
     proxy_ids: js_sys::WeakMap<JsValue, JsValue>,
@@ -156,6 +158,7 @@ struct V8IntrinsicSnapshot {
     array_for_each: JsValue,
     queue_microtask: JsValue,
     classes: Rc<V8Classes>,
+    binary: Option<Rc<BinaryIntrinsics>>,
 }
 
 pub(super) fn global_value(name: &str) -> JsValue {
@@ -215,6 +218,7 @@ impl V8IntrinsicSnapshot {
             error_proto,
             error_protos,
             classes: Rc::new(V8Classes::capture()),
+            binary: BinaryIntrinsics::capture(),
         }
     }
 }
@@ -274,6 +278,7 @@ impl Shared {
             keys: Vec::new(),
             key_ids: HashMap::new(),
             wind_objs: HashMap::new(),
+            binary: BinaryState::new(snap.binary),
             proxy_handles: vec![None],
             proxy_by_target: js_sys::WeakMap::new_typed(),
             proxy_ids: js_sys::WeakMap::new_typed(),
@@ -430,6 +435,7 @@ impl Shared {
             self.released_v8 += 1;
         }
         self.wind_objs.remove(&raw);
+        self.binary.release(raw);
     }
 
     /// Interns property key text and returns its stable bridge id.
@@ -741,6 +747,7 @@ impl<'a> VmSwap<'a> {
     }
 
     fn finish_enter(vm: &'a mut Vm, shared: SharedRef, weight: u32) -> Self {
+        super::buffers::before_v8_entry(&shared);
         let placeholder = PLACEHOLDER_VMS
             .with(|slot| slot.borrow_mut().pop())
             .unwrap_or_default();
@@ -765,6 +772,7 @@ impl Drop for VmSwap<'_> {
             }
             self.vm.leave_stack_guard(self.weight);
         }
+        super::buffers::after_v8_call(&self.shared);
     }
 }
 

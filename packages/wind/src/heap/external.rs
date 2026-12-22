@@ -1,0 +1,109 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Buffers and views whose bytes live in the host.
+
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
+
+use crate::host::HostHandle;
+use crate::value::ObjectId;
+
+const ENTRY_BYTES: usize = 32;
+
+/// Host handle, cached byte length, and view ids for an external ArrayBuffer.
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalBuffer {
+    pub handle: HostHandle,
+    pub len: u32,
+    pub views: FxHashSet<ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExternalView {
+    pub handle: HostHandle,
+    pub object: ObjectId,
+    pub buffer: ObjectId,
+}
+
+/// External entries by arena slot. `bytes` includes what the host keeps alive for them, so that
+/// small wrappers of large buffers still lead to a collection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternalBinary {
+    buffers: FxHashMap<u32, ExternalBuffer>,
+    views: FxHashMap<u32, ExternalView>,
+    bytes: usize,
+}
+
+impl ExternalBinary {
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn buffer(&self, slot: u32) -> Option<&ExternalBuffer> {
+        self.buffers.get(&slot)
+    }
+
+    pub(crate) fn view(&self, slot: u32) -> Option<&ExternalView> {
+        self.views.get(&slot)
+    }
+
+    pub(crate) fn insert_buffer(&mut self, slot: u32, buffer: ExternalBuffer) {
+        self.bytes += ENTRY_BYTES + buffer.len as usize;
+        if let Some(old) = self.buffers.insert(slot, buffer) {
+            self.bytes -= ENTRY_BYTES + old.len as usize;
+        }
+    }
+
+    pub(crate) fn remove_buffer(&mut self, slot: u32) -> Option<ExternalBuffer> {
+        let old = self.buffers.remove(&slot)?;
+        self.bytes -= ENTRY_BYTES + old.len as usize;
+        Some(old)
+    }
+
+    pub(crate) fn insert_view(&mut self, slot: u32, view: ExternalView) {
+        if self.views.insert(slot, view).is_none() {
+            self.bytes += ENTRY_BYTES;
+        }
+    }
+
+    pub(crate) fn remove_view(&mut self, slot: u32) -> Option<ExternalView> {
+        let old = self.views.remove(&slot)?;
+        self.bytes -= ENTRY_BYTES;
+        Some(old)
+    }
+
+    /// Records the current length of a buffer and returns whether it changed.
+    pub(crate) fn set_len(&mut self, slot: u32, len: u32) -> bool {
+        let Some(buffer) = self.buffers.get_mut(&slot) else {
+            return false;
+        };
+        if buffer.len == len {
+            return false;
+        }
+        self.bytes = self.bytes - buffer.len as usize + len as usize;
+        buffer.len = len;
+        true
+    }
+
+    pub(crate) fn link_view(&mut self, slot: u32, view: ObjectId) {
+        if let Some(buffer) = self.buffers.get_mut(&slot) {
+            buffer.views.insert(view);
+        }
+    }
+
+    pub(crate) fn unlink_view(&mut self, slot: u32, view: ObjectId) {
+        if let Some(buffer) = self.buffers.get_mut(&slot) {
+            buffer.views.remove(&view);
+        }
+    }
+
+    pub(super) fn accounting_exact(&self) -> bool {
+        let buffers = self.buffers.values();
+        let lengths: usize = buffers.map(|buffer| buffer.len as usize).sum();
+        let entries = self.buffers.len() + self.views.len();
+        self.bytes == lengths + entries * ENTRY_BYTES
+    }
+}

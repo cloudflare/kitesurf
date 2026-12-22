@@ -628,7 +628,7 @@ impl Vm {
             self.intrinsics.data_view_proto,
         ]
         .into_iter()
-        .chain(self.intrinsics.typed_array_protos.into_iter())
+        .chain(self.intrinsics.typed_array_protos)
         .chain(self.intrinsics.host_classes.into_iter().flatten())
         .flatten()
         {

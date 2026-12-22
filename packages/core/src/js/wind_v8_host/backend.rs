@@ -10,7 +10,7 @@ use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::DefaultHost;
 use wind::error::{ErrorKind, JsError};
-use wind::host::{HostHandle, PropDesc, RejectionOp};
+use wind::host::{BufferViewSpec, HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
@@ -19,7 +19,10 @@ use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
 
-fn enter_crossing<'a>(vm: &'a mut Vm, shared: &SharedRef) -> Result<VmSwap<'a>, JsError> {
+pub(super) fn enter_crossing<'a>(
+    vm: &'a mut Vm,
+    shared: &SharedRef,
+) -> Result<VmSwap<'a>, JsError> {
     VmSwap::enter(vm, shared.clone()).ok_or_else(crossing_error)
 }
 
@@ -466,7 +469,10 @@ impl V8HostCallbacks for V8Host {
                 _ => state.v8_classes.proto(class)?.clone(),
             }
         };
-        let desc = own_descriptor(&proto, &JsValue::from_str(key))?;
+        let desc = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            own_descriptor(&proto, &JsValue::from_str(key))
+        }?;
         let method = field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?;
         let method: Function = method.dyn_into().ok()?;
         let this_js = wind_to_v8(vm, &self.shared, this);
@@ -772,6 +778,60 @@ impl V8HostCallbacks for V8Host {
     fn on_swept(&mut self, slot: u32) {
         self.shared.borrow_mut().release_v8_handle(slot);
         crate::js::wind_dom_fastpath::evict_handle(HostHandle::new(slot));
+    }
+
+    fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        super::buffers::host_buffer_len(&self.shared, h.raw())
+    }
+
+    fn host_view_len(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        is_data_view: bool,
+    ) -> Option<(u32, u32)> {
+        super::buffers::host_view_len(&self.shared, h, is_data_view)
+    }
+
+    fn host_buffer_read(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        offset: u32,
+        out: &mut [u8],
+    ) -> bool {
+        super::buffers::host_buffer_read(&self.shared, h.raw(), offset, out)
+    }
+
+    fn host_buffer_write(&mut self, _vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool {
+        super::buffers::host_buffer_write(&self.shared, h.raw(), offset, src)
+    }
+
+    fn host_buffer_op(
+        &mut self,
+        vm: &mut Vm,
+        h: HostHandle,
+        view: Option<BufferViewSpec>,
+        method: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        let shared = self.shared.clone();
+        super::buffer_calls::host_buffer_op(vm, &shared, h, view, method, args)
+    }
+
+    fn on_external_swept(&mut self, h: HostHandle) {
+        let shared = self.shared.clone();
+        shared.borrow_mut().release_v8_handle(h.raw());
+    }
+
+    fn buffer_entry(&mut self) {
+        let shared = self.shared.clone();
+        super::buffers::after_v8_call(&shared);
+    }
+
+    fn buffer_exit(&mut self) {
+        let shared = self.shared.clone();
+        super::buffers::before_v8_entry(&shared);
     }
 
     fn dom_fast_get(&mut self, vm: &mut Vm, slot: u32, key_id: u32) -> Option<Value> {

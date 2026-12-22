@@ -8,6 +8,7 @@ pub(crate) mod accounting;
 pub(crate) mod arena;
 pub mod data;
 mod elements;
+pub(crate) mod external;
 mod ordered;
 #[cfg(test)]
 mod tests;
@@ -290,19 +291,6 @@ impl ObjHeader {
     }
 }
 
-/// V8 handle, cached byte length, and view ids for an external ArrayBuffer.
-#[derive(Clone, Debug)]
-pub(crate) struct ExternalBuffer {
-    pub handle: HostHandle,
-    pub len: u32,
-    pub views: Vec<ObjectId>,
-}
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ExternalView {
-    pub handle: HostHandle,
-    pub object: ObjectId,
-    pub buffer: ObjectId,
-}
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
 #[derive(Clone)]
 pub struct Heap {
@@ -338,8 +326,7 @@ pub struct Heap {
     pub(crate) arguments: Arena<ArgumentsData>,
     pub(crate) stack_traces: Arena<StackTraceData>,
     pub(crate) stack_trace_objects: FxHashMap<ObjectId, u32>,
-    pub(crate) external_buffers: FxHashMap<u32, ExternalBuffer>,
-    pub(crate) external_views: FxHashMap<u32, ExternalView>,
+    pub(crate) external: external::ExternalBinary,
     pub(crate) roots: RootStack,
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
@@ -390,8 +377,7 @@ impl Heap {
             arguments: Arena::new(),
             stack_traces: Arena::new(),
             stack_trace_objects: FxHashMap::default(),
-            external_buffers: FxHashMap::default(),
-            external_views: FxHashMap::default(),
+            external: external::ExternalBinary::default(),
             roots: RootStack::new(),
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),
@@ -422,7 +408,9 @@ impl Heap {
 
     pub(crate) fn record_gc(&mut self) {
         self.gc_count += 1;
-        self.gc_threshold = (self.live_bytes().saturating_mul(10) / 7).max(MIN_GC_THRESHOLD);
+        let external = self.external.bytes();
+        let owned = self.live_bytes() - external;
+        self.gc_threshold = (owned.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD) + external;
     }
 
     /// Returns per-class allocation counts since the last collection.

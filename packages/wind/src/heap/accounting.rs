@@ -5,7 +5,7 @@
 //! Heap live-byte accounting across object cells, strings, and owned buffers.
 
 impl super::Heap {
-    /// Returns live object cell bytes plus every owned buffer's accounted bytes.
+    /// Returns live object cell bytes, owned buffers and the host memory that wrappers keep alive.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes
@@ -31,6 +31,7 @@ impl super::Heap {
             + self.stack_traces.buffer_bytes()
             + self.symbols.buffer_bytes()
             + self.bigints.buffer_bytes()
+            + self.external.bytes()
     }
 
     /// Returns `true` when every arena's tracked buffer total matches its live slots.
@@ -56,6 +57,7 @@ impl super::Heap {
             && self.stack_traces.accounting_exact()
             && self.symbols.accounting_exact()
             && self.bigints.accounting_exact()
+            && self.external.accounting_exact()
             && self.strings.dynamic.accounting_exact()
     }
 }

@@ -7,9 +7,8 @@
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
 use crate::builtins::R;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{
-    ExternalBuffer, ExternalView, ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData,
-};
+use crate::heap::external::{ExternalBuffer, ExternalView};
+use crate::heap::{ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks};
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
@@ -47,7 +46,7 @@ pub fn external_buffer_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
         return None;
     }
     let payload = vm.heap.header(id).payload as u32;
-    vm.heap.external_buffers.get(&payload).map(|ext| ext.handle)
+    vm.heap.external.buffer(payload).map(|ext| ext.handle)
 }
 
 /// Returns the live byte length of a buffer without borrowing its bytes.
@@ -56,7 +55,7 @@ pub fn buffer_byte_len(vm: &Vm, id: ObjectId) -> usize {
         return 0;
     }
     let payload = vm.heap.header(id).payload as u32;
-    if let Some(ext) = vm.heap.external_buffers.get(&payload) {
+    if let Some(ext) = vm.heap.external.buffer(payload) {
         return ext.len as usize;
     }
     vm.heap
@@ -71,7 +70,7 @@ pub fn external_view_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
         return None;
     }
     let payload = vm.heap.header(id).payload as u32;
-    vm.heap.external_views.get(&payload).map(|view| view.handle)
+    vm.heap.external.view(payload).map(|view| view.handle)
 }
 
 /// Refreshes a buffer's cached length and detach state from V8.
@@ -83,18 +82,12 @@ pub fn sync_external_buffer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Objec
         return;
     };
     let payload = vm.heap.header(id).payload as u32;
-    let mut changed = false;
-    if let Some(ext) = vm.heap.external_buffers.get_mut(&payload) {
-        if ext.len != len {
-            ext.len = len;
-            changed = true;
-        }
-    }
-    if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload) {
-        if data.detached != detached {
-            data.detached = detached;
-            changed = true;
-        }
+    let mut changed = vm.heap.external.set_len(payload, len);
+    if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload)
+        && data.detached != detached
+    {
+        data.detached = detached;
+        changed = true;
     }
     if changed {
         sync_buffer_views(vm, id);
@@ -173,8 +166,8 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
     let buffer_payload = vm.heap.header(buf).payload as u32;
     let Some(views) = vm
         .heap
-        .external_buffers
-        .get(&buffer_payload)
+        .external
+        .buffer(buffer_payload)
         .map(|ext| ext.views.clone())
     else {
         return;
@@ -191,7 +184,7 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
         if view.buffer != Some(buf) {
             continue;
         }
-        let Some(entry) = vm.heap.external_views.get(&payload).copied() else {
+        let Some(entry) = vm.heap.external.view(payload).copied() else {
             continue;
         };
         targets.push((id, payload, entry.handle, view.kind == VIEW_KIND));
@@ -223,6 +216,7 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
 }
 
 /// Allocates an external ArrayBuffer backed by a host buffer.
+#[allow(clippy::too_many_arguments)]
 pub fn alloc_external_buffer(
     vm: &mut Vm,
     handle: HostHandle,
@@ -240,12 +234,12 @@ pub fn alloc_external_buffer(
             bytes: Vec::new(),
             detached: false,
         });
-    vm.heap.external_buffers.insert(
+    vm.heap.external.insert_buffer(
         raw,
         ExternalBuffer {
             handle,
             len,
-            views: Vec::new(),
+            views: Default::default(),
         },
     );
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
@@ -265,6 +259,7 @@ pub fn alloc_external_buffer(
 }
 
 /// Allocates an external TypedArray view over `buffer`.
+#[allow(clippy::too_many_arguments)]
 pub fn alloc_external_typed_array(
     vm: &mut Vm,
     buffer: ObjectId,
@@ -360,13 +355,13 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
         data.bytes = Vec::new();
         data.detached = false;
     }
-    let views = match vm.heap.external_buffers.get(&payload) {
+    let views = match vm.heap.external.buffer(payload) {
         Some(ext) => ext.views.clone(),
-        None => collect_heap_views(vm, id),
+        None => collect_heap_views(vm, id).into_iter().collect(),
     };
     vm.heap
-        .external_buffers
-        .insert(payload, ExternalBuffer { handle, len, views });
+        .external
+        .insert_buffer(payload, ExternalBuffer { handle, len, views });
 }
 
 /// Stores the V8 wrapper handle of a Wind view.
@@ -383,7 +378,7 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     else {
         return;
     };
-    vm.heap.external_views.insert(
+    vm.heap.external.insert_view(
         payload,
         ExternalView {
             handle,
@@ -512,11 +507,7 @@ pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId
         return;
     }
     let payload = vm.heap.header(buffer).payload as u32;
-    if let Some(ext) = vm.heap.external_buffers.get_mut(&payload)
-        && !ext.views.contains(&view)
-    {
-        ext.views.push(view);
-    }
+    vm.heap.external.link_view(payload, view);
 }
 
 fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
@@ -559,8 +550,8 @@ fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool,
     let mut targets = Vec::new();
     if let Some(ids) = vm
         .heap
-        .external_buffers
-        .get(&(vm.heap.header(buf).payload as u32))
+        .external
+        .buffer(vm.heap.header(buf).payload as u32)
         .map(|ext| ext.views.clone())
     {
         for id in ids {
@@ -608,7 +599,7 @@ fn collect_view_target(
     if view.buffer != Some(buf) || view.kind == VIEW_KIND {
         return;
     }
-    if vm.heap.external_views.contains_key(&payload) {
+    if vm.heap.external.view(payload).is_some() {
         return;
     }
     let tracking = header.flags & VIEW_TRACKING != 0;

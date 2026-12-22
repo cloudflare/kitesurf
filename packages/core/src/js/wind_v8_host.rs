@@ -31,6 +31,10 @@ mod cc;
 mod runtime;
 #[path = "wind_v8_host/construct_result.rs"]
 mod construct_result;
+#[path = "wind_v8_host/buffers.rs"]
+mod buffers;
+#[path = "wind_v8_host/buffer_calls.rs"]
+mod buffer_calls;
 
 pub(crate) use dom::{bind as fastpath_bind, mark_special as fastpath_mark_special};
 pub(crate) use dom::stats_json as fastpath_stats;

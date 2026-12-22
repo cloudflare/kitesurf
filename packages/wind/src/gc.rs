@@ -618,7 +618,7 @@ fn sweep_cell<V>(
     let index = payload_index(&header);
     match header.kind {
         ObjectKind::ArrayBuffer => {
-            if let Some(ext) = heap.external_buffers.remove(&index) {
+            if let Some(ext) = heap.external.remove_buffer(index) {
                 host.on_external_object_swept(ext.handle);
             }
         }
@@ -630,7 +630,7 @@ fn sweep_cell<V>(
             if let Some(buffer) = view_buffer {
                 remove_buffer_view(heap, buffer, id);
             }
-            if let Some(entry) = heap.external_views.remove(&index) {
+            if let Some(entry) = heap.external.remove_view(index) {
                 if view_buffer != Some(entry.buffer) {
                     remove_buffer_view(heap, entry.buffer, entry.object);
                 }
@@ -653,9 +653,7 @@ fn remove_buffer_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
         return;
     }
     let payload = heap.header(buffer).payload as u32;
-    if let Some(ext) = heap.external_buffers.get_mut(&payload) {
-        ext.views.retain(|&id| id != view);
-    }
+    heap.external.unlink_view(payload, view);
 }
 
 fn free_owned_resources(heap: &mut Heap, id: ObjectId, header: &ObjHeader) {

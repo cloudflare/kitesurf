@@ -214,6 +214,31 @@ pub trait V8HostCallbacks {
     ) -> Option<Value> {
         None
     }
+    fn host_buffer_len(&mut self, _v: &mut Vm, _h: HostHandle) -> Option<(u32, bool)> {
+        None
+    }
+    fn host_view_len(&mut self, _v: &mut Vm, _h: HostHandle, _dv: bool) -> Option<(u32, u32)> {
+        None
+    }
+    fn host_buffer_read(&mut self, _v: &mut Vm, _h: HostHandle, _o: u32, _out: &mut [u8]) -> bool {
+        false
+    }
+    fn host_buffer_write(&mut self, _v: &mut Vm, _h: HostHandle, _o: u32, _s: &[u8]) -> bool {
+        false
+    }
+    fn host_buffer_op(
+        &mut self,
+        _v: &mut Vm,
+        _h: HostHandle,
+        _view: Option<wind::host::BufferViewSpec>,
+        _method: &str,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
+    fn on_external_swept(&mut self, _h: HostHandle) {}
+    fn buffer_entry(&mut self) {}
+    fn buffer_exit(&mut self) {}
     /// Forwards a promise rejection state change to the V8 host.
     fn on_promise_rejection(&mut self, _vm: &mut Vm, _promise: ObjectId, _op: RejectionOp) {}
     /// Returns the current wall clock in milliseconds since the Unix epoch.
@@ -348,6 +373,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
     /// Invalidates leases and flushes dirty writes when V8 code may have run.
     pub fn v8_entry(&mut self, vm: &mut Vm) -> Result<(), JsError> {
+        self.backend.buffer_entry();
         let pending = self.dirty_leases || self.active_leases || self.index_leases.is_used();
         if !pending {
             return Ok(());
@@ -358,6 +384,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
     /// Flushes dirty wind-to-V8 property writes before returning to V8.
     pub fn v8_exit(&mut self, vm: &mut Vm) -> Result<(), JsError> {
+        self.backend.buffer_exit();
         self.flush_dirty_leases(vm)?;
         self.invalidate_leases();
         Ok(())
@@ -916,7 +943,32 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         self.index_backoff.remove(&h.raw());
         self.backend.on_swept(h.raw());
     }
-
+    fn host_buffer_len(&mut self, vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        self.backend.host_buffer_len(vm, h)
+    }
+    fn host_view_len(&mut self, vm: &mut Vm, h: HostHandle, dv: bool) -> Option<(u32, u32)> {
+        self.backend.host_view_len(vm, h, dv)
+    }
+    fn host_buffer_read(&mut self, vm: &mut Vm, h: HostHandle, o: u32, out: &mut [u8]) -> bool {
+        self.backend.host_buffer_read(vm, h, o, out)
+    }
+    fn host_buffer_write(&mut self, vm: &mut Vm, h: HostHandle, o: u32, src: &[u8]) -> bool {
+        self.backend.host_buffer_write(vm, h, o, src)
+    }
+    fn host_buffer_op(
+        &mut self,
+        vm: &mut Vm,
+        h: HostHandle,
+        view: Option<wind::host::BufferViewSpec>,
+        method: &str,
+        args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        let result = self.backend.host_buffer_op(vm, h, view, method, args)?;
+        Some(self.finish_v8(vm, result))
+    }
+    fn on_external_object_swept(&mut self, h: HostHandle) {
+        self.backend.on_external_swept(h);
+    }
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
         self.backend.on_promise_rejection(vm, promise, op);
     }

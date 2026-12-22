@@ -158,7 +158,7 @@ fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
         let start = view.byte_offset as usize + offset as usize;
         if start
             .checked_add(size)
-            .map_or(true, |end| end > buffer_byte_len(vm, buf))
+            .is_none_or(|end| end > buffer_byte_len(vm, buf))
         {
             return Err(re("offset is outside the bounds of the DataView"));
         }
@@ -193,7 +193,7 @@ fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
         let start = view.byte_offset as usize + offset as usize;
         if start
             .checked_add(size)
-            .map_or(true, |end| end > buffer_byte_len(vm, buf))
+            .is_none_or(|end| end > buffer_byte_len(vm, buf))
         {
             return Err(re("offset is outside the bounds of the DataView"));
         }

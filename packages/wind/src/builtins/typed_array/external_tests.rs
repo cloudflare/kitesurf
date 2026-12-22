@@ -167,8 +167,8 @@ fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
     assert_eq!(buffer_bytes(&vm, buf), Some(Vec::new()));
     assert_eq!(external_buffer_handle(&vm, buf), Some(HostHandle::new(7)));
     let payload = vm.heap.header(buf).payload as u32;
-    let ext = vm.heap.external_buffers.get(&payload).expect("external");
-    assert_eq!(ext.views, vec![view]);
+    let ext = vm.heap.external.buffer(payload).expect("external");
+    assert_eq!(ext.views, [view].into_iter().collect());
     let info = buffer_info(&vm, buf).expect("buffer info");
     assert_eq!(info.len, 4);
     assert_eq!(info.external, Some(HostHandle::new(7)));
@@ -216,14 +216,13 @@ fn swept_view_leaves_buffer_views_list() {
     let wind_view = super::super::view::alloc_view(&mut vm, buf, 0, 4, Kind::Uint8.code(), None);
     vm.heap.roots.push(Value::from_object(buf));
     let payload = vm.heap.header(buf).payload as u32;
-    let views = vm.heap.external_buffers[&payload].views.clone();
-    assert_eq!(views, vec![view, wind_view]);
+    let views = vm.heap.external.buffer(payload).unwrap().views.clone();
+    assert_eq!(views, [view, wind_view].into_iter().collect());
     vm.collect_garbage(&mut host);
     assert!(vm.heap.is_live(buf));
     assert!(!vm.heap.is_live(view));
     assert!(!vm.heap.is_live(wind_view));
-    assert!(vm.heap.external_views.is_empty());
-    assert!(vm.heap.external_buffers[&payload].views.is_empty());
+    assert!(vm.heap.external.buffer(payload).unwrap().views.is_empty());
     assert_eq!(*host.swept.borrow(), vec![HostHandle::new(2)]);
 }
 
@@ -311,7 +310,7 @@ fn replaced_global_constructor_keeps_intrinsic_prototype() {
 }
 
 #[test]
-fn external_accounting_does_not_count_hosted_bytes() {
+fn external_accounting_counts_hosted_bytes_once() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
     host.set_bytes(1, vec![0; 64]);
@@ -335,8 +334,7 @@ fn external_accounting_does_not_count_hosted_bytes() {
         Some(0)
     );
     let after_buffer = vm.heap.live_bytes();
-    assert_eq!(after_buffer, baseline + 32);
-    assert_eq!(vm.heap.external_buffers.len(), 1);
+    assert_eq!(after_buffer, baseline + 32 + 32 + 64);
     let view = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -348,12 +346,10 @@ fn external_accounting_does_not_count_hosted_bytes() {
         false,
     );
     let _ = view;
-    assert_eq!(vm.heap.live_bytes(), after_buffer + 32);
-    assert_eq!(vm.heap.external_views.len(), 1);
+    assert_eq!(vm.heap.live_bytes(), after_buffer + 32 + 32);
     vm.collect_garbage(&mut host);
     assert_eq!(vm.heap.live_bytes(), baseline);
-    assert!(vm.heap.external_buffers.is_empty());
-    assert!(vm.heap.external_views.is_empty());
+    assert_eq!(vm.heap.external.bytes(), 0);
 }
 
 fn eval_text(realm: &mut Realm, host: &mut FakeHost, src: &str) -> String {
@@ -791,4 +787,31 @@ fn internal_out_of_range_reads_and_writes() {
     )
     .expect("write");
     assert_eq!(write, "4,true,false");
+}
+
+#[test]
+fn wrappers_of_large_host_buffers_lead_to_a_collection() {
+    let mut vm = Vm::new();
+    let mut host = FakeHost::new();
+    vm.collect_garbage(&mut host);
+    let start = vm.heap.gc_threshold();
+    let mut made = 0;
+    while vm.heap.live_bytes() < vm.heap.gc_threshold() {
+        made += 1;
+        alloc_external_buffer(
+            &mut vm,
+            HostHandle::new(made),
+            1 << 20,
+            0,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
+    assert!(made as usize <= (start >> 20) + 1);
+    assert!(vm.heap.accounting_exact());
+    vm.collect_garbage(&mut host);
+    assert_eq!(host.swept.borrow().len(), made as usize);
+    assert_eq!(vm.heap.gc_threshold(), start);
 }

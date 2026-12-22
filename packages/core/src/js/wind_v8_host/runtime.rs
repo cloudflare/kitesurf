@@ -464,7 +464,6 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
 }
 
 struct WindWait {
-    key: RealmKey,
     promise: Promise,
 }
 
@@ -472,15 +471,18 @@ fn start_wind_wait(
     vm: &mut Vm,
     host: &mut WindBridgeHost<V8Host>,
     shared: &SharedRef,
-    key: RealmKey,
     value: Value,
 ) -> Result<WindWait, RuntimeError> {
-    let resolvers = Promise::with_resolvers::<JsValue, JsValue>();
-    let promise: Promise = resolvers.promise();
-    let resolve_js: JsValue = resolvers.resolve().into();
-    let reject_js: JsValue = resolvers.reject().into();
-    let resolve_w = convert_in(vm, shared, &resolve_js);
-    let reject_w = convert_in(vm, shared, &reject_js);
+    let (promise, resolve_w, reject_w) = {
+        let _guard = super::buffers::BinaryCrossing::enter(shared, true);
+        let resolvers = Promise::with_resolvers::<JsValue, JsValue>();
+        let promise: Promise = resolvers.promise();
+        let resolve_js: JsValue = resolvers.resolve().into();
+        let reject_js: JsValue = resolvers.reject().into();
+        let resolve_w = convert_in(vm, shared, &resolve_js);
+        let reject_w = convert_in(vm, shared, &reject_js);
+        (promise, resolve_w, reject_w)
+    };
     let then_atom = vm.atoms.intern("then");
     let then_w = wind::vm::get_property(vm, host, value, then_atom)
         .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
@@ -488,7 +490,7 @@ fn start_wind_wait(
     vm.call_value(then_w, value, &[resolve_w, reject_w], host)
         .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
     let _ = drain_in(vm, host, value);
-    Ok(WindWait { key, promise })
+    Ok(WindWait { promise })
 }
 
 async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
@@ -499,18 +501,20 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
             promise,
             by_value,
         } => {
-            let outcome = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&promise)).await;
+            let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
+            let outcome = {
+                let _guard = super::buffers::BinaryCrossing::enter(&handle.shared, true);
+                wasm_bindgen_futures::JsFuture::from(Promise::resolve(&promise)).await
+            };
             let value = match outcome {
                 Ok(value) => value,
                 Err(error) => {
-                    let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
                     return Err(RuntimeError::from_v8(&handle.shared, &error));
                 }
             };
             if !by_value {
                 return Ok(value);
             }
-            let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
             with_realm(&handle, |vm, _host, shared, _code| {
                 let wind_value = convert_in(vm, shared, &value);
                 marshal_in(vm, shared, wind_value, true)
@@ -523,20 +527,21 @@ async fn drive_prepared(prepared: Prepared) -> Result<JsValue, RuntimeError> {
         } => {
             let handle = with_runtime(|runtime| runtime.handle_for_key(&key))?;
             let wait = with_realm(&handle, |vm, host, shared, _code| {
-                start_wind_wait(vm, host, shared, key, value)
+                start_wind_wait(vm, host, shared, value)
             })?;
-            let outcome = wasm_bindgen_futures::JsFuture::from(wait.promise).await;
+            let outcome = {
+                let _guard = super::buffers::BinaryCrossing::enter(&handle.shared, true);
+                wasm_bindgen_futures::JsFuture::from(wait.promise).await
+            };
             let value = match outcome {
                 Ok(value) => value,
                 Err(error) => {
-                    let handle = with_runtime(|runtime| runtime.handle_for_key(&wait.key))?;
                     return Err(RuntimeError::from_v8(&handle.shared, &error));
                 }
             };
             if !by_value {
                 return Ok(value);
             }
-            let handle = with_runtime(|runtime| runtime.handle_for_key(&wait.key))?;
             with_realm(&handle, |vm, _host, shared, _code| {
                 let wind_value = convert_in(vm, shared, &value);
                 marshal_in(vm, shared, wind_value, true)

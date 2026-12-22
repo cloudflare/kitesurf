@@ -126,6 +126,7 @@ pub(crate) fn with_realm<T>(
     let shared = handle.shared.clone();
     let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
     let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
+    let _ = host.v8_entry(lease.vm());
     let result = run(lease.vm(), &mut host, &shared, None);
     let _ = host.v8_exit(lease.vm());
     if result.is_ok() {
