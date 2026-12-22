@@ -21,7 +21,7 @@ mod length_tests;
 mod tests;
 
 pub(crate) use proto_cache::{
-    ProtoCache, answered_by_kind, creates_on_first_use, describe, lookup,
+    ProtoCache, answered_by_kind, creates_on_first_use, describe, inherits_no_index, lookup,
 };
 pub(crate) use super::ic_cold::{get_elem_slow, get_global_ic, get_prop_ic, set_elem_slow, set_prop_ic};
 

@@ -58,6 +58,7 @@ pub use host_class::{HostClassIds, NativeFn, host_class_names};
 pub(crate) use host_class::{host_date_time, install as install_host_classes};
 pub use upvalue::OpenUpvalue;
 pub(crate) use upvalue::{materialize_closure_meta, observe_closure_meta};
+pub(crate) use ic::inherits_no_index;
 
 /// Returns whether `value` is callable through the canonical property helper.
 pub fn is_callable(vm: &Vm, value: Value) -> bool {

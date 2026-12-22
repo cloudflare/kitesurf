@@ -7,7 +7,7 @@
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
-use super::{Vm, ops};
+use super::{MAX_DENSE_ARRAY_LEN, Vm, ops};
 
 /// Overwrites an existing array element. Holes, appends and prototypes return `None`: they
 /// can reach a setter, change the length or invalidate a cache, which needs the full path.
@@ -42,6 +42,34 @@ pub(super) fn overwrite_array_element(
         }
         _ => return None,
     }
+    Some(true)
+}
+
+/// Filling an array by index appends all the time. The slow path would turn each index into a
+/// name first, to search the prototypes for it.
+#[inline(never)]
+pub(super) fn append_array_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let header = vm.heap.header(id);
+    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    let elements = header.elements?;
+    if header.shape != ShapeId::DENSE_ARRAY
+        || header.flags & checked != FLAG_EXTENSIBLE
+        || index >= MAX_DENSE_ARRAY_LEN
+        || vm.heap.elements.len(elements) != index
+        || !super::ic::inherits_no_index(vm, header.proto)
+    {
+        return None;
+    }
+    let mut kind = vm.heap.elements.get_mut(elements)?;
+    if matches!(*kind, ElementsKind::Sparse(_)) {
+        return None;
+    }
+    kind.set(index, value);
     Some(true)
 }
 

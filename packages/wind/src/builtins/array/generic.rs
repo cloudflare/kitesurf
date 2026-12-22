@@ -479,6 +479,10 @@ pub(super) fn proto_range_clear(vm: &mut Vm, id: ObjectId, start: u32, count: u3
     if count == 0 {
         return true;
     }
+    let proto = vm.heap.header(id).proto;
+    if crate::vm::inherits_no_index(vm, proto) {
+        return true;
+    }
     if count > 8 && proto_chain_clear(vm, id) {
         return true;
     }
