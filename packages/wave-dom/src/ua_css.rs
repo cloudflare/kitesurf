@@ -166,7 +166,7 @@ input {
     border: 2px inset #767676;
     overflow: clip;
 }
-input[type="hidden" i] { padding: 0; border: 0; background-color: transparent; }
+input[type="hidden" i], input[type="image" i] { padding: 0; border: 0; background-color: transparent; }
 input[type="search" i] { box-sizing: border-box; }
 input[type="date" i], input[type="time" i], input[type="datetime-local" i],
 input[type="month" i], input[type="week" i] {

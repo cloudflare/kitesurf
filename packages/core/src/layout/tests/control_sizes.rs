@@ -331,3 +331,56 @@ fn a_changed_appearance_resizes_and_realigns_the_control() {
     assert_ne!(before, rects(&fresh));
     assert_eq!(rects(&dom), rects(&fresh));
 }
+
+/// A closed select is two pixels taller than its text and indents the options of a group.
+#[test]
+fn a_closed_select_indents_grouped_options() {
+    let dom = laid_out_with_kssans(
+        "<!DOCTYPE html><style>select{font:13.3333px KsSans}</style>\
+         <select id=a><option>XXX</select><select id=b></select>\
+         <select id=c><optgroup label=abc><option></select>\
+         <select id=d><optgroup label=abcdefghi><option>XXX</select>\
+         <select id=e style='font-size:20px'><optgroup><option>XXX</select>\
+         <select id=f style='line-height:40px'><option>XXX</select>\
+         <select id=g style='appearance:none'><option>XXX</select>",
+    );
+    let cases = [
+        ("#a", (42.0, 22.0)),
+        ("#b", (18.0, 22.0)),
+        ("#c", (32.0, 22.0)),
+        ("#d", (56.0, 22.0)),
+        ("#e", (74.0, 31.0)),
+        ("#f", (42.0, 22.0)),
+        ("#g", (26.0, 20.0)),
+    ];
+    for (selector, want) in cases {
+        assert_size(&dom, selector, want);
+    }
+}
+
+/// An image button without a picture shows its text between two fixed gaps of 8px and has no
+/// padding or border of its own.
+#[test]
+fn an_image_button_without_a_picture_is_as_large_as_its_text() {
+    let dom = laid_out_with_kssans(
+        "<!DOCTYPE html><style>input{font:13.3333px KsSans}</style>\
+         <input type=image id=a><input type=image id=b alt=a>\
+         <input type=image id=c alt=a style='line-height:40px'>\
+         <input type=image id=d alt=a style='width:50px;height:40px'>\
+         <input type=image id=e alt=a style='padding:10px;border:3px solid'>\
+         <input type=image id=f alt=a style='display:inline-grid'>\
+         <input type=image id=g alt=''>",
+    );
+    let cases = [
+        ("#a", (60.48, 18.0)),
+        ("#b", (23.48, 18.0)),
+        ("#c", (23.48, 40.0)),
+        ("#d", (50.0, 40.0)),
+        ("#e", (49.48, 44.0)),
+        ("#f", (23.48, 18.0)),
+        ("#g", (0.0, 0.0)),
+    ];
+    for (selector, want) in cases {
+        assert_size(&dom, selector, want);
+    }
+}

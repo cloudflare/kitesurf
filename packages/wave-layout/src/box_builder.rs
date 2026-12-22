@@ -339,6 +339,13 @@ impl Builder<'_> {
             .and_then(|_| image_alt_text(doc, node))
             .map(str::to_owned);
         if let Some(text) = alt_text {
+            let is_input = doc
+                .element(node)
+                .is_some_and(|el| &*el.local_name == "input");
+            if is_input {
+                self.push_image_input_label(text, style);
+                return;
+            }
             let icon_style = self.alt_icon_style(style);
             let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
             icon.extra_idx = self.tree.push_meta(BoxMetadata {
@@ -359,6 +366,26 @@ impl Builder<'_> {
         for_each_flat_child(doc, node, |child| {
             self.build_node(child, style, kind, inlinize);
         });
+    }
+
+    /// The label of an image button without a picture has a fixed room of 8px on both sides.
+    fn push_image_input_label(&mut self, text: String, style: StyleId) {
+        let parent = self.tree.style_by_id(style);
+        let mut label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
+        label.padding = [
+            LengthPct::Px(0.0),
+            LengthPct::Px(8.0),
+            LengthPct::Px(0.0),
+            LengthPct::Px(8.0),
+        ];
+        let label_style = self.tree.push_style(label);
+        let text_style = self.text_style_for(style);
+        let text = self.tree.alloc_synthetic_text(text, text_style);
+        let label = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Inline, None, label_style));
+        self.tree.append_child(label, text);
+        self.child_stack.push(label);
     }
 
     /// An `<optgroup>` always shows a bold label row above its options, even with no label.
