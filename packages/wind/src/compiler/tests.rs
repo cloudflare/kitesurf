@@ -12,6 +12,7 @@ mod builtin_iteration;
 mod call_order;
 mod branches;
 mod class_elements;
+mod class_fields;
 mod class_scope;
 mod completion;
 mod const_pool;

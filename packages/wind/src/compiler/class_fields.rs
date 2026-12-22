@@ -5,6 +5,7 @@
 //! Class field, static-entry, metadata, and constructor bytecode helpers.
 
 use crate::atom::Atom;
+use crate::builtins::object::parse_index_string;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::Resolved;
@@ -392,11 +393,31 @@ impl<'a> Compiler<'a> {
         if let PropKey::Private(raw) = key {
             return self.emit_private_define(0, raw, value_reg, 0, span);
         }
-        let mark = self.temp_mark();
+        self.emit_named_field(0, key, value_reg, span)
+    }
+
+    /// Defines a field like a property of an object literal, which can remember where it went.
+    /// Indices are elements instead, and have to be told apart when they are defined.
+    fn emit_named_field(
+        &mut self,
+        obj: u8,
+        key: PropKey,
+        value: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
         let atom = self.key_atom(key)?;
+        let index = self.atoms.resolve(atom).and_then(parse_index_string);
+        if index.is_none()
+            && let Some(slot) = self.ctx_mut().literal_ic_slot(atom)
+        {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
         let key_reg = self.alloc_temp(span)?;
-        let result = self.emit_atom_key_const(atom, key_reg, span);
-        let result = result.and_then(|_| self.emit_data_field(0, key_reg, value_reg, span));
+        let result = self
+            .emit_atom_key_const(atom, key_reg, span)
+            .and_then(|_| self.emit_data_field(obj, key_reg, value, span));
         self.free_temps(mark);
         result
     }
@@ -535,16 +556,7 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 result
             }
-            FieldKey::Literal(prop_key) => {
-                let atom = self.key_atom(prop_key)?;
-                let mark = self.temp_mark();
-                let key_reg = self.alloc_temp(span)?;
-                let result = self
-                    .emit_atom_key_const(atom, key_reg, span)
-                    .and_then(|_| self.emit_data_field(obj, key_reg, value, span));
-                self.free_temps(mark);
-                result
-            }
+            FieldKey::Literal(prop_key) => self.emit_named_field(obj, prop_key, value, span),
         }
     }
 

@@ -12,7 +12,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, describe, lookup, may_add};
+use super::ic::{answered_by_kind, creates_on_first_use, describe, lookup, may_add};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -573,6 +573,26 @@ pub(crate) fn set_elem_slow(
     }
 }
 
+/// An object literal always defines on a new object. A class field can meet anything that a
+/// constructor returned, and then the definition has to follow the rules of that object.
+fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    let special = match header.kind {
+        ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray => true,
+        ObjectKind::RegExp | ObjectKind::Arguments => true,
+        ObjectKind::Array => atom == Atom::LENGTH,
+        _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
+    };
+    if special || !header.is_extensible() || creates_on_first_use(vm, header, atom) {
+        return false;
+    }
+    let existing = property::own_private(vm, id, atom);
+    existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
+}
+
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -593,6 +613,15 @@ pub(crate) fn set_prop_ic(
         );
     };
     let strict = is_strict_frame(vm);
+    let defines = decode_op(word) == Opcode::DefinePropIc;
+    if defines && !defines_in_place(vm, target, cache.atom) {
+        let key = property::atom_key_value(vm, cache.atom);
+        let flags = PropertyFlags::DEFAULT.0;
+        return match super::reflect_api::define_member(vm, host, target, key, value, flags) {
+            Ok(()) => OpResult::Value(Value::TRUE),
+            Err(error) => exception::raise_error(vm, instr_pc, error),
+        };
+    }
     if let Some(id) = target.as_object() {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
@@ -614,7 +643,6 @@ pub(crate) fn set_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
-        let defines = decode_op(word) == Opcode::DefinePropIc;
         let hit = match cache.kind() {
             IcKind::Polymorphic => load_pic(vm, chunk, cache.slot_or_pic).is_some_and(|table| {
                 try_pic_set(vm, &table, id, header, value, cache.atom, defines)
