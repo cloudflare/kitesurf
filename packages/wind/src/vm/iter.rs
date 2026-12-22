@@ -25,7 +25,6 @@ pub(crate) enum IteratorState {
     Array { target: ObjectId, index: u32 },
     String { id: StringId, index: u32 },
     Keys { keys: Vec<Value>, index: u32 },
-    ForIn { target: Value, keys: Vec<Value>, index: u32 },
     Protocol { iterator: Value, next: Value },
     Done,
 }
@@ -41,7 +40,6 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
         IteratorState::Array { target, .. } => vec![Value::from_object(*target)],
         IteratorState::String { id, .. } => vec![Value::from_string(*id)],
         IteratorState::Keys { keys, .. } => keys.clone(),
-        IteratorState::ForIn { target, keys, .. } => { let mut values = Vec::with_capacity(keys.len() + 1); values.push(*target); values.extend(keys.iter().copied()); values }
         IteratorState::Protocol { iterator, next } => vec![*iterator, *next],
         IteratorState::Done => Vec::new(),
     }
@@ -158,6 +156,8 @@ pub(crate) fn get_iter(
 /// Starts a for-in enumerator over own and inherited enumerable keys.
 #[rustfmt::skip]
 pub(crate) fn for_in_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value, _instr_pc: u32) -> Result<Value, JsError> {
+    let boxed = !source.is_object() && !source.is_nullish();
+    let source = if boxed { crate::builtins::number::box_primitive(vm, host, source)? } else { source };
     let base = vm.enter_roots(); vm.root_temp(source);
     let outcome = (|| -> Result<Value, JsError> {
         let (mut keys, mut seen): (Vec<Value>, std::collections::HashSet<Atom>) = (Vec::new(), Default::default()); let mut current = source;
@@ -171,9 +171,44 @@ pub(crate) fn for_in_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Va
             let next = if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)? } else if header.kind == ObjectKind::Host { host.host_get_proto(vm, header.host_handle())? } else { header.proto };
             let Some(next) = next else { break }; current = Value::from_object(next); vm.root_temp(current);
         }
-        push_state(vm, host, IteratorState::ForIn { target: source, keys, index: 0 })
+        keys.splice(0..0, [source, Value::from_i32(FOR_IN_KEYS as i32)]);
+        Ok(array_from_values(vm, &keys))
     })();
     vm.exit_roots(base); outcome
+}
+
+// A for-in loop keeps the object, the position of the next key, and the keys in one array that
+// only its register refers to. However the loop is left, nothing has to release it.
+const FOR_IN_CURSOR: u32 = 1;
+const FOR_IN_KEYS: u32 = 2;
+
+fn for_in_next(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: ObjectId,
+) -> Result<(Value, bool), JsError> {
+    let invalid = || JsError::new(ErrorKind::InternalError, "invalid for-in state");
+    let elements = vm.heap.header(state).elements.ok_or_else(invalid)?;
+    let read = |vm: &Vm, index: u32| vm.heap.elements.get_elem(elements, index);
+    let target = read(vm, 0).ok_or_else(invalid)?;
+    let cursor = read(vm, FOR_IN_CURSOR).and_then(Value::as_i32);
+    let mut cursor = cursor.ok_or_else(invalid)? as u32;
+    while let Some(key) = read(vm, cursor) {
+        cursor += 1;
+        let Some(id) = key.as_string() else {
+            continue;
+        };
+        let text = vm.heap.strings.to_rust_string_lossy(id);
+        let atom = vm.atoms.intern(&text);
+        // The body may have deleted a key that the loop has not reached yet.
+        // The specification says that such a key must not be visited.
+        if property_cold::has_property_full(vm, host, target, atom)? {
+            let position = Value::from_i32(cursor as i32);
+            vm.heap.elements.set_elem(elements, FOR_IN_CURSOR, position);
+            return Ok((key, false));
+        }
+    }
+    Ok((Value::UNDEFINED, true))
 }
 
 /// Advances an iterator, returning `(value, done)`.
@@ -182,6 +217,9 @@ pub(crate) fn iter_next(
     host: &mut dyn HostHooks<Vm>,
     token: Value,
 ) -> Result<(Value, bool), JsError> {
+    if let Some(state) = token.as_object() {
+        return for_in_next(vm, host, state);
+    }
     let Some(state) = state_at_mut(vm, token) else {
         return Err(JsError::new(
             ErrorKind::InternalError,
@@ -247,21 +285,6 @@ pub(crate) fn iter_next(
                 *index = cursor + 1;
             }
             Ok((value, false))
-        }
-        #[rustfmt::skip]
-        IteratorState::ForIn { target, index, .. } => {
-            let (target, mut cursor) = (*target, *index);
-            loop {
-                let key = match state_at_mut(vm, token) { Some(IteratorState::ForIn { keys, .. }) => keys.get(cursor as usize).copied(), _ => None };
-                let Some(key) = key else { finish_state(vm, token); return Ok((Value::UNDEFINED, true)); };
-                cursor += 1;
-                let Some(id) = key.as_string() else { continue };
-                let text = vm.heap.strings.to_rust_string_lossy(id); let atom = vm.atoms.intern(&text);
-                if property_cold::has_property_full(vm, host, target, atom)? {
-                    if let Some(IteratorState::ForIn { index, .. }) = state_at_mut(vm, token) { *index = cursor; }
-                    return Ok((key, false));
-                }
-            }
         }
     }
 }

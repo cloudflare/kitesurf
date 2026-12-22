@@ -21,6 +21,9 @@ mod async_upvalue_tests;
 #[path = "float32_element_tests.rs"]
 mod float32_element_tests;
 
+#[path = "for_in_tests.rs"]
+mod for_in_tests;
+
 #[path = "operand_root_tests.rs"]
 mod operand_root_tests;
 
