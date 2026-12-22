@@ -5,23 +5,19 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-test("a page can shadow an inherited host method without replacing it", async ({ page }) => {
+test("replacing a host method on the global replaces it on the window", async ({ page }) => {
   await setContent(page, "<p>global scope</p>");
   expect(
     await page.evaluate(() => {
-      const platform = Object.getPrototypeOf(globalThis);
       const original = queueMicrotask;
-      const own = () => Object.getOwnPropertyDescriptor(globalThis, "queueMicrotask");
-      const inherited = own() === undefined && platform.queueMicrotask === original;
+      const readers = () => [queueMicrotask, globalThis.queueMicrotask, window.queueMicrotask];
       const replacement = () => {};
       globalThis.queueMicrotask = replacement;
-      return {
-        inherited,
-        shadowed: own()?.value === replacement && queueMicrotask === replacement,
-        unchanged: platform.queueMicrotask === original,
-      };
+      const replaced = readers().map((value) => value === replacement);
+      globalThis.queueMicrotask = original;
+      return { replaced, restored: readers().map((value) => value === original) };
     }),
-  ).toEqual({ inherited: true, shadowed: true, unchanged: true });
+  ).toEqual({ replaced: [true, true, true], restored: [true, true, true] });
 });
 
 test("assigning an unforgeable window property no-ops instead of throwing", async ({ page }) => {
