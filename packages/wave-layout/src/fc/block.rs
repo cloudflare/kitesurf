@@ -665,6 +665,9 @@ mod inner {
             fragment.set_first_baseline(first_baseline);
             fragment.set_last_baseline(last_baseline);
         }
+        if multicol_spec.is_some() {
+            crate::fc::multicol::update_baselines(&mut *ctx.fragments, fragment_id, style);
+        }
         ctx.fragments.set_ink_overflow(fragment_id, ink_overflow);
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         if style.position == PositionKind::Sticky {
@@ -1831,10 +1834,30 @@ mod inner {
         }
     }
 
-    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
+    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, mut accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+        if !ignore_inline_style && inline_auto && style.is_multicol() {
+            if style.column_count() > 0 {
+                let count = style.column_count() as f32;
+                if count > 1.0 {
+                    let gap = if style.column_gap_normal() {
+                        style.font_size.max(0.0)
+                    } else {
+                        style.column_gap.resolve_or_zero(None).max(0.0)
+                    };
+                    let scale = |value: f32| value * count + gap * (count - 1.0);
+                    accum.min = scale(accum.min);
+                    accum.max = scale(accum.max);
+                }
+            } else if let Some(width) = style.column_width() {
+                let width = width.max(0.0);
+                accum.min = accum.min.max(width);
+                accum.max = accum.max.max(width);
+            }
+        }
         let available = basis.unwrap_or(accum.max.max(accum.min));
         let calc_size = |value: LengthPctAuto| value
             .calc_size_basis(accum.min, accum.max.max(accum.min), available, basis)

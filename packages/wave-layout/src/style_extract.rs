@@ -758,6 +758,8 @@ pub struct BoxStyle {
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreakStrictnessMode,
+    pub orphans: u8,
+    pub widows: u8,
     pub vertical_align: VerticalAlign,
     pub tab_size: f32,
     pub tab_size_is_length: bool,
@@ -846,6 +848,8 @@ impl Default for BoxStyle {
             word_break: WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreakStrictnessMode::Auto,
+            orphans: 2,
+            widows: 2,
             vertical_align: VerticalAlign::Baseline,
             tab_size: 8.0,
             tab_size_is_length: false,
@@ -1422,6 +1426,8 @@ impl BoxStyle {
         h.word_break(self.word_break);
         h.overflow_wrap(self.overflow_wrap);
         h.line_break(self.line_break);
+        h.u8(self.orphans);
+        h.u8(self.widows);
         h.vertical_align(self.vertical_align);
         h.f32(self.tab_size);
         h.bool(self.tab_size_is_length);
@@ -1486,6 +1492,8 @@ impl BoxStyle {
             word_break: parent.word_break,
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
+            orphans: parent.orphans,
+            widows: parent.widows,
             direction: parent.direction,
             writing_mode: parent.writing_mode,
             text_orientation: parent.text_orientation,
@@ -2532,6 +2540,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             overflow_wrap(text.overflow_wrap)
         },
         line_break: line_break(text.line_break),
+        orphans: inherited_box.orphans.clamp(1, 255) as u8,
+        widows: inherited_box.widows.clamp(1, 255) as u8,
         vertical_align: vertical_align(box_style.alignment_baseline, &box_style.baseline_shift),
         tab_size,
         tab_size_is_length,

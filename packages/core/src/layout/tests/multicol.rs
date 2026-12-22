@@ -1034,3 +1034,374 @@ fn nested_columns_cap_height_and_use_own_columns() {
         &["n6 o", "n6 i", "n6 a", "n6 b", "n6 c", "n6 d"],
     );
 }
+
+#[test]
+fn size_containment_is_monolithic_in_columns() {
+    let contained = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:10;width:100px;column-gap:0'>\
+        <div><div id=inner style='contain:size;height:100px'></div>\
+        <div style='break-before:column'></div></div></div>";
+    assert_rect(
+        doc_rects(contained, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "contained container",
+    );
+    assert_rect(
+        doc_rects(contained, &["#inner"])[0],
+        (0.0, 0.0, 10.0, 100.0),
+        "contained child",
+    );
+    assert_eq!(doc_client_rects(contained, "#inner").len(), 1);
+
+    let plain = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:10;width:100px;column-gap:0'>\
+        <div><div id=inner style='height:100px'></div>\
+        <div style='break-before:column'></div></div></div>";
+    assert_rect(
+        doc_rects(plain, &["#case"])[0],
+        (0.0, 0.0, 100.0, 11.13),
+        "plain container",
+    );
+
+    let two_contained = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=child style='contain:size;height:100px'></div></div>";
+    assert_rect(
+        doc_rects(two_contained, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "two contained container",
+    );
+    assert_eq!(doc_client_rects(two_contained, "#child").len(), 1);
+
+    let two_plain = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=child style='height:100px'></div></div>";
+    assert_rect(
+        doc_rects(two_plain, &["#case"])[0],
+        (0.0, 0.0, 100.0, 50.0),
+        "two plain container",
+    );
+}
+
+#[test]
+fn balancing_honours_forced_and_avoided_breaks() {
+    let forced = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:3;width:100px;column-gap:0'>\
+        <div style='break-after:column;height:10px'></div>\
+        <div id=second style='height:100px'></div></div>";
+    assert_rect(
+        doc_rects(forced, &["#case"])[0],
+        (0.0, 0.0, 100.0, 50.0),
+        "forced container",
+    );
+    assert_rects(
+        &doc_client_rects(forced, "#second"),
+        &[(33.33, 0.0, 33.33, 50.0), (66.67, 0.0, 33.33, 50.0)],
+        &["forced second 1", "forced second 2"],
+    );
+
+    let overflow = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div style='break-after:column;height:10px'></div>\
+        <div style='break-after:column;height:10px'></div>\
+        <div style='break-after:column;height:10px'></div>\
+        <div id=last style='contain:size;height:100px'></div></div>";
+    assert_rect(
+        doc_rects(overflow, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "overflow container",
+    );
+    assert_rect(
+        doc_rects(overflow, &["#last"])[0],
+        (150.0, 0.0, 50.0, 100.0),
+        "overflow last",
+    );
+
+    let avoid = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div style='height:25px'></div><div style='height:50px'></div>\
+        <div id=third style='break-before:avoid;height:25px'></div>\
+        <div id=fourth style='height:50px'></div></div>";
+    assert_rect(
+        doc_rects(avoid, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "avoid container",
+    );
+    assert_rect(
+        doc_rects(avoid, &["#third"])[0],
+        (0.0, 75.0, 50.0, 25.0),
+        "avoid third",
+    );
+    assert_rect(
+        doc_rects(avoid, &["#fourth"])[0],
+        (50.0, 0.0, 50.0, 50.0),
+        "avoid fourth",
+    );
+
+    let inner_forced = "<!DOCTYPE html><style>body{margin:8px}</style>\
+        <div id=case style='columns:2;width:100px;height:100px;column-gap:0'><div>\
+        <div style='break-before:column;height:20px'></div>\
+        <div style='break-before:column;height:40px'></div>\
+        <div id=third style='break-before:column;height:100px'></div></div></div>";
+    assert_rect(
+        doc_rects(inner_forced, &["#case"])[0],
+        (8.0, 8.0, 100.0, 100.0),
+        "inner forced container",
+    );
+    assert_rect(
+        doc_rects(inner_forced, &["#third"])[0],
+        (108.0, 8.0, 50.0, 100.0),
+        "inner forced third",
+    );
+}
+
+#[test]
+fn max_height_limits_auto_column_height() {
+    let auto = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;column-fill:auto;width:200px;column-gap:0;max-height:200px'>\
+        <div id=child style='height:400px'></div></div>";
+    assert_rects(
+        &doc_client_rects(auto, "#child"),
+        &[(0.0, 0.0, 100.0, 200.0), (100.0, 0.0, 100.0, 200.0)],
+        &["auto child 1", "auto child 2"],
+    );
+
+    let stretch = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;column-fill:auto;width:100px;column-gap:0;max-height:100px'>\
+        <div id=child style='height:200px'></div></div>";
+    assert_rects(
+        &doc_client_rects(stretch, "#child"),
+        &[(0.0, 0.0, 50.0, 100.0), (50.0, 0.0, 50.0, 100.0)],
+        &["stretch child 1", "stretch child 2"],
+    );
+}
+
+#[test]
+fn auto_height_uses_the_chosen_column_height() {
+    let overflow = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=outer style='height:20px'><div id=inner style='height:200px'></div></div></div>";
+    assert_rect(
+        doc_rects(overflow, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "overflow container",
+    );
+    assert_rect(
+        doc_rects(overflow, &["#outer"])[0],
+        (0.0, 0.0, 50.0, 20.0),
+        "overflow outer",
+    );
+
+    let single = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=child style='height:20px'></div></div>";
+    assert_rect(
+        doc_rects(single, &["#case"])[0],
+        (0.0, 0.0, 100.0, 10.0),
+        "single container",
+    );
+
+    let siblings = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=first style='height:20px'><div style='height:200px'></div></div>\
+        <div id=second style='height:20px'></div></div>";
+    assert_rect(
+        doc_rects(siblings, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "siblings container",
+    );
+    assert_rects(
+        &doc_rects(siblings, &["#first", "#second"]),
+        &[(0.0, 0.0, 50.0, 20.0), (0.0, 20.0, 50.0, 20.0)],
+        &["siblings first", "siblings second"],
+    );
+}
+
+#[test]
+fn column_breaks_stay_outside_block_start_border_and_padding() {
+    let border_padding = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=child style='padding-top:50px;border-top:50px solid'></div></div>";
+    assert_rect(
+        doc_rects(border_padding, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "border padding container",
+    );
+    assert_eq!(doc_client_rects(border_padding, "#child").len(), 1);
+
+    let tall = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=child style='padding-top:40px;border-top:40px solid;height:20px'></div></div>";
+    assert_rect(
+        doc_rects(tall, &["#case"])[0],
+        (0.0, 0.0, 100.0, 80.0),
+        "tall container",
+    );
+    assert_eq!(doc_client_rects(tall, "#child").len(), 2);
+
+    let inline = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:3;width:100px;column-gap:0;font-size:0;line-height:0'>\
+        <div id=child style='padding-top:20px'>\
+        <span style='display:inline-block;vertical-align:top;width:20px;height:40px'></span>\
+        </div></div>";
+    assert_rect(
+        doc_rects(inline, &["#case"])[0],
+        (0.0, 0.0, 100.0, 40.0),
+        "inline container",
+    );
+    assert_eq!(doc_client_rects(inline, "#child").len(), 2);
+}
+
+#[test]
+fn float_margins_are_unbreakable_content() {
+    let wide = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=float style='float:left;width:100%;height:20px;margin:40px 0'></div></div>";
+    assert_rect(
+        doc_rects(wide, &["#case"])[0],
+        (0.0, 0.0, 100.0, 50.0),
+        "wide float container",
+    );
+    assert_rect(
+        doc_rects(wide, &["#float"])[0],
+        (0.0, 0.0, 50.0, 20.0),
+        "wide float",
+    );
+
+    let narrow = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:2;width:100px;column-gap:0'>\
+        <div id=float style='float:left;width:100%;height:20px;margin:10px 0'></div></div>";
+    assert_rect(
+        doc_rects(narrow, &["#case"])[0],
+        (0.0, 0.0, 100.0, 20.0),
+        "narrow float container",
+    );
+
+    let line = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=case style='columns:1;width:100px;column-gap:0;line-height:20px;font-size:0'>\
+        <div id=float style='float:left;width:50px;height:20px;margin:40px 0'></div>\
+        <div><span style='display:inline-block;vertical-align:top;width:20px;height:10px'></span></div></div>";
+    assert_rect(
+        doc_rects(line, &["#case"])[0],
+        (0.0, 0.0, 100.0, 100.0),
+        "line float container",
+    );
+}
+
+fn fragment_baseline(html: &str, selector: &str) -> Option<f32> {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector(selector).expect("query parses");
+    assert!(id > 0, "selector must match: {selector}");
+    let node = dom.resolve_node_id(id as u32).expect("live element");
+    let doc = dom.doc_for_test().borrow();
+    let tree = doc.layout.fragments();
+    let fragment = tree.fragments_for_node(node).first().copied()?;
+    tree.get(fragment)?.first_baseline()
+}
+
+#[test]
+fn multicol_first_baseline_is_the_highest_column_baseline() {
+    let html = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;column-gap:0;width:100px;height:100px;column-fill:auto;font-size:0'>\
+        <div style='break-after:column;line-height:40px'>\
+        <span style='display:inline-block;width:10px;height:40px'></span></div>\
+        <div style='line-height:10px'>\
+        <span style='display:inline-block;width:10px;height:10px'></span></div></div>";
+    let baseline = fragment_baseline(html, "#m").expect("baseline");
+    assert!(
+        (baseline - 10.0).abs() < 0.02,
+        "multicol first baseline: got {baseline}, want 10"
+    );
+}
+
+#[test]
+fn multicol_intrinsic_width_uses_column_count_and_width() {
+    let narrow = "<!DOCTYPE html><style>body{margin:0;line-height:0}</style>\
+        <div id=case style='display:inline-block;vertical-align:top;column-count:2;column-gap:25%;font-size:0;line-height:0'>\
+        <div style='display:inline-block;width:20px;height:10px'></div></div>";
+    assert_rect(
+        doc_rects(narrow, &["#case"])[0],
+        (0.0, 0.0, 40.0, 10.0),
+        "narrow intrinsic",
+    );
+
+    let wide = "<!DOCTYPE html><style>body{margin:0;line-height:0}</style>\
+        <div id=case style='display:inline-block;vertical-align:top;column-count:2;column-gap:25%;font-size:0;line-height:0'>\
+        <div style='display:inline-block;width:120px;height:10px'></div></div>";
+    assert_rect(
+        doc_rects(wide, &["#case"])[0],
+        (0.0, 0.0, 240.0, 10.0),
+        "wide intrinsic",
+    );
+
+    let width_only = "<!DOCTYPE html><style>body{margin:0;line-height:0}</style>\
+        <div id=case style='display:inline-block;vertical-align:top;column-width:100px;font-size:0;line-height:0'>\
+        <div style='display:inline-block;width:20px;height:10px'></div></div>";
+    assert_rect(
+        doc_rects(width_only, &["#case"])[0],
+        (0.0, 0.0, 100.0, 10.0),
+        "width only intrinsic",
+    );
+}
+
+#[test]
+fn column_offset_keeps_a_leading_margin() {
+    let html = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;column-gap:0;width:100px'>\
+        <div id=c style='height:20px;margin-top:8px;break-inside:avoid'></div></div>";
+    assert_rects(
+        &doc_rects(html, &["#m", "#c"]),
+        &[(0.0, 0.0, 100.0, 28.0), (0.0, 8.0, 50.0, 20.0)],
+        &["margin m", "margin c"],
+    );
+}
+
+#[test]
+fn orphans_and_widows_avoid_short_column_fragments() {
+    let html = "<!DOCTYPE html><style>body{margin:0}\
+        #m{columns:2;column-gap:0;width:400px;line-height:20px;font-size:15px}\
+        .sp{column-span:all;height:30px}\
+        .s{display:inline-block;vertical-align:1px;width:30px;height:10px}</style>\
+        <div id=m>\
+        <span class=s id=a1></span><br><span class=s id=a2></span><br>\
+        <div class=sp id=sp></div>\
+        <span class=s id=b1></span><br><span class=s id=b2></span><br>\
+        <span class=s id=b3></span><br><span class=s id=b4></span><br>\
+        <span class=s id=b5></span><br><span class=s id=b6></span></div>";
+    assert_rects(
+        &doc_rects(
+            html,
+            &[
+                "#a1", "#a2", "#sp", "#b1", "#b2", "#b3", "#b4", "#b5", "#b6",
+            ],
+        ),
+        &[
+            (0.0, 5.0, 30.0, 10.0),
+            (0.0, 25.0, 30.0, 10.0),
+            (0.0, 40.0, 400.0, 30.0),
+            (0.0, 75.0, 30.0, 10.0),
+            (0.0, 95.0, 30.0, 10.0),
+            (0.0, 115.0, 30.0, 10.0),
+            (200.0, 75.0, 30.0, 10.0),
+            (200.0, 95.0, 30.0, 10.0),
+            (200.0, 115.0, 30.0, 10.0),
+        ],
+        &["a1", "a2", "sp", "b1", "b2", "b3", "b4", "b5", "b6"],
+    );
+}
+
+#[test]
+fn many_boxes_that_avoid_breaks_stay_cheap() {
+    let boxes = "<p>a</p>".repeat(6000);
+    let html = format!(
+        "<!DOCTYPE html><style>p{{margin:0;height:10px;break-before:avoid;break-inside:avoid}}</style>\
+         <div style='columns:3'>{boxes}</div>"
+    );
+    let started = std::time::Instant::now();
+    let dom = crate::DomHandle::new(&html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}

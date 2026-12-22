@@ -18,6 +18,9 @@ pub(super) struct Breaks {
     pub(super) forced: Vec<f32>,
     pub(super) avoid: Vec<(f32, f32)>,
     pub(super) monolithic: Vec<(f32, f32)>,
+    pub(super) avoid_before: Vec<f32>,
+    pub(super) min_first: Vec<(f32, f32)>,
+    pub(super) first_top: Option<f32>,
     pub(super) end: f32,
 }
 
@@ -108,6 +111,7 @@ fn is_forced(value: BreakValue) -> bool {
 
 fn is_monolithic(kind: BoxKind, style: &BoxStyle) -> bool {
     kind == BoxKind::Replaced
+        || style.has_size_containment()
         || matches!(style.overflow_x, OverflowMode::Scroll | OverflowMode::Auto)
         || matches!(style.overflow_y, OverflowMode::Scroll | OverflowMode::Auto)
 }
@@ -117,6 +121,9 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.cuts.dedup_by(|a, b| (*a - *b).abs() < EPS);
     breaks.forced.sort_by(f32::total_cmp);
     breaks.forced.dedup_by(|a, b| (*a - *b).abs() < EPS);
+    breaks.avoid_before.sort_by(f32::total_cmp);
+    breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
+    breaks.min_first.sort_by(|a, b| a.0.total_cmp(&b.0));
 }
 
 /// Collect break opportunities in block flow coordinates relative to `origin_flow`.
@@ -154,15 +161,44 @@ fn visit_breaks(
     if height > EPS {
         breaks.cuts.push(top);
         breaks.cuts.push(bottom);
+        breaks.first_top = Some(breaks.first_top.map_or(top, |first| first.min(top)));
     }
     let node = boxes.get(fragment.box_id);
     let style = node.map(|n| boxes.style_by_id(n.style_id));
+    let mode = style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
+    let dir = style.map_or(Direction::Ltr, |s| s.direction);
+    if height > EPS {
+        let border = fragment.border(tree).to_logical(mode, dir);
+        let padding = fragment.padding(tree).to_logical(mode, dir);
+        let block_start_bp = border.block_start + padding.block_start;
+        if block_start_bp > EPS {
+            breaks.min_first.push((top, top + block_start_bp));
+        }
+    }
+    if fragment.is_float() {
+        let margin = fragment.margin(tree).to_logical(mode, dir);
+        let margin_bottom = bottom + margin.block_end;
+        breaks.end = breaks.end.max(margin_bottom);
+        if height > EPS {
+            let float_top = top - margin.block_start;
+            breaks.monolithic.push((float_top, float_top + height));
+        }
+    }
     if let Some(style) = style {
         if is_forced(style.break_before) {
             breaks.forced.push(top);
         }
         if is_forced(style.break_after) {
             breaks.forced.push(bottom);
+        }
+        if style.break_before == BreakValue::Avoid {
+            breaks.avoid_before.push(top);
+            if height > EPS {
+                breaks.avoid.push((top, bottom));
+            }
+        }
+        if style.break_after == BreakValue::Avoid {
+            breaks.avoid_before.push(bottom);
         }
         let monolithic = node.is_some_and(|n| is_monolithic(n.kind, style)) && height > EPS;
         if monolithic {
@@ -171,6 +207,7 @@ fn visit_breaks(
             breaks.avoid.push((top, bottom));
         }
     }
+    let mut line_bounds = Vec::new();
     for line in tree.lines_for(fragment) {
         let line_top = top + axis.child_offset(height, line.rect);
         let line_bottom = line_top + axis.extent(line.rect);
@@ -178,6 +215,26 @@ fn visit_breaks(
             breaks.cuts.push(line_top);
             breaks.cuts.push(line_bottom);
             breaks.avoid.push((line_top, line_bottom));
+            line_bounds.push((line_top, line_bottom));
+        }
+    }
+    if let Some(style) = style {
+        let count = line_bounds.len();
+        if count > 0 {
+            let orphans = usize::from(style.orphans.max(1)).min(count);
+            let widows = usize::from(style.widows.max(1)).min(count);
+            if count < orphans + widows {
+                breaks
+                    .avoid
+                    .push((line_bounds[0].0, line_bounds[count - 1].1));
+            } else {
+                breaks
+                    .avoid
+                    .push((line_bounds[0].0, line_bounds[orphans - 1].1));
+                breaks
+                    .avoid
+                    .push((line_bounds[count - widows].0, line_bounds[count - 1].1));
+            }
         }
     }
     for child in tree.children(id) {
@@ -186,6 +243,50 @@ fn visit_breaks(
         };
         let offset = axis.child_offset(height, child_fragment.border_rect);
         visit_breaks(boxes, tree, child, top + offset, axis, breaks);
+    }
+}
+
+/// Scans of the unbreakable ranges in one search for an earlier cut.
+const MAX_RANGE_SCANS: usize = 64;
+
+fn is_avoided(breaks: &Breaks, y: f32) -> bool {
+    let index = breaks
+        .avoid_before
+        .partition_point(|&position| position < y - EPS);
+    breaks
+        .avoid_before
+        .get(index)
+        .is_some_and(|&position| position <= y + EPS)
+}
+
+/// Last allowed cut between `start` and `avoided`. A cut inside an unbreakable range skips to the
+/// start of that range.
+fn earlier_cut(breaks: &Breaks, start: f32, avoided: f32) -> Option<f32> {
+    let mut limit = avoided;
+    let mut scans = 0usize;
+    loop {
+        let index = breaks.cuts.partition_point(|&cut| cut < limit - EPS);
+        let cut = *breaks.cuts.get(index.checked_sub(1)?)?;
+        if cut <= start + EPS || scans == MAX_RANGE_SCANS {
+            return None;
+        }
+        if is_avoided(breaks, cut) {
+            limit = cut;
+            continue;
+        }
+        scans += 1;
+        let range_start = breaks
+            .avoid
+            .iter()
+            .chain(breaks.monolithic.iter())
+            .chain(breaks.min_first.iter())
+            .filter(|&&(a, b)| a < cut - EPS && b > cut + EPS)
+            .map(|&(a, _)| a)
+            .min_by(f32::total_cmp);
+        match range_start {
+            Some(a) => limit = (a + 2.0 * EPS).min(cut),
+            None => return Some(cut),
+        }
     }
 }
 
@@ -217,9 +318,23 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
         return b.min(end);
     }
     let mut before = bottom;
+    for &(a, b) in &breaks.min_first {
+        if a < before - EPS && b > before + EPS {
+            if a <= start + EPS {
+                before = before.max(b.min(end));
+            } else {
+                before = before.min(a);
+            }
+        }
+    }
     for &(a, b) in breaks.avoid.iter().chain(breaks.monolithic.iter()) {
         if a < before - EPS && b > before + EPS && a > start + EPS {
             before = before.min(a);
+        }
+    }
+    if is_avoided(breaks, before) {
+        if let Some(cut) = earlier_cut(breaks, start, before) {
+            before = cut;
         }
     }
     before.min(end)
@@ -234,23 +349,59 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
     let mut count = 0usize;
     while start < breaks.end - EPS && count < MAX_COLUMNS {
         let bottom = start + height;
-        let cut = if bottom >= breaks.end - EPS {
-            breaks.end
-        } else if let Some(&(a, _)) = breaks
-            .avoid
+        let mut cut = if let Some(forced) = breaks
+            .forced
             .iter()
-            .chain(breaks.monolithic.iter())
-            .filter(|&&(a, b)| a < bottom - EPS && b > bottom + EPS)
-            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .copied()
+            .filter(|&f| f > start + EPS && f <= bottom + EPS)
+            .min_by(f32::total_cmp)
         {
-            if a <= start + EPS {
+            forced
+        } else if bottom >= breaks.end - EPS {
+            breaks.end
+        } else {
+            let mut candidate = bottom;
+            if let Some(&(a, _)) = breaks
+                .min_first
+                .iter()
+                .filter(|&&(a, b)| a < candidate - EPS && b > candidate + EPS)
+                .min_by(|x, y| x.0.total_cmp(&y.0))
+            {
+                if a <= start + EPS {
+                    return MAX_COLUMNS + 1;
+                }
+                candidate = candidate.min(a);
+            }
+            if let Some(&(a, _)) = breaks
+                .avoid
+                .iter()
+                .chain(breaks.monolithic.iter())
+                .filter(|&&(a, b)| a < candidate - EPS && b > candidate + EPS)
+                .min_by(|x, y| x.0.total_cmp(&y.0))
+            {
+                if a <= start + EPS {
+                    return MAX_COLUMNS + 1;
+                }
+                candidate = candidate.min(a);
+            }
+            if is_avoided(breaks, candidate) {
+                match earlier_cut(breaks, start, candidate) {
+                    Some(earlier) => candidate = earlier,
+                    None => return MAX_COLUMNS + 1,
+                }
+            }
+            if candidate < breaks.end - EPS
+                && breaks.first_top.is_some_and(|top| candidate <= top + EPS)
+            {
                 return MAX_COLUMNS + 1;
             }
-            a
-        } else {
-            bottom
+            candidate
         };
-        start = cut.max(start + EPS).min(breaks.end);
+        cut = cut.max(start + EPS).min(breaks.end);
+        start = cut;
+        count += 1;
+    }
+    if breaks.forced.iter().any(|&f| (f - breaks.end).abs() <= EPS) {
         count += 1;
     }
     count
