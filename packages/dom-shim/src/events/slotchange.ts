@@ -14,10 +14,7 @@ let scheduled = false;
 
 function affectedRoot(nodeId: number): number {
   try {
-    if (dom.shadowHostId(nodeId) >= 0) return nodeId;
-    const asHost = dom.shadowRootId(nodeId);
-    if (asHost >= 0) return asHost;
-    return dom.containingShadowRootId(nodeId);
+    return dom.affectedShadowRootId(nodeId);
   } catch {
     return -1;
   }

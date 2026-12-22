@@ -46,6 +46,7 @@ import {
   setMakeNodeList,
   setMakeHtmlCollection,
   setMakeChildrenCollection,
+  setMakeTreeCollection,
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
   setCloneSteps,
@@ -136,6 +137,7 @@ import {
   makeNodeList,
   makeHtmlCollection,
   makeChildrenCollection,
+  makeTreeCollection,
   makeDOMTokenList,
   makeNamedNodeMap,
   scopedQuerySelector,
@@ -429,7 +431,20 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return info;
   };
 
-  function nodeFor(nodeId: number): NodeBase | null {
+  const readIdentity = (nodeId: number): KsNodeIdentity | null => {
+    let info;
+    try {
+      info = dom.nodeIdentity(nodeId);
+    } catch {
+      return null;
+    }
+    if (!info) return null;
+    info.nodeName = internName(info.nodeName);
+    info.localName = internName(info.localName);
+    return info.nodeType === ELEMENT_NODE ? sharedElementIdentity(info) : info;
+  };
+
+  function nodeFor(nodeId: number, identity?: KsNodeIdentity): NodeBase | null {
     if (nodeId == null || nodeId < 0) return null;
     const cached = liveWrapper(nodeId);
     if (cached) {
@@ -442,20 +457,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         if (dom.parentId(nodeId) >= 0) return cached;
       } catch {}
     }
-    let info;
-    try {
-      info = dom.nodeIdentity(nodeId);
-    } catch {
-      evictCachedNode(nodeId);
-      return null;
-    }
+    const info = identity ?? readIdentity(nodeId);
     if (!info) {
       evictCachedNode(nodeId);
       return null;
     }
-    info.nodeName = internName(info.nodeName);
-    info.localName = internName(info.localName);
-    if (info.nodeType === ELEMENT_NODE) info = sharedElementIdentity(info);
     if (cached) {
       const cachedType = cached._info && cached._info.nodeType;
       const tagStable =
@@ -524,6 +530,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeChildrenCollection(makeChildrenCollection);
+  setMakeTreeCollection(makeTreeCollection);
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
   setCloneSteps(runCloneSteps, runCloneStepsDeep);

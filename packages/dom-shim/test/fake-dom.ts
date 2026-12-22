@@ -122,6 +122,28 @@ export class FakeDom {
   childIdAt(id: number, index: number): number {
     return this.childIds(id)[index] ?? -1;
   }
+  lastChildId(id: number): number {
+    return this.nodes[id]?.children.at(-1) ?? -1;
+  }
+  childElementCount(id: number): number {
+    return this.elementChildIds(id).length;
+  }
+  elementChildIdAt(id: number, index: number): number {
+    return this.elementChildIds(id)[index] ?? -1;
+  }
+  childIndex(id: number): number {
+    return this.nodes[this.parentId(id)]?.children.indexOf(id) ?? -1;
+  }
+  adjacentSiblingId(id: number, forward: boolean): number {
+    const index = this.childIndex(id);
+    if (index < 0) return -1;
+    return this.nodes[this.parentId(id)].children[index + (forward ? 1 : -1)] ?? -1;
+  }
+  isInclusiveAncestor(ancestor: number, id: number): boolean {
+    let current = id;
+    while (current >= 0 && current !== ancestor) current = this.parentId(current);
+    return current >= 0;
+  }
   descendantsOf(id: number): number[] {
     return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
   }
@@ -161,6 +183,25 @@ export class FakeDom {
     const host = this.parentId(root);
     return this.shadowRoots.get(host) === root ? host : -1;
   }
+  affectedShadowRootId(id: number): number {
+    if (this.shadowHostId(id) >= 0) return id;
+    const own = this.shadowRootId(id);
+    if (own >= 0) return own;
+    let root = this.parentId(id);
+    while (root >= 0 && this.shadowHostId(root) < 0) root = this.parentId(root);
+    return root;
+  }
+  // The bits of the core: 1 for an element with an id, and 2 for one that loads or runs something
+  // or has to hear that it left.
+  subtreeContent(root: number, ifConnected: boolean): number {
+    const isListed = !ifConnected || this.isInclusiveAncestor(0, root);
+    let content = 0;
+    for (const id of isListed ? this.withShadowTrees(root) : [root]) {
+      if (isListed && this.attributeIndex(id, "id") >= 0) content |= 1;
+      if (/^(?:iframe|script|link|track)$/.test(this.nodes[id].localName)) content |= 2;
+    }
+    return content;
+  }
   applyOps(json: string): number {
     const ops: Array<{ node: number; html: string }> = JSON.parse(json);
     for (const { node, html } of ops) {
@@ -188,10 +229,6 @@ export class FakeDom {
   }
   querySelector(name: string): number {
     return this.querySelectorInSubtree(0, name);
-  }
-  adjacentSiblingId(id: number, forward: boolean): number {
-    const siblings = this.childIds(this.parentId(id));
-    return siblings[siblings.indexOf(id) + (forward ? 1 : -1)] ?? -1;
   }
   deepCloneNode(id: number): number {
     const node = this.nodes[id];

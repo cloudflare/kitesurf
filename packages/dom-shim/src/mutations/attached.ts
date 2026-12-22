@@ -6,6 +6,11 @@
 
 import { dom } from "../state.js";
 
+// The bits of DomHandle.subtreeContent, which can report too much. What acts on a bit still has to
+// look for the nodes itself.
+export const HAS_NAMES = 1;
+export const HAS_RESOURCES = 2;
+
 const MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS = 64;
 let cachedDocId: number = -1;
 

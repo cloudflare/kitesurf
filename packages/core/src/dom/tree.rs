@@ -65,6 +65,38 @@ pub(crate) fn adjacent_sibling(
     }
 }
 
+/// A bit of `subtreeContent`: an element with an id, which can be a name on the window. The shim
+/// has the same two constants.
+const HAS_NAMES: u32 = 1;
+/// A bit of `subtreeContent`: an element that loads or runs something when it enters the page, or
+/// has to be told that it left.
+const HAS_RESOURCES: u32 = 2;
+
+fn is_html_template(doc: &Document, id: NodeId) -> bool {
+    doc.element(id)
+        .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template")
+}
+
+/// The shim compares tag names in upper case and whatever their namespace. A selector can look into
+/// a template's contents, so a template counts as having names.
+fn node_content(doc: &Document, id: NodeId) -> u32 {
+    let Some(data) = doc.element(id) else {
+        return 0;
+    };
+    let local = &*data.local_name;
+    let is_resource = ["iframe", "script", "link", "track"]
+        .iter()
+        .any(|name| local.eq_ignore_ascii_case(name));
+    let mut content = 0;
+    if unprefixed_id(doc, id).is_some() || is_html_template(doc, id) {
+        content |= HAS_NAMES;
+    }
+    if is_resource {
+        content |= HAS_RESOURCES;
+    }
+    content
+}
+
 fn push_children_rev(doc: &Document, parent: NodeId, stack: &mut Vec<NodeId>) {
     let mut child = doc.last_child(parent);
     while let Some(id) = child {
@@ -2205,6 +2237,40 @@ impl DomHandle {
         child.map_or(-1, |id| self.external_node_id_i32(id))
     }
 
+    /// The last child of `node_id`, or -1. An append asks for it, and counting the children first
+    /// to read it by index would walk all of them for every append.
+    #[wasm_bindgen(js_name = "lastChildId")]
+    pub fn last_child_id(&self, node_id: u32) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        let child = doc.last_child(children_parent(&doc, internal_id));
+        drop(doc);
+        child.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
+    /// The position of `node_id` among its siblings, or -1 without a parent. Live ranges need it
+    /// for every removal, where a list of the siblings would wrap each of them.
+    #[wasm_bindgen(js_name = "childIndex")]
+    pub fn child_index(&self, node_id: u32) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        let parent = doc.links(internal_id).and_then(|links| links.parent);
+        let index =
+            parent.and_then(|id| light_children(&doc, id).position(|child| child == internal_id));
+        drop(doc);
+        index.map_or(-1, |index| i32::try_from(index).unwrap_or(i32::MAX))
+    }
+
     /// The first element child of `node_id`, or -1 when there is none.
     #[wasm_bindgen(js_name = "firstElementChildId")]
     pub fn first_element_child_id(&self, node_id: u32) -> i32 {
@@ -2273,10 +2339,10 @@ impl DomHandle {
         ids
     }
 
-    /// The next (`forward = true`) or previous (`forward = false`) element sibling of `node_id`,
-    /// or -1 when there is none.
-    #[wasm_bindgen(js_name = "adjacentElementSiblingId")]
-    pub fn adjacent_element_sibling_id(&self, node_id: u32, forward: bool) -> i32 {
+    /// The element child of `node_id` at `index`, or -1 past the end. A loop that inserts and reads
+    /// `children[i]` uses it, as a list would be out of date after every insertion.
+    #[wasm_bindgen(js_name = "elementChildIdAt")]
+    pub fn element_child_id_at(&self, node_id: u32, index: u32) -> i32 {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
@@ -2284,22 +2350,36 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return -1,
         };
-        let found = adjacent_sibling(&doc, internal_id, forward, true);
+        let child = light_children(&doc, children_parent(&doc, internal_id))
+            .filter(|&id| is_dom_element(&doc, id))
+            .nth(index as usize);
         drop(doc);
-        found.map_or(-1, |id| self.external_node_id_i32(id))
+        child.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
+    /// The next (`forward = true`) or previous (`forward = false`) element sibling of `node_id`,
+    /// or -1 when there is none.
+    #[wasm_bindgen(js_name = "adjacentElementSiblingId")]
+    pub fn adjacent_element_sibling_id(&self, node_id: u32, forward: bool) -> i32 {
+        self.adjacent_id(node_id, forward, true)
     }
 
     /// The next (`forward = true`) or previous (`forward = false`) sibling of `node_id`, or -1 when
     /// there is none.
     #[wasm_bindgen(js_name = "adjacentSiblingId")]
     pub fn adjacent_sibling_id(&self, node_id: u32, forward: bool) -> i32 {
+        self.adjacent_id(node_id, forward, false)
+    }
+
+    fn adjacent_id(&self, node_id: u32, forward: bool, elements_only: bool) -> i32 {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let Ok(doc) = self.doc.try_borrow() else {
-            return -1;
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
         };
-        let found = adjacent_sibling(&doc, internal_id, forward, false);
+        let found = adjacent_sibling(&doc, internal_id, forward, elements_only);
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }
@@ -2334,16 +2414,13 @@ impl DomHandle {
         if doc.links(ancestor).is_none() {
             return false;
         }
-        for _ in 0..4096 {
-            if cur == ancestor {
-                return true;
-            }
-            match doc.links(cur).and_then(|links| links.parent) {
-                Some(p) if p != cur => cur = p,
-                _ => return false,
-            }
+        while cur != ancestor {
+            let Some(parent) = doc.links(cur).and_then(|links| links.parent) else {
+                return false;
+            };
+            cur = parent;
         }
-        false
+        true
     }
 
     #[wasm_bindgen(js_name = "descendantsOf")]
@@ -2429,6 +2506,40 @@ impl DomHandle {
         drop(handles);
         drop(doc);
         out
+    }
+
+    /// What `root_id`'s subtree holds that inserting or removing it has to act on, as `HAS_NAMES`
+    /// and `HAS_RESOURCES`. It may report too much, so that one cheap walk can rule out the rest.
+    #[wasm_bindgen(js_name = "subtreeContent")]
+    pub fn subtree_content(&self, root_id: u32, if_connected: bool) -> u32 {
+        let Some(root) = self.resolve_node_id(root_id) else {
+            return 0;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return 0,
+        };
+        // Outside the page only the root itself is acted on. A tree built from its leaves up would
+        // otherwise be walked again for every level.
+        if if_connected && !doc.is_in_document(root) {
+            return node_content(&doc, root) & HAS_RESOURCES;
+        }
+        let mut content = 0;
+        let mut stack = Vec::new();
+        let mut current = Some(root);
+        while let Some(id) = current {
+            content |= node_content(&doc, id);
+            if content == HAS_NAMES | HAS_RESOURCES {
+                break;
+            }
+            if !is_html_template(&doc, id) {
+                push_children_rev(&doc, id, &mut stack);
+                stack.extend(doc.attached_shadow_root_id(id));
+            }
+            current = stack.pop();
+        }
+        drop(doc);
+        content
     }
 
     /// Pairs of resource node ID and kind, in shadow-including tree order.

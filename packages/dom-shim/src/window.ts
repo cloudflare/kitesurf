@@ -33,7 +33,7 @@ import {
   setCookieString,
 } from "./state.js";
 import { boundFromGlobal } from "./registries.js";
-import { getDocId } from "./mutations/attached.js";
+import { getDocId, HAS_NAMES } from "./mutations/attached.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
@@ -1832,6 +1832,16 @@ function isConnectedNode(nodeId: number): boolean {
   }
 }
 
+// Few of the subtrees that frameworks remove have an id, and a selector query for each of them to
+// find that out costs more than the removal.
+function holdsNames(rootId: number): boolean {
+  try {
+    return (dom.subtreeContent(rootId, false) & HAS_NAMES) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 // Descendant ids only: the selector engine scopes to the root and skips it. Read from wasm so a
 // page-replaced querySelectorAll is never called.
 function subtreeIdNodes(rootId: number): Iterable<number> {
@@ -1896,7 +1906,7 @@ export function installConnectedNamedGlobals(rootId: number): void {
 // root has nothing to forget, so it skips the subtree query.
 export function syncNamedGlobals(rootId: number): void {
   const props = namedProperties;
-  if (props === null) return;
+  if (props === null || !holdsNames(rootId)) return;
   if (isConnectedNode(rootId)) {
     installSubtreeNamedGlobals(rootId);
     return;
@@ -1907,9 +1917,9 @@ export function syncNamedGlobals(rootId: number): void {
 
 // A dropped subtree's nodes are freed by the drop, so its names are read first and forgotten
 // afterwards.
-export function captureNamedGlobals(ids: Iterable<number>): string[] {
+export function captureNamedGlobals(rootId: number, ids: Iterable<number>): string[] {
   const props = namedProperties;
-  if (props === null || props.count === 0) return [];
+  if (props === null || props.count === 0 || !holdsNames(rootId)) return [];
   const names: string[] = [];
   for (const nodeId of ids) {
     const name = idAttributeOf(nodeId);

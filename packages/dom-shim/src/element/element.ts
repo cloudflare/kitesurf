@@ -23,6 +23,7 @@ import {
   createElementInternal,
   elementDocument,
   makeHtmlCollection,
+  makeTreeCollection,
   makeChildrenCollection,
   elementFor,
   isElementNode,
@@ -176,6 +177,88 @@ function rememberAttrFlatCache(el: Element): void {
   attrFlatCacheRing[attrFlatCacheCursor] = new WeakRef(el);
   attrFlatCacheCursor = (attrFlatCacheCursor + 1) % ATTR_FLAT_CACHE_LIMIT;
 }
+
+// Every read of `dataset` makes a new map, and pages read it once per write. All maps share one
+// handler, as a set of traps for each would be a dozen objects more.
+const datasetOwners = new WeakMap<object, Element>();
+
+function datasetOwner(backing: object): Element {
+  const owner = datasetOwners.get(backing);
+  if (!owner) throw new TypeError("Illegal invocation");
+  return owner;
+}
+
+function dashToCamel(suffix: string): string | null {
+  if (/[A-Z]/.test(suffix)) return null;
+  return suffix.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+}
+
+function listDataAttrs(owner: Element): string[] {
+  const names = new Set<string>();
+  try {
+    for (const a of owner.attributes || []) {
+      if (!a) continue;
+      const nm = a.name || a.nodeName;
+      if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
+      const camel = dashToCamel(nm.slice(5));
+      if (camel !== null) names.add(camel);
+    }
+  } catch {}
+  return Array.from(names);
+}
+
+// A hyphen before an ASCII lowercase letter cannot be converted back, so set throws.
+// https://html.spec.whatwg.org/#dom-domstringmap-setitem
+function isInvalidDatasetName(name: string): boolean {
+  return /-[a-z]/.test(name);
+}
+
+const datasetHandler: ProxyHandler<Record<string, string>> = {
+  get(t, prop, receiver) {
+    if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
+      const v = datasetOwner(t).getAttribute("data-" + camelToDash(prop));
+      if (v !== null) return v;
+    }
+    return Reflect.get(t, prop, receiver);
+  },
+  set(t, prop, value) {
+    if (typeof prop !== "string") return false;
+    if (isInvalidDatasetName(prop)) {
+      throw new DOMException(
+        "dataset name contains '-' followed by a lowercase ASCII letter",
+        "SyntaxError",
+      );
+    }
+    datasetOwner(t).setAttribute("data-" + camelToDash(prop), String(value));
+    return true;
+  },
+  has(t, prop) {
+    if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
+      if (datasetOwner(t).hasAttribute("data-" + camelToDash(prop))) return true;
+    }
+    return Reflect.has(t, prop);
+  },
+  deleteProperty(t, prop) {
+    if (typeof prop !== "string") return false;
+    if (isInvalidDatasetName(prop)) return true;
+    datasetOwner(t).removeAttribute("data-" + camelToDash(prop));
+    return true;
+  },
+  ownKeys(t) {
+    return listDataAttrs(datasetOwner(t));
+  },
+  getOwnPropertyDescriptor(t, prop) {
+    if (typeof prop !== "string") return undefined;
+    const owner = datasetOwner(t);
+    if (!listDataAttrs(owner).includes(prop)) return undefined;
+    return {
+      value: owner.getAttribute("data-" + camelToDash(prop)),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    };
+  },
+};
 type PseudoElementStub = { readonly type: string; readonly element: Element };
 type OffsetMetrics = {
   parent?: unknown;
@@ -2118,7 +2201,7 @@ class Element extends NodeBase implements Idl.Element {
   getElementsByTagName(name: string) {
     const id = this._id;
     const qname = String(name);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from<Element>(scopedQuerySelectorAll(id, tagNameSelector(qname)));
         if (qname === "*") return cand;
@@ -2133,7 +2216,7 @@ class Element extends NodeBase implements Idl.Element {
     const ns =
       namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
     const ln = String(localName);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from<Element>(scopedQuerySelectorAll(id, tagNameSelector(ln)));
         return cand.filter((el) => {
@@ -3082,82 +3165,12 @@ class Element extends NodeBase implements Idl.Element {
       // Other namespaces share this wrapper but have no dataset property.
       return undefined;
     }
-    const target = this;
-    function dashToCamel(suffix: string) {
-      if (/[A-Z]/.test(suffix)) return null;
-      return suffix.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    }
-    function listDataAttrs() {
-      const out: string[] = [];
-      const seen = new Set();
-      try {
-        for (const a of target.attributes || []) {
-          if (!a) continue;
-          const nm = a.name || a.nodeName;
-          if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
-          const camel = dashToCamel(nm.slice(5));
-          if (camel === null) continue;
-          if (seen.has(camel)) continue;
-          seen.add(camel);
-          out.push(camel);
-        }
-      } catch {}
-      return out;
-    }
-    // A hyphen before an ASCII lowercase letter cannot be converted back, so set throws.
-    // https://html.spec.whatwg.org/#dom-domstringmap-setitem
-    function isInvalidDatasetName(name: string) {
-      return /-[a-z]/.test(name);
-    }
     const DSM = ksGlobal.DOMStringMap;
     const backing: Record<string, string> = Object.create(
       DSM && DSM.prototype ? DSM.prototype : Object.prototype,
     );
-    return new Proxy(backing, {
-      get(t, prop, receiver) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          const v = target.getAttribute("data-" + camelToDash(prop));
-          if (v !== null) return v;
-        }
-        return Reflect.get(t, prop, receiver);
-      },
-      set(_t, prop, value) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) {
-          throw new DOMException(
-            "dataset name contains '-' followed by a lowercase ASCII letter",
-            "SyntaxError",
-          );
-        }
-        target.setAttribute("data-" + camelToDash(prop), String(value));
-        return true;
-      },
-      has(t, prop) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          if (target.hasAttribute("data-" + camelToDash(prop))) return true;
-        }
-        return Reflect.has(t, prop);
-      },
-      deleteProperty(_t, prop) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) return true;
-        target.removeAttribute("data-" + camelToDash(prop));
-        return true;
-      },
-      ownKeys() {
-        return listDataAttrs();
-      },
-      getOwnPropertyDescriptor(_t, prop) {
-        if (typeof prop !== "string") return undefined;
-        if (!listDataAttrs().includes(prop)) return undefined;
-        return {
-          value: target.getAttribute("data-" + camelToDash(prop)),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        };
-      },
-    });
+    datasetOwners.set(backing, this);
+    return new Proxy(backing, datasetHandler);
   }
   // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus.
   // Limitation: this does not scroll the element into view.

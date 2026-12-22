@@ -113,7 +113,12 @@ function nodeLength(node: BoundaryNode | null | undefined): number {
 
 function nodeIndexOf(node: BoundaryNode | null | undefined): number {
   const parent = node?.parentNode;
-  return parent ? Array.prototype.indexOf.call(childArray(parent), node) : -1;
+  if (!parent) return -1;
+  // A document also lists a doctype that the tree lacks. Any other list would get a wrapper for
+  // each sibling, only to count them.
+  const isInTree = "_id" in node && node._id >= 0 && !hasParsedHandle(node);
+  if (isInTree && parent.nodeType !== DOCUMENT_NODE) return dom.childIndex(node._id);
+  return Array.prototype.indexOf.call(childArray(parent), node);
 }
 
 function childArray(node: NodeBase | DetachedDocument): ArrayLike<NodeBase> {

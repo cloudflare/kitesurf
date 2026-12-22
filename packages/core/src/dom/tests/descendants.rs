@@ -64,6 +64,95 @@ fn element_walks_skip_non_elements_and_stop_at_each_edge() {
 }
 
 #[test]
+fn siblings_are_read_without_listing_them() {
+    let dom = DomHandle::new(
+        "<div>start<i></i><!--comment--><b></b></div>",
+        "https://example.test/",
+    );
+    let parent = id(&dom, "div");
+    let children = dom.child_ids(parent);
+    let [text, first, comment, last] = children[..] else {
+        panic!("four children expected");
+    };
+    assert_eq!(dom.last_child_id(parent), last as i32);
+    assert_eq!(dom.last_child_id(last), -1);
+    for (index, &child) in children.iter().enumerate() {
+        assert_eq!(dom.child_index(child), index as i32);
+    }
+    assert_eq!(dom.adjacent_sibling_id(first, false), text as i32);
+    assert_eq!(dom.adjacent_sibling_id(first, true), comment as i32);
+    assert_eq!(dom.adjacent_sibling_id(text, false), -1);
+    assert_eq!(dom.adjacent_sibling_id(last, true), -1);
+    assert_eq!(dom.element_child_id_at(parent, 1), last as i32);
+    assert_eq!(dom.element_child_id_at(parent, 2), -1);
+    assert!(dom.remove_node(last));
+    assert_eq!(dom.last_child_id(parent), comment as i32);
+    assert_eq!(dom.child_index(last), -1);
+}
+
+#[test]
+fn an_ancestor_is_found_at_any_depth() {
+    let html = format!(
+        "{}<b></b>{}",
+        "<div>".repeat(DEEP_NESTING),
+        "</div>".repeat(DEEP_NESTING)
+    );
+    let dom = DomHandle::new(&html, "https://example.test/");
+    let (outer, inner) = (id(&dom, "div"), id(&dom, "b"));
+    assert!(dom.is_inclusive_ancestor(outer, inner));
+    assert!(dom.is_inclusive_ancestor(dom.document_node_id(), inner));
+    assert!(!dom.is_inclusive_ancestor(inner, outer));
+}
+
+#[test]
+fn a_subtree_tells_whether_it_has_names_or_resources() {
+    const NAMES: u32 = 1;
+    const RESOURCES: u32 = 2;
+    let dom = DomHandle::new(
+        "<body><p><i></i>text</p><ul><li id=a></li></ul><dl><dd><link></dd></dl>\
+         <ol id><template></template></ol><em></em><svg><script></script></svg></body>",
+        "https://example.test/",
+    );
+    let content = |selector: &str| dom.subtree_content(id(&dom, selector), false);
+    assert_eq!(content("p"), 0);
+    assert_eq!(content("ul"), NAMES);
+    assert_eq!(content("dl"), RESOURCES);
+    // A selector finds what is in a template's contents, so a template always counts.
+    // An empty id is none.
+    assert_eq!(content("ol"), NAMES);
+    assert_eq!(content("svg"), RESOURCES);
+    assert_eq!(content("body"), NAMES | RESOURCES);
+
+    let shadow = u32::try_from(dom.attach_shadow(id(&dom, "p"), "open")).expect("shadow root");
+    assert!(dom.append_child_node(shadow, dom.create_element("iframe")));
+    assert_eq!(content("p"), RESOURCES);
+
+    let list = id(&dom, "ul");
+    assert_eq!(dom.subtree_content(list, true), NAMES);
+    assert!(dom.remove_node(list));
+    assert_eq!(dom.subtree_content(list, true), 0);
+    assert_eq!(dom.subtree_content(list, false), NAMES);
+    let detached = dom.create_element("script");
+    assert_eq!(dom.subtree_content(detached, true), RESOURCES);
+}
+
+#[test]
+fn a_change_affects_the_slots_of_the_nearest_shadow_root() {
+    let dom = DomHandle::new("<div></div><p><b></b></p>", "https://example.test/");
+    let (host, outside) = (id(&dom, "div"), id(&dom, "b"));
+    assert_eq!(dom.affected_shadow_root_id(host), -1);
+    let shadow = dom.attach_shadow(host, "open");
+    let root = u32::try_from(shadow).expect("shadow root");
+    let (section, inner) = (dom.create_element("section"), dom.create_element("i"));
+    assert!(dom.append_child_node(root, section));
+    assert!(dom.append_child_node(section, inner));
+    for affected in [host, root, section, inner] {
+        assert_eq!(dom.affected_shadow_root_id(affected), shadow);
+    }
+    assert_eq!(dom.affected_shadow_root_id(outside), -1);
+}
+
+#[test]
 fn lists_descendants_in_document_order() {
     let dom = DomHandle::new(
         "<body><p id=a><b id=b></b><i id=c></i></p><span id=d></span></body>",

@@ -4,7 +4,7 @@
 
 // Holds per-document shim state and forward declarations used to wire module dependencies.
 
-import type { DomHandle as WasmDomHandle } from "../../core/pkg/kitesurf_core";
+import type { DomHandle as WasmDomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
 import type { DocumentHistory, RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
 import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
@@ -386,8 +386,9 @@ export function fastpathMarkSpecial(nodeId: number): void {
   } catch {}
 }
 
-let nodeForFn: ((nodeId: number) => NodeBase | null) | null = null;
-export function setNodeFor(fn: (nodeId: number) => NodeBase | null): void {
+type NodeFor = (nodeId: number, identity?: KsNodeIdentity) => NodeBase | null;
+let nodeForFn: NodeFor | null = null;
+export function setNodeFor(fn: NodeFor): void {
   nodeForFn = fn;
 }
 export function nodeFor(nodeId: number): NodeBase | null {
@@ -471,8 +472,9 @@ interface WrapperByNodeType {
 export function mintedNode<K extends keyof WrapperByNodeType>(
   nodeId: number,
   nodeType: K,
+  identity?: KsNodeIdentity,
 ): WrapperByNodeType[K] {
-  const node = nodeForFn!(nodeId);
+  const node = nodeForFn!(nodeId, identity);
   if (!node || node.nodeType !== nodeType) {
     throw new TypeError(`dom-shim: new node ${nodeId} did not wrap as nodeType ${nodeType}`);
   }
@@ -489,11 +491,7 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
-export type NodeListSeqKey = "mutationSeq" | "childSeq";
-type MakeNodeList = <T extends NodeBase>(
-  getList: () => T[],
-  seqKey?: NodeListSeqKey,
-) => NodeListCls<T>;
+type MakeNodeList = <T extends NodeBase>(getList: () => T[], childrenOf?: number) => NodeListCls<T>;
 type MakeHtmlCollection = {
   (
     getList: () => Element[],
@@ -516,6 +514,8 @@ let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
 type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
 let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
+type MakeTreeCollection = (getList: () => Element[]) => HtmlCollectionCls;
+let makeTreeCollectionFn: MakeTreeCollection | null = null;
 type MakeDOMTokenList = (
   el: Element,
   attr: string,
@@ -538,6 +538,9 @@ export function setMakeHtmlCollection(fn: MakeHtmlCollection): void {
 export function setMakeChildrenCollection(fn: MakeChildrenCollection): void {
   makeChildrenCollectionFn = fn;
 }
+export function setMakeTreeCollection(fn: MakeTreeCollection): void {
+  makeTreeCollectionFn = fn;
+}
 export function setMakeDOMTokenList(fn: MakeDOMTokenList): void {
   makeDOMTokenListFn = fn;
 }
@@ -546,9 +549,9 @@ export function setMakeNamedNodeMap(fn: MakeNamedNodeMap): void {
 }
 export function makeNodeList<T extends NodeBase = NodeBase>(
   getList: () => T[],
-  seqKey?: NodeListSeqKey,
+  childrenOf?: number,
 ): NodeListCls<T> {
-  return makeNodeListFn!(getList, seqKey);
+  return makeNodeListFn!(getList, childrenOf);
 }
 export function makeHtmlCollection(
   getList: () => Element[],
@@ -570,6 +573,9 @@ export function makeHtmlCollection(
 }
 export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
   return makeChildrenCollectionFn!(parentId);
+}
+export function makeTreeCollection(getList: () => Element[]): HtmlCollectionCls {
+  return makeTreeCollectionFn!(getList);
 }
 export function makeDOMTokenList(
   el: Element,

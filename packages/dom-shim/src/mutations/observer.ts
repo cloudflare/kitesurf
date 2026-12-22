@@ -250,6 +250,7 @@ function forEachMatchingTransientSource(
   targetId: number,
   visit: (source: ObserverRegistration) => void,
 ): void {
+  if (transientSourcesByTarget.size === 0) return;
   let cur = targetId;
   let safety = 0;
   while (safety <= OBSERVER_ANCESTOR_HOP_LIMIT) {
@@ -299,21 +300,11 @@ function targetMatchesRegistration(
 ): boolean {
   if (registeredTargetId === targetId) return true;
   if (!subtree || registeredTargetId === NO_PAGE_NODE) return false;
-  let cur = targetId;
-  let safety = 0;
-  while (safety < OBSERVER_ANCESTOR_HOP_LIMIT) {
-    let parent;
-    try {
-      parent = dom.parentId(cur);
-    } catch {
-      return false;
-    }
-    if (parent < 0 || parent === cur) return false;
-    if (parent === registeredTargetId) return true;
-    cur = parent;
-    safety++;
+  try {
+    return dom.isInclusiveAncestor(registeredTargetId, targetId);
+  } catch {
+    return false;
   }
-  return false;
 }
 
 export function hasChildListObserver(targetId: number): boolean {
@@ -375,6 +366,16 @@ export function registerTransientObservers(rootId: number): void {
   if (moPendingObservers.size > 0) scheduleMoDelivery();
 }
 
+function wantsMutation(
+  options: NormalizedObserverOptions,
+  kind: MutationKind,
+  attributeName: unknown,
+): boolean {
+  if (!options[kind]) return false;
+  const filter = kind === "attributes" ? options.attributeFilter : undefined;
+  return !filter || filter.includes(attributeName);
+}
+
 // An observer can match several ancestor registrations; queue one record, keeping the old
 // value if any matching registration requests it, including a removed subtree's transient ones.
 // https://dom.spec.whatwg.org/#queue-a-mutation-record
@@ -387,32 +388,22 @@ function queueMutationRecord(
   if (!target || typeof target._id !== "number") return;
   const targetId = target._id;
   const interested = new Map<MutationObserverImpl, boolean>();
-  const consider = (entry: ObserverRegistration, matches: boolean): void => {
-    if (!matches) return;
-    const opts = entry.options;
-    if (kind === "attributes") {
-      if (!opts.attributes) return;
-      if (
-        Array.isArray(opts.attributeFilter) &&
-        !opts.attributeFilter.includes(extras.attributeName)
-      )
-        return;
-    } else if (kind === "characterData") {
-      if (!opts.characterData) return;
-    } else if (kind === "childList") {
-      if (!opts.childList) return;
-    } else {
-      return;
-    }
+  const consider = ({ observer, options }: ObserverRegistration): void => {
     const wantsOldValue =
-      (kind === "attributes" && opts.attributeOldValue) ||
-      (kind === "characterData" && opts.characterDataOldValue);
-    interested.set(entry.observer, interested.get(entry.observer) === true || wantsOldValue);
+      (kind === "attributes" && options.attributeOldValue) ||
+      (kind === "characterData" && options.characterDataOldValue);
+    interested.set(observer, interested.get(observer) === true || wantsOldValue);
   };
+  const wants = ({ options }: ObserverRegistration): boolean =>
+    wantsMutation(options, kind, extras.attributeName);
+  // The options come first: they rule out most observers, and the place in the tree takes a wasm
+  // call for each one that is left.
   for (const entry of mutationObservers) {
-    consider(entry, observerMatchesTarget(entry, targetId));
+    if (wants(entry) && observerMatchesTarget(entry, targetId)) consider(entry);
   }
-  forEachMatchingTransientSource(targetId, (source) => consider(source, true));
+  forEachMatchingTransientSource(targetId, (source) => {
+    if (wants(source)) consider(source);
+  });
   // A created document's children live under its host element, so the tree reports the host as
   // the mutation target; the record must name the document the page passed to observe().
   const recordTarget: Idl.Node = hostIdToDoc.get(targetId) ?? target;

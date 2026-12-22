@@ -31,10 +31,12 @@ import {
   createElementInternal,
   createDocumentFragmentInternal,
   type RuleStyleDeclarationStore,
-  type NodeListSeqKey,
+  nodeFor,
+  isElementNode,
 } from "./state.js";
 import { recordOp } from "./record.js";
 import {
+  cache,
   elemNs,
   elementOwnerIsHtml,
   fragmentIds,
@@ -275,6 +277,16 @@ function readNodeList(target: NodeListCls): NodeBase[] {
   return getList();
 }
 
+// No array has this index or a greater one. Wasm would take a greater one modulo 2^32 and answer
+// with some other child.
+const MAX_ARRAY_LENGTH = 4294967295;
+
+// Wasm just named the child, so a wrapper of that id is still the right one. nodeFor would ask for
+// the parent again to make sure.
+function childFor(id: number): NodeBase | undefined {
+  return id < 0 ? undefined : (cache.get(id) ?? nodeFor(id) ?? undefined);
+}
+
 // A property key naming an array index. Live collections report these as read-only elements.
 function isIndexKey(prop: PropertyKey): prop is string {
   return typeof prop === "string" && /^\d+$/.test(prop);
@@ -321,26 +333,39 @@ const nodeListHandler: ProxyHandler<NodeListCls> = {
   },
 };
 
-// Child lists pass seqKey "childSeq" so attribute writes do not force a rebuild.
-// cls picks the list's interface: NodeList, or a subclass such as
-// RadioNodeList.
-/**
- * Creates a live NodeList; contents refresh when the selected mutation sequence changes.
- */
+// A loop that inserts and reads in turn would list all children again after every insertion. The
+// first reads after a change therefore ask the tree, and only a loop over the children lists them.
+const MAX_TREE_READS = 4;
+interface TreeReads {
+  treeReadsSeq: number;
+  treeReads: number;
+}
+function takeTreeRead(reads: TreeReads, seq: number): boolean {
+  if (reads.treeReadsSeq !== seq) {
+    reads.treeReadsSeq = seq;
+    reads.treeReads = 0;
+  }
+  return reads.treeReads++ < MAX_TREE_READS;
+}
+
+// The list is made again when the document changed. `childrenOf` is for a list of that node's
+// children, which attribute writes do not change; `cls` is for a subclass such as RadioNodeList.
 function makeNodeList<T extends NodeBase = NodeBase>(
   getList: () => T[],
-  seqKey?: NodeListSeqKey,
+  childrenOf?: number,
 ): NodeListCls<T>;
 function makeNodeList<L extends NodeListCls>(
   getList: () => NodeBase[],
-  seqKey: NodeListSeqKey,
+  childrenOf: number | undefined,
   cls: { prototype: L },
 ): L;
 function makeNodeList(
   getList: () => NodeBase[],
-  seqKey: NodeListSeqKey = "mutationSeq",
+  childrenOf = -1,
   cls: { prototype: NodeListCls } = NodeListCls,
 ): NodeListCls {
+  const seqKey = childrenOf >= 0 ? "childSeq" : "mutationSeq";
+  const reads: TreeReads = { treeReadsSeq: -1, treeReads: 0 };
   const target: NodeListCls = Object.create(cls.prototype);
   // Cache contents per mutation sequence so `.length` plus indexed reads
   // share one wasm call and wrapper walk; the next mutation invalidates it.
@@ -348,7 +373,11 @@ function makeNodeList(
   let cachedSeq = -1;
   // Concise methods avoid esbuild keepNames name redefinitions and the property
   // array each redefined closure would retain.
-  const { memoGetList } = {
+  const { readsTree, memoGetList } = {
+    readsTree() {
+      const curSeq = ksState()[seqKey] | 0;
+      return childrenOf >= 0 && cachedSeq !== curSeq && takeTreeRead(reads, curSeq);
+    },
     memoGetList() {
       const curSeq = ksState()[seqKey] | 0;
       if (cachedList !== null && cachedSeq === curSeq) return cachedList;
@@ -361,9 +390,10 @@ function makeNodeList(
   const proxy = new Proxy(target, {
     ...nodeListHandler,
     get(t, prop, receiver) {
-      if (prop === "length") return memoGetList().length;
+      if (prop === "length") return readsTree() ? dom.childCount(childrenOf) : memoGetList().length;
       if (typeof prop === "string" && /^\d+$/.test(prop)) {
         const i = +prop;
+        if (i < MAX_ARRAY_LENGTH && readsTree()) return childFor(dom.childIdAt(childrenOf, i));
         const list = memoGetList();
         return i < list.length ? list[i] : undefined;
       }
@@ -718,10 +748,8 @@ function htmlCollectionList(target: object, name: string): Element[] {
 class HtmlCollectionCls implements Idl.HTMLCollection {
   readonly [index: number]: Element;
   item(index: number): Element | null {
-    const list = htmlCollectionList(this, "item");
     // WebIDL unsigned long: NaN and other non-numbers become 0.
-    const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return collectionItem(htmlCollectionState(this, "item"), Number(index) >>> 0) ?? null;
   }
   // The first element whose id is name, else the first exposing that name.
   // The empty string is never a supported name.
@@ -789,11 +817,7 @@ class HTMLFormControlsCollectionCls
     if (matches.length === 0) return null;
     if (matches.length === 1) return matches[0];
     // A RadioNodeList even when the matches aren't all radios.
-    return makeNodeList(
-      () => namedMatches(memoGetList(state), key),
-      "mutationSeq",
-      RadioNodeListCls,
-    );
+    return makeNodeList(() => namedMatches(memoGetList(state), key), undefined, RadioNodeListCls);
   }
 }
 // The named property read uses this even if the page replaces the method.
@@ -1025,6 +1049,7 @@ function namedValue(
 function makeHtmlCollectionFromState(
   getList: (() => Element[]) | null,
   childrenParentId: number,
+  seqKey: HtmlCollectionState["seqKey"],
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
 ): HtmlCollectionProxyTarget {
@@ -1046,6 +1071,9 @@ function makeHtmlCollectionFromState(
   const state: HtmlCollectionState = {
     getList,
     childrenParentId,
+    seqKey,
+    treeReadsSeq: -1,
+    treeReads: 0,
     protoCls,
     shadow: null,
     proxy: null,
@@ -1079,20 +1107,27 @@ function makeHtmlCollection(
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
 ): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, protoCls, extras);
+  return makeHtmlCollectionFromState(getList, -1, "mutationSeq", protoCls, extras);
+}
+
+// For a list that only the tree decides. Pages write attributes of its items in a loop by index,
+// and each write would make the next read search the tree again.
+function makeTreeCollection(getList: () => Element[]): HtmlCollectionProxyTarget {
+  return makeHtmlCollectionFromState(getList, -1, "childSeq");
 }
 
 // Element and Document `.children` share this id-based path so thousands of cached collections
 // do not allocate a closure and V8 context each.
 function makeChildrenCollection(parentId: number): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(null, parentId);
+  return makeHtmlCollectionFromState(null, parentId, "childSeq");
 }
 
 // One record per collection, read by a handler every collection shares: a handler and its
 // trap closures per collection cost about 400 bytes, and pages keep thousands of `children`.
-interface HtmlCollectionState {
+interface HtmlCollectionState extends TreeReads {
   getList: (() => Element[]) | null;
   childrenParentId: number;
+  seqKey: "mutationSeq" | "childSeq";
   protoCls: HtmlCollectionProto | undefined;
   // Expandos live apart so a property can shadow a live name added later; allocated on first write.
   shadow: Record<PropertyKey, unknown> | null;
@@ -1119,14 +1154,30 @@ function elementChildrenList(parentId: number): Element[] {
   const ids = dom.elementChildIds(parentId);
   const out: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
-    const n = elementFor(ids[i]);
-    if (n) out.push(n);
+    const n = childFor(ids[i]);
+    if (isElementNode(n)) out.push(n);
   }
   return out;
 }
 
+function asksTree(s: HtmlCollectionState): boolean {
+  if (s.childrenParentId < 0) return false;
+  const curSeq = ksState()[s.seqKey] | 0;
+  return s.cachedSeq !== curSeq && takeTreeRead(s, curSeq);
+}
+
+function collectionLength(s: HtmlCollectionState): number {
+  return asksTree(s) ? dom.childElementCount(s.childrenParentId) : memoGetList(s).length;
+}
+
+function collectionItem(s: HtmlCollectionState, index: number): Element | undefined {
+  if (!asksTree(s)) return memoGetList(s)[index];
+  const child = childFor(dom.elementChildIdAt(s.childrenParentId, index));
+  return isElementNode(child) ? child : undefined;
+}
+
 function memoGetList(s: HtmlCollectionState): Element[] {
-  const curSeq = ksState().mutationSeq | 0;
+  const curSeq = ksState()[s.seqKey] | 0;
   if (s.cachedList !== null && s.cachedSeq === curSeq) return s.cachedList;
   s.cachedList = s.getList !== null ? s.getList() : elementChildrenList(s.childrenParentId);
   s.cachedSeq = curSeq;
@@ -1159,13 +1210,10 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
       return s.shadow[prop];
     }
     if (isOwn) {
-      if (prop === "length") return memoGetList(s).length;
+      if (prop === "length") return collectionLength(s);
       if (isIndexKey(prop)) {
         const index = Number(prop);
-        if (index < 4294967295) {
-          const list = memoGetList(s);
-          return index < list.length ? list[index] : undefined;
-        }
+        if (index < MAX_ARRAY_LENGTH) return collectionItem(s, index);
       }
     }
     if (isOwn && typeof prop !== "symbol" && Object.prototype.hasOwnProperty.call(t, prop)) {
@@ -5007,6 +5055,7 @@ export {
   NamedNodeMapCls,
   makeNodeList,
   makeHtmlCollection,
+  makeTreeCollection,
   makeChildrenCollection,
   makeDOMTokenList,
   makeNamedNodeMap,

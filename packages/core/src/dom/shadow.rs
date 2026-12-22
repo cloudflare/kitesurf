@@ -177,6 +177,32 @@ impl DomHandle {
             .unwrap_or(-1)
     }
 
+    /// The shadow root whose slots a change to `node_id`'s children can fill: the node itself, the
+    /// root it hosts, or the root it is in. A page without shadow trees gets its -1 at once.
+    #[wasm_bindgen(js_name = "affectedShadowRootId")]
+    pub fn affected_shadow_root_id(&self, node_id: u32) -> i32 {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        if !doc.has_shadow_roots() {
+            return -1;
+        }
+        let is_root = doc.shadow_root_data(node_id).is_some();
+        let root = is_root
+            .then_some(node_id)
+            .or_else(|| {
+                doc.attached_shadow_root_id(node_id)
+                    .filter(|&id| !is_pending_declarative(id))
+            })
+            .or_else(|| doc.containing_shadow_root_id(node_id));
+        drop(doc);
+        root.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
     #[wasm_bindgen(js_name = "detachedRoots")]
     pub fn detached_roots(&self, node_ids: Vec<u32>) -> Vec<i32> {
         let doc = match self.doc.try_borrow() {

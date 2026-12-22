@@ -4,6 +4,7 @@
 
 // Live and detached Document implementations; parser-backed documents live in parser.ts.
 
+import type { KsNodeIdentity } from "../../core/pkg/kitesurf_core";
 import {
   dom,
   liveDocument,
@@ -17,6 +18,7 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
+  makeTreeCollection,
   makeChildrenCollection,
   activeElement,
   readyState,
@@ -37,6 +39,7 @@ import {
   opts,
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
+import { copyControlState } from "./element/forms/input-state.js";
 import {
   elemNs,
   tagNameSelector,
@@ -283,6 +286,10 @@ interface DocumentImpl
       | Exclude<SharedDocumentMember, "textContent">
     >,
     SharedDocumentTypeGaps {}
+
+// What wasm says about a new HTML element depends on its name alone. Pages create thousands of one
+// name, and each answer is an object with three strings.
+const createdIdentities = new Map<string, KsNodeIdentity>();
 
 const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
 const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
@@ -717,6 +724,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         copyImportedAttributes(el, clone);
       } catch {}
       upgradeCopied(el, clone);
+      if (localName === "input" || localName === "textarea") copyControlState(el, clone);
       // The content of a template is not among its children. Reading it first also takes it out of
       // them in a template that the parser made.
       const content = deep && localName === "template" ? el.content : undefined;
@@ -966,7 +974,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The query only narrows the candidates: the name the page sees, with its prefix and case, is
     // in elemNs rather than in the wasm node, so the filter still decides.
     const qname = String(name);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from<Element>(
           scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(qname)),
@@ -983,7 +991,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ns =
       namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
     const ln = String(localName);
-    return makeHtmlCollection(() => {
+    return makeTreeCollection(() => {
       try {
         const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, tagNameSelector(ln)));
         return cand.filter((el) => {
@@ -1077,7 +1085,14 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (!isHtmlDocument) fastpathMarkSpecial(id);
     const is = typeof options === "object" && options !== null ? options.is : undefined;
     if (is !== undefined) setIsValue(id, String(is));
-    const node = mintedNode(id, ELEMENT_NODE);
+    const isPlain = isHtmlDocument && !nonAscii;
+    const known = isPlain ? createdIdentities.get(localName) : undefined;
+    const node = mintedNode(id, ELEMENT_NODE, known);
+    // Only a frozen record is shared by all wrappers of its name, and their number is limited. Any
+    // other one belongs to its wrapper.
+    if (isPlain && !known && Object.isFrozen(node._info)) {
+      createdIdentities.set(localName, node._info);
+    }
     upgradeCreated(node, localName, is !== undefined);
     return node;
   }

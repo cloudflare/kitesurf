@@ -7,7 +7,7 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import type { Element } from "./element.js";
-import { makeHtmlCollection, elementDocument } from "../state.js";
+import { makeTreeCollection, elementDocument } from "../state.js";
 import { HTML_NS } from "../constants.js";
 import { deferReactions } from "../custom-element-reactions.js";
 import { getInternalState } from "../internal-state.js";
@@ -120,13 +120,13 @@ function buildTableRows(table: Element): Element[] {
   }
   return [...head, ...body, ...foot];
 }
-// rowIndex and sectionRowIndex read these per row, so each list is kept for one mutation
-// sequence. Callers must not modify the returned array.
+// rowIndex and sectionRowIndex read these per row, so each list is kept until a child list
+// changes. Callers must not modify the returned array.
 type RowsMemo = WeakMap<object, { seq: number; list: Element[] }>;
 const tableRowsMemo: RowsMemo = new WeakMap();
 const sectionRowsMemo: RowsMemo = new WeakMap();
 function memoRows(memo: RowsMemo, owner: Element, build: (owner: Element) => Element[]) {
-  const seq = getInternalState().mutationSeq | 0;
+  const seq = getInternalState().childSeq | 0;
   const hit = memo.get(owner);
   if (hit && hit.seq === seq) return hit.list;
   const list = build(owner);
@@ -151,7 +151,7 @@ function sameCollection(
 ): Idl.HTMLCollection {
   let coll = cache.get(owner);
   if (!coll) {
-    coll = makeHtmlCollection(getList);
+    coll = makeTreeCollection(getList);
     cache.set(owner, coll);
   }
   return coll;
