@@ -298,3 +298,16 @@ fn json_stringify_reads_inherited_elements_for_holes() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn collections_read_holes_and_getters_of_an_array() {
+    assert_eq!(
+        eval(
+            "const list = [1, , 3]; let calls = 0; \
+         Object.defineProperty(list, 2, { get() { calls++; return 7; } }); \
+         Array.prototype[1] = 5; const got = [...new Set(list)].join(); \
+         delete Array.prototype[1]; got + '|' + calls"
+        ),
+        "1,5,7|1",
+    );
+}

@@ -200,7 +200,12 @@ pub(super) fn for_each_array(
 ) -> R<()> {
     let mut index = 0u32;
     while index < crate::builtins::array_len(vm, id) {
-        let value = crate::builtins::array_get(vm, id, index);
+        let mut value = crate::builtins::array_get(vm, id, index);
+        if value.is_undefined() {
+            // A hole may be inherited, and an element may have a getter.
+            let key = Value::from_u32(index);
+            value = crate::vm::get_element(vm, host, Value::from_object(id), key)?;
+        }
         index += 1;
         apply_value(vm, host, value, f)?;
     }
