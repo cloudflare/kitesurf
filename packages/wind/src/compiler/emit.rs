@@ -26,6 +26,7 @@ use crate::value::{ChunkId, Value};
 
 mod scope_ops;
 mod shared;
+mod tables;
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
@@ -139,6 +140,9 @@ pub(crate) struct FuncCtx {
     pub this_initialized: bool,
     /// Set for a derived constructor whose first statement is a direct `super()` call.
     pub prove_this_initialized: bool,
+    /// Set when a counter is changed right before a jump. Few functions have such a loop, and
+    /// the others need no search for instructions to fuse.
+    pub steps_before_jump: bool,
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -197,6 +201,7 @@ impl FuncCtx {
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
+            steps_before_jump: false,
         }
     }
 
@@ -237,6 +242,7 @@ pub(crate) struct Compiler<'a> {
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
     pub(crate) buffers: BufferPool,
+    spare_tables: Vec<tables::Tables>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -282,6 +288,7 @@ impl<'a> Compiler<'a> {
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
             buffers: BufferPool::default(),
+            spare_tables: Vec::new(),
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -315,6 +322,9 @@ impl<'a> Compiler<'a> {
         let index = self.funcs.len();
         let mut ctx = FuncCtx::new(parent, strict, arrow, name);
         self.buffers.lend(&mut ctx);
+        if let Some(tables) = self.spare_tables.pop() {
+            tables.lend(&mut ctx);
+        }
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
@@ -393,7 +403,11 @@ impl<'a> Compiler<'a> {
 
     /// Emits an unconditional 24-bit relative jump to `label`.
     pub(crate) fn emit_jmp_label(&mut self, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
+        let f = self.ctx_mut();
+        let pc = f.code.len();
+        let previous = f.code.last().map(|&word| decode_op(word));
+        let is_step = matches!(previous, Some(Opcode::AddIntImm | Opcode::UpdateNumeric));
+        f.steps_before_jump |= is_step;
         self.emit_sjx(Opcode::Jmp, 0, span);
         self.add_fixup(pc, label, FixupKind::Rel24);
     }
@@ -998,8 +1012,21 @@ impl<'a> Compiler<'a> {
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
-        crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+        if f.steps_before_jump {
+            crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+        }
         verify_chunk_inner(&body)?;
+        let tables = tables::Tables {
+            const_map: f.const_map,
+            atom_map: f.atom_map,
+            upvalue_cache: f.upvalue_cache,
+            labels: f.labels,
+            fixups: f.fixups,
+            scopes: f.scopes,
+        };
+        if tables.is_worth_keeping() {
+            self.spare_tables.push(tables);
+        }
         self.cur = f.parent.unwrap_or(0);
         Ok(self.chunks.push(body))
     }

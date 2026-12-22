@@ -344,6 +344,7 @@ impl<'a> SinglePass<'a> {
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
+            steps_before_jump: false,
         }
     }
 
