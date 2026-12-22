@@ -7,36 +7,47 @@
 
 use smallvec::SmallVec;
 
+use crate::builtins::function::BOUND_CELLS;
 use crate::builtins::proxy::copy_elements;
+use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
-use super::super::call_cold::BOUND_CHUNK_FLAG;
 use super::super::frame::CallFrame;
 use super::super::property::is_callable;
 use super::super::{CallOutcome, Vm, arguments};
 use super::enter::push_call;
-use super::{CallSite, body_of, call_known, current_site, fail_call};
+use super::start::closure_parts;
+use super::{CallSite, call_known, current_site, fail_call};
 
-type Args = SmallVec<[Value; 8]>;
+pub(crate) type Args = SmallVec<[Value; 8]>;
 
-/// Returns the function that a call of `callee` ends up calling. `apply` can be given itself
-/// and its own arguments, so this stops early and leaves the rest to the native functions.
-pub(super) fn resolve(vm: &mut Vm, callee: ObjectId, site: CallSite) -> (ObjectId, CallSite) {
+/// Follows a call to the function that it ends up calling, and starts that one when it only needs
+/// a frame. `apply` can be given itself, so this stops early and returns what is left to call.
+pub(super) fn follow(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<(ObjectId, CallSite)> {
     let mut call = (callee, site);
     for _ in 0..8 {
-        match forwarded(vm, call.0, call.1) {
-            Some(next) => call = next,
-            None => break,
+        let next = forwarded(vm, call.0, call.1);
+        let last = next.is_none();
+        call = next.unwrap_or(call);
+        #[cfg(test)]
+        if last && call.0 == callee && vm.heap.kind_of(callee) == ObjectKind::Closure {
+            crate::counters::count(crate::counters::Event::SlowCall);
+        }
+        if push_call(vm, call.0, call.1).is_some() {
+            return None;
+        }
+        if last {
+            break;
         }
     }
-    #[cfg(test)]
-    if call.0 == callee && vm.heap.kind_of(callee) == ObjectKind::Closure {
-        crate::counters::count(crate::counters::Event::SlowCall);
-    }
-    call
+    Some(call)
 }
 
 /// Undoes one step. `None` means that `callee` has to be called as it is.
@@ -73,14 +84,40 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
         vm.regs[given..given + items.len()].copy_from_slice(&items);
         return Some(enter(vm, target, site, items.len()));
     }
-    let bound = bound_function(vm, callee)?;
-    let target = target_of(vm, bound.target)?;
-    let count = bound.args.len();
-    make_room(vm, site, count + argc)?;
-    vm.regs.copy_within(given..given + argc, given + count);
-    vm.regs[given..given + count].copy_from_slice(&bound.args);
-    vm.regs[window + 1] = bound.this;
-    Some(enter(vm, target, site, count + argc))
+    forward_bound(vm, callee, site)
+}
+
+/// Most bound functions have a receiver and no arguments, so only two registers change.
+fn forward_bound(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |at: usize| Some(vm.heap.upvalues.get_raw(cells.get(at)?.raw())?.value);
+    let (target, this) = (read(0)?, read(1)?);
+    let own = cells.len().checked_sub(BOUND_CELLS)?;
+    let target = target_of(vm, target)?;
+    if own > 0 {
+        insert_arguments(vm, index, site, own)?;
+    }
+    vm.regs[site.window() + 1] = this;
+    Some(enter(vm, target, site, own + usize::from(site.argc)))
+}
+
+/// Puts the arguments that `bind` was given in front of those of the call.
+fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Option<()> {
+    let given = site.window() + 2;
+    let argc = usize::from(site.argc);
+    make_room(vm, site, own + argc)?;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+    }
+    Some(())
 }
 
 /// Runs `target.apply(this, arguments)` for a function that keeps its arguments in registers.
@@ -169,10 +206,10 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     callable.then_some(id)
 }
 
-pub(super) struct BoundFunction {
-    pub(super) target: Value,
-    pub(super) this: Value,
-    pub(super) args: Args,
+pub(crate) struct BoundFunction {
+    pub(crate) target: Value,
+    pub(crate) this: Value,
+    pub(crate) args: Args,
 }
 
 /// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
@@ -193,21 +230,19 @@ pub(super) fn invoke_bound(
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
-pub(super) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
-    let header = vm.heap.header(callee);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    if body_of(vm, data.chunk?).ok()?.flags.0 & BOUND_CHUNK_FLAG == 0 {
-        return None;
-    }
-    let cell = |id: &UpvalId| Some(vm.heap.upvalues.get_raw(id.raw())?.value);
-    let [target, this, list] = [0, 1, 2].map(|index| data.upvalues.get(index).and_then(cell));
+pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
     Some(BoundFunction {
-        target: target?,
-        this: this?,
-        args: copy_elements(vm, list?)?,
+        target: read(cells.first()?)?,
+        this: read(cells.get(1)?)?,
+        args: cells
+            .iter()
+            .skip(BOUND_CELLS)
+            .map(read)
+            .collect::<Option<_>>()?,
     })
 }
 

@@ -537,6 +537,11 @@ pub(crate) fn get_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
+        if cache.atom == Atom::LENGTH
+            && let Some(length) = super::upvalue::unasked_length(vm, header)
+        {
+            return OpResult::Value(length);
+        }
         if let Some(getter) = cached_getter(vm, cache, obj) {
             if !property::is_callable(vm, getter) {
                 return OpResult::Value(Value::UNDEFINED);
