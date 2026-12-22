@@ -116,6 +116,37 @@ fn quirks_body_fill_subtracts_its_own_margins_and_border() {
 
 /// `body-fills-html-quirk-{float,inline,positioned}.html`: a floated, inline-block or
 /// out-of-flow body keeps its content height.
+/// A body with only inline content fills the content box of `<html>`, not the viewport.
+#[test]
+fn quirks_body_with_inline_content_fills_the_html_content_box() {
+    let cases = [
+        (
+            "border: 3px solid; margin: 10px 11px 12px 14px",
+            (14.0, 10.0, 775.0, 578.0),
+            (17.0, 13.0, 769.0, 572.0),
+        ),
+        (
+            "padding: 20px",
+            (0.0, 0.0, 800.0, 600.0),
+            (20.0, 20.0, 760.0, 560.0),
+        ),
+        (
+            "padding: 20px; border: 5px solid; margin: 10px 0",
+            (0.0, 10.0, 800.0, 580.0),
+            (25.0, 35.0, 750.0, 530.0),
+        ),
+    ];
+    for (style, html, body) in cases {
+        let dom = document(&format!(
+            "<style>html {{ {style} }} body {{ margin: 0 }}
+            span {{ display: inline-block; width: 100px; height: 100px }}</style>
+            <body><span></span></body>"
+        ));
+        assert_close(rect(&dom, "html"), html, style);
+        assert_close(rect(&dom, "body"), body, style);
+    }
+}
+
 #[test]
 fn quirks_float_inline_block_and_abspos_body_do_not_fill_html() {
     for style in ["float: left", "display: inline-block", "position: absolute"] {

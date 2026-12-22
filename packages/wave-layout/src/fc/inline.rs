@@ -697,7 +697,7 @@ fn quirks_fill_block(
     if !is_html && !body_fill {
         return None;
     }
-    let basis = space.pct_block.or(space.fixed_block).unwrap_or(space.available.block);
+    let basis = space.available.block;
     Some((basis - edges.margin_logical.block_start - edges.margin_logical.block_end - pb_block).max(0.0))
 }
 /// Lay out an inline formatting context into line fragments.
