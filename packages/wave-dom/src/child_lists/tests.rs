@@ -195,7 +195,7 @@ fn removing_the_selected_option_looks_at_no_other_state() {
         assert!(snapshots <= 4, "{snapshots} elements changed");
         let checked = [1, 2, 3].map(|index: usize| {
             let option = doc.element(options[index]).expect("an option");
-            option.state.contains(ElementState::CHECKED)
+            option.state().contains(ElementState::CHECKED)
         });
         assert_eq!(checked, [false, true, false]);
     }

@@ -237,7 +237,7 @@ impl Document {
         let Some(element) = self.element(node) else {
             return false;
         };
-        let state = element.state;
+        let state = element.state();
         let opaque = OpaqueNode(node.raw() as usize);
         let existing_attrs = self
             .style_snapshots
@@ -289,7 +289,7 @@ impl Document {
             return Vec::new();
         };
         let start = element.attr_start as usize;
-        let len = element.attr_len as usize;
+        let len = element.attr_len() as usize;
         let mut attrs = Vec::with_capacity(len);
         for index in 0..len {
             let slot = (start + index) as u32;
@@ -337,7 +337,7 @@ impl Document {
     ) -> Option<&'a str> {
         let element = self.element(node)?;
         let start = element.attr_start as usize;
-        let len = element.attr_len as usize;
+        let len = element.attr_len() as usize;
         for index in 0..len {
             let slot = (start + index) as u32;
             let attr = &self.attr_pool.attrs[start + index];

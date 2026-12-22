@@ -707,7 +707,7 @@ fn has_exact_attr(doc: &Document, node: NodeId, name: &QualName) -> bool {
         return false;
     };
     let start = el.attr_start as usize;
-    let len = el.attr_len as usize;
+    let len = el.attr_len() as usize;
     doc.attr_pool.attrs[start..start + len]
         .iter()
         .enumerate()
@@ -1384,7 +1384,7 @@ fn clone_element_shallow(doc: &mut Document, node: NodeId) -> Option<NodeId> {
         let prefix = el.prefix().cloned();
         let custom_ns = el.custom_namespace().cloned();
         let start = el.attr_start as usize;
-        let len = el.attr_len as usize;
+        let len = el.attr_len() as usize;
         let mut attrs = Vec::with_capacity(len);
         for rel in 0..len {
             let slot = (start + rel) as u32;
@@ -2003,7 +2003,7 @@ mod tests {
                 .is_some_and(|el| &*el.local_name == "option")
                 && doc
                     .element(id)
-                    .is_some_and(|el| el.state.contains(stylo_dom::ElementState::CHECKED))
+                    .is_some_and(|el| el.state().contains(stylo_dom::ElementState::CHECKED))
             {
                 checked += 1;
             }
@@ -2040,7 +2040,7 @@ mod tests {
         assert!(doc
             .element(deepest)
             .expect("div")
-            .state
+            .state()
             .contains(stylo_dom::ElementState::READWRITE));
         assert!(doc.links(body).is_some());
     }

@@ -44,7 +44,7 @@ fn detached(doc: &mut Document, html: &str) -> NodeId {
 
 fn is_marked(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.state.contains(ElementState::URLTARGET))
+        .is_some_and(|el| el.state().contains(ElementState::URLTARGET))
 }
 
 fn target_position(doc: &Document) -> Option<usize> {

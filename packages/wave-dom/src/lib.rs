@@ -1083,7 +1083,7 @@ impl Document {
             let unchanged = match new_target {
                 Some(id) => self
                     .element(id)
-                    .is_some_and(|el| el.state.contains(ElementState::URLTARGET)),
+                    .is_some_and(|el| el.state().contains(ElementState::URLTARGET)),
                 None => true,
             };
             if unchanged {
@@ -3179,7 +3179,7 @@ impl Document {
         let depends = self.style_depends_on_state(state);
         let state_changed = self
             .element(node)
-            .is_some_and(|el| el.state.contains(state) != enabled);
+            .is_some_and(|el| el.state().contains(state) != enabled);
         let precise = depends && (!state_changed || self.snapshot_before_change(node, None));
         let remove_entry = {
             let rare = self.rare_doc_mut();
@@ -3202,11 +3202,13 @@ impl Document {
         let Some(el) = self.element_mut(node) else {
             return false;
         };
+        let mut current = el.state();
         if enabled {
-            el.state.insert(state);
+            current.insert(state);
         } else {
-            el.state.remove(state);
+            current.remove(state);
         }
+        el.set_state(current);
         if depends {
             self.mark_node_dirty(node, true, true);
             if !precise {
@@ -3605,7 +3607,7 @@ impl Document {
     /// else, and selectors only see a change such as that of `:placeholder-shown`.
     fn note_field_change(&mut self, node: NodeId) {
         self.rare_doc_mut().changed_fields.insert(node);
-        let old = self.element(node).map(|el| el.state);
+        let old = self.element(node).map(|el| el.state());
         // With `dir=auto` the direction comes from the value.
         // Every edit can change that.
         if self.state_now(node) == old && !self.is_auto_dir_scope(node) {
@@ -4363,7 +4365,7 @@ impl Document {
                 let disabled = self.attr(id, &local_name!("disabled")).is_some()
                     || control_disabled_by_ancestor(self, id);
                 let explicit = self.attr(id, &local_name!("selected")).is_some();
-                let checked = el.state.contains(ElementState::CHECKED);
+                let checked = el.state().contains(ElementState::CHECKED);
                 options.push((id, disabled, explicit, checked));
                 continue;
             }
@@ -6313,7 +6315,7 @@ impl Document {
             let Some(el) = elements.get_mut(index) else {
                 continue;
             };
-            let attr_len = el.attr_len as usize;
+            let attr_len = el.attr_len() as usize;
             if attr_len == 0 {
                 el.attr_start = 0;
             } else {
@@ -6339,7 +6341,7 @@ impl Document {
                 }
                 el.attr_start = new_start;
             }
-            let class_len = el.class_len as usize;
+            let class_len = el.class_len() as usize;
             if class_len == 0 {
                 el.class_start = 0;
             } else {
@@ -6887,7 +6889,7 @@ impl Document {
     /// Return the stored XML prefix for attribute `attr_index` on `node`.
     pub fn attr_prefix(&self, node: NodeId, attr_index: usize) -> Option<&Prefix> {
         let el = self.element(node)?;
-        if attr_index >= el.attr_len as usize {
+        if attr_index >= el.attr_len() as usize {
             return None;
         }
         let slot = el.attr_start.checked_add(u32::try_from(attr_index).ok()?)?;
@@ -6940,7 +6942,7 @@ impl Document {
         let (local, ns, prefix, custom_ns, attrs, inline_style, is_value) = {
             let el = self.element(node)?;
             let start = el.attr_start as usize;
-            let len = el.attr_len as usize;
+            let len = el.attr_len() as usize;
             let mut attrs = Vec::with_capacity(len);
             for rel in 0..len {
                 let slot = (start + rel) as u32;
@@ -6985,7 +6987,9 @@ impl Document {
         }
         if let Some(el) = self.element_mut(clone) {
             el.set_inline_style(inline_style);
-            el.state.remove(ElementState::URLTARGET);
+            let mut state = el.state();
+            state.remove(ElementState::URLTARGET);
+            el.set_state(state);
         }
         if let Some(is_value) = is_value {
             self.set_is_value(clone, &is_value);
@@ -7208,7 +7212,7 @@ impl Document {
     /// This is `None` for a node that is no element.
     fn state_now(&self, node: NodeId) -> Option<ElementState> {
         let el = self.element(node)?;
-        let (static_state, old_state) = (static_element_state(self, node, el), el.state);
+        let (static_state, old_state) = (static_element_state(self, node, el), el.state());
         let dynamic = self
             .rare_doc
             .as_deref()
@@ -7232,7 +7236,9 @@ impl Document {
         let Some((el, new_state)) = self.element_mut(node).zip(new_state) else {
             return false;
         };
-        std::mem::replace(&mut el.state, new_state) != new_state
+        let old_state = el.state();
+        el.set_state(new_state);
+        old_state != new_state
     }
 
     fn refresh_state_and_mark(&mut self, node: NodeId) {
@@ -8713,7 +8719,7 @@ mod tests {
         assert!(damage.contains(Damage::CONSTRUCT_BOX));
         assert!(!damage.contains(Damage::COUNTERS));
         assert!(!damage.contains(Damage::SLOTS));
-        let state = doc.element(input).expect("element").state;
+        let state = doc.element(input).expect("element").state();
         assert!(!state.contains(ElementState::REQUIRED));
         assert!(state.contains(ElementState::OPTIONAL_));
 
@@ -8886,13 +8892,13 @@ mod tests {
         assert!(doc
             .element(input)
             .expect("input")
-            .state
+            .state()
             .contains(ElementState::DISABLED));
         assert!(doc.remove_attr(fieldset, &LocalName::from("disabled"), NamespaceId::None));
         assert!(doc
             .element(input)
             .expect("input")
-            .state
+            .state()
             .contains(ElementState::ENABLED));
 
         let editable = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
@@ -8909,7 +8915,7 @@ mod tests {
         assert!(doc
             .element(span)
             .expect("span")
-            .state
+            .state()
             .contains(ElementState::READWRITE));
         assert!(doc.remove_attr(
             editable,
@@ -8919,7 +8925,7 @@ mod tests {
         assert!(doc
             .element(span)
             .expect("span")
-            .state
+            .state()
             .contains(ElementState::READONLY));
     }
 
@@ -9004,7 +9010,7 @@ mod tests {
         assert!(doc
             .element(span)
             .expect("span")
-            .state
+            .state()
             .contains(ElementState::READONLY));
         doc.set_attr(
             editable,
@@ -9017,7 +9023,7 @@ mod tests {
         assert!(doc
             .element(span)
             .expect("span")
-            .state
+            .state()
             .contains(ElementState::READWRITE));
         assert!(doc.remove_attr(
             editable,
@@ -9027,7 +9033,7 @@ mod tests {
         assert!(doc
             .element(span)
             .expect("span")
-            .state
+            .state()
             .contains(ElementState::READONLY));
 
         let detached_editable = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
@@ -9043,7 +9049,7 @@ mod tests {
         assert!(doc
             .element(child_span)
             .expect("child")
-            .state
+            .state()
             .contains(ElementState::READWRITE));
 
         let fieldset = doc.create_element(LocalName::from("fieldset"), NamespaceId::Html, None);
@@ -9062,7 +9068,7 @@ mod tests {
         assert!(doc
             .element(input)
             .expect("input")
-            .state
+            .state()
             .contains(ElementState::DISABLED));
 
         let detached_fieldset =
@@ -9080,7 +9086,7 @@ mod tests {
         assert!(doc
             .element(detached_input)
             .expect("detached input")
-            .state
+            .state()
             .contains(ElementState::DISABLED));
     }
 
@@ -9102,18 +9108,18 @@ mod tests {
         assert!(doc
             .element(select)
             .expect("select")
-            .state
+            .state()
             .contains(ElementState::INVALID));
         let option = doc.create_element(LocalName::from("option"), NamespaceId::Html, None);
         let text = doc.create_text("a");
         doc.append_child(option, text);
         doc.append_child(select, option);
-        let select_state = doc.element(select).expect("select").state;
+        let select_state = doc.element(select).expect("select").state();
         assert!(select_state.contains(ElementState::VALID));
         assert!(doc
             .element(option)
             .expect("option")
-            .state
+            .state()
             .contains(ElementState::CHECKED));
 
         let textarea = doc.create_element(LocalName::from("textarea"), NamespaceId::Html, None);
@@ -9135,11 +9141,11 @@ mod tests {
         assert!(doc
             .element(textarea)
             .expect("textarea")
-            .state
+            .state()
             .contains(ElementState::PLACEHOLDER_SHOWN));
         let content = doc.create_text("hello");
         doc.append_child(textarea, content);
-        let textarea_state = doc.element(textarea).expect("textarea").state;
+        let textarea_state = doc.element(textarea).expect("textarea").state();
         assert!(textarea_state.contains(ElementState::VALID));
         assert!(!textarea_state.contains(ElementState::PLACEHOLDER_SHOWN));
     }
@@ -9736,7 +9742,7 @@ mod tests {
         assert!(doc
             .element(c)
             .expect("element")
-            .state
+            .state()
             .contains(ElementState::CHECKED));
         assert!(doc.set_checkbox_checked(c, false));
         assert_eq!(m(&doc, c, ":checked"), Ok(false));
@@ -9984,7 +9990,7 @@ mod tests {
         assert!(!doc
             .element(clone)
             .expect("clone")
-            .state
+            .state()
             .contains(ElementState::URLTARGET));
         assert_eq!(
             crate::stylo_bridge::matches_selector(&doc, clone, ":target"),

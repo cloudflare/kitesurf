@@ -25,9 +25,77 @@ use crate::NodeId;
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() <= 16);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-const _: () = assert!(size_of::<ElementData>() == 64);
+const _: () = assert!(size_of::<ElementData>() <= 64);
 #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-const _: () = assert!(size_of::<ElementData>() <= 56);
+const _: () = assert!(size_of::<ElementData>() == 40);
+
+/// Bits Wave ever sets on `ElementState`; the packed field maps exactly these into 21 bits.
+const WAVE_STATE_MASK: u64 = ElementState::ACTIVE.bits()
+    | ElementState::FOCUS.bits()
+    | ElementState::HOVER.bits()
+    | ElementState::ENABLED.bits()
+    | ElementState::DISABLED.bits()
+    | ElementState::CHECKED.bits()
+    | ElementState::INDETERMINATE.bits()
+    | ElementState::PLACEHOLDER_SHOWN.bits()
+    | ElementState::URLTARGET.bits()
+    | ElementState::VALID.bits()
+    | ElementState::INVALID.bits()
+    | ElementState::REQUIRED.bits()
+    | ElementState::OPTIONAL_.bits()
+    | ElementState::DEFINED.bits()
+    | ElementState::VISITED.bits()
+    | ElementState::UNVISITED.bits()
+    | ElementState::READONLY.bits()
+    | ElementState::READWRITE.bits()
+    | ElementState::FOCUSRING.bits()
+    | ElementState::FOCUS_WITHIN.bits()
+    | ElementState::OPEN.bits();
+
+const PACKED_STATE_SOURCE_MASK: u64 =
+    0x1FF | (0x3 << 10) | (0x1F << 15) | (0x3 << 23) | (0x3 << 30) | (1 << 49);
+const _: () = assert!(WAVE_STATE_MASK == PACKED_STATE_SOURCE_MASK);
+const _: () = assert!(ElementSelectorFlags::all().bits() == 0xBFF);
+
+const PACKED_STATE_BITS: u32 = 21;
+const PACKED_STATE_MASK: u32 = (1 << PACKED_STATE_BITS) - 1;
+const SELECTOR_FLAGS_SHIFT: u32 = PACKED_STATE_BITS;
+const SELECTOR_FLAGS_MASK: u32 = 0x7FF;
+const COUNT_OVERFLOW: u8 = u8::MAX;
+
+#[inline]
+fn pack_state(state: ElementState) -> u32 {
+    let bits = state.bits();
+    ((bits & 0x1FF) as u32)
+        | ((((bits >> 10) & 0x3) as u32) << 9)
+        | ((((bits >> 15) & 0x1F) as u32) << 11)
+        | ((((bits >> 23) & 0x3) as u32) << 16)
+        | ((((bits >> 30) & 0x3) as u32) << 18)
+        | ((((bits >> 49) & 0x1) as u32) << 20)
+}
+
+#[inline]
+fn unpack_state(packed: u32) -> ElementState {
+    let bits = (packed & 0x1FF) as u64
+        | ((((packed >> 9) & 0x3) as u64) << 10)
+        | ((((packed >> 11) & 0x1F) as u64) << 15)
+        | ((((packed >> 16) & 0x3) as u64) << 23)
+        | ((((packed >> 18) & 0x3) as u64) << 30)
+        | ((((packed >> 20) & 0x1) as u64) << 49);
+    ElementState::from_bits_truncate(bits)
+}
+
+#[inline]
+fn pack_selector_flags(flags: ElementSelectorFlags) -> u32 {
+    let bits = flags.bits() as u32;
+    (bits & 0x3FF) | (((bits >> 11) & 1) << 10)
+}
+
+#[inline]
+fn unpack_selector_flags(packed: u32) -> ElementSelectorFlags {
+    let bits = (packed & 0x3FF) | (((packed >> 10) & 1) << 11);
+    ElementSelectorFlags::from_bits_truncate(bits as usize)
+}
 
 /// Attribute-name fast flags maintained on [`ElementData::flags`].
 pub const EL_HAS_STYLE_ATTR: u8 = 1 << 0;
@@ -162,7 +230,7 @@ impl AttrPool {
     /// Return the attribute slice for `el`.
     pub fn attrs(&self, el: &ElementData) -> &[AttrEntry] {
         let start = el.attr_start as usize;
-        let end = start + el.attr_len as usize;
+        let end = start + el.attr_len() as usize;
         &self.attrs[start..end]
     }
 
@@ -174,7 +242,7 @@ impl AttrPool {
     /// Return the parsed class-token slice for `el`.
     pub fn classes(&self, el: &ElementData) -> &[AtomIdent] {
         let start = el.class_start as usize;
-        let end = start + el.class_len as usize;
+        let end = start + el.class_len() as usize;
         &self.classes[start..end]
     }
 
@@ -226,7 +294,7 @@ impl AttrPool {
         let len = self.classes.len() - start as usize;
         self.added_bytes += len * size_of::<AtomIdent>();
         el.class_start = start;
-        el.class_len = u16::try_from(len).unwrap_or(u16::MAX);
+        el.set_class_len(u16::try_from(len).unwrap_or(u16::MAX));
     }
 
     fn store_value(
@@ -404,19 +472,21 @@ pub struct RareElementData {
     pub is_value: Option<Box<str>>,
     pub select_has_selection: bool,
     pub may_have_animations: bool,
-    pub selector_flags: usize,
+    pub extra_state: u64,
+    pub attr_len_overflow: u16,
+    pub class_len_overflow: u16,
 }
 
-/// Compact element data (one cache line) backed by [`AttrPool`] and cold [`RareElementData`].
+/// Compact element data (40 B on wasm32) backed by [`AttrPool`] and cold [`RareElementData`].
 pub struct ElementData {
     pub local_name: LocalName,
     pub stylo_data: ElementDataWrapper,
-    pub state: ElementState,
+    state_flags: u32,
     pub rare: Option<Box<RareElementData>>,
     pub attr_start: u32,
     pub class_start: u32,
-    pub attr_len: u16,
-    pub class_len: u16,
+    attr_len: u8,
+    class_len: u8,
     pub ns: NamespaceId,
     pub flags: u8,
 }
@@ -433,7 +503,7 @@ impl ElementData {
         Self {
             local_name,
             stylo_data: ElementDataWrapper::default(),
-            state: ElementState::empty(),
+            state_flags: 0,
             rare,
             attr_start: 0,
             class_start: 0,
@@ -441,6 +511,76 @@ impl ElementData {
             class_len: 0,
             ns,
             flags: 0,
+        }
+    }
+
+    /// Element state bits Wave tracks, plus any extra bits kept in rare data.
+    #[inline]
+    pub fn state(&self) -> ElementState {
+        let mut state = unpack_state(self.state_flags & PACKED_STATE_MASK);
+        if let Some(rare) = self.rare.as_deref() {
+            if rare.extra_state != 0 {
+                state.insert(ElementState::from_bits_truncate(rare.extra_state));
+            }
+        }
+        state
+    }
+
+    /// Replace the element state, keeping bits outside [`WAVE_STATE_MASK`] in rare data.
+    pub(crate) fn set_state(&mut self, state: ElementState) {
+        let packed = pack_state(state);
+        self.state_flags = (self.state_flags & !PACKED_STATE_MASK) | packed;
+        let extra = state.bits() & !WAVE_STATE_MASK;
+        if extra != 0 {
+            self.ensure_rare().extra_state = extra;
+        } else if let Some(rare) = self.rare.as_deref_mut() {
+            rare.extra_state = 0;
+        }
+    }
+
+    #[inline]
+    pub fn attr_len(&self) -> u16 {
+        if self.attr_len == COUNT_OVERFLOW {
+            self.rare
+                .as_deref()
+                .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.attr_len_overflow)
+        } else {
+            u16::from(self.attr_len)
+        }
+    }
+
+    pub(crate) fn set_attr_len(&mut self, len: u16) {
+        if len >= u16::from(COUNT_OVERFLOW) {
+            self.attr_len = COUNT_OVERFLOW;
+            self.ensure_rare().attr_len_overflow = len;
+        } else {
+            self.attr_len = len as u8;
+            if let Some(rare) = self.rare.as_deref_mut() {
+                rare.attr_len_overflow = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn class_len(&self) -> u16 {
+        if self.class_len == COUNT_OVERFLOW {
+            self.rare
+                .as_deref()
+                .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.class_len_overflow)
+        } else {
+            u16::from(self.class_len)
+        }
+    }
+
+    pub(crate) fn set_class_len(&mut self, len: u16) {
+        if len >= u16::from(COUNT_OVERFLOW) {
+            self.class_len = COUNT_OVERFLOW;
+            self.ensure_rare().class_len_overflow = len;
+        } else {
+            self.class_len = len as u8;
+            if let Some(rare) = self.rare.as_deref_mut() {
+                rare.class_len_overflow = 0;
+            }
         }
     }
 
@@ -515,19 +655,20 @@ impl ElementData {
     }
 
     /// Return the selector flags Stylo deposited on this element.
+    #[inline]
     pub fn selector_flags(&self) -> ElementSelectorFlags {
-        self.rare
-            .as_deref()
-            .map_or_else(ElementSelectorFlags::empty, |rare| {
-                ElementSelectorFlags::from_bits_truncate(rare.selector_flags)
-            })
+        unpack_selector_flags((self.state_flags >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK)
     }
 
     /// OR selector flags into this element's stored set.
     pub fn or_selector_flags(&mut self, flags: ElementSelectorFlags) {
-        if !flags.is_empty() {
-            self.ensure_rare().selector_flags |= flags.bits();
+        if flags.is_empty() {
+            return;
         }
+        let packed = pack_selector_flags(flags);
+        let current = (self.state_flags >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK;
+        self.state_flags =
+            (self.state_flags & PACKED_STATE_MASK) | ((current | packed) << SELECTOR_FLAGS_SHIFT);
     }
 
     /// Return attributes from `pool`.
@@ -595,7 +736,7 @@ impl ElementData {
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
         let start = self.attr_start as usize;
-        let len = self.attr_len as usize;
+        let len = self.attr_len() as usize;
         let found = (0..len).find(|&rel| {
             let attr = &pool.attrs[start + rel];
             if attr.local != local || attr.ns != ns {
@@ -676,7 +817,7 @@ impl ElementData {
         let flag = attr_flag(&local, ns);
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
         let interned = pool.store_value(interner, value, affects_id);
-        if self.attr_len == 0 {
+        if self.attr_len() == 0 {
             self.attr_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
         }
         let slot = pool.push_attr(
@@ -687,14 +828,14 @@ impl ElementData {
             },
             prefix,
         );
-        self.attr_len = self.attr_len.saturating_add(1);
+        self.set_attr_len(self.attr_len().saturating_add(1));
         self.flags |= flag;
         if sets_link {
             self.flags |= EL_IS_LINK;
         }
         if affects_id && !value.is_empty() {
             self.flags |= EL_HAS_ID;
-        } else if affects_class && self.class_len == 0 {
+        } else if affects_class && self.class_len() == 0 {
             pool.push_classes(self, value);
         }
         slot
@@ -707,16 +848,16 @@ impl ElementData {
         prefix: Option<Prefix>,
     ) -> u32 {
         let start = self.attr_start as usize;
-        let len = self.attr_len as usize;
+        let len = self.attr_len() as usize;
         if len == 0 {
             let slot = pool.push_attr(entry, prefix);
             self.attr_start = slot;
-            self.attr_len = 1;
+            self.set_attr_len(1);
             return slot;
         }
         if start + len == pool.attrs.len() {
             let slot = pool.push_attr(entry, prefix);
-            self.attr_len = self.attr_len.saturating_add(1);
+            self.set_attr_len(self.attr_len().saturating_add(1));
             return slot;
         }
         // Relocate the small slice to the pool tail when a mutator appends later.
@@ -734,7 +875,7 @@ impl ElementData {
         }
         let slot = pool.push_attr(entry, prefix);
         self.attr_start = new_start;
-        self.attr_len = self.attr_len.saturating_add(1);
+        self.set_attr_len(self.attr_len().saturating_add(1));
         slot
     }
 
@@ -766,7 +907,7 @@ impl ElementData {
         let affects_class = is_class_attr(local, ns);
         let removed_flag = attr_flag(local, ns);
         let start = self.attr_start as usize;
-        let len = self.attr_len as usize;
+        let len = self.attr_len() as usize;
         let rel = (0..len).find(|&rel| {
             let slot = (start + rel) as u32;
             let attr = &pool.attrs[start + rel];
@@ -793,7 +934,7 @@ impl ElementData {
                 pool.set_custom_attr_ns((start + rel) as u32, namespace);
             }
         }
-        self.attr_len -= 1;
+        self.set_attr_len(self.attr_len().saturating_sub(1));
         if removed_flag & EL_HAS_PRES_HINTS != 0 {
             let any_hint = pool
                 .attrs(self)
@@ -838,7 +979,7 @@ impl ElementData {
             }
         }
         if affects_class {
-            self.class_len = 0;
+            self.set_class_len(0);
         }
         true
     }
@@ -877,9 +1018,9 @@ impl ElementData {
     /// Rebuild cached `id` and `classes` atoms from the attribute list.
     pub fn sync_id_and_classes(&mut self, pool: &mut AttrPool, interner: &StringInterner) {
         self.flags &= !EL_HAS_ID;
-        self.class_len = 0;
+        self.set_class_len(0);
         let start = self.attr_start as usize;
-        let len = self.attr_len as usize;
+        let len = self.attr_len() as usize;
         let mut class_val: Option<InternedStr> = None;
         for attr in &pool.attrs[start..start + len] {
             if is_id_attr(&attr.local, attr.ns) {
@@ -987,9 +1128,9 @@ mod tests {
     #[test]
     fn element_data_fits_one_cache_line() {
         #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-        assert_eq!(size_of::<ElementData>(), 64);
+        assert!(size_of::<ElementData>() <= 64);
         #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-        assert!(size_of::<ElementData>() <= 56);
+        assert_eq!(size_of::<ElementData>(), 40);
         #[cfg(all(debug_assertions, target_pointer_width = "64"))]
         assert!(size_of::<ElementData>() <= 72);
     }

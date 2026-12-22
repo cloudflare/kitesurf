@@ -1149,7 +1149,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         pseudo_class: &NonTSPseudoClass,
         _context: &mut MatchingContext<SelectorImpl>,
     ) -> bool {
-        let state = self.element().map_or(ElementState::empty(), |el| el.state);
+        let state = self.element().map_or(ElementState::empty(), |el| el.state());
         match pseudo_class {
             NonTSPseudoClass::Lang(lang) => self.matches_lang(lang),
             NonTSPseudoClass::Dir(dir) => self.matches_dir(dir),
@@ -1325,7 +1325,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         )
     }
     #[inline] fn state(&self) -> ElementState {
-        self.element().map_or(ElementState::empty(), |el| el.state)
+        self.element().map_or(ElementState::empty(), |el| el.state())
     }
     #[inline] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
     #[inline] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
@@ -4284,7 +4284,7 @@ mod tests {
         assert!(doc
             .element(div)
             .expect("div")
-            .state
+            .state()
             .contains(ElementState::CHECKED));
         assert_eq!(matches_selector(&doc, div, ":checked"), Ok(true));
 

@@ -2704,7 +2704,7 @@ fn scan_startup_element<'a>(
     out: &mut StartupScanResult,
     entries: &mut Vec<ShadowTemplateEntry>,
 ) -> (bool, bool) {
-    if !in_template && !in_shadow && data.attr_len > 0 {
+    if !in_template && !in_shadow && data.attr_len() > 0 {
         record_named_id(doc, id, seen_ids, out);
     }
     let local = &*data.local_name;
