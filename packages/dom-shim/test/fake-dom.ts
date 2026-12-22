@@ -22,9 +22,11 @@ export const FIRST_ID = 3;
 // A wasm DOM of well-formed tags and text. Like the core, each document counts its ids from zero
 // and never reuses one, so nodes of two documents have equal ids.
 export class FakeDom {
+  static live = 0;
   nodes: FakeNode[] = [];
   freed = false;
   constructor(html = "") {
+    FakeDom.live++;
     this.add(DOCUMENT_NODE, "#document");
     this.appendChildNode(0, this.createElement("html"));
     this.appendChildNode(1, this.createElement("body"));
@@ -51,6 +53,7 @@ export class FakeDom {
     node.parent = -1;
   }
   free(): void {
+    if (!this.freed) FakeDom.live--;
     this.freed = true;
   }
   documentNodeId(): number {

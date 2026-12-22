@@ -5,9 +5,10 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { DOMParser, type ParsedElement } from "../src/parser.js";
 import { installDetachedWrapperHooks, sweepDetachedWrappers } from "../src/detached-wrappers.js";
-import { adoptIntoDom, GenericNode } from "../src/node-base.js";
+import { adoptIntoDom, GenericNode, pageSource } from "../src/node-base.js";
 import { adoptedWrappers, cache, liveWrapper, resetRegistries } from "../src/registries.js";
 import { dom } from "../src/state.js";
+import { collectGarbage, collectUntil } from "./collect-garbage.js";
 
 const ELEMENT = 1;
 const HOST = 2;
@@ -121,7 +122,7 @@ function swap(): ParsedElement {
   for (const id of dom.childIds(HOST)) dom.removeNode(id);
   const section = new DOMParser().parseFromString("", "text/xml").body?.firstChild;
   if (!section) throw new Error("the parsed document has no tree");
-  adoptIntoDom(dom, section);
+  adoptIntoDom(pageSource(), section);
   dom.appendChildNode(HOST, section._id);
   return section;
 }
@@ -130,26 +131,6 @@ function childOf(node: ParsedElement): ParsedElement {
   const child = node.firstChild;
   if (!child) throw new Error("missing child");
   return child;
-}
-
-// Allocates until a collection has done what `done` waits for. The timers let finalizers run and
-// end the job, which keeps every WeakRef target it touched.
-async function collectUntil(done: () => boolean): Promise<void> {
-  const kept: object[][] = [];
-  for (let round = 0; round < 200 && !done(); round++) {
-    const batch: object[] = [];
-    for (let i = 0; i < 300_000; i++) batch.push({ i, nested: [i] });
-    kept.push(batch);
-    if (kept.length > 3) kept.shift();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
-async function collectGarbage(): Promise<void> {
-  const unheld = new WeakRef({});
-  await collectUntil(() => unheld.deref() === undefined);
-  expect(unheld.deref()).toBeUndefined();
-  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 it("frees every removed tree whose adopted wrappers are gone", { timeout: 30_000 }, async () => {

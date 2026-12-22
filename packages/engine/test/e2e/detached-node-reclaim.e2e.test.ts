@@ -94,6 +94,19 @@ test("removed subtrees nothing references are freed", { timeout: 90_000 }, async
   expect(after.domNodes - before, "nodes left in the tree after GC").toBeLessThan(2000);
 });
 
+// Wasm memory never shrinks and collections come in bursts, so the bound leaves room for a few
+// rounds of parsed documents of about 2 MB each, but not for all 100.
+const MAX_PARSED_GROWTH_BYTES = 48 * 1024 * 1024;
+
+async function pageWasmBytes(page: Page): Promise<number> {
+  const session = await page.createCDPSession();
+  const targetId = await targetIdForSession(session);
+  const { wasmBytes } = await session.send("Kitesurf.getMemoryStats", { targetId });
+  await session.detach().catch(() => {});
+  if (!wasmBytes) throw new Error("the page sent no wasm byte count");
+  return wasmBytes;
+}
+
 const PARSED_ROWS = 200;
 const PARSED_TREE_NODES = 1 + 2 * PARSED_ROWS;
 const SWAP_PAGE =
@@ -121,6 +134,38 @@ test(
     expect((await stats(page)).domNodes - before).toBeGreaterThan(9 * PARSED_TREE_NODES);
     const after = await pressureUntil(page, (s) => s.domNodes <= before);
     expect(after.domNodes, "nodes left in the tree after GC").toBeLessThanOrEqual(before);
+  },
+);
+
+test(
+  "parsed documents whose body was read do not pile up",
+  { timeout: 90_000 },
+  async ({ page }) => {
+    await setContent(
+      page,
+      PAGE +
+        `<script>
+  globalThis.__readBodies = (count) => {
+    const markup = "<p>row</p>".repeat(2000);
+    let rows = 0;
+    for (let i = 0; i < count; i++) {
+      rows += new DOMParser().parseFromString(markup, "text/html").body.childNodes.length;
+    }
+    return rows;
+  };
+</script>`,
+    );
+    expect(await page.evaluate("__readBodies(5)")).toBe(10_000);
+    const before = await pageWasmBytes(page);
+    for (let round = 0; round < 20; round++) {
+      await page.evaluate("__readBodies(5)");
+      for (let i = 0; i < 3; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        await pressure(page);
+      }
+    }
+    const grown = (await pageWasmBytes(page)) - before;
+    expect(grown, "bytes kept by 100 parsed documents").toBeLessThan(MAX_PARSED_GROWTH_BYTES);
   },
 );
 
