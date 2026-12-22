@@ -798,7 +798,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let exclusion_block_origin = if establishes_bfc { 0.0 } else { space.fragmentainer_offset + edges.logical.block_start };
     let exclusion_inline_origin = if establishes_bfc { 0.0 } else { space.bfc_inline_offset + edges.logical.inline_start };
     let exclusion_container_inline = if establishes_bfc { inline } else if space.bfc_container_inline > 0.0 { space.bfc_container_inline } else { inline };
-    let cleared_block = make_plans(
+    let mut cleared_block = make_plans(
         PlanInput {
             items: &s.items,
             parts_pool: &s.parts_pool,
@@ -816,7 +816,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         },
         &mut s.plans,
     );
-    clamp(&mut s.plans, style.line_clamp);
+    if clamp(&mut s.plans, style.line_clamp) {
+        cleared_block = 0.0;
+    }
     let marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
     let auto_content = s.plans.iter().filter(|p| p.visible).map(|p| p.block + p.height).fold(marker_block.max(cleared_block), f32::max).max(root_block_size(style, space, pb_block, mode));
     let ratio_auto_min = if style.min_height.is_auto() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
@@ -2640,13 +2642,15 @@ fn clear_after_forced_break(items: &[Item], index: usize, exclusions: &Exclusion
     let cleared = exclusions.clearance_offset(clear_start, clear_end, block_origin + block) - block_origin;
     if cleared > block { cleared } else { block }
 }
-fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) {
-    let Some(limit) = limit else { return };
+/// Drop the lines after `limit`, and report whether there were any.
+fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) -> bool {
+    let Some(limit) = limit else { return false };
     let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
-    if plans.iter().filter(|p| p.visible).count() <= limit { return; }
+    if plans.iter().filter(|p| p.visible).count() <= limit { return false; }
     let end = plans.iter().enumerate().filter(|(_, p)| p.visible).nth(limit - 1).map_or(plans.len(), |(i, _)| i + 1);
     plans.truncate(end);
     if let Some(last) = plans.iter_mut().rev().find(|p| p.visible) { last.truncated = true; }
+    true
 }
 /// Move the lines of a list item down until the line of its outside marker fits above the first
 /// baseline. Returns the block size that the marker gives to an item without a line.

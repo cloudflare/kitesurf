@@ -8,13 +8,21 @@ use crate::DomHandle;
 
 /// Rects of the `<i>` elements as `[x, y, width, height]`, relative to the page.
 fn items(html: &str) -> Vec<[f32; 4]> {
+    element_rects(&document(html), "i")
+}
+
+fn document(html: &str) -> DomHandle {
     let dom = DomHandle::new(
         &format!("<!DOCTYPE html><body style='margin:0'>{html}"),
         "https://test.example/",
     );
     dom.set_viewport(800, 600);
     dom.resolve_layout();
-    let ids = dom.query_selector_all("i").expect("valid selector");
+    dom
+}
+
+fn element_rects(dom: &DomHandle, selector: &str) -> Vec<[f32; 4]> {
+    let ids = dom.query_selector_all(selector).expect("valid selector");
     ids.iter()
         .map(|id| {
             let node = dom.resolve_node_id(*id as u32).expect("live element");
@@ -52,6 +60,57 @@ fn column_flex_line_respects_min_and_max_height() {
     );
     assert_eq!(fixed[0][3], 100.0);
     assert_eq!(fixed[1][3], 20.0);
+}
+
+#[test]
+fn a_column_wraps_at_its_max_height() {
+    let rects = items(
+        "<i style='display:flex;flex-flow:column wrap;max-height:100px;width:100px'>\
+         <i style='width:50px;height:50px;flex-grow:1'></i>\
+         <i style='width:50px;height:100px'></i></i>",
+    );
+    assert_eq!(rects[0][3], 100.0);
+    assert_eq!(rects[1], [0.0, 0.0, 50.0, 100.0]);
+    assert_eq!(rects[2], [50.0, 0.0, 50.0, 100.0]);
+
+    let centered = items(
+        "<i style='display:flex;flex-flow:column wrap;max-height:200px;justify-content:center;\
+         align-content:start'><i style='width:100px;height:200px'></i>\
+         <i style='width:100px;height:100px'></i></i>",
+    );
+    assert_eq!(centered[2], [100.0, 50.0, 100.0, 100.0]);
+}
+
+#[test]
+fn an_item_with_stretch_height_gives_its_children_a_definite_height() {
+    let html = "<div style='display:inline-flex;width:50px;height:50px'>\
+        <i style='min-width:0;height:stretch'>\
+        <canvas width=5 height=5 style='display:block;height:100%'></canvas></i></div>";
+    assert_eq!(items(html)[0], [0.0, 0.0, 50.0, 50.0]);
+    // A child of the item resolves its percentage against that height.
+    let dom = document(html);
+    assert_eq!(element_rects(&dom, "canvas")[0], [0.0, 0.0, 50.0, 50.0]);
+}
+
+#[test]
+fn quirks_mode_gives_stretch_no_height_from_past_an_auto_parent() {
+    let dom = DomHandle::new(
+        "<body style='margin:0'><div><div style='height:stretch'>\
+         <i style='display:block;height:20px;position:relative;top:50%'></i></div></div>",
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let rects = element_rects(&dom, "i");
+    assert_eq!(rects[0], [0.0, 0.0, 800.0, 20.0]);
+}
+
+#[test]
+fn a_clamped_block_is_as_tall_as_its_visible_lines() {
+    let html = "<i style='width:80px;font:16px/20px sans-serif;display:-webkit-box;\
+        -webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden'>\
+        one two three four five six seven eight nine ten</i>";
+    assert_eq!(items(html)[0][3], 40.0);
 }
 
 #[test]

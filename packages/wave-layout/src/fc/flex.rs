@@ -292,20 +292,22 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let mut running_col_y = 0.0f32;
     for child in child_ids.iter().copied() { resolve_item(ctx, child, &cfg, &mut running_col_y, items); }
     let (container_main_definite, container_main) = (is_row || content_block_explicit.is_some(), if is_row { content_inline } else { content_block_explicit.unwrap_or(0.0) });
-    build_lines(&items[..], style.flex_wrap, container_main_definite, container_main, main_gap, lines);
+    let wrap_limit = if container_main_definite { container_main } else { max_block_content };
+    build_lines(&items[..], style.flex_wrap, wrap_limit.is_finite(), wrap_limit, main_gap, lines);
+    // Every line of an auto-height column flexes to the container's height, set by the longest.
+    let line_main = if container_main_definite { container_main } else {
+        let longest = lines.iter().map(|l| line_hyp_extent(&items[..], l.start, l.end, main_gap)).fold(0.0, f32::max);
+        clamp_size(longest, min_block_content, max_block_content)
+    };
     for line in lines.iter_mut() {
-        let line_main = if container_main_definite { container_main } else {
-            let hypothetical = line_hyp_extent(&items[..], line.start, line.end, main_gap);
-            if is_row { hypothetical } else { clamp_size(hypothetical, min_block_content, max_block_content) }
-        };
         line.main_size = line_main;
         flex_line(items, line.start, line.end, line_main, main_gap);
     }
-    if !container_main_definite { for line in lines.iter_mut() { line.main_size = line_extent(&items[..], line.start, line.end, main_gap); } }
     let column_block = if is_row { 0.0 } else {
         let auto_block = lines.iter().map(|l| line_extent(&items[..], l.start, l.end, main_gap)).fold(0.0, f32::max);
         clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
     };
+    if !container_main_definite { for line in lines.iter_mut() { line.main_size = column_block; } }
     if !is_row {
         assign_column_offsets(items, &lines[..], style.justify_content, column_block, main_gap, main_reverse, style.writing_mode, style.direction);
     }
@@ -593,7 +595,8 @@ mod helpers {
         };
         let main_prop = resolve_box(main_style, main_basis, main_pb, sizing);
         let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
-        let cross_prop = if is_table { non_pct_box(cross_style, cross_basis, cross_pb, sizing) } else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
+        let cross_prop = if cross_style == LengthPctAuto::Stretch { cross_basis.map(|basis| (basis - cross_pb - margin_sum(cross_margin)).max(0.0)) }
+        else if is_table { non_pct_box(cross_style, cross_basis, cross_pb, sizing) } else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
         let mut min_main = resolve_box(min_main_style, main_basis, main_pb, sizing).unwrap_or(0.0);
         let max_main = resolve_box(max_main_style, main_basis, main_pb, sizing).unwrap_or(f32::INFINITY).max(min_main);
         let min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing).unwrap_or(0.0);
@@ -604,7 +607,7 @@ mod helpers {
         let has_auto_cross = cross_margin[0].is_none() || cross_margin[1].is_none();
         let stretched_cross = if cfg.is_row && align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap == FlexWrap::NoWrap {
             cfg.content_block.map(|cb| clamp_size((cb - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross))
-        } else { None };
+        } else if cfg.is_row && cross_style == LengthPctAuto::Stretch { cross_prop.map(|cross| clamp_size(cross, min_cross, max_cross)) } else { None };
         if let Some(cross) = stretched_cross {
             measure.pct_block = Some(cross);
             measure.fixed_block = Some(cross);
@@ -1018,7 +1021,7 @@ mod helpers {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), orthogonal: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
         }
     }
     pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {

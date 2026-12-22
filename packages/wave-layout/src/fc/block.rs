@@ -71,6 +71,7 @@ mod inner {
         out.writing_mode = mode;
         out.direction = dir;
         out.stretch_collapses = (false, false);
+        out.quirk_pct_block = false;
         out.orthogonal = mode.is_vertical() != src.is_vertical();
         out.available = avail.to_logical(mode);
         let (pw, ph) = src_phys(space.pct_inline, space.pct_block);
@@ -231,13 +232,14 @@ mod inner {
         let margin_block_start_initial = edges.logical.margin.block_start.unwrap_or(0.0);
         let margin_block_end_initial = edges.logical.margin.block_end.unwrap_or(0.0);
         let block_basis = height_basis(space);
+        let stretch_basis = block_basis.filter(|_| !space.quirk_pct_block);
         let block_margins = (margin_block_start_initial, margin_block_end_initial);
         let (min_h, max_h, mut explicit_content) = if let Some(used) = space.used_block {
             (0.0, f32::INFINITY, Some(used.max(0.0)))
         } else {
-            let min_h = block_bound(min_block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
-            let max_h = block_bound(max_block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
-            let explicit = block_bound(block_style, block_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
+            let min_h = block_bound(min_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+            let max_h = block_bound(max_block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
+            let explicit = block_bound(block_style, block_basis, stretch_basis, block_margins, space.stretch_collapses, pb_block, style.box_sizing).map(|height| height.max(min_h).min(max_h));
             (min_h, max_h, explicit)
         };
         let block_auto = block_style.is_auto()
@@ -378,6 +380,7 @@ mod inner {
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
+            quirk_pct_block: explicit_content.or(definite_from_space).is_none(),
             open_strut: if collapse_top { space.top_strut } else { MarginStrut::default() },
             parent_margin_bottom: margin_block_end_initial,
             bfc_inline_offset, bfc_block_offset, bfc_container_inline,
@@ -532,6 +535,7 @@ mod inner {
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
+        quirk_pct_block: bool,
         /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
         open_strut: MarginStrut,
         parent_margin_bottom: f32,
@@ -651,6 +655,7 @@ mod inner {
             space.writing_mode = self.mode;
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
+            space.quirk_pct_block = self.quirk_pct_block;
             space.orthogonal = false;
             space.available.inline = self.content_inline;
             if self.mode.is_vertical() {
@@ -1407,9 +1412,9 @@ mod inner {
         basis.map(|basis| (basis - start - end - pb_block).max(0.0))
     }
 
-    fn block_bound(value: LengthPctAuto, basis: Option<f32>, margins: (f32, f32), collapses: (bool, bool), pb_block: f32, sizing: BoxSizing) -> Option<f32> {
+    fn block_bound(value: LengthPctAuto, basis: Option<f32>, stretch_basis: Option<f32>, margins: (f32, f32), collapses: (bool, bool), pb_block: f32, sizing: BoxSizing) -> Option<f32> {
         if value == LengthPctAuto::Stretch {
-            return stretch_block(basis, margins, collapses, pb_block);
+            return stretch_block(stretch_basis, margins, collapses, pb_block);
         }
         bound_content(value, basis, pb_block, sizing)
     }
