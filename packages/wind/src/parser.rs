@@ -28,7 +28,7 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
-const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
+pub(crate) const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
 
 fn has_lone_surrogate(units: &[u16]) -> bool {
     let mut index = 0usize;
@@ -54,32 +54,7 @@ pub(crate) fn parser_source(units: &[u16]) -> (String, bool) {
     if !has_lone_surrogate(units) {
         return (String::from_utf16_lossy(units), false);
     }
-    let mut out = String::with_capacity(units.len());
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if (0xD800..=0xDBFF).contains(&unit)
-            && let Some(&low) = units.get(index + 1)
-            && (0xDC00..=0xDFFF).contains(&low)
-        {
-            let cp = 0x1_0000 + (u32::from(unit - 0xD800) << 10) + u32::from(low - 0xDC00);
-            if let Some(ch) = char::from_u32(cp) {
-                out.push(ch);
-            }
-            index += 2;
-            continue;
-        }
-        if (0xD800..=0xDFFF).contains(&unit) {
-            let cp = SURROGATE_PLACEHOLDER_BASE + u32::from(unit - 0xD800);
-            if let Some(ch) = char::from_u32(cp) {
-                out.push(ch);
-            }
-        } else if let Some(ch) = char::from_u32(u32::from(unit)) {
-            out.push(ch);
-        }
-        index += 1;
-    }
-    (out, true)
+    (crate::names::from_units(units), true)
 }
 
 /// Returns the lone surrogate carrying code unit for a placeholder character.

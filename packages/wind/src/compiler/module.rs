@@ -734,7 +734,7 @@ impl<'a> Compiler<'a> {
         Ok(match key {
             PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
             PropKey::String(id) => {
-                let text = self.strings.to_lossy_string(id);
+                let text = self.strings.name(id);
                 Some(self.atoms.intern(&text))
             }
             PropKey::Number(n) => {
