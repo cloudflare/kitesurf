@@ -24,6 +24,8 @@ mod float32_element_tests;
 #[path = "for_in_tests.rs"]
 mod for_in_tests;
 
+#[path = "lazy_prototype_tests.rs"]
+mod lazy_prototype_tests;
 #[path = "operand_root_tests.rs"]
 mod operand_root_tests;
 

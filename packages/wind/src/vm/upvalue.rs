@@ -4,13 +4,17 @@
 
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
+use smallvec::SmallVec;
+
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
-use crate::compiler::bytecode::{ChunkBody, WIDE_SLOT_BASE};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
+use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
+use super::property_cold::closure_has_prototype;
 
 const CLOSED_SLOT: u32 = u32::MAX;
 
@@ -303,9 +307,9 @@ pub(crate) fn create_closure(
         })?;
     let child_body = resident_body(vm, child_chunk)?;
     let child_flags = child_body.flags;
-    let descriptors = child_body.upvalues.clone();
-    let generator = child_flags.has(crate::compiler::bytecode::ChunkFlags::GENERATOR);
-    let asynchronous = child_flags.has(crate::compiler::bytecode::ChunkFlags::ASYNC);
+    let descriptors: SmallVec<[UpvalueDesc; 8]> = child_body.upvalues.as_slice().into();
+    let generator = child_flags.has(ChunkFlags::GENERATOR);
+    let asynchronous = child_flags.has(ChunkFlags::ASYNC);
     let effective_proto = if generator {
         hidden_proto(
             vm,
@@ -328,7 +332,7 @@ pub(crate) fn create_closure(
     let object_value = Value::from_object(object);
     vm.heap.roots.push(object_value);
     let upvalues = resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
-    let arrow = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW);
+    let arrow = child_flags.has(ChunkFlags::ARROW);
     let home = if arrow {
         closure_home(vm, frame.closure)
     } else {
@@ -344,27 +348,6 @@ pub(crate) fn create_closure(
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
-    let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
-        || (child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD) && !generator)
-        || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
-        || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR)
-        || (asynchronous && !generator);
-    if !skip_proto {
-        let proto_parent = if generator {
-            hidden_proto(
-                vm,
-                if asynchronous {
-                    "__ks_async_gen_proto"
-                } else {
-                    crate::builtins::generator::GENERATOR_PROTO_GLOBAL
-                },
-            )
-            .or(vm.intrinsics.object_proto)
-        } else {
-            vm.intrinsics.object_proto
-        };
-        attach_function_prototype(vm, object, object_value, proto_parent, !generator);
-    }
     vm.exit_roots(base);
     Ok(object)
 }
@@ -373,7 +356,7 @@ pub(super) fn resolve_upvalues(
     vm: &mut Vm,
     frame_index: usize,
     reg_base: u32,
-    descriptors: &[crate::compiler::bytecode::UpvalueDesc],
+    descriptors: &[UpvalueDesc],
 ) -> Vec<UpvalId> {
     let mut upvalues = Vec::with_capacity(descriptors.len());
     for descriptor in descriptors {
@@ -394,8 +377,8 @@ fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
 }
 
-/// Creates a closure's own `length` and `name` once something observes either of them.
-/// Most closures are only called, so creating one must not pay for both properties.
+/// Creates a closure's own `length`, `name` and `prototype` once something observes one of
+/// them. Most closures are only called, so creating one must not pay for the properties.
 pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
     materialize_named_closure(vm, id, None);
 }
@@ -411,7 +394,7 @@ pub(super) fn name_function(
     if materialize_named_closure(vm, id, Some(name)) {
         return Ok(true);
     }
-    let flags = crate::shape::PropertyFlags::CONFIGURABLE;
+    let flags = PropertyFlags::CONFIGURABLE;
     crate::builtins::object::define_data(vm, id, atom, name, flags)
 }
 
@@ -434,23 +417,38 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     let length_atom = vm.atoms.intern("length");
-    define_closure_meta(vm, id, length_atom, Value::from_i32(i32::from(length)));
+    let flags = PropertyFlags::CONFIGURABLE;
+    define_closure_meta(
+        vm,
+        id,
+        length_atom,
+        Value::from_i32(i32::from(length)),
+        flags,
+    );
     let name_atom = vm.atoms.intern("name");
     let name = name.unwrap_or_else(|| {
         let text = vm.atoms.resolve(own_name).unwrap_or("");
         Value::from_string(vm.heap.strings.intern_str(text))
     });
     vm.root_temp(name);
-    define_closure_meta(vm, id, name_atom, name);
+    define_closure_meta(vm, id, name_atom, name, flags);
+    if closure_has_prototype(vm, header) {
+        create_function_prototype(vm, id);
+    }
     vm.exit_roots(base);
     true
 }
 
-fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) {
+fn define_closure_meta(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: crate::atom::Atom,
+    value: Value,
+    flags: PropertyFlags,
+) {
     if own_entry(vm, id, atom).is_some() {
         return;
     }
-    let flags = crate::shape::PropertyFlags::CONFIGURABLE;
     let shape = vm.heap.header(id).shape;
     if vm.heap.shapes.transition(shape, atom, flags).is_dynamic() {
         define_plain_property(vm, id, atom, value, flags);
@@ -461,22 +459,30 @@ fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value
     }
 }
 
-/// A lookup of either name must see the pair, and creating it moves the closure to a new
-/// shape, so callers have to continue with the returned header.
+/// A lookup of any of these names must see them all, and creating them moves the closure to a
+/// new shape, so callers have to continue with the returned header.
 pub(crate) fn observe_closure_meta(
     vm: &mut Vm,
     id: ObjectId,
     header: ObjHeader,
     atom: crate::atom::Atom,
 ) -> ObjHeader {
-    if header.kind != ObjectKind::Closure
-        || header.flags & CLOSURE_META_FLAG != 0
-        || !matches!(vm.atoms.resolve(atom), Some("length" | "name"))
-    {
+    if !creates_on_first_use(vm, header, atom) {
         return header;
     }
     materialize_closure_meta(vm, id);
     vm.heap.header(id)
+}
+
+/// Until something looks for one of these names, the closure only seems to lack it. An answer
+/// cached for its shape would then come from a prototype instead.
+pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> bool {
+    header.kind == ObjectKind::Closure
+        && header.flags & CLOSURE_META_FLAG == 0
+        && matches!(
+            vm.atoms.resolve(atom),
+            Some("length" | "name" | "prototype")
+        )
 }
 
 fn define_plain_property(
@@ -484,7 +490,7 @@ fn define_plain_property(
     id: ObjectId,
     atom: crate::atom::Atom,
     value: Value,
-    flags: crate::shape::PropertyFlags,
+    flags: PropertyFlags,
 ) {
     let header = vm.heap.header(id);
     let next = vm.heap.shapes.transition(header.shape, atom, flags);
@@ -509,32 +515,40 @@ fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
         .and_then(|binding| binding.value.as_object())
 }
 
-fn attach_function_prototype(
-    vm: &mut Vm,
-    closure: ObjectId,
-    closure_value: Value,
-    proto_parent: Option<ObjectId>,
-    define_constructor: bool,
-) {
-    let prototype_atom = vm.atoms.intern("prototype");
-    let constructor_atom = vm.atoms.intern("constructor");
-    let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
-    proto_header.shape = ShapeId::EMPTY;
-    proto_header.proto = proto_parent;
-    proto_header.flags |= crate::heap::FLAG_IS_PROTO;
-    let proto_id = vm.heap.alloc_object(SlabClass::Class1, proto_header);
-    let proto_value = Value::from_object(proto_id);
-    vm.heap.roots.push(proto_value);
-    let ctor_flags =
-        crate::shape::PropertyFlags::WRITABLE | crate::shape::PropertyFlags::CONFIGURABLE;
-    if define_constructor {
-        define_plain_property(vm, proto_id, constructor_atom, closure_value, ctor_flags);
+/// Classes stay out: they define the `prototype` of their constructor themselves, read-only
+/// and on top of the parent's.
+fn create_function_prototype(vm: &mut Vm, closure: ObjectId) {
+    let atom = vm.atom_prototype;
+    let Some(flags) = super::call::closure_flags(vm, vm.heap.header(closure)) else {
+        return;
+    };
+    let class = flags.has(ChunkFlags::CONSTRUCTOR) || flags.has(ChunkFlags::DERIVED_CTOR);
+    if class || own_entry(vm, closure, atom).is_some() {
+        return;
     }
-    define_plain_property(
-        vm,
-        closure,
-        prototype_atom,
-        proto_value,
-        crate::shape::PropertyFlags::WRITABLE,
-    );
+    let generator = flags.has(ChunkFlags::GENERATOR);
+    let parent = if generator {
+        let name = if flags.has(ChunkFlags::ASYNC) {
+            "__ks_async_gen_proto"
+        } else {
+            crate::builtins::generator::GENERATOR_PROTO_GLOBAL
+        };
+        hidden_proto(vm, name).or(vm.intrinsics.object_proto)
+    } else {
+        vm.intrinsics.object_proto
+    };
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::EMPTY;
+    header.proto = parent;
+    header.flags |= crate::heap::FLAG_IS_PROTO;
+    let prototype = vm.heap.alloc_object(SlabClass::Class1, header);
+    let value = Value::from_object(prototype);
+    vm.root_temp(value);
+    if !generator {
+        let constructor = vm.atoms.intern("constructor");
+        let flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
+        let owner = Value::from_object(closure);
+        define_plain_property(vm, prototype, constructor, owner, flags);
+    }
+    define_closure_meta(vm, closure, atom, value, PropertyFlags::WRITABLE);
 }

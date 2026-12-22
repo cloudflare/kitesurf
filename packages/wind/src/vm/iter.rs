@@ -466,6 +466,7 @@ fn patch_generator_proto(vm: &mut Vm, gen_id: ObjectId, proto: Option<ObjectId>)
     vm.heap.set_header(gen_id, &header); vm.heap.shapes.bump_proto_for_object(gen_id);
 }
 fn wrap_async_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, generator_value: Value) -> Result<Value, JsError> {
+    let base = vm.enter_roots(); vm.root_temp(generator_value);
     let mut wrapper_proto = hidden_global(vm, HIDDEN_ASYNC_PROTO).and_then(Value::as_object);
     if let Ok(v) = property::get_property(vm, host, Value::from_object(closure), vm.atom_prototype) && let Some(proto_id) = v.as_object() {
         if let Some(shared) = wrapper_proto { let mut h = vm.heap.header(proto_id);
@@ -473,7 +474,6 @@ fn wrap_async_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: Obje
         }
         wrapper_proto = Some(proto_id);
     }
-    let base = vm.enter_roots(); vm.root_temp(generator_value);
     let Some(helper) = hidden_global(vm, HIDDEN_ASYNC_WRAP) else { vm.exit_roots(base); return Err(JsError::new(ErrorKind::InternalError, "async generator helper missing")); };
     vm.root_temp(helper);
     let proto_value = wrapper_proto.map_or(Value::UNDEFINED, Value::from_object); vm.root_temp(proto_value);
