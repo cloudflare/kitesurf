@@ -14,7 +14,7 @@ use crate::value::{ObjectId, ShapeId, UpvalId, Value};
 
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::iter::object_with;
-use crate::vm::{upvalue, Vm};
+use crate::vm::{exception, upvalue, OpResult, Vm};
 
 /// Payload bit 0 of `CreateArguments` requests a mapped object.
 pub(crate) const MAPPED_REQUEST: u32 = 1;
@@ -117,6 +117,21 @@ fn strict_thrower(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, J
     Ok(value)
 }
 
+/// Leaves the arguments in their registers, where `apply_arguments` finds them. When there are
+/// more than `kept`, the variables are about to overwrite the rest, so the object cannot wait.
+pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc: u32) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    if frame.argc <= u16::from(kept) {
+        return OpResult::Value(Value::UNDEFINED);
+    }
+    match create(vm, host, frame.reg_base as usize, frame, 0) {
+        Ok(object) => OpResult::Value(object),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
 /// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
 pub(crate) fn create(
     vm: &mut Vm,
@@ -125,6 +140,8 @@ pub(crate) fn create(
     frame: CallFrame,
     payload: u32,
 ) -> Result<Value, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::ArgumentsObject);
     let argc = usize::from(frame.argc);
     let start = base.saturating_add(1);
     let end = start.saturating_add(argc).min(vm.regs.len());

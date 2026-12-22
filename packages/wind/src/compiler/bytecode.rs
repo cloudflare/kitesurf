@@ -78,11 +78,15 @@ pub enum Opcode {
     CmpJmp = 57,
     CmpImmJmp = 58,
     CmpPrimJmp = 59,
+    /// These spare `x.apply(y, arguments)` an object. The first still makes one when a call passes
+    /// more arguments than were kept free for it, the second when more than `apply` would see it.
+    KeepArguments = 60,
+    ApplyArguments = 61,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 60;
+    pub const COUNT: usize = 62;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -147,6 +151,8 @@ impl Opcode {
             57 => Self::CmpJmp,
             58 => Self::CmpImmJmp,
             59 => Self::CmpPrimJmp,
+            60 => Self::KeepArguments,
+            61 => Self::ApplyArguments,
             _ => Self::Invalid,
         }
     }

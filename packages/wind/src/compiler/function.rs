@@ -28,6 +28,8 @@ mod func_params;
 mod arguments_map;
 mod calls;
 
+use arguments_map::ArgumentsUse;
+
 struct ParamPlan {
     slot: u8,
     pat: PatId,
@@ -99,6 +101,11 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<u8, JsError> {
         let arg_ids = self.arena.expr_items(args);
+        if let Some(list) = self.applied_arguments(callee, arg_ids) {
+            let base = self.alloc_temp(span)?;
+            self.emit_apply_arguments(base, list, callee, arg_ids[0], span)?;
+            return Ok(base);
+        }
         let argc = arg_ids.len() as u16;
         let has_spread = arg_ids
             .iter()
@@ -304,6 +311,9 @@ impl<'a> Compiler<'a> {
             if self.chain_needs_optional(object)
                 || self.args_have_spread(inner_args)
                 || !self.is_plain_method_member(inner_callee)
+                || self
+                    .applied_arguments(inner_callee, self.arena.expr_items(inner_args))
+                    .is_some()
             {
                 base_expr = object;
                 break;
@@ -680,6 +690,15 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
+        let arguments_use = match uses_arguments {
+            true => self.arguments_use(fn_id, &plans),
+            false => ArgumentsUse::Object,
+        };
+        let kept_arguments = match arguments_use {
+            ArgumentsUse::Applied if !is_generator && !is_async => self.keep_arguments(span)?,
+            _ => 0,
+        };
         let new_target_reg = self.bind_new_target(stores_new_target, span)?;
         let variable_object_reg =
             self.bind_variable_object(func_has_direct_eval && !strict, span)?;
@@ -700,7 +719,6 @@ impl<'a> Compiler<'a> {
         if !is_arrow && func_has_direct_eval {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
-        let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
         if separate {
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
             if arguments_reg.is_some() {
@@ -714,19 +732,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             self.ctx_mut().flags = flags;
-            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
-            {
-                self.arguments_map_payload(fn_id, &plans, span)?
-            } else {
-                0
-            };
-            self.emit_call_objects(
-                arguments_reg,
-                new_target_reg,
-                variable_object_reg,
-                arguments_payload,
-                span,
-            );
+            self.emit_call_objects(arguments_reg, new_target_reg, variable_object_reg, 0, span);
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
             let param_values = self.param_binding_regs();
@@ -797,16 +803,15 @@ impl<'a> Compiler<'a> {
                 }
             }
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
+            let mut arguments_payload = 0;
             if arguments_reg.is_some() {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
+                self.ctx_mut().kept_arguments = kept_arguments;
+                if arguments_use == ArgumentsUse::Mapped && !strict {
+                    arguments_payload = self.arguments_map_payload(&plans)?;
+                }
             }
             self.ctx_mut().flags = flags;
-            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
-            {
-                self.arguments_map_payload(fn_id, &plans, span)?
-            } else {
-                0
-            };
             self.emit_call_objects(
                 arguments_reg,
                 new_target_reg,

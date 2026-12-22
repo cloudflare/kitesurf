@@ -7,6 +7,8 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::scope::BindingKind;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -348,6 +350,63 @@ impl<'a> Compiler<'a> {
             self.emit_mov(dst, base, span);
         }
         self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Returns the register of the `arguments` object that `x.apply(y, arguments)` may have to
+    /// make. `Scan` has to refuse every function with a use that this does not recognize.
+    pub(crate) fn applied_arguments(&self, callee: ExprId, args: &[ExprId]) -> Option<u8> {
+        if self.ctx().kept_arguments == 0 || !self.is_method_call(callee) {
+            return None;
+        }
+        let &[this, list] = args else { return None };
+        let ExprKind::Member {
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return None;
+        };
+        let list = unwrap_paren(self.arena, list);
+        let applied = self.atoms.resolve(name) == Some("apply")
+            && !matches!(self.arena.expr(this).kind, ExprKind::Spread { .. })
+            && matches!(self.arena.expr(list).kind,
+                ExprKind::Identifier(atom) if atom == self.atom_arguments);
+        let binding = self
+            .local_binding(self.atom_arguments)
+            .filter(|_| applied)?;
+        (binding.kind == BindingKind::Arguments).then_some(binding.reg)
+    }
+
+    /// Reads `apply` before `this` is evaluated, like any call whose arguments can run code. The
+    /// last register of the window is for the object, if the call turns out to need one.
+    pub(crate) fn emit_apply_arguments(
+        &mut self,
+        base: u8,
+        list: u8,
+        callee: ExprId,
+        this: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+        };
+        let window = self.alloc_temps(3, span)?;
+        debug_assert_eq!(window, base + 1);
+        self.compile_expr_to(object, base + 1)?;
+        if let Some(slot) = self.reusable_ic_slot(name) {
+            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+        } else {
+            self.emit_atom_key_const(name, base + 2, span)?;
+            self.emit_abc(Opcode::GetElem, base, base + 1, base + 2, span);
+        }
+        self.compile_expr_to(this, base + 2)?;
+        self.emit_abc(Opcode::ApplyArguments, base, list, 0, span);
         Ok(())
     }
 

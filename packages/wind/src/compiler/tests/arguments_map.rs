@@ -65,7 +65,7 @@ fn payload_cases() {
         (
             "function f(a){ return f.apply(null, arguments) } f",
             "f",
-            "0",
+            "none",
         ),
         (
             "function f(a){ return arguments[0] + arguments.length } f",
