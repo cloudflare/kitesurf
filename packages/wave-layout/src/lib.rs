@@ -2722,6 +2722,14 @@ mod tests {
     }
 
     #[test]
+    fn a_natural_ratio_relates_the_content_box_sides_of_a_border_box_image() {
+        for display in ["inline", "block"] {
+            let style = format!("{display};box-sizing:border-box;padding:0 20px");
+            check_percentage_height("height:100%", "", &style, [430.0, 420.0, 190.0]);
+        }
+    }
+
+    #[test]
     fn select_listboxes_lay_out_option_rows_and_separators() {
         let (doc, engine) = layout_html(
             r#"<!doctype html><select id="s" size="4"><option id="a">A</option>
