@@ -52,6 +52,10 @@ mod upvalue;
 mod wide_ops;
 #[cfg(test)]
 mod stack_limit_tests;
+// The gc_zeal build collects before every allocation, so a loop never finds a collection due
+// there and never asks the embedder.
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod collect_tests;
 #[cfg(test)]
 mod tests;
 

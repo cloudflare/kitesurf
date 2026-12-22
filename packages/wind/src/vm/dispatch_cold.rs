@@ -871,12 +871,20 @@ pub(super) fn mod_op(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc:
     }
     ops::mod_slow(vm, host, left, right, pc)
 }
-/// Outcome of a slow backward-jump fuel or tier-up check.
+/// Outcome of a slow backward-jump fuel or tier-up check. After `Continue` the registers are
+/// where they were. `Caught` goes on where the top frame says, and looks all addresses up again.
 pub(super) enum BackwardOutcome {
     Continue,
     Caught,
     Yield,
     Return,
+}
+/// Collects, and returns whether the registers have moved. An embedder first writes back what it
+/// has cached, which can call a setter of the page, and its frames need registers as well.
+fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
+    let before = vm.regs.as_ptr();
+    let _ = vm.collect_garbage(host);
+    vm.regs.as_ptr() != before
 }
 #[cold]
 #[inline(never)]
@@ -898,17 +906,22 @@ pub(super) fn backward_slow(
             };
         }
     }
-    if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
-        let _ = vm.collect_garbage(host);
-    }
+    let is_due = vm.heap.live_bytes() >= vm.heap.gc_threshold();
+    let moved = is_due && collect_moves_registers(vm, host);
     *back_edges = (*back_edges).wrapping_add(1);
-    if *back_edges >= threshold {
+    let yields = *back_edges >= threshold;
+    if (yields || moved)
+        && let Some(frame) = vm.frames.last_mut()
+    {
+        frame.pc = target;
+    }
+    if yields {
         vm.tier_up.lengthen();
         vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
-        if let Some(frame) = vm.frames.last_mut() {
-            frame.pc = target;
-        }
         return BackwardOutcome::Yield;
+    }
+    if moved {
+        return BackwardOutcome::Caught;
     }
     *pc = target;
     BackwardOutcome::Continue
