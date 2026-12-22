@@ -4,6 +4,8 @@
 
 //! Break collection and fragment slicing for multi-column layout.
 
+use rustc_hash::FxHashMap;
+
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
@@ -22,6 +24,20 @@ pub(super) struct Breaks {
     pub(super) min_first: Vec<(f32, f32)>,
     pub(super) first_top: Option<f32>,
     pub(super) end: f32,
+    pub(super) overflow: Overflow,
+}
+
+/// Lowest content of the boxes whose content runs past their own bottom, in flow coordinates.
+/// Collected once, so a cut does not have to walk a subtree again at every level.
+#[derive(Default)]
+pub(super) struct Overflow(FxHashMap<FragmentId, f32>);
+
+impl Overflow {
+    pub(super) fn bottom_of(&self, id: FragmentId, own_bottom: f32) -> f32 {
+        self.0
+            .get(&id)
+            .map_or(own_bottom, |deepest| deepest.max(own_bottom))
+    }
 }
 
 /// Maps physical rectangles onto a multicol container's block axis.
@@ -151,9 +167,9 @@ fn visit_breaks(
     top: f32,
     axis: BlockAxis,
     breaks: &mut Breaks,
-) {
+) -> f32 {
     let Some(fragment) = tree.get(id) else {
-        return;
+        return top;
     };
     let height = axis.extent(fragment.border_rect);
     let bottom = top + height;
@@ -237,13 +253,22 @@ fn visit_breaks(
             }
         }
     }
+    let clips = fragment.clips_overflow();
+    let mut deepest = bottom;
     for child in tree.children(id) {
         let Some(child_fragment) = tree.get(child) else {
             continue;
         };
         let offset = axis.child_offset(height, child_fragment.border_rect);
-        visit_breaks(boxes, tree, child, top + offset, axis, breaks);
+        let child_bottom = visit_breaks(boxes, tree, child, top + offset, axis, breaks);
+        if !clips {
+            deepest = deepest.max(child_bottom);
+        }
     }
+    if deepest > bottom + EPS {
+        breaks.overflow.0.insert(id, deepest);
+    }
+    deepest
 }
 
 /// Scans of the unbreakable ranges in one search for an earlier cut.
@@ -488,6 +513,7 @@ fn push_lines(
 
 pub(super) fn count_splits(
     tree: &FragmentTree,
+    overflow: &Overflow,
     frag_id: FragmentId,
     frag_flow: f32,
     cut_flow: f32,
@@ -498,7 +524,7 @@ pub(super) fn count_splits(
     };
     let cut_local = cut_flow - frag_flow;
     let old_extent = axis.extent(fragment.border_rect);
-    if cut_local <= EPS || cut_local >= old_extent - EPS {
+    if cut_local <= EPS {
         return 0;
     }
     let mut count = 1;
@@ -507,11 +533,11 @@ pub(super) fn count_splits(
             continue;
         };
         let child_top = frag_flow + axis.child_offset(old_extent, child.border_rect);
-        let child_bottom = child_top + axis.extent(child.border_rect);
+        let child_bottom = overflow.bottom_of(child_id, child_top + axis.extent(child.border_rect));
         if child_bottom <= cut_flow + EPS || child_top >= cut_flow - EPS {
             continue;
         }
-        count += count_splits(tree, child_id, child_top, cut_flow, axis);
+        count += count_splits(tree, overflow, child_id, child_top, cut_flow, axis);
     }
     count
 }
@@ -520,6 +546,7 @@ pub(super) fn count_splits(
 pub(super) fn split_fragment(
     boxes: &BoxTree,
     tree: &mut FragmentTree,
+    overflow: &mut Overflow,
     frag_id: FragmentId,
     frag_flow: f32,
     cut_flow: f32,
@@ -528,7 +555,7 @@ pub(super) fn split_fragment(
     let fragment = *tree.get(frag_id)?;
     let cut_local = cut_flow - frag_flow;
     let old_extent = axis.extent(fragment.border_rect);
-    if cut_local <= EPS || cut_local >= old_extent - EPS {
+    if cut_local <= EPS {
         return None;
     }
     let evicted = match fragment.payload() {
@@ -572,7 +599,7 @@ pub(super) fn split_fragment(
             continue;
         };
         let child_top = frag_flow + axis.child_offset(old_extent, child.border_rect);
-        let child_bottom = child_top + axis.extent(child.border_rect);
+        let child_bottom = overflow.bottom_of(child_id, child_top + axis.extent(child.border_rect));
         if child_bottom <= cut_flow + EPS {
             top_children.push(child_id);
         } else if child_top >= cut_flow - EPS {
@@ -583,7 +610,7 @@ pub(super) fn split_fragment(
         } else {
             top_children.push(child_id);
             if let Some(continuation) =
-                split_fragment(boxes, tree, child_id, child_top, cut_flow, axis)
+                split_fragment(boxes, tree, overflow, child_id, child_top, cut_flow, axis)
             {
                 if let Some(child) = tree.get_mut(continuation) {
                     axis.shift_continuation(&mut child.border_rect, cut_local);
@@ -592,20 +619,20 @@ pub(super) fn split_fragment(
             }
         }
     }
+    let bottom_extent = (old_extent - cut_local).max(0.0);
     let bottom_rect = if axis.vertical {
-        let bottom_width = old_extent - cut_local;
         if axis.reversed {
             PhysicalRect {
                 x: fragment.border_rect.x,
                 y: fragment.border_rect.y,
-                width: bottom_width,
+                width: bottom_extent,
                 height: fragment.border_rect.height,
             }
         } else {
             PhysicalRect {
                 x: fragment.border_rect.x + cut_local,
                 y: fragment.border_rect.y,
-                width: bottom_width,
+                width: bottom_extent,
                 height: fragment.border_rect.height,
             }
         }
@@ -614,7 +641,7 @@ pub(super) fn split_fragment(
             x: fragment.border_rect.x,
             y: fragment.border_rect.y + cut_local,
             width: fragment.border_rect.width,
-            height: old_extent - cut_local,
+            height: bottom_extent,
         }
     };
     let init = FragmentInit::new(fragment.box_id, fragment.node_id, bottom_rect)
@@ -630,6 +657,9 @@ pub(super) fn split_fragment(
         .fixed_position(fragment.is_fixed_position())
         .inline_level(fragment.is_inline_level());
     let bottom_id = tree.alloc_fragment(init);
+    if let Some(&deepest) = overflow.0.get(&frag_id) {
+        overflow.0.insert(bottom_id, deepest);
+    }
     tree.set_visibility_hidden(bottom_id, fragment.visibility_hidden());
     tree.set_pointer_events_none(bottom_id, fragment.pointer_events_none());
     tree.set_offset_root(bottom_id, fragment.offset_root());
@@ -656,14 +686,15 @@ pub(super) fn split_fragment(
             bottom_payload = FragmentPayload::Columns(index);
         }
     }
+    let top_extent = cut_local.min(old_extent);
     if let Some(top) = tree.get_mut(frag_id) {
         if axis.vertical {
             if axis.reversed {
-                top.border_rect.x += old_extent - cut_local;
+                top.border_rect.x += old_extent - top_extent;
             }
-            top.border_rect.width = cut_local;
+            top.border_rect.width = top_extent;
         } else {
-            top.border_rect.height = cut_local;
+            top.border_rect.height = top_extent;
         }
         top.set_payload(top_payload);
     }

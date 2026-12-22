@@ -332,19 +332,27 @@ fn place_segment_columns(
                 continue;
             }
             let is_float = tree.get(child_id).is_some_and(|f| f.is_float());
-            if child_bottom <= cut + EPS || hit_budget || is_float {
+            let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
+            if deepest <= cut + EPS || hit_budget || is_float {
                 placed.push((child_id, cursor));
                 continue;
             }
-            let needed = count_splits(tree, child_id, child_top, cut, axis);
+            let needed = count_splits(tree, &breaks.overflow, child_id, child_top, cut, axis);
             if needed > *slice_budget {
                 hit_budget = true;
                 placed.push((child_id, cursor));
                 continue;
             }
             *slice_budget -= needed;
-            if let Some(continuation) = split_fragment(boxes, tree, child_id, child_top, cut, axis)
-            {
+            if let Some(continuation) = split_fragment(
+                boxes,
+                tree,
+                &mut breaks.overflow,
+                child_id,
+                child_top,
+                cut,
+                axis,
+            ) {
                 let source = source_of.get(&child_id).copied().unwrap_or(0);
                 let seq = next_seq;
                 next_seq += 1;

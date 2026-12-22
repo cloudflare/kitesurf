@@ -104,6 +104,25 @@ fn fixed_static_position_follows_its_column() {
     );
 }
 
+#[test]
+fn a_descendant_overflowing_the_column_continues_in_the_next() {
+    let html = "<!DOCTYPE html><body style=\"margin:0\">\
+        <div id=m style=\"columns:2;column-gap:0;width:100px;height:100px;column-fill:auto\">\
+        <div style=\"height:50px\"><div id=i style=\"height:150px\"></div></div></div>";
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector("#i").expect("query parses");
+    assert!(id > 0, "selector must match");
+    let got = dom.test_get_inline_aware_rect(id as u32);
+    let want = (0.0, 0.0, 100.0, 100.0);
+    let near = (got.0 - want.0).abs() < 0.05
+        && (got.1 - want.1).abs() < 0.05
+        && (got.2 - want.2).abs() < 0.05
+        && (got.3 - want.3).abs() < 0.05;
+    assert!(near, "inner rect: {got:?}, want {want:?}");
+}
+
 /// Container height, then the client rects of each child relative to the container.
 fn rows(style: &str, children: &str) -> (f32, Vec<Vec<[f32; 4]>>) {
     let html = format!(
