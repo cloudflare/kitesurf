@@ -154,3 +154,23 @@ fn json_keeps_lone_surrogates_in_keys_and_values() {
         assert_eq!(eval(source), expected, "{source}");
     }
 }
+
+/// The compiler loads some names as strings: those that a rest pattern leaves out, and all that
+/// come after a script has filled its table of names.
+#[test]
+fn names_in_constants_keep_their_surrogates() {
+    let rest = "const { '\\ud800': a, ...rest } = { '\\ud800': 1, '\\ud801': 2 };
+        [a, Object.keys(rest).length, rest['\\ud801']].join()";
+    assert_eq!(eval(rest), "1,1,2");
+    let count = if cfg!(feature = "gc_zeal") {
+        10
+    } else {
+        66_000
+    };
+    let table: String = (0..count).map(|n| format!("t.n{n} = 0;")).collect();
+    let full = format!(
+        "const t = {{}}; {table} const o = {{ '\\ud800': 7 }};
+         String(o[String.fromCharCode(0xd800)])"
+    );
+    assert_eq!(eval(&full), "7");
+}

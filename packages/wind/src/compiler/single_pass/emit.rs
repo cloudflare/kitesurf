@@ -236,7 +236,7 @@ impl<'a> SinglePass<'a> {
     pub(super) fn emit_atom_key_const(&mut self, atom: Atom, dst: u8, span: Span) -> R<()> {
         let text = self.atoms.resolve(atom).ok_or(())?;
         let mut units: SmallVec<[u16; 32]> = SmallVec::new();
-        units.extend(text.encode_utf16());
+        units.extend(crate::names::to_units(text));
         let value = self.string_const_value(&units);
         self.emit_const_value(dst, value, span)
     }
