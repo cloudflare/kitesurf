@@ -16,6 +16,8 @@ pub mod parse;
 mod presentational_hints;
 mod simple_query;
 mod style_snapshot;
+#[cfg(test)]
+mod style_element_tests;
 pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
@@ -77,6 +79,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(crate) static LINK_READS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static SHEET_PARSES: Cell<usize> = const { Cell::new(0) };
 }
 
 struct LiveInputValueGuard;
@@ -375,6 +378,7 @@ pub(crate) struct RareDocumentData {
     pub scripting: bool,
     pub base_epoch: u32,
     pub style_text_epoch: u32,
+    pub pending_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
@@ -432,6 +436,7 @@ impl Default for RareDocumentData {
             scripting: true,
             base_epoch: 0,
             style_text_epoch: 0,
+            pending_style_elements: Vec::new(),
             linked_stylesheet_urls: FxHashMap::default(),
             marker_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
@@ -835,6 +840,7 @@ impl Document {
     /// Update the document quirks mode and propagate to Stylo.
     pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
         if self.quirks_mode != mode {
+            self.settle_style_elements();
             self.quirks_mode = mode;
             self.stylist.set_quirks_mode(mode);
             let sheet = DocumentStyleSheet(cached_ua_sheets().quirks.clone());
@@ -878,6 +884,7 @@ impl Document {
 
     /// Update the document base URL and Stylo URL extra data.
     pub fn set_base_url(&mut self, url: Url) {
+        self.settle_style_elements();
         if self.document_url.is_none() {
             self.document_url = Some(Box::new(self.base_url.as_ref().clone()));
         }
@@ -1004,6 +1011,7 @@ impl Document {
         if self.document_url.is_none() {
             self.document_url = Some(Box::new(original));
         }
+        self.settle_style_elements();
         self.url_extra_data = UrlExtraData::from(target.clone());
         *self.base_url = target;
         self.bump_base_epoch();
@@ -2317,6 +2325,11 @@ impl Document {
         local: &LocalName,
         ns: NamespaceId,
     ) -> bool {
+        // A pending sheet is not parsed yet, and may name any attribute in an `attr()`.
+        // So while there is one, the answer is yes.
+        if self.has_pending_style_elements() {
+            return true;
+        }
         let references = self.rare_doc.as_deref().map(|rare| &rare.attr_references);
         if ns != NamespaceId::None {
             return references.is_some_and(|references| !references.is_empty());
@@ -4437,6 +4450,8 @@ impl Document {
         media: Option<&str>,
         base_url: Option<&Url>,
     ) -> ServoArc<Stylesheet> {
+        #[cfg(test)]
+        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css);
         let css = rewritten.as_deref().unwrap_or(css);
         let url_data = match base_url {
@@ -4459,6 +4474,7 @@ impl Document {
 
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
+        self.settle_style_elements();
         self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, None, None);
@@ -4481,9 +4497,17 @@ impl Document {
         self.bump_style_epoch();
     }
 
-    /// Iterate over the document's author stylesheets in cascade order.
+    /// Iterate over the document's author stylesheets in cascade order. Call it only after
+    /// [`Self::settle_style_elements`] or a style resolution: it cannot parse a pending sheet.
     pub fn author_stylesheets(&self) -> impl Iterator<Item = &ServoArc<Stylesheet>> {
+        debug_assert!(!self.has_pending_style_elements(), "unsettled sheets");
         self.author_stylesheets.iter().map(|entry| &entry.sheet)
+    }
+
+    /// Whether the document has author stylesheets, counting those that are not parsed yet.
+    /// Layout asks this, and it runs without a style resolution while a critical sheet loads.
+    pub fn has_author_stylesheets(&self) -> bool {
+        !self.author_stylesheets.is_empty() || self.has_pending_style_elements()
     }
 
     fn author_counter_styles(
@@ -4563,14 +4587,19 @@ impl Document {
 
     /// Whether the stylesheet owned by `node` is disabled.
     pub fn stylesheet_disabled(&self, node: NodeId) -> bool {
-        self.author_stylesheets
-            .iter()
-            .find(|entry| entry.owner == Some(node))
-            .is_some_and(|entry| entry.disabled)
+        // A changed `<style>` gets a new sheet, which starts out enabled. The entry in the list is
+        // the one that the pending parse replaces.
+        !self.is_style_pending(node)
+            && self
+                .author_stylesheets
+                .iter()
+                .find(|entry| entry.owner == Some(node))
+                .is_some_and(|entry| entry.disabled)
     }
 
     /// Enable or disable the stylesheet owned by `node` in the cascade.
     pub fn set_stylesheet_disabled(&mut self, node: NodeId, disabled: bool) -> bool {
+        self.settle_style_elements();
         let Some(index) = self
             .author_stylesheets
             .iter()
@@ -4633,10 +4662,7 @@ impl Document {
         }
         drop(guard);
         self.set_element_has_stylesheet(node, true);
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        self.restyle_for_new_sheet();
     }
 
     /// Insert a stylesheet owned by `node` at an explicit cascade index.
@@ -4650,12 +4676,14 @@ impl Document {
         if self.element(node).is_none() {
             return false;
         }
+        self.settle_style_elements();
         self.remove_stylesheet_for_node(node);
         self.insert_stylesheet_entry(node, css, media, index, None)
     }
 
     /// Collect every `@font-face` rule from the document's author stylesheets.
-    pub fn collect_font_face_rules(&self) -> Vec<ServoArc<Locked<FontFaceRule>>> {
+    pub fn collect_font_face_rules(&mut self) -> Vec<ServoArc<Locked<FontFaceRule>>> {
+        self.settle_style_elements();
         let guard = self.shared_lock.read();
         let mut rules = Vec::new();
         for entry in &self.author_stylesheets {
@@ -4677,6 +4705,7 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow_root) else {
             return;
         };
+        self.settle_style_elements();
         self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let sheet = DocumentStyleSheet(self.build_stylesheet(css, None, None));
@@ -4703,6 +4732,7 @@ impl Document {
         if self.element(node).is_none() {
             return;
         }
+        self.settle_style_elements();
         self.remove_stylesheet_for_node(node);
         let base = self
             .linked_stylesheet_url(node)
@@ -4716,6 +4746,7 @@ impl Document {
     /// Give the stylesheet owned by `node` another media list. The new sheet shares the parsed
     /// rules, so nobody has to keep the text for a `media` that changes after the load.
     pub fn set_linked_stylesheet_media(&mut self, node: NodeId, media: Option<&str>) -> bool {
+        self.settle_style_elements();
         let mut entries = self.author_stylesheets.iter();
         let Some(old) = entries.find(|entry| entry.owner == Some(node)) else {
             return false;
@@ -4744,8 +4775,22 @@ impl Document {
         true
     }
 
+    /// Whether `node` has a stylesheet in the document or a shadow root, or gets one as soon as
+    /// something reads the sheets.
+    pub fn owns_stylesheet(&self, node: NodeId) -> bool {
+        self.is_style_pending(node)
+            || self
+                .element(node)
+                .is_some_and(|el| el.flags & EL_HAS_STYLESHEET != 0)
+    }
+
     /// Remove every stylesheet owned by `node` from the document or its shadow root.
     pub fn remove_stylesheet_for_node(&mut self, node: NodeId) -> bool {
+        let was_pending = self.forget_pending_style(node);
+        self.remove_parsed_stylesheet(node) || was_pending
+    }
+
+    fn remove_parsed_stylesheet(&mut self, node: NodeId) -> bool {
         let has_sheet = self
             .element(node)
             .is_some_and(|el| el.flags & EL_HAS_STYLESHEET != 0);
@@ -4984,93 +5029,121 @@ impl Document {
         false
     }
 
-    /// Re-parse and re-order a `<style>` element's stylesheet in tree order.
+    /// Note that the text, media, type or place of a `<style>` element changed. Its sheet waits for
+    /// the next reader: scripts write thousands of rules, one by one, between two reads.
     pub fn update_style_element(&mut self, node: NodeId) {
-        let Some(el) = self.element(node) else {
-            return;
-        };
-        if !(el.ns.is_html() && &*el.local_name == "style") {
+        if !is_style_element(self, node) {
             return;
         }
         self.bump_style_text_epoch();
-        let type_ok = match self.attr(node, &local_name!("type")) {
-            Some(value) if !value.trim().is_empty() => {
-                value.trim().eq_ignore_ascii_case("text/css")
-            }
-            _ => true,
-        };
-        let media = self.attr(node, &local_name!("media")).map(str::to_owned);
-        let containing_shadow = self.containing_shadow_root_for(node);
-        let connected = self.is_connected_to_root(node);
-        let css = self.collect_element_text(node);
-        let attr_references = attr_references::AttrReferences::in_css(&css);
-        let should_build = type_ok && (containing_shadow.is_some() || connected);
-        let (has_has, has_sibling) = if should_build {
-            stylesheet_selector_features(&css)
-        } else {
-            (false, false)
-        };
-        let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref(), None));
-        drop(css);
-        if !attr_references.is_empty() {
-            self.rare_doc_mut().attr_references.extend(attr_references);
-        }
-        if let Some(shadow) = containing_shadow {
-            let removed = self.remove_shadow_sheet_for_node(shadow, node);
-            let added = arc.is_some_and(|arc| {
-                self.insert_shadow_sheet_for_style(shadow, node, arc, has_has, has_sibling)
-            });
-            if added {
-                self.set_element_has_stylesheet(node, true);
-            }
-            if removed || added {
-                self.full_restyle_needed = true;
-                self.damage
-                    .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-                self.bump_style_epoch();
-            }
+        if !self.style_element_applies(node) {
+            self.remove_stylesheet_for_node(node);
             return;
         }
-        self.remove_stylesheet_for_node(node);
-        if !type_ok || !connected {
+        let pending = &mut self.rare_doc_mut().pending_style_elements;
+        if !pending.contains(&node) {
+            pending.push(node);
+        }
+        self.restyle_for_new_sheet();
+    }
+
+    /// Parse the sheets of the `<style>` elements that changed. Every reader of the sheet lists
+    /// goes through this first, and so does every change to what a parse depends on.
+    pub fn settle_style_elements(&mut self) {
+        if !self.has_pending_style_elements() {
             return;
         }
-        let Some(arc) = arc else {
-            return;
+        // Taken from the end one at a time, so that a panic in a parse loses only that sheet. The
+        // reversal keeps the order of the changes, in which a sheet mostly goes last in its list.
+        self.rare_doc_mut().pending_style_elements.reverse();
+        while let Some(node) = self.rare_doc_mut().pending_style_elements.pop() {
+            if self.style_element_applies(node) {
+                self.parse_style_element(node);
+            }
+        }
+    }
+
+    fn has_pending_style_elements(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| !rare.pending_style_elements.is_empty())
+    }
+
+    fn is_style_pending(&self, node: NodeId) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.pending_style_elements.contains(&node))
+    }
+
+    fn forget_pending_style(&mut self, node: NodeId) -> bool {
+        let Some(rare) = self.rare_doc.as_mut() else {
+            return false;
         };
-        let doc_sheet = DocumentStyleSheet(arc.clone());
-        let len = self.author_stylesheets.len();
-        let insert_at =
-            self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
-        let before = self
-            .author_stylesheets
-            .get(insert_at)
-            .map(|entry| DocumentStyleSheet(entry.sheet.clone()));
-        self.author_stylesheets.insert(
-            insert_at,
-            AuthorSheetEntry {
-                sheet: arc,
-                owner: Some(node),
-                media,
-                disabled: false,
-                has_has_selector: has_has,
-                has_sibling_selector: has_sibling,
-            },
-        );
-        self.recompute_selector_features();
-        let guard = self.shared_lock.read();
-        match before {
-            Some(before) => self
-                .stylist
-                .insert_stylesheet_before(doc_sheet, before, &guard),
-            None => self.stylist.append_stylesheet(doc_sheet, &guard),
-        }
-        drop(guard);
-        self.set_element_has_stylesheet(node, true);
+        let pending = &mut rare.pending_style_elements;
+        let index = pending.iter().position(|&id| id == node);
+        index.map(|index| pending.remove(index)).is_some()
+    }
+
+    fn style_element_applies(&self, node: NodeId) -> bool {
+        let is_css = self.attr(node, &local_name!("type")).is_none_or(|value| {
+            let value = value.trim();
+            value.is_empty() || value.eq_ignore_ascii_case("text/css")
+        });
+        is_css
+            && (self.containing_shadow_root_for(node).is_some() || self.is_connected_to_root(node))
+    }
+
+    fn restyle_for_new_sheet(&mut self) {
         self.full_restyle_needed = true;
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         self.bump_style_epoch();
+    }
+
+    fn parse_style_element(&mut self, node: NodeId) {
+        let media = self.attr(node, &local_name!("media")).map(str::to_owned);
+        let css = self.collect_element_text(node);
+        self.note_stylesheet_attr_references(&css);
+        let (has_has, has_sibling) = stylesheet_selector_features(&css);
+        let sheet = self.build_stylesheet(&css, media.as_deref(), None);
+        drop(css);
+        self.trim_style_text(node);
+        if let Some(shadow) = self.containing_shadow_root_for(node) {
+            self.remove_shadow_sheet_for_node(shadow, node);
+            if self.insert_shadow_sheet_for_style(shadow, node, sheet, has_has, has_sibling) {
+                self.set_element_has_stylesheet(node, true);
+            }
+            self.restyle_for_new_sheet();
+            return;
+        }
+        self.remove_parsed_stylesheet(node);
+        let entry = AuthorSheetEntry {
+            sheet,
+            owner: Some(node),
+            media,
+            disabled: false,
+            has_has_selector: has_has,
+            has_sibling_selector: has_sibling,
+        };
+        let len = self.author_stylesheets.len();
+        let insert_at =
+            self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
+        self.insert_parsed_stylesheet(node, entry, insert_at);
+    }
+
+    /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
+    /// doubled it, and the parse that just ran cost more than this copy.
+    fn trim_style_text(&mut self, node: NodeId) {
+        let mut child = self.links(node).and_then(|links| links.first_child);
+        while let Some(id) = child {
+            child = self.links(id).and_then(|links| links.next_sibling);
+            let span = self
+                .text_payload_idx(id, false)
+                .and_then(|idx| self.text_spans.get(idx).copied());
+            if let Some(span) = span {
+                self.text_buf.trim(span);
+            }
+        }
     }
 
     fn insert_shadow_sheet_for_style(
@@ -5126,10 +5199,7 @@ impl Document {
     fn remove_all_stylesheets_in_subtree(&mut self, root: NodeId) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            if self
-                .element(id)
-                .is_some_and(|el| el.flags & EL_HAS_STYLESHEET != 0)
-            {
+            if self.owns_stylesheet(id) {
                 self.remove_stylesheet_for_node(id);
             }
             let mut child = self.links(id).and_then(|links| links.first_child);
@@ -5727,7 +5797,7 @@ impl Document {
                 continue;
             }
             if let Some(span) = self.text_spans.get(links.payload_idx) {
-                live = live.saturating_add(span.len as usize);
+                live = live.saturating_add(self.text_buf.held_bytes(*span));
             }
         }
         self.text_buf.reserved_bytes().saturating_sub(live) > live
@@ -5924,6 +5994,7 @@ impl Document {
 
     /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
     pub fn resolve_styles_at(&mut self, now: f64) {
+        self.settle_style_elements();
         self.flush_dirty_controls();
         if self
             .rare_doc

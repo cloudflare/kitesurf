@@ -110,6 +110,7 @@ fn parse_html_parts_with_scripting(
     opts.tokenizer.discard_bom = false;
     opts.tree_builder.scripting_enabled = scripting_enabled;
     feed_str_parts(html5ever::parse_document(sink, opts), parts);
+    doc.settle_style_elements();
     doc.sync_url_target();
     doc
 }
@@ -141,6 +142,7 @@ fn parse_xml_parts_with_scripting(
     let mut opts = XmlParseOpts::default();
     opts.tokenizer.discard_bom = false;
     feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
+    doc.settle_style_elements();
     doc.sync_url_target();
     doc
 }
@@ -1776,7 +1778,7 @@ mod tests {
 
     #[test]
     fn font_face_rules_are_collected_from_author_stylesheets() {
-        let doc = parse(
+        let mut doc = parse(
             "<!doctype html><html><head><style>\
              @font-face { font-family: \"X\"; src: url(\"x.woff2\"); }\
              p { color: red; }</style></head></html>",

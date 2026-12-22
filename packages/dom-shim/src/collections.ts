@@ -57,7 +57,7 @@ import {
   cssString,
 } from "./util/strings.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
-import { recordAttributeMutation } from "./mutations/observer.js";
+import { hasChildListObserver, recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
@@ -2962,7 +2962,8 @@ function closesWhatItOpens(text: string): boolean {
 function ruleTextForMirror(rule: AnyCssRule, baseUrl: string | null): string {
   const text = ruleTextForCascade(rule);
   const hidesUrl = baseUrl !== null && /\\|image-set\(/i.test(text);
-  return hidesUrl || !closesWhatItOpens(text) ? rule.cssText : text;
+  const own = hidesUrl || !closesWhatItOpens(text) ? rule.cssText : text;
+  return baseUrl === null ? own : cssTextWithResolvedUrls(own, baseUrl);
 }
 
 function constructKeyframe(parsed: ParsedRuleChunk, owner: RuleOwner): CSSKeyframeRuleCls {
@@ -3899,7 +3900,13 @@ class StyleSheetCls implements Idl.StyleSheet {
   }
 }
 
-type SheetMirrors = Map<number, WeakRef<Element>>;
+interface SheetMirror {
+  element: WeakRef<Element>;
+  // The text node that the sheet wrote, or -1 while the mirror is empty. A tail insert appends to
+  // it, so the rules that are there do not cross to the engine again.
+  textId: number;
+}
+type SheetMirrors = Map<number, SheetMirror>;
 
 // A sheet outlives the components that adopt it. Holding a mirror would keep the removed tree
 // around it, so a sheet only knows the mirrors that something else keeps.
@@ -3909,6 +3916,37 @@ const mirrorFinalizer =
         mirrors.delete(id);
       })
     : null;
+
+function writeMirror(mirror: SheetMirror, text: string, mediaText: string): void {
+  const styleEl = mirror.element.deref();
+  if (!styleEl) return;
+  try {
+    styleEl.textContent = text;
+    mirror.textId = text ? (dom.childIds(styleEl._id)[0] ?? -1) : -1;
+    if ((styleEl.getAttribute("media") ?? "") === mediaText) return;
+    if (mediaText) styleEl.setAttribute("media", mediaText);
+    else styleEl.removeAttribute("media");
+  } catch {}
+}
+
+// Whether the text could go behind the mirror's own. A page that changed the mirror, holds its
+// text node or observes it gets the full write instead, with the nodes and records it had before.
+function appendToMirror(mirror: SheetMirror, text: string): boolean {
+  const styleEl = mirror.element.deref();
+  if (!styleEl) return true;
+  const { textId } = mirror;
+  if (textId < 0 || typeof dom.appendNodeText !== "function") return false;
+  if (hasLiveWrapper(textId) || hasChildListObserver(styleEl._id)) return false;
+  try {
+    const children = dom.childIds(styleEl._id);
+    if (children.length !== 1 || children[0] !== textId) return false;
+    if (!dom.appendNodeText(textId, text)) return false;
+  } catch {
+    return false;
+  }
+  bumpMutationSeq("text");
+  return true;
+}
 
 // Constructed sheets have no owner; adoption mirrors them into hidden
 // `<style>` elements. `replace()` drops `@import`. The mirror's `media`
@@ -3934,26 +3972,21 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       parentStyleSheet: null,
       baseUrl: resolveConstructedBaseUrl(options && options.baseURL),
     };
-    // A disabled sheet stays adopted but leaves the cascade, so its mirrors hold no rules.
-    // Relative url() tokens are made absolute against the sheet's baseURL because
-    // the mirror is parsed against the document base URL.
-    const mirrorText = () =>
-      fields.disabled
-        ? ""
-        : fields.baseUrl
-          ? cssTextWithResolvedUrls(ruleTexts.join("\n"), fields.baseUrl)
-          : ruleTexts.join("\n");
+    // A disabled sheet stays adopted but leaves the cascade, so its mirrors hold no rules. The rule
+    // texts have absolute URLs: a mirror is parsed against the document's base URL, not baseURL.
+    const mirrorText = () => (fields.disabled ? "" : ruleTexts.join("\n"));
     const syncMirrors = () => {
+      if (mirrors.size === 0) return;
       const text = mirrorText();
-      const mediaText = fields.media.mediaText;
+      for (const mirror of mirrors.values()) writeMirror(mirror, text, fields.media.mediaText);
+    };
+    const appendToMirrors = (ruleText: string) => {
+      if (fields.disabled) return;
+      let text: string | null = null;
       for (const mirror of mirrors.values()) {
-        const styleEl = mirror.deref();
-        if (!styleEl) continue;
-        try {
-          styleEl.textContent = text;
-          if (mediaText) styleEl.setAttribute("media", mediaText);
-          else styleEl.removeAttribute("media");
-        } catch {}
+        if (appendToMirror(mirror, "\n" + ruleText)) continue;
+        text ??= mirrorText();
+        writeMirror(mirror, text, fields.media.mediaText);
       }
     };
     const rerender = () => {
@@ -3980,9 +4013,12 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
         }
         const rule = constructRule(parsed, ruleOwner(this, null, rerender));
         if (!rule) throw ruleSyntaxError(text);
+        const ruleText = ruleTextForMirror(rule, fields.baseUrl);
+        const isAppend = i === rules.length;
         rules.splice(i, 0, rule);
-        ruleTexts.splice(i, 0, ruleTextForMirror(rule, fields.baseUrl));
-        syncMirrors();
+        ruleTexts.splice(i, 0, ruleText);
+        if (isAppend) appendToMirrors(ruleText);
+        else syncMirrors();
         return i;
       },
       deleteRule: (index) => {
@@ -4021,16 +4057,12 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       },
       attachMirror(styleEl) {
         const id = styleEl._id;
-        mirrors.set(id, new WeakRef(styleEl));
+        const mirror = { element: new WeakRef(styleEl), textId: -1 };
+        mirrors.set(id, mirror);
         if (mirrorFinalizer) registerFinalizationHeld(mirrorFinalizer, styleEl, { mirrors, id });
         // Push the current rules now so the cascade sees them on the next paint,
         // gated by the sheet's media list.
-        try {
-          styleEl.textContent = mirrorText();
-          const mediaText = fields.media.mediaText;
-          if (mediaText) styleEl.setAttribute("media", mediaText);
-          else styleEl.removeAttribute("media");
-        } catch {}
+        writeMirror(mirror, mirrorText(), fields.media.mediaText);
       },
       detachMirror(styleEl) {
         mirrors.delete(styleEl._id);

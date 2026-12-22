@@ -89,7 +89,7 @@ export class FakeDom {
   setAttribute(id: number, name: string, value: string): boolean {
     return this.nodes[id].attributes.push(name, value) > 0;
   }
-  removeAttribute(): boolean {
+  removeAttribute(_id: number, _name: string): boolean {
     return false;
   }
   textContent(id: number): string {

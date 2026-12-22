@@ -112,6 +112,28 @@ impl TextBuffer {
         self.chunks.iter().map(String::capacity).sum()
     }
 
+    /// Bytes that a live text holds. One that outgrew the shared chunks has a chunk of its own, and
+    /// the spare space there counts: without it, every append would copy the whole text.
+    pub fn held_bytes(&self, span: TextSpan) -> usize {
+        self.own_chunk(span)
+            .map_or(span.len as usize, |index| self.chunks[index].capacity())
+    }
+
+    /// Give back the spare space of a text that has a chunk of its own. The next append to it has
+    /// to grow the chunk again, so this is for texts that are complete for now.
+    pub fn trim(&mut self, span: TextSpan) {
+        if let Some(index) = self.own_chunk(span) {
+            self.chunks[index].shrink_to_fit();
+        }
+    }
+
+    fn own_chunk(&self, span: TextSpan) -> Option<usize> {
+        let index = span.chunk as usize;
+        let len = span.len as usize;
+        let owns = len > TEXT_CHUNK_BYTES && self.chunks.get(index)?.len() == len;
+        owns.then_some(index)
+    }
+
     /// Drop all chunks and stored text.
     pub fn clear(&mut self) {
         self.chunks.clear();
