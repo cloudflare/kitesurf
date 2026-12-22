@@ -199,6 +199,17 @@ fn parse_builds_the_document_and_reports_its_encoding_and_doctype() {
 }
 
 #[test]
+fn a_string_is_parsed_whatever_encoding_it_declares() {
+    let text = "\u{feff}<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r><r>\u{e9}</r>";
+    let parsed = DomHandle::parse_xml(text, "https://example.test/").expect("document");
+    assert_eq!(parsed.encoding(), "UTF-8");
+    assert!(parsed.exact_names());
+    assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
+    assert_eq!(serialized(&parsed.into_handle()), ["<r>\u{e9}</r>"]);
+    assert!(DomHandle::parse_xml("<r>", "https://example.test/").is_none());
+}
+
+#[test]
 fn the_document_keeps_names_namespaces_and_prefixes() {
     let dom = parse(concat!(
         "<?xml version='1.0'?><!-- lead --><?pi data?>\n",

@@ -4,7 +4,7 @@
 
 // Builds parser-owned DOMParser documents and their limited wrapper and mutation surface.
 
-import type { DomHandle } from "../../core/pkg/kitesurf_core";
+import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
 import {
   liveAdoptedWrapper,
@@ -69,6 +69,20 @@ function DomHandleCtor(html: string, baseUrl: string): DomHandle {
   // The wasm instance constructor creates an independent parser handle. Its scripting flag stays
   // off: a parsed document has no browsing context, so its <noscript> content is live markup.
   return new (dom.constructor as typeof DomHandle)(html, baseUrl);
+}
+
+// An XML element can have a prefix or no namespace, which the HTML form of its markup leaves out.
+// XML that the HTML parser read has neither, only names with a colon in them.
+function parsedOuterHTML(handle: DomHandle, id: number): string {
+  if (weakSetContains(parsedHandleExactNames, handle)) return handle.serializeXml(id, "");
+  return handle.outerHTML(id);
+}
+
+function parsedInnerHTML(handle: DomHandle, id: number): string {
+  if (!weakSetContains(parsedHandleExactNames, handle)) return handle.innerHTML(id);
+  return Array.from<number, string>(handle.childIds(id), (child) =>
+    handle.serializeXml(child, ""),
+  ).join("");
 }
 
 // The handle of a wrapper this module created, read from the private registry
@@ -369,14 +383,14 @@ class ParsedElement {
   }
   get innerHTML(): string {
     try {
-      return requireParsedHandle(this).innerHTML(this._id);
+      return parsedInnerHTML(requireParsedHandle(this), this._id);
     } catch {
       return "";
     }
   }
   get outerHTML(): string {
     try {
-      return requireParsedHandle(this).outerHTML(this._id);
+      return parsedOuterHTML(requireParsedHandle(this), this._id);
     } catch {
       return "";
     }
@@ -1460,10 +1474,11 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     return doc;
   }
   if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
+    // Pages also parse markup that is no well-formed XML, so that goes to the forgiving parser.
+    // Its handle is tagged, and its elements default to the null namespace.
     try {
+      const parsed = (dom.constructor as typeof DomHandle).parseXml(input, baseUrl);
+      if (parsed) return wrapXmlDocument(parsed, baseUrl, mime);
       const handle = DomHandleCtor(input, baseUrl);
       weakSetInsert(parsedHandleXml, handle);
       const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
@@ -1492,7 +1507,7 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
 class DOMParser implements Idl.DOMParser {
   /**
    * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML MIME types use the forgiving HTML parser, so malformed XML yields no parser error.
+   * XML that is not well-formed goes to the forgiving parser, so it yields no parser error.
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
     const input = typeof str === "string" ? str : String(str ?? "");
@@ -1502,22 +1517,17 @@ class DOMParser implements Idl.DOMParser {
   }
 }
 
-// Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
-// response, as an XML document at `url`. With `exactNames`, its elements carry the namespaces
-// and prefixes the markup gives them.
-function xmlDocumentFromHandle(
-  handle: DomHandle,
-  url: string,
-  contentType: string,
-  characterSet: string,
-  doctype: DoctypeInfo | null,
-  exactNames: boolean,
-): ParsedDocument {
+// The document of a string or of an XMLHttpRequest response that the core parsed as XML. It is
+// always no-quirks. The result is empty once it gives its handle away, so that comes last.
+function wrapXmlDocument(parsed: XmlDocument, url: string, contentType: string): ParsedDocument {
+  const { encoding, exactNames, doctypeName: name } = parsed;
+  const { doctypePublicId: publicId, doctypeSystemId: systemId } = parsed;
+  const handle = parsed.intoHandle();
   weakSetInsert(parsedHandleXml, handle);
   if (exactNames) weakSetInsert(parsedHandleExactNames, handle);
   const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
-  doc._characterSet = characterSet;
-  doc._doctypeInfo = doctype;
+  doc._characterSet = encoding;
+  doc._doctypeInfo = name === undefined ? null : { name, publicId, systemId };
   return doc;
 }
 
@@ -1525,7 +1535,7 @@ Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
 export {
   DOMParser,
-  xmlDocumentFromHandle,
+  wrapXmlDocument,
   ParsedElement,
   ParsedFragment,
   ParsedDocument,

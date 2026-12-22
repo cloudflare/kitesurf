@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { isDomNode, wrapXmlDocument } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
@@ -4082,15 +4082,7 @@ export function installGlobals(
           if (kind === "xml") {
             // Core decodes the bytes and returns nothing for a body that is not well-formed.
             const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
-            if (!parsed) return null;
-            const name = parsed.doctypeName;
-            const doctype =
-              name === undefined
-                ? null
-                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const { encoding, exactNames } = parsed;
-            const handle = parsed.intoHandle();
-            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+            return parsed ? wrapXmlDocument(parsed, url, essence) : null;
           }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;

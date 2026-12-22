@@ -18,6 +18,9 @@ const fake = vi.hoisted(() => {
     children: number[];
   }
   class FakeHandle {
+    static parseXml() {
+      return { encoding: "UTF-8", exactNames: true, intoHandle: () => new FakeHandle() };
+    }
     nodes: FakeNode[] = [];
     constructor(_html = "", _baseUrl = "") {
       this.nodes.push(
@@ -44,6 +47,9 @@ const fake = vi.hoisted(() => {
     }
     nodeInfo(id: number): FakeNode | null {
       return this.nodes[id] ?? null;
+    }
+    elementName(id: number): string[] {
+      return ["", "", this.nodes[id]?.localName ?? ""];
     }
     childIds(id: number): number[] {
       return this.nodes[id]?.children ?? [];
