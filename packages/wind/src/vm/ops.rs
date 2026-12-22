@@ -784,41 +784,40 @@ pub(crate) fn instance_of(
         return Err(type_error("right-hand side of instanceof is not callable"));
     };
     let header = vm.heap.header(ctor);
-    let callable = header.kind == ObjectKind::Closure
-        || header.kind == ObjectKind::NativeFn
-        || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0);
-    if !callable {
-        return Err(type_error("right-hand side of instanceof is not callable"));
-    }
-    if header.kind == ObjectKind::Host
-        && let Some(result) = host.host_instanceof(vm, left, header.host_handle())
-    {
-        return result;
-    }
-    let proto_atom = vm.atoms.intern("prototype");
-    let proto_value = vm.with_root(left, |vm| {
-        property::get_property(vm, host, right, proto_atom)
-    })?;
-    let Some(proto_id) = proto_value.as_object() else {
-        return Err(type_error("instanceof prototype is not an object"));
-    };
-    let mut current = match left.as_object() {
-        Some(id) => prototype_of(vm, host, id)?,
-        None => None,
-    };
-    // Bound cyclic host prototype chains.
-    let mut steps = 0u32;
-    while let Some(id) = current {
-        if id == proto_id {
-            return Ok(true);
+    if header.kind == ObjectKind::Host {
+        let callable = header.flags & FLAG_CALLABLE != 0;
+        if !callable {
+            return Err(type_error("right-hand side of instanceof is not callable"));
         }
-        if steps >= 256 {
-            break;
+        if let Some(result) = host.host_instanceof(vm, left, header.host_handle()) {
+            return result;
         }
-        steps += 1;
-        current = prototype_of(vm, host, id)?;
+        let proto_atom = vm.atoms.intern("prototype");
+        let proto_value = vm.with_root(left, |vm| {
+            property::get_property(vm, host, right, proto_atom)
+        })?;
+        let Some(proto_id) = proto_value.as_object() else {
+            return Err(type_error("instanceof prototype is not an object"));
+        };
+        let mut current = match left.as_object() {
+            Some(id) => prototype_of(vm, host, id)?,
+            None => None,
+        };
+        let mut steps = 0u32;
+        while let Some(id) = current {
+            if id == proto_id {
+                return Ok(true);
+            }
+            if steps >= 256 {
+                break;
+            }
+            steps += 1;
+            current = prototype_of(vm, host, id)?;
+        }
+        return Ok(false);
     }
-    Ok(false)
+    let value = crate::builtins::function::instance_of_operator(vm, host, left, right)?;
+    Ok(value.as_bool().unwrap_or(false))
 }
 
 fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<ObjectId>, JsError> {

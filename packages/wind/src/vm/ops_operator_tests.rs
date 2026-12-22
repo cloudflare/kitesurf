@@ -36,3 +36,45 @@ fn proxy_typeof_tracks_callable_header_flag() {
         ),
     ]);
 }
+
+#[test]
+fn instanceof_uses_has_instance_and_ordinary_has_instance() {
+    eval_cases(&[
+        (
+            "(function(){var F={},callCount=0,thisValue,args;F[Symbol.hasInstance]=function(){thisValue=this;args=arguments;callCount++};var r=0 instanceof F;return [callCount,thisValue===F,args.length,args[0],r].join('|')})()",
+            "1|true|1|0|false",
+        ),
+        (
+            "(function(){var F={};F[Symbol.hasInstance]=function(){return undefined};var a=0 instanceof F;F[Symbol.hasInstance]=function(){return null};var b=0 instanceof F;F[Symbol.hasInstance]=function(){return 'x'};var c=0 instanceof F;return [a,b,c].join('|')})()",
+            "false|false|true",
+        ),
+        (
+            "(function(){var F={};F[Symbol.hasInstance]=function(){return true};var t=0 instanceof F;F[Symbol.hasInstance]=function(){return 1};var o={};var u=o instanceof F;return [t,u,1 instanceof F].join('|')})()",
+            "true|true|true",
+        ),
+        (
+            "(function(){var F={[Symbol.hasInstance]:1};try{({}) instanceof F;return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+        (
+            "(function(){var F={[Symbol.hasInstance]:function(){return false}};try{return ({}) instanceof F}catch(e){return 'THROW '+e.name}})()",
+            "false",
+        ),
+        (
+            "(function(){var old=Function.prototype.prototype;Function.prototype.prototype=true;var r=0 instanceof Function.prototype;Function.prototype.prototype=old;return r})()",
+            "false",
+        ),
+        (
+            "(function(){var C=function(){};var B=C.bind(null);var o=new B();return [o instanceof C,o instanceof B].join('|')})()",
+            "true|true",
+        ),
+        (
+            "(function(){var f=Object.getOwnPropertyDescriptor({get f(){}},'f').get;var r;Object.defineProperty(f,'prototype',{get:function(){throw new RangeError('poison')}});try{f[Symbol.hasInstance]({});r='none'}catch(e){r=e.name}return r})()",
+            "RangeError",
+        ),
+        (
+            "(function(){try{({}) instanceof 1;return 'none'}catch(e){return e.name}})()",
+            "TypeError",
+        ),
+    ]);
+}

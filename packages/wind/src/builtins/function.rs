@@ -491,7 +491,7 @@ fn function_to_string(
     Ok(sval(vm, &text))
 }
 
-fn instance_of_operator(
+pub(crate) fn instance_of_operator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
