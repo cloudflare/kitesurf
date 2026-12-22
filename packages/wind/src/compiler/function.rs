@@ -124,23 +124,6 @@ impl<'a> Compiler<'a> {
         self.alloc_temp(span)
     }
 
-    pub(crate) fn temps_fit(&self, count: u16) -> bool {
-        let ctx = self.ctx();
-        u32::from(ctx.locals_next) + u32::from(ctx.temp_live) + u32::from(count)
-            <= u32::from(crate::compiler::emit::MAX_LOCAL_REG)
-    }
-
-    pub(crate) fn window_fits(&self, dst: u8, after: u16) -> bool {
-        let ctx = self.ctx();
-        let temp_start = u32::from(ctx.locals_next) + u32::from(ctx.temp_live);
-        let needed = if u32::from(dst) + 1 == temp_start {
-            temp_start + u32::from(after)
-        } else {
-            temp_start + 1 + u32::from(after)
-        };
-        needed <= u32::from(crate::compiler::emit::MAX_LOCAL_REG)
-    }
-
     fn fill_method_two_phase(
         &mut self,
         base: u8,

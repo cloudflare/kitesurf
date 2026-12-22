@@ -204,6 +204,8 @@ pub(crate) struct Compiler<'a> {
     scratch_jump: Vec<bool>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
+    /// Set when this source needs more registers than exist. See `spill.rs`.
+    pub(crate) spill: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -213,7 +215,7 @@ impl<'a> Compiler<'a> {
         heap: &'a mut Heap,
         atoms: &'a mut crate::atom::AtomTable,
         chunks: &'a mut ChunkArena,
-        _strict: bool,
+        spill: bool,
     ) -> Self {
         let atom_this = atoms.intern("this");
         let atom_arguments = atoms.intern("arguments");
@@ -239,6 +241,7 @@ impl<'a> Compiler<'a> {
             scratch_jump: Vec::new(),
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
+            spill,
         }
     }
 
@@ -375,7 +378,7 @@ impl<'a> Compiler<'a> {
         if n > 0 && base + n > MAX_LOCAL_REG {
             return Err(JsError::new(
                 ErrorKind::SyntaxError,
-                "register pressure exceeds 255 registers",
+                super::spill::OUT_OF_REGISTERS,
             ));
         }
         f.temp_live += n;
@@ -404,7 +407,7 @@ impl<'a> Compiler<'a> {
         if reg >= MAX_LOCAL_REG {
             return Err(JsError::new(
                 ErrorKind::InternalError,
-                "too many local variables in function",
+                super::spill::OUT_OF_LOCALS,
             ));
         }
         f.locals_next = reg + 1;

@@ -234,16 +234,13 @@ fn compile_lazy_inner(
         )
     })?;
     let first_id = chunks.len();
-    let mut compiler = Compiler::new(
-        &parsed.arena,
-        &parsed.arena.strings,
-        heap,
-        atoms,
-        chunks,
-        strict,
-    );
-    compiler.push_func(None, false, false, Atom::INVALID);
-    let chunk_id = compiler.compile_function_chunk(fn_id, 0, 0)?;
+    let (arena, strings) = (&parsed.arena, &parsed.arena.strings);
+    let chunk_id =
+        super::spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+            let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+            compiler.push_func(None, false, false, Atom::INVALID);
+            compiler.compile_function_chunk(fn_id, 0, 0)
+        })?;
     let delta = i64::from(span.source_start) - i64::from(offset);
     shift_chunk_spans(chunks, first_id, delta)?;
     let body = chunks

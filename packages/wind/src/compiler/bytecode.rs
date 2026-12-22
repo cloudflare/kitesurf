@@ -760,6 +760,12 @@ impl ChunkArena {
         id
     }
 
+    /// Drops the chunks added since there were `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.chunks.truncate(len);
+        self.fast_regs.retain(|id, _| id.0.get() as usize <= len);
+    }
+
     /// Marks every chunk compiled so far as engine code. Builtins written in JS
     /// must not show their helper functions in the page's stack traces.
     pub(crate) fn mark_builtins(&mut self) {

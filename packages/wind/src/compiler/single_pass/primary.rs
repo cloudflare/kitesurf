@@ -444,7 +444,9 @@ impl<'a> Compiler<'a> {
             return self.emit_string_units(dst, &[], span);
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        if used + count as usize + 32 > usize::from(crate::compiler::emit::MAX_LOCAL_REG) {
+        if !self.window_allowed(count as usize)
+            || used + count as usize + 32 > usize::from(crate::compiler::emit::MAX_LOCAL_REG)
+        {
             return self.emit_template(dst, parts, span);
         }
         let (arena, strings) = (self.arena, self.strings);

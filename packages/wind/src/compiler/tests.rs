@@ -26,6 +26,7 @@ mod new_class_expr;
 mod new_target;
 mod private_names;
 mod register_reuse;
+mod spill;
 mod super_home;
 mod tagged_template;
 mod typeof_parens;

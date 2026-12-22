@@ -245,6 +245,9 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let _guard = crate::nesting::guard()?;
+        if self.must_spill(expr) {
+            return self.compile_expr_spilled(expr, dst);
+        }
         let node = self.arena.expr(expr);
         let span = node.span;
         match &node.kind {

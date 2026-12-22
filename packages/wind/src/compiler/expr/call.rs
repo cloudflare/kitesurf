@@ -91,7 +91,9 @@ impl<'a> Compiler<'a> {
             return self.emit_spread_array_chunked(dst, items, span);
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        if used + items.len() + ARRAY_WINDOW_HEADROOM <= usize::from(MAX_LOCAL_REG) {
+        if self.window_allowed(items.len())
+            && used + items.len() + ARRAY_WINDOW_HEADROOM <= usize::from(MAX_LOCAL_REG)
+        {
             return self.emit_array_literal(dst, elems, span);
         }
         self.emit_array_chunked(dst, items, span)
@@ -102,7 +104,7 @@ impl<'a> Compiler<'a> {
         let start = u8::try_from(start).map_err(|_| {
             JsError::new(
                 ErrorKind::SyntaxError,
-                "register pressure exceeds 255 registers",
+                crate::compiler::spill::OUT_OF_REGISTERS,
             )
         })?;
         self.emit_ext(ExtOp::NewArray, u16::from(dst), u32::from(start), span);

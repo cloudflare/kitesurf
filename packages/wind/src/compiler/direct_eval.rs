@@ -138,11 +138,28 @@ impl Program {
         class_init: bool,
     ) -> Result<ChunkId, JsError> {
         let _nesting = crate::nesting::start();
+        crate::compiler::spill::compile_or_spill(
+            heap,
+            atoms,
+            chunks,
+            |heap, atoms, chunks, spill| {
+                let compiler =
+                    Compiler::new(&self.arena, &self.arena.strings, heap, atoms, chunks, spill);
+                self.compile_eval_body(compiler, scope, class_init)
+            },
+        )
+    }
+
+    fn compile_eval_body(
+        &self,
+        mut c: Compiler<'_>,
+        scope: &EvalScope,
+        class_init: bool,
+    ) -> Result<ChunkId, JsError> {
         let strict = self.strict;
         let sloppy = !strict;
         let arena = &self.arena;
         let stmts = self.statements();
-        let mut c = Compiler::new(arena, &arena.strings, heap, atoms, chunks, strict);
         let private_pairs: Vec<(String, Atom)> = scope
             .bindings
             .iter()

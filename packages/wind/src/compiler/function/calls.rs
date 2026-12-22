@@ -24,7 +24,7 @@ impl<'a> Compiler<'a> {
             if base + 1 + after > crate::compiler::emit::MAX_LOCAL_REG {
                 return Err(JsError::new(
                     ErrorKind::SyntaxError,
-                    "register pressure exceeds 255 registers",
+                    crate::compiler::spill::OUT_OF_REGISTERS,
                 ));
             }
             let f = self.ctx_mut();

@@ -120,6 +120,12 @@ impl PError {
         self
     }
 
+    /// Whether the compiler gave up only because it ran out of registers.
+    pub(crate) fn is_register_limit(&self) -> bool {
+        use crate::compiler::spill::{OUT_OF_LOCALS, OUT_OF_REGISTERS};
+        [OUT_OF_REGISTERS, OUT_OF_LOCALS].contains(&self.0.message.as_str())
+    }
+
     pub(crate) fn into_inner(self) -> JsError {
         *self.0
     }

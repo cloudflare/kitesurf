@@ -20,6 +20,7 @@ mod pattern;
 mod private_names;
 mod retarget;
 mod scope;
+pub(crate) mod spill;
 pub mod single_pass;
 mod stmt;
 mod swap;
@@ -268,15 +269,11 @@ fn compile_script_inner(
     strict: bool,
 ) -> CResult<ChunkId> {
     let _nesting = crate::nesting::start();
-    let mut compiler = Compiler::new(
-        &program.arena,
-        &program.arena.strings,
-        heap,
-        atoms,
-        chunks,
-        strict,
-    );
-    compiler.compile_root(program, None, strict)
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        Compiler::new(arena, strings, heap, atoms, chunks, spill)
+            .compile_root(program, None, strict)
+    })
 }
 
 /// Compiles a parsed ES module into a new entry chunk (always strict).
@@ -309,15 +306,14 @@ fn compile_module_part(
     chunks: &mut ChunkArena,
 ) -> CResult<ChunkId> {
     let _nesting = crate::nesting::start();
-    let mut compiler = Compiler::new(
-        &program.arena,
-        &program.arena.strings,
-        heap,
-        atoms,
-        chunks,
-        true,
-    );
-    let id = compiler.compile_root(program, Some(part), true)?;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let id = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        Compiler::new(arena, strings, heap, atoms, chunks, spill).compile_root(
+            program,
+            Some(part),
+            true,
+        )
+    })?;
     if part != ModulePart::Link
         && contains_module_top_level_await(program)
         && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
