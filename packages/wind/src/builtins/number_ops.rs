@@ -9,6 +9,9 @@ use num_bigint::{BigInt, BigUint};
 use super::bigint_ops::to_f64;
 use crate::error::{ErrorKind, JsError};
 
+mod digits;
+pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+
 const MAX_DIGITS: u32 = 100;
 
 fn range_error(message: &'static str) -> JsError {

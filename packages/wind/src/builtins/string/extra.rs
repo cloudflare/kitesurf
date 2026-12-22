@@ -8,30 +8,21 @@
 #[path = "../intl/collator.rs"]
 mod collator;
 
-use std::cell::RefCell;
-use std::ops::Range;
-use std::rc::Rc;
-
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
-use crate::builtins::regexp_cache::{
-    CompiledRegExp, RegExpCache, RegExpMatch, advance_string_index as advance,
-    escape_regexp_pattern_units as escape_pat,
-};
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
 use crate::builtins::uri;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CTOR, Heap, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::parser::RegExpFlags;
 use crate::shape::PropertyFlags;
-use crate::string::push_units;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
+use super::replace::{Replacement, replace};
 use super::string_ops;
 use super::SYMBOL_ITERATOR;
 use crate::builtins::{
@@ -42,13 +33,8 @@ use crate::builtins::{
 const TARGET: &str = "\u{0}ksStringTarget";
 const INDEX: &str = "\u{0}ksStringIndex";
 
-const UNICODE_MASK: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
-
-thread_local! {
-    static REGEX_CACHE: RefCell<RegExpCache> = RefCell::new(RegExpCache::new());
-}
 
 fn sv(id: StringId) -> Value {
     Value::from_string(id)
@@ -69,25 +55,6 @@ fn require_coercible(this: Value) -> R<Value> {
     Ok(this)
 }
 
-#[derive(Clone, Copy)]
-struct RegexArg {
-    source: StringId,
-    flags: RegExpFlags,
-}
-
-fn rarg(source: StringId, flags: RegExpFlags) -> RegexArg {
-    RegexArg { source, flags }
-}
-
-fn compile_re(units: &[u16], flags: RegExpFlags) -> R<Rc<CompiledRegExp>> {
-    REGEX_CACHE.with(|cache| cache.borrow_mut().compile(units, flags))
-}
-
-fn exec_at(vm: &mut Vm, arg: &RegexArg, input: StringId, start: u32) -> R<Option<RegExpMatch>> {
-    let compiled = compile_re(&vm.heap.strings.code_units(arg.source), arg.flags)?;
-    compiled.exec_heap_vm(vm, input, start)
-}
-
 fn fget(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, name: &str) -> R<Value> {
     let atom = vm.atoms.intern(name);
     crate::vm::get_property(vm, host, target, atom)
@@ -99,15 +66,6 @@ fn fset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t: Value, n: &str, v: Value) 
     Ok(())
 }
 
-fn slice_range(heap: &mut Heap, input: StringId, range: &Range<u32>) -> Value {
-    if range.start >= range.end {
-        return sv(StringId::EMPTY);
-    }
-    sv(heap
-        .strings
-        .slice(input, range.start, range.end - range.start))
-}
-
 fn blank(vm: &mut Vm) -> Value {
     let id = fresh_object(
         vm,
@@ -117,35 +75,6 @@ fn blank(vm: &mut Vm) -> Value {
         vm.intrinsics.object_proto,
     );
     Value::from_object(id)
-}
-
-fn named_groups_object(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    input: StringId,
-    matched: &RegExpMatch,
-) -> R<Value> {
-    if matched.named_groups.is_empty() {
-        return Ok(Value::UNDEFINED);
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(sv(input));
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class3,
-            ShapeId::EMPTY,
-            None,
-        );
-        let groups = Value::from_object(id);
-        vm.root_temp(groups);
-        for (name, capture) in matched.named_groups.iter() {
-            let range = matched.group_range(*capture as usize);
-            let value = range.map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, &r));
-            set_prop(vm, &mut *host, groups, name, value);
-        }
-        Ok(groups)
-    })
 }
 
 fn symbol_property(
@@ -506,213 +435,6 @@ fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     })
 }
 
-enum Replacement {
-    Function(Value),
-    Template(Vec<u16>),
-}
-
-fn push_range(out: &mut Vec<u16>, input: &[u16], range: &Range<u32>) -> R<()> {
-    let start = (range.start as usize).min(input.len());
-    let end = (range.end as usize).min(input.len());
-    if start < end {
-        push_units(out, &input[start..end])?;
-    }
-    Ok(())
-}
-
-fn expand_tmpl(
-    template: &[u16],
-    input: &[u16],
-    matched: &RegExpMatch,
-    out: &mut Vec<u16>,
-) -> R<()> {
-    let mut index = 0usize;
-    while index < template.len() {
-        let unit = template[index];
-        if unit != u16::from(b'$') || index + 1 == template.len() {
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        let next = template[index + 1];
-        let mut consumed = 1usize;
-        match next {
-            0x24 => {
-                out.push(0x24);
-                consumed = 2;
-            }
-            0x26 => {
-                push_range(out, input, &matched.range)?;
-                consumed = 2;
-            }
-            0x60 => {
-                let prefix = (matched.range.start as usize).min(input.len());
-                push_units(out, &input[..prefix])?;
-                consumed = 2;
-            }
-            0x27 => {
-                let suffix = (matched.range.end as usize).min(input.len());
-                push_units(out, &input[suffix..])?;
-                consumed = 2;
-            }
-            0x3C => {
-                if !matched.named_groups.is_empty()
-                    && let Some(rel) = template[index + 2..]
-                        .iter()
-                        .position(|&unit| unit == u16::from(b'>'))
-                {
-                    let name = String::from_utf16_lossy(&template[index + 2..index + 2 + rel]);
-                    if let Some(range) = matched.named_group_range(&name) {
-                        push_range(out, input, &range)?;
-                    }
-                    consumed = 2 + rel + 1;
-                } else {
-                    out.push(0x24);
-                }
-            }
-            0x30..=0x39 => {
-                let first = usize::from(next - 0x30);
-                let two = template
-                    .get(index + 2)
-                    .filter(|&&s| (0x30..=0x39).contains(&s))
-                    .map(|&s| first * 10 + usize::from(s - 0x30));
-                let (capture, digits) = match two {
-                    Some(v) if v > 0 && v <= matched.captures.len() => (v, 2),
-                    _ => (first, 1),
-                };
-                if capture > 0 && capture <= matched.captures.len() {
-                    if let Some(Some(range)) = matched.captures.get(capture - 1) {
-                        push_range(out, input, range)?;
-                    }
-                    consumed = 1 + digits;
-                } else {
-                    out.push(0x24);
-                }
-            }
-            _ => out.push(0x24),
-        }
-        index += consumed;
-    }
-    Ok(())
-}
-
-fn call_repl(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    replacer: Value,
-    input: StringId,
-    matched: &RegExpMatch,
-) -> R<StringId> {
-    with_roots(vm, |vm| {
-        vm.root_temp(sv(input));
-        vm.root_temp(replacer);
-        let mut args = Vec::with_capacity(matched.captures.len() + 5);
-        let whole = slice_range(&mut vm.heap, input, &matched.range);
-        vm.root_temp(whole);
-        args.push(whole);
-        for capture in &matched.captures {
-            let value = capture
-                .as_ref()
-                .map_or(Value::UNDEFINED, |r| slice_range(&mut vm.heap, input, r));
-            vm.root_temp(value);
-            args.push(value);
-        }
-        if !matched.named_groups.is_empty() {
-            let groups = named_groups_object(vm, &mut *host, input, matched)?;
-            vm.root_temp(groups);
-            args.push(groups);
-        }
-        args.push(vnum(matched.range.start));
-        let input_value = sv(input);
-        vm.root_temp(input_value);
-        args.push(input_value);
-        let result = vm.call_value(replacer, Value::UNDEFINED, &args, &mut *host)?;
-        to_str(vm, &mut *host, result)
-    })
-}
-
-fn apply(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    repl: &Replacement,
-    input: StringId,
-    units: &[u16],
-    m: &RegExpMatch,
-    out: &mut Vec<u16>,
-) -> R<()> {
-    match repl {
-        Replacement::Function(f) => {
-            let id = call_repl(vm, host, *f, input, m)?;
-            push_units(out, &vm.heap.strings.code_units(id))?;
-        }
-        Replacement::Template(template) => expand_tmpl(template, units, m, out)?,
-    }
-    Ok(())
-}
-
-fn intern_units(heap: &mut Heap, units: &[u16]) -> R<StringId> {
-    if units.len() > crate::string::MAX_STRING_UNITS as usize {
-        return Err(err(ErrorKind::RangeError, "Invalid string length"));
-    }
-    Ok(heap.strings.intern_utf16(units))
-}
-
-fn replace_re(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    input: StringId,
-    arg: &RegexArg,
-    repl: &Replacement,
-    global: bool,
-) -> R<StringId> {
-    let units = vm.heap.strings.code_units(input);
-    let mut out = Vec::new();
-    if !global {
-        let Some(m) = exec_at(vm, arg, input, 0)? else {
-            return Ok(input);
-        };
-        push_units(&mut out, &units[..m.range.start as usize])?;
-        apply(vm, host, repl, input, &units, &m, &mut out)?;
-        push_units(&mut out, &units[m.range.end as usize..])?;
-        return intern_units(&mut vm.heap, &out);
-    }
-    let len = units.len();
-    let mut last_end = 0usize;
-    let mut cursor = 0usize;
-    while cursor <= len {
-        let Some(m) = exec_at(vm, arg, input, cursor as u32)? else {
-            break;
-        };
-        let (start, end) = (m.range.start as usize, m.range.end as usize);
-        let written = out.len();
-        push_units(&mut out, &units[last_end..start])?;
-        apply(vm, host, repl, input, &units, &m, &mut out)?;
-        vm.charge_work((out.len() - written + end - start) as u64)?;
-        last_end = end;
-        cursor = if start == end {
-            advance(&units, m.range.end, arg.flags.0 & UNICODE_MASK != 0) as usize
-        } else {
-            end
-        };
-    }
-    push_units(&mut out, &units[last_end..])?;
-    intern_units(&mut vm.heap, &out)
-}
-
-fn run_replace_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    input: StringId,
-    search: StringId,
-    repl: &Replacement,
-    all: bool,
-) -> R<StringId> {
-    let units = vm.heap.strings.code_units(search);
-    let escaped = escape_pat(&units);
-    let source = vm.heap.strings.intern_utf16(&escaped);
-    replace_re(vm, host, input, &rarg(source, RegExpFlags(0)), repl, all)
-}
-
 fn do_replace(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -723,6 +445,14 @@ fn do_replace(
     let receiver = require_coercible(this)?;
     let search = arg(args, 0);
     let replace_value = arg(args, 1);
+    if let (Some(input), Some(pattern), Some(template)) = (
+        receiver.as_string(),
+        search.as_string(),
+        replace_value.as_string(),
+    ) {
+        let replacement = Replacement::template(&mut vm.heap.strings, template);
+        return replace(vm, host, input, pattern, &replacement, all).map(sv);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(search);
@@ -759,15 +489,13 @@ fn do_replace(
         vm.root_temp(input_value);
         let search_id = to_str(vm, &mut *host, search)?;
         vm.root_temp(sv(search_id));
-        let repl = if is_callable(vm, replace_value) {
+        let replacement = if is_callable(vm, replace_value) {
             Replacement::Function(replace_value)
         } else {
             let id = to_str(vm, &mut *host, replace_value)?;
-            vm.root_temp(sv(id));
-            Replacement::Template(vm.heap.strings.code_units(id))
+            Replacement::template(&mut vm.heap.strings, id)
         };
-        let result = run_replace_string(vm, &mut *host, input, search_id, &repl, all)?;
-        Ok(sv(result))
+        replace(vm, &mut *host, input, search_id, &replacement, all).map(sv)
     })
 }
 
@@ -816,8 +544,7 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
         let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
         vm.charge_work(parts.len() as u64)?;
-        let values = parts.into_iter().map(sv).collect();
-        make_array_owned(vm, values)
+        make_array_owned(vm, parts)
     })
 }
 
