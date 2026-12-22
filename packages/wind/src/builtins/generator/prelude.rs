@@ -491,10 +491,6 @@ var __ks_async_func_proto;
     }, 1);
   }
   var generatorProto = Object.create(proto);
-  function unpack(pair) { if (!pair[0]) { throw pair[1]; } return pair[1]; }
-  method(generatorProto, "next", function(value) { return unpack(__ksGeneratorNext(this, value)); }, 1);
-  method(generatorProto, "return", function(value) { return unpack(__ksGeneratorReturn(this, value)); }, 1);
-  method(generatorProto, "throw", function(value) { return unpack(__ksGeneratorThrow(this, value)); }, 1);
   originalDefineProperty(generatorProto, Symbol.toStringTag, {value: "Generator", writable: false, enumerable: false, configurable: true});
   function tryCall(fn, thisArg, args) { try { return [true, reflectApply(fn, thisArg, args)]; } catch (e) { return [false, e]; } }
   function tryGet(obj, key) { try { return [true, obj[key]]; } catch (e) { return [false, e]; } }
