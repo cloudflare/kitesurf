@@ -213,3 +213,35 @@ fn relayout_after_growing_a_parent_item_matches_a_fresh_page() {
         "incremental layout must match a fresh page of the final markup"
     );
 }
+
+/// Items share a baseline when they start from the same side of the column, whatever their
+/// writing mode. The others measure theirs from the opposite edge of the column.
+#[test]
+fn inline_baselines_group_by_the_side_an_item_starts_from() {
+    const CASES: [(&str, &str, &str, &str, &str, f32, f32); 12] = [
+        ("ltr", "horizontal-tb", "", "vertical-lr", "X", 14.0, 4.0),
+        ("ltr", "horizontal-tb", "X", "vertical-rl", "X", 0.0, 77.0),
+        ("ltr", "vertical-lr", "X", "vertical-lr", "X", 9.0, 4.0),
+        ("ltr", "vertical-lr", "X", "vertical-rl", "X", 0.0, 77.0),
+        ("ltr", "vertical-rl", "X", "vertical-rl", "X", 62.0, 77.0),
+        ("ltr", "vertical-rl", "", "vertical-rl", "X", 70.0, 60.0),
+        ("ltr", "vertical-rl", "", "vertical-rl", "", 70.0, 70.0),
+        ("rtl", "horizontal-tb", "", "vertical-rl", "X", 70.0, 60.0),
+        ("rtl", "horizontal-tb", "", "vertical-lr", "X", 70.0, 4.0),
+        ("rtl", "vertical-rl", "X", "horizontal-tb", "", 52.0, 77.0),
+        ("rtl", "vertical-lr", "", "vertical-lr", "X", 14.0, 4.0),
+        ("rtl", "vertical-lr", "X", "vertical-rl", "X", 0.0, 77.0),
+    ];
+    for (dir, a_mode, a_text, b_mode, b_text, a_x, b_x) in CASES {
+        let dom = resolve(&format!(
+            r#"<div id=g style="display:grid;direction:{dir};width:100px;grid-template-columns:100px;justify-items:baseline;font:10px/1 monospace">
+<div id=a style="writing-mode:{a_mode};width:30px;height:20px">{a_text}</div><div id=b style="writing-mode:{b_mode};grid-row:2;width:20px;height:20px;font-size:20px;margin:0 3px 0 4px">{b_text}</div></div>"#
+        ));
+        let got = (rect(&dom, "#a").0, rect(&dom, "#b").0);
+        assert!(
+            (got.0 - a_x).abs() < 0.05 && (got.1 - b_x).abs() < 0.05,
+            "{dir} {a_mode} {a_text:?} + {b_mode} {b_text:?}: expected {:?}, got {got:?}",
+            (a_x, b_x)
+        );
+    }
+}

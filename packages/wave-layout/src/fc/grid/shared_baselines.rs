@@ -20,32 +20,40 @@ pub(crate) struct SharedBaseline {
     pub(crate) end: f32,
 }
 
-/// The inline-axis baseline of a box that has none in that axis, from its border box.
-pub(super) fn synthesized_inline_baseline(mode: WritingMode, border: f32, last: bool) -> f32 {
-    if mode.is_vertical() {
-        border * 0.5
-    } else if last {
-        border
-    } else {
-        0.0
-    }
-}
-
-/// The inline baseline of an item in the grid's inline axis, or None when the item has none.
-pub(super) fn inline_baseline_of(
-    first: Option<f32>,
-    last: Option<f32>,
+/// Which edge of its columns an item measures its inline baseline from (true for the end), and
+/// that baseline's offset from the item's inline start. Items share a baseline when they start
+/// from the same side of the column; a last baseline counts from the opposite side.
+/// `own` is the baseline of an orthogonal item, measured from its block start.
+pub(super) fn inline_baseline_group(
+    own: Option<f32>,
     item_mode: WritingMode,
     mode: WritingMode,
     dir: Direction,
     border: f32,
-) -> Option<(f32, f32)> {
-    let (first, last) = (first?, last?);
-    if block_start_side(item_mode) == inline_start_side(mode, dir) {
-        Some((first, last))
+    last: bool,
+) -> (bool, f32) {
+    let start = inline_start_side(mode, dir);
+    let item_start = block_start_side(item_mode);
+    let side = if mode.is_vertical() {
+        PhysSide::Top
+    } else if item_mode.is_vertical() {
+        item_start
     } else {
-        Some((border - first, border - last))
-    }
+        start
+    };
+    // From the left or top edge. A box without a baseline uses its left edge, or its middle in
+    // a vertical grid.
+    let baseline = match own {
+        Some(value) if item_start == PhysSide::Right => border - value,
+        Some(value) => value,
+        None if mode.is_vertical() => border * 0.5,
+        None => 0.0,
+    };
+    let from_start = match start {
+        PhysSide::Left | PhysSide::Top => baseline,
+        PhysSide::Right | PhysSide::Bottom => border - baseline,
+    };
+    ((side != start) != last, from_start)
 }
 
 /// True when any item aligns on a baseline in the grid's inline axis.
@@ -87,7 +95,7 @@ pub(super) fn grow_columns_for_baselines(
 ) {
     let boxes = ctx.boxes;
     let (mode, dir) = (style.writing_mode, style.direction);
-    let mut entries: Vec<(usize, WritingMode, bool, f32, f32, bool, usize)> = Vec::new();
+    let mut entries: Vec<(usize, bool, f32, f32, bool, usize)> = Vec::new();
     for (is_extra, list) in [(false, &*items), (true, &*extra)] {
         for (idx, item) in list.iter().enumerate() {
             let Some(node) = boxes.get(item.id) else {
@@ -118,63 +126,53 @@ pub(super) fn grow_columns_for_baselines(
             let im0 = m.inline_start.unwrap_or(0.0);
             let im1 = m.inline_end.unwrap_or(0.0);
             let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
-            let (outer, base) = if orthogonal {
+            let (border_i, own) = if orthogonal {
                 let probed = probe_item_space(ctx, item, s, space, style, ai, None);
-                let border_i = probed.block_size(s.writing_mode);
-                let (inline_baseline, inline_last_baseline) = match inline_baseline_of(
-                    probed.block_baseline(s.writing_mode, false),
-                    probed.block_baseline(s.writing_mode, true),
-                    s.writing_mode,
-                    mode,
-                    dir,
-                    border_i,
-                ) {
-                    Some(pair) => pair,
-                    None => (
-                        synthesized_inline_baseline(mode, border_i, false),
-                        synthesized_inline_baseline(mode, border_i, true),
-                    ),
-                };
-                let outer = border_i + im0 + im1;
-                let base = if last {
-                    im1 + (border_i - inline_last_baseline)
-                } else {
-                    im0 + inline_baseline
-                };
-                (outer, base)
+                (
+                    probed.block_size(s.writing_mode),
+                    probed.block_baseline(s.writing_mode, last),
+                )
             } else {
                 let outer = item.contribution.max_i.max(item.contribution.min_i);
-                (outer, if last { im1 } else { im0 })
+                (outer - im0 - im1, None)
+            };
+            let (end, inline_baseline) =
+                inline_baseline_group(own, s.writing_mode, mode, dir, border_i, last);
+            let outer = border_i + im0 + im1;
+            let base = if end {
+                im1 + (border_i - inline_baseline)
+            } else {
+                im0 + inline_baseline
             };
             let rest = (outer - base).max(0.0);
-            let col = if last {
+            let col = if end {
                 item.x + item.col.span.max(1) - 1
             } else {
                 item.x
             };
-            entries.push((col, s.writing_mode, last, base, rest, is_extra, idx));
+            entries.push((col, end, base, rest, is_extra, idx));
         }
     }
     if entries.is_empty() {
         return;
     }
-    let mut groups: Vec<(usize, WritingMode, bool, f32, f32)> = Vec::new();
-    for &(col, item_mode, last, base, rest, _, _) in &entries {
+    let mut groups: Vec<(usize, bool, f32, f32)> = Vec::new();
+    for &(col, end, base, rest, _, _) in &entries {
         if let Some(group) = groups
             .iter_mut()
-            .find(|(c, m, l, _, _)| *c == col && *m == item_mode && *l == last)
+            .find(|(c, e, _, _)| *c == col && *e == end)
         {
-            group.3 = group.3.max(base);
-            group.4 = group.4.max(rest);
+            group.2 = group.2.max(base);
+            group.3 = group.3.max(rest);
         } else {
-            groups.push((col, item_mode, last, base, rest));
+            groups.push((col, end, base, rest));
         }
     }
-    for &(col, item_mode, last, base, rest, is_extra, idx) in &entries {
+    for &(col, end, base, rest, is_extra, idx) in &entries {
         let required = groups
             .iter()
-            .find(|(c, m, l, _, _)| *c == col && *m == item_mode && *l == last)
-            .map_or(base + rest, |(_, _, _, b, d)| *b + *d);
+            .find(|(c, e, _, _)| *c == col && *e == end)
+            .map_or(base + rest, |(_, _, b, d)| *b + *d);
         let list = if is_extra { &mut *extra } else { &mut *items };
         if let Some(item) = list.get_mut(idx) {
             item.contribution.min_i = item.contribution.min_i.max(required);
@@ -227,16 +225,45 @@ pub(super) fn collect_shared(
         if records.is_empty() {
             continue;
         }
-        if child.mode != mode || child.direction != dir {
-            continue;
-        }
         for mut record in records {
-            let (sizes, positions, gap, fallback, offset) = if record.rows {
-                (rows, rpos, gap_r, oy, child.row)
+            let child_axis = if record.rows {
+                Axis::Rows
             } else {
-                (cols, cpos, gap_c, ox, child.col)
+                Axis::Columns
             };
-            record.line += offset;
+            let (axis, reversed) = map_axis(mode, dir, child.mode, child.direction, child_axis);
+            let (start, span) = if axis == Axis::Rows {
+                (child.row, child.last_row - child.row + 1)
+            } else {
+                (child.col, child.last_col - child.col + 1)
+            };
+            let mut local = record.line;
+            if local >= span {
+                continue;
+            }
+            if reversed {
+                local = span - 1 - local;
+            }
+            record.line = start + local;
+            record.rows = axis == Axis::Rows;
+            if reversed {
+                let size = if record.rows {
+                    child.block
+                } else {
+                    child.inline
+                };
+                let old_start = record.start;
+                let old_end = record.end;
+                record.start = size - old_end;
+                record.end = size - old_start;
+                // The same physical edge is the other end of the track in this grid.
+                record.last = !record.last;
+            }
+            let (sizes, positions, gap, fallback) = if record.rows {
+                (rows, rpos, gap_r, oy)
+            } else {
+                (cols, cpos, gap_c, ox)
+            };
             let (track_start, track_size) =
                 area_span(sizes, positions, record.line, 1, gap, fallback);
             let track_end = track_start + track_size;
@@ -391,18 +418,13 @@ pub(super) fn record_shared(
                 end,
             });
         }
-        if subgrid_cols
-            && matches!(
-                child.align_i,
-                AlignValue::Baseline | AlignValue::LastBaseline
-            )
-        {
-            let last = child.align_i == AlignValue::LastBaseline;
+        if subgrid_cols && child.inline_baseline_aligned() {
+            let last = child.inline_end_group;
             let line = if last { child.last_col } else { child.col };
             let (table, own) = if last {
                 (
                     last_inline_baselines,
-                    child.inline - child.inline_last_baseline + child.im[1],
+                    child.inline - child.inline_baseline + child.im[1],
                 )
             } else {
                 (inline_baselines, child.im[0] + child.inline_baseline)
@@ -411,7 +433,7 @@ pub(super) fn record_shared(
             let (start, size) = area_span(cols, cpos, line, 1, gap_c, ox);
             let end = start + size;
             let placed = if last {
-                end - (child.x + child.inline_last_baseline)
+                end - (child.x + child.inline_baseline)
             } else {
                 child.x + child.inline_baseline - start
             };

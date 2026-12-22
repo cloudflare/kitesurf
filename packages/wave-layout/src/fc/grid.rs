@@ -19,7 +19,7 @@ use crate::geometry::{
 };
 use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, GridLine, GridLineNameList, GridRareStyle, GridTrackList,
-    LengthPctAuto, NamedGridLine, PositionKind, TrackSize,
+    LengthPct, LengthPctAuto, NamedGridLine, PositionKind, TrackSize,
 };
 use crate::{BoxId, FragmentId};
 
@@ -33,7 +33,7 @@ mod subgrid_items;
 pub(crate) mod shared_baselines;
 use shared_baselines::{
     apply_shared, collect_shared, grow_columns_for_baselines, has_inline_baseline,
-    inline_baseline_of, raise_tables, record_shared, synthesized_inline_baseline, table_base,
+    inline_baseline_group, raise_tables, record_shared, table_base,
 };
 use subgrid_items::{collect_subgrid_items, map_axis, RootGrid, RootTracks};
 
@@ -161,10 +161,20 @@ struct Laid {
     baseline: f32,
     last_baseline: f32,
     inline_baseline: f32,
-    inline_last_baseline: f32,
+    /// The item shares its inline baseline with the items aligned to the end of its last column.
+    inline_end_group: bool,
     rel_x: f32,
     rel_y: f32,
     auto_bm: bool,
+}
+
+impl Laid {
+    fn inline_baseline_aligned(&self) -> bool {
+        matches!(
+            self.align_i,
+            AlignValue::Baseline | AlignValue::LastBaseline
+        )
+    }
 }
 struct SlotSearch {
     fixed_row: Option<usize>,
@@ -1381,20 +1391,17 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 child.y += base - child.baseline - child.bm[0];
             }
         }
-        if matches!(
-            child.align_i,
-            AlignValue::Baseline | AlignValue::LastBaseline
-        ) {
-            let last = child.align_i == AlignValue::LastBaseline;
-            let table = if last {
+        if child.inline_baseline_aligned() {
+            let end = child.inline_end_group;
+            let table = if end {
                 &last_inline_baselines
             } else {
                 &inline_baselines
             };
-            let col = if last { child.last_col } else { child.col };
+            let col = if end { child.last_col } else { child.col };
             let base = table_base(table, col, child.mode, false);
-            if last {
-                child.x = child.area_inline_end - base - child.inline_last_baseline;
+            if end {
+                child.x = child.area_inline_end - base - child.inline_baseline;
             } else {
                 child.x += base - child.inline_baseline - child.im[0];
             }
@@ -3719,6 +3726,18 @@ fn probe_item_block(
     )
 }
 
+fn has_percentage_edges(s: &BoxStyle) -> bool {
+    s.margin.iter().any(|v| v.has_percentage())
+        || s.padding.iter().any(|v| match v {
+            LengthPct::Percent(_)
+            | LengthPct::Calc { .. }
+            | LengthPct::MinConstPct { .. }
+            | LengthPct::MaxConstPct { .. }
+            | LengthPct::CalcExpr(_) => true,
+            LengthPct::Px(_) => false,
+        })
+}
+
 fn measure_auto_row_heights(
     ctx: &mut LayoutCtx<'_>,
     items: &mut [Item],
@@ -3756,7 +3775,9 @@ fn measure_auto_row_heights(
         let explicit_block = resolve_non_pct(axis_value(s, mode, Axis::Rows))
             .filter(|v| v.is_finite())
             .is_some();
-        if explicit_block && !aligned {
+        // A percentage edge resolves against the column width, so the row still needs it.
+        let pct_edges = has_percentage_edges(s);
+        if explicit_block && !aligned && !pct_edges {
             continue;
         }
         let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
@@ -4289,23 +4310,15 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             .unwrap_or(fallback)
     };
     let border_i = wi + ii;
-    let synthesized = |last: bool| synthesized_inline_baseline(mode, border_i, last);
-    let (inline_baseline, inline_last_baseline) = if orthogonal {
-        let probed = ctx.measure_fragment(frag);
-        match inline_baseline_of(
-            probed.block_baseline(s.writing_mode, false),
-            probed.block_baseline(s.writing_mode, true),
-            s.writing_mode,
-            mode,
-            dir,
-            border_i,
-        ) {
-            Some(pair) => pair,
-            None => (synthesized(false), synthesized(true)),
-        }
+    let inline_last = align_i == AlignValue::LastBaseline;
+    let own = if orthogonal {
+        ctx.measure_fragment(frag)
+            .block_baseline(s.writing_mode, inline_last)
     } else {
-        (synthesized(false), synthesized(true))
+        None
     };
+    let (inline_end_group, inline_baseline) =
+        inline_baseline_group(own, s.writing_mode, mode, dir, border_i, inline_last);
     let (laid_inline, laid_block, laid_x) = match grid_size {
         Some(size) => {
             let content = (size.inline - ii).max(0.0);
@@ -4354,7 +4367,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         baseline,
         last_baseline,
         inline_baseline,
-        inline_last_baseline,
+        inline_end_group,
         rel_x,
         rel_y,
         auto_bm: bc > 0,
@@ -4738,18 +4751,18 @@ fn row_baselines(items: &[Laid], rows: usize, last: bool) -> Vec<Vec<(WritingMod
     out
 }
 
-fn col_inline_baselines(items: &[Laid], cols: usize, last: bool) -> Vec<Vec<(WritingMode, f32)>> {
-    let target = if last {
-        AlignValue::LastBaseline
-    } else {
-        AlignValue::Baseline
-    };
+/// For each column, the largest distance its aligned items keep between their baseline and the
+/// column's start, or its end for the items that share a group there.
+fn col_inline_baselines(items: &[Laid], cols: usize, end: bool) -> Vec<Vec<(WritingMode, f32)>> {
     let mut out: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols];
-    for i in items.iter().filter(|i| i.align_i == target) {
-        let col = if last { i.last_col } else { i.col };
+    for i in items
+        .iter()
+        .filter(|i| i.inline_baseline_aligned() && i.inline_end_group == end)
+    {
+        let col = if end { i.last_col } else { i.col };
         if let Some(groups) = out.get_mut(col) {
-            let value = if last {
-                i.inline - i.inline_last_baseline + i.im[1]
+            let value = if end {
+                i.inline - i.inline_baseline + i.im[1]
             } else {
                 i.im[0] + i.inline_baseline
             };
@@ -7068,5 +7081,246 @@ mod tests {
             FragmentPayload::Grid(_)
         ));
         assert_eq!(info(&f, r).col_sizes, vec![35.0]);
+    }
+
+    #[test]
+    fn percentage_margins_resolve_against_grid_area_width() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            },
+        );
+        let pct = child(
+            &mut t,
+            root,
+            BoxStyle {
+                margin: [LengthPctAuto::Percent(0.5); 4],
+                width: LengthPctAuto::Px(25.0),
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        let rect = find(&f, r, pct).border_rect;
+        close(rect.x, 50.0);
+        close(rect.y, 50.0);
+        close(find(&f, r, root).border_rect.height, 125.0);
+
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            },
+        );
+        let px = child(
+            &mut t,
+            root,
+            BoxStyle {
+                margin: [LengthPctAuto::Px(50.0); 4],
+                width: LengthPctAuto::Px(25.0),
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        let rect = find(&f, r, px).border_rect;
+        close(rect.x, 50.0);
+        close(rect.y, 50.0);
+        close(find(&f, r, root).border_rect.height, 125.0);
+
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![
+                    TrackSize::Px(40.0),
+                    TrackSize::Px(60.0),
+                ]),
+                ..BoxStyle::default()
+            },
+        );
+        let first = child(
+            &mut t,
+            root,
+            BoxStyle {
+                margin: [LengthPctAuto::Percent(0.1); 4],
+                grid_column: (GridLine::Line(1), GridLine::Line(2)),
+                ..BoxStyle::default()
+            },
+        );
+        let second = child(
+            &mut t,
+            root,
+            BoxStyle {
+                margin: [LengthPctAuto::Percent(0.1); 4],
+                grid_column: (GridLine::Line(2), GridLine::Line(3)),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, first).border_rect.x, 4.0);
+        close(find(&f, r, second).border_rect.x, 46.0);
+    }
+
+    #[test]
+    fn orthogonal_inline_baselines_share_a_group_edge() {
+        fn item_style(mode: WritingMode, width: f32, border_left: f32) -> BoxStyle {
+            BoxStyle {
+                writing_mode: mode,
+                width: LengthPctAuto::Px(width),
+                height: LengthPctAuto::Px(30.0),
+                border: [0.0, 0.0, 0.0, border_left],
+                grid_row: (GridLine::Line(1), GridLine::Line(2)),
+                grid_column: (GridLine::Line(1), GridLine::Line(2)),
+                ..BoxStyle::default()
+            }
+        }
+        let cases: Vec<(Direction, Vec<BoxStyle>, Vec<f32>)> = vec![
+            (
+                Direction::Ltr,
+                vec![
+                    item_style(WritingMode::VerticalRl, 20.0, 0.0),
+                    item_style(WritingMode::VerticalRl, 14.0, 0.0),
+                ],
+                vec![80.0, 80.0],
+            ),
+            (
+                Direction::Rtl,
+                vec![
+                    item_style(WritingMode::VerticalRl, 20.0, 0.0),
+                    item_style(WritingMode::VerticalRl, 14.0, 0.0),
+                ],
+                vec![80.0, 80.0],
+            ),
+            (
+                Direction::Ltr,
+                vec![item_style(WritingMode::VerticalRl, 20.0, 0.0)],
+                vec![80.0],
+            ),
+            (
+                Direction::Ltr,
+                vec![
+                    item_style(WritingMode::VerticalLr, 20.0, 0.0),
+                    item_style(WritingMode::VerticalLr, 14.0, 0.0),
+                ],
+                vec![0.0, 0.0],
+            ),
+            (
+                Direction::Rtl,
+                vec![
+                    item_style(WritingMode::VerticalRl, 20.0, 0.0),
+                    item_style(WritingMode::VerticalLr, 14.0, 0.0),
+                ],
+                vec![80.0, 0.0],
+            ),
+            (
+                Direction::Ltr,
+                vec![
+                    item_style(WritingMode::VerticalRl, 20.0, 0.0),
+                    item_style(WritingMode::VerticalRl, 14.0, 4.0),
+                ],
+                vec![80.0, 80.0],
+            ),
+            (
+                Direction::Ltr,
+                vec![
+                    item_style(WritingMode::HorizontalTb, 20.0, 0.0),
+                    item_style(WritingMode::HorizontalTb, 14.0, 0.0),
+                ],
+                vec![0.0, 0.0],
+            ),
+        ];
+        for (case, (direction, styles, expected)) in cases.into_iter().enumerate() {
+            let mut t = BoxTree::new();
+            let root = grid(
+                &mut t,
+                BoxStyle {
+                    direction,
+                    width: LengthPctAuto::Px(100.0),
+                    height: LengthPctAuto::Px(50.0),
+                    justify_items: AlignValue::Baseline,
+                    grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
+                    grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(50.0)]),
+                    ..BoxStyle::default()
+                },
+            );
+            let ids: Vec<BoxId> = styles
+                .into_iter()
+                .map(|style| child(&mut t, root, style))
+                .collect();
+            let (f, r) = layout(&t, root, &space(800.0, 600.0));
+            for (index, (id, x)) in ids.iter().zip(expected).enumerate() {
+                let got = find(&f, r, *id).border_rect.x;
+                assert!(
+                    (got - x).abs() < 1e-3,
+                    "case {case} item {index}: expected {x}, got {got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_lr_subgrid_item_joins_parent_row_baseline_group() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2]),
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto; 2]),
+                align_items: AlignValue::Baseline,
+                justify_items: AlignValue::Start,
+                ..BoxStyle::default()
+            },
+        );
+        let _first = child(
+            &mut t,
+            root,
+            BoxStyle {
+                height: LengthPctAuto::Px(28.0),
+                grid_row: (GridLine::Line(2), GridLine::Line(3)),
+                grid_column: (GridLine::Line(1), GridLine::Line(2)),
+                ..BoxStyle::default()
+            },
+        );
+        let subgrid = add_box(
+            &mut t,
+            Some(root),
+            BoxKind::Grid,
+            BoxStyle {
+                writing_mode: WritingMode::VerticalLr,
+                padding: [
+                    LengthPct::Px(0.0),
+                    LengthPct::Px(0.0),
+                    LengthPct::Px(20.0),
+                    LengthPct::Px(0.0),
+                ],
+                align_items: AlignValue::Start,
+                justify_items: AlignValue::Baseline,
+                grid_template_columns: GridTrackList::Subgrid,
+                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
+                grid_row: (GridLine::Line(1), GridLine::Line(3)),
+                grid_column: (GridLine::Line(2), GridLine::Line(3)),
+                ..BoxStyle::default()
+            },
+        );
+        let second = child(
+            &mut t,
+            subgrid,
+            BoxStyle {
+                writing_mode: WritingMode::HorizontalTb,
+                height: LengthPctAuto::Px(32.0),
+                grid_column: (GridLine::Line(2), GridLine::Line(3)),
+                ..BoxStyle::default()
+            },
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, second).border_rect.y, 12.0);
     }
 }
