@@ -129,6 +129,17 @@ impl DictObject {
         self.entries.get_mut(position)
     }
 
+    /// Returns the entry that `position` has found.
+    #[inline]
+    pub(crate) fn entry_mut(&mut self, position: usize) -> Option<&mut DictEntry> {
+        self.entries.get_mut(position)
+    }
+
+    /// All entries by position. Removed ones hold no value.
+    pub(crate) fn slots(&self) -> &[DictEntry] {
+        &self.entries
+    }
+
     /// Writes a value without looking `atom` up, or returns false when `position` does not hold
     /// a plain writable property of that name.
     #[inline(always)]
@@ -305,6 +316,10 @@ impl DictObject {
 }
 
 impl crate::heap::arena::BufferBytes for DictObject {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<DictEntry>()

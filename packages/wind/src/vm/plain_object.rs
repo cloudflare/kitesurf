@@ -121,8 +121,10 @@ pub(super) fn overwrite(
     value: Value,
 ) -> Option<bool> {
     let written = if header.shape == ShapeId::DICT {
-        let mut dict = vm.heap.dicts.get_raw_mut_storing(header.aux, value)?;
-        let entry = dict.get_mut(atom)?;
+        let dicts = &mut vm.heap.dicts;
+        let place = dicts.get_raw(header.aux)?.position(atom)?;
+        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
+        let entry = dict.entry_mut(place)?;
         let writable = accepts_writes(entry.flags);
         if writable {
             entry.value = value;
