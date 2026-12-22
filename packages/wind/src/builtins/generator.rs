@@ -201,6 +201,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let try_get = prelude_entry(vm, &mut host, result, 8, "try get helper");
     let meta_fn = prelude_entry(vm, &mut host, result, 9, "meta helper");
     let async_return_sentinel = prelude_entry(vm, &mut host, result, 10, "async return sentinel");
+    let async_from_sync_create = prelude_entry(vm, &mut host, result, 11, "async from sync create");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
     let async_ctor_atom = vm.atoms.intern("AsyncGeneratorFunction");
@@ -212,6 +213,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         ("__ks_async_gen_func_proto", async_gen_func_proto),
         ("__ks_async_func_proto", async_func_proto),
         ("__ks_async_from_sync_proto", async_from_sync_proto),
+        ("\0ks_async_from_sync_create", async_from_sync_create),
         ("__ks_async_gen_wrap", wrap_async_gen),
         ("__ks_try_call", try_call),
         ("__ks_try_get", try_get),
@@ -219,7 +221,11 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
-        vm.declare_global(atom, value, true);
+        if name.starts_with('\0') {
+            vm.declare_hidden(atom, value);
+        } else {
+            vm.declare_global(atom, value, true);
+        }
     }
     let async_fn_run = vm
         .eval_source(

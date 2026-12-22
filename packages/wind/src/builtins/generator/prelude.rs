@@ -548,8 +548,8 @@ var __ks_async_func_proto;
   var asyncReturnSentinel = {};
   var arrayIsArray = Array.isArray;
   function asyncResolve(value) {
-    try { return Promise.resolve(value); }
-    catch (e) { return Promise.reject(e); }
+    try { return __ks_promise_resolve(value); }
+    catch (e) { var cap = __ks_promise_capability(); cap.reject(e); return cap.promise; }
   }
   function awaitReaction(value, onFulfilled, onRejected) {
     __ks_promise_await_reaction(value, onFulfilled, onRejected);
@@ -603,12 +603,14 @@ var __ks_async_func_proto;
       st.sentinelActive = false;
       st.returnValue = undefined;
       st.state = "completed";
-      asyncResolve(result.value).then(function(v) {
-        asyncComplete(st, req, {value: v, done: true});
-      }, function(e) { asyncFail(st, req, e); });
+      asyncComplete(st, req, {value: result.value, done: true});
       return;
     }
     st.state = "suspendedYield";
+    if (result.__ksDelegateYield === true) {
+      asyncComplete(st, req, {value: result.value, done: false});
+      return;
+    }
     asyncResolve(result.value).then(function(v) {
       asyncComplete(st, req, {value: v, done: false});
     }, function(err) {
@@ -616,10 +618,10 @@ var __ks_async_func_proto;
     });
   }
   function asyncInjectReturn(st, req, value) {
-    st.sentinelActive = true;
-    st.returnValue = value;
-    asyncReturnSentinel.__ksValue = value;
-    asyncResumeThrow(st, req, asyncReturnSentinel);
+    var result;
+    try { result = st.sync.return(value); }
+    catch (e) { asyncReject(st, req, e); return; }
+    asyncResumeStep(st, req, result);
   }
   function asyncRunRequest(st, req) {
     if (req.kind === "next") {
@@ -636,27 +638,25 @@ var __ks_async_func_proto;
     if (req.kind === "return") {
       if (st.state === "completed" || st.state === "suspendedStart") {
         st.state = "awaitingReturn";
-        var promise;
-        try { promise = Promise.resolve(req.value); }
-        catch (e) { st.state = "completed"; asyncFail(st, req, e); return; }
-        promise.then(function(v) {
-          st.state = "completed";
-          asyncComplete(st, req, {value: v, done: true});
-        }, function(err) {
-          st.state = "completed";
-          asyncFail(st, req, err);
-        });
+        try {
+          awaitReaction(req.value, function(v) {
+            st.state = "completed";
+            asyncComplete(st, req, {value: v, done: true});
+          }, function(err) {
+            st.state = "completed";
+            asyncFail(st, req, err);
+          });
+        } catch (e) { st.state = "completed"; asyncFail(st, req, e); }
         return;
       }
       if (st.state === "suspendedYield") {
-        var rp;
-        try { rp = Promise.resolve(req.value); }
-        catch (e) { asyncResumeThrow(st, req, e); return; }
-        rp.then(function(v) {
-          asyncInjectReturn(st, req, v);
-        }, function(err) {
-          asyncResumeThrow(st, req, err);
-        });
+        try {
+          awaitReaction(req.value, function(v) {
+            asyncInjectReturn(st, req, v);
+          }, function(err) {
+            asyncResumeThrow(st, req, err);
+          });
+        } catch (e) { asyncResumeThrow(st, req, e); }
         return;
       }
       asyncFail(st, req, new TypeError("AsyncGenerator is in an invalid state"));
@@ -725,29 +725,68 @@ var __ks_async_func_proto;
   var asyncFromSyncProto = Object.create(asyncIterProto);
   var afsKeys = [];
   var afsValues = [];
+  function afsClose(iterator) {
+    try {
+      var ret = iterator["return"];
+      if (ret !== undefined && ret !== null && typeof ret === "function") {
+        reflectApply(ret, iterator, []);
+      }
+    } catch (e) {}
+  }
+  function afsContinuation(rec, result, cap, closeOnRejection) {
+    var done;
+    try { done = !!result["done"]; }
+    catch (e) { cap.reject(e); return; }
+    var value;
+    try { value = result["value"]; }
+    catch (e) {
+      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
+      cap.reject(e);
+      return;
+    }
+    var valueWrapper;
+    try { valueWrapper = __ks_promise_resolve(value); }
+    catch (e) {
+      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
+      cap.reject(e);
+      return;
+    }
+    var onFulfilled = function(v) { return {value: v, done: done}; };
+    var onRejected = function(e) {
+      if (done === false && closeOnRejection) { afsClose(rec.iterator); }
+      throw e;
+    };
+    __ks_promise_then(valueWrapper, onFulfilled, onRejected, cap);
+  }
   function afsStep(target, op, arg, hasArg) {
     var rec = tableGet(afsKeys, afsValues, target);
-    if (rec === undefined) { return Promise.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver")); }
-    return new Promise(function(resolve, reject) {
-      try {
-        var method = rec.iterator[op];
-        if (method === undefined || method === null) {
-          if (op === "next") { reject(new TypeError("iterator next is not callable")); return; }
-          if (op === "throw") { reject(new TypeError("iterator throw is not callable")); return; }
-          resolve({value: arg, done: true}); return;
-        }
-        if (typeof method !== "function") { reject(new TypeError("iterator method is not callable")); return; }
-        var result = reflectApply(method, rec.iterator, hasArg ? [arg] : []);
-        Promise.resolve(result).then(function(r) {
-          try {
-            if (!isObject(r)) { reject(new TypeError("iterator result is not an object")); return; }
-            var done = !!r["done"];
-            var value = r["value"];
-            Promise.resolve(value).then(function(v) { resolve({value: v, done: done}); }, reject);
-          } catch (e) { reject(e); }
-        }, reject);
-      } catch (e) { reject(e); }
-    });
+    if (rec === undefined) {
+      var bad = __ks_promise_capability();
+      bad.reject(new TypeError("AsyncFromSyncIterator method called on incompatible receiver"));
+      return bad.promise;
+    }
+    var cap = __ks_promise_capability();
+    var method;
+    try { method = rec.iterator[op]; }
+    catch (e) { cap.reject(e); return cap.promise; }
+    if (method === undefined || method === null) {
+      if (op === "next") { cap.reject(new TypeError("iterator next is not callable")); return cap.promise; }
+      if (op === "throw") { cap.reject(new TypeError("iterator throw is not callable")); return cap.promise; }
+      cap.resolve({value: arg, done: true});
+      return cap.promise;
+    }
+    if (typeof method !== "function") { cap.reject(new TypeError("iterator method is not callable")); return cap.promise; }
+    var result;
+    try { result = reflectApply(method, rec.iterator, hasArg ? [arg] : []); }
+    catch (e) { cap.reject(e); return cap.promise; }
+    if (!isObject(result)) { cap.reject(new TypeError("iterator result is not an object")); return cap.promise; }
+    afsContinuation(rec, result, cap, op !== "return");
+    return cap.promise;
+  }
+  function createAsyncFromSyncIterator(iterator, next) {
+    var wrapper = Object.create(asyncFromSyncProto);
+    tableSet(afsKeys, afsValues, wrapper, {iterator: iterator, next: next, done: false});
+    return wrapper;
   }
   method(asyncFromSyncProto, "next", function() { return afsStep(this, "next", arguments[0], arguments.length > 0); }, 1);
   method(asyncFromSyncProto, "return", function() { return afsStep(this, "return", arguments[0], arguments.length > 0); }, 1);

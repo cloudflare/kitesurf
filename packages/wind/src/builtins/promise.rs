@@ -427,8 +427,11 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
   if (typeof String === "function" && String.prototype.constructor !== String) {
     Object.defineProperty(String.prototype, "constructor", {value: String, writable: true, enumerable: false, configurable: true});
   }
+  function intrinsicResolve(value) { return promiseResolve(Promise, value); }
+  function intrinsicCapability() { return newPromiseCapability(Promise); }
+  function intrinsicReact(promise, onFulfilled, onRejected, cap) { performThen(promise, onFulfilled, onRejected, cap); }
   initFn(Promise, "Promise", 1);
-  return {promise: Promise, init: initPromise, awaitReaction: awaitReaction};
+  return {promise: Promise, init: initPromise, awaitReaction: awaitReaction, resolveIntrinsic: intrinsicResolve, capabilityIntrinsic: intrinsicCapability, reactIntrinsic: intrinsicReact};
 })"#;
 
 /// FIFO microtask queue for standalone scheduling and tests.
@@ -661,6 +664,18 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     vm.root_temp(await_reaction);
     let await_atom = vm.atoms.intern("__ks_promise_await_reaction");
     vm.declare_global(await_atom, await_reaction, true);
+    let helpers = [
+        ("resolveIntrinsic", "__ks_promise_resolve"),
+        ("capabilityIntrinsic", "__ks_promise_capability"),
+        ("reactIntrinsic", "__ks_promise_then"),
+    ];
+    for (key, name) in helpers {
+        let key_atom = vm.atoms.intern(key);
+        let helper = get_property(vm, &mut host, result, key_atom).expect("promise helper");
+        vm.root_temp(helper);
+        let atom = vm.atoms.intern(name);
+        vm.declare_global(atom, helper, true);
+    }
     let promise_atom = vm.atoms.intern("Promise");
     let native = vm.register_native(promise_atom, promise_controller);
     let native_id = native.as_object().expect("native promise constructor");

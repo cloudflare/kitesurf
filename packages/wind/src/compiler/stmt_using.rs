@@ -694,9 +694,11 @@ impl<'a> Compiler<'a> {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,
         };
+        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
+            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
         if arg.is_none() {
             self.emit_undefined(reg, span);
-        } else if let Some(local) = self.try_direct_local(arg)? {
+        } else if !async_gen && let Some(local) = self.try_direct_local(arg)? {
             if finalized.is_some() {
                 self.emit_mov(reg, local, span);
             } else {
@@ -706,6 +708,9 @@ impl<'a> Compiler<'a> {
             }
         } else {
             self.compile_expr_to(arg, reg)?;
+            if async_gen {
+                self.emit_ext(ExtOp::Await, u16::from(reg), u32::from(reg), span);
+            }
         }
         self.free_temps(mark);
         if finalized.is_some() {

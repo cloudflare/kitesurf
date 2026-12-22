@@ -595,40 +595,73 @@ fn await_sync(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result
     outcome
 }
 
+fn async_from_sync(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value, next: Value) -> Result<Value, JsError> {
+    let Some(create) = hidden_global(vm, "\0ks_async_from_sync_create") else {
+        return Err(JsError::new(ErrorKind::InternalError, "async from sync helper missing"));
+    };
+    let base = vm.enter_roots();
+    vm.root_temp(create);
+    vm.root_temp(iterator);
+    vm.root_temp(next);
+    let outcome = vm.call_value(create, Value::UNDEFINED, &[iterator, next], host);
+    vm.exit_roots(base);
+    outcome
+}
+
+fn iterator_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) -> Result<Value, StepError> {
+    let base = vm.enter_roots(); vm.root_temp(iterator);
+    let outcome = (|| -> Result<Value, StepError> {
+        let key = crate::builtins::sval(vm, "next");
+        let next = user_get(vm, host, iterator, key)?;
+        if !property::is_callable(vm, next) { return Err(StepError::Error(type_error("iterator next is not a function"))); }
+        Ok(next)
+    })();
+    vm.exit_roots(base); outcome
+}
+
 fn iterator_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, async_gen: bool) -> Result<(Value, Value), StepError> {
     if async_gen {
         let method = user_get(vm, host, value, Value::from_symbol(SYMBOL_ASYNC_ITERATOR))?;
         if !method.is_undefined() && !method.is_null() {
+            if !property::is_callable(vm, method) { return Err(StepError::Error(type_error("@@asyncIterator is not callable"))); }
             let iterator = user_call(vm, host, method, value, &[])?;
             if !iterator.is_object() { return Err(StepError::Error(type_error("iterator is not an object"))); }
-            let key = crate::builtins::sval(vm, "next");
-            let next = user_get(vm, host, iterator, key)?;
+            let next = iterator_next(vm, host, iterator)?;
             return Ok((iterator, next));
         }
     }
     let method = user_get(vm, host, value, Value::from_symbol(SYMBOL_ITERATOR))?;
     if method.is_undefined() || method.is_null() { return Err(StepError::Error(type_error("value is not iterable"))); }
+    if !property::is_callable(vm, method) { return Err(StepError::Error(type_error("@@iterator is not callable"))); }
     let iterator = user_call(vm, host, method, value, &[])?;
     if !iterator.is_object() { return Err(StepError::Error(type_error("iterator is not an object"))); }
-    let key = crate::builtins::sval(vm, "next");
-    let next = user_get(vm, host, iterator, key)?;
+    let next = iterator_next(vm, host, iterator)?;
+    if async_gen {
+        let wrapper = async_from_sync(vm, host, iterator, next).map_err(StepError::Error)?;
+        let wrapper_next = iterator_next(vm, host, wrapper)?;
+        return Ok((wrapper, wrapper_next));
+    }
     Ok((iterator, next))
 }
 
 fn step_result(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value, async_gen: bool) -> Result<StepResult, StepError> {
     let result = if async_gen { await_sync(vm, host, result)? } else { result };
-    if !result.is_object() { return Err(StepError::Error(type_error("iterator result is not an object"))); }
-    let done_key = crate::builtins::sval(vm, "done");
-    let done = user_get(vm, host, result, done_key)?;
-    if ops::to_boolean(vm, done) {
+    let base = vm.enter_roots(); vm.root_temp(result);
+    let outcome = (|| -> Result<StepResult, StepError> {
+        if !result.is_object() { return Err(StepError::Error(type_error("iterator result is not an object"))); }
+        let done_key = crate::builtins::sval(vm, "done");
+        let done = user_get(vm, host, result, done_key)?;
+        if ops::to_boolean(vm, done) {
+            let value_key = crate::builtins::sval(vm, "value");
+            let value = user_get(vm, host, result, value_key)?;
+            return Ok(StepResult::Done(value));
+        }
+        if !async_gen { return Ok(StepResult::Raw(result)); }
         let value_key = crate::builtins::sval(vm, "value");
         let value = user_get(vm, host, result, value_key)?;
-        return Ok(StepResult::Done(if async_gen { await_sync(vm, host, value)? } else { value }));
-    }
-    if !async_gen { return Ok(StepResult::Raw(result)); }
-    let value_key = crate::builtins::sval(vm, "value");
-    let value = user_get(vm, host, result, value_key)?;
-    Ok(StepResult::Yield(await_sync(vm, host, value)?))
+        Ok(StepResult::Yield(value))
+    })();
+    vm.exit_roots(base); outcome
 }
 
 enum StartDelegation { Done(Value), Yield { iterator: Value, next: Value, result: Value } }
@@ -641,7 +674,7 @@ fn start_delegation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, asy
         match step_result(vm, host, result, async_gen)? {
             StepResult::Done(value) => Ok(StartDelegation::Done(value)),
             StepResult::Raw(result) => Ok(StartDelegation::Yield { iterator, next, result }),
-            StepResult::Yield(value) => Ok(StartDelegation::Yield { iterator, next, result: gen_result(vm, value, false).map_err(StepError::Error)? }),
+            StepResult::Yield(value) => Ok(StartDelegation::Yield { iterator, next, result: delegate_yield_result(vm, value).map_err(StepError::Error)? }),
         }
     })();
     vm.exit_roots(base); outcome
@@ -740,6 +773,18 @@ fn complete_generator(vm: &mut Vm, payload: u32) {
     }
 }
 fn gen_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> { property_cold::make_iter_result(vm, value, done) }
+fn delegate_yield_result(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
+    let base = vm.enter_roots(); vm.root_temp(value);
+    let outcome = (|| -> Result<Value, JsError> {
+        let result = gen_result(vm, value, false)?;
+        vm.root_temp(result);
+        let Some(id) = result.as_object() else { return Ok(result); };
+        let atom = vm.atoms.intern("__ksDelegateYield");
+        crate::builtins::object::define_data(vm, id, atom, Value::TRUE, crate::shape::PropertyFlags::NONE)?;
+        Ok(result)
+    })();
+    vm.exit_roots(base); outcome
+}
 fn saved_is_async(vm: &Vm, saved: &[Value]) -> bool {
     let Some(closure_id) = saved_get(saved, META_CLOSURE).as_object() else { return false; };
     let header = vm.heap.header(closure_id);
@@ -777,7 +822,7 @@ fn delegate_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, meta: &GenMeta, op: Ge
         vm.root_temp(result);
         match step_result(vm, host, result, async_gen)? {
             StepResult::Done(v) => Ok(if complete { Delegation::CompleteReturn(v) } else { Delegation::ResumeBody(v) }),
-            StepResult::Raw(r) => Ok(Delegation::Yield(r)), StepResult::Yield(v) => Ok(Delegation::Yield(gen_result(vm, v, false).map_err(StepError::Error)?)),
+            StepResult::Raw(r) => Ok(Delegation::Yield(r)), StepResult::Yield(v) => Ok(Delegation::Yield(delegate_yield_result(vm, v).map_err(StepError::Error)?)),
         }
     })();
     vm.exit_roots(base); outcome

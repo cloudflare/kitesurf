@@ -107,7 +107,7 @@ fn is_iteration_stmt(kind: &StmtKind) -> bool {
 impl<'a> Compiler<'a> {
     pub(super) fn push_yield_cleanup(&mut self, cleanup: YieldCleanup) {
         let flags = self.ctx().flags;
-        if flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) == ChunkFlags::GENERATOR {
+        if flags & ChunkFlags::GENERATOR != 0 {
             self.ctx_mut().yield_cleanups.push(cleanup);
         }
     }

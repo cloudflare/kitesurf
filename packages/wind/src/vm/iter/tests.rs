@@ -55,6 +55,51 @@ fn spread_and_iterator_protocol_validate_methods_and_results() {
 }
 
 #[test]
+#[rustfmt::skip]
+fn async_from_sync_continuation_and_return_ticks() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"var result = ""; var closed = 0; var it = { [Symbol.iterator]() { return { next() { var p = Promise.resolve(1); Object.defineProperty(p, "constructor", { get() { throw new Error("x"); } }); return { done: false, value: p }; }, return() { closed++; return {}; } }; } }; (async () => { try { for await (var x of it) {} } catch (e) {} result = String(closed); })();"#,
+            "result",
+            "1",
+        ),
+        (
+            r#"var result = ""; var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { done: false, get value() { throw new Error("v"); } }; }, return() { closed++; return {}; } }; } }; (async () => { try { for await (var x of it) {} } catch (e) {} result = String(closed); })();"#,
+            "result",
+            "1",
+        ),
+        (
+            r#"var result = ""; var p = Promise.resolve(42); var iter = { [Symbol.asyncIterator]() { var d = false; return { next() { if (d) return { done: true }; d = true; return { done: false, value: p }; } }; } }; (async () => { for await (var x of iter) { result = String(x === p); return; } })();"#,
+            "result",
+            "true",
+        ),
+        (
+            r#"var result = ""; var it = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; }, return() { throw new Error("r"); } }; } }; (async () => { try { for await (var x of it) { break; } } catch (e) { result = e.message; } })();"#,
+            "result",
+            "r",
+        ),
+        (
+            r#"var actual = []; async function* g1() {} async function* g2() { return; } async function* g3() { return undefined; } async function* g4() { return void 0; } Promise.resolve(0).then(() => actual.push("tick 1")).then(() => actual.push("tick 2")); g1().next().then(() => actual.push("g1 ret")); g2().next().then(() => actual.push("g2 ret")); g3().next().then(() => actual.push("g3 ret")); g4().next().then(() => actual.push("g4 ret"));"#,
+            "actual.join(',')",
+            "tick 1,g1 ret,g2 ret,tick 2,g3 ret,g4 ret",
+        ),
+        (
+            r#"var result = ""; var p = Promise.resolve(1); var ai = { [Symbol.asyncIterator]() { return this; }, next() { return { done: false, value: p }; }, get return() { throw new Error("return"); }, get throw() { throw new Error("throw"); } }; async function* f() { yield* ai; } (async () => { var r = await f().next(); result = String(r.value === p); })();"#,
+            "result",
+            "true",
+        ),
+        (
+            r#"var result = ""; async function* f() { yield* [Promise.resolve(5)]; } (async () => { var r = await f().next(); result = String(r.value); })();"#,
+            "result",
+            "5",
+        ),
+    ];
+    for (setup, query, expected) in rows {
+        assert_eq!(run_settled(setup, query), *expected, "{setup}");
+    }
+}
+
+#[test]
 fn await_suspends_an_async_generator() {
     let rows = [
         (

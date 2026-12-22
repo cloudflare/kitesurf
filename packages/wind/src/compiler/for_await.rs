@@ -187,7 +187,9 @@ impl<'a> Compiler<'a> {
 
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
-        self.bind_label(try_start);
+        if kind == IterKind::Sync {
+            self.bind_label(try_start);
+        }
         let iter_mark = self.temp_mark();
         let result = self.alloc_temp(span)?;
         if kind == IterKind::Await {
@@ -223,6 +225,7 @@ impl<'a> Compiler<'a> {
             self.bind_label(await_val);
             self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
             self.bind_label(val_ready);
+            self.bind_label(try_start);
         }
 
         for &(reg, wide) in resets {
@@ -357,8 +360,31 @@ impl<'a> Compiler<'a> {
         self.emit_call_zero(iter, method, obj, span)?;
         self.emit_require_object(iter, span)?;
         self.emit_get_prop_atom(next, iter, next_atom, span)?;
-        self.emit_bool(false, async_mode, span);
+        self.emit_call_hidden_two(method, "\0ks_async_from_sync_create", iter, next, span)?;
+        self.emit_mov(iter, method, span);
+        self.emit_get_prop_atom(next, iter, next_atom, span)?;
+        self.emit_bool(true, async_mode, span);
         self.bind_label(ready);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_call_hidden_two(
+        &mut self,
+        dst: u8,
+        name: &str,
+        left: u8,
+        right: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(4, span)?;
+        self.emit_load_named_global(base, name, span)?;
+        self.emit_undefined(base + 1, span);
+        self.emit_mov(base + 2, left, span);
+        self.emit_mov(base + 3, right, span);
+        self.emit_abc(Opcode::Call, base, 2, 0, span);
+        self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())
     }
