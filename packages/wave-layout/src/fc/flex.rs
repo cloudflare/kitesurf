@@ -575,7 +575,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         }
     }
     for &(index, child) in &oof_entries {
-        let pos = oof_static_position(ctx, child, &cfg, content_block, [pad_log[0], pad_log[2]], container_phys);
+        let pos = oof_static_position(ctx, child, &cfg, content_block, [content_origin_inline, content_origin_block], container_phys);
         if let Some(candidate) = ctx.oof_candidates.get_mut(index) { candidate.static_pos = pos; }
     }
     let oof_before = ctx.fragments.children(container_frag).count();
@@ -1123,7 +1123,7 @@ mod helpers {
         let size = ctx.probe(child, cs).size;
         if cs.writing_mode.is_vertical() { size.width } else { size.height }
     }
-    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin_pad: [f32; 2], container: PhysicalSize) -> OofStaticPosition {
+    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin: [f32; 2], container: PhysicalSize) -> OofStaticPosition {
         let style = cfg.style;
         let measure = measure_space_cfg(cfg);
         let Some(node) = ctx.boxes.get(child) else { return OofStaticPosition::default() };
@@ -1163,7 +1163,7 @@ mod helpers {
         let cross_logical = if cfg.cross_reverse { cross_size - (cross_coord + cross_border) } else { cross_coord };
         let (inline_from_content, block_from_content) = if cfg.is_row { (main_logical, cross_logical) } else { (cross_logical, main_logical) };
         let margin_box = LogicalRect {
-            origin: LogicalPoint { inline: origin_pad[0] + inline_from_content, block: origin_pad[1] + block_from_content },
+            origin: LogicalPoint { inline: origin[0] + inline_from_content, block: origin[1] + block_from_content },
             size: LogicalSize { inline: border_i + m_inline[0] + m_inline[1], block: border_b + m_block[0] + m_block[1] },
         };
         let rect = margin_box.to_physical(container, mode, dir);
@@ -1561,7 +1561,8 @@ mod tests {
     fn abspos_child_static_position_follows_alignment() {
         let mut tree = BoxTree::new();
         let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(100.0), justify_content: AlignValue::Center, align_items: AlignValue::Center
+            width: p(200.0), height: p(100.0), justify_content: AlignValue::Center, align_items: AlignValue::Center,
+            border: [1.0, 2.0, 3.0, 4.0], padding: [5.0, 6.0, 7.0, 8.0].map(LengthPct::Px)
         });
         child_box(&mut tree, flex, style! {
             position: PositionKind::Absolute, width: p(20.0), height: p(10.0)
@@ -1572,8 +1573,8 @@ mod tests {
         layout_flex(&mut ctx, flex, &space);
         assert_eq!(ctx.oof_candidates.len(), 1);
         let pos = ctx.oof_candidates[0].static_pos;
-        assert!((pos.x - 90.0).abs() < 1e-3, "inline={}", pos.x);
-        assert!((pos.y - 45.0).abs() < 1e-3, "block={}", pos.y);
+        assert!((pos.x - 102.0).abs() < 1e-3, "inline={}", pos.x);
+        assert!((pos.y - 51.0).abs() < 1e-3, "block={}", pos.y);
     }
 
     #[test]
