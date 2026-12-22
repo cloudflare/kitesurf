@@ -28,16 +28,17 @@ export class Recording {
   misses = 0;
   replaying = false;
 
+  /** @returns {number} */
   get requests() {
     return this.#entries.size;
   }
 
-  /** How long no request has been running, in milliseconds. */
+  /** How long no request has been running, in milliseconds. @returns {number} */
   get quietMs() {
     return this.#pending ? 0 : performance.now() - this.#lastActivity;
   }
 
-  /** The outbound service of the engine. */
+  /** The outbound service of the engine. @param {Request} request @returns {Promise<Response>} */
   async answer(request) {
     this.#pending++;
     try {

@@ -157,34 +157,42 @@ genrule(
 ]
 
 # Profiles or compares public pages from the network. The list is not in the repository.
-js_test(
-    name = "web",
-    size = "large",
-    data = [
-        "cdp.mjs",
-        "page-profile.mjs",
-        "cpu.mjs",
-        "recording.mjs",
-        "web-compare.mjs",
-        "web-load.mjs",
-        "web-run.mjs",
-        "//packages/engine:assets",
-        "//packages/engine:dist",
-        "//packages/engine-server:pkg",
-    ] + glob(
-        [
-            "baseline-engine/**",
-            "web-sites.json",
+# Bazel allows 50 shards per test, so two tests share it.
+[
+    js_test(
+        name = "web-%d" % part,
+        size = "large",
+        args = [
+            str(part),
+            "2",
         ],
-        allow_empty = True,
-    ),
-    entry_point = "web-case.mjs",
-    shard_count = 50,
-    tags = [
-        "manual",
-        "no-cache",
-    ],
-)
+        data = [
+            "cdp.mjs",
+            "cpu.mjs",
+            "page-profile.mjs",
+            "recording.mjs",
+            "web-compare.mjs",
+            "web-load.mjs",
+            "web-run.mjs",
+            "//packages/engine:assets",
+            "//packages/engine:dist",
+            "//packages/engine-server:pkg",
+        ] + glob(
+            [
+                "baseline-engine/**",
+                "web-sites.json",
+            ],
+            allow_empty = True,
+        ),
+        entry_point = "web-case.mjs",
+        shard_count = 50,
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
+    for part in range(2)
+]
 
 js_test(
     name = "plan_test",

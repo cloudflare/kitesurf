@@ -3,7 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 /** Connects to the engine, or to the inspector of workerd. `call` rejects when the other side
- * reports an error or closes the connection. @param {string} url */
+ * reports an error or closes the connection. @param {string} url
+ * @returns {Promise<{call: (method: string, params?: object) => Promise<any>, events: object[],
+ * close: () => void}>} */
 export async function connect(url) {
   const socket = new WebSocket(url);
   await new Promise((done, fail) => {

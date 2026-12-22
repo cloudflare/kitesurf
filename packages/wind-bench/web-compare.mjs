@@ -13,7 +13,10 @@ import { Recording } from "./recording.mjs";
 import { loadPage, pageFacts } from "./web-load.mjs";
 
 const [baseline, candidate, origin] = process.argv.slice(2);
-const PAIRS = 5;
+const MIN_PAIRS = 2;
+const MAX_PAIRS = 5;
+const BUDGET_MS = Number(process.env.WEB_BUDGET_MS ?? 35_000);
+const started = performance.now();
 
 const recording = new Recording();
 async function start(dist) {
@@ -29,13 +32,14 @@ async function start(dist) {
   return { miniflare, client, cpu: [], wall: [] };
 }
 
-const engines = [await start(baseline), await start(candidate)];
+const engines = await Promise.all([start(baseline), start(candidate)]);
 try {
   await loadPage(engines[0].client, origin, recording);
   recording.replaying = true;
   // The first load of each engine compiles its code, so it does not count.
   for (const { client } of engines) await loadPage(client, origin, recording);
-  for (let pair = 0; pair < PAIRS; pair++) {
+  for (let pair = 0; pair < MAX_PAIRS; pair++) {
+    if (pair >= MIN_PAIRS && performance.now() - started > BUDGET_MS) break;
     for (const engine of pair % 2 ? engines.toReversed() : engines) {
       const before = cpuMs();
       const { ms } = await loadPage(engine.client, origin, recording);

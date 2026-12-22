@@ -71,7 +71,9 @@ function frameName({ functionName, url }) {
 
 function addProfile(summary, { nodes }) {
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const parents = new Map(nodes.flatMap(({ id, children }) => (children ?? []).map((c) => [c, id])));
+  const parents = new Map(
+    nodes.flatMap(({ id, children }) => (children ?? []).map((c) => [c, id])),
+  );
   const add = (table, key, count) => (table[key] = (table[key] ?? 0) + count);
   for (const { id, hitCount, callFrame } of nodes) {
     if (!hitCount || IDLE.test(callFrame.functionName)) continue;

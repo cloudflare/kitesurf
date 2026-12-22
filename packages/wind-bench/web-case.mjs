@@ -13,15 +13,19 @@ import { resolve } from "node:path";
 const PAGE_TIMEOUT_MS = 400_000;
 const here = import.meta.dirname;
 const built = resolve(here, "../engine/dist");
+const [part, parts, mode] = process.argv.slice(2);
 const command =
-  process.argv[2] === "compare"
+  mode === "compare"
     ? [resolve(here, "web-compare.mjs"), resolve(here, "baseline-engine/dist"), built]
     : [resolve(here, "web-run.mjs"), built];
 const { TEST_SHARD_INDEX = "0", TEST_TOTAL_SHARDS = "1", TEST_SHARD_STATUS_FILE } = process.env;
 if (TEST_SHARD_STATUS_FILE) writeFileSync(TEST_SHARD_STATUS_FILE, "");
 
 const sites = JSON.parse(readFileSync(resolve(here, "web-sites.json"), "utf8"));
-const mine = sites.filter((_, index) => index % Number(TEST_TOTAL_SHARDS) === Number(TEST_SHARD_INDEX));
+// Bazel allows 50 shards per test, so several tests share the list.
+const machines = Number(TEST_TOTAL_SHARDS) * Number(parts);
+const machine = Number(TEST_SHARD_INDEX) * Number(parts) + Number(part);
+const mine = sites.filter((_, index) => index % machines === machine);
 for (const origin of mine) {
   const child = spawnSync(process.execPath, [...command, origin], {
     encoding: "utf8",

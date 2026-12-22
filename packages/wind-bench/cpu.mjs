@@ -4,7 +4,8 @@
 
 import { readFileSync, readdirSync } from "node:fs";
 
-/** The CPU time of all workerd processes that this one started, in milliseconds. Linux only. */
+/** The CPU time of all workerd processes that this one started, in milliseconds. Linux only.
+ * @returns {number} */
 export function cpuMs() {
   if (process.platform !== "linux") return performance.now();
   let ticks = 0;

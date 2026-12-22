@@ -4,13 +4,16 @@
 
 const LOAD_MS = 40_000;
 const QUIET_MS = 1_500;
-const POLL_MS = 100;
+// A recording answers at once, so a pause between two requests is short.
+const REPLAY_QUIET_MS = 400;
+const POLL_MS = 20;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** Loads a page and waits until its requests have settled. `ms` leaves out the quiet time.
  * @returns {Promise<{settled: boolean, ms: number}>} */
 export async function loadPage(client, origin, recording) {
   const start = performance.now();
+  const enough = recording.replaying ? REPLAY_QUIET_MS : QUIET_MS;
   const navigated = client.call("Page.navigate", { url: origin }).then(({ errorText }) => {
     if (errorText) throw new Error(errorText);
   });
@@ -18,7 +21,7 @@ export async function loadPage(client, origin, recording) {
   while (performance.now() - start < LOAD_MS) {
     await sleep(POLL_MS);
     const { quietMs } = recording;
-    if (quietMs > QUIET_MS) return { settled: true, ms: performance.now() - quietMs - start };
+    if (quietMs > enough) return { settled: true, ms: performance.now() - quietMs - start };
   }
   return { settled: false, ms: performance.now() - start };
 }
@@ -30,6 +33,7 @@ const FACTS = `({
   text: (document.body?.innerText ?? "").length,
 })`;
 
+/** @returns {Promise<{title: string, elements: number, scripts: number, text: number}>} */
 export async function pageFacts(client) {
   const reply = await client.call("Runtime.evaluate", { expression: FACTS, returnByValue: true });
   return reply.result?.value;
