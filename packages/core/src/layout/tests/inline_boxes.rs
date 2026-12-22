@@ -85,3 +85,53 @@ fn a_relative_inline_contains_descendants_in_its_padding_box() {
         &[[16.26, 5.0, 3.0, 3.0]],
     );
 }
+
+/// Client rects of the elements that match `selector`, in document order.
+fn line_rects(html: &str, selector: &str) -> Vec<[f32; 4]> {
+    let dom = DomHandle::new(
+        &format!(
+            "<!DOCTYPE html><style>body{{margin:0;font:10px/10px Ahem}}\
+             b{{font-weight:400;border-right:5px solid}}</style>{html}"
+        ),
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    super::form_control_baseline::deliver_ahem(&dom);
+    dom.resolve_layout();
+    let id = dom.query_selector(selector).expect("valid selector");
+    dom.test_client_rects(id as u32)
+        .into_iter()
+        .map(|(x, y, width, height)| [x, y, width, height])
+        .collect()
+}
+
+#[test]
+fn a_space_before_a_line_break_does_not_widen_the_line() {
+    let fit = "<div style='width:max-content'>";
+    let rects = line_rects(&format!("{fit}XX <br>X</div>"), "div");
+    assert_eq!(rects, [[0.0, 0.0, 20.0, 20.0]]);
+    let rects = line_rects(&format!("{fit}<span>XX </span><br>X</div>"), "span");
+    assert_eq!(rects, [[0.0, 0.0, 20.0, 10.0]]);
+}
+
+#[test]
+fn an_end_edge_after_a_space_does_not_start_a_line() {
+    for (width, text, want) in [
+        (56, "<b>XX XX </b>", vec![[0.0, 0.0, 55.0, 10.0]]),
+        (
+            52,
+            "<b>XX XX </b>",
+            vec![[0.0, 0.0, 20.0, 10.0], [0.0, 10.0, 25.0, 10.0]],
+        ),
+        (52, "<b>XX XX </b>X", vec![[0.0, 0.0, 55.0, 10.0]]),
+        (
+            54,
+            "<b>XX XX</b> X",
+            vec![[0.0, 0.0, 20.0, 10.0], [0.0, 10.0, 25.0, 10.0]],
+        ),
+        (56, "<b>XX XX </b>X", vec![[0.0, 0.0, 55.0, 10.0]]),
+    ] {
+        let html = format!("<div style='width:{width}px'>{text}</div>");
+        assert_eq!(line_rects(&html, "b"), want, "{width} {text}");
+    }
+}
