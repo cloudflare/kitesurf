@@ -9,6 +9,7 @@ import type * as Idl from "../idl/types.generated.js";
 import type { Element } from "./element.js";
 import { makeHtmlCollection, elementDocument } from "../state.js";
 import { HTML_NS } from "../constants.js";
+import { deferReactions } from "../custom-element-reactions.js";
 import { getInternalState } from "../internal-state.js";
 import {
   defineReflectedStringNullEmpty,
@@ -323,6 +324,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
     deleteAt("deleteRow", tableRows(this), toLong(index, 0));
   }
 }
+deferReactions(HTMLTableElement.prototype, ["caption", "tHead", "tFoot"]);
 
 class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectionElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {

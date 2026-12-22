@@ -2,14 +2,19 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// The page's custom element registry: definitions, upgrades and callbacks. A definition holds the
-// callbacks that its class had in define(), and later changes to the class do not count.
+// The page's custom element registry: definitions, upgrades and the choice of callbacks. dom-shim
+// runs them, because only it knows when the operation that caused them is done.
 
 import { getInternals } from "./internal-state.js";
 
 // In the order that define() reads them, which a page can observe.
 // https://html.spec.whatwg.org/#dom-customelementregistry-define
-const CALLBACK_NAMES = ["connectedCallback", "attributeChangedCallback"] as const;
+const CALLBACK_NAMES = [
+  "connectedCallback",
+  "disconnectedCallback",
+  "adoptedCallback",
+  "attributeChangedCallback",
+] as const;
 type CallbackName = (typeof CALLBACK_NAMES)[number];
 
 type ListOf<T> = Iterable<T> | ArrayLike<T>;
@@ -73,6 +78,9 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const definitions = new Map<string, Definition>();
   const upgradingElements = new WeakSet<object>();
   const failedElements = new WeakSet<object>();
+  // Elements whose last queued callback left them connected. An operation can take an element out
+  // twice, with an ancestor and then by itself, but it leaves the document once.
+  const connectedElements = new WeakSet<object>();
   const queuedAttributeChanges = new WeakMap<object, unknown[][]>();
   const whenDefinedResolvers = new Map<string, Array<(elementClass: ElementClass) => void>>();
 
@@ -87,19 +95,26 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     console.error("[kitesurf] " + callback + " for " + tagName + " threw:", error);
   };
 
-  const invoke = (
+  const callbackReaction = (
     element: object,
     { tagName, callbacks }: Definition,
     name: CallbackName,
     args: readonly unknown[] = [],
-  ): void => {
+  ): Array<() => void> => {
     const callback = callbacks.get(name);
-    if (!callback) return;
-    try {
-      Reflect.apply(callback, element, args);
-    } catch (error) {
-      reportCallbackError(name, tagName, error);
-    }
+    if (!callback) return [];
+    const react = (): void => {
+      try {
+        Reflect.apply(callback, element, args);
+      } catch (error) {
+        reportCallbackError(name, tagName, error);
+      }
+    };
+    return [react];
+  };
+
+  const queue = (element: object, reactions: Array<() => void>): void => {
+    if (reactions.length > 0) ksInternals.queueReactions?.(element, reactions);
   };
 
   const constructWithoutUpgradeTarget = (element: object, elementClass: ElementClass): boolean => {
@@ -156,8 +171,14 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       const changes = initialAttributes
         .filter(([name]) => definition.observedAttributes.has(String(name)))
         .concat(laterChanges);
-      for (const args of changes) invoke(element, definition, "attributeChangedCallback", args);
-      if (isConnected) invoke(element, definition, "connectedCallback");
+      const reactions = changes.flatMap((args) =>
+        callbackReaction(element, definition, "attributeChangedCallback", args),
+      );
+      if (isConnected) {
+        connectedElements.add(element);
+        reactions.push(...callbackReaction(element, definition, "connectedCallback"));
+      }
+      queue(element, reactions);
     } catch (error) {
       console.warn("[kitesurf] custom element upgrade failed for " + definition.tagName, error);
     }
@@ -215,11 +236,29 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     const definition = definitionOf(element);
     if (!definition) return;
     if (!definition.prototype.isPrototypeOf(element)) {
-      if (upgradable) upgradeIfDefined(element);
+      if (upgradable) queue(element, [() => upgradeIfDefined(element)]);
       return;
     }
     if (failedElements.has(element) || upgradingElements.has(element)) return;
-    invoke(element, definition, "connectedCallback");
+    connectedElements.add(element);
+    queue(element, callbackReaction(element, definition, "connectedCallback"));
+  };
+
+  const queueDisconnected = (elements: readonly object[]): void => {
+    for (const element of elements) {
+      const definition = definitionOf(element);
+      if (!definition || !connectedElements.delete(element)) continue;
+      queue(element, callbackReaction(element, definition, "disconnectedCallback"));
+    }
+  };
+
+  const queueAdopted = (elements: readonly object[], from: unknown, to: unknown): void => {
+    for (const element of elements) {
+      const definition = definitionOf(element);
+      if (!definition || !isInstance(element, definition)) continue;
+      if (upgradingElements.has(element)) continue;
+      queue(element, callbackReaction(element, definition, "adoptedCallback", [from, to]));
+    }
   };
 
   ksInternals.upgradeCustomElement = (element, tagName) => {
@@ -236,7 +275,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       queuedAttributeChanges.set(element, queued);
       return;
     }
-    invoke(element, definition, "attributeChangedCallback", change);
+    queue(element, callbackReaction(element, definition, "attributeChangedCallback", change));
   };
   ksInternals.notifyConnected = (root) => {
     const rootElement = root as PageElement;
@@ -251,6 +290,10 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       const definition = readDefinition(tagName, elementClass);
       definitions.set(tagName, definition);
       ksInternals.upgradeParsedCustomElements = upgradeParsed;
+      if (definition.callbacks.has("disconnectedCallback")) {
+        ksInternals.queueDisconnected = queueDisconnected;
+      }
+      if (definition.callbacks.has("adoptedCallback")) ksInternals.queueAdopted = queueAdopted;
       try {
         host.tagNames.set(elementClass, String(tagName));
       } catch {}

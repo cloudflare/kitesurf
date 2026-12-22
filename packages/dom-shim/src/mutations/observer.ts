@@ -8,6 +8,7 @@ import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
+import { runAsOwnOperation } from "../custom-element-reactions.js";
 import { KsEvent } from "../events/event.js";
 import { isEventListenerAllowed } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
@@ -649,7 +650,9 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
     executedScriptIds.add(id);
     const written = writtenScriptIds.has(id);
     try {
-      hook({ id, src, type, source, integrity, nonce, crossOrigin, written });
+      runAsOwnOperation(() => {
+        hook({ id, src, type, source, integrity, nonce, crossOrigin, written });
+      });
     } catch {}
   };
   try {

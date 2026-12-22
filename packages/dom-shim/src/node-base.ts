@@ -42,7 +42,13 @@ import {
 } from "./range.js";
 import { runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
-import { withCustomElementReactions } from "./custom-element-reactions.js";
+import {
+  deferReactions,
+  queueAdopted,
+  queueDisconnected,
+  queueDisconnectedChildren,
+  withCustomElementReactions,
+} from "./custom-element-reactions.js";
 import {
   cache,
   hasLiveWrapper,
@@ -137,6 +143,16 @@ function notifyConnectedCallbacks(child: NodeBase): void {
   }
 }
 
+// An inserted script runs at once and can move its siblings. Their callbacks for this insertion
+// have to be in the queue by then, ahead of those for the script's moves.
+function notifyFragmentInserted(nodes: readonly NodeBase[]): void {
+  for (const node of nodes) notifyConnectedCallbacks(node);
+  for (const node of nodes) {
+    installConnectedNamedGlobals(node._id);
+    notifySubtreeInserts(node);
+  }
+}
+
 function ksState() {
   return getInternalState();
 }
@@ -173,7 +189,9 @@ function sameNode(a: object, b: object): boolean {
 // document's node has moved into the page's handle. Callers remove node from its parent.
 export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
   const isLive = doc === liveWindow().document;
-  if (nodeHandle(node) !== dom) {
+  if (nodeHandle(node) === dom) {
+    queueAdopted(node, node.ownerDocument, doc);
+  } else {
     adoptIntoDom(pageSource(), node, doc);
     if (nodeHandle(node) !== dom) {
       throw new DOMException("This node cannot move between documents", "NotSupportedError");
@@ -255,7 +273,9 @@ function adoptForInsertion(parent: NodeBase, node: NodeBase): void {
   const nodes: NodeBase[] =
     node.nodeType === DOCUMENT_FRAGMENT_NODE ? Array.from(node.childNodes) : [node];
   for (const n of nodes) {
-    if (nodeHandle(n) !== dom || n.ownerDocument !== doc) adoptSubtree(doc, n);
+    const inPageHandle = nodeHandle(n) === dom;
+    if (inPageHandle) queueDisconnected(n);
+    if (!inPageHandle || n.ownerDocument !== doc) adoptSubtree(doc, n);
   }
 }
 
@@ -1362,6 +1382,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       return;
     }
     settleTemplateContent(this);
+    queueDisconnectedChildren(this);
     const text = String(value ?? "");
     const existing: NodeBase[] = [];
     const removedIds: number[] = [];
@@ -1617,11 +1638,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       recordFragmentEmptied(child, kids);
       recordChildListMutation(this, kids, [], prevSiblingForAdd, null);
-      for (const k of kids) {
-        installConnectedNamedGlobals(k._id);
-        notifySubtreeInserts(k);
-        notifyConnectedCallbacks(k);
-      }
+      notifyFragmentInserted(kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
@@ -1679,8 +1696,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       // A child that had a parent may have left the document; a fresh one had no name to lose.
       if (oldParent) syncNamedGlobals(child._id);
       else installConnectedNamedGlobals(child._id);
-      notifySubtreeInserts(child);
       notifyConnectedCallbacks(child);
+      notifySubtreeInserts(child);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
@@ -1767,11 +1784,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       recordFragmentEmptied(newChild, kids);
       recordChildListMutation(this, kids, [], prevSiblingForAdd, nextSiblingForAdd);
-      for (const k of kids) {
-        installConnectedNamedGlobals(k._id);
-        notifySubtreeInserts(k);
-        notifyConnectedCallbacks(k);
-      }
+      notifyFragmentInserted(kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
@@ -1855,8 +1868,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // A child that had a parent may have left the document; a fresh one had no name to lose.
     if (oldParent) syncNamedGlobals(newChild._id);
     else installConnectedNamedGlobals(newChild._id);
-    notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    notifySubtreeInserts(newChild);
     if (oldParent && oldParent !== this) {
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
@@ -1879,6 +1892,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     // Adjust iterators and ranges before detaching, while the old tree position is still available.
     runIteratorPreRemove(child);
+    queueDisconnected(child);
     const removedPrev = child.previousSibling || null;
     const removedNext = child.nextSibling || null;
     const removedNodeId = child._id;
@@ -1926,6 +1940,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       replaceChildWithFragment(this, newChild, oldChild);
       return oldChild;
     }
+    queueDisconnected(oldChild);
     adoptForInsertion(this, newChild);
     const swapPrev = oldChild.previousSibling || null;
     let swapNext = oldChild.nextSibling || null;
@@ -2001,8 +2016,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
-    if (!isSelfReplace) notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    if (!isSelfReplace) notifySubtreeInserts(newChild);
     if (movedFromParent && !replaceIntraParent) {
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
@@ -2288,6 +2303,19 @@ const NODE_CONSTANTS = {
 };
 Object.assign(NodeBase, NODE_CONSTANTS);
 Object.assign(NodeBase.prototype, NODE_CONSTANTS);
+deferReactions(NodeBase.prototype, [
+  "appendChild",
+  "insertBefore",
+  "removeChild",
+  "replaceChild",
+  "before",
+  "after",
+  "replaceWith",
+  "append",
+  "prepend",
+  "replaceChildren",
+  "textContent",
+]);
 
 NodeBase.prototype.isSameNode = function (other) {
   return !!other && sameNode(this, Object(other));
