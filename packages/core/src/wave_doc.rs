@@ -20,6 +20,7 @@ use style::font_face::{
     FontStyleRange, Source, SourceList,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::properties::ComputedValues;
 use crate::style_change::{classify_style_change, StyleChange};
 use style::selector_parser::PseudoElement;
@@ -777,6 +778,7 @@ impl WaveDoc {
         let mut ink_nodes = Vec::new();
         let mut layout_style_changed = svg_changed || marker_images_changed;
         let mut effects_need_layout = false;
+        let mut has_far_pseudo = false;
         let mut has_untracked_mutation = false;
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
@@ -796,25 +798,32 @@ impl WaveDoc {
                 has_untracked_mutation = true;
                 continue;
             };
-            let pseudo_changed = BOX_PSEUDOS
+            let pseudo = BOX_PSEUDOS
                 .iter()
                 .chain([&PseudoElement::FirstLine])
-                .any(|pseudo| {
+                .map(|pseudo| {
                     let old = old_all.pseudos.get(pseudo).map(|style| &**style);
-                    let new = new_all.pseudos.get(pseudo).map(|style| &**style);
-                    pseudo_style_changed(old, new)
-                });
-            if pseudo_changed {
+                    let restyled = new_all.pseudos.get(pseudo).map(|style| &**style);
+                    pseudo_change(new, old, restyled)
+                })
+                .max()
+                .unwrap_or(PseudoChange::None);
+            if pseudo == PseudoChange::Layout {
                 changed_nodes.push(id);
                 self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
                 continue;
             }
-            let change = classify_style_change(old, new);
-            let effect = match change {
-                StyleChange::Paint | StyleChange::Ink => RestyleEffect::between(old, new),
-                StyleChange::None | StyleChange::Layout => RestyleEffect::None,
-            };
+            if pseudo != PseudoChange::None {
+                changed_nodes.push(id);
+                paint_nodes.push(id);
+                ink_nodes.push(id);
+            }
+            has_far_pseudo |= pseudo == PseudoChange::Far;
+            let (change, mut effect) = style_change(old, new);
+            if self.layout.is_resized_by_paint(id, old, new) {
+                effect = RestyleEffect::Layout;
+            }
             match effect {
                 RestyleEffect::None => {}
                 RestyleEffect::Opacity => self.restyled.faded.push(id),
@@ -853,6 +862,11 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
         }
+        if has_far_pseudo {
+            // The ink of its element does not cover such a box. The root is never in the paint
+            // list, which makes that list incomplete and the whole page damage.
+            changed_nodes.push(self.dom.root());
+        }
         let mut explained = compared;
         explained.extend(style_dirty);
         let post_layout_dirty =
@@ -880,7 +894,7 @@ impl WaveDoc {
             refined.insert(Damage::PAINT);
         }
         // A control's checked state paints without a style change, so name the marked nodes.
-        if refined == Damage::PAINT && paint_nodes.is_empty() && ink_nodes.is_empty() {
+        if refined == Damage::PAINT && changed_nodes.is_empty() {
             paint_nodes = layout_dirty_nodes
                 .iter()
                 .copied()
@@ -2709,6 +2723,8 @@ type FontDemand = (Vec<String>, FontStyle, u16, bool);
 #[cfg(test)]
 thread_local! {
     pub(crate) static LAYOUT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BOX_STYLE_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 // Every demand reads its whole text, so tests count them to bound the work that a long page
@@ -3561,12 +3577,67 @@ fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
     Some(data.styles.clone())
 }
 
-fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValues>) -> bool {
-    match (old, new) {
-        (None, None) => false,
-        (Some(old), Some(new)) => !matches!(classify_style_change(old, new), StyleChange::None),
-        _ => true,
+/// What a restyled pseudo-element asks for, from least to most. The ink of its element covers a
+/// `Near` box, but may not cover a `Far` one, whose containing block can be further out.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum PseudoChange {
+    None,
+    Near,
+    Far,
+    Layout,
+}
+
+fn pseudo_change(
+    origin: &ComputedValues,
+    old: Option<&ComputedValues>,
+    new: Option<&ComputedValues>,
+) -> PseudoChange {
+    let (old, new) = match (old, new) {
+        (None, None) => return PseudoChange::None,
+        (Some(old), Some(new)) => (old, new),
+        _ => return PseudoChange::Layout,
+    };
+    match style_change(old, new) {
+        (StyleChange::None, _) => PseudoChange::None,
+        (StyleChange::Paint | StyleChange::Ink, RestyleEffect::None) => {
+            let is_near = match *new.get_box().get_position() {
+                Position::Absolute => *origin.get_box().get_position() != Position::Static,
+                Position::Fixed => false,
+                _ => !origin.get_box().display.is_contents(),
+            };
+            if is_near {
+                PseudoChange::Near
+            } else {
+                PseudoChange::Far
+            }
+        }
+        _ => PseudoChange::Layout,
     }
+}
+
+/// How a restyle shows, and what it changes in boxes and fragments. One that counts as a layout
+/// is not compared any further.
+fn style_change(old: &ComputedValues, new: &ComputedValues) -> (StyleChange, RestyleEffect) {
+    let change = classify_style_change(old, new);
+    let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
+    if !is_repaint || keeps_box_values(old, new) {
+        return (change, RestyleEffect::None);
+    }
+    #[cfg(test)]
+    BOX_STYLE_COMPARISONS.set(BOX_STYLE_COMPARISONS.get() + 1);
+    (change, RestyleEffect::between(old, new))
+}
+
+/// Of the values that boxes hold, a repaint can only change some in these structs. Everything in
+/// a recolored element inherits the color, and extracting all their box styles takes long.
+fn keeps_box_values(old: &ComputedValues, new: &ComputedValues) -> bool {
+    old.get_box() == new.get_box()
+        && old.get_effects() == new.get_effects()
+        && old.get_position() == new.get_position()
+        && old.get_inherited_box() == new.get_inherited_box()
+        && old.get_inherited_ui() == new.get_inherited_ui()
+        && old.get_svg() == new.get_svg()
+        && old.get_text() == new.get_text()
 }
 
 fn looks_like_svg(url: &str, bytes: &[u8]) -> bool {

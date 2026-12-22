@@ -136,6 +136,7 @@ pub struct InlineScratch {
     line_ranges: Vec<(usize, usize)>,
     item_extents: Vec<(f32, f32)>,
     seen_nodes: Vec<NodeId>,
+    wide_spans: Vec<NodeId>,
     active_spans: Vec<ActiveSpan>,
     relative_owners: FxHashMap<NodeId, RelativeOwner>,
     relative_line_owners: Vec<NodeId>,
@@ -191,6 +192,7 @@ impl InlineScratch {
         self.line_ranges.clear();
         self.item_extents.clear();
         self.seen_nodes.clear();
+        self.wide_spans.clear();
         self.active_spans.clear();
         self.relative_owners.clear();
         self.relative_line_owners.clear();
@@ -1299,6 +1301,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         if is_floated_letter { ctx.fragments.register_letter_node(node, fragment); } else { ctx.fragments.register_inline_node(node, fragment); }
         if ctx.boxes.is_split_inline(node) { ctx.fragments.register_split_part(node, fragment); }
     }
+    ctx.fragments.note_wide_spans(&s.wide_spans);
     let cb = ctx.fragments.get(fragment).map_or(rect, |f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } });
     let viewport = ctx.doc.map_or(
         PhysicalSize { width: space.available.inline, height: space.available.block },
@@ -1354,7 +1357,7 @@ fn inline_bidi_wrap(doc: Option<&wave_dom::Document>, node: Option<NodeId>, dire
 /// Whether an inline element reports only its own padding, border and font box. Nothing of its
 /// own paints, moves or stacks, so its rect may take in the border boxes of its children.
 fn inline_is_plain(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyle) -> bool {
-    if style.has_inline_edges() || style.position != PositionKind::Static || style.creates_stacking_context(false) {
+    if !style.joins_children() {
         return false;
     }
     let (Some(doc), Some(node_id)) = (ctx.doc, node_id) else { return false };
@@ -4176,12 +4179,12 @@ fn span_own_range(span: &ActiveSpan, block: f32, line_ascent: f32, line_descent:
 }
 
 /// The range a span reports: a plain span reports the union with its children's border boxes, and
-/// any other span only its own padding, border and font box.
-fn span_report_range(span: &ActiveSpan, block: f32, line_ascent: f32, line_descent: f32, mode: WritingMode) -> (f32, f32) {
-    if span.plain && span.union_ok {
-        return (span.top, span.bottom);
-    }
-    span_own_range(span, block, line_ascent, line_descent, mode)
+/// any other span only its own box. A span for which that differs is noted in `wide`.
+fn span_report_range(wide: &mut Vec<NodeId>, span: &ActiveSpan, block: f32, line_ascent: f32, line_descent: f32, mode: WritingMode) -> (f32, f32) {
+    let own = span_own_range(span, block, line_ascent, line_descent, mode);
+    let joined = if span.union_ok { (span.top, span.bottom) } else { own };
+    if joined != own { wide.extend(span.node); }
+    if span.plain { joined } else { own }
 }
 
 /// Close span `span` into its parent span on this line: a child that counts widens the parent's
@@ -4222,7 +4225,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
                 let is_own = |span: &ActiveSpan| span.node == edge.node_id && span.generated_by == edge.generated_by;
                 let Some(pos) = s.active_spans.iter().rposition(is_own) else { continue };
                 let span = s.active_spans.remove(pos);
-                let range = span_report_range(&span, block, line_ascent, line_descent, mode);
+                let range = span_report_range(&mut s.wide_spans, &span, block, line_ascent, line_descent, mode);
                 push_span_up(&mut s.active_spans, pos, &span, range);
                 emit_span_decoration(s, span, range, container, style, edge.cut_end);
             }
@@ -4238,7 +4241,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
             span.max_x = span.max_x.max(end);
         }
         let width = (span.max_x - span.min_x).max(0.0);
-        let range = span_report_range(&span, block, line_ascent, line_descent, mode);
+        let range = span_report_range(&mut s.wide_spans, &span, block, line_ascent, line_descent, mode);
         push_span_up(&mut s.active_spans, index, &span, range);
         emit_span_decoration(s, span, range, container, style, true);
         s.active_spans[index].cut_start = true;
