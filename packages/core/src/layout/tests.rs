@@ -103,6 +103,7 @@ mod stylo_extraction;
 mod stylo_properties;
 mod inline_floats;
 mod split_inline;
+mod subgrid_axes;
 mod subgrid_items;
 mod subgrid_orthogonal;
 mod svg_descendant_rect;

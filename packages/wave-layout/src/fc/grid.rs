@@ -350,7 +350,8 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
-    let fixed_rows = fixed_row_tracks(&row_defs, space.pct_block);
+    let fixed_rows = item_row_tracks(&row_defs, nr, row_gap, container_block_basis);
+    let fixed_cols = fixed_row_tracks(&col_defs, space.pct_inline);
     let (mut items, _) = collect(
         ctx,
         id,
@@ -358,7 +359,9 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         nc,
         nr,
         &fixed_rows,
+        &fixed_cols,
         row_gap,
+        gap,
         &col_names,
         &row_names,
         container_block_basis,
@@ -708,7 +711,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             row_names = merge_subgrid_names(names, &row_names);
         }
     }
-    let fixed_rows = fixed_row_tracks(&row_defs, definite_b);
+    let fixed_rows = item_row_tracks(&row_defs, nr, gap_r, definite_b);
+    let fixed_cols = fixed_row_tracks(&col_defs, Some(content_i));
     let mut item_space = space.clone();
     item_space.pct_inline = Some(content_i);
     item_space.orthogonal = false;
@@ -721,7 +725,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         nc,
         nr,
         &fixed_rows,
+        &fixed_cols,
         gap_r,
+        gap_c,
         &col_names,
         &row_names,
         None,
@@ -1516,7 +1522,9 @@ fn collect(
     nc: usize,
     nr: usize,
     row_fixed: &[Option<f32>],
+    col_fixed: &[Option<f32>],
     row_gap: f32,
+    col_gap: f32,
     col_names: &[Vec<String>],
     row_names: &[Vec<String>],
     block_basis_fallback: Option<f32>,
@@ -1592,16 +1600,34 @@ fn collect(
             }
         });
         let row_start = row.start.map_or(0, |v| v.max(0) as usize);
-        let block_basis =
-            row_span_basis(row_fixed, row_start, row.span, row_gap).or(block_basis_fallback);
+        let col_start = col.start.map_or(0, |v| v.max(0) as usize);
+        let child_mode = child_style.writing_mode;
+        let child_dir = child_style.direction;
+        let (row_axis, _) = map_axis(mode, dir, child_mode, child_dir, Axis::Rows);
+        let (col_axis, _) = map_axis(mode, dir, child_mode, child_dir, Axis::Columns);
+        let span_along = |axis: Axis| match axis {
+            Axis::Columns => (col_start, col.span),
+            Axis::Rows => (row_start, row.span),
+        };
+        let block_basis = if row_axis == Axis::Columns {
+            row_span_basis(col_fixed, col_start, col.span, col_gap)
+        } else {
+            row_span_basis(row_fixed, row_start, row.span, row_gap)
+        }
+        .or(block_basis_fallback);
         let child_space = if oof {
             None
         } else {
-            let (tracks, gutter) = match space.subgrid_rows.as_ref() {
-                Some(parent) => (parent.track_sizes.as_slice(), parent.gutter),
-                None => (&[][..], row_gap),
-            };
-            row_subgrid_space(child_style, space, row_start, row.span, tracks, gutter)
+            child_subgrid_space(
+                child_style,
+                space,
+                row_axis,
+                col_axis,
+                span_along(row_axis),
+                span_along(col_axis),
+                row_gap,
+                col_gap,
+            )
         };
         let measure_space = child_space.as_ref().unwrap_or(space);
         let contribution = if oof {
@@ -1673,6 +1699,59 @@ fn probe_orthogonal_block(
     cs.subgrid_cols = None;
     cs.subgrid_rows = None;
     ctx.probe(id, &cs).block_size(s.writing_mode)
+}
+
+fn parent_tracks(space: &ConstraintSpace, axis: Axis, gap_c: f32, gap_r: f32) -> (&[f32], f32) {
+    match axis {
+        Axis::Columns => space
+            .subgrid_cols
+            .as_ref()
+            .map_or((&[][..], gap_c), |parent| {
+                (parent.track_sizes.as_slice(), parent.gutter)
+            }),
+        Axis::Rows => space
+            .subgrid_rows
+            .as_ref()
+            .map_or((&[][..], gap_r), |parent| {
+                (parent.track_sizes.as_slice(), parent.gutter)
+            }),
+    }
+}
+
+fn child_subgrid_space(
+    child_style: &BoxStyle,
+    space: &ConstraintSpace,
+    row_axis: Axis,
+    col_axis: Axis,
+    row_place: (usize, usize),
+    col_place: (usize, usize),
+    row_gap: f32,
+    col_gap: f32,
+) -> Option<ConstraintSpace> {
+    let (tracks, gutter) = parent_tracks(space, row_axis, col_gap, row_gap);
+    let (rs, rspan) = row_place;
+    let row_sub = row_subgrid_space(child_style, space, rs, rspan, tracks, gutter);
+    let col_sub = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
+    if row_sub.is_none() && !col_sub {
+        return None;
+    }
+    let mut cs = row_sub.unwrap_or_else(|| space.clone());
+    if col_sub {
+        let (col_tracks, col_gutter) = parent_tracks(space, col_axis, col_gap, row_gap);
+        let (cs_start, cs_span) = col_place;
+        let span = cs_span.max(1);
+        let end = cs_start.saturating_add(span).min(col_tracks.len());
+        let sizes = if cs_start < end {
+            col_tracks[cs_start..end].to_vec()
+        } else {
+            vec![0.0; span]
+        };
+        cs.subgrid_cols = Some(SubgridTracks {
+            track_sizes: sizes,
+            gutter: col_gutter,
+        });
+    }
+    Some(cs)
 }
 
 /// A row-subgrid child is measured with the parent rows it spans as its inherited rows.
@@ -5435,6 +5514,65 @@ fn fixed_row_tracks(defs: &[TrackSize], basis: Option<f32>) -> Vec<Option<f32>> 
             _ => None,
         })
         .collect()
+}
+
+/// Per-row block sizes when every track is px, percent or fr and the block size is definite.
+fn item_row_tracks(
+    defs: &[TrackSize],
+    count: usize,
+    gap: f32,
+    available: Option<f32>,
+) -> Vec<Option<f32>> {
+    let count = count.max(1);
+    if let Some(sizes) = definite_row_sizes(defs, count, gap, available) {
+        return sizes.into_iter().map(Some).collect();
+    }
+    let mut out = fixed_row_tracks(defs, available);
+    out.resize(count, None);
+    out
+}
+
+/// Resolved row track sizes when every track is definite (px, percent or fr).
+fn definite_row_sizes(
+    defs: &[TrackSize],
+    count: usize,
+    gap: f32,
+    available: Option<f32>,
+) -> Option<Vec<f32>> {
+    let count = count.max(1);
+    let mut sizes = vec![0.0; count];
+    let (mut flex, mut fixed) = (0.0, 0.0);
+    for i in 0..count {
+        match defs.get(i).unwrap_or(&TrackSize::Auto) {
+            TrackSize::Px(v) => {
+                sizes[i] = v.max(0.0);
+                fixed += sizes[i];
+            }
+            TrackSize::Percent(v) => {
+                let avail = available?;
+                sizes[i] = (avail * v).max(0.0);
+                fixed += sizes[i];
+            }
+            TrackSize::Calc { px, pct } => {
+                let avail = available?;
+                sizes[i] = (px + avail * pct).max(0.0);
+                fixed += sizes[i];
+            }
+            TrackSize::Fr(v) => flex += v.max(0.0),
+            _ => return None,
+        }
+    }
+    if flex > 0.0 {
+        let avail = available?;
+        let gaps = gap * count.saturating_sub(1) as f32;
+        let unit = (avail - gaps - fixed).max(0.0) / flex;
+        for i in 0..count {
+            if let Some(TrackSize::Fr(v)) = defs.get(i) {
+                sizes[i] = unit * v.max(0.0);
+            }
+        }
+    }
+    Some(sizes)
 }
 fn row_span_basis(fixed: &[Option<f32>], start: usize, span: usize, gap: f32) -> Option<f32> {
     let end = start.saturating_add(span).min(fixed.len());

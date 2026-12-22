@@ -77,6 +77,7 @@ struct SubgridFrame {
     row_names: Vec<Vec<String>>,
     nc: usize,
     nr: usize,
+    row_sizes: Option<Vec<f32>>,
     mode: WritingMode,
     dir: Direction,
     align_items: AlignValue,
@@ -127,8 +128,8 @@ fn physical_axis(mode: WritingMode, axis: Axis) -> Axis {
 }
 
 fn axis_starts_high(mode: WritingMode, dir: Direction, axis: Axis) -> bool {
-    if physical_axis(mode, axis) != Axis::Columns {
-        return false;
+    if physical_axis(mode, axis) == Axis::Rows {
+        return mode.is_vertical() && dir == Direction::Rtl;
     }
     if mode.is_vertical() {
         mode.starts_right()
@@ -548,6 +549,50 @@ fn build_child_frame(
         .max(area_extent(child_style, Axis::Rows))
         .max(1)
     };
+    let parent_row_span = if axes.pr == Axis::Rows {
+        parent.row_sizes.as_ref().and_then(|sizes| {
+            let start = axes.pr_start;
+            let end = start.saturating_add(axes.pr_span).min(sizes.len());
+            (start < end).then(|| {
+                sizes[start..end].iter().sum::<f32>() + parent.gap_r * (end - start - 1) as f32
+            })
+        })
+    } else {
+        None
+    };
+    let child_pb = logical(
+        add(
+            child_style
+                .padding
+                .map(|v| v.resolve_or_zero(None).max(0.0)),
+            child_style.border.map(|v| v.max(0.0)),
+        ),
+        mode,
+        dir,
+    );
+    let child_inset_b = child_pb.block_start + child_pb.block_end;
+    let explicit_block = axis_value(child_style, mode, Axis::Rows)
+        .resolve(None)
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(child_style, v.max(0.0), child_inset_b));
+    let row_sizes = if subgrid_rows {
+        if axes.pr == Axis::Rows {
+            parent.row_sizes.as_ref().map(|sizes| {
+                let start = axes.pr_start;
+                let end = start.saturating_add(axes.pr_span).min(sizes.len());
+                if start < end {
+                    sizes[start..end].to_vec()
+                } else {
+                    Vec::new()
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        let defs = expanded_tracks(&child_style.grid_template_rows, None, None, None, gap_r);
+        definite_row_sizes(&defs, nr, gap_r, explicit_block.or(parent_row_span))
+    };
     let (insets_i, insets_b) = frame_insets(child_style, mode, dir);
     let col_edge = root_axis_edge(
         axes.box_map_c,
@@ -581,6 +626,7 @@ fn build_child_frame(
         row_names,
         nc,
         nr,
+        row_sizes,
         mode,
         dir,
         align_items: child_style.align_items,
@@ -635,14 +681,23 @@ fn build_contribution_item(
     area: Area,
     root: &RootTracks<'_>,
 ) -> Option<Item> {
-    let block_basis = frame.map_r.and_then(|m| {
-        if m.root == Axis::Rows {
-            let (rs, rspan) = m.range(area.y, area.row_span);
-            row_span_basis(root.fixed_rows, rs, rspan, root.gap_r)
-        } else {
-            None
+    let block_basis = match frame.map_r {
+        Some(m) => {
+            if m.root == Axis::Rows {
+                let (rs, rspan) = m.range(area.y, area.row_span);
+                row_span_basis(root.fixed_rows, rs, rspan, root.gap_r)
+            } else {
+                None
+            }
         }
-    });
+        None => frame.row_sizes.as_ref().and_then(|sizes| {
+            let start = area.y;
+            let end = start.saturating_add(area.row_span).min(sizes.len());
+            (start < end).then(|| {
+                sizes[start..end].iter().sum::<f32>() + frame.gap_r * (end - start - 1) as f32
+            })
+        }),
+    };
     let measure_block = axes.parent_map_r.is_some_and(|m| m.root == Axis::Columns);
     let c = contribution(
         ctx,
@@ -917,6 +972,7 @@ pub(super) fn collect_subgrid_items(
         row_names: root.row_names.to_vec(),
         nc: root.cols.max(1),
         nr: root.rows.max(1),
+        row_sizes: None,
         mode: root.style.writing_mode,
         dir: root.style.direction,
         align_items: root.style.align_items,
