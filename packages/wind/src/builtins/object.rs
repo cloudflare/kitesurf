@@ -353,7 +353,6 @@ fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
         return Ok(ok);
     }
     if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 { return Ok(false); }
-    if is_array && index >= crate::builtins::MAX_DENSE_ARRAY_LEN { let ok = define_atom(vm, id, atom, desc)?; if ok { sync_array_length(vm, id, index + 1); } return Ok(ok); }
     let mut next = vm.heap.header(id);
     let elements = match next.elements { Some(e) => e, None => { let e = vm.heap.alloc_elements(ElementsKind::Empty); next.elements = Some(e); vm.heap.set_header(id, &next); e } };
     vm.heap.elements.set_elem(elements, index, desc.value.unwrap_or(Value::UNDEFINED));

@@ -13,6 +13,11 @@ use super::arena::Arena;
 use crate::builtins::MAX_DENSE_ARRAY_LEN;
 use crate::value::{ElementsId, Value};
 
+/// Arrays stay dense within `MAX_DENSE_ARRAY_LEN` and `DENSE_MAX_GAP` holes after
+/// the end; writes beyond either bound switch to sparse storage, and lengths
+/// beyond the cap become sparse without allocating dense slots.
+pub const DENSE_MAX_GAP: u32 = 1024;
+
 /// Sparse elements map keyed by array index plus the logical array length.
 #[derive(Clone, Debug, Default)]
 pub struct SparseElements {
@@ -173,7 +178,9 @@ impl ElementsKind {
 
     #[inline(never)]
     fn set_slow(&mut self, index: u32, value: Value) {
-        if index >= MAX_DENSE_ARRAY_LEN {
+        if index >= MAX_DENSE_ARRAY_LEN
+            || index as usize > self.len() as usize + DENSE_MAX_GAP as usize
+        {
             self.set_sparse(index, value);
             return;
         }

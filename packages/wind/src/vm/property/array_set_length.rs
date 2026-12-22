@@ -13,15 +13,15 @@ use super::super::MAX_DENSE_ARRAY_LEN;
 use super::{array_length, bump_proto_if_needed};
 
 fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
-    if length == 0 || length > MAX_DENSE_ARRAY_LEN {
+    if length == 0 {
         return;
     }
-    let holes = vm
-        .heap
-        .alloc_elements(crate::heap::ElementsKind::PackedValues(vec![
-            Value::EMPTY;
-            length as usize
-        ]));
+    let kind = if length > MAX_DENSE_ARRAY_LEN {
+        crate::heap::ElementsKind::Sparse(crate::heap::SparseElements::with_len(length))
+    } else {
+        crate::heap::ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+    };
+    let holes = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(holes);
     vm.heap.set_header(id, &header);
@@ -63,8 +63,8 @@ pub(super) fn set_array_length(
         final_len = stop.saturating_add(1);
         blocked = true;
     }
-    if final_len > MAX_DENSE_ARRAY_LEN || vm.heap.header(id).shape == ShapeId::DICT {
-        let aux = crate::builtins::reflect::ensure_dict(vm, id)?;
+    if vm.heap.header(id).shape == ShapeId::DICT {
+        let aux = vm.heap.header(id).aux;
         if let Some(mut dict) = vm.heap.dicts.get_raw_mut(aux) {
             let flags = dict
                 .get(length_atom)
@@ -77,6 +77,12 @@ pub(super) fn set_array_length(
             );
         }
         bump_proto_if_needed(vm, id);
+    } else if final_len > MAX_DENSE_ARRAY_LEN
+        && let Some(elements_id) = vm.heap.header(id).elements
+        && let Some(mut kind) = vm.heap.elements.get_mut(elements_id)
+        && !matches!(&*kind, crate::heap::ElementsKind::Sparse(_))
+    {
+        kind.make_sparse(final_len);
     }
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
@@ -112,7 +118,16 @@ pub(super) fn set_array_length(
         }
         crate::heap::ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
         crate::heap::ElementsKind::Sparse(map) => {
-            map.retain(|key, _| *key < final_len);
+            let old_len = map.length();
+            if final_len < old_len {
+                if old_len - final_len <= 64 {
+                    for key in final_len..old_len {
+                        map.remove(&key);
+                    }
+                } else {
+                    map.retain(|key, _| *key < final_len);
+                }
+            }
             map.set_length(final_len);
         }
         crate::heap::ElementsKind::Empty => {

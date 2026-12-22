@@ -106,7 +106,7 @@ pub const MAX_TIER_UP_INTERVAL: u32 = 65_536;
 /// Maximum Proxy hops followed by one iterative property or callability walk.
 pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 /// Maximum dense element slots materialized by array length growth.
-pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
+pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
 pub const FUEL_EXHAUSTED_MESSAGE: &str =

@@ -154,6 +154,72 @@ fn map_constructs_species_before_applying_materialize_cap() {
 }
 
 #[test]
+fn large_and_sparse_arrays_keep_their_length() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var a=[]; a[1e9]=1; [a.length, a[1e9], a.hasOwnProperty(0)].join(',')",
+            "1000000001,1,false",
+        ),
+        (
+            "var b=new Array(1e9); b[999999999]=5; var p=b.pop(); [p,b.length,b[999999999]].join(',')",
+            "5,999999999,",
+        ),
+        (
+            "var c=[1,2,3]; c.length=1e9; var l=c.length; var n=c.push(4); [l,n,c.length,c[1e9]].join(',')",
+            "1000000000,1000000001,1000000001,4",
+        ),
+        (
+            "var d=[]; d.length=4294967295; [d.length,d[0],d.hasOwnProperty(0)].join(',')",
+            "4294967295,,false",
+        ),
+        (
+            "var f=[]; for(var i=1023;i>=0;i--) f[i]=i; [f.length,f[0],f[1023],f.hasOwnProperty(500)].join(',')",
+            "1024,0,1023,true",
+        ),
+        (
+            "var e=[]; for(var i=100000;i>=0;i--) e[i]=i; [e.length,e[0],e[50000],e[100000],e.hasOwnProperty(7)].join(',')",
+            "100001,0,50000,100000,true",
+        ),
+        (
+            "var g=new Array(100000); Object.defineProperty(Array.prototype,99999,{get:function(){return 42},configurable:true}); var v=g[99999]; delete Array.prototype[99999]; [v,99999 in g,g.hasOwnProperty(99999)].join(',')",
+            "42,false,false",
+        ),
+        (
+            "var arr=[]; for(var i=0;i<100000;i++)arr.push(i); var fz=Object.freeze(arr); var r=[fz.length,fz[99999],Object.isFrozen(fz),Object.isSealed(fz)]; try{fz.push(1); r.push('ok')}catch(e){r.push(e.name)} r.join(',')",
+            "100000,99999,true,true,TypeError",
+        ),
+        (
+            "var arr=[]; for(var i=0;i<100000;i++)arr.push(i); var sl=Object.seal(arr); var r=[sl.length,sl[99999],Object.isSealed(sl),Object.isFrozen(sl)]; try{sl.push(1); r.push('ok')}catch(e){r.push(e.name)} r.join(',')",
+            "100000,99999,true,false,TypeError",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn sparse_and_hole_arrays_allocate_only_their_storage() {
+    for source in [
+        "var a=[]; a[1e9]=1;",
+        "var a=new Array(1e9);",
+        "var a=[]; a.length=1e9;",
+        "var a=[]; a.length=4294967295;",
+        "var a=new Array(100000);",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let before = engine.realm().vm.heap.live_bytes();
+        engine.eval_script(source).expect(source);
+        let after = engine.realm().vm.heap.live_bytes();
+        assert!(
+            after.saturating_sub(before) < 4 * 1024 * 1024,
+            "{source}: grew by {} bytes",
+            after.saturating_sub(before)
+        );
+    }
+}
+
+#[test]
 fn flat_is_iterative_for_deep_nesting() {
     let rows: &[(&str, &str)] = &[
         (

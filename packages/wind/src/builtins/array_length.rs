@@ -94,7 +94,7 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
                     ElementsKind::PackedI32(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
-                    ElementsKind::Sparse(map) => { map.retain(|k, _| *k < final_len); map.set_length(final_len); }
+                    ElementsKind::Sparse(map) => { let old = map.length(); if final_len < old { if old - final_len <= 64 { for k in final_len..old { map.remove(&k); } } else { map.retain(|k, _| *k < final_len); } } map.set_length(final_len); }
                     ElementsKind::Empty => {}
                 }
             }
