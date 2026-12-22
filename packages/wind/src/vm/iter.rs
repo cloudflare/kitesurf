@@ -62,7 +62,11 @@ pub(crate) use protocol::get_iterator;
 use protocol::{iterator_pair, returns_receiver};
 pub(crate) use protocol::protocol_step;
 mod resume;
-pub(crate) use resume::{abandon_generator, call_next, finish_generator};
+pub(crate) use resume::{
+    abandon_generator, call_next, finish_generator, generator_of_loop, start_step, yield_plain,
+};
+mod result;
+pub(crate) use result::{iter_result_shape, make_iter_result};
 
 fn push_state(
     vm: &mut Vm,
@@ -294,7 +298,6 @@ pub(crate) use iter_gen::{
 };
 
 #[rustfmt::skip] mod gen_impl {
-use smallvec::SmallVec;
 use super::*;
 
 pub(super) const GEN_META: usize = 10;
@@ -464,9 +467,12 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
     saved.clear(); push_meta(&mut saved, frame.closure, frame.argc, meta);
     let start = (frame.reg_base as usize).min(vm.regs.len());
     let count = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
-    saved.extend_from_slice(&vm.regs[start..(start + count).min(vm.regs.len())]);
-    saved.resize(GEN_META + count, Value::UNDEFINED);
+    let end = (start + count).min(vm.regs.len());
+    // Closing the captured variables reads them from the registers, which are empty afterwards.
+    // They are moved and not copied for the reason that `move_values` gives.
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
+    saved.extend(vm.regs[start..end].iter_mut().map(core::mem::take));
+    saved.resize(GEN_META + count, Value::UNDEFINED);
     // A closure can overwrite a captured variable while the frame waits. The cell has the
     // current value then, and a copy here would only keep the old one alive.
     for &(offset, _) in &saved_upvalues { if let Some(slot) = saved.get_mut(GEN_META + usize::from(offset)) { *slot = Value::UNDEFINED; } }
@@ -681,7 +687,7 @@ pub(super) fn complete_generator(vm: &mut Vm, payload: u32) {
         d.saved_upvalues.clear();
     }
 }
-pub(super) fn gen_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> { property_cold::make_iter_result(vm, value, done) }
+pub(super) fn gen_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> { make_iter_result(vm, value, done) }
 fn is_async_frame(vm: &Vm, payload: u32) -> bool { vm.heap.generators.get_raw(payload).is_some_and(|d| d.queue.is_some()) }
 /// The result of a finished body. Async generators build the object only when the request
 /// that it answers is settled.
@@ -774,7 +780,7 @@ pub(super) fn suspension(vm: &Vm, payload: u32) -> Option<Suspension> {
 pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, mut saved: Vec<Value>, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Ran, JsError> {
     let closure_id = saved_get(&saved, META_CLOSURE).as_object().ok_or_else(|| type_error("invalid generator closure"))?;
     let argc = saved_argc(&saved);
-    let regs_slice = saved.get(GEN_META..).unwrap_or(&[]);
+    let regs_slice = saved.get_mut(GEN_META..).unwrap_or_default();
     let header = vm.heap.header(closure_id);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
     let base = vm.register_top();
@@ -786,8 +792,7 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     let place = Place { pc: meta.pc, flags, cold_idx, ..Place::new(base, usize::from(argc)) };
     crate::vm::call::push_frame(vm, chunk, closure_id, place);
     vm.claim_registers(base + regs_len);
-    vm.regs[base..base + regs_slice.len()].copy_from_slice(regs_slice);
-    vm.regs[base + regs_slice.len()..base + regs_len].fill(Value::UNDEFINED);
+    resume::move_back(regs_slice, &mut vm.regs[base..base + regs_len]);
     let saved_upvalues = if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Executing;
         saved.clear(); d.saved = saved;
@@ -862,7 +867,7 @@ fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, o
 pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
     let payload = vm.heap.header(gen_id).payload as u32;
     let (state, saved) = match vm.heap.generators.get_raw(payload) {
-        Some(d) => (d.state, SmallVec::<[Value; GEN_META]>::from_slice(d.saved.get(..GEN_META).unwrap_or(&[]))), None => return gen_result(vm, Value::UNDEFINED, true).map(Ok),
+        Some(d) => (d.state, d.saved.first_chunk::<GEN_META>().copied().unwrap_or_default()), None => return gen_result(vm, Value::UNDEFINED, true).map(Ok),
     };
     if state == GeneratorState::Completed {
         return match op {

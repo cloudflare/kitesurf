@@ -14,7 +14,7 @@ use crate::error::ErrorKind;
 use crate::heap::{NativeSlots, ObjectKind, ReactionTarget};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, get_property, is_callable, value_is_constructor};
+use crate::vm::{Vm, get_property, is_callable, lookup_data, value_is_constructor};
 
 use super::{functions, reactions, state};
 
@@ -214,7 +214,14 @@ fn get_shared(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: At
     object_get(vm, host, holder, atom, target)
 }
 
+/// Most objects that settle a promise have no `then`, such as the results of an iterator. For
+/// their prototypes a cache knows that. It gives no answer where finding out runs other code.
 pub(super) fn get_then(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
+    if let Some(id) = target.as_object()
+        && let Some(then) = lookup_data(vm, id, vm.atom_then)
+    {
+        return Ok(then);
+    }
     get_shared(vm, host, target, vm.atom_then)
 }
 

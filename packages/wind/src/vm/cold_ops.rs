@@ -227,9 +227,19 @@ pub(crate) fn exec_ext(
     // Loops and generators run these once per value, and often do less than what follows. All
     // they call keeps its own values alive.
     if op_byte == ExtOp::IterStep as u8 {
+        let iter = base + usize::from(args.arg0 >> 8);
+        if let Some(generator) = iter::generator_of_loop(vm, iter)
+            && iter::start_step(vm, generator, instr_pc + 2)
+        {
+            return ExtOutcome::Pushed;
+        }
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
     if op_byte == ExtOp::Yield as u8 {
+        let source = base + usize::from(args.b0());
+        if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {
+            return outcome;
+        }
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
     let Some(op) = decode_extop(op_byte) else {

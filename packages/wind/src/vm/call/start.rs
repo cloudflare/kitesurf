@@ -125,21 +125,21 @@ pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
 /// before anything can allocate.
 #[inline(always)]
 pub(super) fn push(vm: &mut Vm, target: &Target, place: Place) -> CallFrame {
-    let frame = prepare(vm, target, place);
+    let frame = prepare::<true>(vm, target, place);
     vm.frames.push(frame);
     frame
 }
 
-/// Makes room for the registers of `target` and gives every parameter a value. Only arguments
-/// that were passed may be in place already.
+/// Makes room for the registers of `target`. With `STARTS` every parameter gets a value, where
+/// arguments that were passed may be in place already. A suspended function has all its values.
 #[inline(always)]
-fn prepare(vm: &mut Vm, target: &Target, place: Place) -> CallFrame {
+fn prepare<const STARTS: bool>(vm: &mut Vm, target: &Target, place: Place) -> CallFrame {
     let entry = target.entry;
     let first_free = place.base + 1 + place.argc;
     let first_local = place.base + 1 + entry.parameters();
     let end = first_free.max(place.base + entry.registers());
     make_room(vm, end);
-    if first_free < first_local {
+    if STARTS && first_free < first_local {
         clear(vm, first_free, first_local);
     }
     #[cfg(test)]
@@ -220,7 +220,7 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
         cold_idx: stub.cold_idx,
         ..Place::new(stub.reg_base as usize, usize::from(stub.argc))
     };
-    let frame = prepare(vm, &target, place);
+    let frame = prepare::<true>(vm, &target, place);
     if let Some(running) = vm.frames.last_mut() {
         *running = frame;
     }
@@ -240,10 +240,20 @@ fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
 
 /// Pushes the frame of a suspended function, whose registers the caller then has to fill. `None`
 /// leaves everything as it was, for code that is not loaded or that suspends in another way.
+#[inline(never)]
 pub(crate) fn push_suspended(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
+    push_generator(vm, closure, place)
+}
+
+/// The same for the usual step of a generator. That does so little that another call, which has
+/// to pass the frame through memory, would show.
+#[inline(always)]
+pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
     let (index, chunk, _) = closure_parts(vm, closure)?;
     let target = find(vm, closure, index, chunk, Entry::RESUMES)?;
-    Some(push(vm, &target, place))
+    let frame = prepare::<false>(vm, &target, place);
+    vm.frames.push(frame);
+    Some(frame)
 }
 
 impl Vm {

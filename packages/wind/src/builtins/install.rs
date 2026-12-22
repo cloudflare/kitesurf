@@ -163,6 +163,7 @@ pub fn install_all(
     super::generator::install_iterator_builtins(vm);
     intrinsics.generator = vm.intrinsics.generator;
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
+    intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;

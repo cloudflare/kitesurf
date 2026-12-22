@@ -212,6 +212,41 @@ fn errors_reach_the_catch_around_the_await_or_the_promise() {
     ]);
 }
 
+/// The cache that says which prototypes have no `then` must notice when one gets it. Each row
+/// asks for the usual answer first.
+#[test]
+fn a_then_that_appears_later_is_found() {
+    let usual = "const p = Object.prototype; for (let i = 0; i < 3; i++) await { i };";
+    let value = format!(
+        "{usual} p.then = function (done) {{ delete p.then; done('own') }}; \
+         const first = await {{}}; return [first, (await {{ k: 1 }}).k].join()"
+    );
+    let getter = format!(
+        "{usual} Object.defineProperty(p, 'then', {{ configurable: true, \
+         get() {{ delete p.then; return done => done('got') }} }}); \
+         const first = await {{}}; return [first, (await {{ k: 2 }}).k].join()"
+    );
+    let generator = format!(
+        "{usual} const it = (async function* () {{ yield 1; yield 2; yield 3 }})(); \
+         await it.next(); p.then = function (done) {{ delete p.then; done('step ' + this.value) }}; \
+         return [await it.next(), (await it.next()).value].join()"
+    );
+    check(&[
+        (value.as_str(), "own,1"),
+        (getter.as_str(), "got,2"),
+        (generator.as_str(), "step 2,3"),
+        ("return (await { then: 5 }).then", "5"),
+        (
+            "return await Object.create({ then(done) { done('up') } })",
+            "up",
+        ),
+        (
+            "const o = Object.create(null); o.k = 3; return (await o).k",
+            "3",
+        ),
+    ]);
+}
+
 /// Functions with more variables than an instruction can name keep the rest elsewhere. For
 /// those an `await` keeps everything.
 #[test]
