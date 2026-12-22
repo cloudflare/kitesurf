@@ -263,15 +263,23 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let mut margin = margin_raw.map(|v| v.unwrap_or(0.0));
     let (pad_log, border_log) = (logical_f32(padding, mode, dir), logical_f32(border, mode, dir));
     let (pb_inline, pb_block) = (padding[1] + padding[3] + border[1] + border[3], padding[0] + padding[2] + border[0] + border[2]);
+    // A parent that fixes the inline size has applied the width and its limits already. Only a grid
+    // that measures its rows skips the limits, so those without a percentage still count here.
+    let own_limit = |value: LengthPctAuto| {
+        let applied = space.used_inline.is_some() && value.has_percentage();
+        if applied { None } else { value.resolve(Some(inline_basis)) }
+    };
     let (min_inline, max_inline) = (
-        min_inline_style.resolve(Some(inline_basis)).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
-        max_inline_style.resolve(Some(inline_basis)).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
+        own_limit(min_inline_style).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
+        own_limit(max_inline_style).map(|v| box_border_size(style, v.max(0.0), pb_inline)),
     );
     let intrinsic_inline = matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. })
         || (inline_style.is_auto() && space.orthogonal);
-    let measured_inline = intrinsic_inline.then(|| measure_flex(ctx, box_id, space));
+    let measured_inline = (intrinsic_inline && space.used_inline.is_none()).then(|| measure_flex(ctx, box_id, space));
     let auto_content_inline = (inline_basis - margin[1] - margin[3] - pb_inline).max(0.0);
-    let content_inline_pre = if let Some(value) = inline_style.resolve(Some(inline_basis)) {
+    let content_inline_pre = if let Some(used) = space.used_inline {
+        used.max(0.0)
+    } else if let Some(value) = inline_style.resolve(Some(inline_basis)) {
         box_border_size(style, value.max(0.0), pb_inline) - pb_inline
     } else if let Some(sizes) = measured_inline {
         match inline_style {
@@ -280,8 +288,6 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             LengthPctAuto::CalcSize { .. } => inline_style.calc_size_basis(sizes.min_content, sizes.max_content, auto_content_inline, Some(inline_basis)).unwrap_or(auto_content_inline),
             _ => sizes.max_content.min(auto_content_inline).max(sizes.min_content),
         }.max(0.0)
-    } else if let Some(used) = space.used_inline {
-        used.max(0.0)
     } else { auto_content_inline };
     let width_definite = inline_style.resolve(Some(inline_basis)).is_some() || matches!(inline_style, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
     let border_inline = clamp_border(content_inline_pre + pb_inline, min_inline, max_inline, pb_inline);
@@ -722,15 +728,21 @@ mod helpers {
             let clamped = intrinsic_min.min(max_main).min(specified);
             min_main = min_main.max(clamped);
         }
-        let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { value }
+        let cross_pre = if cfg.is_row { 0.0 } else if let Some(value) = cross_prop { clamp_size(value, min_cross, max_cross) }
         else if align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap == FlexWrap::NoWrap {
             clamp_size((cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross)
         } else if ortho {
             clamp_size(ortho_cross, min_cross, max_cross)
         } else {
-            let intrinsic = ctx.measure_intrinsic(child, &measure);
+            let intrinsic = ctx.measure_for_width(child, &measure, cross_style);
             let fit = intrinsic.max_content.max(0.0).min(cfg.content_inline.max(intrinsic.min_content.max(0.0)));
-            clamp_size(fit, min_cross, max_cross)
+            let size = match cross_style {
+                LengthPctAuto::MinContent => intrinsic.min_content,
+                LengthPctAuto::MaxContent => intrinsic.max_content,
+                LengthPctAuto::CalcSize { .. } => cross_style.calc_size_basis(intrinsic.min_content, intrinsic.max_content, cfg.content_inline, Some(cfg.content_inline)).unwrap_or(fit),
+                _ => fit,
+            };
+            clamp_size(size.max(0.0), min_cross, max_cross)
         };
         let frag = None;
         let mut probed_height = None;

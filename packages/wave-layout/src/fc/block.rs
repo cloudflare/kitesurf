@@ -913,10 +913,17 @@ mod inner {
                         let block = measure_orthogonal_block(self.ctx, child, style, &space);
                         (block - pb_inline).max(0.0).max(min_w).min(max_w)
                     } else {
-                        let intrinsic = measure_box(self.ctx, child, &space);
+                        let intrinsic = self.ctx.measure_for_width(child, &space, inline_style);
                         let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
-                        let shrink = intrinsic.max_content.max(intrinsic.min_content).min(available).max(intrinsic.min_content);
-                        shrink.max(min_w).min(max_w).max(0.0)
+                        let max_content = intrinsic.max_content.max(intrinsic.min_content);
+                        let shrink = max_content.min(available).max(intrinsic.min_content);
+                        let size = match inline_style {
+                            LengthPctAuto::MinContent => intrinsic.min_content,
+                            LengthPctAuto::MaxContent => max_content,
+                            LengthPctAuto::CalcSize { .. } => inline_style.calc_size_basis(intrinsic.min_content, max_content, available, Some(self.content_inline)).unwrap_or(shrink),
+                            _ => shrink,
+                        };
+                        size.max(min_w).min(max_w).max(0.0)
                     }
                 }
             };
