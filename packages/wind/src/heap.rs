@@ -860,6 +860,9 @@ impl Heap {
                 for entry in dict.iter() {
                     visit(entry.value);
                     visit(entry.setter);
+                    if let Some(name) = crate::shape::collectable_symbol(entry.atom) {
+                        visit(Value::from_symbol(name));
+                    }
                 }
             }
             return;
