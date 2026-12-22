@@ -25,7 +25,7 @@ pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<
     match elements {
         ElementsKind::Empty => Ok(true),
         ElementsKind::PackedI32(data) => {
-            stable_sort_by(data, |left, right| Ok(compare_i32_lex(left, right)))?;
+            sort_i32_lex(data);
             Ok(true)
         }
         ElementsKind::PackedF64(data) => {
@@ -557,31 +557,49 @@ fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {
     latin1.len().cmp(&utf16.len())
 }
 
-fn compare_i32_lex(left: i32, right: i32) -> Ordering {
-    if (left < 0) != (right < 0) {
-        return if left < 0 {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
+const POWERS_OF_TEN: [u64; 10] = {
+    let mut powers = [1; 10];
+    let mut index = 1;
+    while index < powers.len() {
+        powers[index] = powers[index - 1] * 10;
+        index += 1;
     }
-    let mut left_buf = [0u8; 12];
-    let mut right_buf = [0u8; 12];
-    decimal_magnitude(left.unsigned_abs(), &mut left_buf)
-        .cmp(decimal_magnitude(right.unsigned_abs(), &mut right_buf))
+    powers
+};
+/// Set for everything but negative numbers, whose sign comes before all digits.
+const NOT_NEGATIVE: u64 = 1 << 40;
+
+/// Sorts integers by their decimal text. Writing that text for every comparison would take most
+/// of the time, and the digits of a number fit in one word next to how many there are.
+fn sort_i32_lex(data: &mut [i32]) {
+    let mut keys: Vec<u64> = data.iter().map(|&value| i32_lex_key(value)).collect();
+    // Only equal numbers have equal keys, so nobody can see which of them comes first.
+    keys.sort_unstable();
+    for (slot, key) in data.iter_mut().zip(keys) {
+        *slot = i32_of_lex_key(key);
+    }
 }
 
-fn decimal_magnitude(mut value: u32, buffer: &mut [u8; 12]) -> &[u8] {
-    let mut index = buffer.len();
-    loop {
-        index -= 1;
-        buffer[index] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    &buffer[index..]
+/// Fills the digits up to ten, so that they compare like text. Of two that are equal then, as
+/// for 1 and 10, the shorter number comes first.
+fn i32_lex_key(value: i32) -> u64 {
+    let magnitude = value.unsigned_abs();
+    let last = magnitude.checked_ilog10().unwrap_or(0) as usize;
+    let digits = u64::from(magnitude) * POWERS_OF_TEN[9 - last];
+    let sign = if value < 0 { 0 } else { NOT_NEGATIVE };
+    sign | (digits << 4) | last as u64
+}
+
+fn i32_of_lex_key(key: u64) -> i32 {
+    let last = (key & 0xF) as usize;
+    let digits = (key & (NOT_NEGATIVE - 1)) >> 4;
+    let magnitude = (digits / POWERS_OF_TEN[9 - last]) as i64;
+    let value = if key < NOT_NEGATIVE {
+        -magnitude
+    } else {
+        magnitude
+    };
+    value as i32
 }
 
 fn values_equal(left: Value, right: Value, mode: IndexEqMode) -> bool {
@@ -713,6 +731,13 @@ mod tests {
         let mut int_data = ints(&[10, 2, -1, 0, 100, -20, i32::MIN, i32::MAX]);
         assert!(sort_default_lex(&mut int_data, &mut heap).unwrap());
         assert_i32(&int_data, &[-1, -20, i32::MIN, 0, 10, 100, 2, i32::MAX]);
+        let mut many: Vec<i32> = (-1200..1200).chain((0..31).map(|bit| 1 << bit)).collect();
+        many.extend([999_999_999, 1_000_000_000, -1_000_000_000, 0, 7]);
+        let mut expected = many.clone();
+        expected.sort_by_key(ToString::to_string);
+        let mut many = ints(&many);
+        assert!(sort_default_lex(&mut many, &mut heap).unwrap());
+        assert_i32(&many, &expected);
         let values = [
             10.0,
             2.0,
