@@ -27,50 +27,7 @@ pub(super) fn array_to_string(
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(sval(vm, &format!("[object {text}]")));
     }
-    let Some(object_id) = this.as_object() else {
-        return Ok(sval(vm, "[object Object]"));
-    };
-    let header = vm.heap.header(object_id);
-    let builtin = if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        if is_array_value(vm, host, this)? {
-            "Array"
-        } else if is_callable(vm, this) {
-            "Function"
-        } else {
-            "Object"
-        }
-    } else {
-        match header.kind {
-            ObjectKind::Array => "Array",
-            ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn => "Function",
-            ObjectKind::Date => "Date",
-            ObjectKind::RegExp => "RegExp",
-            ObjectKind::Ordinary => {
-                let proto = header.proto;
-                if proto == vm.intrinsics.boolean_proto {
-                    "Boolean"
-                } else if proto == vm.intrinsics.number_proto {
-                    "Number"
-                } else if proto == vm.intrinsics.string_proto {
-                    "String"
-                } else if proto == vm.intrinsics.bigint_proto {
-                    "BigInt"
-                } else if proto == vm.intrinsics.error_proto
-                    || proto == vm.intrinsics.type_error_proto
-                    || proto == vm.intrinsics.range_error_proto
-                    || proto == vm.intrinsics.reference_error_proto
-                    || proto == vm.intrinsics.syntax_error_proto
-                    || proto == vm.intrinsics.eval_error_proto
-                    || proto == vm.intrinsics.uri_error_proto
-                {
-                    "Error"
-                } else {
-                    "Object"
-                }
-            }
-            _ => "Object",
-        }
-    };
+    let builtin = crate::builtins::object::builtin_tag(vm, host, this)?;
     Ok(sval(vm, &format!("[object {builtin}]")))
 }
 

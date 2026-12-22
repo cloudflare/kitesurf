@@ -990,3 +990,23 @@ fn defining_an_element_respects_its_stored_attributes() {
         "false,2,TypeError,2,true,9,01"
     );
 }
+
+#[test]
+fn object_tags_follow_the_value_and_its_prototype() {
+    let eval = |source: &str| crate::eval_fresh(source).expect(source);
+    assert_eq!(
+        eval(
+            "const tag = (v) => Object.prototype.toString.call(v).slice(8, -1); \
+             const gen = function* () {}; \
+             const bare = Object.setPrototypeOf(function* () {}, Function.prototype); \
+             [[], new Proxy([], {}), new Proxy(function () {}, {}), new Proxy(new Date(0), {}), \
+              gen, bare, 1, true, 's', Object(1), /x/, new Date(0), new Error()].map(tag).join()"
+        ),
+        "Array,Array,Function,Object,GeneratorFunction,Function,Number,Boolean,String,Number,\
+         RegExp,Date,Error"
+    );
+    assert_eq!(
+        eval("[true, 1, 's', {}, () => 1].map((v) => Array.prototype.toString.call(v)).join()"),
+        "[object Boolean],[object Number],[object String],[object Object],[object Function]"
+    );
+}

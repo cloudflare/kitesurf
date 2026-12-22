@@ -324,7 +324,7 @@ fn array_is_array(
 }
 
 /// ECMA-262 7.2.2 `IsArray`, unwrapping live proxy targets and rejecting revoked proxies.
-fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
+pub(crate) fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
     let Some(id) = proxy_target(vm, value)? else {
         return Ok(false);
     };

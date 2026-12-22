@@ -87,15 +87,6 @@ fn key_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
         Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value"))
     })
 }
-fn unwrap_target(vm: &Vm, mut id: ObjectId) -> ObjectId {
-    loop { let h = vm.heap.header(id); if h.kind != ObjectKind::Proxy { return id; } let Some(d) = vm.heap.proxies.get_raw(h.payload as u32) else { return id; }; if d.revoked { return id; } match d.target.as_object() { Some(t) => id = t, None => return id } }
-}
-fn function_tag(vm: &Vm, id: ObjectId) -> &'static str {
-    let h = vm.heap.header(id);
-    if h.kind == ObjectKind::Proxy { let Some(d) = vm.heap.proxies.get_raw(h.payload as u32) else { return "Object"; }; if d.revoked { return "Object"; } return d.target.as_object().map_or("Object", |t| function_tag(vm, t)); }
-    if h.kind == ObjectKind::Closure { let flags = vm.heap.closures.get_raw(h.payload as u32).and_then(|c| c.chunk).and_then(|ch| vm.chunks.get(ch)).and_then(|e| e.as_resident()).map_or(0, |b| b.flags.0); let generator = flags & crate::compiler::bytecode::ChunkFlags::GENERATOR != 0; let asynchronous = flags & crate::compiler::bytecode::ChunkFlags::ASYNC != 0; return match (generator, asynchronous) { (true, true) => "AsyncGeneratorFunction", (true, false) => "GeneratorFunction", (false, true) => "AsyncFunction", _ => "Function" }; }
-    if matches!(h.kind, ObjectKind::NativeFn | ObjectKind::BoundFn) || (h.kind == ObjectKind::Host && h.flags & crate::heap::FLAG_CALLABLE != 0) { "Function" } else { "Object" }
-}
 // Most arguments objects have an ordinary kind, so they are told apart by their hidden length,
 // callee and Symbol.iterator properties.
 fn is_arguments_object(vm: &mut Vm, id: ObjectId) -> bool {
@@ -104,23 +95,21 @@ fn is_arguments_object(vm: &mut Vm, id: ObjectId) -> bool {
     let iter_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR); let Some(iterator) = own_entry(vm, id, iter_atom) else { return false; };
     !length.flags.contains(ENUM) && !length.flags.is_accessor() && length.value.as_i32().is_some() && !callee.flags.contains(ENUM) && !iterator.flags.contains(ENUM)
 }
-pub(crate) fn builtin_tag(vm: &mut Vm, value: Value) -> String {
-    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    if let Some(id) = value.as_object() {
-        let target = unwrap_target(vm, id); let h = vm.heap.header(target); let arguments = h.kind == ObjectKind::Ordinary && is_arguments_object(vm, target);
-        if h.kind == ObjectKind::Ordinary && crate::builtins::error::is_error_object(vm, target) {
-            return "Error".to_owned();
-        }
-        let tag = match h.kind {
-            ObjectKind::Arguments => "Arguments",
-            ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
-            ObjectKind::RegExp => "RegExp", ObjectKind::Date => "Date", ObjectKind::ArrayBuffer => "ArrayBuffer", ObjectKind::TypedArray => "TypedArray",
-            ObjectKind::Generator => if h.proto.is_none_or(|p| own_entry(vm, p, tag_atom).is_none()) { "Generator" } else { "Object" },
-            _ => if arguments { "Arguments" } else if let Some(tag) = crate::builtins::number::boxed_tag_name(vm, target) { tag } else if let Some(proto) = h.proto { if Some(proto) == vm.intrinsics.number_proto { "Number" } else if Some(proto) == vm.intrinsics.boolean_proto { "Boolean" } else if Some(proto) == vm.intrinsics.string_proto { "String" } else { "Object" } } else { "Object" },
-        };
-        return tag.to_owned();
-    }
-    if value.is_string() { "String".to_owned() } else if value.is_number() { "Number".to_owned() } else if value.is_bool() { "Boolean".to_owned() } else { "Object".to_owned() }
+pub(crate) fn builtin_tag(vm: &mut Vm, host: Host<'_>, value: Value) -> R<&'static str> {
+    let Some(id) = value.as_object() else {
+        return Ok(if value.is_string() { "String" } else if value.is_number() { "Number" } else if value.is_bool() { "Boolean" } else { "Object" });
+    };
+    if crate::builtins::array::is_array_value(vm, host, value)? { return Ok("Array"); }
+    if is_callable(vm, value) { return Ok("Function"); }
+    let header = vm.heap.header(id);
+    Ok(match header.kind {
+        ObjectKind::Arguments => "Arguments",
+        ObjectKind::RegExp => "RegExp",
+        ObjectKind::Date => "Date",
+        ObjectKind::Ordinary if crate::builtins::error::is_error_object(vm, id) => "Error",
+        ObjectKind::Ordinary if is_arguments_object(vm, id) => "Arguments",
+        _ => crate::builtins::number::boxed_tag_name(vm, id).unwrap_or("Object"),
+    })
 }
 pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
@@ -960,12 +949,12 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
     if this.is_undefined() { return Ok(sval(vm, "[object Undefined]")); }
     if this.is_null() { return Ok(sval(vm, "[object Null]")); }
     if is_host_object(vm, this) && let Some(tag) = host.host_call_builtin(vm, "Object", "toString", this, &[]) { return tag; }
-    let builtin = builtin_tag(vm, this);
+    let builtin = builtin_tag(vm, host, this)?;
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let raw = get_property(vm, host, this, atom)?;
     let tag = match raw.as_string() {
         Some(string_id) => vm.heap.strings.to_rust_string_lossy(string_id),
-        None => builtin,
+        None => builtin.to_owned(),
     };
     Ok(sval(vm, &format!("[object {tag}]")))
 }
@@ -1017,10 +1006,10 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }}
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
-    element_value, Desc, KeyKind, add_accessor, add_method, define_accessor, define_data,
-    define_index, define_own, get_global, install_stdlib_tags, is_callable, key_kind, key_value,
-    own_entry, own_keys, parse_index_string, property_key_atom, set_function_meta, str_idx,
-    typed_array_prevent_extensions_blocked,
+    element_value, Desc, KeyKind, add_accessor, add_method, builtin_tag, define_accessor,
+    define_data, define_index, define_own, get_global, install_stdlib_tags, is_callable, key_kind,
+    key_value, own_entry, own_keys, parse_index_string, property_key_atom, set_function_meta,
+    str_idx, typed_array_prevent_extensions_blocked,
 };
 #[path = "array_length.rs"]
 pub(crate) mod array_length;

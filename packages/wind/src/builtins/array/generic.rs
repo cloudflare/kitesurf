@@ -6,13 +6,13 @@
 //! index-aware `[[HasProperty]]`, strict `[[Set]]`/`[[Delete]]`, and species.
 
 use crate::atom::Atom;
-use crate::builtins::object::{Desc, KeyKind, define_data, define_own, get_global, own_entry};
+use crate::builtins::object::{Desc, KeyKind, define_data, define_own, own_entry};
 use crate::builtins::proxy;
 use crate::builtins::symbol::SYMBOL_SPECIES;
-use crate::builtins::{R, array_len, ensure_elements, err, fresh_object};
+use crate::builtins::{R, array_len, ensure_elements, err};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -153,27 +153,6 @@ pub(super) fn index_atom<T: Into<u64>>(vm: &mut Vm, index: T) -> Atom {
     vm.atoms.intern(&index.into().to_string())
 }
 
-fn wrapper_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Option<ObjectId>> {
-    if value.is_string() {
-        return Ok(vm.intrinsics.string_proto);
-    }
-    if value.is_number() {
-        return Ok(vm.intrinsics.number_proto);
-    }
-    if value.is_bool() {
-        return Ok(vm.intrinsics.boolean_proto);
-    }
-    if value.is_bigint() {
-        return Ok(vm.intrinsics.bigint_proto);
-    }
-    let Some(symbol_ctor) = get_global(vm, "Symbol") else {
-        return Ok(None);
-    };
-    let atom = vm.atoms.intern("prototype");
-    let proto = get_property(vm, host, symbol_ctor, atom)?;
-    Ok(proto.as_object())
-}
-
 /// ECMA-262 `ToObject`: wraps primitives in an ordinary object with the
 /// matching intrinsic prototype, and rejects `null`/`undefined`.
 pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
@@ -186,19 +165,7 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     if value.is_object() {
         return Ok(value);
     }
-    if let Some(string_id) = value.as_string() {
-        let proto = wrapper_proto(vm, host, value)?;
-        return crate::builtins::number::make_string_wrapper(vm, proto, string_id);
-    }
-    let proto = wrapper_proto(vm, host, value)?;
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        proto,
-    );
-    Ok(Value::from_object(id))
+    crate::builtins::number::box_primitive(vm, host, value)
 }
 
 fn is_proxy_header(header: ObjHeader) -> bool {
