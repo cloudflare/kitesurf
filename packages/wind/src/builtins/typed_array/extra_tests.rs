@@ -492,3 +492,41 @@ fn t262_16_typed_array_constructor_detach_order() {
         "2",
     );
 }
+
+#[test]
+fn slice_copies_forward_when_same_buffer_target_starts_inside_source() {
+    check(
+        "var ta=new Int32Array([10,20,30,40,50,60]);\
+         ta.constructor={[Symbol.species]:function(){\
+         return new Int32Array(ta.buffer,2*Int32Array.BYTES_PER_ELEMENT);}};\
+         var r=ta.slice(1,4);\
+         [ta.join(','),r.join(',')].join('|')",
+        "10,20,20,20,20,60|20,20,20,60",
+    );
+    check(
+        "var ab=new Int32Array(10).map(function(v,i){return i+1}).buffer;\
+         var ta=new Int32Array(ab,0,6);\
+         ta.constructor={[Symbol.species]:function(len){\
+         return new Int32Array(ab,2*Int32Array.BYTES_PER_ELEMENT,len);}};\
+         var r=ta.slice(0);\
+         [ta.join(','),r.join(','),new Int32Array(ab).join(',')].join('|')",
+        "1,2,1,2,1,2|1,2,1,2,1,2|1,2,1,2,1,2,1,2,9,10",
+    );
+    check(
+        "var ab=new Int32Array(10).map(function(v,i){return i}).buffer;\
+         var ta=new Int32Array(ab,2*Int32Array.BYTES_PER_ELEMENT,6);\
+         ta.constructor={[Symbol.species]:function(len){\
+         return new Int32Array(ab,0,len);}};\
+         var r=ta.slice(0);\
+         [ta.join(','),r.join(','),new Int32Array(ab).join(',')].join('|')",
+        "4,5,6,7,6,7|2,3,4,5,6,7|2,3,4,5,6,7,6,7,8,9",
+    );
+    check(
+        "var ta=new Int32Array([1,2,3,4,5,6,7,8,9,10]);\
+         ta.constructor={[Symbol.species]:function(len){\
+         return new Int32Array(ta.buffer,6*Int32Array.BYTES_PER_ELEMENT,len);}};\
+         var r=ta.slice(0,2);\
+         [ta.join(','),r.join(','),new Int32Array(ta.buffer).join(',')].join('|')",
+        "1,2,3,4,5,6,1,2,9,10|1,2|1,2,3,4,5,6,1,2,9,10",
+    );
+}

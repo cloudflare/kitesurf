@@ -905,18 +905,31 @@ pub(super) fn ta_slice(
         && !buffer_ref(vm, current.buf)?.detached
         && !buffer_ref(vm, result_parts.buf)?.detached
     {
+        let byte_len = count as usize * size;
         let src_start = current.view.byte_offset as usize + start as usize * size;
-        let src_end = src_start + count as usize * size;
+        let src_end = src_start + byte_len;
         let dst_start = result_parts.view.byte_offset as usize;
-        let bytes = buffer_ref(vm, current.buf)?
-            .bytes
-            .get(src_start..src_end)
-            .map(<[u8]>::to_vec);
-        if let Some(bytes) = bytes {
+        let copies_forward =
+            current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
+        if copies_forward {
             let data = buffer_mut(vm, result_parts.buf)?;
-            if dst_start + bytes.len() <= data.bytes.len() {
-                data.bytes[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
+            if src_end <= data.bytes.len() && dst_start + byte_len <= data.bytes.len() {
+                for index in 0..byte_len {
+                    data.bytes[dst_start + index] = data.bytes[src_start + index];
+                }
                 return Ok(result);
+            }
+        } else {
+            let bytes = buffer_ref(vm, current.buf)?
+                .bytes
+                .get(src_start..src_end)
+                .map(<[u8]>::to_vec);
+            if let Some(bytes) = bytes {
+                let data = buffer_mut(vm, result_parts.buf)?;
+                if dst_start + bytes.len() <= data.bytes.len() {
+                    data.bytes[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
+                    return Ok(result);
+                }
             }
         }
     }
