@@ -150,7 +150,8 @@ impl SinglePass<'_> {
                 Ok(atom)
             }
             Tk::Number(n) => {
-                let atom = self.atoms.intern(&format!("{n}"));
+                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                let atom = self.atoms.intern(&text);
                 self.bump()?;
                 Ok(atom)
             }

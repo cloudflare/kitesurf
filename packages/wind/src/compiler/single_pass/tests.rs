@@ -268,6 +268,26 @@ fn object_literal_shorthand_is_not_a_prototype_setter() {
 }
 
 #[test]
+fn object_literal_numeric_keys_format_like_es() {
+    for (source, expected) in [
+        ("Object.keys({1e21: 1})[0]", "s1e+21"),
+        ("Object.keys({1e-7: 1})[0]", "s1e-7"),
+        ("Object.keys({1e20: 1})[0]", "s100000000000000000000"),
+        ("Object.keys({1e-6: 1})[0]", "s0.000001"),
+        ("Object.keys({1e3000: 1})[0]", "sInfinity"),
+        ("Object.keys({0.1: 1})[0]", "s0.1"),
+        ("Object.keys({255: 1})[0]", "s255"),
+        ("Object.keys({1.0: 1})[0]", "s1"),
+        ("Object.keys({1e21: 1, 1: 2}).join()", "s1,1e+21"),
+        ("({1e21: 1})['1e+21']", "i1"),
+        ("({1e21: 1})['1000000000000000000000']", "undefined"),
+    ] {
+        assert_parity(source);
+        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
+    }
+}
+
+#[test]
 fn object_literal_converts_a_computed_key_before_its_value() {
     let source = "var log = '', k = { toString: function () { log += 'k'; return 'p'; } }; \
         var o = { [k]: (log += 'v', 2) }; log + o.p";
