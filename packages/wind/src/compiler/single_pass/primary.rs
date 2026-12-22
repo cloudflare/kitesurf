@@ -231,8 +231,8 @@ impl SinglePass<'_> {
         Ok(argc)
     }
 
-    /// Removes the method read at `load` when the arguments after it only copy values or make functions. The call
-    /// can then read the method itself, because nothing between them can replace it.
+    /// Removes the method read at `load` when the arguments after it only copy values or make
+    /// functions. The call can then read the method itself, because nothing can replace it.
     fn drop_method_load(&mut self, load: usize) -> bool {
         let f = self.ctx_mut();
         let mut pc = load + 1;
