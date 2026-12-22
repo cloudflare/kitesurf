@@ -3270,10 +3270,13 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
     None
 }
 
+/// Where an item goes when no free slot is left. It keeps the line it was given.
 fn fallback_slot(input: SlotSearch) -> (usize, usize) {
     let lr = MAX_TRACKS.saturating_sub(input.row_span.min(MAX_TRACKS));
     let lc = MAX_TRACKS.saturating_sub(input.column_span.min(MAX_TRACKS));
-    (input.start.0.min(lr), input.start.1.min(lc))
+    let row = input.fixed_row.unwrap_or(input.start.0);
+    let column = input.fixed_column.unwrap_or(input.start.1);
+    (row.min(lr), column.min(lc))
 }
 fn normalize(v: isize, offset: usize, span: usize) -> usize {
     (v.saturating_add(offset as isize).max(0) as usize)
