@@ -1612,17 +1612,61 @@ fn sync_container_sizes(doc: &mut crate::wave_doc::WaveDoc) -> Vec<NodeId> {
     doc.dom.set_container_sizes(&entries)
 }
 
+/// Sizes that size containers had in the passes of one settle loop.
+#[derive(Default)]
+struct ContainerSizeHistory(rustc_hash::FxHashMap<NodeId, Vec<(f32, f32)>>);
+
+impl ContainerSizeHistory {
+    /// Record the sizes of `changed`. A size seen in an earlier pass means that the query changes
+    /// its own container, so the container gets the largest of its sizes and this returns true.
+    fn record(&mut self, doc: &mut crate::wave_doc::WaveDoc, changed: &[NodeId]) -> bool {
+        let mut largest = rustc_hash::FxHashMap::default();
+        for &node in changed {
+            let Some(size) = doc.dom.container_size(node) else {
+                continue;
+            };
+            let seen = self.0.entry(node).or_default();
+            if seen.contains(&size) {
+                let best = seen
+                    .iter()
+                    .copied()
+                    .fold(size, |a, b| if b > a { b } else { a });
+                largest.insert(node, best);
+            } else {
+                seen.push(size);
+            }
+        }
+        if largest.is_empty() {
+            return false;
+        }
+        let sizes: Vec<(NodeId, f32, f32)> = doc
+            .dom
+            .size_container_nodes()
+            .into_iter()
+            .filter_map(|node| {
+                let size = largest.get(&node).copied();
+                let (width, height) = size.or_else(|| doc.dom.container_size(node))?;
+                Some((node, width, height))
+            })
+            .collect();
+        let _ = doc.dom.set_container_sizes(&sizes);
+        true
+    }
+}
+
 /// Restyle and lay out until every query container matches the size it was styled against.
 fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Damage, bool, bool) {
     const MAX_SETTLE_PASSES: usize = 8;
     let mut damage = Damage::NONE;
     let mut layout_changed = false;
     let mut construct_changed = false;
+    let mut history = ContainerSizeHistory::default();
     for _ in 0..MAX_SETTLE_PASSES {
         let changed = sync_container_sizes(doc);
         if changed.is_empty() {
             break;
         }
+        let repeats = history.record(doc, &changed);
         for node in changed {
             doc.dom.set_restyle_hint(
                 node,
@@ -1634,6 +1678,9 @@ fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Da
         layout_changed |= doc.last_resolve_layout_changed;
         construct_changed |= doc.last_resolve_had_construct_damage;
         doc.layout_only();
+        if repeats {
+            break;
+        }
     }
     (damage, layout_changed, construct_changed)
 }

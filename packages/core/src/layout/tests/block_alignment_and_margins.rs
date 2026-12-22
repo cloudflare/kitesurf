@@ -21,6 +21,15 @@ fn rect(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
     dom.test_get_inline_aware_rect(query_selector_id(dom, selector))
 }
 
+fn container_query_dom(html: &str) -> DomHandle {
+    // Container queries are behind a stylo pref; production sets it in `start()`.
+    crate::style::cssom::init_style_prefs();
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    dom
+}
+
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.02
 }
@@ -156,6 +165,55 @@ fn blocks_beside_floats_keep_their_own_sizing() {
         rect(&sized, "#e"),
         (0.0, 100.0, 30.0, 100.0),
         "an explicit width is kept and the box still moves past the float"
+    );
+}
+
+#[test]
+fn oscillating_container_query_settles_at_the_largest_width() {
+    let dom = container_query_dom(
+        r#"<!DOCTYPE html><style>
+        body{margin:0}
+        .container{min-width:30px;container-type:inline-size}
+        .scroller{overflow:scroll;width:100px;height:100px}
+        @container (width = 100px){.scroller{display:none}}
+        </style><div style="display:flow-root;width:100px">
+        <div style="float:left;width:50px;height:50px"></div>
+        <div style="float:left;width:100px;height:50px"></div>
+        <div class="container" id="container"><div class="scroller" id="scroller">
+        <div style="position:sticky;top:0"></div></div></div></div>"#,
+    );
+    let scroller = query_selector_id(&dom, "#scroller");
+    assert!(
+        dom.test_client_rects(scroller).is_empty(),
+        "the scroller still has a box after the query matched"
+    );
+    let container = rect(&dom, "#container");
+    assert_eq!(
+        container.3, 0.0,
+        "the container must settle at the matched height, got {container:?}"
+    );
+}
+
+#[test]
+fn settled_container_query_keeps_its_result() {
+    let dom = container_query_dom(
+        r#"<!DOCTYPE html><style>
+        body{margin:0}
+        .container{container-type:inline-size;width:100px}
+        .scroller{height:10px}
+        @container (width = 100px){.scroller{display:none}}
+        </style><div class="container" id="container">
+        <div class="scroller" id="scroller"></div></div>"#,
+    );
+    assert!(
+        dom.test_client_rects(query_selector_id(&dom, "#scroller"))
+            .is_empty(),
+        "a query that settles at once must still hide the scroller"
+    );
+    assert_eq!(
+        rect(&dom, "#container"),
+        (0.0, 0.0, 100.0, 0.0),
+        "a settled container keeps its old rect"
     );
 }
 
