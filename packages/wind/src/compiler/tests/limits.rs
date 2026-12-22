@@ -312,6 +312,231 @@ fn constant_folding_and_early_errors_still_work() {
 }
 
 #[test]
+fn long_arithmetic_string_and_logical_chains_compile_and_run() {
+    let sum = format!("{}1", "1+".repeat(70_000));
+    assert_eq!(run_deep_source(sum), "70001");
+    let string_sum = format!("var x=1; (x{}).length", "+'a'".repeat(70_000));
+    assert_eq!(run_deep_source(string_sum), "70001");
+    let logical = format!("false{}", " && a".repeat(10_000));
+    assert_eq!(run_deep_source(logical), "false");
+    for count in [10_000usize, 70_000] {
+        compile_deep(format!("a{}", ".a".repeat(count)))
+            .unwrap_or_else(|error| panic!("member {count}: {error}"));
+        compile_deep(format!("{}1", "1+".repeat(count)))
+            .unwrap_or_else(|error| panic!("binary {count}: {error}"));
+    }
+}
+
+#[test]
+fn long_binary_chains_evaluate_in_operand_order() {
+    for count in [40usize, 5000] {
+        let mid = count / 2;
+        let mut terms = Vec::with_capacity(count);
+        for i in 0..count {
+            terms.push(match i {
+                0 => "m('a')".to_owned(),
+                _ if i == mid => "m('b')".to_owned(),
+                _ if i == count - 1 => "m('c')".to_owned(),
+                _ => "1".to_owned(),
+            });
+        }
+        let source = format!(
+            "let log=[]; function m(s){{log.push(s); return 1;}} let r={}; log.join('')+':'+r",
+            terms.join("+")
+        );
+        assert_eq!(run_deep_source(source), format!("abc:{count}"));
+        let mut throw_terms = Vec::with_capacity(count);
+        for i in 0..count {
+            throw_terms.push(match i {
+                0 => "m('a')".to_owned(),
+                _ if i == mid => "o.bad".to_owned(),
+                _ if i == count - 1 => "m('z')".to_owned(),
+                _ => "1".to_owned(),
+            });
+        }
+        let source = format!(
+            "let log=[]; let o={{get bad(){{log.push('get'); throw new Error('boom');}}}};\
+             function m(s){{log.push(s); return 1;}} let out='';\
+             try {{ {}; out='ok'; }} catch(e) {{ out=e.message; }} log.join(',')+':'+out",
+            throw_terms.join("+")
+        );
+        assert_eq!(run_deep_source(source), "a,get:boom");
+        let zeros = vec!["0"; count - 3].join("+");
+        let source = format!(
+            "let b=0; let calls=0; function a(){{calls++; return b+1;}} \
+             let r={zeros}+a()+(b=2)+b; r+','+calls+','+b"
+        );
+        assert_eq!(run_deep_source(source), "5,1,2");
+        let mut mixed = Vec::with_capacity(count);
+        for i in 0..count {
+            mixed.push(match i {
+                0 => "1".to_owned(),
+                _ if i == mid => "'x'".to_owned(),
+                _ => "1".to_owned(),
+            });
+        }
+        let source = format!("let r={}; r", mixed.join("+"));
+        assert_eq!(
+            run_deep_source(source),
+            format!("{mid}x{}", "1".repeat(count - 1 - mid))
+        );
+    }
+}
+
+#[test]
+fn long_logical_chains_short_circuit_and_keep_order() {
+    for count in [40usize, 5000] {
+        let mid = count / 2;
+        let and_false = format!(
+            "false{}",
+            (0..count - 1)
+                .map(|i| format!(" && m({i})"))
+                .collect::<String>()
+        );
+        let source = format!(
+            "let log=[]; function m(i){{log.push(i); return 0;}} let r={and_false}; \
+             r+':'+log.length"
+        );
+        assert_eq!(run_deep_source(source), "false:0");
+        let or_true = format!(
+            "true{}",
+            (0..count - 1)
+                .map(|i| format!(" || m({i})"))
+                .collect::<String>()
+        );
+        let source = format!(
+            "let log=[]; function m(i){{log.push(i); return 0;}} let r={or_true}; \
+             r+':'+log.length"
+        );
+        assert_eq!(run_deep_source(source), "true:0");
+        let nullish = format!(
+            "1{}",
+            (0..count - 1)
+                .map(|i| format!(" ?? m({i})"))
+                .collect::<String>()
+        );
+        let source = format!(
+            "let log=[]; function m(i){{log.push(i); return 0;}} let r={nullish}; \
+             r+':'+log.length"
+        );
+        assert_eq!(run_deep_source(source), "1:0");
+        let all_null = format!("{}7", "null ?? ".repeat(count - 1));
+        assert_eq!(run_deep_source(all_null), "7");
+        let and_chain = (0..count)
+            .map(|i| format!("m({i})"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let source = format!(
+            "let log=[]; function m(i){{log.push(i); return 1;}} let r={and_chain}; \
+             r+':'+log.length+':'+log[0]+':'+log[log.length-1]"
+        );
+        assert_eq!(
+            run_deep_source(source),
+            format!("1:{count}:0:{}", count - 1)
+        );
+        for (op, stop_value, result) in [("&&", "0", "0"), ("||", "'v'", "v"), ("??", "99", "99")] {
+            let chain = (0..count)
+                .map(|i| format!("m({i})"))
+                .collect::<Vec<_>>()
+                .join(op);
+            let filler = if op == "&&" { "1" } else { "null" };
+            let source = format!(
+                "let log=[]; function m(i){{log.push(i); return i==={mid}?{stop_value}:{filler};}} \
+                 let r={chain}; r+':'+log.length+':'+log[0]+':'+log[log.length-1]"
+            );
+            assert_eq!(
+                run_deep_source(source),
+                format!("{result}:{}:0:{mid}", mid + 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn long_member_chains_keep_order_and_errors() {
+    for count in [40usize, 5000] {
+        let chain = format!("o{}", ".a".repeat(count));
+        let source = format!(
+            "let log=[]; let count=0; \
+             let o=new Proxy({{}},{{get(t,p){{count++; log.push(p); return o;}}}}); \
+             let v={chain}; (v===o)+':'+count+':'+log.length+':'+log[0]+log[log.length-1]"
+        );
+        assert_eq!(run_deep_source(source), format!("true:{count}:{count}:aa"));
+        let mid = count / 2;
+        let source = format!(
+            "let log=[]; let count=0; \
+             let o=new Proxy({{}},{{get(t,p){{log.push(p); count++; \
+             if(count==={mid}) throw new Error('boom'); return o;}}}}); let out; \
+             try {{ {chain}; out='ok'; }} catch(e) {{ out=e.message; }} \
+             out+':'+count+':'+log.length"
+        );
+        assert_eq!(run_deep_source(source), format!("boom:{mid}:{mid}"));
+        let long_chain = format!("base{}", ".a".repeat(count));
+        let source = format!(
+            "let short; try {{ let z; z.a; }} catch(e) {{ short=e.name+':'+e.message; }} \
+             let long; try {{ let base={{a:undefined}}; {long_chain}; }} \
+             catch(e) {{ long=e.name+':'+e.message; }} (short===long)+'|'+short"
+        );
+        assert_eq!(
+            run_deep_source(source),
+            "true|TypeError:cannot read properties of undefined (reading 'a')"
+        );
+    }
+}
+
+#[test]
+fn short_chains_and_private_in_keep_their_paths() {
+    let (chunks, _, id) = super::compile_source("a+b+c").expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("root");
+    let count = |op: Opcode| {
+        body.code
+            .iter()
+            .filter(|&&word| crate::compiler::bytecode::decode_op(word) == op)
+            .count()
+    };
+    assert_eq!(count(Opcode::Add), 2, "code={:?}", body.code);
+    let (chunks, _, id) = super::compile_source("a.b.c").expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("root");
+    let gets = body
+        .code
+        .iter()
+        .filter(|&&word| crate::compiler::bytecode::decode_op(word) == Opcode::GetPropIc)
+        .count();
+    assert_eq!(gets, 2, "code={:?}", body.code);
+    let (chunks, _, id) = super::compile_source("a&&b").expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("root");
+    let jumps = body
+        .code
+        .iter()
+        .filter(|&&word| crate::compiler::bytecode::decode_op(word) == Opcode::JmpIfFalse)
+        .count();
+    assert_eq!(jumps, 1, "code={:?}", body.code);
+    assert_eq!(
+        crate::eval_fresh(
+            "class C { #x = 4; static has(o) { return #x in o; } } \
+             C.has(new C()) + ':' + C.has({})"
+        )
+        .expect("private in"),
+        "true:false"
+    );
+    let error = crate::eval_fresh("let a; a.a.a").expect_err("member error");
+    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(
+        error.message,
+        "cannot read properties of undefined (reading 'a')"
+    );
+}
+
+#[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();

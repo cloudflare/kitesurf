@@ -16,11 +16,14 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 mod call;
+mod chains;
 mod ops;
 
 use ops::fused_jump_op;
 pub(crate) use ops::{ImmutableAssign, LValue, compound_binary, unwrap_paren};
 pub(crate) mod super_ops;
+
+const CHAIN_LOOP_THRESHOLD: usize = 32;
 
 fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     Some(match op {
@@ -298,9 +301,15 @@ impl<'a> Compiler<'a> {
                 if let Some(folded) = self.fold_expr(expr) {
                     return self.emit_folded(dst, &folded, span);
                 }
+                if self.binary_chain_length(expr) > CHAIN_LOOP_THRESHOLD {
+                    return self.emit_binary_chain(dst, expr, span);
+                }
                 self.emit_binary(dst, op, left, right, span)
             }
             ExprKind::Logical { op, left, right } => {
+                if self.logical_chain_length(expr) > CHAIN_LOOP_THRESHOLD {
+                    return self.emit_logical_chain(dst, expr, span);
+                }
                 self.emit_logical(dst, *op, *left, *right, span)
             }
             ExprKind::Assign { op, target, value } => {
@@ -319,6 +328,8 @@ impl<'a> Compiler<'a> {
             } => {
                 if *optional || self.chain_needs_optional(expr) {
                     self.emit_optional_chain(expr, dst)
+                } else if self.member_chain_length(expr) > CHAIN_LOOP_THRESHOLD {
+                    self.emit_member_chain(dst, expr, span)
                 } else {
                     self.emit_member_into(dst, *object, *property, span)
                 }

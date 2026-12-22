@@ -912,7 +912,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_member_on_reg(
+    pub(super) fn emit_member_on_reg(
         &mut self,
         dst: u8,
         obj: u8,
