@@ -28,6 +28,10 @@ fn only_selectors_count() {
         has_relative: true,
         ..nothing
     };
+    let some = SelectorFeatures {
+        counts_some: true,
+        ..sibling
+    };
     for (css, expected) in [
         ("a{width:calc(1px + 2px)}", nothing),
         ("a{background:url(data:image/png;base64,a+b~c)}", nothing),
@@ -38,7 +42,7 @@ fn only_selectors_count() {
         ("a[title='b + c']{color:red}", nothing),
         ("li:nth-child(2n + 1){color:red}", nothing),
         ("li:first-child,li:first-of-type{color:red}", nothing),
-        ("li:nth-child(2 of .a){color:red}", sibling),
+        ("li:nth-child(2 of .a){color:red}", some),
         ("a + b{color:red}", sibling),
         ("a~b{color:red}", sibling),
         ("a + b c{color:red}", sibling),

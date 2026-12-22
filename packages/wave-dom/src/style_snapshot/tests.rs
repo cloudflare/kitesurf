@@ -402,11 +402,14 @@ fn build_doc(rng: &mut Rng, sheet: &str, shadow: bool) -> Document {
             );
             doc.append_child(shadow_root, element);
         }
+        let slot = create(&mut doc, "slot");
+        doc.append_child(shadow_root, slot);
         doc.add_shadow_stylesheet(
             shadow_root,
             &format!(
-                "::slotted(.a) {{ {} }} :host(.a) {{ {} }}",
-                DECLS[10], DECLS[11]
+                "::slotted(.a) {{ {} }} :host(.a) {{ {} }} :host(.b) ::slotted(div) {{ {} }} \
+                 .a ~ slot::slotted(.b) {{ {} }} .b {{ {} }}",
+                DECLS[10], DECLS[11], DECLS[0], DECLS[1], DECLS[2]
             ),
         );
     }

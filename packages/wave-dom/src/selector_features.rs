@@ -61,6 +61,8 @@ pub(crate) struct SelectorFeatures {
     /// A `+`, a `~` or an `:nth-child(… of …)`. Other structural pseudo-classes only depend on the
     /// list of children, which has its own way to restyle them.
     pub(crate) has_sibling: bool,
+    /// An `:nth-child(… of …)`, which counts only some of the siblings.
+    pub(crate) counts_some: bool,
     pub(crate) end: EndReach,
 }
 
@@ -74,7 +76,8 @@ impl SelectorVisitor for SelectorFeatures {
 
     fn visit_simple_selector(&mut self, component: &Component<SelectorImpl>) -> bool {
         self.has_relative |= matches!(component, Component::Has(_));
-        self.has_sibling |= matches!(component, Component::NthOf(_));
+        self.counts_some |= matches!(component, Component::NthOf(_));
+        self.has_sibling |= self.counts_some;
         let end = match component {
             Component::Nth(data) => EndReach::of(data.ty, data.an_plus_b),
             // The siblings that count can be anywhere, with any number of others between them.
