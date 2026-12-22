@@ -119,3 +119,37 @@ fn methods_of_arrays_can_work_on_the_global_object() {
     let result = crate::eval_fresh(source).expect("script");
     assert_eq!(result, "2|number,2|1|undefined,");
 }
+
+/// The results are those of V8.
+#[test]
+fn a_declaration_hides_a_property_of_the_global_object() {
+    let mut engine = crate::Engine::new().expect("engine");
+    for (script, expected) in [
+        (
+            "globalThis.X = globalThis.Z = 1; globalThis.F = function () {}; 0",
+            "0",
+        ),
+        ("const X = 2; X", "2"),
+        ("X + ',' + globalThis.X", "2,1"),
+        (
+            "try { X = 3 } catch (e) { e.message }",
+            "Assignment to constant variable.",
+        ),
+        ("globalThis.X = 9; X", "2"),
+        ("let F = 5; F + typeof globalThis.F", "5function"),
+        ("F = 6; F + typeof globalThis.F", "6function"),
+        (
+            "delete globalThis.X; X + ',' + ('X' in globalThis)",
+            "2,false",
+        ),
+        ("(0, eval)('var V; function G() {}'); 0", "0"),
+        ("const G = 1; let V = 2; G + V", "3"),
+    ] {
+        let result = engine
+            .eval_script(script)
+            .unwrap_or_else(|e| panic!("{script}: {e}"));
+        assert_eq!(result, expected, "{script}");
+    }
+    let early = engine.eval_script("Z; let Z = 2").expect_err("early");
+    assert_eq!(early.kind, crate::ErrorKind::ReferenceError);
+}

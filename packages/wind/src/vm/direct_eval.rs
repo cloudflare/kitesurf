@@ -117,10 +117,18 @@ pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
 /// The marker of a `const` is true, for scripts that were compiled without seeing it.
 pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
-    if vm.global_binding(marker).is_none() {
+    let new = vm.global_binding(marker).is_none();
+    if new {
         vm.declare_global(marker, super::bool_value(constant), true);
     }
-    if !vm.global_binding(atom).is_some_and(|b| b.defined) {
+    // The name can already be a property of the global object, which the declaration hides. The
+    // slot of an import has its value before the module declares it.
+    let hides = new
+        && !vm
+            .atoms
+            .resolve(atom)
+            .is_some_and(crate::module::namespace::is_module_slot);
+    if hides || !vm.global_binding(atom).is_some_and(|b| b.defined) {
         vm.declare_global(atom, Value::EMPTY, false);
     }
 }
