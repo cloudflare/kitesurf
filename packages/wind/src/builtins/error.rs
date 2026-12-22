@@ -8,7 +8,7 @@ pub(crate) mod stack;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_ERROR, FLAG_EXOTIC, ObjectKind, SlabClass};
+use crate::heap::{FLAG_ERROR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -115,33 +115,22 @@ fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
+/// Called without `new`, an error constructor ignores `this`, which old class code passes along.
+/// With `new` it is the constructor, or stands for the class that extends it.
 fn make_error(
     vm: &mut Vm,
     host: Host<'_>,
     this: Value,
-    label: &str,
+    (label, func): (&str, NativeFnPtr),
     message: Value,
     options: Value,
 ) -> R<(ObjectId, Value)> {
-    let existing = this.as_object().filter(|&id| {
-        let header = vm.heap.header(id);
-        let owns_payload = header.payload == 0 || header.flags & FLAG_EXOTIC != 0;
-        header.kind == ObjectKind::Ordinary && owns_payload && inherits_error_proto(vm, id)
-    });
-    let (id, value) = match existing {
-        Some(id) => {
-            let value = Value::from_object(id);
-            vm.root_temp(value);
-            (id, value)
-        }
-        None => {
-            let proto = proto_of(vm, host, this, label)?;
-            let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto));
-            let value = Value::from_object(id);
-            vm.root_temp(value);
-            (id, value)
-        }
-    };
+    let constructing = crate::builtins::number::is_construct_call(vm, this, func);
+    let class = if constructing { this } else { Value::UNDEFINED };
+    let proto = proto_of(vm, host, class, label)?;
+    let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class2, ShapeId::EMPTY, Some(proto));
+    let value = Value::from_object(id);
+    vm.root_temp(value);
     stack::capture(vm, id);
     if !message.is_undefined() {
         let string_id = to_str(vm, host, message)?;
@@ -169,37 +158,34 @@ fn build(
     this: Value,
     args: &[Value],
     label: &str,
-    message_index: usize,
-    options_index: usize,
+    func: NativeFnPtr,
 ) -> R<Value> {
     with_roots(vm, |vm| {
-        let message = arg(args, message_index);
-        let options = arg(args, options_index);
-        let (_, value) = make_error(vm, host, this, label, message, options)?;
+        let (_, value) = make_error(vm, host, this, (label, func), arg(args, 0), arg(args, 1))?;
         Ok(value)
     })
 }
 
 fn error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "Error", 0, 1)
+    build(vm, host, this, args, "Error", error_ctor)
 }
 fn type_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "TypeError", 0, 1)
+    build(vm, host, this, args, "TypeError", type_error_ctor)
 }
 fn range_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "RangeError", 0, 1)
+    build(vm, host, this, args, "RangeError", range_error_ctor)
 }
 fn reference_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "ReferenceError", 0, 1)
+    build(vm, host, this, args, "ReferenceError", reference_error_ctor)
 }
 fn syntax_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "SyntaxError", 0, 1)
+    build(vm, host, this, args, "SyntaxError", syntax_error_ctor)
 }
 fn eval_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "EvalError", 0, 1)
+    build(vm, host, this, args, "EvalError", eval_error_ctor)
 }
 fn uri_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "URIError", 0, 1)
+    build(vm, host, this, args, "URIError", uri_error_ctor)
 }
 
 fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
@@ -258,7 +244,7 @@ fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     with_roots(vm, |vm| {
         let errors_arg = arg(args, 0);
         vm.root_temp(errors_arg);
-        let (id, value) = make_error(vm, host, this, "AggregateError", arg(args, 1), arg(args, 2))?;
+        let (id, value) = make_error(vm, host, this, ("AggregateError", aggregate_error_ctor), arg(args, 1), arg(args, 2))?;
         let errors = iterable_array(vm, host, errors_arg)?;
         vm.root_temp(errors);
         let errors_atom = atom(vm, "errors");
@@ -273,7 +259,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
         let suppressed_arg = arg(args, 1);
         vm.root_temp(error_arg);
         vm.root_temp(suppressed_arg);
-        let (id, value) = make_error(vm, host, this, "SuppressedError", arg(args, 2), arg(args, 3))?;
+        let (id, value) = make_error(vm, host, this, ("SuppressedError", suppressed_error_ctor), arg(args, 2), arg(args, 3))?;
         let error_atom = atom(vm, "error");
         let suppressed_atom = atom(vm, "suppressed");
         let _ = define_data(vm, id, error_atom, error_arg, HIDDEN)?;
@@ -499,6 +485,38 @@ mod tests {
         assert!(probe_stack.contains("\n    at <anonymous>:1:1"), "{probe_stack}");
         assert_eq!(run("new Error().message"), "");
         assert_eq!(run("typeof new Error('m').stack"), "string");
+    }
+    /// Classes from before `class` call the constructor on their own object. It makes another one.
+    #[test]
+    fn an_error_constructor_called_as_a_function_ignores_its_receiver() {
+        for (source, expected) in [
+            (
+                "function Old(m) { this.made = Error.call(this, m) } Old.prototype = Object.create(Error.prototype); const o = new Old('m'); [o.made === o, Object.hasOwn(o, 'message'), Object.hasOwn(o, 'stack'), o.made.message, Object.getPrototypeOf(o.made) === Error.prototype].join()",
+                "false,false,false,m,true",
+            ),
+            (
+                "const e = new RangeError('a'); e.make = TypeError; const f = e.make('b'); [f === e, e.message, f.message, f instanceof TypeError, f instanceof RangeError].join()",
+                "false,a,b,true,false",
+            ),
+            (
+                "class Errors { static Fail = TypeError } const e = Errors.Fail('x'); [e instanceof Errors, Object.getPrototypeOf(e) === TypeError.prototype].join()",
+                "false,true",
+            ),
+            (
+                "const e = new Error('a'), all = AggregateError.call(e, [1], 'b'); [all === e, 'errors' in e, all.errors.length, all.message, e.message].join()",
+                "false,false,1,b,a",
+            ),
+            (
+                "class Sub extends RangeError {} class Own extends Sub { constructor() { super('m', { cause: 1 }) } } const e = new Own; [e instanceof Own, Object.getPrototypeOf(e) === Own.prototype, e.message, e.cause].join()",
+                "true,true,m,1",
+            ),
+            (
+                "const e = Reflect.construct(TypeError, ['m'], Array); [Array.isArray(e), Object.getPrototypeOf(e) === Array.prototype, Error.isError(e)].join()",
+                "false,true,true",
+            ),
+        ] {
+            assert_eq!(run(source), expected, "{source}");
+        }
     }
     #[test]
     fn error_to_string_and_aggregate_suppressed() {
