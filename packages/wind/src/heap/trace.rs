@@ -14,7 +14,7 @@ use super::{
     PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
     UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
-use crate::gc::Work;
+use crate::gc::{Begin, Work};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ObjectId, UpvalId, Value};
@@ -258,8 +258,13 @@ fn settle<T: BufferBytes + Trace>(arena: &mut Arena<T>, raw: u32, edges: &mut im
     content.is_some()
 }
 
-fn revisit<T: BufferBytes + Trace>(arena: &mut Arena<T>, work: &mut Work) {
-    arena.begin_collection(work.full, |_, content| content.trace(work));
+fn begin_arena<T: BufferBytes>(arena: &mut Arena<T>, begin: Begin, written: impl FnMut(u32, &T)) {
+    match begin {
+        Begin::Again => arena.cover_new_slots(),
+        Begin::Afresh | Begin::WithWritten => {
+            arena.begin_collection(begin == Begin::Afresh, written);
+        }
+    }
 }
 
 struct Through<'a> {
@@ -374,8 +379,7 @@ impl Heap {
 
     /// Passes on what was written since the last collection, and returns the objects among it.
     /// The pattern names every field, so a new arena does not compile until it is added here.
-    pub(crate) fn begin_collection(&mut self, work: &mut Work) -> Vec<ObjectId> {
-        let full = work.full;
+    pub(crate) fn begin_collection(&mut self, work: &mut Work, begin: Begin) -> Vec<ObjectId> {
         let Self {
             cells,
             marks,
@@ -424,32 +428,48 @@ impl Heap {
             gc_count: _,
             gc_threshold: _,
             pace: _,
+            marking: _,
+            longest_step: _,
         } = self;
-        revisit(&mut strings.dynamic, work);
-        revisit(symbols, work);
-        revisit(bigints, work);
-        revisit(&mut elements.slots, work);
-        revisit(dicts, work);
-        revisit(closures, work);
-        revisit(upvalues, work);
-        revisit(array_buffers, work);
-        revisit(typed_arrays, work);
-        revisit(maps, work);
-        revisit(sets, work);
-        revisit(finalization_registries, work);
-        revisit(proxies, work);
-        revisit(regexps, work);
-        revisit(promises, work);
-        revisit(native_slots, work);
-        revisit(generators, work);
-        revisit(arguments, work);
-        revisit(stack_traces, work);
-        weak_maps.begin_collection(full, |raw, _| work.weak_maps.push(raw));
-        weak_sets.begin_collection(full, |raw, _| work.weak_sets.push(raw));
-        weak_refs.begin_collection(full, |raw, _| work.weak_refs.push(raw));
+        macro_rules! revisit {
+            ($($arena:expr),*) => {
+                $(begin_arena($arena, begin, |_, content| content.trace(work));)*
+            };
+        }
+        revisit!(
+            &mut strings.dynamic,
+            symbols,
+            bigints,
+            &mut elements.slots,
+            dicts,
+            closures
+        );
+        revisit!(
+            upvalues,
+            array_buffers,
+            typed_arrays,
+            maps,
+            sets,
+            finalization_registries
+        );
+        revisit!(
+            proxies,
+            regexps,
+            promises,
+            native_slots,
+            generators,
+            arguments,
+            stack_traces
+        );
+        begin_arena(weak_maps, begin, |raw, _| work.weak_maps.push(raw));
+        begin_arena(weak_sets, begin, |raw, _| work.weak_sets.push(raw));
+        begin_arena(weak_refs, begin, |raw, _| work.weak_refs.push(raw));
         marks.resize(cells.len());
+        if begin == Begin::Again {
+            return Vec::new();
+        }
         let objects = core::mem::take(written);
-        if full {
+        if begin == Begin::Afresh {
             marks.clear();
             return Vec::new();
         }

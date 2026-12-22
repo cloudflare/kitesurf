@@ -279,6 +279,12 @@ impl<T: BufferBytes> Arena<T> {
         }
     }
 
+    /// Makes room to remember the slots that were added since marking began. One without room for
+    /// it would never count as seen.
+    pub(super) fn cover_new_slots(&mut self) {
+        self.clean.resize(self.slots.len());
+    }
+
     /// Returns the value at `raw` when this collection has not seen it yet. A young collection
     /// counts old values as seen, unless they were written to.
     #[inline]

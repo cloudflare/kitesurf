@@ -24,19 +24,28 @@ pub(super) fn take_ephemeron_visits() -> usize {
 pub(super) fn mark_all(heap: &mut Heap, work: &mut Work) {
     #[cfg(test)]
     take_ephemeron_visits();
-    drain(heap, work);
-    let mut read = 0;
-    while let Some(&raw) = work.weak_maps.get(read) {
-        read += 1;
+    mark_some(heap, work, usize::MAX);
+}
+
+/// Follows `count` more references and returns whether nothing is left. A weak map counts with all
+/// its entries, but it is read in one go like a large array.
+pub(super) fn mark_some(heap: &mut Heap, work: &mut Work, count: usize) -> bool {
+    let end = work.followed.saturating_add(count);
+    while drain(heap, work, end) {
+        let Some(&raw) = work.weak_maps.get(work.maps_read) else {
+            return true;
+        };
+        work.maps_read += 1;
         read_map(heap, work, raw);
-        drain(heap, work);
     }
+    false
 }
 
 fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
     };
+    work.followed += data.entries.len();
     for (&key, &value) in &data.entries {
         #[cfg(test)]
         EPHEMERON_VISITS.with(|cell| cell.set(cell.get() + 1));

@@ -361,6 +361,10 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    /// A full collection that has begun and goes on while the program runs. Until it is finished,
+    /// a mark only says that it has reached the object, and not that the object is old.
+    pub(crate) marking: Option<Box<crate::gc::Marking>>,
+    pub(crate) longest_step: usize,
 }
 
 impl Default for Heap {
@@ -420,6 +424,8 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            marking: None,
+            longest_step: 0,
         }
     }
 
@@ -459,7 +465,20 @@ impl Heap {
         } else {
             self.pace.after_young(bytes_before, live);
         }
-        self.gc_threshold = self.pace.next_at();
+        self.gc_threshold = match self.pace.wants_full() {
+            true => self.first_step_at(self.pace.next_at()),
+            false => self.pace.next_at(),
+        };
+    }
+
+    /// Returns where the next collection would be due if it ran in one go.
+    /// One in steps begins earlier, to be done by then.
+    pub(crate) fn next_collection_at(&self) -> usize {
+        self.pace.next_at()
+    }
+
+    pub(crate) fn collect_again_at(&mut self, live_bytes: usize) {
+        self.gc_threshold = live_bytes;
     }
 
     /// Tells the next young collection to read an old object again. Only the first write after

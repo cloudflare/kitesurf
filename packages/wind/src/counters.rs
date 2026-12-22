@@ -22,10 +22,13 @@ pub(crate) enum Event {
     BuiltinCall,
     NameList,
     Buffer,
+    /// The most objects that one step of marking has read since a test asked for it. Unlike the
+    /// others this is no sum, so it is recorded with `raise`.
+    LongestMarkStep,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u32>; 13] = const { [const { Cell::new(0) }; 13] };
+    static COUNTS: [Cell<u32>; 14] = const { [const { Cell::new(0) }; 14] };
 }
 
 pub(crate) fn count(event: Event) {
@@ -33,6 +36,20 @@ pub(crate) fn count(event: Event) {
         let cell = &counts[event as usize];
         cell.set(cell.get() + 1);
     });
+}
+
+pub(crate) fn raise(event: Event, count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    COUNTS.with(|counts| {
+        let cell = &counts[event as usize];
+        cell.set(cell.get().max(count));
+    });
+}
+
+/// Returns the count and starts over.
+/// Only needed where the largest number counts, as sums can be compared.
+pub(crate) fn take(event: Event) -> u32 {
+    COUNTS.with(|counts| counts[event as usize].take())
 }
 
 pub(crate) fn total(event: Event) -> u32 {

@@ -10,12 +10,18 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
-pub(crate) use mark::Work;
+pub(crate) use mark::{Begin, Work};
+pub(crate) use steps::Marking;
 
 #[cfg(test)]
 mod check;
 mod gray;
 mod mark;
+#[cfg(test)]
+mod step_check;
+#[cfg(test)]
+mod step_tests;
+pub(crate) mod steps;
 mod sweep;
 mod weak;
 #[cfg(test)]
@@ -172,6 +178,10 @@ pub struct GcStats {
     pub total_freed: usize,
     /// Live object cell bytes after sweep.
     pub live_bytes: usize,
+    /// How often marking stopped before it was finished, which is never if it ran in one go.
+    pub steps: usize,
+    /// Most objects read without a stop, including those that the end of marking had left.
+    pub longest_step: usize,
 }
 
 /// Runs a full stop-the-world mark-sweep collection.
@@ -186,6 +196,11 @@ pub(crate) fn collect_young<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
 ) -> GcStats {
+    // Marking in steps has forgotten which objects are old. Doing nothing is always safe, and a
+    // complete collection would not be, because the caller left out the roots with a mark.
+    if heap.marking.is_some() {
+        return GcStats::default();
+    }
     let stats = run(heap, extra_roots, host, false);
     #[cfg(test)]
     check::nothing_reachable_was_freed(heap, extra_roots);
@@ -198,6 +213,9 @@ pub(crate) fn collect_young<V>(
 pub(crate) fn collect_before_allocation(heap: &mut Heap) {
     let host = &mut crate::host::NoopHostHooks;
     let count = heap.alloc_count();
+    if steps::take_tiny_step::<()>(heap, host) {
+        return;
+    }
     if count.is_multiple_of(2) {
         run::<()>(heap, &[], host, true);
         return;
@@ -221,9 +239,20 @@ fn run<V>(
     if !full {
         check::every_write_was_noted(heap);
     }
+    // Whatever a collection in steps has marked by now can be dead again. Who asks for one in
+    // one go, like a test of weak references, wants to know exactly.
+    if full {
+        heap.marking = None;
+    }
+    debug_assert!(heap.marking.is_none());
     let bytes_before = heap.live_bytes();
     let mut work = Work::new(full);
-    mark::add_roots(heap, &mut work, extra_roots);
+    let begin = match full {
+        true => Begin::Afresh,
+        false => Begin::WithWritten,
+    };
+    mark::add_roots(heap, &mut work, begin, extra_roots);
+    mark::hold_shared(heap, &mut work);
     weak::mark_all(heap, &mut work);
     weak::forget_dead(heap, &work);
     let stats = sweep::sweep(heap, &work, host);
