@@ -133,7 +133,7 @@ fn hits_in_fragment(
     }
     let base = HitTestResult {
         fragment_id: frag_id,
-        node_id: fragment.node_id,
+        node_id: tree.hit_node(frag_id),
     };
     let inline = inline_hit_at(tree, frag_id, fragment, local_point).filter(|hit| *hit != base);
     Some((inline, base))
@@ -212,8 +212,8 @@ fn collect_hit_participants(
         };
         // A generated box can be laid out under a different ancestor. Its source order is still
         // right after its own element, or a tie would put the element's box on top of it.
-        let order = fragment
-            .node_id
+        let order = tree
+            .hit_node(child)
             .map(|node| node.index() as usize * 2)
             .or_else(|| {
                 let origin = boxes?.pseudo_origin(fragment.box_id)?;

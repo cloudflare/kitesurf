@@ -176,6 +176,9 @@ pub const BOX_FLAG_MARKER_IMAGE: u8 = 4;
 /// index `extra_idx` then holds. Without it a text box shows the whole node.
 const BOX_FLAG_TEXT_SLICE: u8 = 8;
 
+/// Flag on [`BoxNode::flags`] of an inline box that puts something on its line.
+pub const BOX_FLAG_INLINE_CONTENT: u8 = 16;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -242,6 +245,12 @@ pub struct BoxTree {
     text_slices: Vec<TextSlice>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
     synthetic_non_ascii: FxHashSet<char>,
+    /// Anonymous blocks around the block children of an inline element, and that element.
+    split_blocks: FxHashMap<BoxId, NodeId>,
+    /// The first such block of each element.
+    split_nodes: FxHashMap<NodeId, BoxId>,
+    /// Boxes left out of the tree because they show nothing.
+    detached: usize,
     root: Option<BoxId>,
 }
 
@@ -264,6 +273,9 @@ impl BoxTree {
         self.text_slices.clear();
         self.pseudo_sources.clear();
         self.synthetic_non_ascii.clear();
+        self.split_blocks.clear();
+        self.split_nodes.clear();
+        self.detached = 0;
         self.root = None;
     }
 
@@ -651,7 +663,7 @@ impl BoxTree {
                 return false;
             }
         }
-        visited == self.len()
+        visited + self.detached == self.len() && self.detached == other.detached
     }
 
     /// The boxes whose generated text differs in `other`, which must have the `same_structure`.
@@ -664,6 +676,47 @@ impl BoxTree {
         (0..self.len() as u32)
             .filter_map(BoxId::from_index)
             .filter(move |&id| text(self, id) != text(other, id))
+    }
+
+    /// Record that `id` holds block children of the inline element `node`.
+    pub fn set_split_block(&mut self, id: BoxId, node: NodeId) {
+        self.split_blocks.insert(id, node);
+        self.split_nodes.entry(node).or_insert(id);
+    }
+
+    /// The inline element whose block children `id` holds.
+    #[inline]
+    pub fn split_block_node(&self, id: BoxId) -> Option<NodeId> {
+        if self.split_blocks.is_empty() {
+            return None;
+        }
+        self.split_blocks.get(&id).copied()
+    }
+
+    /// Whether blocks inside the inline element `node` split it.
+    #[inline]
+    pub fn is_split_inline(&self, node: NodeId) -> bool {
+        !self.split_nodes.is_empty() && self.split_nodes.contains_key(&node)
+    }
+
+    /// Whether blocks split any inline element.
+    #[inline]
+    pub fn has_split_inlines(&self) -> bool {
+        !self.split_nodes.is_empty()
+    }
+
+    /// The box that holds every piece of the split inline element `node`.
+    pub fn split_container(&self, node: NodeId) -> Option<BoxId> {
+        self.get(*self.split_nodes.get(&node)?)?.parent
+    }
+
+    /// Count the boxes of a line that is left out of the tree.
+    pub fn note_detached(&mut self, boxes: &[BoxId]) {
+        let mut stack = boxes.to_vec();
+        while let Some(id) = stack.pop() {
+            self.detached += 1;
+            stack.extend(self.children(id));
+        }
     }
 
     /// Iterate direct children of `parent` without allocating.

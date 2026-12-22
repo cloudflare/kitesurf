@@ -33,6 +33,7 @@ use style::properties::generated::longhands::_moz_box_orient::computed_value::T 
 use style::values::specified::box_::DisplayInside;
 
 mod first_letter;
+mod inline_split;
 
 const MAX_TABLE_SPAN: i64 = 1000;
 const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
@@ -81,6 +82,7 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         quote_depth: 0,
         prescan_budget: PRESCAN_BUDGET,
         first_letter: first_letter::FirstLetterState::new(doc),
+        inline_split: inline_split::InlineSplitState::default(),
     };
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
@@ -131,6 +133,7 @@ struct Builder<'a> {
     quote_depth: u32,
     prescan_budget: usize,
     first_letter: first_letter::FirstLetterState,
+    inline_split: inline_split::InlineSplitState,
 }
 
 struct ElementCounterState {
@@ -412,18 +415,8 @@ impl Builder<'_> {
         if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
             self.normalize_children(kind, mark, style);
         }
-        if kind == BoxKind::Inline && self.has_block_child(mark) {
-            if self.has_shadow_block_child(node, mark) {
-                let marker = self.alloc_anonymous_display(
-                    BoxKind::AnonymousBlock,
-                    style,
-                    DisplayMode::Block,
-                );
-                if let Some(marker_node) = self.tree.get_mut(marker) {
-                    marker_node.node_id = Some(node);
-                }
-                self.child_stack.insert(mark, marker);
-            }
+        if kind == BoxKind::Inline {
+            self.push_inline_element(node, style, mark);
             return;
         }
         let mut box_node = BoxNode::new(kind, Some(node), style);
@@ -906,44 +899,43 @@ impl Builder<'_> {
     }
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
-        let mut has_block = false;
-        let mut has_inline = false;
-        for &child in &children {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let (mut read, mut has_block) = (0usize, false);
+        while read < children.len() {
+            let child = children[read];
             if self.box_is_oof(child) {
+                read += 1;
                 continue;
             }
-            if self.is_inline_level_box(child) {
-                has_inline = true;
-            } else {
+            if self.is_float(child) || !self.is_inline_level_box(child) {
                 has_block = true;
+                read += 1;
+                continue;
             }
-            if has_block && has_inline {
-                break;
-            }
+            let end = self.inline_run_end(&children, read);
+            runs.push((read, end));
+            read = end;
         }
-        if !(has_block && has_inline) {
+        if !has_block || runs.is_empty() {
             return children;
         }
         let mut out = Vec::with_capacity(children.len());
         let mut read = 0usize;
-        while read < children.len() {
-            let child = children[read];
-            if self.box_is_oof(child) || !self.is_inline_level_box(child) {
-                out.push(child);
-                read += 1;
+        for (start, end) in runs {
+            out.extend_from_slice(&children[read..start]);
+            read = end;
+            let run = &children[start..end];
+            if self.is_empty_run(run) {
+                self.tree.note_detached(run);
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::AnonymousBlock, style);
-            while read < children.len()
-                && !self.box_is_oof(children[read])
-                && self.is_inline_level_box(children[read])
-            {
-                let inline_child = children[read];
-                self.tree.append_child(wrapper, inline_child);
-                read += 1;
+            for &child in run {
+                self.tree.append_child(wrapper, child);
             }
             out.push(wrapper);
         }
+        out.extend_from_slice(&children[read..]);
         out
     }
 
@@ -962,44 +954,6 @@ impl Builder<'_> {
                 PositionKind::Absolute | PositionKind::Fixed
             )
         })
-    }
-
-    fn has_block_child(&self, mark: usize) -> bool {
-        self.child_stack[mark..]
-            .iter()
-            .any(|&child| !self.box_is_oof(child) && !self.is_inline_level_box(child))
-    }
-
-    fn has_shadow_block_child(&self, node: NodeId, mark: usize) -> bool {
-        self.child_stack[mark..].iter().any(|&child| {
-            if self.box_is_oof(child) || self.is_inline_level_box(child) {
-                return false;
-            }
-            let Some(child_node) = self.tree.get(child).and_then(|n| n.node_id) else {
-                return false;
-            };
-            !self.is_light_descendant(node, child_node)
-        })
-    }
-
-    fn is_light_descendant(&self, ancestor: NodeId, node: NodeId) -> bool {
-        let mut current = node;
-        for _ in 0..4096 {
-            if current == ancestor {
-                return true;
-            }
-            let Some(links) = self.doc.links(current) else {
-                return false;
-            };
-            if links.kind == NodeKind::ShadowRoot {
-                return false;
-            }
-            let Some(parent) = links.parent else {
-                return false;
-            };
-            current = parent;
-        }
-        false
     }
 
     fn has_generated_pseudo(&self, node: NodeId) -> bool {
@@ -2768,7 +2722,7 @@ mod tests {
     }
 
     #[test]
-    fn block_child_inside_inline_element_is_promoted() {
+    fn a_block_child_splits_its_inline_parent() {
         let doc = parse_resolved(
             "<div id=\"host\" style=\"display:block\"><a id=\"link\">\
              <div id=\"inner\" style=\"display:block\">block</div></a>tail</div>",
@@ -2776,10 +2730,19 @@ mod tests {
         let tree = build_box_tree(&doc);
         let host = box_for(&tree, &doc, "host");
         let inner = box_for(&tree, &doc, "inner");
-        assert_eq!(tree.get(inner).and_then(|b| b.parent), Some(host));
-        let kinds = child_kinds(&tree, host);
-        assert_eq!(kinds, [BoxKind::Block, BoxKind::AnonymousBlock]);
-        assert!(find_box(&tree, find_by_id(&doc, "link")).is_none());
+        let split = tree.get(inner).and_then(|b| b.parent).expect("split block");
+        assert_eq!(
+            tree.split_block_node(split),
+            Some(find_by_id(&doc, "link"))
+        );
+        assert_eq!(tree.get(split).and_then(|b| b.parent), Some(host));
+        // The empty piece before the block has no box; the one after it shares a line.
+        assert_eq!(
+            child_kinds(&tree, host),
+            [BoxKind::AnonymousBlock, BoxKind::AnonymousBlock]
+        );
+        let line = tree.get(split).and_then(|b| b.next_sibling).expect("line");
+        assert_eq!(child_kinds(&tree, line), [BoxKind::Inline, BoxKind::Text]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod grid;
 pub mod inline;
 mod probe;
 pub mod replaced_oof;
+mod split_inline;
 pub mod table;
 
 use wave_dom::Document;
@@ -186,7 +187,8 @@ impl<'a> LayoutCtx<'a> {
         }
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
             let style = self.boxes.style_by_id(b.style_id);
-            style.is_abs_cb() || b.parent.is_none()
+            let is_split_block = self.boxes.split_block_node(box_id).is_some();
+            (style.is_abs_cb() && !is_split_block) || b.parent.is_none()
         });
         let oof_mark = self.oof_candidates.len();
         let prev_invalidate = self.invalidate_descendant_cache;
@@ -221,6 +223,12 @@ impl<'a> LayoutCtx<'a> {
         };
         let block_solid =
             matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && self.last_block_is_solid;
+        if let Some(node) = self.boxes.split_block_node(box_id) {
+            self.fragments.register_split_block(node, frag_id);
+        }
+        if self.boxes.has_split_inlines() && self.oof_candidates.len() > oof_mark {
+            self.resolve_split_inline_oofs(box_id, frag_id, oof_mark, space);
+        }
         if is_cb && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
@@ -760,6 +768,13 @@ impl<'a> LayoutCtx<'a> {
             };
             let style = self.boxes.style_by_id(child.style_id);
             if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
+                continue;
+            }
+            // A float after inline content belongs to its line. One before it does not need one.
+            if style.float != crate::style_extract::FloatSide::None {
+                if !saw_any {
+                    return false;
+                }
                 continue;
             }
             saw_any = true;

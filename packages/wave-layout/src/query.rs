@@ -254,20 +254,105 @@ pub(crate) fn union_rects(rects: impl Iterator<Item = PhysicalRect>) -> Option<P
     Some(bounds)
 }
 
+/// The rects of an inline element that blocks split, one for each line piece and each run of
+/// blocks. Next to a run of blocks that has no line piece, an empty rect stands for it.
+fn split_inline_rects(
+    tree: &FragmentTree,
+    node: NodeId,
+    block_rect: impl Fn(FragmentId) -> Option<PhysicalRect>,
+    mut push_lines: impl FnMut(FragmentId, &mut Vec<PhysicalRect>),
+) -> Vec<PhysicalRect> {
+    let mut rects = Vec::new();
+    let mut end_of_blocks = None;
+    for &part in tree.split_parts(node) {
+        if tree.split_block_node(part).is_none() {
+            let count = rects.len();
+            push_lines(part, &mut rects);
+            if rects.len() > count {
+                end_of_blocks = None;
+            }
+            continue;
+        }
+        let Some(block) = block_rect(part) else {
+            continue;
+        };
+        let (above, below) = split_block_margins(tree, part);
+        if rects.is_empty() || end_of_blocks.is_some() {
+            rects.push(rect(block.x, block.y - above, 0.0, 0.0));
+        }
+        rects.push(block);
+        end_of_blocks = Some(rect(block.x, block.y + block.height + below, 0.0, 0.0));
+    }
+    rects.extend(end_of_blocks);
+    rects
+}
+
+/// How far the empty pieces around a run of blocks are from it. The margin above lies between
+/// them only at the start of a container; elsewhere it collapses with the one before.
+pub(crate) fn split_block_margins(tree: &FragmentTree, block: FragmentId) -> (f32, f32) {
+    let margins = tree.get(block).and_then(|fragment| {
+        let parent = tree.get(fragment.parent?)?;
+        // Out-of-flow boxes come after every other child.
+        let in_flow = |id: &FragmentId| tree.get(*id).is_some_and(|child| !child.is_float());
+        let is_first = tree.children(fragment.parent?).find(in_flow) == Some(block);
+        let content_top = parent.border(tree).top + parent.padding(tree).top;
+        let above = if is_first {
+            (fragment.border_rect.y - content_top).max(0.0)
+        } else {
+            0.0
+        };
+        Some((above, fragment.margin(tree).bottom))
+    });
+    margins.unwrap_or_default()
+}
+
+/// The offset box of an inline element: at its first rect, as large as all that are not empty.
+fn offset_box(rects: Vec<PhysicalRect>) -> Option<PhysicalRect> {
+    let first = *rects.first()?;
+    let sized = |rect: &PhysicalRect| rect.width > 0.0 || rect.height > 0.0;
+    let bounds = union_rects(rects.into_iter().filter(sized)).unwrap_or(first);
+    Some(rect(first.x, first.y, bounds.width, bounds.height))
+}
+
+/// The offset box of an inline element that blocks split, or `None` for any other.
+pub fn split_inline_offset_box(tree: &FragmentTree, node: NodeId) -> Option<PhysicalRect> {
+    if tree.split_parts(node).is_empty() {
+        return None;
+    }
+    offset_box(node_layout_rects(tree, node))
+}
+
 fn node_layout_rects(tree: &FragmentTree, node: NodeId) -> Vec<PhysicalRect> {
+    if !tree.split_parts(node).is_empty() {
+        return split_inline_rects(
+            tree,
+            node,
+            |part| absolute_layout_rect(tree, part),
+            |part, rects| push_line_layout_rects(tree, node, part, rects),
+        );
+    }
     let mut rects: Vec<PhysicalRect> = tree
         .fragments_for_node(node)
         .iter()
         .filter_map(|&frag_id| absolute_layout_rect(tree, frag_id))
         .collect();
-    let Some(frag_id) = tree.inline_fragment_for_node(node) else {
-        return rects;
-    };
+    if let Some(frag_id) = tree.inline_fragment_for_node(node) {
+        push_line_layout_rects(tree, node, frag_id, &mut rects);
+    }
+    rects
+}
+
+fn push_line_layout_rects(
+    tree: &FragmentTree,
+    node: NodeId,
+    frag_id: FragmentId,
+    rects: &mut Vec<PhysicalRect>,
+) {
     let Some(fragment) = tree.get(frag_id) else {
-        return rects;
+        return;
     };
     let Some((origin_x, origin_y)) = layout_origin(tree, frag_id) else {
-        return rects;
+        return;
     };
     for line in tree.lines_for(fragment) {
         for item in tree.line_items(line) {
@@ -304,7 +389,6 @@ fn node_layout_rects(tree: &FragmentTree, node: NodeId) -> Vec<PhysicalRect> {
             }
         }
     }
-    rects
 }
 
 pub fn absolute_border_rect(
@@ -332,6 +416,14 @@ pub fn compute_sticky_offset(
 }
 
 fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+    if !tree.split_parts(node).is_empty() {
+        return split_inline_rects(
+            tree,
+            node,
+            |part| absolute_border_rect(tree, part, scroll),
+            |part, rects| push_line_rects(tree, node, part, scroll, rects),
+        );
+    }
     let mut rects: Vec<PhysicalRect> = tree
         .fragments_for_node(node)
         .iter()
@@ -345,26 +437,28 @@ fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<Ph
         }
         return rects;
     };
+    push_line_rects(tree, node, frag_id, scroll, &mut rects);
+    rects
+}
+
+fn push_line_rects(
+    tree: &FragmentTree,
+    node: NodeId,
+    frag_id: FragmentId,
+    scroll: &ScrollState,
+    rects: &mut Vec<PhysicalRect>,
+) {
     let Some(fragment) = tree.get(frag_id) else {
-        return rects;
+        return;
     };
     let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-        return rects;
+        return;
     };
     for line in tree.lines_for(fragment) {
         for item in tree.line_items(line) {
-            collect_line_item_rect(
-                tree,
-                node,
-                scroll,
-                matrix,
-                line.rect.height,
-                item,
-                &mut rects,
-            );
+            collect_line_item_rect(tree, node, scroll, matrix, line.rect.height, item, rects);
         }
     }
-    rects
 }
 
 fn sole_evicted_inline_rect(tree: &FragmentTree, scroll: &ScrollState) -> Option<PhysicalRect> {
@@ -433,7 +527,10 @@ pub fn bounding_client_rect(
                 .or_else(|| sole_evicted_inline_rect(tree, scroll));
         }
     }
-    union_rects(node_rects(tree, node, scroll).into_iter())
+    let rects = node_rects(tree, node, scroll);
+    // Empty pieces do not stretch the bounds of a box that has others.
+    let shown = |rect: &PhysicalRect| rect.width > 0.0 && rect.height > 0.0;
+    union_rects(rects.iter().copied().filter(shown)).or_else(|| union_rects(rects.into_iter()))
 }
 
 pub fn client_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
@@ -442,13 +539,21 @@ pub fn client_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> 
 
 pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics> {
     let fragments = tree.fragments_for_node(node);
-    let inline_fallback = fragments.is_empty();
     let first = fragments
         .first()
         .copied()
+        .or_else(|| {
+            let mut parts = tree.split_parts(node).iter().copied();
+            parts.find(|&part| tree.split_block_node(part).is_some())
+        })
         .or_else(|| tree.inline_fragment_for_node(node))?;
     let first_fragment = tree.get(first)?;
-    let bounds = union_rects(node_layout_rects(tree, node).into_iter())?;
+    let inline_fallback = fragments.is_empty() && tree.split_block_node(first).is_none();
+    let bounds = if fragments.is_empty() {
+        offset_box(node_layout_rects(tree, node))?
+    } else {
+        union_rects(node_layout_rects(tree, node).into_iter())?
+    };
     if first_fragment.offset_root() {
         return Some(OffsetMetrics {
             offset_left: bounds.x,
@@ -485,6 +590,16 @@ pub fn offset_metrics(tree: &FragmentTree, node: NodeId) -> Option<OffsetMetrics
         .or(body_candidate)
         .or(tree.root())
         .unwrap_or(first);
+    if let Some(element) = tree.split_block_node(reference) {
+        let origin = node_layout_rects(tree, element).into_iter().next()?;
+        return Some(OffsetMetrics {
+            offset_left: bounds.x - origin.x,
+            offset_top: bounds.y - origin.y,
+            offset_width: bounds.width,
+            offset_height: bounds.height,
+            offset_parent: Some(element),
+        });
+    }
     let reference_rect = absolute_layout_rect(tree, reference)?;
     let reference_fragment = tree.get(reference)?;
     let reference_border = reference_fragment.border(tree);

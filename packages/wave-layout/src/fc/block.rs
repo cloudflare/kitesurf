@@ -392,7 +392,6 @@ mod inner {
             logical_padding: own_padding,
             border_block_start: edges.logical.border.block_start,
             scroll_end, reverse_x, reverse_y,
-            inline_line: None,
             container_frag: fragment_id, cursor: 0.0, pending: MarginStrut::default(),
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
@@ -548,7 +547,7 @@ mod inner {
         content_origin_x: f32, content_origin_y: f32, logical_padding: LogicalEdges,
         border_block_start: f32,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
-        mode: WritingMode, dir: Direction, inline_line: Option<(f32, f32)>,
+        mode: WritingMode, dir: Direction,
         container_frag: FragmentId, cursor: f32, pending: MarginStrut,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
@@ -775,13 +774,11 @@ mod inner {
             let child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
             let outer_inline = (child_inline + margins.inline_start.unwrap_or(0.0) + margins.inline_end.unwrap_or(0.0)).max(0.0);
             let outer_block = (child_block + margins.block_start.unwrap_or(0.0) + margins.block_end.unwrap_or(0.0)).max(0.0);
-            let inline_line = self.inline_line;
-            let place_on_line = inline_line.is_some_and(|(_, used)| style.clear == ClearSide::None && self.exclusions.is_empty() && used + outer_inline <= self.content_inline + FIT_SLACK);
             // While the top edge is open the pending margins move this block, not the float in it.
             let open_strut = self.strut_before_child();
             let top_shift = if self.collapse_top_open { open_strut.sum() - self.open_strut.sum() } else { 0.0 };
             let flow_block = self.cursor + if self.collapse_top_open { top_shift } else { self.pending.sum() };
-            let mut start_block = if place_on_line { inline_line.map_or(flow_block, |(top, _)| top) } else { flow_block };
+            let mut start_block = flow_block;
             let (clear_start, clear_end) = clear_flags(style.clear, self.dir);
             if clear_start || clear_end {
                 start_block = self.exclusions.clearance_offset(clear_start, clear_end, self.bfc_block_offset + start_block) - self.bfc_block_offset;
@@ -791,8 +788,7 @@ mod inner {
             let band_y = (band_y_bfc - self.bfc_block_offset - top_shift).max(0.0);
             let at_inline_end = (style.float == FloatSide::Right) == (self.dir == Direction::Ltr);
             let side = if at_inline_end { FloatBandSide::Right } else { FloatBandSide::Left };
-            let line_offset = if place_on_line { inline_line.map_or(0.0, |(_, used)| used) } else { 0.0 };
-            let inline_pos = match side { FloatBandSide::Left => local_start.max(line_offset), FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
+            let inline_pos = match side { FloatBandSide::Left => local_start, FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
             let rect = LogicalRect { origin: LogicalPoint { inline: self.bfc_inline_offset + inline_pos, block: band_y_bfc }, size: LogicalSize { inline: outer_inline, block: outer_block } };
             if self.collapse_top_open {
                 self.exclusions.add_open_float(FloatExclusion { rect, side }, open_strut.sum());
@@ -807,7 +803,6 @@ mod inner {
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             self.mirror_oof_candidates(oof_mark, style, border_edges, child_inline);
             self.translate_oof_candidates(oof_mark, border_edges, inline_origin, block_origin, rel_inline, rel_block);
-            self.inline_line = None;
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
             if style.position == PositionKind::Sticky {
@@ -1090,12 +1085,6 @@ mod inner {
             // negative. That adjustment only positions the box, not its overflow.
             let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
             self.include_child(fragment, scroll_margin);
-            if kind == BoxKind::AnonymousBlock {
-                let used = inline_line_used_width(self.ctx, fragment).unwrap_or(0.0);
-                self.inline_line = Some((placed_border_top, used));
-            } else {
-                self.inline_line = None;
-            }
             let outer_pb = logical_inline_extent(edges);
             let outer_m = margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0);
             let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
@@ -1198,24 +1187,6 @@ mod inner {
         cs.subgrid_cols = None;
         cs.subgrid_rows = None;
         ctx.probe(box_id, &cs).block_size(style.writing_mode)
-    }
-
-    fn inline_line_used_width(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> Option<f32> {
-        let fragment_ref = ctx.fragments.get(fragment)?;
-        let line = ctx.fragments.lines_for(fragment_ref).last()?;
-        let mut used = 0.0f32;
-        for item in ctx.fragments.line_items(line) {
-            match item {
-                LineItem::TextRun { x, width, .. } => used = used.max(*x + *width),
-                LineItem::InlineBoxDecoration { node_id: None, .. } => {}
-                LineItem::InlineBoxDecoration { rect, .. } => used = used.max(rect.x + rect.width),
-                LineItem::AtomicBox { fragment_id, x, .. } => {
-                    let width = ctx.fragments.get(*fragment_id).map_or(0.0, |f| f.border_rect.width);
-                    used = used.max(*x + width);
-                }
-            }
-        }
-        Some(used)
     }
 
     fn container_padding_rect(ctx: &LayoutCtx<'_>, frag: FragmentId) -> PhysicalRect {
@@ -2033,21 +2004,6 @@ mod inner {
                 close(fragment.border_rect.x, 60.0);
                 close(fragment.border_rect.width, 80.0);
             }
-        }
-
-        #[test]
-        fn float_after_anonymous_inline_block_starts_at_line_top_beside_content() {
-            let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let anon = alloc(&mut tree, Some(root), BoxKind::AnonymousBlock, style! { font_size: 10.0, line_height: Some(12.0) });
-            let sid = tree.push_style(style! { font_size: 10.0, line_height: Some(12.0) });
-            let text = tree.alloc_synthetic_text("hi".into(), sid);
-            tree.append_child(anon, text);
-            let float = alloc(&mut tree, Some(root), BoxKind::Block, style! { float: FloatSide::Left, width: p(50.0), height: p(10.0) });
-            let result = run(&tree, root, &viewport());
-            let fragment = find(&result.fragments, result.root, float);
-            close(fragment.border_rect.y, 0.0);
-            close(fragment.border_rect.x, 12.0);
         }
 
         #[test]

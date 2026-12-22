@@ -69,6 +69,17 @@ pub struct ExclusionSpace {
     mirror: Option<f32>,
 }
 
+/// The state of an [`ExclusionSpace`] before some floats were added.
+#[derive(Clone, Copy, Debug)]
+pub struct ExclusionSnapshot {
+    len: usize,
+    open_from: usize,
+    open_margin: f32,
+    max_block_start: f32,
+    closed_max_block_start: f32,
+    open_max_block_start: f32,
+}
+
 impl Default for ExclusionSpace {
     fn default() -> Self {
         Self {
@@ -151,6 +162,34 @@ impl ExclusionSpace {
         self.open_max_block_start = f32::NEG_INFINITY;
         moved
     }
+    /// Remember the floats tracked so far, to return to them with [`Self::restore`].
+    pub fn snapshot(&self) -> ExclusionSnapshot {
+        ExclusionSnapshot {
+            len: self.floats.len(),
+            open_from: self.open_from,
+            open_margin: self.open_margin,
+            max_block_start: self.max_block_start,
+            closed_max_block_start: self.closed_max_block_start,
+            open_max_block_start: self.open_max_block_start,
+        }
+    }
+    /// Forget the floats added since `snapshot`. None may have moved in the meantime.
+    pub fn restore(&mut self, snapshot: ExclusionSnapshot) {
+        self.floats.truncate(snapshot.len);
+        self.open_from = snapshot.open_from;
+        self.open_margin = snapshot.open_margin;
+        self.max_block_start = snapshot.max_block_start;
+        self.closed_max_block_start = snapshot.closed_max_block_start;
+        self.open_max_block_start = snapshot.open_max_block_start;
+    }
+    /// The nearest block end of a float below `offset`.
+    pub fn next_float_end(&self, offset: f32) -> Option<f32> {
+        self.floats
+            .iter()
+            .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
+            .filter(|&end| end > offset)
+            .reduce(f32::min)
+    }
     /// Whether clearing the given sides clears a float that is still open.
     pub fn clears_open_float(&self, clear_left: bool, clear_right: bool) -> bool {
         self.clears_open_float_before(clear_left, clear_right, self.floats.len())
@@ -219,13 +258,7 @@ impl ExclusionSpace {
             if inline_end - inline_start >= needed_inline {
                 return (offset, inline_start, inline_end);
             }
-            let next = self
-                .floats
-                .iter()
-                .map(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block)
-                .filter(|&end| end > offset)
-                .reduce(f32::min);
-            let Some(next_offset) = next else {
+            let Some(next_offset) = self.next_float_end(offset) else {
                 break;
             };
             offset = next_offset;

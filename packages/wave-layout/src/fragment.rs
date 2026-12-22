@@ -650,6 +650,10 @@ pub struct FragmentTree {
     /// Fragments of floated first letters, by the text node they start. The rest of that text
     /// has its own fragment in `inline_node_fragment`, which holds one per node.
     letter_fragments: FxHashMap<NodeId, FragmentId>,
+    /// Blocks that hold the block children of an inline element, and that element.
+    split_blocks: FxHashMap<FragmentId, NodeId>,
+    /// Every fragment with a part of an inline element that blocks split, in tree order.
+    split_parts: FxHashMap<NodeId, SmallVec<[FragmentId; 4]>>,
     alloc_order: Vec<FragmentId>,
 }
 
@@ -909,14 +913,71 @@ impl FragmentTree {
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
         let rest = self.inline_node_fragment.get(&node);
-        rest.or_else(|| self.letter_fragments.get(&node)).copied()
+        rest.or_else(|| self.letter_fragments.get(&node))
+            .or_else(|| self.split_parts(node).first())
+            .copied()
     }
 
-    /// Every fragment with lines of `node`, in text order. There are two only for a text node
-    /// whose first letter floats.
+    /// Every fragment with lines of `node`, in text order. There are several only for a text node
+    /// whose first letter floats and for an inline element that blocks split.
     pub fn inline_fragments_for_node(&self, node: NodeId) -> impl Iterator<Item = FragmentId> + '_ {
         let letter = self.letter_fragments.get(&node).into_iter();
-        letter.chain(self.inline_node_fragment.get(&node)).copied()
+        let parts = self.split_parts(node);
+        let single = self.inline_node_fragment.get(&node);
+        let single = single.filter(|_| parts.is_empty()).into_iter();
+        let is_line = |id: &&FragmentId| self.split_block_node(**id).is_none();
+        letter
+            .chain(single)
+            .chain(parts.iter().filter(is_line))
+            .copied()
+    }
+
+    /// Record that `fragment` holds block children of the inline element `node`.
+    pub fn register_split_block(&mut self, node: NodeId, fragment: FragmentId) {
+        self.split_blocks.insert(fragment, node);
+        self.register_split_part(node, fragment);
+    }
+
+    /// Record a part of an inline element that blocks split. A box laid out again takes the
+    /// place of its older fragment.
+    pub fn register_split_part(&mut self, node: NodeId, fragment: FragmentId) {
+        let box_of = |id: FragmentId| self.fragments.get(id.index()).map(|part| part.box_id);
+        let own_box = box_of(fragment);
+        let parts = self.split_parts.get(&node).map(SmallVec::as_slice);
+        let older = parts
+            .unwrap_or(&[])
+            .iter()
+            .position(|&part| box_of(part) == own_box);
+        let parts = self.split_parts.entry(node).or_default();
+        match older {
+            Some(index) => parts[index] = fragment,
+            None => parts.push(fragment),
+        }
+        self.inline_node_log.push(node);
+    }
+
+    /// The parts of the inline element `node`, if blocks split it.
+    #[inline]
+    pub fn split_parts(&self, node: NodeId) -> &[FragmentId] {
+        if self.split_parts.is_empty() {
+            return &[];
+        }
+        self.split_parts.get(&node).map_or(&[], SmallVec::as_slice)
+    }
+
+    /// The inline element whose block children `fragment` holds.
+    #[inline]
+    pub fn split_block_node(&self, fragment: FragmentId) -> Option<NodeId> {
+        if self.split_blocks.is_empty() {
+            return None;
+        }
+        self.split_blocks.get(&fragment).copied()
+    }
+
+    /// The element that a hit on the box of `fragment` belongs to.
+    pub(crate) fn hit_node(&self, fragment: FragmentId) -> Option<NodeId> {
+        let node = self.get(fragment)?.node_id;
+        node.or_else(|| self.split_block_node(fragment))
     }
 
     /// The floated first letter in the same block as `fragment`. Lines beside it start at its
@@ -950,6 +1011,7 @@ impl FragmentTree {
                     self.unregister_node(node, id);
                 }
                 self.transforms.remove(&id);
+                self.split_blocks.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -968,6 +1030,12 @@ impl FragmentTree {
                     .is_some_and(|frag| self.fragments.get(frag.index()).is_none());
                 if stale {
                     map.remove(&node);
+                }
+            }
+            if let Some(parts) = self.split_parts.get_mut(&node) {
+                parts.retain(|part| self.fragments.get(part.index()).is_some());
+                if parts.is_empty() {
+                    self.split_parts.remove(&node);
                 }
             }
         }
@@ -1007,6 +1075,7 @@ impl FragmentTree {
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
         }
+        let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
         if let Some(rare) = rare {
             let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
@@ -1025,6 +1094,9 @@ impl FragmentTree {
             child = next;
         }
         self.copy_payload(src, src_id, new_id, payload, mapping);
+        if let Some(node) = split_node {
+            self.register_split_block(node, new_id);
+        }
         Some(new_id)
     }
 
@@ -1114,6 +1186,9 @@ impl FragmentTree {
                         self.register_letter_node(node, new_id);
                     } else {
                         self.register_inline_node(node, new_id);
+                    }
+                    if !src.split_parts(node).is_empty() {
+                        self.register_split_part(node, new_id);
                     }
                 }
             }
@@ -1258,6 +1333,9 @@ impl FragmentTree {
         if let Some(transform) = self.transforms.remove(&new_id) {
             self.transforms.insert(old_id, transform);
         }
+        if let Some(node) = self.split_blocks.remove(&new_id) {
+            self.split_blocks.insert(old_id, node);
+        }
         replaced.insert(new_id, Some(old_id));
     }
 
@@ -1282,6 +1360,10 @@ impl FragmentTree {
         self.inline_node_fragment
             .retain(|_, fragment| relink(fragment));
         self.letter_fragments.retain(|_, fragment| relink(fragment));
+        self.split_parts.retain(|_, parts| {
+            parts.retain(relink);
+            !parts.is_empty()
+        });
     }
 
     fn detach_child_subtree(
@@ -1307,6 +1389,7 @@ impl FragmentTree {
                 grandchild = self.get(next_id).and_then(|f| f.next_sibling);
             }
             self.transforms.remove(&id);
+            self.split_blocks.remove(&id);
             replaced.insert(id, None);
         }
     }

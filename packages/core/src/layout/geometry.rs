@@ -1203,6 +1203,9 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
             union.height,
         ));
     }
+    if let Some(bounds) = query::split_inline_offset_box(tree, node) {
+        return Some((bounds.x, bounds.y, bounds.width, bounds.height));
+    }
     if let Some(union) = union_physical(untransformed_inline_rects(doc, node).into_iter()) {
         return Some((union.x, union.y, union.width, union.height));
     }

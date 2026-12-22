@@ -223,7 +223,7 @@ fn fixed_percentage_height_parent_resolves_block_child_inset() {
 }
 
 #[test]
-fn plain_inline_percentage_inset_is_not_shifted() {
+fn a_percentage_inset_moves_an_inline_box() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html>
 <html><head><style>
@@ -239,12 +239,7 @@ fn plain_inline_percentage_inset_is_not_shifted() {
 
     let box2 = head_y(&dom, dom.query_selector("#b2").unwrap() as u32);
     let s2 = head_y(&dom, dom.query_selector("#s2").unwrap() as u32);
-    assert!(
-        (s2 - box2).abs() < 1.0,
-        "plain inline percentage inset must not shift the reported box: box2={:.1} s2={:.1}",
-        box2,
-        s2
-    );
+    assert_eq!(s2 - box2, 50.0);
 }
 
 #[test]
