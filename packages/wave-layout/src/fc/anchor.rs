@@ -319,16 +319,25 @@ pub(crate) struct AreaPlacement {
     container: [(f32, f32); 2],
     align: [AreaAlign; 2],
     center: [f32; 2],
+    cb: [f32; 2],
 }
 
 impl AreaPlacement {
     /// The offset of a box of `size` from the containing block's padding box edge.
     pub(crate) fn x(&self, size: f32) -> f32 {
-        place(self.container[0], size, self.align[0], self.center[0])
+        clamp_into(
+            place(self.container[0], size, self.align[0], self.center[0]),
+            size,
+            self.cb[0],
+        )
     }
 
     pub(crate) fn y(&self, size: f32) -> f32 {
-        place(self.container[1], size, self.align[1], self.center[1])
+        clamp_into(
+            place(self.container[1], size, self.align[1], self.center[1]),
+            size,
+            self.cb[1],
+        )
     }
 }
 
@@ -348,6 +357,12 @@ fn place(container: (f32, f32), size: f32, align: AreaAlign, center: f32) -> f32
         AreaAlign::End => container.0 + container.1 - size,
         AreaAlign::AnchorCenter => center - size * 0.5,
     }
+}
+
+/// Shift an aligned box the smallest amount that keeps it inside the containing block.
+/// The limit is the containing block, not the area, so a box that overflows its area stays put.
+fn clamp_into(offset: f32, size: f32, extent: f32) -> f32 {
+    offset.max(0.0).min((extent - size).max(0.0))
 }
 
 fn find_anchor(
@@ -613,6 +628,7 @@ fn area_placement(
         container,
         align,
         center,
+        cb: [cb.width, cb.height],
     }
 }
 

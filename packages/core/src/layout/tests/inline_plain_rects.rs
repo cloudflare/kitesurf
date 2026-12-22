@@ -222,3 +222,22 @@ fn an_inside_decimal_marker_keeps_its_text_width() {
     let (x, _, _, _) = rect(&dom, "#c");
     assert!((x - 60.0).abs() < 0.02, "decimal marker width {x}, want 60");
 }
+
+/// A symbol marker draws its glyph from a fallback font, but its line box keeps the marker's
+/// own font metrics, so the marker adds no height to the item.
+#[test]
+fn an_inside_symbol_marker_adds_no_line_height() {
+    let height = |list_style: &str| {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}</style>\
+             <ul style=\"list-style:{list_style}\"><li id=li>Filler</li></ul>"
+        );
+        rect(&laid_out(&html), "#li").3
+    };
+    let circle = height("circle inside");
+    let none = height("none");
+    assert!(
+        (circle - none).abs() < 0.02,
+        "circle inside {circle}, none {none}"
+    );
+}

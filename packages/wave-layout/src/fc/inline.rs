@@ -2550,6 +2550,13 @@ fn shape_text(
         if text.symbol_marker {
             let advance = symbol_marker_advance(style_font_box(fonts, style).0, style.font_size);
             apply_symbol_marker_advance(&mut parts_pool[part_start as usize..], &mut shaped.glyphs, advance);
+            // A symbol marker's line box comes from its own font, never the fallback that draws it.
+            let (ascent, descent, line_height) = style_metrics(fonts, style);
+            for part in &mut parts_pool[part_start as usize..] {
+                part.ascent = ascent;
+                part.descent = descent;
+                part.line_height = line_height;
+            }
         }
         let part_len = u16::try_from(parts_pool.len() - part_start as usize).unwrap_or(u16::MAX);
         if visible_end > start || br.mandatory {

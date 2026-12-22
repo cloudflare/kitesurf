@@ -55,6 +55,18 @@ fn pa_case(target: &str) -> DomHandle {
     ))
 }
 
+/// A 200x200 containing block holding a 40x40 anchor placed by `anchor` and a box styled by
+/// `target`.
+fn area_case(anchor: &str, target: &str) -> DomHandle {
+    layout(&format!(
+        "<!doctype html><style>body{{margin:0}}\
+         #cb{{position:relative;width:200px;height:200px}}\
+         #a{{anchor-name:--a;position:absolute;width:40px;height:40px;{anchor}}}\
+         #t{{position:absolute;position-anchor:--a;{target}}}</style>\
+         <div id=cb><div id=a></div><div id=t></div></div>"
+    ))
+}
+
 /// t1, t2, t3, t4: `anchor-size()` in sizes and margins.
 #[test]
 fn anchor_size_in_sizes_and_margins() {
@@ -181,6 +193,48 @@ fn position_area_tracks_insets_and_alignment() {
     assert_rect(&dom, "#t", (375.0, 120.0, 20.0, 10.0));
     let dom = pa_case("justify-self:anchor-center;inset:0");
     assert_rect(&dom, "#t", (110.0, 0.0, 20.0, 10.0));
+}
+
+/// A box that does not fit its `position-area` is shifted the least distance that keeps it
+/// inside the containing block; a box that only overflows its area stays put.
+#[test]
+fn position_area_clamps_into_the_containing_block() {
+    let dom = area_case(
+        "left:150px;top:80px",
+        "position-area:bottom right;width:60px;height:60px",
+    );
+    assert_rect(&dom, "#t", (140.0, 120.0, 60.0, 60.0));
+    let dom = area_case(
+        "left:10px;top:80px",
+        "position-area:top left;width:40px;height:40px",
+    );
+    assert_rect(&dom, "#t", (0.0, 40.0, 40.0, 40.0));
+    let dom = area_case(
+        "left:150px;top:80px",
+        "position-area:center center;width:60px;height:60px",
+    );
+    assert_rect(&dom, "#t", (140.0, 70.0, 60.0, 60.0));
+}
+
+/// In a `position-area` pair of axisless keywords the first sets the block axis and the
+/// second the inline axis.
+#[test]
+fn position_area_axisless_pairs_take_their_position_axis() {
+    let cases: [(&str, (f32, f32)); 6] = [
+        ("center start", (60.0, 80.0)),
+        ("start center", (100.0, 40.0)),
+        ("center end", (140.0, 80.0)),
+        ("end center", (100.0, 120.0)),
+        ("top left", (60.0, 40.0)),
+        ("center center", (100.0, 80.0)),
+    ];
+    for (area, (x, y)) in cases {
+        let target = format!("position-area:{area};width:40px;height:40px");
+        let dom = area_case("left:100px;top:80px", &target);
+        let got = rect(&dom, "#t");
+        let close = (got.0 - x).abs() < 1e-2 && (got.1 - y).abs() < 1e-2;
+        assert!(close, "{area}: expected {x},{y}, got {:?}", (got.0, got.1));
+    }
 }
 
 /// A script changing the anchor's width must move the box positioned against it.

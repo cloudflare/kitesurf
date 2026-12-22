@@ -52,7 +52,9 @@ use style::values::computed::PositionArea as StyloPositionArea;
 use style::values::generics::length::AnchorSizeKeyword;
 use style::values::generics::position::{AnchorSideKeyword, PreferredRatio, TreeScoped};
 use style::values::specified::align::AlignFlags;
-use style::values::specified::position::{PositionAnchorKeyword, PositionAreaTrack};
+use style::values::specified::position::{
+    PositionAnchorKeyword, PositionAreaKeyword, PositionAreaTrack,
+};
 use style::values::DashedIdent;
 use style::values::specified::text::TextOverflowSide;
 use style::values::CustomIdent;
@@ -3645,17 +3647,29 @@ fn anchor_area(value: &StyloPositionArea) -> Option<AnchorArea> {
     let mut block = AreaTrack::SpanAll;
     let mut inline_set = false;
     let mut block_set = false;
-    let mut inferred: Option<AreaTrack> = None;
-    for keyword in [value.first, value.second] {
+    let mut pending: Option<AreaTrack> = None;
+    let paired = value.second.track().is_some();
+    let both_axisless = paired && area_axisless(value.first) && area_axisless(value.second);
+    for (index, keyword) in [value.first, value.second].into_iter().enumerate() {
         let Some(track) = keyword.track().map(area_track) else {
             continue;
         };
+        if paired && !both_axisless && area_axisless(keyword) {
+            // Beside a fixed axis, an axisless keyword takes the other axis.
+            pending = Some(track);
+            continue;
+        }
         match keyword.axis() {
-            PositionAreaAxis::None => {
-                inline = track;
-                block = track;
-                inline_set = true;
-                block_set = true;
+            PositionAreaAxis::None | PositionAreaAxis::Inferred => {
+                // A lone axisless keyword spans both axes; in a pair the first is block.
+                if !paired || index == 0 {
+                    block = track;
+                    block_set = true;
+                }
+                if !paired || index == 1 {
+                    inline = track;
+                    inline_set = true;
+                }
             }
             PositionAreaAxis::Horizontal | PositionAreaAxis::X | PositionAreaAxis::Inline => {
                 inline = track;
@@ -3665,10 +3679,9 @@ fn anchor_area(value: &StyloPositionArea) -> Option<AnchorArea> {
                 block = track;
                 block_set = true;
             }
-            PositionAreaAxis::Inferred => inferred = Some(track),
         }
     }
-    if let Some(track) = inferred {
+    if let Some(track) = pending {
         if !inline_set {
             inline = track;
         } else if !block_set {
@@ -3679,6 +3692,14 @@ fn anchor_area(value: &StyloPositionArea) -> Option<AnchorArea> {
         inline_track: inline,
         block_track: block,
     })
+}
+
+/// Whether a `position-area` keyword names no axis of its own.
+fn area_axisless(keyword: PositionAreaKeyword) -> bool {
+    matches!(
+        keyword.axis(),
+        PositionAreaAxis::None | PositionAreaAxis::Inferred
+    )
 }
 
 fn anchor_rare(
