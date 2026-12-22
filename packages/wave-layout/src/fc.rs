@@ -14,6 +14,7 @@ pub mod inline;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;
+pub mod ruby;
 mod split_inline;
 pub mod table;
 
@@ -151,6 +152,7 @@ impl<'a> LayoutCtx<'a> {
                 }
             }
             BoxKind::Inline | BoxKind::Text => inline::measure_inline(self, box_id, space),
+            BoxKind::Ruby => ruby::measure_ruby(self, box_id, space),
             BoxKind::Flex => flex::measure_flex(self, box_id, space),
             BoxKind::Grid => grid::measure_grid(self, box_id, space),
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {
@@ -245,6 +247,7 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::Inline | BoxKind::Text => {
                 self.layout_inline_dispatch(box_id, space, exclusions)
             }
+            BoxKind::Ruby => ruby::layout_ruby(self, box_id, space, exclusions),
             BoxKind::Flex => flex::layout_flex(self, box_id, space),
             BoxKind::Grid => grid::layout_grid(self, box_id, space),
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {

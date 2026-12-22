@@ -15,7 +15,7 @@ use linebender_resource_handle::Blob;
 use skrifa::attribute::Style as SkrifaStyle;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::metrics::{GlyphMetrics, Metrics};
-use skrifa::raw::ReadError;
+use skrifa::raw::{ReadError, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
@@ -194,6 +194,8 @@ pub struct RegisteredFont {
     slant_range: Option<(f32, f32)>,
     unicode_ranges: Arc<[(u32, u32)]>,
     ascii_mask: [u64; 2],
+    em_ascender: i16,
+    em_descender: i16,
     unit_metrics: FontMetrics,
     has_variable_wght: bool,
     active: bool,
@@ -425,6 +427,7 @@ impl FontRegistry {
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
             let unit_metrics = unit_metrics_for(&font);
+            let (em_ascender, em_descender) = em_box_units(&font);
             let ascii_mask = ascii_coverage_mask(&font);
             new_fonts.push(RegisteredFont {
                 blob: blob.clone(),
@@ -439,6 +442,8 @@ impl FontRegistry {
                 slant_range,
                 unicode_ranges: Arc::clone(&unicode_ranges),
                 ascii_mask,
+                em_ascender,
+                em_descender,
                 unit_metrics,
                 has_variable_wght,
                 active: true,
@@ -1119,6 +1124,22 @@ impl FontRegistry {
         Some(font.unit_metrics.scaled(size_px))
     }
 
+    /// Em box of a registered face at `font_size_px`: ascent and descent in pixels.
+    pub fn em_box(&self, id: FontId, font_size: f32) -> (f32, f32) {
+        let size = sanitize_size(font_size);
+        let span = self
+            .active_font(id)
+            .map(|font| (f32::from(font.em_ascender), f32::from(font.em_descender)))
+            .map(|(ascender, descender)| (ascender, ascender - descender))
+            .filter(|&(_, span)| span > 0.0);
+        let Some((ascender, span)) = span else {
+            let ascent = (size * 0.8).round();
+            return (ascent, size - ascent);
+        };
+        let ascent = (size * ascender / span).round();
+        (ascent, size - ascent)
+    }
+
     /// Deterministic metrics used when no font has been loaded.
     pub fn fallback_metrics(font_size_px: f32) -> FontMetrics {
         let size = sanitize_size(font_size_px);
@@ -1445,6 +1466,24 @@ fn sanitize_size(font_size_px: f32) -> f32 {
         false => 0.0,
     }
 }
+/// Typographic ascender and descender of a face, falling back to `hhea`.
+fn em_box_units(font: &FontRef<'_>) -> (i16, i16) {
+    if let Ok(os2) = font.os2() {
+        let ascender = os2.s_typo_ascender();
+        let descender = os2.s_typo_descender();
+        if i32::from(ascender) - i32::from(descender) > 0 {
+            return (ascender, descender);
+        }
+    }
+    if let Ok(hhea) = font.hhea() {
+        let ascender = hhea.ascender().to_i16();
+        let descender = hhea.descender().to_i16();
+        if i32::from(ascender) - i32::from(descender) > 0 {
+            return (ascender, descender);
+        }
+    }
+    (0, 0)
+}
 fn unit_metrics_for(font: &FontRef<'_>) -> FontMetrics {
     let metrics = Metrics::new(font, Size::new(1.0), LocationRef::default());
     metrics_from_skrifa(&metrics, 1.0)
@@ -1757,6 +1796,45 @@ mod tests {
             .iter()
             .find_map(|path| std::fs::read(path).ok())
             .unwrap_or_else(|| panic!("test font {name} is missing"))
+    }
+
+    fn font_table_offset(bytes: &[u8], tag: &[u8; 4]) -> usize {
+        let count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+        for index in 0..count {
+            let record = 12 + index * 16;
+            if &bytes[record..record + 4] == tag {
+                return u32::from_be_bytes([
+                    bytes[record + 8],
+                    bytes[record + 9],
+                    bytes[record + 10],
+                    bytes[record + 11],
+                ]) as usize;
+            }
+        }
+        panic!("missing font table {tag:?}");
+    }
+
+    #[test]
+    fn em_box_uses_typo_ascender_and_descender() {
+        let mut bytes = real_font_bytes("Arimo.ttf");
+        let os2 = font_table_offset(&bytes, b"OS/2");
+        let cases = [(693i16, -216i16), (800, -200)];
+        for (ascender, descender) in cases {
+            bytes[os2 + 68..os2 + 70].copy_from_slice(&ascender.to_be_bytes());
+            bytes[os2 + 70..os2 + 72].copy_from_slice(&descender.to_be_bytes());
+            let mut registry = FontRegistry::new();
+            let ids = registry
+                .register_font_bytes(bytes.clone(), Some("Test"), Vec::new())
+                .expect("font registers");
+            let id = ids[0];
+            if ascender == 693 {
+                assert_eq!(registry.em_box(id, 16.0), (12.0, 4.0));
+                assert_eq!(registry.em_box(id, 8.0), (6.0, 2.0));
+            } else {
+                assert_eq!(registry.em_box(id, 20.0), (16.0, 4.0));
+                assert_eq!(registry.em_box(id, 10.0), (8.0, 2.0));
+            }
+        }
     }
 
     #[test]

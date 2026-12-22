@@ -84,6 +84,7 @@ mod offset_parent_fixed;
 mod position_inline_cb;
 mod quirks_layout;
 mod radar_grid_repro;
+mod ruby;
 mod rehomed_reach;
 mod replaced_elements;
 mod scroll_and_hit_fixes;

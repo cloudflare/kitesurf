@@ -705,6 +705,8 @@ pub struct FragmentTree {
     split_blocks: FxHashMap<FragmentId, NodeId>,
     /// Every fragment with a part of an inline element that blocks split, in tree order.
     split_parts: FxHashMap<NodeId, SmallVec<[FragmentId; 4]>>,
+    ruby_annotations: FxHashMap<FragmentId, (f32, f32)>,
+    inline_bottom_gaps: FxHashMap<FragmentId, f32>,
     alloc_order: Vec<FragmentId>,
 }
 
@@ -970,6 +972,29 @@ impl FragmentTree {
         }
     }
 
+    /// Record how far the ruby annotation of `id` reaches above and below the base baseline.
+    pub fn set_ruby_annotations(&mut self, id: FragmentId, over: f32, under: f32) {
+        self.ruby_annotations.insert(id, (over, under));
+    }
+
+    /// Annotation overhang of a ruby fragment, or zero when it has none.
+    pub fn ruby_annotations(&self, id: FragmentId) -> (f32, f32) {
+        self.ruby_annotations
+            .get(&id)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Record the empty space below the last line of an inline formatting context.
+    pub fn set_inline_bottom_gap(&mut self, id: FragmentId, gap: f32) {
+        self.inline_bottom_gaps.insert(id, gap);
+    }
+
+    /// Empty space below the last line of `id`, when it holds lines.
+    pub fn inline_bottom_gap(&self, id: FragmentId) -> Option<f32> {
+        self.inline_bottom_gaps.get(&id).copied()
+    }
+
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
         self.inline_node_fragment.insert(node, fragment);
         self.inline_node_log.push(node);
@@ -1154,6 +1179,14 @@ impl FragmentTree {
         let mut mapping = Vec::new();
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
         self.copy_inline_extra_mappings(src, &mapping);
+        for (old, new) in &mapping {
+            if let Some(&value) = src.ruby_annotations.get(old) {
+                self.ruby_annotations.insert(*new, value);
+            }
+            if let Some(&value) = src.inline_bottom_gaps.get(old) {
+                self.inline_bottom_gaps.insert(*new, value);
+            }
+        }
         Some((root, mapping))
     }
 

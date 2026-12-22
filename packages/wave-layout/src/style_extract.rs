@@ -83,7 +83,7 @@ macro_rules! map_fn {
 }
 
 simple_enums! {
-    #[doc = "Outer and inner display mode."] DisplayMode default Inline { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot };
+    #[doc = "Outer and inner display mode."] DisplayMode default Inline { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer };
     #[doc = "CSS `position` value."] PositionKind default Static { Static, Relative, Absolute, Fixed, Sticky };
     #[doc = "Physical float side."] FloatSide default None { None, Left, Right };
     #[doc = "Physical clear side."] ClearSide default None { None, Left, Right, Both };
@@ -760,6 +760,10 @@ pub struct BoxStyle {
     pub pointer_events_none: bool,
     pub list_style_type: ListStyleType,
     pub list_style_inside: bool,
+    /// Whether ruby annotations go under their base.
+    pub ruby_under: bool,
+    /// Whether ruby annotation content is aligned to the start of the annotation.
+    pub ruby_align_start: bool,
     pub rare: Option<Arc<RareBoxStyle>>,
     pub line_clamp: Option<u32>,
     pub break_before: BreakValue,
@@ -844,6 +848,8 @@ impl Default for BoxStyle {
             pointer_events_none: false,
             list_style_type: ListStyleType::Disc,
             list_style_inside: false,
+            ruby_under: false,
+            ruby_align_start: false,
             rare: None,
             line_clamp: None,
             break_before: BreakValue::Auto,
@@ -1404,6 +1410,8 @@ impl BoxStyle {
         h.bool(self.pointer_events_none);
         h.hash(&self.list_style_type);
         h.bool(self.list_style_inside);
+        h.bool(self.ruby_under);
+        h.bool(self.ruby_align_start);
         h.rare(self.rare.as_deref());
         let deferred = self.rare.as_ref().and_then(|rare| {
             let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
@@ -1468,6 +1476,8 @@ impl BoxStyle {
             pointer_events_none: parent.pointer_events_none,
             list_style_type: parent.list_style_type,
             list_style_inside: parent.list_style_inside,
+            ruby_under: parent.ruby_under,
+            ruby_align_start: parent.ruby_align_start,
             flags: parent.flags & INHERITED_TEXT_TRANSFORM_FLAGS,
             ..BoxStyle::default()
         }
@@ -2495,6 +2505,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         pointer_events_none: matches!(inherited_ui.pointer_events, PointerEvents::None),
         list_style_type: list_style_type(&list.list_style_type.0),
         list_style_inside: matches!(list.list_style_position, ListStylePosition::Inside),
+        ruby_under: matches!(
+            text.ruby_position,
+            style::values::computed::RubyPosition::Under
+                | style::values::computed::RubyPosition::AlternateUnder
+        ),
+        ruby_align_start: text.ruby_align == style::values::computed::RubyAlign::Start,
         rare,
         line_clamp: line_clamp(&clamp),
         break_before: break_between(box_style.break_before),
@@ -3303,7 +3319,34 @@ fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
     (first - pct * LARGE, pct)
 }
 
-map_fn!(display_mode(display: StyloDisplay) -> DisplayMode; _ if display.is_list_item() && matches!(display.outside(), DisplayOutside::Inline) && matches!(display.inside(), DisplayInside::FlowRoot) => DisplayMode::InlineBlock, _ if display.is_list_item() => DisplayMode::ListItem, StyloDisplay::None => DisplayMode::None, StyloDisplay::Contents => DisplayMode::Contents, StyloDisplay::Block => DisplayMode::Block, StyloDisplay::Inline => DisplayMode::Inline, StyloDisplay::InlineBlock => DisplayMode::InlineBlock, StyloDisplay::Flex => DisplayMode::Flex, StyloDisplay::InlineFlex => DisplayMode::InlineFlex, StyloDisplay::Grid => DisplayMode::Grid, StyloDisplay::InlineGrid => DisplayMode::InlineGrid, StyloDisplay::Table => DisplayMode::Table, StyloDisplay::InlineTable => DisplayMode::InlineTable, StyloDisplay::TableRowGroup => DisplayMode::TableRowGroup, StyloDisplay::TableHeaderGroup => DisplayMode::TableHeaderGroup, StyloDisplay::TableFooterGroup => DisplayMode::TableFooterGroup, StyloDisplay::TableRow => DisplayMode::TableRow, StyloDisplay::TableCell => DisplayMode::TableCell, StyloDisplay::TableColumn => DisplayMode::TableColumn, StyloDisplay::TableColumnGroup => DisplayMode::TableColumnGroup, StyloDisplay::TableCaption => DisplayMode::TableCaption, StyloDisplay::FlowRoot => DisplayMode::FlowRoot, StyloDisplay::WebkitBox => DisplayMode::Flex, StyloDisplay::WebkitInlineBox => DisplayMode::InlineFlex, _ => display_fallback(display));
+map_fn!(plain_display_mode(display: StyloDisplay) -> DisplayMode; _ if display.is_list_item() && matches!(display.outside(), DisplayOutside::Inline) && matches!(display.inside(), DisplayInside::FlowRoot) => DisplayMode::InlineBlock, _ if display.is_list_item() => DisplayMode::ListItem, StyloDisplay::None => DisplayMode::None, StyloDisplay::Contents => DisplayMode::Contents, StyloDisplay::Block => DisplayMode::Block, StyloDisplay::Inline => DisplayMode::Inline, StyloDisplay::InlineBlock => DisplayMode::InlineBlock, StyloDisplay::Flex => DisplayMode::Flex, StyloDisplay::InlineFlex => DisplayMode::InlineFlex, StyloDisplay::Grid => DisplayMode::Grid, StyloDisplay::InlineGrid => DisplayMode::InlineGrid, StyloDisplay::Table => DisplayMode::Table, StyloDisplay::InlineTable => DisplayMode::InlineTable, StyloDisplay::TableRowGroup => DisplayMode::TableRowGroup, StyloDisplay::TableHeaderGroup => DisplayMode::TableHeaderGroup, StyloDisplay::TableFooterGroup => DisplayMode::TableFooterGroup, StyloDisplay::TableRow => DisplayMode::TableRow, StyloDisplay::TableCell => DisplayMode::TableCell, StyloDisplay::TableColumn => DisplayMode::TableColumn, StyloDisplay::TableColumnGroup => DisplayMode::TableColumnGroup, StyloDisplay::TableCaption => DisplayMode::TableCaption, StyloDisplay::FlowRoot => DisplayMode::FlowRoot, StyloDisplay::WebkitBox => DisplayMode::Flex, StyloDisplay::WebkitInlineBox => DisplayMode::InlineFlex, _ => display_fallback(display));
+
+fn ruby_display(display: StyloDisplay) -> Option<DisplayMode> {
+    if display == StyloDisplay::Ruby {
+        Some(DisplayMode::Ruby)
+    } else if display == StyloDisplay::RubyText {
+        Some(DisplayMode::RubyText)
+    } else if display.outside() == DisplayOutside::Block
+        && display.inside() == DisplayInside::Ruby
+    {
+        Some(DisplayMode::BlockRuby)
+    } else {
+        None
+    }
+}
+
+fn display_mode(display: StyloDisplay) -> DisplayMode {
+    if let Some(mode) = ruby_display(display) {
+        return mode;
+    }
+    if matches!(
+        display,
+        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
+    ) {
+        return DisplayMode::Inline;
+    }
+    plain_display_mode(display)
+}
 
 #[cold]
 fn display_fallback(display: StyloDisplay) -> DisplayMode {

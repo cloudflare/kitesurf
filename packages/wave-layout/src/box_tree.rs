@@ -60,6 +60,7 @@ pub enum BoxKind {
     Text,
     AnonymousBlock,
     AnonymousTableWrapper,
+    Ruby,
 }
 
 impl BoxKind {
@@ -81,12 +82,20 @@ impl BoxKind {
             DisplayMode::TableCaption => Some(Self::TableCaption),
             DisplayMode::TableColumn => Some(Self::TableColumn),
             DisplayMode::TableColumnGroup => Some(Self::TableColumnGroup),
+            DisplayMode::Ruby | DisplayMode::BlockRuby => Some(Self::Ruby),
+            DisplayMode::RubyBase
+            | DisplayMode::RubyBaseContainer
+            | DisplayMode::RubyText
+            | DisplayMode::RubyTextContainer => Some(Self::Inline),
         }
     }
 
     /// Whether this box kind always participates in inline-level flow.
     pub const fn is_inline_level(self) -> bool {
-        matches!(self, Self::Inline | Self::InlineBlock | Self::Text)
+        matches!(
+            self,
+            Self::Inline | Self::InlineBlock | Self::Text | Self::Ruby
+        )
     }
 }
 
@@ -94,6 +103,7 @@ impl BoxKind {
 pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
     match kind {
         BoxKind::Inline | BoxKind::InlineBlock | BoxKind::Text => true,
+        BoxKind::Ruby => matches!(display, DisplayMode::Ruby),
         BoxKind::Replaced => matches!(display, DisplayMode::Inline | DisplayMode::InlineBlock),
         BoxKind::Flex => matches!(display, DisplayMode::InlineFlex),
         BoxKind::Grid => matches!(display, DisplayMode::InlineGrid),
@@ -280,6 +290,8 @@ pub struct BoxTree {
     split_nodes: FxHashMap<NodeId, BoxId>,
     /// Boxes left out of the tree because they show nothing.
     detached: usize,
+    /// Whether the tree holds a ruby box, which alone can reach outside its line.
+    has_ruby: bool,
     root: Option<BoxId>,
 }
 
@@ -306,6 +318,7 @@ impl BoxTree {
         self.split_blocks.clear();
         self.split_nodes.clear();
         self.detached = 0;
+        self.has_ruby = false;
         self.root = None;
     }
 
@@ -434,8 +447,17 @@ impl BoxTree {
     /// Allocate a detached box and return its id.
     #[inline]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
+        if node.kind == BoxKind::Ruby {
+            self.has_ruby = true;
+        }
         let idx = self.boxes.alloc(node);
         BoxId::from_index(idx).expect("box arena index must fit in BoxId")
+    }
+
+    /// Whether any box in the tree is a ruby container.
+    #[inline]
+    pub fn has_ruby(&self) -> bool {
+        self.has_ruby
     }
 
     /// Allocate a detached box using an explicit owned [`BoxStyle`] (convenience for tests).

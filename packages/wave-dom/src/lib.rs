@@ -6963,6 +6963,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.text-underline-position.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-decoration-inset.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.ruby.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-ruby.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-box.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.scrollbar-styling.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.forced-color-adjust.enabled", true);
@@ -7950,6 +7951,7 @@ mod tests {
             "layout.css.text-underline-position.enabled",
             "layout.css.text-decoration-inset.enabled",
             "layout.css.ruby.enabled",
+            "layout.css.display-ruby.enabled",
             "layout.css.text-box.enabled",
             "layout.css.scrollbar-styling.enabled",
             "layout.css.forced-color-adjust.enabled",
@@ -8027,6 +8029,9 @@ mod tests {
                 stylo_static_prefs::pref!("layout.css.text-decoration-inset.enabled")
             }
             "layout.css.ruby.enabled" => stylo_static_prefs::pref!("layout.css.ruby.enabled"),
+            "layout.css.display-ruby.enabled" => {
+                stylo_static_prefs::pref!("layout.css.display-ruby.enabled")
+            }
             "layout.css.text-box.enabled" => {
                 stylo_static_prefs::pref!("layout.css.text-box.enabled")
             }

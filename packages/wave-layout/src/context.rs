@@ -395,6 +395,8 @@ pub struct ConstraintSpace {
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
+    /// Empty space above the first line of the block, for a ruby annotation that reaches up.
+    pub annotation_space: f32,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -436,6 +438,7 @@ impl ConstraintSpace {
             pct_block_from_cell: false,
             orthogonal: false,
             ignore_preferred_inline: false,
+            annotation_space: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
         }
@@ -457,6 +460,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
+        hasher.write_f32(self.annotation_space);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

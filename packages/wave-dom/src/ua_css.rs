@@ -239,7 +239,8 @@ iframe { border: 2px inset; }
 ::placeholder { color: #757575; }
 rp { display: none; }
 video { object-fit: contain; }
-ruby > rt { font-size: 50%; }
+ruby { display: ruby; }
+ruby > rt, ruby > rb > rt { display: ruby-text; font-size: 50%; }
 [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, search,

@@ -510,11 +510,15 @@ mod inner {
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
             skip_child: None,
+            prev_border_bottom: None, prev_gap: 0.0,
         };
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], padding[0]));
         walker.walk(box_id);
         walker.finish_marker();
-        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
+        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
+        if ctx.boxes.has_ruby() && prev_gap > 0.0 {
+            ctx.fragments.set_inline_bottom_gap(fragment_id, prev_gap);
+        }
         if let Some((legend_frag, legend_height, legend_margin)) = legend_layout {
             place_legend(ctx, rendered_legend, legend_frag, border, padding, legend_margin.left, layout_inline);
             ctx.fragments.append_child(fragment_id, legend_frag);
@@ -740,6 +744,10 @@ mod inner {
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
         skip_child: Option<BoxId>,
+        /// Border box bottom of the previous in-flow sibling, in this block's content space.
+        prev_border_bottom: Option<f32>,
+        /// Empty space below the last line of that sibling.
+        prev_gap: f32,
     }
 
     impl Walker<'_, '_> {
@@ -827,6 +835,7 @@ mod inner {
             space.used_block = None;
             space.border_override = None;
             space.fragmentainer_block_size = None;
+            space.annotation_space = 0.0;
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
                 reproject_space(&space, child_style.writing_mode, self.dir)
@@ -1082,6 +1091,15 @@ mod inner {
                     space.bfc_container_inline = span;
                 }
             }
+            if self.ctx.boxes.has_ruby() && self.ctx.has_only_inline_children(child) {
+                let has_clearance = clears_open || provisional_border_top > provisional_top;
+                let predicted_top = if self.collapse_top_open && !avoid_floats && !has_clearance {
+                    0.0
+                } else {
+                    provisional_border_top
+                };
+                space.annotation_space = self.annotation_space_for(predicted_top, &edges);
+            }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
                 self.mirror_child_space(child, style, &mut space, &edges);
@@ -1106,6 +1124,22 @@ mod inner {
             space.fixed_inline = Some(inline);
             space.pct_inline = Some(inline);
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+        }
+
+        #[inline(never)]
+        fn layout_with_annotation_space(&mut self, child: BoxId, space: &ConstraintSpace, annotation_space: f32) -> (FragmentId, IntrinsicSizes) {
+            let mut space = space.clone();
+            space.annotation_space = annotation_space;
+            layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+        }
+
+        /// Empty space above a child's first line: the distance from its content top to the
+        /// previous sibling's border box bottom, or to this block's content top, plus that
+        /// sibling's last line gap.
+        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges) -> f32 {
+            let reference = self.prev_border_bottom.unwrap_or(0.0);
+            let inset = edges.logical.border.block_start + edges.logical.padding.block_start;
+            (border_top + inset - reference + self.prev_gap).max(0.0)
         }
 
         #[inline(never)]
@@ -1265,12 +1299,29 @@ mod inner {
                 }
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
+            if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
+                let wanted = self.annotation_space_for(placed_border_top, edges);
+                if (wanted - space.annotation_space).abs() > 1e-3 {
+                    self.ctx.fragments.rollback(fragment_mark);
+                    self.ctx.oof_candidates.truncate(oof_mark);
+                    (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
+                    self.ctx.fragments.set_margin(fragment, margin);
+                    if let Some(f) = self.ctx.fragments.get(fragment) {
+                        child_inline = if self.mode.is_vertical() { f.border_rect.height } else { f.border_rect.width };
+                        child_block = if self.mode.is_vertical() { f.border_rect.width } else { f.border_rect.height };
+                    }
+                }
+            }
             let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
             let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
             self.ctx.fragments.append_child(self.container_frag, fragment);
+            if self.ctx.boxes.has_ruby() {
+                self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
+                self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);
+            }
             if advance_cursor {
                 if self_collapsing {
                     self.pending = combined_pending;

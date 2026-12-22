@@ -684,6 +684,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     item_space.pct_inline = Some(content_i);
     item_space.orthogonal = false;
     item_space.ignore_preferred_inline = false;
+    item_space.annotation_space = 0.0;
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1567,6 +1568,7 @@ fn probe_orthogonal_block(
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
+    cs.annotation_space = 0.0;
     cs.available = LogicalSize {
         inline,
         block: space.available.block.max(0.0),
@@ -1635,6 +1637,7 @@ fn contribution(
         measure_space.pct_inline = None;
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
+        measure_space.annotation_space = 0.0;
         let size =
             crate::fc::replaced_oof::resolve_replaced_size(s, ctx.boxes.meta(id), &measure_space);
         let logical_size = PhysicalSize {
@@ -1692,6 +1695,7 @@ fn contribution(
     if block_basis.is_some() {
         measure_space.pct_block = block_basis;
     }
+    measure_space.annotation_space = 0.0;
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
             && axis_value(s, mode, Axis::Rows).is_auto()
@@ -3495,6 +3499,7 @@ fn probe_item_block(
     let mut cs = space.clone();
     cs.writing_mode = style.writing_mode;
     cs.direction = style.direction;
+    cs.annotation_space = 0.0;
     cs.available = LogicalSize {
         inline: wi,
         block: 0.0,

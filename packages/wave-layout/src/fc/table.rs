@@ -496,6 +496,7 @@ fn table_layout_space(
     out.direction = dir;
     out.orthogonal = false;
     out.ignore_preferred_inline = false;
+    out.annotation_space = 0.0;
     out.available = LogicalSize {
         inline: ai,
         block: ab,
@@ -597,6 +598,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.is_new_bfc = true;
         child.orthogonal = false;
         child.ignore_preferred_inline = false;
+        child.annotation_space = 0.0;
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
         let child_mode = match (node, style) {
@@ -697,6 +699,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.used_inline = use_inline.then_some(inline);
         child.used_block = use_block.then_some(block);
         child.is_new_bfc = true;
+        child.annotation_space = 0.0;
         child
     }
     fn layout_leaf_at(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> FragmentId {

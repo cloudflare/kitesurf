@@ -7,7 +7,7 @@
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Content, Image, Quotes};
+use style::values::computed::{Content, Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
@@ -38,6 +38,7 @@ use style::values::specified::box_::DisplayInside;
 
 mod first_letter;
 mod inline_split;
+mod ruby;
 
 const MAX_TABLE_SPAN: i64 = 1000;
 const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
@@ -194,7 +195,7 @@ impl Builder<'_> {
         id
     }
 
-    fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
+    fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind, inlinize: bool) {
         if self.depth >= MAX_BOX_DEPTH {
             return;
         }
@@ -211,7 +212,7 @@ impl Builder<'_> {
                     state.is_list_item,
                     state.is_contents,
                 );
-                self.build_element(node, kind);
+                self.build_element(node, kind, inlinize);
                 self.counters.exit_element(node);
             }
             NodeKind::Text => self.build_text(node, style, kind),
@@ -223,6 +224,7 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
+        let inlinize = self.is_ruby_level_element(node, style);
         let is_details = doc.element(node)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
         if is_details {
@@ -231,7 +233,7 @@ impl Builder<'_> {
                     .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
             });
             if let Some(summary) = summary {
-                self.build_node(summary, style, kind);
+                self.build_node(summary, style, kind, inlinize);
             } else {
                 // A details element with no summary child renders a default summary line.
                 let marker_style = self.marker_style_for_node(node, style);
@@ -255,7 +257,7 @@ impl Builder<'_> {
                     if Some(child) == summary {
                         continue;
                     }
-                    self.build_node(child, style, kind);
+                    self.build_node(child, style, kind, inlinize);
                 }
                 if self.child_stack.len() > mark {
                     let mut hidden = BoxStyle::inherited_for_anonymous(
@@ -280,7 +282,7 @@ impl Builder<'_> {
                 if Some(child) == summary {
                     return;
                 }
-                self.build_node(child, style, kind);
+                self.build_node(child, style, kind, inlinize);
             });
             return;
         }
@@ -302,7 +304,7 @@ impl Builder<'_> {
             return;
         }
         for_each_flat_child(doc, node, |child| {
-            self.build_node(child, style, kind);
+            self.build_node(child, style, kind, inlinize);
         });
     }
 
@@ -335,6 +337,24 @@ impl Builder<'_> {
             .alloc_synthetic_text(label.to_string(), text_style);
         self.tree.append_child(block, text);
         self.child_stack.push(block);
+    }
+
+    fn is_ruby_level_element(&self, node: NodeId, style: StyleId) -> bool {
+        let display = self.tree.style_by_id(style).display;
+        if matches!(
+            display,
+            DisplayMode::Ruby
+                | DisplayMode::BlockRuby
+                | DisplayMode::RubyBase
+                | DisplayMode::RubyBaseContainer
+                | DisplayMode::RubyText
+                | DisplayMode::RubyTextContainer
+        ) {
+            return true;
+        }
+        self.doc
+            .element(node)
+            .is_some_and(|el| el.ns.is_html() && matches!(&*el.local_name, "rb" | "rbc" | "rtc"))
     }
 
     fn element_counter_ops(&mut self, node: NodeId) -> ElementCounterState {
@@ -453,11 +473,19 @@ impl Builder<'_> {
         self.child_stack.push(id);
     }
 
-    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind) {
+    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind, inlinize: bool) {
         let Some(el) = self.doc.element(node) else {
             return;
         };
         let mut style = self.element_style(node, el);
+        let blockified_rt = matches!(&*el.local_name, "rt" | "rp") && {
+            let current = self.tree.style_by_id(style);
+            matches!(current.position, PositionKind::Absolute | PositionKind::Fixed)
+                || current.float != FloatSide::None
+        };
+        if inlinize && !blockified_rt {
+            style = self.inlinized_style(style);
+        }
         let rows = listbox_rows(self.doc, node, el);
         if let Some(rows) = rows {
             let base = self.tree.style_by_id(style);
@@ -684,6 +712,15 @@ impl Builder<'_> {
                 return id;
             }
             let mut style = extract_box_style(computed);
+            let computed_display = *computed.get_box().get_display();
+            if matches!(
+                computed_display,
+                StyloDisplay::RubyBase
+                    | StyloDisplay::RubyBaseContainer
+                    | StyloDisplay::RubyTextContainer
+            ) {
+                style.display = default_display_for_element(el);
+            }
             // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
             if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
                 && style.border_collapse == BorderCollapse::Collapse
@@ -713,6 +750,33 @@ impl Builder<'_> {
             ..BoxStyle::default()
         });
         self.default_display_cache.insert(display, id);
+        id
+    }
+
+    fn inlinized_style(&mut self, base: StyleId) -> StyleId {
+        let mut cloned = self.tree.style_by_id(base).clone();
+        if matches!(
+            cloned.position,
+            PositionKind::Absolute | PositionKind::Fixed
+        ) {
+            return base;
+        }
+        cloned.display = match cloned.display {
+            DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem => {
+                DisplayMode::InlineBlock
+            }
+            DisplayMode::Flex => DisplayMode::InlineFlex,
+            DisplayMode::Grid => DisplayMode::InlineGrid,
+            DisplayMode::Table => DisplayMode::InlineTable,
+            _ => return base,
+        };
+        cloned.float = FloatSide::None;
+        if let Some(&cached) = self.display_override_cache.get(&(base, cloned.display)) {
+            return cached;
+        }
+        let display = cloned.display;
+        let id = self.tree.push_style(cloned);
+        self.display_override_cache.insert((base, display), id);
         id
     }
 
@@ -799,6 +863,7 @@ impl Builder<'_> {
                 .into_iter()
                 .filter(|&id| self.box_kind(id) == Some(BoxKind::TableColumn))
                 .collect(),
+            BoxKind::Ruby => self.fixup_ruby_children(children, style),
             _ => self.wrap_orphan_table_children(children, style, kind),
         };
         if is_block_container(kind) {
