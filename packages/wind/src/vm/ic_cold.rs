@@ -211,7 +211,7 @@ fn describe_get(
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
     }
-    if super::ic::creates_on_first_use(vm, header, atom) {
+    if super::upvalue::creates_on_first_use(vm, header, atom) {
         return None;
     }
     let (holder, offset) = describe(vm, header.proto?, atom)?;

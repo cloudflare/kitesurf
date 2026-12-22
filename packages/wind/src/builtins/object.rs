@@ -412,8 +412,9 @@ pub(crate) fn get_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = 
 /// Sets own `name` and `length` properties on a function object.
 pub(crate) fn set_function_meta(vm: &mut Vm, func: Value, name: &str, length: u32) {
     let Some(id) = func.as_object() else { return };
-    let (name_atom, length_atom, value) = (vm.atoms.intern("name"), vm.atoms.intern("length"), sval(vm, name));
-    let _ = define_data(vm, id, length_atom, Value::from_i32(length as i32), META_FLAGS); let _ = define_data(vm, id, name_atom, value, META_FLAGS);
+    let (name_atom, length_atom) = (vm.atoms.intern("name"), vm.atoms.intern("length"));
+    let _ = define_data(vm, id, length_atom, Value::from_i32(length as i32), META_FLAGS);
+    let value = sval(vm, name); let _ = define_data(vm, id, name_atom, value, META_FLAGS);
 }
 /// Registers a native method and defines it with method attributes.
 pub(crate) fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) {
