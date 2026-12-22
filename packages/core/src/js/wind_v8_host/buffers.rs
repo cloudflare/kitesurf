@@ -16,7 +16,7 @@ use wind::host::{HostHandle, HostHooks};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use super::handles::SharedRef;
+use super::handles::{SharedRef, VmSwap};
 
 /// Size of one cached host byte window.
 pub(crate) const BUFFER_WINDOW_BYTES: u32 = 4096;
@@ -85,6 +85,9 @@ pub(crate) struct BinaryIntrinsics {
     pub(crate) sab_ctor: Option<Function>,
     pub(crate) dv_ctor: Function,
     pub(crate) typed_ctors: [Option<Function>; 12],
+    is_prototype_of: Function,
+    ab_proto: JsValue,
+    sab_proto: Option<JsValue>,
     pub(crate) ab_byte_length: Function,
     pub(crate) ab_max_byte_length: Option<Function>,
     pub(crate) ab_resizable: Option<Function>,
@@ -167,6 +170,9 @@ impl BinaryIntrinsics {
         let reflect_set = get_function(&reflect, "set")?;
         let object_ctor = global_value("Object")?.dyn_into().ok()?;
         let array_ctor = global_value("Array")?.dyn_into().ok()?;
+        let object_proto =
+            Reflect::get(&global_value("Object")?, &JsValue::from_str("prototype")).ok()?;
+        let is_prototype_of = capture_method(&object_proto, "isPrototypeOf")?;
         let ab_ctor_value = global_value("ArrayBuffer")?;
         let ab_ctor: Function = ab_ctor_value.clone().dyn_into().ok()?;
         let ab_proto = Reflect::get(&ab_ctor_value, &JsValue::from_str("prototype")).ok()?;
@@ -234,6 +240,9 @@ impl BinaryIntrinsics {
             sab_ctor,
             dv_ctor,
             typed_ctors,
+            is_prototype_of,
+            ab_proto,
+            sab_proto,
             ab_byte_length,
             ab_max_byte_length,
             ab_resizable,
@@ -314,6 +323,17 @@ impl BinaryIntrinsics {
 
     fn optional_u32(&self, getter: Option<&Function>, this: &JsValue) -> Option<u32> {
         self.getter_u32(getter?, this)
+    }
+
+    /// Tells ordinary objects from buffers without the exception of the exact check below, which
+    /// costs about 60 microseconds. It misses only a buffer whose prototype the page replaced.
+    fn inherits_from_buffer(&self, value: &JsValue) -> bool {
+        let inherits = |proto: &JsValue| {
+            self.is_prototype_of
+                .call1(proto, value)
+                .is_ok_and(|found| found.is_truthy())
+        };
+        inherits(&self.ab_proto) || self.sab_proto.as_ref().is_some_and(inherits)
     }
 
     pub(crate) fn is_shared_buffer(&self, value: &JsValue) -> Option<bool> {
@@ -796,6 +816,10 @@ pub(crate) fn v8_binary_to_wind(
     if let Some(id) = live {
         return Some(Value::from_object(id));
     }
+    let known_wrapper = shared.borrow().wind_objs.get(&raw).copied();
+    if known_wrapper.is_some_and(|id| vm.heap.is_live(id)) {
+        return None;
+    }
     let is_view = intrinsics
         .array_is_view
         .call1(&JsValue::UNDEFINED, value)
@@ -837,6 +861,14 @@ pub(crate) fn v8_binary_to_wind(
         };
         shared.borrow_mut().binary.binary_by_v8.insert(raw, id);
         return Some(Value::from_object(id));
+    }
+    let inherits = {
+        // A proxy of the page can run a script of Wind here.
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        intrinsics.inherits_from_buffer(value)
+    };
+    if !inherits {
+        return None;
     }
     let is_shared = intrinsics.is_shared_buffer(value)?;
     let id = v8_buffer_to_wind(vm, host, shared, value, is_shared)?;

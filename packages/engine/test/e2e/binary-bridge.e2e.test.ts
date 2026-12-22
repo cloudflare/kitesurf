@@ -462,3 +462,34 @@ test("negative control: internal buffers resize, transfer and methods still work
     "9,8",
   ]);
 });
+
+test("buffers and ordinary objects from V8 keep their kind", async ({ page }) => {
+  await setContent(
+    page,
+    `<div id="box" style="color: red"></div><script>
+      window.sub = new (class Sub extends ArrayBuffer {})(4);
+      window.plain = { byteLength: 3 };
+      window.fake = Object.create(ArrayBuffer.prototype);
+      window.looped = new Proxy({}, {
+        getPrototypeOf() { return window.protoFromWind ? window.protoFromWind() : null; },
+      });
+    </script>`,
+    { waitUntil: "load" },
+  );
+  const result = await page.evaluate(`JSON.stringify((0, eval)(${JSON.stringify(`(() => {
+    let calls = 0;
+    window.protoFromWind = () => { calls++; return Object.prototype; };
+    const kinds = [];
+    for (let i = 0; i < 3; i++) {
+      const color = document.getElementById("box").style.color;
+      kinds.push([
+        color, new Uint8Array(window.sub).length, window.plain.byteLength,
+        typeof window.fake, typeof window.looped,
+      ].join());
+    }
+    let fakeError = "";
+    try { void window.fake.byteLength; } catch (e) { fakeError = e.name; }
+    return [new Set(kinds).size, kinds[0], fakeError, calls > 0];
+  })()`)}))`);
+  expect(JSON.parse(String(result))).toEqual([1, "red,4,3,object,object", "TypeError", true]);
+});
