@@ -5,13 +5,16 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 import zipfile
 import zlib
+
+RUN_TIMEOUT_SECONDS = 240
+STDERR_TAIL_LINES = 20
 
 
 def split(revision, archive, shared, *shards):
@@ -24,7 +27,7 @@ def split(revision, archive, shared, *shards):
                 if not entry.isfile():
                     continue
                 if not entry.name.startswith(prefix):
-                    raise ValueError(f"Test262 archive does not match Boa pin {revision}")
+                    raise ValueError(f"Test262 archive does not match pin {revision}")
                 name = entry.name[len(prefix):]
                 if not name.startswith(("harness/", "test/")):
                     continue
@@ -51,7 +54,14 @@ def results(suite, prefix=""):
         yield from results(child, prefix)
 
 
-def run(config, revision, runner, shared, shard, output):
+def stderr_tail(stderr):
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    lines = (stderr or "").splitlines()
+    return "\n".join(lines[-STDERR_TAIL_LINES:]) or "(no stderr)"
+
+
+def run(revision, runner, shared, shard, output):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with zipfile.ZipFile(shared) as support, zipfile.ZipFile(shard) as tests:
@@ -59,35 +69,57 @@ def run(config, revision, runner, shared, shard, output):
             tests.extractall(root)
             names = set(tests.namelist())
 
-        # Boa's JSON reporter reads the revision from this ref even when
-        # --test262-path points to an archive rather than a Git checkout.
-        ref = root / ".git/refs/heads/main"
-        ref.parent.mkdir(parents=True)
-        ref.write_text(revision + "\n")
         report = root / "report"
-        subprocess.run(
-            [
-                runner, "run", "--config", config, "--test262-path", root,
-                "--disable-parallelism", "--output", report,
-            ],
-            env={"TZ": "UTC", "HOME": tmp},
-            stdout=subprocess.DEVNULL,
-            check=True,
-            timeout=240,
-        )
-        suite = json.loads((report / "latest.json").read_text())["r"]
+        argv = [
+            os.path.abspath(runner), "run", "--test262-path", str(root),
+            "--output", str(report),
+        ]
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=tmp,
+                env={"TZ": "UTC", "HOME": tmp},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=RUN_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            tail = stderr_tail(error.stderr)
+            raise RuntimeError(
+                f"Test262 shard {shard} timed out after {RUN_TIMEOUT_SECONDS}s\n{tail}"
+            ) from error
+        tail = stderr_tail(completed.stderr)
+        if completed.returncode != 0:
+            code = completed.returncode
+            if code < 0:
+                try:
+                    reason = f"killed by signal {signal.Signals(-code).name}"
+                except ValueError:
+                    reason = f"killed by signal {-code}"
+            else:
+                reason = f"exited with status {code}"
+            raise RuntimeError(f"Test262 shard {shard} {reason}\n{tail}")
+        report_file = report / "latest.json"
+        if not report_file.exists():
+            raise RuntimeError(f"Test262 shard {shard} wrote no report\n{tail}")
+        suite = json.loads(report_file.read_text())["r"]
         cases = dict(results(suite))
+        panics = sorted(name for name, status in cases.items() if status not in "OFI")
+        if panics:
+            raise RuntimeError(
+                f"Test262 shard {shard} reported {len(panics)} panic(s), first: {panics[0]}\n{tail}"
+            )
         if not names or cases.keys() != names or len(cases) != suite["a"]["t"]:
             raise ValueError(f"Incomplete Test262 results for {shard}: {names ^ cases.keys()}")
         Path(output).write_text(json.dumps(cases, sort_keys=True))
 
 
 if __name__ == "__main__":
-    command, config, *args = sys.argv[1:]
-    revision = tomllib.loads(Path(config).read_text())["commit"]
+    command, revision, *args = sys.argv[1:]
     if command == "split":
         split(revision, *args)
     elif command == "run":
-        run(config, revision, *args)
+        run(revision, *args)
     else:
         sys.exit(f"Unknown Test262 command: {command}")

@@ -184,12 +184,12 @@ runner, which takes longer, and skip the e2e suite, the Playwright and Puppeteer
 lanes, Test262 and the WPT gate, which main runs once the change merges.
 
 Run `bazel test --config=bazelflare --test_output=all //tests/test262:gate`
-to check native Boa, not the Wasm bridge. Bazel builds Boa's own tester
-offline using its locked dependencies and the core's patched crate sources.
-The Test262 archive must match the commit in Boa's `test262_config.toml`.
-When updating Boa, update the two pins in `MODULE.bazel` together.
+to check Wind's JavaScript semantics on the pinned Test262 archive.
+Bazel builds the `wind_test262` runner and runs it in 128 shards.
+The archive revision in `tests/test262/BUILD.bazel` must match the commit
+pinned in `MODULE.bazel`; update both together.
 The gate compares each file with `tests/test262/expectations.txt`: `F` means
-a known failure, `I` means ignored by Boa, and unlisted tests must pass.
+a known failure, `I` means ignored, and unlisted tests must pass.
 Review differences before updating expectations, including unexpected passes.
 
 Bazel fetches pinned archives for the browser suites. The Playwright and

@@ -3,6 +3,7 @@ load(":defs.bzl", "test262_results")
 
 test262_results(
     name = "results",
+    revision = "d86b2294eb0a17eaa281ff12c73c473ec864c72f",
     shards = 128,
     tags = ["manual"],
 )

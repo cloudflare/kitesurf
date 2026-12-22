@@ -1,6 +1,6 @@
 load("@crates_wind//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel:executors.bzl", "RUST")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
@@ -26,6 +26,31 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     visibility = ["//packages/core:__pkg__"],
     deps = all_crate_deps(normal = True),
+)
+
+rust_library(
+    name = "wind_full",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["annex-b", "temporal"],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "wind_test262",
+    srcs = glob(["src/bin/wind_test262/*.rs"]),
+    aliases = aliases(),
+    crate_root = "src/bin/wind_test262/main.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    visibility = ["//tests/test262:__pkg__"],
+    deps = all_crate_deps(normal = True) + [":wind_full"],
 )
 
 rust_test(
@@ -85,7 +110,9 @@ rust_comments_test(
 rust_lint_tests(
     targets = [
         "wind",
+        "wind_full",
         "wind_gc_zeal_test",
         "wind_test",
+        "wind_test262",
     ],
 )

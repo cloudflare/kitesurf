@@ -173,7 +173,7 @@ on the uninstrumented comparison and the CDP workload.
    especially when CPU and wall time disagree. Report both runs, including
    inconclusive results. Check the independent workload for regressions.
 5. Check relevant correctness tests, memory use and binary size. For
-   Boa semantics, check Test262 and exercise the affected Wasm path.
+   JavaScript semantics, check Test262 and exercise the affected Wasm path.
    Repeat the same `profile:core` workload to establish client-visible impact.
 
 ## Compare the working tree to Git revisions
