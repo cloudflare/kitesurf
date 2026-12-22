@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The styles of a box tree. A style keeps its id for as long as something holds it, so the slots
+//! of unused styles can go to new ones without renumbering boxes, layouts or caches.
+
+use rustc_hash::FxHashMap;
+
+use super::StyleId;
+use crate::style_extract::BoxStyle;
+
+#[derive(Debug)]
+struct StyleEntry {
+    style: BoxStyle,
+    hash: u64,
+    /// Boxes with this style, plus the style whose inline text override it is. Boxes only count
+    /// from the first restyle on, so nothing may be freed before that.
+    holders: u32,
+}
+
+/// Entries are boxed so that a freed style gives its memory back and leaves one pointer behind.
+/// The number of boxes bounds those pointers, and new boxes come with a new table.
+#[derive(Debug, Default)]
+pub(super) struct StyleTable {
+    entries: Vec<Option<Box<StyleEntry>>>,
+    vacant: Vec<StyleId>,
+    /// Styles that had no holder at some point of the restyle. They can still get one before it
+    /// ends, so they are only freed then.
+    unheld: Vec<StyleId>,
+    by_hash: FxHashMap<u64, StyleId>,
+    inline_text: FxHashMap<StyleId, StyleId>,
+    with_anchors: usize,
+    counts_boxes: bool,
+}
+
+impl StyleTable {
+    pub(super) fn push(&mut self, style: BoxStyle, hash: u64) -> StyleId {
+        self.with_anchors += usize::from(style.anchor_rare().is_some());
+        let entry = Some(Box::new(StyleEntry {
+            style,
+            hash,
+            holders: 0,
+        }));
+        let id = if let Some(id) = self.vacant.pop() {
+            self.entries[id.0 as usize] = entry;
+            id
+        } else {
+            let index = u32::try_from(self.entries.len()).expect("style table exceeded u32");
+            self.entries.push(entry);
+            StyleId(index)
+        };
+        self.by_hash.entry(hash).or_insert(id);
+        if self.counts_boxes {
+            self.unheld.push(id);
+        }
+        id
+    }
+
+    /// The index holds one style of every hash, and only a collision looks at the slots after it.
+    /// A style in an earlier slot is missed then, which does no more than store it twice.
+    pub(super) fn find(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
+        let first = self.by_hash.get(&hash)?.0 as usize;
+        (first..self.entries.len())
+            .find(|&index| {
+                #[cfg(test)]
+                crate::lookup_steps::record();
+                self.entries[index]
+                    .as_ref()
+                    .is_some_and(|entry| entry.hash == hash && entry.style == *style)
+            })
+            .map(|index| StyleId(index as u32))
+    }
+
+    #[inline]
+    fn entry(&self, id: StyleId) -> Option<&StyleEntry> {
+        self.entries.get(id.0 as usize)?.as_deref()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: StyleId) -> Option<&BoxStyle> {
+        Some(&self.entry(id)?.style)
+    }
+
+    #[inline]
+    pub(super) fn hash(&self, id: StyleId) -> Option<u64> {
+        Some(self.entry(id)?.hash)
+    }
+
+    #[inline]
+    pub(super) fn slot_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_count(&self) -> usize {
+        self.entries.len() - self.vacant.len()
+    }
+
+    #[inline]
+    pub(super) fn has_anchors(&self) -> bool {
+        self.with_anchors != 0
+    }
+
+    #[inline]
+    pub(super) fn inline_text(&self, base: StyleId) -> Option<StyleId> {
+        self.inline_text.get(&base).copied()
+    }
+
+    pub(super) fn set_inline_text(&mut self, base: StyleId, text: StyleId) {
+        self.hold(text);
+        if let Some(old) = self.inline_text.insert(base, text) {
+            self.release(old);
+        }
+    }
+
+    /// Count the boxes at the first restyle after a build, and never again. A page that is not
+    /// restyled does not pay for it, and later restyles only pay for the boxes they change.
+    pub(super) fn count_boxes(&mut self, styles: impl Iterator<Item = StyleId>) {
+        if self.counts_boxes {
+            return;
+        }
+        self.counts_boxes = true;
+        for id in styles {
+            #[cfg(test)]
+            crate::lookup_steps::record();
+            self.hold(id);
+        }
+        self.unheld = (0..self.entries.len() as u32).map(StyleId).collect();
+    }
+
+    pub(super) fn hold(&mut self, id: StyleId) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.holders += 1;
+        }
+    }
+
+    pub(super) fn release(&mut self, id: StyleId) {
+        let Some(entry) = self.entry_mut(id) else {
+            return;
+        };
+        entry.holders -= 1;
+        if entry.holders == 0 {
+            self.unheld.push(id);
+        }
+    }
+
+    pub(super) fn free_unheld(&mut self) {
+        while let Some(id) = self.unheld.pop() {
+            let slot = &mut self.entries[id.0 as usize];
+            let Some(entry) = slot.take_if(|entry| entry.holders == 0) else {
+                continue;
+            };
+            if self.by_hash.get(&entry.hash) == Some(&id) {
+                self.by_hash.remove(&entry.hash);
+            }
+            self.with_anchors -= usize::from(entry.style.anchor_rare().is_some());
+            self.vacant.push(id);
+            if let Some(text) = self.inline_text.remove(&id) {
+                self.release(text);
+            }
+        }
+    }
+
+    fn entry_mut(&mut self, id: StyleId) -> Option<&mut StyleEntry> {
+        self.entries.get_mut(id.0 as usize)?.as_deref_mut()
+    }
+}
