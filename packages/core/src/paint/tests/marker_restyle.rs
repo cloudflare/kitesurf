@@ -5,6 +5,8 @@
 use super::pseudo_boxes::{dom, pixels};
 use crate::{DomHandle, test_support::query_selector_id};
 
+const MONO: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSansMono.ttf");
+
 fn page(rules: &str, list: &str, item: &str) -> String {
     format!(
         "<!doctype html><style>body,ul{{margin:0;color:#00f;font:16px/20px serif}}\
@@ -138,5 +140,28 @@ fn a_stylesheet_that_comes_and_goes_restyles_the_markers() {
         assert!(live.remove_node(style));
         live.resolve_layout();
         assert!(pixels(&live) == plain, "removed {rule}");
+    }
+}
+
+#[test]
+fn a_font_that_arrives_lays_the_marker_out_again() {
+    for position in ["outside", "inside"] {
+        // Later documents of this thread start with every font that an earlier one received, so
+        // the last page has its font from the start, and each position needs its own family.
+        let rules = format!(
+            "@font-face{{font-family:marker-{position};src:url(/marker.ttf)}}\
+             ul{{list-style-position:{position}}}\
+             li.on::marker{{font-family:marker-{position};content:'iii '}}"
+        );
+        let live = dom(&page(&rules, "", ""));
+        assert_eq!(live.net_provider.pending_request_count(), 0, "{position}");
+        set_class(&live, "#item", "on");
+        assert_eq!(live.net_provider.pending_request_count(), 1, "{position}");
+        let fallback = pixels(&live);
+        assert!(live.deliver_resource(1, MONO.to_vec()));
+        let arrived = pixels(&live);
+        assert!(arrived != fallback, "{position}: the font shows");
+        let fresh = pixels(&dom(&page(&rules, "", "on")));
+        assert!(arrived == fresh, "{position}");
     }
 }

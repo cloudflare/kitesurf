@@ -22,6 +22,7 @@ use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::marker_chars::MarkerChars;
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
@@ -1418,7 +1419,9 @@ impl WaveDoc {
             return;
         }
         let mut active_text = String::new();
-        let mut demands: Vec<(Vec<String>, FontStyle, u16, bool)> = Vec::new();
+        let mut demands = Vec::new();
+        let mut marker_chars = MarkerChars::new(&self.dom);
+        let mut marker_demands = Vec::new();
         for (id, links) in self.dom.iter_nodes() {
             if !self.dom.is_in_document(id) {
                 continue;
@@ -1431,8 +1434,11 @@ impl WaveDoc {
                         }
                     }
                 }
-                NodeKind::Element => {
+                NodeKind::Element
+                    if self.element_renders(id) && !self.in_display_none_subtree(id) =>
+                {
                     self.collect_element_font_demands(id, &mut active_text, &mut demands);
+                    self.collect_marker_font_demand(id, &mut marker_chars, &mut marker_demands);
                 }
                 _ => {}
             }
@@ -1444,26 +1450,25 @@ impl WaveDoc {
         for (families, style, weight, load_all) in demands {
             self.demand_families_in_order(&families, style, weight, &active_text, load_all);
         }
+        for ((families, style, weight, load_all), chars) in marker_demands {
+            if chars.is_empty() {
+                continue;
+            }
+            let text: String = chars.into_iter().collect();
+            self.demand_families_in_order(&families, style, weight, &text, load_all);
+        }
     }
 
     fn collect_element_font_demands(
         &self,
         id: NodeId,
         active_text: &mut String,
-        out: &mut Vec<(Vec<String>, FontStyle, u16, bool)>,
+        out: &mut Vec<FontDemand>,
     ) {
-        if !self.element_renders(id) || self.in_display_none_subtree(id) {
-            return;
-        }
         if let Some(computed) = self.dom.primary_styles(id) {
             let style = extract_box_style(&computed);
             if style.display != DisplayMode::None {
-                let families = named_families(&style);
-                if !families.is_empty() {
-                    let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
-                    let load_all = has_generic(&style);
-                    out.push((families, style.font_style, weight, load_all));
-                }
+                out.extend(font_demand(&style));
             }
         }
         let Some(el) = self.dom.element(id) else {
@@ -1483,13 +1488,34 @@ impl WaveDoc {
                 continue;
             }
             active_text.push_str(&text);
-            let families = named_families(&style);
-            if !families.is_empty() {
-                let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
-                let load_all = has_generic(&style);
-                out.push((families, style.font_style, weight, load_all));
-            }
+            out.extend(font_demand(&style));
         }
+    }
+
+    /// A marker asks with its own characters, because the page's text would pick other subsets.
+    /// Markers in one font share an entry, so a long list asks once instead of once per item.
+    fn collect_marker_font_demand(
+        &self,
+        id: NodeId,
+        marker_chars: &mut MarkerChars<'_>,
+        out: &mut Vec<(FontDemand, FxHashSet<char>)>,
+    ) {
+        let Some(marker) = self.dom.probe_pseudo_style(id, PseudoElement::Marker) else {
+            return;
+        };
+        let Some(item) = self.dom.primary_styles(id) else {
+            return;
+        };
+        let style = extract_box_style(&marker);
+        let Some(demand) = font_demand(&style) else {
+            return;
+        };
+        let known = out.iter().position(|(other, _)| *other == demand);
+        let index = known.unwrap_or_else(|| {
+            out.push((demand, FxHashSet::default()));
+            out.len() - 1
+        });
+        marker_chars.add(&item, &marker, &style, &mut out[index].1);
     }
 
     fn text_node_renders(&self, id: NodeId) -> bool {
@@ -1523,6 +1549,8 @@ impl WaveDoc {
         text: &str,
         load_all: bool,
     ) {
+        #[cfg(test)]
+        FONT_DEMANDS.set(FONT_DEMANDS.get() + 1);
         let mut first = true;
         for family in families {
             let family_lc = family.to_ascii_lowercase();
@@ -2746,6 +2774,17 @@ enum FamilyDemandOutcome {
     Covered,
 }
 
+/// Named families in order, style, weight, and whether to load all of the families rather than
+/// stop at the first that a pending or registered face provides.
+type FontDemand = (Vec<String>, FontStyle, u16, bool);
+
+// Every demand reads its whole text, so tests count them to bound the work that a long page
+// makes of one font.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
     let background = styles.get_background();
     collect_image_urls(&background.background_image.0, urls);
@@ -2792,6 +2831,15 @@ fn named_families(style: &BoxStyle) -> Vec<String> {
             FontFamilyEntry::Generic(_) => None,
         })
         .collect()
+}
+
+fn font_demand(style: &BoxStyle) -> Option<FontDemand> {
+    let families = named_families(style);
+    if families.is_empty() {
+        return None;
+    }
+    let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
+    Some((families, style.font_style, weight, has_generic(style)))
 }
 
 fn pseudo_content_text(style: &BoxStyle) -> String {
