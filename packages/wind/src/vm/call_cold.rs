@@ -194,8 +194,13 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
 fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> ReturnOutcome {
     upvalue::close_upvalues(vm, frame.reg_base);
     pop_frame_cleanup(vm, frame);
+    let boundary = frame.is_entry() || frame.is_invoke();
     if let Some(caller) = vm.frames.last().copied() {
         restore_regs(vm, caller_top(vm, caller));
+        if boundary {
+            vm.pending_error = Some(error);
+            return ReturnOutcome::Finished(Value::UNDEFINED);
+        }
         if let OpResult::Caught = exception::raise_error(vm, caller.pc.saturating_sub(1), error) {
             return ReturnOutcome::Resumed;
         }
@@ -912,6 +917,29 @@ mod tests {
                  var d = new Derived(); [d.x, d.total()].join('|')"
             ),
             "5|7"
+        );
+    }
+    #[test]
+    fn derived_constructor_errors_through_reflect_construct_are_catchable() {
+        assert_eq!(
+            eval(
+                "var log = []; \
+                 class C extends Object { constructor() { return 1; } } \
+                 try { Reflect.construct(C, []); log.push('returned'); } \
+                 catch (e) { log.push(e.name); } \
+                 log.push('after'); log.join('|')"
+            ),
+            "TypeError|after"
+        );
+        assert_eq!(
+            eval(
+                "var log = []; \
+                 class C extends Object { constructor() {} } \
+                 try { Reflect.construct(C, []); log.push('returned'); } \
+                 catch (e) { log.push(e.name); } \
+                 log.push('after'); log.join('|')"
+            ),
+            "ReferenceError|after"
         );
     }
     #[test]
