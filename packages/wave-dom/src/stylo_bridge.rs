@@ -2264,6 +2264,14 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     // Stylo keeps unreferenced rule nodes, and their declarations, until asked to free them. The
     // traversal dropped its caches above and every other holder has a counted reference.
     doc.stylist.rule_tree().maybe_gc();
+    if should_traverse {
+        // The traversal flags the elements it visits but not the document node, where clearing
+        // starts. A flag left behind would hide the next change below it.
+        let document = doc.root();
+        if let Some(links) = doc.links_mut(document) {
+            links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+        }
+    }
     doc.clear_style_dirty();
     doc.full_restyle_needed = false;
     let mut remaining = prior_damage;
