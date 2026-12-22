@@ -205,6 +205,7 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
         overflow_line: None,
         inset_i: 0.0,
         extra_b: 0.0,
+        frame_b: 0.0,
     }
 }
 
@@ -718,6 +719,7 @@ fn build_contribution_item(
     let mut has_col = false;
     let mut has_row = false;
     let mut extra_b = 0.0;
+    let mut frame_b = 0.0;
     for axis in [Axis::Columns, Axis::Rows] {
         let (parent_axis, parent_map, local_start, local_span, child_is_sub) =
             if axis == Axis::Columns {
@@ -803,6 +805,7 @@ fn build_contribution_item(
         contribution.max_b += inset_b;
         contribution.zero_min_b = contribution.zero_min_b.map(|v| v + inset_b);
         extra_b += inset_b;
+        frame_b = inset_b;
     }
     Some(Item {
         id: child_id,
@@ -822,6 +825,7 @@ fn build_contribution_item(
         overflow_line: None,
         inset_i,
         extra_b,
+        frame_b,
     })
 }
 
@@ -892,6 +896,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
                 overflow_line,
                 inset_i: 0.0,
                 extra_b: 0.0,
+                frame_b: 0.0,
             },
         ));
     }

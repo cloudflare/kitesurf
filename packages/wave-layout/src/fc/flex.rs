@@ -1201,7 +1201,7 @@ mod helpers {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, subgrid_cols: None, subgrid_rows: None, ..cfg.space.clone()
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, subgrid_cols: None, subgrid_rows: None, subgrid_gaps: None, ..cfg.space.clone()
         }
     }
     pub(super) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {

@@ -1519,6 +1519,7 @@ mod inner {
         cs.ignore_preferred_inline = false;
         cs.subgrid_cols = None;
         cs.subgrid_rows = None;
+        cs.subgrid_gaps = None;
         ctx.probe(box_id, &cs).block_size(style.writing_mode)
     }
 
