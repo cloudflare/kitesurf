@@ -31,6 +31,7 @@ fn html_like_comments_follow_line_terminators() {
         ("var x = 1; <!-- c\u{2029}x = 2; x", "2"),
         ("var x = 1;\n--> c\u{2028}x = 2; x", "2"),
         ("var x = 1;\n--> c\u{2029}x = 2; x", "2"),
+        ("var y = 3; var x = y <!--y\n; x", "3"),
     ] {
         assert_bails(source);
         let show = format!("i{expected}");
