@@ -3281,6 +3281,12 @@ pub(super) fn local_band(bfc: (f32, f32), origin: f32, inline: f32) -> (f32, f32
     let end = (bfc.1 - origin).clamp(start, inline);
     (start, end)
 }
+/// The part of a box as wide as `inline` that a line can use. Only floats narrow it: a negative
+/// margin moves the box out of its formatting context, and text that just fits must not wrap.
+fn line_band(exclusions: &ExclusionSpace, at: f32, step: f32, container_bfc: f32, origin: f32, inline: f32) -> (f32, f32) {
+    if exclusions.is_empty() { return (0.0, inline); }
+    local_band(exclusions.available_band(at, step, container_bfc), origin, inline)
+}
 #[allow(clippy::too_many_arguments)]
 fn first_item_retry(exclusions: &ExclusionSpace, at: f32, width: f32, band_width: f32, inline: f32, first_indent: f32, step: f32, container_bfc: f32) -> Option<f32> {
     let over_band = width > band_width - first_indent + FIT_SLACK;
@@ -3342,7 +3348,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
         }
         let step = strut_height.max(FIT_SLACK);
         let at = block_origin + block;
-        let mut band = local_band(exclusions.available_band(at, step, container_bfc), exclusion_inline_origin, inline);
+        let mut band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline);
         if band.1 - band.0 <= FIT_SLACK {
             let (next, _, _) = exclusions.find_band_for_box(at, FIT_SLACK, step, container_bfc);
             if next > at + FIT_SLACK { block += next - at; continue; }
@@ -3373,7 +3379,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
                 let outer = floats.get(*float as usize).filter(|float| !float.is_placed()).map(LineFloat::outer_inline);
                 if outer.is_some_and(|outer| waiting.is_none() && (!shown || outer <= free + FIT_SLACK)) {
                     place_floats(&items[index..=index], floats, frame, exclusions, block);
-                    band = local_band(exclusions.available_band(at, step, container_bfc), exclusion_inline_origin, inline);
+                    band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline);
                 } else if outer.is_some() {
                     waiting = Some((waiting.map_or(index, |(from, _)| from), index + 1));
                 }
@@ -3451,7 +3457,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             continue;
         }
         if wrapped && !floats.is_empty() {
-            if withdraw_floats(&items[index..reached.max(index)], floats, exclusions) { band = local_band(exclusions.available_band(at, step, container_bfc), exclusion_inline_origin, inline); }
+            if withdraw_floats(&items[index..reached.max(index)], floats, exclusions) { band = line_band(exclusions, at, step, container_bfc, exclusion_inline_origin, inline); }
             waiting = waiting.filter(|&(from, _)| from < index).map(|(from, to)| (from, to.min(index)));
         }
         if index > start && items[index - 1].is_conditional_hyphen() && (index < items.len() || wrapped) {
