@@ -394,13 +394,13 @@ impl<'a> WaveNode<'a> {
         unsafe {
             let mut current = crate::flat_tree::flat_parent(&*ptr, self.node_id());
             while let Some(id) = current {
-                let Some(links) = (*ptr).links_mut(id) else {
+                let Some(links) = (*ptr).links(id) else {
                     break;
                 };
                 if links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0 {
                     break;
                 }
-                links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+                (*ptr).flag_style_dirty_descendants(id);
                 current = crate::flat_tree::flat_parent(&*ptr, id);
             }
         }
@@ -1346,11 +1346,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     unsafe fn set_dirty_descendants(&self) {
         let ptr = self.doc() as *const Document as *mut Document;
         // SAFETY: single-threaded style invalidation owns the document.
-        unsafe {
-            if let Some(links) = (*ptr).links_mut(self.node_id()) {
-                links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
-            }
-        }
+        unsafe { (*ptr).flag_style_dirty_descendants(self.node_id()) };
     }
     unsafe fn unset_dirty_descendants(&self) {
         let ptr = self.doc() as *const Document as *mut Document;
@@ -3569,6 +3565,30 @@ mod tests {
         super::MARKER_PROBES.with(|count| count.set(0));
         doc.resolve_styles();
         super::MARKER_PROBES.with(|count| count.get())
+    }
+
+    #[test]
+    fn a_full_restyle_leaves_no_style_flag_behind() {
+        use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY, NODE_STYLE_SUBTREE_DIRTY};
+        let (mut doc, body, items) = list_doc("li{color:red}");
+        let host = create(&mut doc, "div", &[]);
+        doc.append_child(body, host);
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        let shadow = shadow.expect("shadow root");
+        let outer = create(&mut doc, "div", &[]);
+        doc.append_child(shadow, outer);
+        let inner = create(&mut doc, "p", &[]);
+        doc.append_child(outer, inner);
+        doc.resolve_styles();
+        doc.add_author_stylesheet("li{color:lime} div{color:blue}");
+        doc.resolve_styles();
+        let list = doc.links(items[0]).and_then(|links| links.parent);
+        let list = list.expect("list");
+        let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
+        for node in [doc.root(), body, list, host, shadow, outer, inner] {
+            let flags = doc.links(node).expect("live node").flags;
+            assert_eq!(flags & bits, 0, "{node:?}");
+        }
     }
 
     #[test]

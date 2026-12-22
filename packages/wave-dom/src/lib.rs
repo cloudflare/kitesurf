@@ -1940,6 +1940,15 @@ impl Document {
         }
     }
 
+    /// Flag `id` as having style-dirty descendants. Stylo goes from a host straight to the content
+    /// of its shadow tree, so the shadow root between them is flagged along with the host.
+    pub(crate) fn flag_style_dirty_descendants(&mut self, id: NodeId) {
+        self.set_node_flags(id, NODE_STYLE_DESCENDANT_DIRTY);
+        if let Some(shadow) = self.element(id).and_then(|el| el.shadow_root()) {
+            self.set_node_flags(shadow, NODE_STYLE_DESCENDANT_DIRTY);
+        }
+    }
+
     fn push_dirty_children(&self, id: NodeId, bits: u8, stack: &mut Vec<NodeId>) {
         let mut child = self.links(id).and_then(|links| links.first_child);
         while let Some(child_id) = child {
@@ -2279,6 +2288,12 @@ impl Document {
         }
         if matches!(local, "contenteditable" | "lang") {
             return true;
+        }
+        if matches!(local, "width" | "height") {
+            let is_svg_root = |el: &ElementData| el.ns.is_svg() && &*el.local_name == "svg";
+            if self.element(node).is_some_and(is_svg_root) {
+                return true;
+            }
         }
         let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
             return false;
