@@ -10,7 +10,7 @@ use crate::value::Value;
 
 use super::super::Vm;
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
-use super::super::ic::{cached_getter, cached_setter};
+use super::super::ic::{Entered, cached_getter, cached_setter};
 use super::start::{Place, find_plain, push};
 
 struct Call {
@@ -29,9 +29,9 @@ pub(crate) fn enter_getter(
     object: Value,
     dest: u8,
     instr_pc: u32,
-) -> bool {
+) -> Entered {
     let Some(function) = cached_getter(vm, cache, object) else {
-        return false;
+        return Entered::Absent;
     };
     let call = Call {
         function,
@@ -40,7 +40,11 @@ pub(crate) fn enter_getter(
         dest: u16::from(dest),
         resume_pc: instr_pc + 1,
     };
-    enter(vm, call).is_some()
+    if enter(vm, call).is_some() {
+        Entered::Entered
+    } else {
+        Entered::Failed(function)
+    }
 }
 
 pub(crate) fn enter_setter(
@@ -49,9 +53,9 @@ pub(crate) fn enter_setter(
     object: Value,
     value: Value,
     instr_pc: u32,
-) -> bool {
+) -> Entered {
     let Some(function) = cached_setter(vm, cache, object) else {
-        return false;
+        return Entered::Absent;
     };
     let call = Call {
         function,
@@ -60,7 +64,11 @@ pub(crate) fn enter_setter(
         dest: NO_RESULT,
         resume_pc: instr_pc + 1,
     };
-    enter(vm, call).is_some()
+    if enter(vm, call).is_some() {
+        Entered::Entered
+    } else {
+        Entered::Failed(function)
+    }
 }
 
 /// Does the same for the getter or setter of a private member. The caller has found it in the
