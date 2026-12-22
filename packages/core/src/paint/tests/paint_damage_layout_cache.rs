@@ -24,6 +24,11 @@ fn setup() -> (DomHandle, u32, u32) {
     (dom, grid, dot)
 }
 
+fn rect(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
+    let id = dom.query_selector(selector).expect(selector) as u32;
+    dom.test_get_inline_aware_rect(id)
+}
+
 fn cache_hits(dom: &DomHandle) -> u32 {
     dom.doc_for_test().borrow().layout.last_cache_hits()
 }
@@ -44,17 +49,17 @@ fn transform_and_opacity_keep_the_grid_cache() {
 }
 
 #[test]
-fn width_change_clears_the_grid_cache() {
+fn width_change_lays_the_grid_out_again() {
+    const STYLE: &str = "display: grid; grid-template-columns: repeat(4, auto); width: 300px";
+    let rects = |dom: &DomHandle| {
+        ["#g", "#g > :nth-child(2)", "#g > :nth-child(4)", "#dot"].map(|selector| rect(dom, selector))
+    };
     let (dom, grid, _dot) = setup();
-    dom.set_attribute(
-        grid,
-        "style",
-        "display: grid; grid-template-columns: repeat(4, auto); width: 300px",
-    );
+    dom.set_attribute(grid, "style", STYLE);
     dom.resolve_layout();
-    assert_eq!(
-        cache_hits(&dom),
-        0,
-        "relayout damage kept a stale grid cache"
-    );
+    let fresh = DomHandle::new(PAGE, "https://test.example/");
+    fresh.set_viewport(800, 600);
+    fresh.set_attribute(query_selector_id(&fresh, "#g"), "style", STYLE);
+    fresh.resolve_layout();
+    assert_eq!(rects(&dom), rects(&fresh));
 }
