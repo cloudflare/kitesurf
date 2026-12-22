@@ -48,7 +48,8 @@ impl Compiler<'_> {
 
     /// Restores the arguments object when a block function named `arguments` hoisted.
     pub(super) fn ensure_annex_b_arguments(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
-        if self.ctx().strict || self.ctx().flags & ChunkFlags::ARROW != 0 {
+        let done = ChunkFlags::ARROW | ChunkFlags::NEEDS_ARGUMENTS;
+        if self.ctx().strict || self.ctx().flags & done != 0 {
             return Ok(());
         }
         let atom = self.atom_arguments;

@@ -714,11 +714,12 @@ impl<'a> Compiler<'a> {
                 }
             }
             self.ctx_mut().flags = flags;
-            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
-            {
-                self.arguments_map_payload(fn_id, &plans, span)?
-            } else {
-                0
+            let arguments_payload = match arguments_reg {
+                Some(_) if !strict && !simple_params => crate::vm::arguments::RESTRICTED_CALLEE,
+                Some(_) if !strict && !separate => {
+                    self.arguments_map_payload(fn_id, &plans, span)?
+                }
+                _ => 0,
             };
             self.emit_call_objects(
                 arguments_reg,
@@ -801,11 +802,12 @@ impl<'a> Compiler<'a> {
                 flags |= ChunkFlags::NEEDS_ARGUMENTS;
             }
             self.ctx_mut().flags = flags;
-            let arguments_payload = if arguments_reg.is_some() && !separate && !strict && !is_arrow
-            {
-                self.arguments_map_payload(fn_id, &plans, span)?
-            } else {
-                0
+            let arguments_payload = match arguments_reg {
+                Some(_) if !strict && !simple_params => crate::vm::arguments::RESTRICTED_CALLEE,
+                Some(_) if !strict && !separate => {
+                    self.arguments_map_payload(fn_id, &plans, span)?
+                }
+                _ => 0,
             };
             self.emit_call_objects(
                 arguments_reg,

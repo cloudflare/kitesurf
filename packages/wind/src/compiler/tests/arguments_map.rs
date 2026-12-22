@@ -7,6 +7,7 @@
 use super::compile_source;
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
 use crate::value::ChunkId;
+use crate::vm::arguments::RESTRICTED_CALLEE;
 
 fn bodies(chunks: &ChunkArena) -> Vec<&ChunkBody> {
     let mut out = Vec::new();
@@ -114,10 +115,26 @@ fn payload_cases() {
             "f",
             "mapped",
         ),
-        ("function f(a = 1){ return arguments[0] } f", "f", "0"),
-        ("function f(...r){ return arguments[0] } f", "f", "0"),
-        ("function f([a]){ return arguments[0] } f", "f", "0"),
-        ("function f({ a }){ return arguments[0] } f", "f", "0"),
+        (
+            "function f(a = 1){ return arguments[0] } f",
+            "f",
+            "restricted",
+        ),
+        (
+            "function f(...r){ return arguments[0] } f",
+            "f",
+            "restricted",
+        ),
+        (
+            "function f([a]){ return arguments[0] } f",
+            "f",
+            "restricted",
+        ),
+        (
+            "function f({ a }){ return arguments[0] } f",
+            "f",
+            "restricted",
+        ),
         (
             "function f(a){ \"use strict\"; return arguments[0] } f",
             "f",
@@ -141,6 +158,7 @@ fn payload_cases() {
         match *expected {
             "none" => assert!(payloads.is_empty(), "{source}: {payloads:?}"),
             "0" => assert_eq!(payloads, vec![0], "{source}"),
+            "restricted" => assert_eq!(payloads, vec![RESTRICTED_CALLEE], "{source}"),
             "mapped" => {
                 assert_eq!(payloads.len(), 1, "{source}: {payloads:?}");
                 assert_eq!(payloads[0] & 1, 1, "{source}: {payloads:?}");

@@ -18,6 +18,8 @@ use crate::vm::{upvalue, Vm};
 
 /// Payload bit 0 of `CreateArguments` requests a mapped object.
 pub(crate) const MAPPED_REQUEST: u32 = 1;
+/// Set for a function with defaults, patterns or a rest parameter: `callee` throws as in strict code.
+pub(crate) const RESTRICTED_CALLEE: u32 = 1 << 31;
 
 fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {
     let header = vm.heap.header(id);
@@ -140,7 +142,7 @@ pub(crate) fn for_legacy_frame(
     for &value in &values {
         vm.root_temp(value);
     }
-    let result = build(vm, host, frame, values, Vec::new());
+    let result = build(vm, host, frame, values, Vec::new(), false);
     vm.exit_roots(root);
     result
 }
@@ -189,7 +191,8 @@ pub(crate) fn create(
             mapping = slots;
         }
     }
-    let result = build(vm, host, frame, values, mapping);
+    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
+    let result = build(vm, host, frame, values, mapping, restricted);
     vm.exit_roots(root);
     result
 }
@@ -201,6 +204,7 @@ fn build(
     frame: CallFrame,
     values: Vec<Value>,
     mapping: Vec<Option<UpvalId>>,
+    restricted: bool,
 ) -> Result<Value, JsError> {
     let argc = usize::from(frame.argc);
     let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
@@ -219,10 +223,9 @@ fn build(
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.elements = elements;
     header.proto = vm.intrinsics.object_proto;
-    let strict = frame.has_flag(FRAME_IS_STRICT);
     // Only the other two kinds need a dictionary: the strict one has an accessor, and the
     // mapped one keeps attributes per index.
-    if !strict && mapping.is_empty() {
+    if !restricted && mapping.is_empty() {
         let properties = [
             (Atom::LENGTH, length),
             (Atom::CALLEE, callee),
@@ -233,7 +236,7 @@ fn build(
     }
     let mut dict = DictObject::new();
     dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
-    if strict {
+    if restricted {
         let thrower = strict_thrower(vm, host)?;
         vm.root_temp(thrower);
         dict.insert(Atom::CALLEE, PropertyFlags::ACCESSOR, thrower, thrower);
