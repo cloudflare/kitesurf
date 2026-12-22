@@ -34,6 +34,19 @@ impl ScrollState {
     pub(crate) fn offsets(&self) -> impl Iterator<Item = (FragmentId, PhysicalPoint)> + '_ {
         self.offsets.iter().map(|(&id, &offset)| (id, offset))
     }
+
+    /// The fragments that are scrolled to another place than in `before`. Only what was ever
+    /// scrolled has an entry, so this looks at no other fragment.
+    pub fn changed_since(&self, before: &Self) -> Vec<FragmentId> {
+        let has_moved = |id: &FragmentId| {
+            let (old, new) = (before.get(*id), self.get(*id));
+            (old.x - new.x).abs() > 0.001 || (old.y - new.y).abs() > 0.001
+        };
+        let gone = before.offsets.keys();
+        let gone = gone.filter(|id| !self.offsets.contains_key(id));
+        let ids = self.offsets.keys().chain(gone);
+        ids.copied().filter(has_moved).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
