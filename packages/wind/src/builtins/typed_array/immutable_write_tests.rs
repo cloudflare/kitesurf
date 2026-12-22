@@ -54,3 +54,42 @@ fn writes_to_immutable_typed_arrays_are_refused() {
         assert_eq!(run(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn dataview_set_checks_mutability_before_converting_arguments() {
+    let source = "var names=['setInt8','setUint8','setInt16','setUint16','setInt32',\
+        'setUint32','setFloat16','setFloat32','setFloat64','setBigInt64','setBigUint64'];\
+        var view=new DataView((new ArrayBuffer(8)).transferToImmutable());\
+        var calls=[];\
+        var offset={valueOf:function(){calls.push('offset');return 0;}};\
+        var value={valueOf:function(){calls.push('value');return '1';}};\
+        var out=names.map(function(name){calls=[];var threw=false;\
+        try{view[name](offset,value)}catch(e){threw=e instanceof TypeError}\
+        return name+':'+threw+':'+calls.length});\
+        out.push('get:'+view.getUint8(offset)+':'+calls.join(','));\
+        out.join('|')";
+    let expected = [
+        "setInt8:true:0",
+        "setUint8:true:0",
+        "setInt16:true:0",
+        "setUint16:true:0",
+        "setInt32:true:0",
+        "setUint32:true:0",
+        "setFloat16:true:0",
+        "setFloat32:true:0",
+        "setFloat64:true:0",
+        "setBigInt64:true:0",
+        "setBigUint64:true:0",
+        "get:0:offset",
+    ]
+    .join("|");
+    assert_eq!(run(source), expected);
+    assert_eq!(
+        run("var calls=[];var view=new DataView(new ArrayBuffer(8));\
+             var offset={valueOf:function(){calls.push('offset');return 0;}};\
+             var value={valueOf:function(){calls.push('value');return 7;}};\
+             view.setUint8(offset,value);\
+             [calls.join(','),view.getUint8(0)].join('|')"),
+        "offset,value|7"
+    );
+}

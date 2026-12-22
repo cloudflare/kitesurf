@@ -152,10 +152,10 @@ fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
 
 fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let offset = dv_index(vm, host, arg(args, 0))?;
     if buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
     }
+    let offset = dv_index(vm, host, arg(args, 0))?;
     let little = args.len() > 2 && to_bool(vm, arg(args, 2));
     let element = value_to_element(vm, host, kind, arg(args, 1))?;
     let view = dv_bounds(vm, buf, view, tracking)?;
