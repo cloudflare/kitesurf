@@ -602,8 +602,7 @@ impl Parser<'_> {
         let params = self.parse_formal_parameters()?;
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
-        let unique = is_async || is_generator;
-        self.validate_params(&params, final_strict, unique, had_use_strict)?;
+        self.validate_params(&params, final_strict, false, had_use_strict)?;
         if final_strict && let Some((atom, span)) = name {
             self.check_strict_binding_name(atom, span)?;
         }

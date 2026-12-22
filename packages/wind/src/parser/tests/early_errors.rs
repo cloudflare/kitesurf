@@ -52,7 +52,12 @@ fn strict_mode_parameters_and_bindings() {
         "function f(a = 1) { \"use strict\"; }",
         "function f({ a, a }) {}",
         "(a, a) => a;",
-        "async function f(a, a) {}",
+        "\"use strict\"; async function f(a, a) {}",
+        "async function f(a, a) { \"use strict\"; }",
+        "var f = async (a, a) => a;",
+        "({ m(a, a) {} });",
+        "({ async m(a, a) {} });",
+        "({ *m(a, a) {} });",
         "\"use strict\"; function f(eval) {}",
         "\"use strict\"; function f(arguments) {}",
         "\"use strict\"; var eval;",
@@ -64,6 +69,9 @@ fn strict_mode_parameters_and_bindings() {
     }
     for source in [
         "function f(a, a) {}",
+        "async function f(a, a) {}",
+        "function* g(a, a) {}",
+        "async function* g(a, a) {}",
         "function f(a) { \"use strict\"; }",
         "var eval;",
         "var yield;",

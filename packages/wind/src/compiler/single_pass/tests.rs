@@ -503,6 +503,70 @@ fn unary_operand_cannot_precede_exponentiation() {
 }
 
 #[test]
+fn duplicate_simple_parameters_are_allowed_in_sloppy_functions() {
+    for (source, expected) in [
+        ("function f(a, a) { return a } ; f(1, 2)", "2"),
+        (
+            "async function f(a, a) { return a } ; var r; f(1, 2).then(function (v) { r = v; }); \
+             ({ toString: function () { return '' + r; } })",
+            "2",
+        ),
+        ("function* f(a, a) { yield a } ; f(1, 2).next().value", "2"),
+        (
+            "async function* f(a, a) { yield a } ; var r; \
+             f(1, 2).next().then(function (s) { r = s.value; }); \
+             ({ toString: function () { return '' + r; } })",
+            "2",
+        ),
+        (
+            "var f = async function (a, a) { return a }; var r; \
+             f(1, 2).then(function (v) { r = v; }); \
+             ({ toString: function () { return '' + r; } })",
+            "2",
+        ),
+        (
+            "var f = function* (a, a) { yield a }; f(1, 2).next().value",
+            "2",
+        ),
+    ] {
+        assert_bails(source);
+        assert!(run_ast(source).is_ok(), "{source}");
+        assert_eq!(
+            crate::eval_fresh(source).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+    for source in [
+        "\"use strict\"; function f(a, a) {}",
+        "function f(a, a) { \"use strict\"; }",
+        "\"use strict\"; async function f(a, a) {}",
+        "async function f(a, a) { \"use strict\"; }",
+        "function* f(a, a) { \"use strict\"; }",
+        "async function* f(a, a) { \"use strict\"; }",
+        "function f(a, a = 1) {}",
+        "async function f(a, a = 1) {}",
+        "async function f({ a }, { a }) {}",
+        "var f = (a, a) => a;",
+        "var f = async (a, a) => a;",
+        "var o = { m(a, a) {} };",
+        "var o = { async m(a, a) {} };",
+        "var o = { *m(a, a) {} };",
+        "var o = { async *m(a, a) {} };",
+        "class C { m(a, a) {} }",
+        "class C { async m(a, a) {} }",
+        "class C { *m(a, a) {} }",
+        "class C { async *m(a, a) {} }",
+    ] {
+        assert_bails(source);
+        let error = run_ast(source).unwrap_err();
+        assert!(error.starts_with("SyntaxError:"), "{source}: {error}");
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, crate::ErrorKind::SyntaxError, "{source}");
+    }
+}
+
+#[test]
 fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
     for source in [
         "with ({ a: 1 }) { a; }",
