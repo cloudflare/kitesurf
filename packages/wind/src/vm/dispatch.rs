@@ -14,11 +14,10 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
 use super::dispatch_cold::{
-    BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, binary_const_slow,
-    cold_compare, compare_fast, ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_binary_const,
-    fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval,
-    fast_set_elem, fast_sub, fast_write_upval, mod_numbers, read_upval_slow, strict_eq_fast,
-    write_upval_slow,
+    BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
+    ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op,
+    fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
+    fast_write_upval, mod_numbers, strict_eq_fast,
 };
 use super::call::fast_return;
 use super::compare_jumps::{
@@ -30,7 +29,8 @@ use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
     Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
 };
-use super::{OpResult, ReturnOutcome, RunStep, Vm};
+use super::packed::{self, Packed};
+use super::{ReturnOutcome, RunStep, Vm};
 
 /// Ends the loop. If something was thrown, the VM holds it, and otherwise the code is damaged.
 const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
@@ -49,23 +49,23 @@ macro_rules! with_registers {
 }
 
 macro_rules! apply_op_result {
-    ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {
-        match with_registers!($vm, $pin, $result) {
-            OpResult::Value(value) => $pin.set_reg(usize::from($dest), value),
-            OpResult::Caught => return None,
-            OpResult::Unhandled => return ENDED,
+    ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {{
+        let packed: Packed = with_registers!($vm, $pin, $result);
+        if packed.is_value() {
+            $pin.set_reg(usize::from($dest), packed.value());
+        } else {
+            return if packed.is_caught() { None } else { ENDED };
         }
-    };
+    }};
 }
 
 macro_rules! apply_void_result {
-    ($vm:expr, $pin:expr, $result:expr) => {
-        match with_registers!($vm, $pin, $result) {
-            OpResult::Value(_) => {}
-            OpResult::Caught => return None,
-            OpResult::Unhandled => return ENDED,
+    ($vm:expr, $pin:expr, $result:expr) => {{
+        let packed: Packed = with_registers!($vm, $pin, $result);
+        if !packed.is_value() {
+            return if packed.is_caught() { None } else { ENDED };
         }
-    };
+    }};
 }
 
 /// For helpers that have stored their result themselves, so that how they ended is all that they
@@ -131,7 +131,7 @@ macro_rules! bit_arm {
             apply_op_result!(
                 $vm,
                 $pin,
-                super::ops::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
+                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
                 a
             );
         }
@@ -151,7 +151,7 @@ macro_rules! bit_imm {
             apply_op_result!(
                 $vm,
                 $pin,
-                super::ops::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
+                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
                 a
             );
         }
@@ -170,7 +170,7 @@ macro_rules! ordered_arm {
             apply_op_result!(
                 $vm,
                 $pin,
-                cold_compare($vm, $host, Opcode::$op, left, right, ipc),
+                packed::cold_compare($vm, $host, Opcode::$op, left, right, ipc),
                 a
             );
         }
@@ -279,7 +279,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::add_slow(self, host, left, right, pin.index(ipc)),
+                            packed::add_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
                     }
@@ -294,7 +294,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::sub_slow(self, host, left, right, pin.index(ipc)),
+                            packed::sub_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
                     }
@@ -309,7 +309,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::mul_slow(self, host, left, right, pin.index(ipc)),
+                            packed::mul_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
                     }
@@ -326,7 +326,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::div_slow(self, host, left, right, pin.index(ipc)),
+                            packed::div_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
                     }
@@ -340,7 +340,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::mod_slow(self, host, left, right, pin.index(ipc)),
+                            packed::mod_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
                     } else {
@@ -362,7 +362,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::add_imm_slow(
+                            packed::add_imm_slow(
                                 self,
                                 host,
                                 decode_op(word),
@@ -395,7 +395,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::neg_slow(self, host, source, pin.index(ipc)),
+                            packed::neg_slow(self, host, source, pin.index(ipc)),
                             a
                         );
                     }
@@ -484,7 +484,7 @@ impl Vm {
                     apply_op_result!(
                         self,
                         pin,
-                        super::ic::read_prop_ic(self, host, word, obj, pin.index(ipc)),
+                        packed::read_prop_ic(self, host, word, obj, pin.index(ipc)),
                         a
                     );
                 }
@@ -502,7 +502,7 @@ impl Vm {
                     apply_void_result!(
                         self,
                         pin,
-                        super::ic::set_prop_ic(self, host, word, target, value, pin.index(ipc))
+                        packed::set_prop_ic(self, host, word, target, value, pin.index(ipc))
                     );
                 }
                 number::GetElem | number::GetElemRef => {
@@ -525,7 +525,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ic::get_elem_slow(self, host, obj, key, dest, pin.index(ipc)),
+                            packed::get_elem_slow(self, host, obj, key, dest, pin.index(ipc)),
                             a
                         );
                     }
@@ -541,14 +541,7 @@ impl Vm {
                         apply_void_result!(
                             self,
                             pin,
-                            super::ic::set_elem_slow(
-                                self,
-                                host,
-                                target,
-                                key,
-                                value,
-                                pin.index(ipc),
-                            )
+                            packed::set_elem_slow(self, host, target, key, value, pin.index(ipc))
                         );
                     }
                 }
@@ -595,7 +588,7 @@ impl Vm {
                     apply_op_result!(
                         self,
                         pin,
-                        cold_ops::read_global(self, host, word, pin.index(ipc)),
+                        packed::read_global(self, host, word, pin.index(ipc)),
                         a
                     );
                 }
@@ -604,7 +597,7 @@ impl Vm {
                     apply_op_result!(
                         self,
                         pin,
-                        cold_ops::read_global(self, host, word, pin.index(ipc)),
+                        packed::read_global(self, host, word, pin.index(ipc)),
                         a
                     );
                 }
@@ -617,7 +610,7 @@ impl Vm {
                         apply_void_result!(
                             self,
                             pin,
-                            cold_ops::write_global(self, host, a, name, pin.index(ipc))
+                            packed::write_global(self, host, a, name, pin.index(ipc))
                         );
                     }
                 }
@@ -630,7 +623,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            read_upval_slow(self, index, pin.index(ipc)),
+                            packed::read_upval_slow(self, index, pin.index(ipc)),
                             a
                         );
                     }
@@ -642,7 +635,7 @@ impl Vm {
                         apply_void_result!(
                             self,
                             pin,
-                            write_upval_slow(self, index, value, pin.index(ipc))
+                            packed::write_upval_slow(self, index, value, pin.index(ipc))
                         );
                     }
                 }
@@ -713,7 +706,7 @@ impl Vm {
                     apply_op_result!(
                         self,
                         pin,
-                        super::arguments::keep(self, host, decode_b(word), pin.index(ipc)),
+                        packed::keep(self, host, decode_b(word), pin.index(ipc)),
                         a
                     );
                 }
@@ -798,7 +791,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::mul_slow(
+                            packed::mul_slow(
                                 self,
                                 host,
                                 left,
@@ -830,7 +823,14 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            binary_const_slow(self, host, spec, left, right, pin.index(ipc)),
+                            packed::binary_const_slow(
+                                self,
+                                host,
+                                spec,
+                                left,
+                                right,
+                                pin.index(ipc)
+                            ),
                             a
                         );
                     }
@@ -853,7 +853,7 @@ impl Vm {
                         apply_op_result!(
                             self,
                             pin,
-                            super::ops::add_imm_slow(
+                            packed::add_imm_slow(
                                 self,
                                 host,
                                 decode_op(word),

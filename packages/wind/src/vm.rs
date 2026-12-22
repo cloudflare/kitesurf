@@ -19,6 +19,7 @@ mod code;
 #[macro_use]
 mod compare_jumps;
 mod indexed_ops;
+mod packed;
 mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;
