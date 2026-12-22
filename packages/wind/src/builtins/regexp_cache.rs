@@ -4,9 +4,12 @@
 
 //! ECMA-262 RegExp compilation, bounded LRU cache, and UTF-16-safe matching.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
+
+use rustc_hash::FxHashSet;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
@@ -632,6 +635,34 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_steps_spent() -> u64 {
     STEPS_SPENT.with(|spent| spent.replace(0))
+}
+
+thread_local! {
+    /// Literals without errors. The same code is often parsed again, when a function is called
+    /// for the first time or a script runs twice, and checking a pattern is slow.
+    static VALID_LITERALS: RefCell<FxHashSet<(Box<str>, u16)>> = RefCell::default();
+}
+
+const MAX_VALID_LITERALS: usize = 256;
+const MAX_REMEMBERED_BYTES: usize = 512;
+
+pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
+    let units = || pattern.encode_utf16().collect::<Vec<u16>>();
+    if pattern.len() > MAX_REMEMBERED_BYTES {
+        return validate_regexp(&units(), flags);
+    }
+    let key = (Box::from(pattern), flags.0);
+    if VALID_LITERALS.with_borrow(|known| known.contains(&key)) {
+        return Ok(());
+    }
+    validate_regexp(&units(), flags)?;
+    VALID_LITERALS.with_borrow_mut(|known| {
+        if known.len() >= MAX_VALID_LITERALS {
+            known.clear();
+        }
+        known.insert(key);
+    });
+    Ok(())
 }
 
 /// Validates a pattern and flags without optimizing or emitting the regex.
