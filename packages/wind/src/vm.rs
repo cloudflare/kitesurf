@@ -6,7 +6,7 @@
 
 mod call;
 mod call_cold;
-pub(crate) use call::fast_prototype;
+pub(crate) use call::{Callback, fast_prototype, with_callback};
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
@@ -27,7 +27,7 @@ mod ic;
 mod ic_cold;
 mod inherited_set;
 mod iter;
-pub(crate) use iter::iterator_ids;
+pub(crate) use iter::{advance_builtin, iterator_ids};
 pub(crate) use iter::{GenOp, generator_method};
 pub(crate) mod ops;
 pub(crate) mod plain_object;
@@ -99,7 +99,6 @@ pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
         || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
 }
 
-use core::panic::AssertUnwindSafe;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
@@ -854,21 +853,37 @@ impl Vm {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
-        let mut guard = VmRunGuard::new(self);
-        let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));
-        match run {
-            Ok(result) => {
-                guard.armed = false;
-                if result.is_ok() {
-                    guard.vm.clear_pending_thrown();
-                }
-                result
+        let callers = self.frames.len().saturating_sub(1);
+        let mut guard = VmRunGuard::new(self, callers);
+        let result = guard.vm.run_top_frame(host);
+        guard.armed = false;
+        result
+    }
+
+    /// Runs the frame pushed last until it returns or throws. The caller holds the guard that
+    /// cleans up after a panic, because one guard can cover many calls.
+    #[inline]
+    fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        loop {
+            let RunStep::Return(value) = self.run_u32(host) else {
+                continue;
+            };
+            if self.pending_error.is_some() || self.pending_throw.is_some() {
+                return Err(self.take_failure(host));
             }
-            Err(payload) => {
-                drop(guard);
-                std::panic::resume_unwind(payload);
-            }
+            self.clear_pending_thrown();
+            return Ok(value);
         }
+    }
+
+    #[cold]
+    fn take_failure(&mut self, host: &mut dyn HostHooks<Vm>) -> JsError {
+        let thrown = self.pending_throw.take();
+        if let Some(error) = self.pending_error.take() {
+            self.clear_pending_thrown();
+            return error;
+        }
+        exception::thrown_to_error(self, host, thrown.unwrap_or(Value::UNDEFINED))
     }
 
     /// Returns the top frame or `None` when no frame is active.
@@ -920,6 +935,7 @@ impl Vm {
     }
 
     /// Drops any JS thrown value preserved across a Rust call boundary.
+    #[inline]
     pub(crate) fn clear_pending_thrown(&mut self) {
         self.pending_thrown_error = None;
         self.pending_thrown_value = None;
@@ -934,39 +950,19 @@ impl Vm {
 /// Unwind-safety guard restoring frame and root state on a Rust panic.
 pub struct VmRunGuard<'a> {
     vm: &'a mut Vm,
-    frames_len: usize,
+    frames_len: usize, // without the frames that the guarded code pushes
     handle_len: usize,
     armed: bool,
 }
 
 impl<'a> VmRunGuard<'a> {
-    fn new(vm: &'a mut Vm) -> Self {
-        let frames_len = vm.frames.len();
+    fn new(vm: &'a mut Vm, frames_len: usize) -> Self {
         let handle_len = vm.handle_stack.len();
         Self {
             vm,
             frames_len,
             handle_len,
             armed: true,
-        }
-    }
-
-    fn run_loop(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        loop {
-            match self.vm.run_u32(host) {
-                RunStep::Return(value) => {
-                    if let Some(error) = self.vm.pending_error.take() {
-                        self.vm.clear_pending_thrown();
-                        self.vm.pending_throw = None;
-                        return Err(error);
-                    }
-                    if let Some(thrown) = self.vm.pending_throw.take() {
-                        return Err(exception::thrown_to_error(self.vm, host, thrown));
-                    }
-                    return Ok(value);
-                }
-                RunStep::TierUpYield => continue,
-            }
         }
     }
 }
@@ -977,11 +973,6 @@ impl Drop for VmRunGuard<'_> {
             return;
         }
         while self.vm.frames.len() > self.frames_len {
-            call::pop_frame_after_panic(self.vm);
-        }
-        if let Some(frame) = self.vm.frames.last().copied()
-            && (frame.is_entry() || frame.is_invoke())
-        {
             call::pop_frame_after_panic(self.vm);
         }
         if let Some(caller) = self.vm.frames.last().copied() {

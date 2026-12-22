@@ -18,6 +18,14 @@ const CASES: &[(&str, &str)] = &[
         r#"const f = () => { d++; [2, 1].sort(f); }; [2, 1].sort(f);"#,
     ),
     (
+        "for-each",
+        r#"const f = () => { d++; [1].forEach(f); }; [1].forEach(f);"#,
+    ),
+    (
+        "map-for-each",
+        r#"const m = new Map([[1, 1]]); const f = () => { d++; m.forEach(f); }; m.forEach(f);"#,
+    ),
+    (
         "generator-next",
         r#"function* g() { d++; return g().next(); } g().next();"#,
     ),
