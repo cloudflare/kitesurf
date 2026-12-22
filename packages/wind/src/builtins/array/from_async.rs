@@ -5,10 +5,10 @@
 //! ES2025 `Array.fromAsync`: async/sync iteration and array-like conversion
 //! driven by promise reaction jobs.
 
-use super::generic::is_constructor;
 use super::*;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::ObjectKind;
+use crate::vm::value_is_constructor;
 
 const FROM_ASYNC_PRELUDE: &str = r#"(function() {
   "use strict";
@@ -455,7 +455,7 @@ fn from_async_is_constructor(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    Ok(if is_constructor(vm, arg(args, 0)) {
+    Ok(if value_is_constructor(vm, arg(args, 0)) {
         TRUE
     } else {
         FALSE

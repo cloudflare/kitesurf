@@ -5,7 +5,7 @@
 //! `Array.from` and `Array.of` constructors over iterables and array-likes.
 
 use super::*;
-use crate::vm::{advance_builtin, construct_value_inner};
+use crate::vm::{advance_builtin, construct_value_inner, value_is_constructor};
 
 pub(super) fn array_of(
     vm: &mut Vm,
@@ -16,7 +16,7 @@ pub(super) fn array_of(
     with_roots(vm, |vm| {
         root_args(vm, args);
         let len = args.len() as u64;
-        let target = if is_constructor(vm, this) {
+        let target = if value_is_constructor(vm, this) {
             construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
         } else {
             array_with_len(
@@ -84,7 +84,7 @@ pub(super) fn array_from(
         if !method.is_nullish() {
             let iterator = vm.call_value(method, items, &[], host)?;
             vm.root_temp(iterator);
-            let target = if is_constructor(vm, this) {
+            let target = if value_is_constructor(vm, this) {
                 construct_value_inner(vm, host, this, &[])?
             } else {
                 array_with_len(vm, 0)?
@@ -196,7 +196,7 @@ fn from_array_like(
     if len > MAX_ARRAY_MATERIALIZE_LEN {
         return Err(err(ErrorKind::RangeError, "Invalid array length"));
     }
-    let target = if is_constructor(vm, this) {
+    let target = if value_is_constructor(vm, this) {
         construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
     } else {
         array_with_len(
@@ -333,6 +333,25 @@ mod tests {
                 crate::eval_fresh(source).expect("eval"),
                 *expected,
                 "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_built_in_that_is_no_constructor_gives_an_array() {
+        for receiver in [
+            "Object.getPrototypeOf",
+            "Iterator.prototype.map",
+            "Math.max",
+            "() => 1",
+        ] {
+            let source = format!(
+                "Array.isArray(Array.from.call({receiver}, [1])) + '|' + Array.isArray(Array.of.call({receiver}, 1))"
+            );
+            assert_eq!(
+                crate::eval_fresh(&source).as_deref(),
+                Ok("true|true"),
+                "{receiver}"
             );
         }
     }

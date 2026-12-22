@@ -22,10 +22,10 @@ use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
 use crate::builtins::to_num;
-use crate::heap::{FLAG_CALLABLE, ObjectKind};
+use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{Vm, construct_value_inner, get_element, get_property};
+use crate::value::{ObjectId, Value};
+use crate::vm::{Vm, construct_value_inner, get_element, get_property, value_is_constructor};
 
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
     crate::builtins::proxy::is_callable_value(vm, value)
@@ -204,42 +204,11 @@ pub(super) fn collect_iterable_values(
     })
 }
 
-fn is_constructor(vm: &Vm, value: Value) -> bool {
-    let Some(mut id) = value.as_object() else {
-        return false;
-    };
-    loop {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return false;
-            };
-            if data.revoked {
-                return false;
-            }
-            let Some(target) = data.target.as_object() else {
-                return false;
-            };
-            id = target;
-            continue;
-        }
-        return match header.kind {
-            ObjectKind::Closure => true,
-            ObjectKind::NativeFn => {
-                header.flags & crate::heap::FLAG_CTOR != 0
-                    && header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE == 0
-            }
-            ObjectKind::Host => header.flags & FLAG_CALLABLE != 0,
-            _ => false,
-        };
-    }
-}
-
 fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
     let atom = vm.atoms.intern(kind_name(kind));
     vm.global_binding(atom)
         .map(|binding| binding.value)
-        .filter(|value| is_constructor(vm, *value))
+        .filter(|value| value_is_constructor(vm, *value))
         .ok_or_else(|| te("missing TypedArray constructor"))
 }
 
@@ -262,7 +231,7 @@ fn species_constructor(
     if species.is_nullish() {
         return Ok(default);
     }
-    if !is_constructor(vm, species) {
+    if !value_is_constructor(vm, species) {
         return Err(te("species constructor is not a constructor"));
     }
     Ok(species)
@@ -416,7 +385,7 @@ pub(super) fn ta_from(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    if !is_constructor(vm, this) {
+    if !value_is_constructor(vm, this) {
         return Err(te("TypedArray.from receiver is not a constructor"));
     }
     let source = arg(args, 0);
@@ -486,7 +455,7 @@ pub(super) fn ta_of(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    if !is_constructor(vm, this) {
+    if !value_is_constructor(vm, this) {
         return Err(te("TypedArray.of receiver is not a constructor"));
     }
     let len = u32::try_from(args.len()).map_err(|_| re("TypedArray length too large"))?;

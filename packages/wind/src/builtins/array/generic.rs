@@ -10,9 +10,8 @@ use crate::builtins::object::{Desc, KeyKind, define_data, define_own, element_va
 use crate::builtins::proxy;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, array_len, ensure_elements, err};
-use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
+use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -39,68 +38,6 @@ pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
         header.kind,
         ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
     ) || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
-}
-
-/// ECMA-262 `IsConstructor`.
-pub(super) fn is_constructor(vm: &Vm, value: Value) -> bool {
-    let Some(mut id) = value.as_object() else {
-        return false;
-    };
-    loop {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return false;
-            };
-            if data.revoked {
-                return false;
-            }
-            let Some(target) = data.target.as_object() else {
-                return false;
-            };
-            id = target;
-            continue;
-        }
-        if header.kind == ObjectKind::Closure {
-            let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
-                return false;
-            };
-            let Some(chunk) = data.chunk else {
-                return false;
-            };
-            let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-                return false;
-            };
-            if body.flags.has(ChunkFlags::ARROW)
-                || body.flags.has(ChunkFlags::GENERATOR)
-                || body.flags.has(ChunkFlags::ASYNC)
-                || body.flags.has(ChunkFlags::METHOD)
-            {
-                return false;
-            }
-            const BOUND_CHUNK_FLAG: u16 = 1 << 15;
-            if body.flags.0 & BOUND_CHUNK_FLAG != 0 {
-                let Some(upval) = data.upvalues.first().copied() else {
-                    return false;
-                };
-                let Some(target) = vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
-                else {
-                    return false;
-                };
-                return is_constructor(vm, target);
-            }
-            return true;
-        }
-        return match header.kind {
-            ObjectKind::Closure => true,
-            ObjectKind::NativeFn => {
-                header.flags & FLAG_CTOR != 0
-                    && header.flags & crate::builtins::meta::FLAG_NON_CONSTRUCTIBLE == 0
-            }
-            ObjectKind::Host => header.flags & crate::heap::FLAG_CALLABLE != 0,
-            _ => false,
-        };
-    }
 }
 
 /// Interns an array index as its property key atom.

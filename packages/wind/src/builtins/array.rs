@@ -48,7 +48,7 @@ use from::{array_from, array_of};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
     define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
-    is_constructor, present_at, proto_range_clear, put_at, species_info, to_object, value_at,
+    present_at, proto_range_clear, put_at, species_info, to_object, value_at,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
