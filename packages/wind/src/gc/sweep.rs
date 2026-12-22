@@ -38,7 +38,8 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     }
     stats.strings_freed = heap.strings.sweep(full);
     stats.symbols_freed = heap.symbols.sweep(full, drop);
-    stats.bigints_freed = heap.bigints.sweep(full, drop);
+    let spare = &mut heap.spare_bigints;
+    stats.bigints_freed = heap.bigints.sweep(full, |value| spare.keep(value));
     stats.upvalues_freed = heap.upvalues.sweep(full, drop);
     let spare = &mut heap.spare_lists;
     stats.closures_freed = heap
