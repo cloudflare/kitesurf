@@ -378,6 +378,9 @@ fn punct(bytes: &[u8], s: usize) -> Option<(usize, P)> {
                 }
             }
             Some(b'=') => (2, P::Le),
+            // This starts a comment in a script, which only the AST compiler knows how to skip.
+            // Read as operators, `a <!--b` would compare `a` with the negation of `--b`.
+            Some(b'!') if bytes[s..].starts_with(b"<!--") => return None,
             _ => (1, P::Lt),
         },
         b'>' => match b1 {
@@ -938,7 +941,7 @@ pub(crate) fn decode_string_units(
                 out.push(0);
                 i += 1;
             }
-            b'1'..=b'9' => return Err(()),
+            b'0'..=b'9' => return Err(()),
             b'x' => {
                 let hi = hex_val(*bytes.get(i + 1).ok_or(())?).ok_or(())?;
                 let lo = hex_val(*bytes.get(i + 2).ok_or(())?).ok_or(())?;
