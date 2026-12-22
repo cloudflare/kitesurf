@@ -336,7 +336,8 @@ pub(crate) fn iter_next_register(
 #[path = "iter_gen.rs"]
 mod iter_gen;
 pub(crate) use iter_gen::{
-    array_from_values, collect_window_values, spread_arguments, template_concat_values,
+    array_from_values, array_from_window, collect_window_values, spread_arguments,
+    template_concat_values,
 };
 
 #[rustfmt::skip] mod gen_impl {

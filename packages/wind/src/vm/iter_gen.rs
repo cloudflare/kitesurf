@@ -5,6 +5,7 @@
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
 use super::*;
+use crate::builtins::array_ops::kind_from_values;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
@@ -179,28 +180,34 @@ pub(crate) fn spread_arguments(
 }
 
 pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
-    let mut kind = ElementsKind::Empty;
-    for (index, &value) in values.iter().enumerate() {
-        kind.set(index as u32, value);
-    }
-    let mut header = ObjHeader::new(ObjectKind::Array);
-    header.shape = ShapeId::DENSE_ARRAY;
-    header.proto = vm.intrinsics.array_proto;
     let base_roots = vm.enter_roots();
     for &value in values {
         vm.root_temp(value);
     }
-    let object = vm.heap.alloc_object(SlabClass::Class0, header);
-    vm.root_temp(Value::from_object(object));
-    let elements = if values.is_empty() {
-        vm.heap.alloc_elements(ElementsKind::Empty)
-    } else {
-        vm.heap.alloc_elements(kind)
-    };
-    let mut patched = vm.heap.header(object);
-    patched.elements = Some(elements);
-    vm.heap.set_header(object, &patched);
+    let array = new_array(vm, kind_from_values(values));
     vm.exit_roots(base_roots);
+    array
+}
+
+/// Reads the values where the literal computed them. They stay in their registers until the
+/// array holds them, so they need neither a copy nor roots of their own.
+pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) -> Value {
+    let start = base + usize::from(start);
+    match vm.regs.get(start..start + usize::from(count)) {
+        Some(values) => {
+            let kind = kind_from_values(values);
+            new_array(vm, kind)
+        }
+        None => array_from_values(vm, &[]),
+    }
+}
+
+fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
+    header.elements = Some(vm.heap.alloc_elements(kind));
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     Value::from_object(object)
 }
 

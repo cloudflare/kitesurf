@@ -641,15 +641,14 @@ fn run_ext(
         }
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             let count = (payload >> 8) as u8;
-            let final_values = if op == ExtOp::NewArrayWithSpread {
+            let value = if op == ExtOp::NewArrayWithSpread {
                 match iter::spread_arguments(vm, host, base, args.b0(), count) {
-                    Ok(values) => values,
+                    Ok(values) => iter::array_from_values(vm, &values),
                     Err(error) => return error_outcome(vm, instr_pc, error),
                 }
             } else {
-                iter::collect_window_values(vm, base, args.b0(), count)
+                iter::array_from_window(vm, base, args.b0(), count)
             };
-            let value = iter::array_from_values(vm, &final_values);
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue
         }

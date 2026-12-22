@@ -602,7 +602,7 @@ fn number_to_f64(value: Value) -> f64 {
     value.as_f64().unwrap_or(f64::NAN)
 }
 
-fn kind_from_values(values: &[Value]) -> ElementsKind {
+pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }
