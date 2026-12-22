@@ -5,6 +5,7 @@
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 use wave_dom::NodeId;
+use wave_layout::far_text::TEXT_BUDGET;
 use wave_layout::fragment::{FragmentPayload, FragmentTree};
 use wave_layout::FragmentId;
 
@@ -815,6 +816,60 @@ fn scrolling_through_clipped_strips_matches_a_document_that_never_evicts() {
         has_line_range(&evict, "p239"),
         "scrolling to the bottom reshapes the last paragraph"
     );
+}
+
+const LONG_PAGE: usize = 600;
+/// What one frame can add to the text that a page keeps before the next one drops some.
+/// The text around the screen is much less.
+const FRAME_SLACK: usize = 512 * 1024;
+
+fn text_bytes(dom: &DomHandle) -> usize {
+    let doc = dom.doc_for_test().borrow();
+    doc.layout.fragments().text_bytes()
+}
+
+#[test]
+fn scrolling_down_and_up_a_long_page_keeps_few_lines_and_paints_the_same() {
+    const STOPS: i32 = 40;
+    let (keep, evict) = with_and_without_eviction(&page(LONG_PAGE));
+    let all = text_bytes(&keep);
+    assert!(all > 2 * TEXT_BUDGET, "the page has only {all} bytes");
+    let end = page_height(&keep) - 600;
+    for stop in (0..=STOPS).chain((0..STOPS).rev()) {
+        assert_scenes_match(&keep, &evict, &[end * stop / STOPS]);
+        let kept = text_bytes(&evict);
+        assert!(kept <= TEXT_BUDGET + FRAME_SLACK, "{kept} bytes at {stop}");
+        assert!(stop < STOPS || is_evicted(&evict, "p0"), "the top is far");
+    }
+    assert!(has_line_range(&evict, "p0"));
+    assert_boxes_match(&keep, &evict);
+}
+
+#[test]
+fn captures_far_away_leave_the_lines_that_are_on_screen() {
+    let (keep, evict) = with_and_without_eviction(&page(LONG_PAGE));
+    let height = page_height(&keep);
+    for y in (0..height).step_by(600) {
+        evict.render_scene_clip(0, y, 800, 600, false, true, false);
+        assert!(has_line_range(&evict, "p0"), "after the capture at {y}");
+    }
+    assert!(
+        is_evicted(&evict, "p300"),
+        "a capture in the middle is gone"
+    );
+}
+
+#[test]
+fn a_capture_taller_than_the_shaped_rows_has_all_of_its_text() {
+    let (keep, evict) = with_and_without_eviction(&page(120));
+    for y in [0, 3000] {
+        let [want, got] =
+            [&keep, &evict].map(|dom| dom.render_scene_clip(0, y, 800, 2560, false, true, true));
+        assert!(
+            !want.is_empty() && want == got,
+            "the capture at {y} differs"
+        );
+    }
 }
 
 /// Scrolls `#box` down by an eighth of its content per step, by either path.

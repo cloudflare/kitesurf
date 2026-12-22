@@ -5,7 +5,7 @@
 //! Geometry, sticky, scroll, and hit-test queries over the fragment tree.
 
 use wave_dom::NodeId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -29,6 +29,10 @@ impl ScrollState {
 
     pub fn set(&mut self, fragment_id: FragmentId, offset: PhysicalPoint) {
         self.offsets.insert(fragment_id, offset);
+    }
+
+    pub(crate) fn forget(&mut self, freed: &FxHashSet<FragmentId>) {
+        self.offsets.retain(|id, _| !freed.contains(id));
     }
 
     pub(crate) fn offsets(&self) -> impl Iterator<Item = (FragmentId, PhysicalPoint)> + '_ {

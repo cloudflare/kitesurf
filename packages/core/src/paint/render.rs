@@ -629,11 +629,21 @@ pub(crate) fn root_scroll(doc: &WaveDoc) -> PhysicalPoint {
         })
 }
 
-fn ensure_visible_shaped(doc: &mut WaveDoc) {
+/// Scroll the page to the first of the document `rows` that a frame paints, and shape their text.
+/// A capture can have more rows than layout and scrolling keep shaped below the screen.
+fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
+    // This comes before the page moves, because a capture moves it back. A hit test then reads the
+    // lines that are on screen, and shapes none.
+    layout.evict_far_text();
+    layout.set_page_scroll(x, rows.0);
+    let keep = layout.inline_keep_extent();
+    let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
+    layout.set_inline_keep_extent(Some(extent));
     layout.ensure_visible_inline_shaped(dom, text);
+    layout.set_inline_keep_extent(keep);
 }
 
 pub(crate) fn has_evicted_inline(tree: &FragmentTree) -> bool {
@@ -904,8 +914,7 @@ impl DomHandle {
             Err(_) => return Vec::new(),
         };
         let entry_scroll = root_scroll(&doc);
-        doc.layout.set_page_scroll(sx as f32, sy as f32);
-        ensure_visible_shaped(&mut doc);
+        scroll_to_rows(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
         // A document crop paints at scroll 0 so fixed boxes stay at the clip origin;
         // a viewport fragment keeps the entry scroll so fixed boxes stay pinned.
         if document_crop {
@@ -1199,9 +1208,8 @@ impl DomHandle {
         let w = viewport.width as u32;
         let h = viewport.height as u32;
 
-        doc.layout
-            .set_page_scroll(scroll_x.max(0) as f32, scroll_y.max(0) as f32);
-        ensure_visible_shaped(&mut doc);
+        let top = scroll_y.max(0) as f32;
+        scroll_to_rows(&mut doc, scroll_x.max(0) as f32, (top, top + h as f32));
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = RecordingScene::new();
@@ -1323,8 +1331,8 @@ impl DomHandle {
         let render_h = h
             .saturating_add(effective_overdraw_top)
             .saturating_add(overdraw_bottom);
-        doc.layout.set_page_scroll(sx as f32, render_top_y as f32);
-        ensure_visible_shaped(&mut doc);
+        let rows = (render_top_y as f32, (render_top_y + render_h) as f32);
+        scroll_to_rows(&mut doc, sx as f32, rows);
 
         let mut cache_ref = match self.rbi_glyph_cache.try_borrow_mut() {
             Ok(c) => c,
@@ -1641,8 +1649,7 @@ impl DomHandle {
         let h = viewport.height as u32;
         let sx = scroll_x.max(0) as u32;
         let sy = scroll_y.max(0) as u32;
-        doc.layout.set_page_scroll(sx as f32, sy as f32);
-        ensure_visible_shaped(&mut doc);
+        scroll_to_rows(&mut doc, sx as f32, (sy as f32, (sy + h) as f32));
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut scene = RecordingScene::new();

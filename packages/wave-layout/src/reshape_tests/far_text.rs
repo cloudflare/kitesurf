@@ -1,0 +1,242 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Text that was on screen loses its lines again far from it, and gets the same ones back. No page
+//! can tell that they were gone.
+
+use super::containers::{cases, describe_lines, evicted, first_difference, STYLE};
+use super::{Page, PARAGRAPH};
+use crate::far_text::TEXT_BUDGET;
+use crate::geometry::PhysicalPoint;
+use crate::FragmentId;
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
+use wave_dom::NodeId;
+
+const SCREEN: f32 = 600.0;
+const SCREENS: usize = 400;
+const PARAGRAPHS_PER_SCREEN: usize = 4;
+
+impl Page {
+    fn layout(&mut self) {
+        let Self { doc, text, engine } = self;
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(doc, text);
+    }
+
+    /// Bring the text below the spacer on screen, and drop its lines once it is far away. No page
+    /// here is large enough for the engine to do that on its own.
+    fn visit_and_leave(&mut self) {
+        self.scroll_to(5000.0);
+        self.engine.set_page_scroll(0.0, 0.0);
+        self.engine.drop_far_lines();
+    }
+
+    /// What the host does for a frame at `y`, which returns the bytes of the lines that were left
+    /// before the frame shaped its own.
+    fn frame_at(&mut self, y: f32) -> usize {
+        self.engine.evict_far_text();
+        let bytes = self.engine.fragments().text_bytes();
+        self.scroll_to(y);
+        bytes
+    }
+
+    fn lines(&self, node: NodeId) -> Vec<String> {
+        describe_lines(self.engine.fragments(), self.fragment(node))
+    }
+
+    fn set_style(&mut self, node: NodeId, style: &str) {
+        let name = LocalName::from("style");
+        assert!(self
+            .doc
+            .set_attr(node, name, NamespaceId::None, None, style));
+        self.layout();
+    }
+}
+
+#[test]
+fn text_in_every_container_gets_its_lines_back() {
+    let mut wrong = Vec::new();
+    for (name, body) in cases() {
+        let body = format!("{STYLE}{body}");
+        let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+        kept.scroll_to(5000.0);
+        let before = evicted(&page);
+        // The lines in columns depend on each other, and those of a sticky box are not in the box
+        // that has their space, so both stay until the next layout.
+        let stays = name.starts_with("columns") || name.starts_with("sticky");
+        for copied in ["nothing", "the lines", "the text without lines"] {
+            if copied == "the lines" {
+                page.layout();
+            }
+            page.visit_and_leave();
+            if evicted(&page) < before && !stays {
+                wrong.push(format!("{name}, copied {copied}: the lines stay"));
+            }
+            if copied == "the text without lines" {
+                page.layout();
+            }
+            page.scroll_to(5000.0);
+            let difference = first_difference(&page, &kept);
+            wrong.extend(difference.map(|found| format!("{name}, copied {copied}: {found}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn scrolling_400_screens_down_and_up_keeps_few_lines() {
+    let words = "some words that fill a line ".repeat(5);
+    let paragraph = format!("<p style='height:150px'>{words}<span>more</span></p>");
+    let paragraphs = paragraph.repeat(SCREENS * PARAGRAPHS_PER_SCREEN);
+    let body = format!("<div style='width:400px'>{paragraphs}</div>");
+    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    let all = kept.engine.fragments().text_bytes();
+    assert!(all > 2 * TEXT_BUDGET, "the page has only {all} bytes");
+    let nodes = page.select("p");
+    let screens = nodes.chunks(PARAGRAPHS_PER_SCREEN);
+    let down = screens.enumerate();
+    let up = down.clone().rev();
+    for (screen, visible) in down.chain(up) {
+        let left = page.frame_at(5000.0 + SCREEN * screen as f32);
+        assert!(left <= TEXT_BUDGET, "{left} bytes left at screen {screen}");
+        for &node in visible {
+            let lines = page.lines(node);
+            assert!(!lines.is_empty(), "no lines at screen {screen}");
+            assert_eq!(lines, kept.lines(node), "screen {screen}");
+        }
+    }
+    kept.scroll_to(5000.0);
+    for (&node, span) in nodes.iter().zip(page.select("span")) {
+        page.engine.evict_far_text();
+        page.shape(node);
+        for node in [node, span] {
+            let rects = page.engine.client_rects(node);
+            assert!(!rects.is_empty(), "{node:?}");
+            assert_eq!(rects, kept.engine.client_rects(node), "{node:?}");
+        }
+    }
+}
+
+#[test]
+fn going_back_and_forth_leaves_nothing_behind() {
+    let mut page = Page::new(&PARAGRAPH.repeat(20), true);
+    let mut trips = Vec::new();
+    for _ in 0..12 {
+        page.visit_and_leave();
+        trips.push(page.engine.fragments().table_sizes());
+    }
+    let settled = trips[3];
+    assert!(
+        trips[3..].iter().all(|sizes| *sizes == settled),
+        "{trips:?}"
+    );
+}
+
+#[test]
+fn a_layout_after_lines_were_dropped_matches_a_page_without_eviction() {
+    let body = PARAGRAPH.repeat(20);
+    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    // The second visit gives the ids that the first one freed to other fragments, which a cached
+    // layout must not take for its own.
+    page.visit_and_leave();
+    page.visit_and_leave();
+    page.scroll_to(5000.0);
+    for page in [&mut page, &mut kept] {
+        let paragraph = page.select("p")[4];
+        let text = page
+            .doc
+            .links(paragraph)
+            .and_then(|links| links.first_child);
+        assert!(page
+            .doc
+            .set_text(text.expect("text"), "other and longer words "));
+        page.layout();
+        page.scroll_to(5000.0);
+    }
+    assert_eq!(first_difference(&page, &kept), None);
+}
+
+#[test]
+fn a_cell_that_lost_its_lines_is_centered_when_only_its_row_grows() {
+    let body = format!("{STYLE}<table><tr><td>text</td><td id='tall'>text</td></tr></table>");
+    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    page.visit_and_leave();
+    for page in [&mut page, &mut kept] {
+        let tall = page.select("#tall")[0];
+        page.set_style(tall, "height:300px");
+        page.scroll_to(5000.0);
+    }
+    assert_eq!(first_difference(&page, &kept), None);
+}
+
+#[test]
+fn text_that_stays_on_screen_keeps_its_lines() {
+    let mut page = Page::new(
+        "<div style='position:fixed;top:0'><p>fixed</p></div><div class='pin'><p>pinned</p></div>\
+         <p>far</p><div style='height:9000px'></div>",
+        true,
+    );
+    page.scroll_to(5000.0);
+    page.scroll_to(12_000.0);
+    page.engine.drop_far_lines();
+    let lost: Vec<bool> = page
+        .select("p")
+        .iter()
+        .map(|&p| page.is_evicted(p))
+        .collect();
+    assert_eq!(lost, [false, false, true]);
+}
+
+#[test]
+fn text_that_reaches_out_of_its_box_keeps_its_lines_while_they_are_near() {
+    let words = "line<br>".repeat(400);
+    let mut page = Page::new(&format!("<p style='height:20px'>{words}</p>"), true);
+    let paragraph = page.select("p")[0];
+    page.scroll_to(5000.0);
+    page.scroll_to(8000.0);
+    page.engine.drop_far_lines();
+    assert!(!page.is_evicted(paragraph), "its lines are on screen");
+    page.engine.set_page_scroll(0.0, 0.0);
+    page.engine.drop_far_lines();
+    assert!(page.is_evicted(paragraph));
+    page.scroll_to(8000.0);
+    assert!(!page.is_evicted(paragraph), "its lines are on screen again");
+}
+
+#[test]
+fn text_that_a_transform_moves_on_screen_gets_its_lines_back() {
+    let body = "<div id='bar'><p>bar</p></div><div style='height:9000px'></div>";
+    let mut page = Page::new(body, true);
+    let (bar, text) = (page.select("#bar")[0], page.select("p")[0]);
+    page.scroll_to(5000.0);
+    page.scroll_to(12_000.0);
+    page.engine.drop_far_lines();
+    assert!(page.is_evicted(text));
+    page.set_style(bar, "transform:translateY(7000px)");
+    page.scroll_to(12_000.0);
+    assert!(!page.is_evicted(text));
+    page.engine.drop_far_lines();
+    assert!(!page.is_evicted(text), "it is on screen");
+    page.set_style(bar, "transform:scale(2)");
+    page.scroll_to(5000.0);
+    page.engine.set_page_scroll(0.0, 12_000.0);
+    page.engine.drop_far_lines();
+    assert!(!page.is_evicted(text), "nothing says which rows it is on");
+}
+
+#[test]
+fn an_inline_block_stays_scrolled_when_its_text_is_far_away() {
+    let body = "<p>text <b id='port'><i style='display:block;height:900px'>tall</i></b></p>";
+    let mut page = Page::new(body, true);
+    page.scroll_to(5000.0);
+    let place = |page: &Page| -> FragmentId { page.fragment(page.select("#port")[0]) };
+    let port = place(&page);
+    let scrolled = PhysicalPoint { x: 0.0, y: 50.0 };
+    page.engine.scroll_mut().set(port, scrolled);
+    page.engine.set_page_scroll(0.0, 0.0);
+    page.engine.drop_far_lines();
+    page.scroll_to(5000.0);
+    assert_eq!(page.engine.scroll().get(place(&page)), scrolled);
+}

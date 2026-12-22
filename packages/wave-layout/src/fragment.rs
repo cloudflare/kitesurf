@@ -4,6 +4,8 @@
 
 //! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
 
+mod compact;
+
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
@@ -737,6 +739,17 @@ enum InlineChange {
     SplitPart(NodeId, Option<FragmentId>),
 }
 
+fn follow(
+    replaced: &FxHashMap<FragmentId, Option<FragmentId>>,
+    id: FragmentId,
+) -> Option<FragmentId> {
+    let mut current = id;
+    while let Some(&moved) = replaced.get(&current) {
+        current = moved?;
+    }
+    Some(current)
+}
+
 fn restore_entry(
     entries: &mut FxHashMap<NodeId, FragmentId>,
     node: NodeId,
@@ -760,8 +773,8 @@ where
     }
 }
 
-/// What a container can no longer ask evicted text for, or give it again: the space it was laid out
-/// in, where its last line ends, and how far the container moved its lines since.
+/// What a container cannot ask text without lines for, or give it again: the space it was laid out
+/// in, where its last line ends (only set without them), and how far the container moved them.
 #[derive(Clone, Debug)]
 pub(crate) struct EvictedLayout {
     /// Text mostly has the same space as the text around it, so they share this one. A long page
@@ -1182,8 +1195,8 @@ impl FragmentTree {
         self.has_evicted
     }
 
-    /// Keep the space of evicted text, or of columns around some. Only the container knows it: a
-    /// cell is as wide as its column, and a float as its text.
+    /// Keep the space of text that is or can be evicted, or of columns around some. Only the
+    /// container knows it: a cell is as wide as its column, and a float as its text.
     pub(crate) fn keep_evicted_layout(
         &mut self,
         id: FragmentId,
@@ -1221,8 +1234,8 @@ impl FragmentTree {
         }
     }
 
-    /// Returns whether `columns` were not noted before. No text gets evicted between two layouts,
-    /// so one look at the text in them is enough for all reads until the next one.
+    /// Returns whether `columns` were not noted before. Text in columns loses its lines only in a
+    /// layout, so one look at the text in them is enough for all reads until the next one.
     pub(crate) fn note_checked_columns(&mut self, columns: FragmentId) -> bool {
         self.checked_columns.insert(columns)
     }
@@ -1257,11 +1270,7 @@ impl FragmentTree {
     /// The fragment that holds what layout put in `id`, which reshaping may have moved. There is
     /// none once `id` left the tree, because its box was laid out again into another fragment.
     fn current(&self, id: FragmentId) -> Option<FragmentId> {
-        let mut current = id;
-        while let Some(&moved) = self.replaced.get(&current) {
-            current = moved?;
-        }
-        Some(current)
+        follow(&self.replaced, id)
     }
 
     /// Whether reshaping the text around `id` took it out of the tree. Its box was laid out again
@@ -1300,7 +1309,7 @@ impl FragmentTree {
         owner.unwrap_or(id)
     }
 
-    /// Unregister the stand-ins of all text that got its lines since `before`. The lines place the
+    /// Take out the stand-ins of all text that got its lines since `before`. The lines place the
     /// same inline elements, so a read would find each of those twice.
     pub(crate) fn drop_stand_ins(&mut self, before: &FragmentMark) {
         for index in before.inline_log..self.inline_log.len() {
@@ -1313,6 +1322,7 @@ impl FragmentTree {
                 .collect();
             for id in outdated {
                 self.unregister_node(Some(node), id);
+                self.replaced.insert(id, None);
             }
         }
     }
