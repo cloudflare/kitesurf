@@ -2543,7 +2543,11 @@ function resolveBaseURI(fallback: string): string {
 Object.defineProperty(NodeBase.prototype, "baseURI", {
   configurable: true,
   enumerable: true,
-  get: function () {
+  get: function (this: NodeBase): string {
+    // Only a document that a script created has a base of its own. Without one there is no need to
+    // look for the node's document.
+    const doc = hostIdToDoc.size > 0 ? this.ownerDocument : null;
+    if (doc && doc !== liveDocument()) return doc.baseURI;
     return documentBaseURI(pageUrl || "about:blank");
   },
 });

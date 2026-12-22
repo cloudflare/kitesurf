@@ -141,6 +141,34 @@ test("URLs of a parsed document without a base are those of the page", async ({ 
   expect(result).toEqual([[true, true], ["https://other.test/a/", "https://other.test/a/x"], true]);
 }, 60_000);
 
+test("a document that a script creates has no URL to resolve against", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><base href="https://base.test/dir/"><body><script>
+      const made = document.implementation.createHTMLDocument("");
+      made.body.innerHTML = '<a href="/x"></a><a href="y"></a>';
+      const hrefs = () => Array.from(made.querySelectorAll("a"), (link) => link.href);
+      const parsed = new DOMParser().parseFromString("<p></p>", "text/html");
+      const first = [made.URL, made.baseURI, ...hrefs()];
+      made.head.innerHTML = '<base href="https://made.test/a/">';
+      const page = document.createElement("a");
+      page.href = "x";
+      globalThis.__result = {
+        first,
+        second: hrefs(),
+        page: page.href,
+        parsed: parsed.baseURI === document.URL,
+      };
+    </script></body>`,
+  );
+  expect(await page.evaluate("globalThis.__result")).toEqual({
+    first: ["about:blank", "about:blank", "/x", "y"],
+    second: ["https://made.test/x", "https://made.test/a/y"],
+    page: "https://base.test/dir/x",
+    parsed: true,
+  });
+}, 60_000);
+
 test("a parsed image is complete without a picture", async ({ page }) => {
   const result = await run(
     page,

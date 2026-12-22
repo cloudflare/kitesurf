@@ -147,6 +147,7 @@ import {
   documentBaseURI,
   isEqualNode,
   nodeHandle,
+  usableBaseURL,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -1850,6 +1851,7 @@ class DetachedDocument implements Idl.Document {
   declare _baseUrl: string;
   declare _contentType: string;
   declare _isHtml: boolean;
+  declare _base: { readonly seq: number; readonly url: string } | undefined;
   declare _implementation: DOMImplementationCls | undefined;
   // The namespace createDocument() was given; null for createHTMLDocument
   // and DOMParser. contentType and the element factories branch on it.
@@ -1868,8 +1870,16 @@ class DetachedDocument implements Idl.Document {
   get documentURI() {
     return this._baseUrl || "about:blank";
   }
-  get baseURI() {
-    return documentBaseURI(this._baseUrl || "about:blank");
+  // The page's own <base> says nothing about another document. Each URL that an element reflects
+  // asks for this, so it is looked up once until something changes.
+  get baseURI(): string {
+    const seq = getInternalState().mutationSeq | 0;
+    if (this._base?.seq !== seq) {
+      const href = this.querySelector("base[href]")?.getAttribute("href");
+      const url = (href && usableBaseURL(href, this.URL)) || this.URL;
+      Object.defineProperty(this, "_base", { value: { seq, url }, configurable: true });
+    }
+    return this._base?.url ?? this.URL;
   }
   get characterSet() {
     return "UTF-8";
