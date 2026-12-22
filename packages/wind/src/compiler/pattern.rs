@@ -937,7 +937,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let text = self.atoms.resolve(atom).unwrap_or("");
         let mut units: SmallVec<[u16; 32]> = SmallVec::new();
-        units.extend(text.encode_utf16());
+        units.extend(crate::names::to_units(text));
         let value = self.string_const_value(&units);
         self.emit_const_value(dst, value, span)
     }
