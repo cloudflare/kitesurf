@@ -8,6 +8,7 @@ pub(super) const ITERATOR_PRELUDE_CORE: &str = r#"
 var __ks_generator_function_impl;
 var __ks_async_generator_function_impl;
 var __ks_set_iterator_ctor;
+var __ks_async_func_proto;
 (function() {
   "use strict";
   var functionApply = null;
@@ -501,6 +502,7 @@ var __ks_set_iterator_ctor;
     var t = objectTag(v);
     if (t === "[object GeneratorFunction]") { return 1; }
     if (t === "[object AsyncGeneratorFunction]") { return 2; }
+    if (t === "[object AsyncFunction]") { return 3; }
     if (t !== "[object Function]") { return 0; }
     var d = originalGetOwnPropertyDescriptor(v, "prototype");
     if (d !== undefined && isObject(d.value)) {
@@ -509,6 +511,7 @@ var __ks_set_iterator_ctor;
         var ct = objectTag(cd.value);
         if (ct === "[object GeneratorFunction]") { return 1; }
         if (ct === "[object AsyncGeneratorFunction]") { return 2; }
+        if (ct === "[object AsyncFunction]") { return 3; }
       }
     }
     return 0;
@@ -703,6 +706,14 @@ var __ks_set_iterator_ctor;
   originalDefineProperty(asyncGenFuncProto, "prototype", {value: asyncGenProto, writable: false, enumerable: false, configurable: true});
   originalDefineProperty(asyncGenFuncProto, Symbol.toStringTag, {value: "AsyncGeneratorFunction", writable: false, enumerable: false, configurable: true});
   originalDefineProperty(asyncGenProto, "constructor", {value: asyncGenFuncProto, writable: false, enumerable: false, configurable: true});
+  var asyncFuncProto = Object.create(Function.prototype);
+  function AsyncFunction() { return buildDynamicGeneratorFunction(3, arguments); }
+  meta(AsyncFunction, "AsyncFunction", 1);
+  originalSetPrototypeOf(AsyncFunction, Function);
+  originalDefineProperty(AsyncFunction, "prototype", {value: asyncFuncProto, writable: false, enumerable: false, configurable: false});
+  originalDefineProperty(asyncFuncProto, "constructor", {value: AsyncFunction, writable: false, enumerable: false, configurable: true});
+  originalDefineProperty(asyncFuncProto, Symbol.toStringTag, {value: "AsyncFunction", writable: false, enumerable: false, configurable: true});
+  __ks_async_func_proto = asyncFuncProto;
   var asyncFromSyncProto = Object.create(asyncIterProto);
   var afsKeys = [];
   var afsValues = [];
@@ -748,7 +759,8 @@ var __ks_set_iterator_ctor;
     generatorFuncProto: generatorFuncProto,
     asyncIterProto: asyncIterProto,
     asyncGenProto: asyncGenProto,
-    asyncGenFuncProto: asyncGenFuncProto
+    asyncGenFuncProto: asyncGenFuncProto,
+    asyncFuncProto: asyncFuncProto
   };
   originalDefineProperty(Function.prototype, intrinsicsKey, {value: currentRecord, writable: false, enumerable: false, configurable: true});
   function realmRecordFor(value) {
@@ -816,12 +828,12 @@ var __ks_set_iterator_ctor;
       for (var i = 0; i < count - 1; i++) { parts.push(String(args[i])); }
       params = parts.join(",");
     }
-    var prefix = kind === 2 ? "(async function*(" : "(function*(";
+    var prefix = kind === 3 ? "(async function(" : kind === 2 ? "(async function*(" : "(function*(";
     var fn = globalEval(prefix + params + "){" + body + "\n})");
-    var genFuncProto = kind === 2 ? currentRecord.asyncGenFuncProto : currentRecord.generatorFuncProto;
-    var genProto = kind === 2 ? currentRecord.asyncGenProto : currentRecord.generatorProto;
+    var genFuncProto = kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
+    var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
     originalSetPrototypeOf(fn, genFuncProto);
-    if (isObject(fn.prototype)) { originalSetPrototypeOf(fn.prototype, genProto); }
+    if (kind !== 3 && isObject(fn.prototype)) { originalSetPrototypeOf(fn.prototype, genProto); }
     var paramLength = 0;
     if (params !== "") {
       var probe = globalEval("(function(" + params + "){})");
@@ -831,9 +843,6 @@ var __ks_set_iterator_ctor;
     originalDefineProperty(fn, "name", {value: "anonymous", writable: false, enumerable: false, configurable: true});
     originalDefineProperty(fn, "length", {value: paramLength, writable: false, enumerable: false, configurable: true});
     var wrapped = makeDescriptorProxy(fn);
-    if (isObject(fn.prototype)) {
-      originalDefineProperty(fn.prototype, "constructor", {value: wrapped, writable: true, enumerable: false, configurable: true});
-    }
     return wrapped;
   }
   __ks_generator_function_impl = function() { return buildDynamicGeneratorFunction(1, arguments); };
@@ -853,7 +862,7 @@ var __ks_set_iterator_ctor;
           var actual = originalGetPrototypeOfRef(value);
           if (actual !== null && actual !== undefined && actual[intrinsicsKey] !== undefined) {
             var rec = actual[intrinsicsKey];
-            return kind === 2 ? rec.asyncGenFuncProto : rec.generatorFuncProto;
+            return kind === 2 ? rec.asyncGenFuncProto : kind === 3 ? rec.asyncFuncProto : rec.generatorFuncProto;
           }
           return actual;
         }

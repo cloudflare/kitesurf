@@ -182,6 +182,18 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
     let generator_proto = prelude_entry(vm, &mut host, result, 2, "generator proto");
     let async_gen_proto = prelude_entry(vm, &mut host, result, 3, "async generator proto");
+    let constructor_atom = vm.atoms.intern("constructor");
+    let generator_func_proto =
+        crate::vm::get_property(vm, &mut host, generator_proto, constructor_atom)
+            .expect("generator function prototype");
+    vm.root_temp(generator_func_proto);
+    let async_gen_func_proto =
+        crate::vm::get_property(vm, &mut host, async_gen_proto, constructor_atom)
+            .expect("async generator function prototype");
+    vm.root_temp(async_gen_func_proto);
+    let async_func_proto = crate::builtins::object::get_global(vm, "__ks_async_func_proto")
+        .expect("async function prototype");
+    vm.root_temp(async_func_proto);
     let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
     let async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
     let wrap_async_gen = prelude_entry(vm, &mut host, result, 6, "async wrap helper");
@@ -196,6 +208,9 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let hidden = [
         (GENERATOR_PROTO_GLOBAL, generator_proto),
         ("__ks_async_gen_proto", async_gen_proto),
+        ("__ks_generator_func_proto", generator_func_proto),
+        ("__ks_async_gen_func_proto", async_gen_func_proto),
+        ("__ks_async_func_proto", async_func_proto),
         ("__ks_async_from_sync_proto", async_from_sync_proto),
         ("__ks_async_gen_wrap", wrap_async_gen),
         ("__ks_try_call", try_call),
@@ -702,6 +717,59 @@ mod tests {
             ("make(one).take(1.5).next()", "none:0"),
         ] {
             assert_eq!(run(setup), want, "{setup}");
+        }
+    }
+
+    #[test]
+    fn generator_and_async_function_prototypes() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "(function(){var AF=async function(){}.constructor;return [AF.name,AF.length,Object.getPrototypeOf(AF)===Function,typeof AF.prototype,AF.prototype.hasOwnProperty('length'),AF.prototype[Symbol.toStringTag],Object.getPrototypeOf(AF.prototype)===Function.prototype].join('|')})()",
+                "AsyncFunction|1|true|object|false|AsyncFunction|true",
+            ),
+            (
+                "(function(){var AF=async function(){}.constructor;var f=AF('a','await 1;');var g=new AF('a,b','await 1;');return [f.length,g.length,f.constructor===AF,Object.getPrototypeOf(f)===AF.prototype,f.hasOwnProperty('prototype')].join('|')})()",
+                "1|2|true|true|false",
+            ),
+            (
+                "(function(){async function foo(){};return [foo.hasOwnProperty('prototype'),String(foo.prototype),foo.constructor===Object.getPrototypeOf(foo).constructor,Object.getPrototypeOf(async function(){})===foo.constructor.prototype].join('|')})()",
+                "false|undefined|true|true",
+            ),
+            (
+                "(function(){var GF=Object.getPrototypeOf(function*(){}).constructor;function* g(){};function* h(){};return [g instanceof GF,h instanceof GF,new GF() instanceof GF,GF() instanceof GF,g.constructor===GF,Object.getPrototypeOf(g)===GF.prototype].join('|')})()",
+                "true|true|true|true|true|true",
+            ),
+            (
+                "(function(){var AGF=Object.getPrototypeOf(async function*(){}).constructor;async function* a(){};return [a instanceof AGF,new AGF() instanceof AGF,AGF() instanceof AGF,a.constructor===AGF,Object.getPrototypeOf(a)===AGF.prototype].join('|')})()",
+                "true|true|true|true|true",
+            ),
+            (
+                "(function(){var GF=Object.getPrototypeOf(function*(){}).constructor;var f=GF(';');return [f.prototype.hasOwnProperty('constructor'),Object.getPrototypeOf(f.prototype)===GF.prototype.prototype,Object.getPrototypeOf(f)===GF.prototype].join('|')})()",
+                "false|true|true",
+            ),
+            (
+                "(function(){var AGF=Object.getPrototypeOf(async function*(){}).constructor;var f=AGF();return [f.name,f.length,typeof f.prototype,Object.getPrototypeOf(f.prototype)===AGF.prototype.prototype,f.prototype.hasOwnProperty('constructor')].join('|')})()",
+                "anonymous|0|object|true|false",
+            ),
+            (
+                "(function(){class G extends Object.getPrototypeOf(function*(){}).constructor{};var g=new G(';');return [Object.keys(g.prototype).length,g.prototype.hasOwnProperty('constructor')].join('|')})()",
+                "0|false",
+            ),
+            (
+                "(function(){var GF=Object.getPrototypeOf(function*(){}).constructor;var g=new GF();var f=GF();return [GF.name,GF.length,Object.getPrototypeOf(GF.prototype)===Function.prototype,typeof GF.prototype.prototype].join('|')})()",
+                "GeneratorFunction|1|true|object",
+            ),
+            (
+                "(function(){var f=async function*(){};var p=Object.getPrototypeOf(f);return [typeof p.prototype,p.prototype===Object.getPrototypeOf(f.prototype),Object.prototype.toString.call(f)].join('|')})()",
+                "object|true|[object AsyncGeneratorFunction]",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).expect(source),
+                *expected,
+                "{source}"
+            );
         }
     }
 

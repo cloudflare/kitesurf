@@ -304,9 +304,18 @@ pub(crate) fn create_closure(
     let child_body = resident_body(vm, child_chunk)?;
     let child_flags = child_body.flags;
     let descriptors = child_body.upvalues.clone();
+    let generator = child_flags.has(crate::compiler::bytecode::ChunkFlags::GENERATOR);
+    let asynchronous = child_flags.has(crate::compiler::bytecode::ChunkFlags::ASYNC);
+    let effective_proto = if generator {
+        hidden_proto(vm, if asynchronous { "__ks_async_gen_func_proto" } else { "__ks_generator_func_proto" })
+    } else if asynchronous {
+        hidden_proto(vm, "__ks_async_func_proto")
+    } else {
+        None
+    };
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = vm.intrinsics.function_proto;
+    header.proto = effective_proto.or(vm.intrinsics.function_proto);
     header.flags |= crate::heap::FLAG_CALLABLE;
     let object = vm.heap.alloc_object(SlabClass::Class2, header);
     let object_value = Value::from_object(object);
@@ -331,9 +340,23 @@ pub(crate) fn create_closure(
     let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
-        || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR);
+        || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR)
+        || (asynchronous && !generator);
     if !skip_proto {
-        attach_function_prototype(vm, object, object_value);
+        let proto_parent = if generator {
+            hidden_proto(
+                vm,
+                if asynchronous {
+                    "__ks_async_gen_proto"
+                } else {
+                    crate::builtins::generator::GENERATOR_PROTO_GLOBAL
+                },
+            )
+            .or(vm.intrinsics.object_proto)
+        } else {
+            vm.intrinsics.object_proto
+        };
+        attach_function_prototype(vm, object, object_value, proto_parent);
     }
     vm.exit_roots(base);
     Ok(object)
@@ -473,12 +496,22 @@ fn define_plain_property(
     let _ = super::property::write_own_slot(vm, id, offset, value);
 }
 
-fn attach_function_prototype(vm: &mut Vm, closure: ObjectId, closure_value: Value) {
+fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
+    let atom = vm.atoms.intern(name);
+    vm.global_binding(atom).and_then(|binding| binding.value.as_object())
+}
+
+fn attach_function_prototype(
+    vm: &mut Vm,
+    closure: ObjectId,
+    closure_value: Value,
+    proto_parent: Option<ObjectId>,
+) {
     let prototype_atom = vm.atoms.intern("prototype");
     let constructor_atom = vm.atoms.intern("constructor");
     let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
     proto_header.shape = ShapeId::EMPTY;
-    proto_header.proto = vm.intrinsics.object_proto;
+    proto_header.proto = proto_parent;
     proto_header.flags |= crate::heap::FLAG_IS_PROTO;
     let proto_id = vm.heap.alloc_object(SlabClass::Class1, proto_header);
     let proto_value = Value::from_object(proto_id);
