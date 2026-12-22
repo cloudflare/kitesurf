@@ -32,89 +32,22 @@ use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
+use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
+use wave_text::font_choice::FontChoices;
 pub(super) const FIT_SLACK: f32 = 1e-3;
 type NodeId = wave_dom::NodeId;
 
-const FONT_CACHE_SLOTS: usize = 256;
-const FONT_CACHE_NONE: u32 = u32::MAX - 1;
-const FONT_SLOT_EMPTY: u64 = u64::MAX;
-
-#[derive(Clone, Copy)]
-struct AsciiFontSlot { key: u64, style_id: u32, font: u32, weight: f32 }
-
-/// Fixed cache of per-style font resolutions, boxed to keep stack frames small.
-struct AsciiFontCache {
-    generation: u32,
-    len: usize,
-    slots: Box<[AsciiFontSlot; FONT_CACHE_SLOTS]>,
-}
-
-impl Default for AsciiFontCache {
-    #[cold]
-    #[inline(never)]
-    fn default() -> Self {
-        Self {
-            generation: u32::MAX,
-            len: usize::MAX,
-            slots: Box::new([AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 }; FONT_CACHE_SLOTS]),
-        }
+/// `resolve_style_font_text` through the choices kept in the text context. `font_key` is the
+/// style's `font_choice_key`, which the caller computes once for many pieces of text.
+#[inline]
+fn choose_font(choices: &mut FontChoices, fonts: &wave_text::fonts::FontRegistry, font_key: u64, style: &BoxStyle, text: &str, language: Option<&str>) -> Option<(FontId, f32)> {
+    if fonts.is_empty() {
+        return None;
     }
-}
-
-impl AsciiFontCache {
-    #[inline]
-    fn sync(&mut self, fonts: &wave_text::fonts::FontRegistry) {
-        let gen = fonts.generation();
-        let len = fonts.len();
-        if self.generation != gen || self.len != len {
-            self.generation = gen;
-            self.len = len;
-            self.clear_slots();
-        }
-    }
-
-    #[inline]
-    fn clear_slots(&mut self) {
-        self.slots.fill(AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 });
-    }
-
-    #[inline]
-    fn resolve(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, ch: Option<char>) -> Option<FontId> {
-        self.resolve_font(fonts, style_id, style, ch).map(|(font, _)| font)
-    }
-
-    #[inline]
-    fn resolve_font(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, ch: Option<char>) -> Option<(FontId, f32)> {
-        let mut buf = [0u8; 4];
-        let text: &str = match ch {
-            Some(c) => &*c.encode_utf8(&mut buf),
-            None => "",
-        };
-        self.resolve_text(fonts, style_id, style, text, None)
-    }
-
-    #[inline]
-    fn resolve_text(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, text: &str, language: Option<&str>) -> Option<(FontId, f32)> {
-        if fonts.is_empty() {
-            return None;
-        }
-        if fonts.len() == 1 {
-            return resolve_style_font_text(fonts, style, text, language).map(|resolved| (resolved.id, resolved.weight));
-        }
-        let key = cluster_cache_key(style_id, text, language);
-        let index = (key as usize) & (FONT_CACHE_SLOTS - 1);
-        let slot = self.slots[index];
-        if slot.key == key && slot.style_id == style_id.0 {
-            return if slot.font == FONT_CACHE_NONE { None } else { FontId::from_index(slot.font).map(|font| (font, slot.weight)) };
-        }
-        let resolved = resolve_style_font_text(fonts, style, text, language);
-        let font = resolved.map(|resolved| resolved.id);
-        let weight = resolved.map_or(style.font_weight, |resolved| resolved.weight);
-        self.slots[index] = AsciiFontSlot { key, style_id: style_id.0, font: font.map_or(FONT_CACHE_NONE, FontId::index), weight };
-        font.map(|font| (font, weight))
-    }
+    choices.get_or_resolve(font_key, text, language, || {
+        resolve_style_font_text(fonts, style, text, language).map(|resolved| (resolved.id, resolved.weight))
+    })
 }
 
 #[cold]
@@ -157,7 +90,6 @@ struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, source_o
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
-    ascii_font_cache: AsciiFontCache,
     pub(super) collapsed_buf: String,
     text_pieces: Vec<TextPiece>,
     /// Start in `collapsed_buf` and box of each generated text, ascending. A side table
@@ -251,7 +183,6 @@ impl InlineScratch {
         self.active_spans.clear();
         self.relative_owners.clear();
         self.relative_line_owners.clear();
-        self.ascii_font_cache.clear_slots();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
         self.first_line = None;
@@ -509,11 +440,11 @@ struct ShapeInput<'a> {
     source: &'a str,
     node_id: Option<NodeId>,
     style: &'a BoxStyle,
-    style_id: StyleId,
+    font_key: u64,
     level: u8,
     trim: usize,
     fonts: &'a wave_text::fonts::FontRegistry,
-    font_cache: &'a mut AsciiFontCache,
+    font_choices: &'a mut FontChoices,
     font_generation: u32,
     is_vertical: bool,
     shaper: &'a mut wave_text::shape::Shaper,
@@ -1620,14 +1551,14 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
         if Some(anc) == root_node { break; }
         current = flat_parent(doc, anc);
         if doc.element(anc).is_none() { continue; }
-        let Some(style) = doc.with_computed_style(anc, extract_box_style) else { continue };
-        if style.display != DisplayMode::Inline { continue; }
         // A filter establishes a containing block even when its pixels are unchanged.
         // Relative positioning alone only captures absolutely positioned descendants.
-        let filtered = style.has_filter() || style.has_backdrop_filter();
-        if !filtered && (fixed || style.position != PositionKind::Relative) { continue; }
+        let owns = doc.with_computed_style(anc, |cv| {
+            is_filtered_inline(cv) || (!fixed && is_relative_inline(cv))
+        });
+        if owns != Some(true) { continue; }
         if !s.relative_owners.contains_key(&anc) {
-            let sid = resolve_dom_style(doc, ctx.boxes, s, anc).unwrap_or_else(|| s.push_dom_style(ctx.boxes, style));
+            let sid = resolve_dom_style(doc, ctx.boxes, s, anc)?;
             s.relative_owners.insert(anc, RelativeOwner::new(sid));
         }
         return Some(anc);
@@ -2019,7 +1950,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let doc = ctx.doc;
     let fonts = &ctx.text.fonts;
     resolve_paragraph_bidi(s, root_plaintext, base_rtl);
-    s.ascii_font_cache.sync(fonts);
+    let choices = &mut ctx.text.font_choices;
+    choices.sync(fonts);
     let shaper = &mut ctx.text.shaper;
     let (mut carried, mut next_language) = (None, None);
     for ri in 0..s.raw.len() {
@@ -2045,7 +1977,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 let next = if boundary_break { None } else { joinable_text(boxes, s, ri) };
                 let next = next.map(|next| (next, node_language(doc, next.node_id)));
                 next_language = next.map(|(_, language)| language);
-                carried = shape_text(text, style, boxes, fonts, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -2204,7 +2136,7 @@ fn next_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: Sh
     let next_start = next.start as usize;
     let other = edge_grapheme(joins.flow.get(next_start..next_start + next.len as usize)?, true);
     if !input.shaper.graphemes_interact(params, own, other) { return None; }
-    let resolved = input.font_cache.resolve_text(input.fonts, next.style_id, style, other, language);
+    let resolved = choose_font(input.font_choices, input.fonts, style.font_choice_key(), style, other, language);
     let (font, weight) = resolved.map_or((None, style.font_weight), |(font, weight)| (Some(font), weight));
     let run = joins.levels.partition_point(|run| run.end <= next.start);
     let level = joins.levels.get(run).map_or(0, |run| run.level);
@@ -2374,6 +2306,7 @@ fn shape_text(
     style: &BoxStyle,
     boxes: &BoxTree,
     fonts: &wave_text::fonts::FontRegistry,
+    choices: &mut FontChoices,
     shaper: &mut wave_text::shape::Shaper,
     s: &mut InlineScratch,
     advance_only: bool,
@@ -2386,10 +2319,11 @@ fn shape_text(
 ) -> Option<JoinSpan> {
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
-    let font_generation = s.ascii_font_cache.generation;
+    let font_generation = fonts.generation();
+    let font_key = style.font_choice_key();
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2453,11 +2387,11 @@ fn shape_text(
                     source,
                     node_id: text.node_id,
                     style,
-                    style_id: text.style_id,
+                    font_key,
                     level: $level,
                     trim,
                     fonts,
-                    font_cache: &mut *ascii_font_cache,
+                    font_choices: &mut *choices,
                     font_generation,
                     is_vertical,
                     shaper: &mut *shaper,
@@ -2587,7 +2521,7 @@ fn shape_text(
         if soft_hyphen {
             let hyphen_part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
             let level = single_level.unwrap_or(base_level);
-            if let Some((font, weight)) = ascii_font_cache.resolve_text(fonts, text.style_id, style, "-", language) {
+            if let Some((font, weight)) = choose_font(choices, fonts, font_key, style, "-", language) {
                 let (bytes, face) = fonts.font_data(font).unwrap_or((&[], 0));
                 let params = ShapeRunParams {
                     font_id: FontId::index(font),
@@ -2850,9 +2784,7 @@ fn resolve_piece_font(
 ) -> (Option<FontId>, f32) {
     let transformed = transform_text_for_style(text, input.style, word_start);
     let resolve_text = transformed.as_ref().map_or(text, |(value, _)| value.as_str());
-    let resolved = input
-        .font_cache
-        .resolve_text(input.fonts, input.style_id, input.style, resolve_text, input.language);
+    let resolved = choose_font(input.font_choices, input.fonts, input.font_key, input.style, resolve_text, input.language);
     (
         resolved.map(|(font, _)| font),
         resolved.map_or(input.style.font_weight, |(_, weight)| weight),
@@ -4558,27 +4490,6 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, ex
         }
     }
 }
-fn cluster_cache_key(style_id: StyleId, text: &str, language: Option<&str>) -> u64 {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in style_id.0.to_le_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(FNV_PRIME);
-    if let Some(language) = language {
-        for byte in language.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
-}
 pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxStyle, value: &str) -> PhysicalSize {
     let fonts = &text.fonts;
     let resolved = resolve_style_font(fonts, style, value.chars().next());
@@ -5125,34 +5036,54 @@ mod tests {
         use wave_text::fonts::{FontStyle, GenericFamily};
         let bytes = real_font_bytes("Arimo.ttf");
         let style = BoxStyle { generic_family: GenericFamily::SansSerif, ..BoxStyle::default() };
-        let style_id = StyleId(0);
+        let choose = |cache: &mut FontChoices, fonts: &wave_text::fonts::FontRegistry, ch: char| {
+            cache.sync(fonts);
+            choose_font(cache, fonts, style.font_choice_key(), &style, ch.encode_utf8(&mut [0; 4]), None).map(|(font, _)| font)
+        };
         let direct = |registry: &wave_text::fonts::FontRegistry, ch: char| {
             registry.resolve_detailed(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, 100.0, Some(ch)).map(|resolved| resolved.id)
         };
         let empty_registry = wave_text::fonts::FontRegistry::new();
-        let mut empty_cache = AsciiFontCache::default();
-        empty_cache.sync(&empty_registry);
-        assert_eq!(empty_cache.resolve(&empty_registry, style_id, &style, Some('a')), direct(&empty_registry, 'a'));
+        let mut empty_cache = FontChoices::default();
+        assert_eq!(choose(&mut empty_cache, &empty_registry, 'a'), direct(&empty_registry, 'a'));
         let mut single = wave_text::fonts::FontRegistry::new();
         single.register_font_bytes(bytes.clone(), Some("Only"), Vec::new()).expect("font registers");
         single.set_generic_family(GenericFamily::SansSerif, "Only");
-        let mut single_cache = AsciiFontCache::default();
-        single_cache.sync(&single);
+        let mut single_cache = FontChoices::default();
         for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
-            assert_eq!(single_cache.resolve(&single, style_id, &style, Some(ch)), direct(&single, ch), "single char={ch:?}");
+            assert_eq!(choose(&mut single_cache, &single, ch), direct(&single, ch), "single char={ch:?}");
         }
         let mut multi = wave_text::fonts::FontRegistry::new();
         multi.register_font_bytes(bytes.clone(), Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x61, end: 0x61 }]).expect("font registers");
         multi.register_font_bytes(bytes, Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x62, end: 0x62 }]).expect("font registers");
         multi.set_generic_family(GenericFamily::SansSerif, "Sans");
-        let mut cache = AsciiFontCache::default();
-        cache.sync(&multi);
+        let mut cache = FontChoices::default();
         for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
-            assert_eq!(cache.resolve(&multi, style_id, &style, Some(ch)), direct(&multi, ch), "multi char={ch:?}");
+            assert_eq!(choose(&mut cache, &multi, ch), direct(&multi, ch), "multi char={ch:?}");
         }
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some('a')).map(FontId::index), Some(0));
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some('b')).map(FontId::index), Some(1));
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some(' ')).map(FontId::index), None);
+        assert_eq!(choose(&mut cache, &multi, 'a').map(FontId::index), Some(0));
+        assert_eq!(choose(&mut cache, &multi, 'b').map(FontId::index), Some(1));
+        assert_eq!(choose(&mut cache, &multi, ' ').map(FontId::index), None);
+    }
+    #[test] fn font_choices_do_not_leak_between_styles_languages_or_registries() {
+        use wave_text::fonts::GenericFamily;
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut fonts = wave_text::fonts::FontRegistry::new();
+        for name in ["One", "Two"] { fonts.register_font_bytes(bytes.clone(), Some(name), Vec::new()).expect("font registers"); }
+        let named = |name: &str| BoxStyle { generic_family: GenericFamily::SansSerif, font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from(name))].into(), ..BoxStyle::default() };
+        let (one, two) = (named("One"), named("Two"));
+        let mut choices = FontChoices::default();
+        let mut choose = |fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle| {
+            choices.sync(fonts);
+            choose_font(&mut choices, fonts, style.font_choice_key(), style, "word", None).map(|(font, _)| font.index())
+        };
+        assert_eq!([choose(&fonts, &one), choose(&fonts, &two), choose(&fonts, &one)], [Some(0), Some(1), Some(0)]);
+        fonts.register_font_bytes(bytes, Some("One"), Vec::new()).expect("font registers");
+        assert_eq!(choose(&fonts, &one), Some(2), "a later face of the family must win");
+        for changed in [BoxStyle { font_weight: 700.0, ..one.clone() }, BoxStyle { font_stretch: 75.0, ..one.clone() }, BoxStyle { font_style: wave_text::fonts::FontStyle::Italic, ..one.clone() }, BoxStyle { generic_family: GenericFamily::Monospace, ..one.clone() }] {
+            assert_ne!(changed.font_choice_key(), one.font_choice_key());
+        }
+        assert_eq!(BoxStyle { font_size: 40.0, ..one.clone() }.font_choice_key(), one.font_choice_key());
     }
     #[test] fn different_nodes_or_font_sizes_do_not_coalesce() {
         let mut tree = BoxTree::new(); let node_root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
@@ -5617,11 +5548,11 @@ mod tests {
             fonts.register_font_with_descriptors(bytes.clone(), face).expect("face");
         }
         let style = BoxStyle { font_size: 10.0, font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Clamp"))].into(), font_weight: 750.0, ..BoxStyle::default() };
-        let mut cache = AsciiFontCache::default();
+        let mut cache = FontChoices::default();
         cache.sync(&fonts);
-        let (_, weight) = cache.resolve_font(&fonts, StyleId(0), &style, Some('a')).expect("font");
+        let (_, weight) = choose_font(&mut cache, &fonts, style.font_choice_key(), &style, "a", None).expect("font");
         assert!((weight - 700.0).abs() < 1e-3, "weight={weight}");
-        let (_, cached) = cache.resolve_font(&fonts, StyleId(0), &style, Some('a')).expect("font");
+        let (_, cached) = choose_font(&mut cache, &fonts, style.font_choice_key(), &style, "a", None).expect("font");
         assert!((cached - 700.0).abs() < 1e-3, "cached weight={cached}");
         assert!((shape_options(&style, weight).weight - 700.0).abs() < 1e-3);
     }
