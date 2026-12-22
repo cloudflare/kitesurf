@@ -899,7 +899,8 @@ fn measure_inline_unclamped(ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, 
     let mut box_node = crate::box_tree::BoxNode::new(BoxKind::TableCell, Some(node_id), sid);
     box_node.flags = crate::box_tree::BOX_FLAG_INLINE_DOM_DIRECT;
     let id = temp.alloc_box(box_node);
-    let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, ctx.cache);
+    let mut cache = LayoutCache::new();
+    let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, &mut cache);
     crate::fc::inline::measure_inline(&mut temp_ctx, id, space)
 }
 #[rustfmt::skip]

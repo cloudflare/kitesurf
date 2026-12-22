@@ -12,6 +12,7 @@ pub mod fragmentation;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
+pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;
@@ -59,7 +60,6 @@ pub struct LayoutCtx<'a> {
     pub oof_candidates: Vec<OofCandidate>,
     pub first_line_sources:
         rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
-    probes: rustc_hash::FxHashMap<(BoxId, u64), probe::Probed>,
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
@@ -92,7 +92,6 @@ impl<'a> LayoutCtx<'a> {
             cache_misses: 0,
             oof_candidates: Vec::new(),
             first_line_sources: rustc_hash::FxHashMap::default(),
-            probes: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,
@@ -139,8 +138,45 @@ impl<'a> LayoutCtx<'a> {
         self.measure_intrinsic(box_id, &space)
     }
 
+    fn cache_hash(&self, box_id: BoxId, style_id: StyleId, space: &ConstraintSpace) -> u64 {
+        let style_hash = self.boxes.style_hash(style_id);
+        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
+            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
+        });
+        combine_cache_hash(
+            combine_cache_hash(space.layout_cache_hash(), style_hash),
+            first_line_hash,
+        )
+    }
+
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let Some(node) = self.boxes.get(box_id) else {
+            return IntrinsicSizes::default();
+        };
+        if matches!(node.kind, BoxKind::Text | BoxKind::Replaced) {
+            return self.measure_intrinsic_uncached(box_id, space);
+        }
+        let hash = self.cache_hash(box_id, node.style_id, space);
+        if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, hash) {
+            return sizes;
+        }
+        #[cfg(test)]
+        {
+            self.cache.measures.misses += 1;
+        }
+        let sizes = self.measure_intrinsic_uncached(box_id, space);
+        self.cache.measures.insert_intrinsic(box_id, hash, sizes);
+        sizes
+    }
+
+    /// Measure `box_id` without consulting the cross-pass measurement cache.
+    #[inline(never)]
+    fn measure_intrinsic_uncached(
+        &mut self,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+    ) -> IntrinsicSizes {
         let Some(node) = self.boxes.get(box_id) else {
             return IntrinsicSizes::default();
         };
@@ -192,14 +228,7 @@ impl<'a> LayoutCtx<'a> {
             .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
         let exclusions_before = exclusions.len();
         let exclusions_empty = exclusions_before == 0;
-        let style_hash = self.boxes.style_hash(style_id);
-        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
-            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
-        });
-        let cache_hash = combine_cache_hash(
-            combine_cache_hash(space.layout_cache_hash(), style_hash),
-            first_line_hash,
-        );
+        let cache_hash = self.cache_hash(box_id, style_id, space);
         let style_changed =
             self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;

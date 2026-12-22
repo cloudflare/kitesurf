@@ -1,0 +1,579 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
+
+use rustc_hash::FxHashMap;
+use wave_dom::Document;
+
+use super::probe::Probed;
+use crate::box_tree::BoxTree;
+use crate::geometry::IntrinsicSizes;
+use crate::BoxId;
+
+/// Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MeasureCache {
+    pass: u32,
+    /// By box index: the first pass whose measurements of that box still hold.
+    valid_from: Vec<u32>,
+    intrinsic: FxHashMap<(BoxId, u64), Stamped<IntrinsicSizes>>,
+    probed: FxHashMap<(BoxId, u64), Stamped<Probed>>,
+    /// Entry count after the last prune, to prune again only once it has doubled.
+    kept: usize,
+    #[cfg(test)]
+    pub(crate) misses: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Stamped<T> {
+    value: T,
+    measured: u32,
+    used: u32,
+}
+
+fn valid_from_at(valid_from: &[u32], box_id: BoxId) -> u32 {
+    valid_from
+        .get(box_id.index() as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+impl MeasureCache {
+    pub(crate) fn get_intrinsic(&mut self, box_id: BoxId, hash: u64) -> Option<IntrinsicSizes> {
+        let from = valid_from_at(&self.valid_from, box_id);
+        let pass = self.pass;
+        let entry = self.intrinsic.get_mut(&(box_id, hash))?;
+        if entry.measured < from {
+            return None;
+        }
+        entry.used = pass;
+        Some(entry.value)
+    }
+
+    pub(crate) fn insert_intrinsic(&mut self, box_id: BoxId, hash: u64, value: IntrinsicSizes) {
+        let pass = self.pass;
+        self.intrinsic.insert(
+            (box_id, hash),
+            Stamped {
+                value,
+                measured: pass,
+                used: pass,
+            },
+        );
+    }
+
+    pub(crate) fn get_probed(&mut self, box_id: BoxId, hash: u64) -> Option<Probed> {
+        let from = valid_from_at(&self.valid_from, box_id);
+        let pass = self.pass;
+        let entry = self.probed.get_mut(&(box_id, hash))?;
+        if entry.measured < from {
+            return None;
+        }
+        entry.used = pass;
+        Some(entry.value)
+    }
+
+    pub(crate) fn insert_probed(&mut self, box_id: BoxId, hash: u64, value: Probed) {
+        let pass = self.pass;
+        self.probed.insert(
+            (box_id, hash),
+            Stamped {
+                value,
+                measured: pass,
+                used: pass,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate(&mut self, box_id: BoxId) {
+        let index = box_id.index() as usize;
+        if self.valid_from.len() <= index {
+            self.valid_from.resize(index + 1, 0);
+        }
+        self.valid_from[index] = self.pass + 1;
+    }
+
+    pub(crate) fn begin_pass(&mut self, boxes: &BoxTree, doc: &Document) {
+        self.pass += 1;
+        if self.intrinsic.is_empty() && self.probed.is_empty() {
+            self.valid_from.clear();
+            return;
+        }
+        if let Some(root) = boxes.root() {
+            self.mark_dirty(boxes, doc, root);
+        }
+        self.prune();
+    }
+
+    fn mark_dirty(&mut self, boxes: &BoxTree, doc: &Document, root: BoxId) {
+        let mut stack = vec![(root, false)];
+        while let Some((box_id, parent_invalid)) = stack.pop() {
+            let node_id = boxes.get(box_id).and_then(|node| node.node_id);
+            let dirty = parent_invalid || node_id.is_some_and(|n| doc.is_layout_dirty(n));
+            let below = node_id.is_some_and(|n| doc.has_dirty_layout_descendants(n));
+            if dirty || below {
+                self.mark_valid(boxes, box_id);
+            }
+            if dirty || below || node_id.is_none() {
+                for child in boxes.children(box_id) {
+                    stack.push((child, dirty));
+                }
+            }
+        }
+    }
+
+    fn mark_valid(&mut self, boxes: &BoxTree, box_id: BoxId) {
+        let pass = self.pass;
+        let mut current = Some(box_id);
+        while let Some(id) = current {
+            let index = id.index() as usize;
+            if self.valid_from.len() <= index {
+                self.valid_from.resize(index + 1, 0);
+            }
+            if self.valid_from[index] == pass {
+                break;
+            }
+            self.valid_from[index] = pass;
+            current = boxes.get(id).and_then(|node| node.parent);
+        }
+    }
+
+    fn prune(&mut self) {
+        let total = self.intrinsic.len() + self.probed.len();
+        if total <= 2 * self.kept + 1024 {
+            return;
+        }
+        let pass = self.pass;
+        let valid_from = &self.valid_from;
+        self.intrinsic.retain(|&(box_id, _), entry| {
+            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
+        });
+        self.probed.retain(|&(box_id, _), entry| {
+            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
+        });
+        self.kept = self.intrinsic.len() + self.probed.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use markup5ever::LocalName;
+    use wave_dom::element::NamespaceId;
+    use wave_dom::{Document, NodeId, NodeKind};
+    use wave_text::TextContext;
+
+    use crate::tests::incremental_layout;
+    use crate::LayoutEngine;
+
+    fn style_attr() -> LocalName {
+        LocalName::from("style")
+    }
+
+    fn by_id(doc: &Document, id: &str) -> NodeId {
+        doc.query_selector(doc.root(), &format!("#{id}"))
+            .expect("selector")
+            .expect("element")
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum CaseKind {
+        Grid,
+        FlexWrap,
+        FlexColumn,
+        Table,
+        Floats,
+        NestedFlexInGrid,
+        InlineBlockList,
+        AnonymousFlex,
+    }
+
+    const CASES: [CaseKind; 8] = [
+        CaseKind::Grid,
+        CaseKind::FlexWrap,
+        CaseKind::FlexColumn,
+        CaseKind::Table,
+        CaseKind::Floats,
+        CaseKind::NestedFlexInGrid,
+        CaseKind::InlineBlockList,
+        CaseKind::AnonymousFlex,
+    ];
+
+    fn case_html(kind: CaseKind) -> String {
+        let body = match kind {
+            CaseKind::Grid => {
+                let mut items = String::new();
+                for i in 0..60 {
+                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+                }
+                format!(
+                    "<div id='container' style='display:grid;\
+                     grid-template-columns:repeat(4,1fr);width:400px'>{items}</div>"
+                )
+            }
+            CaseKind::FlexWrap => {
+                let mut items = String::new();
+                for i in 0..60 {
+                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+                }
+                format!(
+                    "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
+                     {items}</div>"
+                )
+            }
+            CaseKind::FlexColumn => {
+                let mut items = String::new();
+                for i in 0..60 {
+                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+                }
+                format!(
+                    "<div id='container' style='display:flex;flex-direction:column;width:400px'>\
+                     {items}</div>"
+                )
+            }
+            CaseKind::Table => {
+                let mut rows = String::new();
+                for i in 0..30 {
+                    rows.push_str(&format!("<tr id='i{i}'><td>item {i}</td></tr>"));
+                }
+                format!("<table id='container' style='width:400px'>{rows}</table>")
+            }
+            CaseKind::Floats => {
+                let mut items = String::new();
+                for i in 0..20 {
+                    items.push_str(&format!("<div id='i{i}' style='float:left'>item {i}</div>"));
+                }
+                format!(
+                    "<div id='container' style='width:400px'>{items}\
+                     <div style='clear:both'></div></div>"
+                )
+            }
+            CaseKind::NestedFlexInGrid => {
+                let mut items = String::new();
+                for i in 0..20 {
+                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+                }
+                format!(
+                    "<div id='container' style='display:grid;\
+                     grid-template-columns:1fr 1fr;width:400px'>\
+                     <div id='inner' style='display:flex;flex-wrap:wrap;grid-column:1 / -1'>\
+                     {items}</div></div>"
+                )
+            }
+            CaseKind::InlineBlockList => {
+                let mut items = String::new();
+                for i in 0..20 {
+                    items.push_str(&format!(
+                        "<span id='i{i}' style='display:inline-block'>item {i}</span>"
+                    ));
+                }
+                format!("<div id='container' style='width:400px'>{items}</div>")
+            }
+            CaseKind::AnonymousFlex => {
+                let mut parts = String::new();
+                for i in 0..20 {
+                    if i > 0 {
+                        parts.push_str("<!-- -->");
+                    }
+                    parts.push_str(&format!("item {i}"));
+                }
+                format!(
+                    "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
+                     {parts}</div>"
+                )
+            }
+        };
+        format!(
+            "<!doctype html><html><head><style>body{{margin:0}}</style></head>\
+             <body>{body}</body></html>"
+        )
+    }
+
+    fn first_text_node(doc: &Document, root: NodeId) -> Option<NodeId> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if doc
+                .links(node)
+                .is_some_and(|links| links.kind == NodeKind::Text)
+            {
+                return Some(node);
+            }
+            for child in doc.children(node).into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    struct Case {
+        kind: CaseKind,
+        doc: Document,
+        text: TextContext,
+        engine: LayoutEngine,
+        container: NodeId,
+        item: NodeId,
+        text_node: NodeId,
+        original_text: String,
+        original_item_style: String,
+        original_container_style: String,
+    }
+
+    impl Case {
+        fn new(kind: CaseKind) -> Self {
+            let html = case_html(kind);
+            let (doc, text, engine) = incremental_layout(&html);
+            let container = by_id(&doc, "container");
+            let item = if kind == CaseKind::AnonymousFlex {
+                let children = doc.children(container);
+                children
+                    .into_iter()
+                    .filter(|node| {
+                        doc.links(*node)
+                            .is_some_and(|links| links.kind == NodeKind::Text)
+                    })
+                    .nth(5)
+                    .expect("fifth text item")
+            } else {
+                by_id(&doc, "i5")
+            };
+            let text_node = first_text_node(&doc, item).expect("text node");
+            let original_text = doc.text(text_node).expect("text").to_owned();
+            let original_item_style = doc.attr(item, &style_attr()).unwrap_or("").to_owned();
+            let original_container_style =
+                doc.attr(container, &style_attr()).unwrap_or("").to_owned();
+            Self {
+                kind,
+                doc,
+                text,
+                engine,
+                container,
+                item,
+                text_node,
+                original_text,
+                original_item_style,
+                original_container_style,
+            }
+        }
+
+        fn set_text(&mut self, value: &str) {
+            assert!(self.doc.set_text(self.text_node, value));
+            self.relayout();
+        }
+
+        fn set_item_font(&mut self) {
+            if self.kind == CaseKind::AnonymousFlex {
+                let style = format!("{};font-size:30px", self.original_container_style);
+                assert!(self.doc.set_attr(
+                    self.container,
+                    style_attr(),
+                    NamespaceId::None,
+                    None,
+                    &style
+                ));
+            } else {
+                let style = if self.original_item_style.is_empty() {
+                    "font-size:30px".to_owned()
+                } else {
+                    format!("{};font-size:30px", self.original_item_style)
+                };
+                assert!(self.doc.set_attr(
+                    self.item,
+                    style_attr(),
+                    NamespaceId::None,
+                    None,
+                    &style
+                ));
+            }
+            self.relayout();
+        }
+
+        fn remove_item_font(&mut self) {
+            if self.kind == CaseKind::AnonymousFlex {
+                assert!(self.doc.set_attr(
+                    self.container,
+                    style_attr(),
+                    NamespaceId::None,
+                    None,
+                    &self.original_container_style
+                ));
+            } else if self.original_item_style.is_empty() {
+                assert!(self
+                    .doc
+                    .remove_attr(self.item, &style_attr(), NamespaceId::None));
+            } else {
+                assert!(self.doc.set_attr(
+                    self.item,
+                    style_attr(),
+                    NamespaceId::None,
+                    None,
+                    &self.original_item_style
+                ));
+            }
+            self.relayout();
+        }
+
+        fn set_container_width(&mut self, width: f32) {
+            let style = self
+                .original_container_style
+                .replace("width:400px", &format!("width:{width}px"));
+            assert!(self.doc.set_attr(
+                self.container,
+                style_attr(),
+                NamespaceId::None,
+                None,
+                &style
+            ));
+            self.relayout();
+        }
+
+        fn restore_container_width(&mut self) {
+            assert!(self.doc.set_attr(
+                self.container,
+                style_attr(),
+                NamespaceId::None,
+                None,
+                &self.original_container_style
+            ));
+            self.relayout();
+        }
+
+        fn relayout(&mut self) {
+            self.doc.resolve_styles();
+            let _ = self
+                .engine
+                .layout_document_incremental(&mut self.doc, &mut self.text);
+        }
+
+        fn assert_matches_fresh(&self, step: &str) {
+            let html_node = self
+                .doc
+                .query_selector(self.doc.root(), "html")
+                .expect("selector")
+                .expect("html");
+            let html = format!("<!doctype html>{}", self.doc.outer_html(html_node));
+            let mut fresh_doc = Document::from_html(&html);
+            fresh_doc.resolve_styles();
+            let mut fresh = LayoutEngine::new();
+            let _ = fresh.layout_document(&fresh_doc, &mut TextContext::new());
+            let nodes = self
+                .doc
+                .query_selector_all(self.doc.root(), "*")
+                .expect("selector");
+            let fresh_nodes = fresh_doc
+                .query_selector_all(fresh_doc.root(), "*")
+                .expect("selector");
+            assert_eq!(
+                nodes.len(),
+                fresh_nodes.len(),
+                "{:?} {step}: element count",
+                self.kind
+            );
+            for (node, fresh_node) in nodes.iter().zip(&fresh_nodes) {
+                let incremental = self.engine.bounding_client_rect(*node);
+                let expected = fresh.bounding_client_rect(*fresh_node);
+                assert_eq!(
+                    incremental, expected,
+                    "{:?} {step}: node {node:?}",
+                    self.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restyling_one_item_measures_only_that_item() {
+        for style in [
+            "display:grid;grid-template-columns:repeat(4,1fr)",
+            "display:flex;flex-wrap:wrap",
+            "display:flex;flex-direction:column",
+        ] {
+            let mut items = String::new();
+            for i in 0..60 {
+                items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+            }
+            let html = format!(
+                "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
+                 <div id='container' style='{style};width:400px'>{items}</div></body></html>"
+            );
+            let (mut doc, mut text, mut engine) = incremental_layout(&html);
+            let first = engine.cache.measures.misses;
+            assert!(first >= 60, "{style}: first pass misses {first}");
+            let item = by_id(&doc, "i30");
+            assert!(doc.set_attr(item, style_attr(), NamespaceId::None, None, "color:red"));
+            doc.resolve_styles();
+            engine.cache.measures.misses = 0;
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            let misses = engine.cache.measures.misses;
+            assert!(misses <= 12, "{style}: restyle misses {misses}");
+            assert!(doc.set_attr(
+                item,
+                style_attr(),
+                NamespaceId::None,
+                None,
+                "color:red;font-size:30px"
+            ));
+            doc.resolve_styles();
+            engine.cache.measures.misses = 0;
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            let misses = engine.cache.measures.misses;
+            assert!(misses <= 12, "{style}: layout restyle misses {misses}");
+        }
+    }
+
+    #[test]
+    fn incremental_matches_full_after_mutations() {
+        for kind in CASES {
+            let mut case = Case::new(kind);
+            case.assert_matches_fresh("initial");
+            let original = case.original_text.clone();
+            case.set_text("a considerably longer item label");
+            case.assert_matches_fresh("longer text");
+            case.set_text(&original);
+            case.assert_matches_fresh("text restored");
+            case.set_item_font();
+            case.assert_matches_fresh("font size");
+            case.remove_item_font();
+            case.assert_matches_fresh("font removed");
+            case.set_container_width(300.0);
+            case.assert_matches_fresh("width 300");
+            case.restore_container_width();
+            case.assert_matches_fresh("width restored");
+            case.set_container_width(300.0);
+            case.assert_matches_fresh("width 300 again");
+            case.set_text("changed again");
+            case.assert_matches_fresh("text changed at width 300");
+            case.restore_container_width();
+            case.assert_matches_fresh("width restored again");
+        }
+    }
+
+    #[test]
+    fn measurements_do_not_pile_up() {
+        let mut items = String::new();
+        for i in 0..60 {
+            items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
+        }
+        let html = format!(
+            "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
+             <div id='container' style='display:grid;grid-template-columns:repeat(4,1fr);\
+             width:400px'>{items}</div></body></html>"
+        );
+        let (mut doc, mut text, mut engine) = incremental_layout(&html);
+        let container = by_id(&doc, "container");
+        let entries = |engine: &LayoutEngine| {
+            engine.cache.measures.intrinsic.len() + engine.cache.measures.probed.len()
+        };
+        let first = entries(&engine);
+        let limit = first * 4 + 1024;
+        for pass in 0..200 {
+            let width = 100.0 + pass as f32;
+            let style = format!("display:grid;grid-template-columns:repeat(4,1fr);width:{width}px");
+            assert!(doc.set_attr(container, style_attr(), NamespaceId::None, None, &style));
+            doc.resolve_styles();
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            let total = entries(&engine);
+            assert!(total < limit, "pass {pass}: entries {total} >= {limit}");
+        }
+    }
+}

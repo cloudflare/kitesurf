@@ -286,6 +286,7 @@ impl LayoutEngine {
         let mut exclusions = ExclusionSpace::new();
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
+        self.cache.measures.begin_pass(&self.boxes, doc);
         let (root_frag, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
@@ -2155,7 +2156,7 @@ mod tests {
         markup5ever::LocalName::from("style")
     }
 
-    fn incremental_layout(html: &str) -> (Document, TextContext, LayoutEngine) {
+    pub(crate) fn incremental_layout(html: &str) -> (Document, TextContext, LayoutEngine) {
         let mut doc = Document::from_html(html);
         doc.resolve_styles();
         let mut text = TextContext::new();

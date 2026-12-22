@@ -5,6 +5,7 @@
 //! Trial layouts: measure a box, then discard its fragments.
 
 use super::LayoutCtx;
+use crate::box_tree::StyleId;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::geometry::{PhysicalSize, WritingMode};
 use crate::{BoxId, FragmentId};
@@ -51,12 +52,20 @@ impl Probed {
 
 impl LayoutCtx<'_> {
     /// Lay out `id` in its own formatting context and keep only the measurements.
-    /// The cache lasts for the pass: a container probes its child and then lays it out, so
-    /// without it the cost doubles at every nesting level.
+    /// A container probes its child and then lays it out, so a repeated probe of the same
+    /// key would double the cost at every nesting level.
     pub(crate) fn probe(&mut self, id: BoxId, space: &ConstraintSpace) -> Probed {
-        let key = (id, space.layout_cache_hash());
-        if let Some(probed) = self.probes.get(&key) {
-            return *probed;
+        let style_id = self
+            .boxes
+            .get(id)
+            .map_or(StyleId::default(), |b| b.style_id);
+        let hash = self.cache_hash(id, style_id, space);
+        if let Some(probed) = self.cache.measures.get_probed(id, hash) {
+            return probed;
+        }
+        #[cfg(test)]
+        {
+            self.cache.measures.misses += 1;
         }
         let mark = self.fragments.mark();
         let oof_mark = self.oof_candidates.len();
@@ -67,7 +76,7 @@ impl LayoutCtx<'_> {
         self.fragments.rollback(mark);
         self.oof_candidates.truncate(oof_mark);
         self.suppress_cache = prev_suppress;
-        self.probes.insert(key, probed);
+        self.cache.measures.insert_probed(id, hash, probed);
         probed
     }
 

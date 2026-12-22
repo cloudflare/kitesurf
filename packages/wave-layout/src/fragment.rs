@@ -12,6 +12,7 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::fc::measure_cache::MeasureCache;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
@@ -1966,6 +1967,7 @@ pub struct LayoutCache {
     rare_free: Vec<u32>,
     index: FxHashMap<(BoxId, u64), u32>,
     by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
+    pub(crate) measures: MeasureCache,
 }
 impl LayoutCache {
     pub fn new() -> Self {
@@ -2023,6 +2025,7 @@ impl LayoutCache {
         }
     }
     pub fn invalidate_box(&mut self, box_id: BoxId) {
+        self.measures.invalidate(box_id);
         let Some(hashes) = self.by_box.remove(&box_id) else {
             return;
         };
