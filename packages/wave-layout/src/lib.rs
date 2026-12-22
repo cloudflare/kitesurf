@@ -251,7 +251,11 @@ impl LayoutEngine {
                 self.cache.clear();
             }
         } else if reuse_allowed {
-            sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
+            // The old layouts of a restyled box name a style whose slot can go to another one, and
+            // piling up they would make the cache evict boxes that did not change.
+            for id in sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts)) {
+                self.cache.invalidate_box(id);
+            }
         }
         if self.boxes.uses_anchors() {
             reuse_allowed = false;

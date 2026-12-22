@@ -15,6 +15,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType};
 use crate::BoxId;
+use style_table::StyleTable;
+
+mod style_table;
 
 /// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -280,11 +283,8 @@ impl BoxNode {
 #[derive(Debug, Default)]
 pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
-    styles: Vec<BoxStyle>,
-    style_hashes: Vec<u64>,
-    style_hash_index: FxHashMap<u64, StyleId>,
+    styles: StyleTable,
     computed_style_ids: FxHashMap<usize, StyleId>,
-    inline_text_styles: FxHashMap<StyleId, StyleId>,
     meta_table: Vec<BoxMetadata>,
     synthetic_texts: Vec<String>,
     text_slices: Vec<TextSlice>,
@@ -311,11 +311,8 @@ impl BoxTree {
     /// Reset all boxes, styles, and side tables.
     pub fn clear(&mut self) {
         self.boxes.clear();
-        self.styles.clear();
-        self.style_hashes.clear();
-        self.style_hash_index.clear();
+        self.styles = StyleTable::default();
         self.computed_style_ids.clear();
-        self.inline_text_styles.clear();
         self.meta_table.clear();
         self.synthetic_texts.clear();
         self.text_slices.clear();
@@ -344,19 +341,21 @@ impl BoxTree {
     /// Drop raw-pointer cached style ids before re-extracting dirty styles.
     #[inline]
     pub fn clear_computed_style_cache(&mut self) {
-        self.computed_style_ids.clear();
+        // Not `clear`, which keeps the capacity of the first build: every later restyle would
+        // then sweep a map as large as the page instead of the styles it touched.
+        self.computed_style_ids = FxHashMap::default();
     }
 
     /// Look up a cached inline text override for `base`.
     #[inline]
     pub fn inline_text_style(&self, base: StyleId) -> Option<StyleId> {
-        self.inline_text_styles.get(&base).copied()
+        self.styles.inline_text(base)
     }
 
     /// Cache the inline text override style for `base`.
     #[inline]
     pub fn cache_inline_text_style(&mut self, base: StyleId, inline: StyleId) {
-        self.inline_text_styles.insert(base, inline);
+        self.styles.set_inline_text(base, inline);
     }
 
     /// Append a [`BoxStyle`] to the style table and return its [`StyleId`].
@@ -369,57 +368,78 @@ impl BoxTree {
     /// Append a [`BoxStyle`] with a precomputed layout hash.
     #[inline]
     pub fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
-        let id = StyleId(u32::try_from(self.styles.len()).expect("style table exceeded u32"));
-        self.styles.push(style);
-        self.style_hashes.push(hash);
-        self.style_hash_index.entry(hash).or_insert(id);
-        id
+        self.styles.push(style, hash)
     }
 
-    /// Find the first style with this hash and value. The index holds the first style of every
-    /// hash, so a new hash costs no search and only a collision looks at the styles after it.
+    /// Find a style with this hash and value. A new hash costs no search, and an old one looks at
+    /// a single style unless hashes collide.
     pub fn find_style_with_hash(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
-        let first = self.style_hash_index.get(&hash)?.0 as usize;
-        (first..self.styles.len())
-            .find(|&index| {
-                #[cfg(test)]
-                crate::lookup_steps::record();
-                self.style_hashes[index] == hash && self.styles[index] == *style
-            })
-            .map(|index| StyleId(index as u32))
+        self.styles.find(style, hash)
+    }
+
+    /// Give boxes their new styles, free the styles that nothing uses any more, and return the
+    /// boxes that changed. A style set in another way after the build is not counted as used.
+    pub(crate) fn restyle_boxes(&mut self, restyled: Vec<(BoxId, StyleId)>) -> Vec<BoxId> {
+        if restyled.is_empty() {
+            return Vec::new();
+        }
+        let boxes = &self.boxes;
+        let nodes = (0..boxes.len() as u32).filter_map(|index| boxes.get(index));
+        self.styles.count_boxes(nodes.map(|node| node.style_id));
+        let mut changed = Vec::new();
+        for (id, style) in restyled {
+            let Some(node) = self.boxes.get_mut(id.index()) else {
+                continue;
+            };
+            let old = std::mem::replace(&mut node.style_id, style);
+            if old != style {
+                self.styles.hold(style);
+                self.styles.release(old);
+                changed.push(id);
+            }
+        }
+        self.styles.free_unheld();
+        let styles = &self.styles;
+        self.computed_style_ids
+            .retain(|_, id| styles.get(*id).is_some());
+        changed
     }
 
     /// Borrow a [`BoxStyle`] by its [`StyleId`].
     #[inline]
     pub fn style_by_id(&self, id: StyleId) -> &BoxStyle {
-        &self.styles[id.0 as usize]
+        self.styles.get(id).expect("a style in use has a slot")
     }
 
     /// Return the cached 64-bit layout hash of style `id`.
     #[inline]
     pub fn style_hash(&self, id: StyleId) -> u64 {
-        self.style_hashes.get(id.0 as usize).copied().unwrap_or(0)
+        self.styles.hash(id).unwrap_or(0)
     }
 
     /// Borrow the [`BoxStyle`] of box `id`.
     #[inline]
     pub fn style(&self, id: BoxId) -> Option<&BoxStyle> {
         let node = self.get(id)?;
-        self.styles.get(node.style_id.0 as usize)
+        self.styles.get(node.style_id)
     }
 
-    /// Number of deduplicated styles stored in this tree.
+    /// Number of style slots, with the vacant ones: inline layout numbers the styles it derives
+    /// for one pass from here on, so no slot may have an id this high.
     #[inline]
     pub fn style_count(&self) -> usize {
-        self.styles.len()
+        self.styles.slot_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_style_count(&self) -> usize {
+        self.styles.live_count()
     }
 
     /// Whether any box in the tree uses or names an anchor.
     #[inline]
     pub fn uses_anchors(&self) -> bool {
-        self.styles
-            .iter()
-            .any(|style| style.anchor_rare().is_some())
+        self.styles.has_anchors()
     }
 
     /// Store non-default metadata and return its side-table index.

@@ -2584,14 +2584,20 @@ fn is_anonymous_table_box(kind: BoxKind) -> bool {
     )
 }
 
-pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document, fonts: Option<&FontRegistry>) {
+/// Give layout-dirty boxes their new styles and return the boxes whose style changed. A change
+/// that needs other boxes builds the tree again instead, and then no box is returned.
+pub fn sync_dirty_styles(
+    tree: &mut BoxTree,
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+) -> Vec<BoxId> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
         *tree = build_box_tree_with_fonts(doc, fonts);
-        return;
+        return Vec::new();
     }
     let Some(root) = tree.root() else {
-        return;
+        return Vec::new();
     };
     let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
     let mut stack = vec![(root, false, false)];
@@ -2653,13 +2659,9 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document, fonts: Option<&Font
     }
     if rebuild {
         *tree = build_box_tree_with_fonts(doc, fonts);
-        return;
+        return Vec::new();
     }
-    for (id, sid) in updates {
-        if let Some(node) = tree.get_mut(id) {
-            node.style_id = sid;
-        }
-    }
+    tree.restyle_boxes(updates)
 }
 
 fn parse_table_span(doc: &Document, node: NodeId, name: &str) -> u16 {

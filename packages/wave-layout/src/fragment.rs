@@ -1959,6 +1959,9 @@ pub struct CachedRare {
 #[derive(Debug, Default)]
 pub struct LayoutCache {
     entries: ChunkedArena<LayoutCacheEntry>,
+    /// Slots without an entry. The arena's own free list gives up on a slot after 255 uses, which
+    /// a box restyled on every frame would turn into steady growth.
+    entry_free: Vec<u32>,
     rare: Vec<CachedRare>,
     rare_free: Vec<u32>,
     index: FxHashMap<(BoxId, u64), u32>,
@@ -2000,7 +2003,7 @@ impl LayoutCache {
             }
         }
         entry.rare_idx = rare.and_then(|value| self.alloc_rare(value));
-        let entry_index = self.entries.alloc(entry);
+        let entry_index = self.alloc_entry(entry);
         self.index.insert(key, entry_index);
         self.by_box.entry(box_id).or_default().push(hash);
     }
@@ -2078,11 +2081,20 @@ impl LayoutCache {
         let Some(entry_index) = self.index.remove(&(box_id, hash)) else {
             return;
         };
-        if let Some(entry) = self.entries.free(entry_index) {
-            if let Some(slot) = entry.rare_idx {
-                self.release_rare(slot);
-            }
+        let entry = self.entries.get_mut(entry_index);
+        if let Some(slot) = entry.and_then(|entry| entry.rare_idx.take()) {
+            self.release_rare(slot);
         }
+        self.entry_free.push(entry_index);
+    }
+    fn alloc_entry(&mut self, entry: LayoutCacheEntry) -> u32 {
+        let Some(index) = self.entry_free.pop() else {
+            return self.entries.alloc(entry);
+        };
+        if let Some(slot) = self.entries.get_mut(index) {
+            *slot = entry;
+        }
+        index
     }
     fn remove_key(&mut self, key: (BoxId, u64)) {
         let (box_id, hash) = key;
@@ -2278,6 +2290,17 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert!(cache.lookup(box_b, 7).is_none());
+    }
+    #[test]
+    fn layout_cache_reuses_the_slot_of_a_forgotten_layout_every_time() {
+        let mut cache = LayoutCache::new();
+        for hash in 0..1000 {
+            cache.insert(box_id(1), entry(hash, 0.0), Some(rare(90.0)));
+            assert!(cache.lookup(box_id(1), hash).is_some());
+            cache.invalidate_box(box_id(1));
+            assert!(cache.lookup(box_id(1), hash).is_none());
+        }
+        assert_eq!((cache.entries.len(), cache.rare.len()), (1, 1));
     }
     #[test]
     fn layout_cache_capacity_stays_bounded() {

@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::during;
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::fragment::FragmentTree;
 use crate::style_extract::{BoxStyle, LengthPctAuto};
 use crate::{FragmentId, LayoutEngine};
@@ -49,9 +49,13 @@ impl Page {
     }
 
     fn move_boxes(&mut self, boxes: &[NodeId], offset: usize) -> usize {
+        self.place_boxes(boxes, |index| index + offset)
+    }
+
+    fn place_boxes(&mut self, boxes: &[NodeId], left: impl Fn(usize) -> usize) -> usize {
         let doc = &mut self.doc;
         for (index, &node) in boxes.iter().enumerate() {
-            let style = format!("left:{}px", index + offset);
+            let style = format!("left:{}px", left(index));
             let name = LocalName::from("style");
             assert!(doc.set_attr(node, name, NamespaceId::None, None, &style));
         }
@@ -71,6 +75,12 @@ impl Page {
     }
 }
 
+fn absolute_boxes(count: usize, content: &str) -> String {
+    (0..count)
+        .map(|index| format!("<i style='left:{index}px'>{content}</i>"))
+        .collect()
+}
+
 fn is_attached(tree: &FragmentTree, id: FragmentId) -> bool {
     let mut current = id;
     while let Some(parent) = tree.get(current).and_then(|fragment| fragment.parent) {
@@ -85,19 +95,120 @@ fn is_attached(tree: &FragmentTree, id: FragmentId) -> bool {
 #[test]
 fn moving_every_absolute_box_looks_at_one_style_for_each() {
     let count = 200;
-    let body: String = (0..count)
-        .map(|index| format!("<i style='left:{index}px'></i>"))
-        .collect();
-    let mut page = Page::new(&body);
+    let mut page = Page::new(&absolute_boxes(count, ""));
     let boxes = page.select("i");
     let built = page.engine.boxes().style_count();
-    for (offset, label) in [(1000, "new styles"), (0, "built"), (1000, "seen before")] {
+    let all = page.engine.boxes().len();
+    for (offset, limit, label) in [
+        (1000, all, "the first restyle counts the boxes"),
+        (0, count, "built"),
+        (1000, count, "seen before"),
+    ] {
         let steps = page.move_boxes(&boxes, offset);
-        assert!(steps <= count, "{label}: {steps} steps");
+        assert!(steps <= limit, "{label}: {steps} steps");
         let styles = page.engine.boxes().style_count();
-        assert_eq!(styles, built + count, "{label}: one style per position");
+        assert!(styles <= built + count, "{label}: {styles} styles");
         page.assert_matches_fresh_layout(&boxes);
     }
+    let steps = page.place_boxes(&boxes, |_| 7);
+    assert!(steps <= count, "one shared style: {steps} steps");
+}
+
+#[test]
+fn moving_boxes_on_every_frame_keeps_only_the_styles_in_use() {
+    for (count, content, frames) in [(200, "", 300), (20, "x", 100)] {
+        let mut page = Page::new(&absolute_boxes(count, content));
+        let boxes = page.select("i");
+        let all = page.engine.boxes().len();
+        for frame in 1..=frames {
+            page.move_boxes(&boxes, frame * count);
+            let tree = page.engine.boxes();
+            assert_eq!(tree.len(), all, "frame {frame}: the boxes stay");
+            let (live, slots) = (tree.live_style_count(), tree.style_count());
+            assert!(live <= all, "frame {frame}: {live} styles");
+            assert!(slots <= 3 * all, "frame {frame}: {slots} slots");
+            let layouts = page.engine.cache.len();
+            assert!(layouts <= 4 * all, "frame {frame}: {layouts} layouts");
+        }
+        page.assert_matches_fresh_layout(&boxes);
+    }
+}
+
+#[test]
+fn styles_are_freed_when_their_boxes_share_one_again() {
+    let count = 200;
+    let mut page = Page::new(&absolute_boxes(count, ""));
+    let boxes = page.select("i");
+    page.move_boxes(&boxes, 1000);
+    page.place_boxes(&boxes, |_| 7);
+    let tree = page.engine.boxes();
+    let others = tree.len() - count;
+    let live = tree.live_style_count();
+    assert!(live <= others + 1, "{live} styles are left");
+    page.assert_matches_fresh_layout(&boxes);
+}
+
+#[test]
+fn boxes_beside_one_that_takes_freed_slots_are_reused() {
+    let count = 100;
+    let mut page = Page::new(&format!("{}<i></i>", "<p>x</p>".repeat(count)));
+    let moving = page.select("i");
+    let built = page.engine.boxes().style_count();
+    for frame in 1..=50 {
+        page.move_boxes(&moving, frame);
+        let hits = page.engine.last_cache_hits() as usize;
+        assert!(hits >= count, "frame {frame}: {hits} boxes are reused");
+    }
+    let slots = page.engine.boxes().style_count();
+    assert!(slots <= built + 1, "{built} -> {slots} slots");
+    page.assert_matches_fresh_layout(&page.select("p, i"));
+}
+
+#[test]
+fn a_restyle_costs_the_boxes_that_it_changes() {
+    let [small, large] = [64, 1024].map(|count| {
+        let mut page = Page::new(&absolute_boxes(count, ""));
+        let boxes = page.select("i");
+        let moving = &boxes[..8];
+        let first = page.move_boxes(moving, 5000);
+        assert!(first >= count, "the first restyle counts the boxes");
+        let mut steps = 0;
+        for frame in 0..20 {
+            let offset = if frame % 2 == 0 { 8 } else { 5000 };
+            steps += page.move_boxes(moving, offset);
+        }
+        steps
+    });
+    assert!(small > 0, "no lookup was counted");
+    assert_eq!(small, large, "16x the boxes must not add steps");
+}
+
+#[test]
+fn a_freed_style_is_forgotten_before_its_slot_is_reused() {
+    let style = |width| BoxStyle {
+        width: LengthPctAuto::Px(width),
+        ..BoxStyle::default()
+    };
+    let mut tree = BoxTree::new();
+    let old = tree.push_style(style(1.0));
+    let old_text = tree.push_style(style(2.0));
+    let block = tree.alloc_box(BoxNode::new(BoxKind::Block, None, old));
+    tree.cache_inline_text_style(old, old_text);
+    tree.cache_computed_style(8, old);
+    let new = tree.push_style(style(3.0));
+    tree.cache_computed_style(16, new);
+    assert_eq!(tree.restyle_boxes(vec![(block, new)]), [block]);
+    assert_eq!(tree.live_style_count(), 1);
+    assert_eq!(tree.style_id_for_computed(8), None);
+    assert_eq!(tree.style_id_for_computed(16), Some(new));
+    assert_eq!(tree.inline_text_style(old), None);
+    let hash = style(1.0).hash64();
+    assert_eq!(tree.find_style_with_hash(&style(1.0), hash), None);
+    let reused = [4.0, 5.0].map(|width| tree.push_style(style(width)));
+    assert!(reused.contains(&old) && reused.contains(&old_text));
+    assert_eq!(tree.style_count(), 3);
+    assert!(tree.restyle_boxes(vec![(block, new)]).is_empty());
+    assert_eq!(tree.live_style_count(), 1, "unused styles are freed too");
 }
 
 #[test]
