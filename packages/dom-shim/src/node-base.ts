@@ -48,7 +48,8 @@ import {
   cache,
   hasLiveWrapper,
   forgetNodeIds,
-  adoptedWrapperIds,
+  adoptedWrappers,
+  weakAdoptedWrappers,
   elemNs,
   noteWasmNameHoldsPrefix,
   xmlOwned,
@@ -67,8 +68,10 @@ import {
   nodeListGetters,
   parsedHandle,
   parsedHandleExactNames,
+  parsedNodeCache,
   registerParsedHandle,
   unregisterParsedHandle,
+  weakMapLookup,
   weakSetContains,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
@@ -457,17 +460,26 @@ export function adoptIntoDom(
   } catch {}
   registerParsedHandle(wrapper, destDom);
   if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
+  // The wrapper no longer stands for the source node. If the source kept it, the adopted tree could
+  // not be freed before the parsed document.
+  if (sourceDom === dom) {
+    adoptedWrappers.delete(sourceId);
+    weakAdoptedWrappers.delete(sourceId);
+  } else {
+    weakMapLookup(parsedNodeCache, sourceDom)?.delete(sourceId);
+  }
   wrapper._id = newId;
   nodeListCache.delete(wrapper);
   if (destDom === dom) {
     if (exactNames && !NodeBase.prototype.isPrototypeOf(wrapper)) {
       becomeLiveWrapper(wrapper, newId);
-      adoptedWrapperIds.add(newId);
       if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
       return;
     }
+    // SAFETY: only parser.ts registers handles, so this is a ParsedElement or a ParsedFragment, and
+    // readers of this map use only what the two share.
+    adoptedWrappers.set(newId, wrapper as ParsedElement);
     if (wrapper instanceof NodeBase) cache.set(newId, wrapper);
-    adoptedWrapperIds.add(newId);
   }
   if (destOwnerDoc !== undefined) {
     // Write through the adoptable shape: a live wrapper's `ownerDocument` is a getter, and the
@@ -589,10 +601,10 @@ function copyElemNsToClone(sourceId: number, cloneId: number): void {
 }
 
 function unwrappedSubtreeIds(nodeId: number): number[] | null {
-  if (hasLiveWrapper(nodeId) || adoptedWrapperIds.has(nodeId)) return null;
+  if (hasLiveWrapper(nodeId)) return null;
   try {
     const descendants = Array.from(dom.descendantsOf(nodeId));
-    if (descendants.some((id) => hasLiveWrapper(id) || adoptedWrapperIds.has(id))) return null;
+    if (descendants.some(hasLiveWrapper)) return null;
     descendants.push(nodeId);
     return descendants;
   } catch {
