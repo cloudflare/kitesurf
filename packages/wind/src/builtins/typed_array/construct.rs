@@ -98,14 +98,13 @@ fn make_typed_array_with(
                     return Err(te("iterator is not callable"));
                 }
                 let values = collect_iterable_values(vm, host, source, method)?;
+                // The getter of the prototype can run a collection.
+                for &value in &values {
+                    vm.root_temp(value);
+                }
                 let proto = proto_source.resolve(vm, host)?;
                 vm.root_temp(Value::from_object(proto));
-                let elems = with_roots(vm, |vm| {
-                    for &value in &values {
-                        vm.root_temp(value);
-                    }
-                    convert_values(vm, host, kind, &values)
-                })?;
+                let elems = convert_values(vm, host, kind, &values)?;
                 return alloc_ta_filled(vm, kind, Some(proto), &elems);
             }
             let len = source_length(vm, host, source)?;
@@ -187,5 +186,16 @@ mod tests {
         for (source, expected) in rows {
             assert_eq!(run(source), *expected, "{source}");
         }
+    }
+
+    // The gc_zeal build collects before every allocation, so it frees a value without a root.
+    #[test]
+    fn iterated_values_survive_a_collection_in_the_prototype_getter() {
+        let source = "var nt=(function(){}).bind(null); \
+            Object.defineProperty(nt,'prototype',{get(){ \
+                for(var i=0,x=[];i<50;i++)x.push({i}); return Float32Array.prototype;}}); \
+            var list=(function*(){for(let i=1;i<4;i++)yield {valueOf(){return i;}};})(); \
+            Reflect.construct(Float32Array,[list],nt).join()";
+        assert_eq!(run(source), "1,2,3");
     }
 }
