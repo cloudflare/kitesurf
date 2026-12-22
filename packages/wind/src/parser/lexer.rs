@@ -653,9 +653,7 @@ impl<'a> Lexer<'a> {
         };
         let pattern = &self.source[start + 1..pattern_end as usize];
         let units: Vec<u16> = pattern.encode_utf16().collect();
-        let mut cache = crate::builtins::regexp_cache::RegExpCache::new();
-        cache
-            .compile(&units, flags)
+        crate::builtins::regexp_cache::validate_regexp(&units, flags)
             .map_err(|error| JsError::new(error.kind, error.message).with_span(token.span))?;
         Ok(token)
     }

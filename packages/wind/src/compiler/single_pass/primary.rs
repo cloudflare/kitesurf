@@ -306,10 +306,11 @@ impl SinglePass<'_> {
                 let src = self.lex.src;
                 let pattern = &src[(tok.start + 1) as usize..pattern_end as usize];
                 let units: Vec<u16> = pattern.encode_utf16().collect();
-                let mut cache = crate::builtins::regexp_cache::RegExpCache::new();
-                if cache
-                    .compile(&units, crate::parser::ast::RegExpFlags(flags))
-                    .is_err()
+                if crate::builtins::regexp_cache::validate_regexp(
+                    &units,
+                    crate::parser::ast::RegExpFlags(flags),
+                )
+                .is_err()
                 {
                     return Err(());
                 }
