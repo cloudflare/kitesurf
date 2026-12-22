@@ -6,11 +6,13 @@
 
 use core::cmp::Ordering;
 
+pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
+
 use super::view::{
-    TAG_TA, alloc_buffer, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_is_immutable,
-    buffer_meta, buffer_mut, buffer_ref, convert_elems, ctor_id, ctor_proto, element_to_value,
-    from_end, from_start, norm_rel, re, read_values, resolve_ta, ta_checked, ta_checked_write,
-    ta_elems, ta_store, te, to_index, to_length, value_to_element,
+    TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_is_immutable, buffer_meta,
+    buffer_mut, buffer_ref, convert_elems, ctor_id, element_to_value, from_end, from_start,
+    norm_rel, re, read_values, resolve_ta, ta_checked, ta_checked_write, ta_elems, ta_store, te,
+    to_index, to_length, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -28,7 +30,7 @@ pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
     crate::builtins::proxy::is_callable_value(vm, value)
 }
 
-fn ta_from_buffer(
+pub(super) fn ta_from_buffer(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     buf: ObjectId,
@@ -91,7 +93,7 @@ fn ta_from_buffer(
     })
 }
 
-fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
+pub(super) fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
     let Some(id) = source.as_object() else {
         return Err(te("source is not an object"));
     };
@@ -104,7 +106,7 @@ fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<
     u32::try_from(length).map_err(|_| re("invalid typed array length"))
 }
 
-fn collect_source(
+pub(super) fn collect_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
@@ -129,7 +131,7 @@ fn close_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
     }
 }
 
-fn collect_iterable_values(
+pub(super) fn collect_iterable_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
@@ -186,85 +188,6 @@ fn collect_iterable_values(
                 Err(err)
             }
         }
-    })
-}
-
-fn collect_iterable(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    source: Value,
-    method: Value,
-    kind: Kind,
-) -> R<Vec<TypedElement>> {
-    let values = collect_iterable_values(vm, host, source, method)?;
-    with_roots(vm, |vm| {
-        for &value in &values {
-            vm.root_temp(value);
-        }
-        convert_values(vm, host, kind, &values)
-    })
-}
-
-fn make_typed_array(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    args: &[Value],
-    kind: Kind,
-    ctor: ObjectId,
-) -> R<Value> {
-    let proto = ctor_proto(vm, host, ctor)?;
-    make_typed_array_proto(vm, host, args, kind, proto)
-}
-
-fn make_typed_array_proto(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    args: &[Value],
-    kind: Kind,
-    proto: ObjectId,
-) -> R<Value> {
-    let source = arg(args, 0);
-    if let Some(id) = source.as_object() {
-        if vm.heap.kind_of(id) == ObjectKind::ArrayBuffer {
-            return ta_from_buffer(vm, host, id, args, kind, proto);
-        }
-        if let Ok(parts) = resolve_ta(vm, source) {
-            if buffer_ref(vm, parts.buf)?.detached || parts.oob {
-                return Err(te(DETACHED));
-            }
-            let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-            let elems = convert_elems(parts.kind, kind, elems)?;
-            return alloc_ta_filled(vm, kind, Some(proto), &elems);
-        }
-        let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-        let method = get_property(vm, host, source, iter_atom)?;
-        if !method.is_nullish() {
-            if !is_callable(vm, method) {
-                return Err(te("iterator is not callable"));
-            }
-            let elems = collect_iterable(vm, host, source, method, kind)?;
-            return alloc_ta_filled(vm, kind, Some(proto), &elems);
-        }
-        let len = source_length(vm, host, source)?;
-        len.checked_mul(kind.elem_size())
-            .ok_or_else(|| re("byte length is out of bounds"))?;
-        let elems = collect_source(vm, host, source, kind, len)?;
-        return alloc_ta_filled(vm, kind, Some(proto), &elems);
-    }
-    let len = if source.is_undefined() {
-        0
-    } else {
-        to_index(vm, host, source)?
-    };
-    let byte_len = len
-        .checked_mul(kind.elem_size())
-        .ok_or_else(|| re("byte length is out of bounds"))?;
-    with_roots(vm, |vm| {
-        let ab_proto = vm.intrinsics.array_buffer_proto;
-        let buf = alloc_buffer(vm, byte_len, byte_len, false, false, false, ab_proto)?;
-        vm.root_temp(Value::from_object(buf));
-        let view = alloc_view(vm, buf, 0, len, kind.code(), Some(proto));
-        Ok(Value::from_object(view))
     })
 }
 
@@ -761,7 +684,7 @@ fn sort_values(
     }
 }
 
-fn convert_values(
+pub(super) fn convert_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     kind: Kind,

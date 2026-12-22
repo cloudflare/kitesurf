@@ -636,10 +636,7 @@ fn construct_native(
             "native function is missing",
         ));
     };
-    // TypedArray constructors keep the old path until their argument-dependent
-    // prototype lookup order is fixed.
-    let needs_context =
-        new_target.to_bits() != callee.to_bits() && !matches!(header.payload, 0x100..=0x10B);
+    let needs_context = new_target.to_bits() != callee.to_bits();
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
             return Err(JsError::new(

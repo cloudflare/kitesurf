@@ -7,6 +7,7 @@
 pub mod view;
 
 mod buffer;
+mod construct;
 mod methods;
 use buffer::*;
 use methods::*;
