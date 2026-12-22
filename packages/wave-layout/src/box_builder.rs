@@ -11,7 +11,7 @@ use style::values::computed::{Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
-use wave_dom::element::{ElementData, FormControlState, ReplacedData};
+use wave_dom::element::{ElementData, FormControlState, NamespaceId, ReplacedData};
 use wave_dom::flat_tree::{flat_children, flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
@@ -214,8 +214,11 @@ impl Builder<'_> {
                 if state.is_list_item {
                     let step = list_item_step(&state.ops);
                     let fixed = list_item_fixed(self.doc, node, &state.ops);
-                    state.ordinal =
-                        Some(self.ordinals.next_item(flat_parent(self.doc, node), step, fixed));
+                    state.ordinal = Some(self.ordinals.next_item(
+                        flat_parent(self.doc, node),
+                        step,
+                        fixed,
+                    ));
                 }
                 let is_list = self.doc.element(node).is_some_and(ordinals::is_list)
                     && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
@@ -229,9 +232,9 @@ impl Builder<'_> {
                         .doc
                         .element(node)
                         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "li")
-                    && !state.ops.iter().any(|op| {
-                        matches!(op, CounterOp::Reset { name, .. } if name == "list-item")
-                    });
+                    && !state.ops.iter().any(
+                        |op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"),
+                    );
                 self.counters.enter_element(
                     node,
                     &state.ops,
@@ -1267,7 +1270,26 @@ impl Builder<'_> {
         Some(extract_box_style(style))
     }
 
+    /// A MathML element in its default display lays out only MathML children, so generated text
+    /// makes no box there. Token elements such as `<mtext>` hold text and keep theirs.
+    fn is_math_container(&self, node: NodeId) -> bool {
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        el.ns == NamespaceId::MathMl
+            && !matches!(&*el.local_name, "mi" | "mn" | "mo" | "ms" | "mtext")
+            && el
+                .stylo_data
+                .borrow()
+                .styles
+                .get_primary()
+                .is_some_and(|style| *style.get_box().get_display() == StyloDisplay::Inline)
+    }
+
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
+        if self.is_math_container(node) {
+            return;
+        }
         let Some(style) = self.pseudo_style(node, pseudo) else {
             return;
         };
