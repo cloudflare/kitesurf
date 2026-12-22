@@ -262,6 +262,9 @@ impl FreeScanner<'_> {
                     for &arg in arena.expr_items(*args) {
                         self.expr(arg);
                     }
+                    if matches!(arena.expr(*callee).kind, ExprKind::Super) {
+                        self.note(self.special.new_target);
+                    }
                     *callee
                 }
                 _ => break node,

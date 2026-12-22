@@ -546,6 +546,55 @@ mod tests {
     }
 
     #[test]
+    fn with_declarations_resolve_their_name_before_the_value() {
+        for (source, expected) in [
+            (
+                "var o = { x: 1 }; with (o) { var x = delete o.x } [o.x, x].join()",
+                "true,",
+            ),
+            (
+                "var o = {}; with (o) { var x = (o.x = 1, 2) } [o.x, x].join()",
+                "1,2",
+            ),
+            (
+                "function f() { var o = { x: 1 }; with (o) { var x = delete o.x } return [o.x, x] } \
+                 f().join()",
+                "true,",
+            ),
+            (
+                "var o = { a: 1, b: 2, c: 3 }; with (o) { \
+                    var { a = (delete o.a, 4), k: b = (delete o.b, 5) } = {}, \
+                        [c = (delete o.c, 6)] = [] } \
+                 [o.a, o.b, o.c, a, b, c].join()",
+                "4,5,6,,,",
+            ),
+            (
+                "var o = { r: 0 }; with (o) { \
+                    var [...r] = { *[Symbol.iterator]() { delete o.r; yield 7 } } } \
+                 [o.r, r].join()",
+                "7,",
+            ),
+        ] {
+            assert_eq!(eval_fresh(source).expect(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn with_patterns_ask_for_each_name_before_its_property() {
+        let source = "var log = []; \
+            var key = { toString() { log.push('key'); return 'p' } }; \
+            var source = { get p() { log.push('get') } }; \
+            var env = new Proxy({}, { has(t, k) { log.push(k); return false } }); \
+            var fallback = 0, target; \
+            with (env) { var { [key]: target = fallback } = source } \
+            log.join() + '=' + target";
+        assert_eq!(
+            eval_fresh(source).expect("order"),
+            "source,key,key,target,get,fallback=0"
+        );
+    }
+
+    #[test]
     fn with_nested_lexical_fallbacks_resolve_params_and_locals() {
         assert_eq!(
             eval_fresh("function f(x){ with({}){ with({}){ return x } } } f(7)").expect("2 deep"),

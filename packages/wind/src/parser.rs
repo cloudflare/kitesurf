@@ -156,6 +156,7 @@ pub(crate) struct FuncContext {
     pub(crate) yield_reserved: bool,
     pub(crate) allow_super: bool,
     pub(crate) allow_super_call: bool,
+    pub(crate) in_arrow: bool,
     pub(crate) in_loop: u16,
     pub(crate) in_switch: u16,
     pub(crate) allow_return: bool,
@@ -407,6 +408,7 @@ impl<'a> Parser<'a> {
             yield_reserved: strict || is_module,
             allow_super: false,
             allow_super_call: false,
+            in_arrow: false,
             in_loop: 0,
             in_switch: 0,
             allow_return: false,
@@ -537,6 +539,7 @@ impl<'a> Parser<'a> {
             } else {
                 enter.allow_super_call
             },
+            in_arrow: enter.is_arrow,
             in_loop: 0,
             in_switch: 0,
             allow_return: enter.allow_return,
