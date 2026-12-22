@@ -127,7 +127,7 @@ pub(super) fn has_at(
             return proxy::proxy_has(vm, host, id, atom);
         }
         if header.kind == ObjectKind::TypedArray {
-            let length_atom = vm.atoms.intern("length");
+            let length_atom = crate::atom::Atom::LENGTH;
             let value = get_property(vm, host, Value::from_object(id), length_atom)?;
             if let Some(length) = value.as_f64()
                 && (index as f64) < length
@@ -265,7 +265,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DICT {
         return;
     }
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
@@ -642,7 +642,7 @@ pub(super) fn species_info(
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
         return Ok(Species::Array);
     }
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if crate::builtins::object::get_global(vm, "Array")
         .is_some_and(|array| array.to_bits() == ctor.to_bits())

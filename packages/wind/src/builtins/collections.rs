@@ -743,7 +743,7 @@ fn install_proto(
         crate::shape::PropertyFlags::NONE,
         Value::from_object(hidden_proto),
     );
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     set_dict_entry(vm, proto, ctor_atom, METHOD_FLAGS, ctor_value);
 }
 
@@ -768,12 +768,12 @@ fn install_species(vm: &mut Vm, host: Host<'_>, ctor: Value, proto: ObjectId) {
             let _ = vm.call_value(dp, obj, &[ctor, Value::from_symbol(SYMBOL_SPECIES), Value::from_object(desc_id)], host);
         }
     }
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let _ = crate::builtins::object::define_data(vm, id, proto_atom, Value::from_object(proto), PropertyFlags::NONE);
 }
 
 fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str) {
-    let next_atom = vm.atoms.intern("next");
+    let next_atom = crate::atom::Atom::NEXT;
     define_method(vm, proto, next_atom, next);
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag_value = crate::builtins::sval(vm, tag);
@@ -807,7 +807,7 @@ fn install_all(vm: &mut Vm) {
     root(vm, map_proto);
     let set_proto = create_dict_proto(vm, object_proto);
     root(vm, set_proto);
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
         .and_then(|value| get_property(vm, &mut host, value, prototype_atom).ok())
         .and_then(Value::as_object);
@@ -982,7 +982,7 @@ mod tests {
         let mut host = crate::DefaultHost;
         let map_atom = vm.atoms.intern("Map");
         let map_ctor = vm.global_binding(map_atom).expect("Map binding").value;
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let proto = get_property(&mut vm, &mut host, map_ctor, proto_atom).expect("Map.prototype");
         let symbol_iter = get_property(&mut vm, &mut host, proto, Atom::from_symbol(weak::SYMBOL_ITERATOR)).expect("symbol iterator");
         assert!(is_callable_value(&vm, symbol_iter));

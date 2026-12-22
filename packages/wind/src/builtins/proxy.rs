@@ -299,7 +299,7 @@ pub(crate) fn create_list_from_array_like(
         return Ok(list);
     }
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let length_atom = vm.atoms.intern("length");
+    let length_atom = crate::atom::Atom::LENGTH;
     let length_value = object_get(vm, host, value, length_atom, value)?;
     let number = to_num(vm, host, length_value)?;
     let length = if number.is_nan() {
@@ -417,9 +417,9 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
         return Ok(());
     };
     let raw = ensure_dict(vm, id)?;
-    let name_atom = vm.atoms.intern("name");
-    let length_atom = vm.atoms.intern("length");
-    let proto_atom = vm.atoms.intern("prototype");
+    let name_atom = crate::atom::Atom::NAME;
+    let length_atom = crate::atom::Atom::LENGTH;
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let name_value = sval(vm, name);
     {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {

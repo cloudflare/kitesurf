@@ -182,7 +182,7 @@ fn native_mark_non_constructible(
         header.flags =
             (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
         vm.heap.set_header(id, &header);
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         if crate::builtins::object::own_entry(vm, id, prototype_atom).is_some() {
             crate::vm::property_cold::forget_own_property(vm, id, prototype_atom);
         }
@@ -234,7 +234,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
     let generator_proto = prelude_entry(vm, &mut host, result, 2, "generator proto");
     let async_gen_proto = prelude_entry(vm, &mut host, result, 3, "async generator proto");
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
     let generator_func_proto =
         crate::vm::get_property(vm, &mut host, generator_proto, constructor_atom)
             .expect("generator function prototype");

@@ -529,7 +529,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         method(vm, host, proto, name, func);
     }
     sym_method(vm, proto, SYMBOL_ITERATOR, "[Symbol.iterator]", s_iter, 0);
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
         .and_then(|value| crate::vm::get_property(vm, host, value, prototype_atom).ok())
         .and_then(Value::as_object);
@@ -553,7 +553,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         PropertyFlags::CONFIGURABLE,
     );
     if let Some(proto_id) = proto.as_object() {
-        let next_atom = vm.atoms.intern("next");
+        let next_atom = crate::atom::Atom::NEXT;
         let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
         let orig_fn =
             crate::builtins::object::own_entry(vm, proto_id, iter_atom).map(|entry| entry.value);

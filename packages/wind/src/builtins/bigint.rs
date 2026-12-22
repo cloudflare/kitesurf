@@ -247,7 +247,7 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let constructor = super::ctor(vm, &mut host, "BigInt", bigint_ctor, Some(proto));
         let proto_value = Value::from_object(proto);
         if let Some(id) = constructor.as_object() {
-            let prototype_atom = vm.atoms.intern("prototype");
+            let prototype_atom = crate::atom::Atom::PROTOTYPE;
             let _ = super::object::define_data(
                 vm,
                 id,
@@ -266,7 +266,7 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 vm.native_objects.swap_remove(pos);
             }
         }
-        let ctor_atom = vm.atoms.intern("constructor");
+        let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = super::object::define_data(vm, proto, ctor_atom, constructor, METHOD_FLAGS);
         super::method(vm, &mut host, constructor, "asIntN", bigint_as_int_n);
         super::method(vm, &mut host, constructor, "asUintN", bigint_as_uint_n);
