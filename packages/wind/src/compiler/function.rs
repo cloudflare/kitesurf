@@ -708,8 +708,9 @@ impl<'a> Compiler<'a> {
             SmallVec::new()
         };
         // Extra arguments and old temporaries may still sit in the registers of these variables.
-        let mut undefined_vars: SmallVec<[(Atom, u8, Option<u16>); 8]> = SmallVec::new();
-        let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
+        // Not a SmallVec: nested functions recurse here, so inline space lowers the nesting limit.
+        let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();
+        let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
         let eval_atom = self.atom_eval;
         analyze_lexicals(arena, body_stmts, &mut lexicals, eval_atom);
@@ -836,7 +837,7 @@ impl<'a> Compiler<'a> {
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
             if arguments_reg.is_some() {
-                undefined_vars.retain(|&mut (atom, ..)| atom != self.atom_arguments);
+                undefined_vars.retain(|&(atom, ..)| atom != self.atom_arguments);
             }
         }
         for &(_, reg, wide) in &undefined_vars {
