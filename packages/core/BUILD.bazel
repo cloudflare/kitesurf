@@ -13,6 +13,15 @@ exports_files(
 )
 exports_files([".cargo/config.toml"])
 
+# Benchmarks of Wind alone use the allocator of the shipped core.
+exports_files(
+    [
+        "src/small_alloc.rs",
+        "src/swap_alloc.rs",
+    ],
+    visibility = ["//packages/stored-bench:__pkg__"],
+)
+
 cargo_toml_env_vars(
     name = "cargo_env",
     src = "Cargo.toml",
