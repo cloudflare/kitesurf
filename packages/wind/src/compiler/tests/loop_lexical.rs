@@ -122,6 +122,7 @@ fn uncaptured_loop_heads_emit_no_extra_instructions() {
     let cases = [
         "function f(o,n){ var s=0; for (let k in o) s+=n; return s; } f({a:1},2);",
         "function f(n){ var s=0; for (let i=0;i<3;i++) s+=i; return s; } f(3);",
+        "function f(n){ var s=0; for (let i=0;i<3;i++) { let g=()=>n; s+=g(); } return s; } f(3);",
     ];
     for source in cases {
         let (chunks, atoms, _) = compile_source(source).expect("compile");

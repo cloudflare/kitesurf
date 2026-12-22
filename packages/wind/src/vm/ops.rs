@@ -765,6 +765,8 @@ pub(crate) fn instance_of(
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::SlowInstanceOf);
     let base = vm.enter_roots();
     vm.root_temp(left);
     vm.root_temp(right);

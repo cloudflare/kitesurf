@@ -917,6 +917,13 @@ impl Vm {
                             pc = ipc + 2;
                             continue;
                         }
+                    } else if (op_byte == ExtOp::NewClosure as u8
+                        || op_byte == ExtOp::CloseUpvals as u8)
+                        && super::upvalue::run_in_loop(self, reg_base, word, payload)
+                    {
+                        pc = ipc + 2;
+                        pin.reload_cells(self);
+                        continue;
                     } else if let Some(result) = match op_byte {
                         op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
                             let left = pin.reg(reg_base + usize::from(payload as u8));
@@ -933,6 +940,11 @@ impl Vm {
                             let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
                             loose_eq_fast(self, left, right)
                                 .map(|equal| equal == (op == ExtOp::Eq as u8))
+                        }
+                        op if op == ExtOp::InstanceOf as u8 => {
+                            let left = pin.reg(reg_base + usize::from(payload as u8));
+                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            super::instance_of::instance_of_function(self, left, right)
                         }
                         _ => None,
                     } {
