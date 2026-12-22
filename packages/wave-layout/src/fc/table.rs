@@ -1154,9 +1154,11 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let pb_block = border[0] + border[2] + padding[0] + padding[2];
-    let min_h = style.min_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
-    let max_h = style.max_height.resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let used_block = space.used_block.filter(|_| matches!(style.height, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }));
+    // The parent already applied percentage limits to the height it imposed.
+    let own_limit = |value: LengthPctAuto| if used_block.is_some() && value.has_percentage() { LengthPctAuto::Auto } else { value };
+    let min_h = own_limit(style.min_height).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
+    let max_h = own_limit(style.max_height).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let block_basis = match used_block {
         Some(used) => Some(used.max(0.0)),
         None => style.height.resolve(space.pct_block).filter(|v| v.is_finite()),

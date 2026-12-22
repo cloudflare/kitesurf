@@ -560,7 +560,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     }
     let mut content_i = (border_i - inset_i).max(0.0);
     let block_basis = space.pct_block;
-    let min_b = if subgridded_rows {
+    // The parent already resolved this box's own percentages into the size it imposed, so they
+    // must not apply again to that size.
+    let imposed_b = space.used_block.filter(|v| v.is_finite());
+    let resolved = |value: LengthPctAuto| imposed_b.is_some() && value.has_percentage();
+    let min_b = if subgridded_rows || resolved(axis_min(style, mode, Axis::Rows)) {
         0.0
     } else {
         axis_min(style, mode, Axis::Rows)
@@ -570,7 +574,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .unwrap_or(0.0)
             .max(0.0)
     };
-    let max_b = if subgridded_rows {
+    let max_b = if subgridded_rows || resolved(axis_max(style, mode, Axis::Rows)) {
         f32::INFINITY
     } else {
         axis_max(style, mode, Axis::Rows)
@@ -586,8 +590,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .filter(|v| v.is_finite())
             .map(|v| v.max(0.0))
     } else {
-        axis_value(style, mode, Axis::Rows)
-            .resolve(block_basis)
+        Some(axis_value(style, mode, Axis::Rows))
+            .filter(|&value| !resolved(value))
+            .and_then(|value| value.resolve(block_basis))
             .filter(|v| v.is_finite())
             .map(|v| border_size(style, v.max(0.0), inset_b))
             .map(|v| (v - inset_b).max(0.0))
