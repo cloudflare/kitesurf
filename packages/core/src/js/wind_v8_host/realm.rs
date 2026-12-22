@@ -51,6 +51,9 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     let mut host = WindBridgeHost::new(backend);
     let handle = shared.borrow().global_handle;
     let vm = &mut realm.vm;
+    // Workers run in V8, so this is always a window, and browsers refuse to block those. Libraries
+    // that catch the error then wait in another way.
+    vm.can_block = false;
     let global = vm
         .global_object
         .expect("the bootstrap realm installs a global");

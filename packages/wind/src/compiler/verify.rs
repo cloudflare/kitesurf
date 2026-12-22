@@ -399,7 +399,7 @@ fn verify_ext(
         | ExtOp::DynamicImport
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
-            check_reg(arg0 as u8, max)?;
+            check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
             let start = b0;
             let argc = b1;
             check_window(start, u16::from(argc), max)?;

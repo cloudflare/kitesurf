@@ -38,6 +38,11 @@ pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
     vm.global_index.contains_key(&lexical_marker(atom))
 }
 
+pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
+    let marker = vm.global_binding(lexical_marker(atom));
+    marker.is_some_and(|marker| marker.value.as_bool() == Some(true))
+}
+
 fn global_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("<global>").to_owned()
 }
@@ -104,10 +109,10 @@ pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
     )
 }
 /// Creates a global lexical binding. `global_declarations::check` has found no conflict.
-pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom) {
+pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
     if vm.global_binding(marker).is_none() {
-        vm.declare_global(marker, Value::UNDEFINED, true);
+        vm.declare_global(marker, super::bool_value(constant), true);
     }
     if !vm.global_binding(atom).is_some_and(|b| b.defined) {
         vm.declare_global(atom, Value::EMPTY, false);
@@ -155,9 +160,27 @@ pub(crate) fn declare_global_var(
     vm.declare_global(atom, value, true);
     Ok(())
 }
+/// Stores in a global `let`, `const` or class. Other scripts can name it as well, and only here
+/// do they find out that it is constant or that its own script has not initialized it yet.
+fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError> {
+    if vm
+        .global_binding(atom)
+        .is_some_and(|binding| binding.defined)
+    {
+        if is_constant_global(vm, atom) {
+            return Err(property::type_error("Assignment to constant variable."));
+        }
+    } else if !vm.frames.last().is_some_and(|frame| {
+        chunk_named(vm, frame.chunk, "script") || chunk_named(vm, frame.chunk, "module")
+    }) {
+        return Err(tdz_error(vm, atom));
+    }
+    vm.declare_global(atom, value, true);
+    Ok(true)
+}
 #[rustfmt::skip]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
+    if is_lexical_global(vm, atom) { return assign_lexical(vm, atom, value); }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
         vm.declare_hidden(atom, value);
         return Ok(true);

@@ -59,20 +59,6 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
     }
 
-    pub(crate) fn emit_super_spread_call(
-        &mut self,
-        dst: u8,
-        args: Range,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let arg_ids = self.arena.expr_items(args);
-        let flat = self.alloc_temp(span)?;
-        self.emit_argument_array(flat, arg_ids, span)?;
-        let payload = u32::from(flat) | (1u32 << 16);
-        self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
-        Ok(())
-    }
-
     /// Compiles an array literal, chunking large literals below the register cap.
     pub(super) fn emit_array_expr(
         &mut self,
