@@ -66,11 +66,17 @@ impl UpvalueCache {
 #[cfg(test)]
 thread_local! {
     static UPVALUE_CACHE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CAPTURE_BINDING_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn bump_upvalue_cache_probes(amount: u64) {
     UPVALUE_CACHE_PROBES.with(|cell| cell.set(cell.get() + amount));
+}
+
+#[cfg(test)]
+pub(crate) fn bump_capture_binding_probes() {
+    CAPTURE_BINDING_PROBES.with(|cell| cell.set(cell.get() + 1));
 }
 
 #[cfg(test)]
@@ -81,4 +87,14 @@ pub(crate) fn reset_upvalue_cache_probes() {
 #[cfg(test)]
 pub(crate) fn upvalue_cache_probes() -> u64 {
     UPVALUE_CACHE_PROBES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_capture_binding_probes() {
+    CAPTURE_BINDING_PROBES.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn capture_binding_probes() -> u64 {
+    CAPTURE_BINDING_PROBES.with(std::cell::Cell::get)
 }

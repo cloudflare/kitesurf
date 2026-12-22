@@ -471,8 +471,7 @@ impl<'a> SinglePass<'a> {
     fn mark_captured(&mut self, owner: usize, id: u32) {
         if let Some(ctx) = self.funcs.get_mut(owner) {
             for frame in ctx.scopes.iter_mut().rev() {
-                if let Some(binding) = frame.bindings.iter_mut().find(|b| b.id == id) {
-                    binding.captured = true;
+                if frame.mark_captured(id) {
                     return;
                 }
             }

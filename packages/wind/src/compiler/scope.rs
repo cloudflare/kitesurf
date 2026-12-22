@@ -82,6 +82,7 @@ pub(crate) struct ScopeFrame {
     pub bindings: SmallVec<[Binding; 8]>,
     atoms: SmallVec<[Atom; 8]>,
     index: Option<FxHashMap<Atom, u32>>,
+    ids: Option<FxHashMap<u32, u32>>,
     pub start_reg: u8,
     pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
@@ -98,6 +99,7 @@ impl ScopeFrame {
             bindings: SmallVec::new(),
             atoms: SmallVec::new(),
             index: None,
+            ids: None,
             start_reg,
             wide_start,
             simple_catch: false,
@@ -112,6 +114,9 @@ impl ScopeFrame {
         self.bindings.push(binding);
         if let Some(index) = &mut self.index {
             index.entry(binding.atom).or_insert(slot);
+            if let Some(ids) = &mut self.ids {
+                ids.entry(binding.id).or_insert(slot);
+            }
         } else if self.bindings.len() > SCOPE_INDEX_THRESHOLD {
             self.build_index();
         }
@@ -121,11 +126,42 @@ impl ScopeFrame {
     #[inline(never)]
     fn build_index(&mut self) {
         let mut index = FxHashMap::default();
+        let mut ids = FxHashMap::default();
         index.reserve(self.bindings.len() * 2);
+        ids.reserve(self.bindings.len() * 2);
         for (i, entry) in self.bindings.iter().enumerate() {
             index.entry(entry.atom).or_insert(i as u32);
+            ids.entry(entry.id).or_insert(i as u32);
         }
         self.index = Some(index);
+        self.ids = Some(ids);
+    }
+
+    pub(crate) fn mark_captured(&mut self, id: u32) -> bool {
+        let slot = if let Some(ids) = &self.ids {
+            ids.get(&id).copied()
+        } else {
+            self.find_id_slow(id)
+        };
+        let Some(slot) = slot else { return false };
+        let Some(binding) = self.bindings.get_mut(slot as usize) else {
+            return false;
+        };
+        binding.captured = true;
+        true
+    }
+
+    fn find_id_slow(&self, id: u32) -> Option<u32> {
+        let mut slot = None;
+        for (pos, binding) in self.bindings.iter().enumerate() {
+            #[cfg(test)]
+            small_collections::bump_capture_binding_probes();
+            if binding.id == id {
+                slot = Some(pos as u32);
+                break;
+            }
+        }
+        slot
     }
 
     #[inline(always)]
@@ -573,8 +609,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(crate) fn mark_captured(&mut self, owner: usize, id: u32) {
         if let Some(ctx) = self.funcs.get_mut(owner) {
             for frame in ctx.scopes.iter_mut().rev() {
-                if let Some(binding) = frame.bindings.iter_mut().find(|b| b.id == id) {
-                    binding.captured = true;
+                if frame.mark_captured(id) {
                     return;
                 }
             }
