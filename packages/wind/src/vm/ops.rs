@@ -623,7 +623,8 @@ pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::div(&a, &b));
+        let result = bigint_ops::div(&mut vm.bigint_scratch, &a, &b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -641,7 +642,8 @@ pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         let Some((a, b)) = bigint_pair(vm, left, right) else {
             return bigint_mix_error(vm, pc);
         };
-        return bigint_result(vm, pc, bigint_ops::rem(&a, &b));
+        let result = bigint_ops::rem(&mut vm.bigint_scratch, &a, &b);
+        return bigint_result(vm, pc, result);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
