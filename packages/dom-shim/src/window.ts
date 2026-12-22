@@ -1420,14 +1420,16 @@ function buildWindow(document: DocumentImpl) {
       const onWindow = prop in windowObj;
       const onGlobal = prop in ksGlobal;
       if (typeof value === "function") pageAssigned.add(value);
+      // Only a setter can throw here. An assignment would also throw for a read-only property, and
+      // V8 parses a whole script again to give such an error its position.
       if (onWindow) {
         try {
-          windowObj[prop] = value;
+          Reflect.set(windowObj, prop, value);
         } catch {}
       }
       if (onGlobal || !onWindow) {
         try {
-          ksGlobalByKey[prop] = value;
+          Reflect.set(ksGlobal, prop, value);
         } catch {}
       }
       return true;
