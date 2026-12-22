@@ -163,6 +163,7 @@ fn build_stacking_plan_with_context(
     let mut plan = StackingPlan::default();
     let mut scratch = PlanScratch::default();
     scratch.state.clear();
+    scratch.state.reserve(tree.len());
     builder.prepare_root(root, &root_fragment, &mut scratch);
     builder.emit_context(
         root,
@@ -319,6 +320,8 @@ struct PendingFragment {
     parent_id: FragmentId,
     parent_is_flex_or_grid: bool,
     parent_origin: PhysicalPoint,
+    parent_scroll: PhysicalPoint,
+    /// Clip that every child of the parent receives, already intersected with the parent's own.
     parent_clip: Option<ClipInfo>,
     clip_ancestor: Option<FragmentId>,
     ancestor_in_fixed: bool,
@@ -338,17 +341,64 @@ enum FrameSpec {
     LegacyClip(FragmentId),
 }
 
-#[derive(Clone, Copy)]
-enum LegacyClipCache {
-    Unresolved,
-    Absent,
-    Present(PhysicalRect),
-}
+const LEGACY_UNRESOLVED: u8 = 0;
+const LEGACY_ABSENT: u8 = 1;
+const LEGACY_PRESENT: u8 = 2;
+const NO_PARENT: u32 = u32::MAX;
+const BASE_UNKNOWN: u32 = 0;
+const BASE_NONE: u32 = 1;
+const BASE_FIRST: u32 = 2;
+const FLAG_RECORDED: u8 = 4;
 
-impl Default for LegacyClipCache {
-    fn default() -> Self {
-        Self::Unresolved
+/// Style-derived facts for a fragment, computed once per plan walk and cached as bits.
+const FACT_FETCHED: u16 = 1 << 0;
+const FACT_STYLE_PRESENT: u16 = 1 << 1;
+const FACT_REACHES_OUT: u16 = 1 << 2;
+const FACT_HAS_OUTLINE: u16 = 1 << 3;
+const FACT_FLEX_OR_GRID: u16 = 1 << 5;
+const FACT_ATOMIC_INLINE: u16 = 1 << 6;
+const FACT_CLIPS_X: u16 = 1 << 7;
+const FACT_CLIPS_Y: u16 = 1 << 8;
+const FACT_ABS_CLIP: u16 = 1 << 9;
+const PSEUDO_UNKNOWN: u32 = 0;
+const PSEUDO_NONE: u32 = 1;
+
+fn compute_style_facts(cv: &ComputedValues, positioned: bool, clips_overflow: bool) -> u16 {
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    let mut facts = FACT_FETCHED | FACT_STYLE_PRESENT;
+    let effects = cv.get_effects();
+    let outline = crate::style_extract::extract_outline(cv);
+    if !effects.box_shadow.0.is_empty() || !effects.filter.0.is_empty() || outline.is_some() {
+        facts |= FACT_REACHES_OUT;
     }
+    if outline.is_some() {
+        facts |= FACT_HAS_OUTLINE;
+    }
+    let display = cv.get_box().display;
+    if matches!(
+        display.inside(),
+        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+    ) {
+        facts |= FACT_FLEX_OR_GRID;
+    }
+    if display.outside() == DisplayOutside::Inline && display.inside() != DisplayInside::Flow {
+        facts |= FACT_ATOMIC_INLINE;
+    }
+    if clips_overflow {
+        if *cv.get_overflow_x() != Overflow::Visible {
+            facts |= FACT_CLIPS_X;
+        }
+        if *cv.get_overflow_y() != Overflow::Visible {
+            facts |= FACT_CLIPS_Y;
+        }
+    }
+    if positioned
+        && cv.get_box().position.is_absolutely_positioned()
+        && matches!(&effects.clip, ClipRectOrAuto::Rect(_))
+    {
+        facts |= FACT_ABS_CLIP;
+    }
+    facts
 }
 
 #[derive(Clone, Copy)]
@@ -359,13 +409,18 @@ struct FrameNode {
 
 #[derive(Default)]
 struct FragmentState {
-    origins: Vec<Option<PhysicalPoint>>,
-    clip_info: Vec<Option<ClipInfo>>,
-    legacy_clips: Vec<LegacyClipCache>,
-    clip_parent: Vec<Option<FragmentId>>,
-    flags: Vec<Option<(bool, bool)>>,
+    origins: Vec<PhysicalPoint>,
+    origin_set: Vec<u64>,
+    clip_info: Vec<u32>,
+    clip_infos: Vec<ClipInfo>,
+    legacy_states: Vec<u8>,
+    legacy_rects: FxHashMap<FragmentId, PhysicalRect>,
+    clip_parent: Vec<u32>,
+    flags: Vec<u8>,
+    style_facts: Vec<u16>,
+    pseudo_origins: Vec<u32>,
     /// `None` until an entry of the fragment, or of one inside it, is painted.
-    base_head: Vec<Option<FrameHead>>,
+    base_head: Vec<u32>,
     frame_nodes: Vec<FrameNode>,
 }
 
@@ -382,71 +437,184 @@ fn dense_slot<T: Clone + Default>(vec: &mut Vec<T>, index: usize) -> &mut T {
 impl FragmentState {
     fn clear(&mut self) {
         self.origins.clear();
+        self.origin_set.clear();
         self.clip_info.clear();
-        self.legacy_clips.clear();
+        self.clip_infos.clear();
+        self.legacy_states.clear();
+        self.legacy_rects.clear();
         self.clip_parent.clear();
         self.flags.clear();
+        self.style_facts.clear();
+        self.pseudo_origins.clear();
         self.base_head.clear();
         self.frame_nodes.clear();
     }
 
+    fn reserve(&mut self, fragments: usize) {
+        self.origins.reserve(fragments);
+        self.origin_set.reserve(fragments.div_ceil(64));
+        self.clip_info.reserve(fragments);
+        self.legacy_states.reserve(fragments);
+        self.clip_parent.reserve(fragments);
+        self.flags.reserve(fragments);
+        self.style_facts.reserve(fragments);
+        self.pseudo_origins.reserve(fragments);
+        self.base_head.reserve(fragments);
+    }
+
     fn origin(&self, id: FragmentId) -> Option<PhysicalPoint> {
-        self.origins.get(id.index() as usize).copied().flatten()
+        let index = id.index() as usize;
+        let word = self.origin_set.get(index >> 6).copied().unwrap_or(0);
+        if word & (1u64 << (index & 63)) == 0 {
+            return None;
+        }
+        self.origins.get(index).copied()
     }
 
     fn record_origin(&mut self, id: FragmentId, origin: PhysicalPoint) {
-        let slot = dense_slot(&mut self.origins, id.index() as usize);
-        if slot.is_none() {
-            *slot = Some(origin);
+        if self.origin(id).is_none() {
+            self.set_origin(id, origin);
         }
     }
 
     fn set_origin(&mut self, id: FragmentId, origin: PhysicalPoint) {
-        *dense_slot(&mut self.origins, id.index() as usize) = Some(origin);
+        let index = id.index() as usize;
+        *dense_slot(&mut self.origins, index) = origin;
+        let word_index = index >> 6;
+        if self.origin_set.len() <= word_index {
+            self.origin_set.resize(word_index + 1, 0);
+        }
+        self.origin_set[word_index] |= 1u64 << (index & 63);
     }
 
     fn clip_info(&self, id: FragmentId) -> Option<ClipInfo> {
-        self.clip_info.get(id.index() as usize).copied().flatten()
+        let slot = self
+            .clip_info
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(0);
+        if slot == 0 {
+            return None;
+        }
+        self.clip_infos.get((slot - 1) as usize).copied()
     }
 
     fn set_clip_info(&mut self, id: FragmentId, info: ClipInfo) {
-        *dense_slot(&mut self.clip_info, id.index() as usize) = Some(info);
+        let index = id.index() as usize;
+        if self.clip_info.get(index).copied().unwrap_or(0) != 0 {
+            return;
+        }
+        self.clip_infos.push(info);
+        let slot = self.clip_infos.len() as u32;
+        *dense_slot(&mut self.clip_info, index) = slot;
     }
 
-    fn legacy_clip(&self, id: FragmentId) -> LegacyClipCache {
-        self.legacy_clips
+    fn legacy_clip_state(&self, id: FragmentId) -> u8 {
+        self.legacy_states
             .get(id.index() as usize)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or(LEGACY_UNRESOLVED)
+    }
+
+    fn legacy_clip_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
+        self.legacy_rects.get(&id).copied()
     }
 
     fn set_legacy_clip(&mut self, id: FragmentId, rect: Option<PhysicalRect>) {
-        let value = rect.map_or(LegacyClipCache::Absent, LegacyClipCache::Present);
-        *dense_slot(&mut self.legacy_clips, id.index() as usize) = value;
+        let index = id.index() as usize;
+        match rect {
+            Some(rect) => {
+                *dense_slot(&mut self.legacy_states, index) = LEGACY_PRESENT;
+                self.legacy_rects.insert(id, rect);
+            }
+            None => *dense_slot(&mut self.legacy_states, index) = LEGACY_ABSENT,
+        }
     }
 
     fn clip_parent(&self, id: FragmentId) -> Option<FragmentId> {
-        self.clip_parent.get(id.index() as usize).copied().flatten()
+        let raw = self
+            .clip_parent
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(NO_PARENT);
+        if raw == NO_PARENT {
+            None
+        } else {
+            FragmentId::from_index(raw)
+        }
     }
 
     fn set_clip_parent(&mut self, id: FragmentId, parent: Option<FragmentId>) {
-        *dense_slot(&mut self.clip_parent, id.index() as usize) = parent;
+        let raw = parent.map_or(NO_PARENT, FragmentId::index);
+        *dense_slot(&mut self.clip_parent, id.index() as usize) = raw;
     }
 
     fn flags(&self, id: FragmentId) -> Option<(bool, bool)> {
-        self.flags.get(id.index() as usize).copied().flatten()
+        let raw = self.flags.get(id.index() as usize).copied().unwrap_or(0);
+        if raw & FLAG_RECORDED == 0 {
+            return None;
+        }
+        Some((raw & 1 != 0, raw & 2 != 0))
     }
 
     fn set_flags(&mut self, id: FragmentId, flags: (bool, bool)) {
-        *dense_slot(&mut self.flags, id.index() as usize) = Some(flags);
+        let raw = FLAG_RECORDED | u8::from(flags.0) | (u8::from(flags.1) << 1);
+        *dense_slot(&mut self.flags, id.index() as usize) = raw;
+    }
+
+    fn style_facts(&self, id: FragmentId) -> Option<u16> {
+        let raw = self
+            .style_facts
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(0);
+        (raw != 0).then_some(raw)
+    }
+
+    fn set_style_facts(&mut self, id: FragmentId, facts: u16) {
+        *dense_slot(&mut self.style_facts, id.index() as usize) = facts;
+    }
+
+    fn pseudo_origin(&self, id: FragmentId) -> Option<Option<NodeId>> {
+        let raw = self
+            .pseudo_origins
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(PSEUDO_UNKNOWN);
+        match raw {
+            PSEUDO_UNKNOWN => None,
+            PSEUDO_NONE => Some(None),
+            raw => Some(NodeId::from_raw(raw)),
+        }
+    }
+
+    fn set_pseudo_origin(&mut self, id: FragmentId, origin: Option<NodeId>) {
+        let raw = match origin {
+            Some(node) => node.raw(),
+            None => PSEUDO_NONE,
+        };
+        *dense_slot(&mut self.pseudo_origins, id.index() as usize) = raw;
     }
 
     fn base_head(&self, id: FragmentId) -> Option<FrameHead> {
-        self.base_head.get(id.index() as usize).copied().flatten()
+        let raw = self
+            .base_head
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(BASE_UNKNOWN);
+        match raw {
+            BASE_UNKNOWN => None,
+            BASE_NONE => Some(None),
+            index => Some(Some(index - BASE_FIRST)),
+        }
     }
 
     fn set_base_head(&mut self, id: FragmentId, head: Option<u32>) {
-        *dense_slot(&mut self.base_head, id.index() as usize) = Some(head);
+        let raw = match head {
+            None => BASE_NONE,
+            Some(index) => index.saturating_add(BASE_FIRST),
+        };
+        *dense_slot(&mut self.base_head, id.index() as usize) = raw;
     }
 
     fn head_without_own_effect(&self, head: Option<u32>, id: FragmentId) -> Option<u32> {
@@ -523,6 +691,7 @@ struct PlanBuilder<'a> {
     root_origin: PhysicalPoint,
     root_scroll: PhysicalPoint,
     dom_scope_cache: FxHashMap<NodeId, Option<DomScope>>,
+    dom_own_cache: FxHashMap<NodeId, Option<DomScope>>,
     dom_path_scratch: Vec<NodeId>,
     dom_chain_scratch: Vec<DomScope>,
     active_frames: Vec<FrameSpec>,
@@ -551,6 +720,7 @@ impl<'a> PlanBuilder<'a> {
             root_origin,
             root_scroll,
             dom_scope_cache: FxHashMap::default(),
+            dom_own_cache: FxHashMap::default(),
             dom_path_scratch: Vec::new(),
             dom_chain_scratch: Vec::new(),
             active_frames: Vec::new(),
@@ -564,7 +734,7 @@ impl<'a> PlanBuilder<'a> {
         self.record_fragment(root, self.root_origin, None, in_fixed, transformed, scratch);
         let mut head = None;
         if self
-            .legacy_clip_for(root, self.root_origin, scratch)
+            .legacy_clip_for(root, fragment, self.root_origin, scratch)
             .is_some()
         {
             head = Some(scratch.state.push_frame(FrameSpec::LegacyClip(root), head));
@@ -622,7 +792,10 @@ impl<'a> PlanBuilder<'a> {
         }
         head = self.append_missing_dom_effects(child_id, head, scratch);
         let origin = scratch.state.origin(child_id).unwrap_or_default();
-        if self.legacy_clip_for(child_id, origin, scratch).is_some() {
+        if self
+            .legacy_clip_for(child_id, child, origin, scratch)
+            .is_some()
+        {
             head = Some(
                 scratch
                     .state
@@ -641,17 +814,19 @@ impl<'a> PlanBuilder<'a> {
         mut head: Option<u32>,
         scratch: &mut PlanScratch,
     ) -> Option<u32> {
-        let Some((styles, fragment)) = self.styles.zip(self.tree.get(child_id)) else {
+        let Some(fragment) = self.styles.and_then(|_| self.tree.get(child_id)) else {
             return head;
         };
         // A pseudo-element's box is a child of its element, whose own effects reach it even
         // when its containing block, and so its parent fragment, is further out.
         let nearest = match fragment.node_id {
             Some(node) => self.nearest_dom_scope_ancestor(node),
-            None => styles.pseudo(self.tree, fragment).and_then(|pseudo| {
-                self.dom_scope_for_node(pseudo.origin)
-                    .or_else(|| self.nearest_dom_scope_ancestor(pseudo.origin))
-            }),
+            None => self
+                .pseudo_origin_for(child_id, fragment, &mut scratch.state)
+                .and_then(|origin| {
+                    self.dom_scope_for_node(origin)
+                        .or_else(|| self.nearest_dom_scope_ancestor(origin))
+                }),
         };
         self.dom_chain_scratch.clear();
         let mut current = nearest;
@@ -710,6 +885,14 @@ impl<'a> PlanBuilder<'a> {
             let Some(parent) = doc.links(current).and_then(|links| links.parent) else {
                 break None;
             };
+            if let Some(own) = self.dom_own_cache.get(&parent).copied() {
+                if let Some(scope) = own {
+                    break Some(scope);
+                }
+                if let Some(cached) = self.dom_scope_cache.get(&parent) {
+                    break *cached;
+                }
+            }
             if let Some(scope) = self.dom_scope_for_node(parent) {
                 break Some(scope);
             }
@@ -722,7 +905,16 @@ impl<'a> PlanBuilder<'a> {
         result
     }
 
-    fn dom_scope_for_node(&self, node: NodeId) -> Option<DomScope> {
+    fn dom_scope_for_node(&mut self, node: NodeId) -> Option<DomScope> {
+        if let Some(cached) = self.dom_own_cache.get(&node) {
+            return *cached;
+        }
+        let scope = self.compute_dom_scope_for_node(node);
+        self.dom_own_cache.insert(node, scope);
+        scope
+    }
+
+    fn compute_dom_scope_for_node(&self, node: NodeId) -> Option<DomScope> {
         if let Some(fragment) = self.stacking_fragment_for_node(node) {
             return Some(DomScope {
                 fragment,
@@ -809,15 +1001,65 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn resolve_legacy_clip(&self, id: FragmentId, origin: PhysicalPoint) -> Option<PhysicalRect> {
-        let fragment = self.tree.get(id)?;
-        if !fragment.is_positioned() {
+    fn style_facts(&self, id: FragmentId, fragment: &Fragment, state: &mut FragmentState) -> u16 {
+        if let Some(facts) = state.style_facts(id) {
+            return facts;
+        }
+        let positioned = fragment.is_positioned();
+        let clips_overflow = fragment.clips_overflow();
+        let facts = match (fragment.node_id, self.styles) {
+            (Some(node), Some(styles)) => styles.doc.with_computed_style(node, |cv| {
+                compute_style_facts(cv, positioned, clips_overflow)
+            }),
+            (None, Some(styles)) => match styles.pseudo(self.tree, fragment) {
+                Some(pseudo) => {
+                    state.set_pseudo_origin(id, Some(pseudo.origin));
+                    Some(compute_style_facts(
+                        &pseudo.style,
+                        positioned,
+                        clips_overflow,
+                    ))
+                }
+                None => {
+                    state.set_pseudo_origin(id, None);
+                    None
+                }
+            },
+            (None, None) => {
+                state.set_pseudo_origin(id, None);
+                None
+            }
+            (Some(_), None) => None,
+        };
+        let facts = facts.map_or(FACT_FETCHED, |facts| facts | FACT_FETCHED);
+        state.set_style_facts(id, facts);
+        facts
+    }
+
+    fn pseudo_origin_for(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> Option<NodeId> {
+        if let Some(cached) = state.pseudo_origin(id) {
+            return cached;
+        }
+        self.style_facts(id, fragment, state);
+        state.pseudo_origin(id).flatten()
+    }
+
+    fn resolve_legacy_clip(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        origin: PhysicalPoint,
+        state: &mut FragmentState,
+    ) -> Option<PhysicalRect> {
+        if self.style_facts(id, fragment, state) & FACT_ABS_CLIP == 0 {
             return None;
         }
         let clip = self.styles?.with_style(self.tree, fragment, |cv| {
-            if !cv.get_box().position.is_absolutely_positioned() {
-                return None;
-            }
             let ClipRectOrAuto::Rect(rect) = &cv.get_effects().clip else {
                 return None;
             };
@@ -844,40 +1086,52 @@ impl<'a> PlanBuilder<'a> {
     fn legacy_clip_for(
         &self,
         id: FragmentId,
+        fragment: &Fragment,
         origin: PhysicalPoint,
         scratch: &mut PlanScratch,
     ) -> Option<PhysicalRect> {
-        match scratch.state.legacy_clip(id) {
-            LegacyClipCache::Present(rect) => return Some(rect),
-            LegacyClipCache::Absent => return None,
-            LegacyClipCache::Unresolved => {}
+        if !fragment.is_positioned() {
+            return None;
         }
-        let rect = self.resolve_legacy_clip(id, origin);
+        match scratch.state.legacy_clip_state(id) {
+            LEGACY_PRESENT => return scratch.state.legacy_clip_rect(id),
+            LEGACY_ABSENT => return None,
+            _ => {}
+        }
+        let rect = self.resolve_legacy_clip(id, fragment, origin, &mut scratch.state);
         scratch.state.set_legacy_clip(id, rect);
         rect
     }
 
-    fn overflow_clip_axes(&self, fragment: &Fragment) -> (bool, bool) {
+    fn overflow_clip_axes(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> (bool, bool) {
         if !fragment.clips_overflow() {
             return (false, false);
         }
-        let Some(styles) = self.styles else {
+        let facts = self.style_facts(id, fragment, state);
+        if facts & FACT_STYLE_PRESENT == 0 {
             return (true, true);
-        };
-        let axes = styles.with_style(self.tree, fragment, |cv| {
-            let clip_x = *cv.get_overflow_x() != Overflow::Visible;
-            let clip_y = *cv.get_overflow_y() != Overflow::Visible;
-            if !clip_x && !clip_y {
-                (true, true)
-            } else {
-                (clip_x, clip_y)
-            }
-        });
-        axes.unwrap_or((true, true))
+        }
+        let clip_x = facts & FACT_CLIPS_X != 0;
+        let clip_y = facts & FACT_CLIPS_Y != 0;
+        if !clip_x && !clip_y {
+            (true, true)
+        } else {
+            (clip_x, clip_y)
+        }
     }
 
-    fn clips_both_axes(&self, fragment: &Fragment) -> bool {
-        let (clip_x, clip_y) = self.overflow_clip_axes(fragment);
+    fn clips_both_axes(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> bool {
+        let (clip_x, clip_y) = self.overflow_clip_axes(id, fragment, state);
         clip_x && clip_y
     }
 
@@ -901,7 +1155,7 @@ impl<'a> PlanBuilder<'a> {
         let overflow = if fragment.clips_overflow() {
             let rect = open_unclipped_axes(
                 absolute_padding_rect(self.tree, &fragment, origin),
-                self.overflow_clip_axes(&fragment),
+                self.overflow_clip_axes(id, &fragment, &mut scratch.state),
             );
             Some(ClipInfo {
                 rect,
@@ -911,7 +1165,7 @@ impl<'a> PlanBuilder<'a> {
             None
         };
         let legacy = self
-            .legacy_clip_for(id, origin, scratch)
+            .legacy_clip_for(id, &fragment, origin, scratch)
             .map(legacy_clip_info);
         let info = match (overflow, legacy) {
             (Some(overflow), Some(legacy)) => overflow.intersect(legacy),
@@ -933,11 +1187,11 @@ impl<'a> PlanBuilder<'a> {
         origin: PhysicalPoint,
         scratch: &mut PlanScratch,
     ) -> Option<ClipInfo> {
-        let clips_overflow = self
-            .tree
-            .get(id)
-            .is_some_and(|fragment| fragment.clips_overflow());
-        let legacy = self.legacy_clip_for(id, origin, scratch);
+        let Some(fragment) = self.tree.get(id).copied() else {
+            return clip;
+        };
+        let clips_overflow = fragment.clips_overflow();
+        let legacy = self.legacy_clip_for(id, &fragment, origin, scratch);
         if !clips_overflow && legacy.is_none() {
             return clip;
         }
@@ -969,13 +1223,14 @@ impl<'a> PlanBuilder<'a> {
             fragment.is_fixed_position(),
             self.tree.transform(id).is_some(),
         ));
-        let legacy_clip = self.legacy_clip_for(id, origin, scratch);
+        let legacy_clip = self.legacy_clip_for(id, &fragment, origin, scratch);
         if legacy_clip.is_some_and(rect_is_empty) {
             plan.culled_count += 1;
             return;
         }
         let entry_clip = with_legacy_clip(clip, legacy_clip);
-        let visible = transformed || self.is_visible(&fragment, origin);
+        let visible = transformed || self.is_visible(id, &fragment, origin, &mut scratch.state);
+        let z_index = fragment.z_index(self.tree).unwrap_or(0);
         let outline_base = scratch.outline_entries.len();
         if visible {
             let entry = PaintEntry {
@@ -984,14 +1239,14 @@ impl<'a> PlanBuilder<'a> {
                 clip_rect: entry_clip.map(|info| info.rect),
                 clip_radii: entry_clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
                 phase: root_phase,
-                z_index: fragment.z_index(self.tree).unwrap_or(0),
+                z_index,
                 transformed,
             };
             self.push_paint_entry(plan, entry, scratch);
             self.schedule_outline(&entry, scratch);
         } else {
             plan.culled_count += 1;
-            if self.clips_both_axes(&fragment) {
+            if self.clips_both_axes(id, &fragment, &mut scratch.state) {
                 return;
             }
         }
@@ -1003,7 +1258,7 @@ impl<'a> PlanBuilder<'a> {
                 id,
                 origin,
                 clip: fg_clip,
-                z_index: fragment.z_index(self.tree).unwrap_or(0),
+                z_index,
                 phase: PaintPhase::ForegroundAndLines,
                 is_stacking_context: false,
                 pseudo_group: NO_PSEUDO_GROUP,
@@ -1017,13 +1272,17 @@ impl<'a> PlanBuilder<'a> {
             } else {
                 scratch.state.clip_parent(id)
             };
+            let parent_clip = self.children_clip(id, &fragment, origin, clip, legacy_clip, scratch);
+            let parent_scroll = self.child_scroll_offset(id, fragment.clips_overflow());
+            let parent_is_flex_or_grid = self.is_flex_or_grid(id, &fragment, &mut scratch.state);
             scratch.pending.clear();
             scratch.pending.push(PendingFragment {
                 id: first,
                 parent_id: id,
-                parent_is_flex_or_grid: self.is_flex_or_grid(id),
+                parent_is_flex_or_grid,
                 parent_origin: origin,
-                parent_clip: clip,
+                parent_scroll,
+                parent_clip,
                 clip_ancestor,
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
@@ -1051,6 +1310,7 @@ impl<'a> PlanBuilder<'a> {
                     parent_id: pending.parent_id,
                     parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
                     parent_origin: pending.parent_origin,
+                    parent_scroll: pending.parent_scroll,
                     parent_clip: pending.parent_clip,
                     clip_ancestor: pending.clip_ancestor,
                     ancestor_in_fixed: pending.ancestor_in_fixed,
@@ -1058,15 +1318,60 @@ impl<'a> PlanBuilder<'a> {
                     group: pending.group,
                 });
             }
-            let (origin, clip) = self.child_state(&pending, &child, scratch);
-            let legacy_clip = self.legacy_clip_for(pending.id, origin, scratch);
+            let (origin, clip, own_transformed) = self.child_state(&pending, &child);
+            let transformed = pending.ancestor_transformed || own_transformed;
+            let in_fixed = pending.ancestor_in_fixed || child.is_fixed_position();
+            let skips_contents = child.skips_contents();
+            let has_children = !skips_contents && child.first_child.is_some();
+            if child.is_stacking_context() {
+                let legacy_clip = self.legacy_clip_for(pending.id, &child, origin, scratch);
+                if legacy_clip.is_some_and(rect_is_empty) {
+                    plan.culled_count += 1;
+                    continue;
+                }
+                self.record_fragment(
+                    pending.id,
+                    origin,
+                    pending.clip_ancestor,
+                    in_fixed,
+                    transformed,
+                    scratch,
+                );
+                let clip = with_legacy_clip(clip, legacy_clip);
+                let z_index = child.z_index(self.tree);
+                let z = z_index.unwrap_or(0);
+                let phase = if child.is_positioned() || z_index.is_some() {
+                    PaintPhase::Positioned
+                } else {
+                    PaintPhase::BackgroundAndBorders
+                };
+                let item = ContextItem {
+                    id: pending.id,
+                    origin,
+                    clip,
+                    z_index: z,
+                    phase,
+                    is_stacking_context: true,
+                    pseudo_group: NO_PSEUDO_GROUP,
+                    visible: true,
+                    transformed,
+                };
+                push_stacking_item(main, z, item);
+                continue;
+            }
+            let visible =
+                transformed || self.is_visible(pending.id, &child, origin, &mut scratch.state);
+            if !visible {
+                if !has_children || self.clips_both_axes(pending.id, &child, &mut scratch.state) {
+                    plan.culled_count += 1;
+                    continue;
+                }
+            }
+            let legacy_clip = self.legacy_clip_for(pending.id, &child, origin, scratch);
             if legacy_clip.is_some_and(rect_is_empty) {
                 plan.culled_count += 1;
                 continue;
             }
-            let transformed =
-                pending.ancestor_transformed || self.tree.transform(pending.id).is_some();
-            let in_fixed = pending.ancestor_in_fixed || child.is_fixed_position();
             self.record_fragment(
                 pending.id,
                 origin,
@@ -1076,28 +1381,8 @@ impl<'a> PlanBuilder<'a> {
                 scratch,
             );
             let clip = with_legacy_clip(clip, legacy_clip);
-            let visible = transformed || self.is_visible(&child, origin);
-            if child.is_stacking_context() {
-                let z = child.z_index(self.tree).unwrap_or(0);
-                let item = ContextItem {
-                    id: pending.id,
-                    origin,
-                    clip,
-                    z_index: z,
-                    phase: stacking_context_phase(self.tree, &child),
-                    is_stacking_context: true,
-                    pseudo_group: NO_PSEUDO_GROUP,
-                    visible: true,
-                    transformed,
-                };
-                push_stacking_item(main, z, item);
-                continue;
-            }
             if !visible {
                 plan.culled_count += 1;
-                if self.clips_both_axes(&child) {
-                    continue;
-                }
             }
             let child_clip_ancestor = if child.clips_overflow() {
                 Some(pending.id)
@@ -1110,6 +1395,7 @@ impl<'a> PlanBuilder<'a> {
                     &child,
                     origin,
                     clip,
+                    legacy_clip,
                     visible,
                     in_fixed,
                     transformed,
@@ -1124,12 +1410,9 @@ impl<'a> PlanBuilder<'a> {
             let inline_like = child.is_inline_level() || parent_is_flex_or_grid;
             let atomic = inline_like
                 && (parent_is_flex_or_grid
-                    || self.style_is(&child, |cv| {
-                        use style::values::specified::box_::{DisplayInside, DisplayOutside};
-                        let display = cv.get_box().display;
-                        display.outside() == DisplayOutside::Inline
-                            && display.inside() != DisplayInside::Flow
-                    }));
+                    || self.style_facts(pending.id, &child, &mut scratch.state)
+                        & FACT_ATOMIC_INLINE
+                        != 0);
             let background = ContextItem {
                 id: pending.id,
                 origin,
@@ -1141,7 +1424,6 @@ impl<'a> PlanBuilder<'a> {
                 visible,
                 transformed,
             };
-            let skips_contents = child.skips_contents();
             let lines = if visible && !skips_contents && self.has_lines(&child) {
                 let fg_clip = self.foreground_clip(clip, pending.id, origin, scratch);
                 Some(ContextItem {
@@ -1158,7 +1440,6 @@ impl<'a> PlanBuilder<'a> {
             } else {
                 None
             };
-            let has_children = !skips_contents && child.first_child.is_some();
             let child_group = if atomic && (visible || has_children) {
                 let needs_group = has_children || lines.is_some();
                 let group_index = needs_group.then(|| scratch.alloc_group());
@@ -1190,12 +1471,18 @@ impl<'a> PlanBuilder<'a> {
                 pending.group
             };
             if let Some(first_child) = child.first_child.filter(|_| !skips_contents) {
+                let child_clip =
+                    self.children_clip(pending.id, &child, origin, clip, legacy_clip, scratch);
+                let child_scroll = self.child_scroll_offset(pending.id, child.clips_overflow());
+                let child_is_flex_or_grid =
+                    self.is_flex_or_grid(pending.id, &child, &mut scratch.state);
                 scratch.pending.push(PendingFragment {
                     id: first_child,
                     parent_id: pending.id,
-                    parent_is_flex_or_grid: self.is_flex_or_grid(pending.id),
+                    parent_is_flex_or_grid: child_is_flex_or_grid,
                     parent_origin: origin,
-                    parent_clip: clip,
+                    parent_scroll: child_scroll,
+                    parent_clip: child_clip,
                     clip_ancestor: child_clip_ancestor,
                     ancestor_in_fixed: in_fixed,
                     ancestor_transformed: transformed,
@@ -1212,6 +1499,7 @@ impl<'a> PlanBuilder<'a> {
         child: &Fragment,
         origin: PhysicalPoint,
         clip: Option<ClipInfo>,
+        legacy_clip: Option<PhysicalRect>,
         visible: bool,
         in_fixed: bool,
         transformed: bool,
@@ -1271,17 +1559,48 @@ impl<'a> PlanBuilder<'a> {
             });
         }
         if let Some(first_child) = child.first_child.filter(|_| !skips_contents) {
+            let child_clip = self.children_clip(id, child, origin, clip, legacy_clip, scratch);
+            let child_scroll = self.child_scroll_offset(id, child.clips_overflow());
+            let child_is_flex_or_grid = self.is_flex_or_grid(id, child, &mut scratch.state);
             scratch.pending.push(PendingFragment {
                 id: first_child,
                 parent_id: id,
-                parent_is_flex_or_grid: self.is_flex_or_grid(id),
+                parent_is_flex_or_grid: child_is_flex_or_grid,
                 parent_origin: origin,
-                parent_clip: clip,
+                parent_scroll: child_scroll,
+                parent_clip: child_clip,
                 clip_ancestor,
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
                 group: Some(group_index),
             });
+        }
+    }
+
+    fn children_clip(
+        &mut self,
+        id: FragmentId,
+        fragment: &Fragment,
+        origin: PhysicalPoint,
+        clip: Option<ClipInfo>,
+        legacy_clip: Option<PhysicalRect>,
+        scratch: &mut PlanScratch,
+    ) -> Option<ClipInfo> {
+        if !fragment.clips_overflow() && legacy_clip.is_none() {
+            return clip;
+        }
+        let own = self.clip_info_for(id, origin, scratch);
+        Some(match clip {
+            Some(outer) => outer.intersect(own),
+            None => own,
+        })
+    }
+
+    fn child_scroll_offset(&self, parent_id: FragmentId, clips_overflow: bool) -> PhysicalPoint {
+        if clips_overflow && parent_id != self.root {
+            self.scroll.get(parent_id)
+        } else {
+            PhysicalPoint::default()
         }
     }
 
@@ -1411,59 +1730,56 @@ impl<'a> PlanBuilder<'a> {
         plan.entries.push(entry);
     }
 
-    fn is_flex_or_grid(&self, id: FragmentId) -> bool {
-        self.tree.get(id).is_some_and(|fragment| {
-            self.style_is(fragment, |cv| {
-                use style::values::specified::box_::DisplayInside;
-                matches!(
-                    cv.get_box().display.inside(),
-                    DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
-                )
-            })
-        })
+    fn is_flex_or_grid(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        state: &mut FragmentState,
+    ) -> bool {
+        self.style_facts(id, fragment, state) & FACT_FLEX_OR_GRID != 0
     }
 
-    fn style_is(&self, fragment: &Fragment, test: impl FnOnce(&ComputedValues) -> bool) -> bool {
+    fn is_visible(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        origin: PhysicalPoint,
+        state: &mut FragmentState,
+    ) -> bool {
+        let ink = absolute_ink_rect(self.tree, fragment, origin);
+        rects_intersect(ink, self.viewport_clip)
+            || self.style_facts(id, fragment, state) & FACT_REACHES_OUT != 0
+    }
+
+    fn has_outline(&self, id: FragmentId, fragment: &Fragment, state: &mut FragmentState) -> bool {
+        self.style_facts(id, fragment, state) & FACT_HAS_OUTLINE != 0
+    }
+
+    fn has_clip_path(&self, fragment: &Fragment) -> bool {
+        use style::values::computed::basic_shape::ClipPath;
         self.styles
-            .and_then(|styles| styles.with_style(self.tree, fragment, test))
+            .and_then(|styles| {
+                styles.with_style(self.tree, fragment, |cv| {
+                    !matches!(cv.get_svg().clip_path, ClipPath::None)
+                })
+            })
             .unwrap_or(false)
     }
 
-    fn is_visible(&self, fragment: &Fragment, origin: PhysicalPoint) -> bool {
-        let ink = absolute_ink_rect(self.tree, fragment, origin);
-        rects_intersect(ink, self.viewport_clip)
-            || self.style_is(fragment, |cv| {
-                !cv.get_effects().box_shadow.0.is_empty()
-                    || !cv.get_effects().filter.0.is_empty()
-                    || crate::style_extract::extract_outline(cv).is_some()
-            })
-    }
-
-    fn has_outline(&self, id: FragmentId) -> bool {
-        self.tree.get(id).is_some_and(|fragment| {
-            self.style_is(fragment, |cv| {
-                crate::style_extract::extract_outline(cv).is_some()
-            })
-        })
-    }
-
-    fn has_clip_path(&self, id: FragmentId) -> bool {
-        use style::values::computed::basic_shape::ClipPath;
-        self.tree.get(id).is_some_and(|fragment| {
-            self.style_is(fragment, |cv| {
-                !matches!(cv.get_svg().clip_path, ClipPath::None)
-            })
-        })
-    }
-
     fn schedule_outline(&mut self, entry: &PaintEntry, scratch: &mut PlanScratch) {
-        if entry.phase == PaintPhase::ForegroundAndLines || !self.has_outline(entry.fragment_id) {
+        if entry.phase == PaintPhase::ForegroundAndLines {
+            return;
+        }
+        let Some(fragment) = self.tree.get(entry.fragment_id).copied() else {
+            return;
+        };
+        if !self.has_outline(entry.fragment_id, &fragment, &mut scratch.state) {
             return;
         }
         let mut outline = *entry;
         outline.phase = PaintPhase::Outline;
         let head = self.frame_head(entry.fragment_id, scratch);
-        let base_head = if self.has_clip_path(entry.fragment_id) {
+        let base_head = if self.has_clip_path(&fragment) {
             scratch
                 .state
                 .head_without_own_effect(head, entry.fragment_id)
@@ -1597,7 +1913,11 @@ impl<'a> PlanBuilder<'a> {
             }
             FrameSpec::LegacyClip(fragment_id) => {
                 let origin = self.origin_for(fragment_id, scratch);
-                let rect = match self.legacy_clip_for(fragment_id, origin, scratch) {
+                let fragment = self.tree.get(fragment_id).copied();
+                let legacy = fragment.and_then(|fragment| {
+                    self.legacy_clip_for(fragment_id, &fragment, origin, scratch)
+                });
+                let rect = match legacy {
                     Some(rect) => rect,
                     None => self.clip_info_for(fragment_id, origin, scratch).rect,
                 };
@@ -1633,43 +1953,28 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn child_state(
-        &mut self,
+        &self,
         pending: &PendingFragment,
         child: &Fragment,
-        scratch: &mut PlanScratch,
-    ) -> (PhysicalPoint, Option<ClipInfo>) {
-        let parent_id = pending.parent_id;
-        let parent_overflow_clips = self
-            .tree
-            .get(parent_id)
-            .is_some_and(|parent| parent.clips_overflow());
-        let scroll_offset = if parent_overflow_clips && parent_id != self.root {
-            self.scroll.get(parent_id)
-        } else {
-            PhysicalPoint::default()
-        };
+    ) -> (PhysicalPoint, Option<ClipInfo>, bool) {
         let sticky = sticky_offset_for(self.tree, pending.id, child, self.scroll);
         let mut origin = PhysicalPoint {
-            x: pending.parent_origin.x + child.border_rect.x - scroll_offset.x + sticky.x,
-            y: pending.parent_origin.y + child.border_rect.y - scroll_offset.y + sticky.y,
+            x: pending.parent_origin.x + child.border_rect.x - pending.parent_scroll.x + sticky.x,
+            y: pending.parent_origin.y + child.border_rect.y - pending.parent_scroll.y + sticky.y,
         };
-        if child.is_fixed_position() && parent_id == self.root {
+        if child.is_fixed_position() && pending.parent_id == self.root {
             origin.x += self.root_scroll.x;
             origin.y += self.root_scroll.y;
         }
-        let parent_legacy_clip = self
-            .legacy_clip_for(parent_id, pending.parent_origin, scratch)
-            .is_some();
-        let clip = if parent_overflow_clips || parent_legacy_clip {
-            let inner = self.clip_info_for(parent_id, pending.parent_origin, scratch);
-            Some(match pending.parent_clip {
-                Some(outer) => outer.intersect(inner),
-                None => inner,
-            })
-        } else {
-            pending.parent_clip
+        let transform = self.tree.transform(pending.id);
+        let origin = match transform {
+            Some([a, b, c, d, _, _]) if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] => PhysicalPoint {
+                x: snap_to_pixel(origin.x),
+                y: snap_to_pixel(origin.y),
+            },
+            _ => origin,
         };
-        (self.transform_paint_origin(pending.id, origin), clip)
+        (origin, pending.parent_clip, transform.is_some())
     }
 }
 
@@ -1690,14 +1995,6 @@ fn push_stacking_item(buckets: &mut ContextBuckets, z_index: i32, item: ContextI
         Ordering::Less => buckets.negative.push(item),
         Ordering::Equal => buckets.zero.push(item),
         Ordering::Greater => buckets.positive.push(item),
-    }
-}
-
-fn stacking_context_phase(tree: &FragmentTree, fragment: &Fragment) -> PaintPhase {
-    if fragment.is_positioned() || fragment.z_index(tree).is_some() {
-        PaintPhase::Positioned
-    } else {
-        PaintPhase::BackgroundAndBorders
     }
 }
 
