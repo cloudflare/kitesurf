@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 19:58:34 +0000
+Subject: [PATCH] Precompute input products per dictionary id
+
+Each character recomputed dot(W_i, embedding[id]) for all 108 forward and backward rows. Cache those products lazily per id in a table shared by every segmenter that uses the same model, and add them to the bias before the recurrent product, keeping the same operands and order.
+---
+ src/complex/lstm/matrix.rs |  11 ++-
+ src/complex/lstm/mod.rs    | 150 ++++++++++++++++++++++++++++++++++---
+ src/lib.rs                 |   2 +
+ 3 files changed, 152 insertions(+), 11 deletions(-)
+
+diff --git a/src/complex/lstm/matrix.rs b/src/complex/lstm/matrix.rs
+index a4b439e..4379ad4 100644
+--- a/src/complex/lstm/matrix.rs
++++ b/src/complex/lstm/matrix.rs
+@@ -342,6 +342,15 @@ impl MatrixBorrowedMut<'_, 2> {
+         }
+     }
+
++    /// Overwrite each entry with the bias plus a precomputed input product.
++    pub(super) fn set_b_plus_pre(&mut self, b: MatrixZero<'_, 2>, pre: &[f32]) {
++        debug_assert_eq!(self.dims, b.dims);
++        debug_assert_eq!(self.data.len(), pre.len());
++        for ((dest, bias), &p) in self.data.iter_mut().zip(b.data.iter()).zip(pre.iter()) {
++            *dest = bias + p;
++        }
++    }
++
+     /// Calculate the dot product of a and b, adding the result to self.
+     ///
+     /// Self should be `MxN`; `a`, `O`; and `b`, `MxNxO`.
+@@ -497,7 +506,7 @@ fn unrolled_dot_1(xs: &[f32], ys: &ZeroSlice<f32>) -> f32 {
+ /// `xs` and `ys` must be the same length
+ ///
+ /// (Based on ndarray 0.15.6)
+-fn unrolled_dot_2(xs: &ZeroSlice<f32>, ys: &ZeroSlice<f32>) -> f32 {
++pub(super) fn unrolled_dot_2(xs: &ZeroSlice<f32>, ys: &ZeroSlice<f32>) -> f32 {
+     debug_assert_eq!(xs.len(), ys.len());
+     // eightfold unrolled so that floating point can be vectorized
+     // (even with strict floating point accuracy semantics)
+diff --git a/src/complex/lstm/mod.rs b/src/complex/lstm/mod.rs
+index f13d2cc..0697f3e 100644
+--- a/src/complex/lstm/mod.rs
++++ b/src/complex/lstm/mod.rs
+@@ -6,14 +6,129 @@ use crate::grapheme::GraphemeClusterSegmenterBorrowed;
+ use crate::indices::Utf16Indices;
+ use crate::provider::*;
+ use crate::scaffold::{PotentiallyIllFormedUtf8, RuleBreakType, Utf8, Utf16};
++use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use potential_utf::PotentialUtf8;
++use std::sync::{Mutex, OnceLock};
+ use utf8_iter::{Utf8CharIndices, Utf8Chars};
++use zerovec::ZeroSlice;
+ use zerovec::maps::ZeroMapBorrowed;
++use zerovec::ule::AsULE;
+
+ mod matrix;
+ use matrix::*;
+
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
++pub(crate) struct ModelKey {
++    data: usize,
++    embedding: usize,
++    fw_w: usize,
++    bw_w: usize,
++    ids: usize,
++    rows: usize,
++    embedd_dim: usize,
++    sample: u64,
++}
++
++impl ModelKey {
++    pub(crate) fn new(lstm: &LstmData<'_>) -> Self {
++        let LstmData::Float32(data) = lstm;
++        let embedding = MatrixZero::from(&data.embedding);
++        let fw_w = MatrixZero::from(&data.fw_w);
++        let bw_w = MatrixZero::from(&data.bw_w);
++        let embedding_bits = sample_matrix(embedding.as_slice());
++        let fw_bits = sample_matrix(fw_w.as_slice());
++        let bw_bits = sample_matrix(bw_w.as_slice());
++        Self {
++            data: core::ptr::from_ref(lstm) as usize,
++            embedding: embedding.as_slice().as_ule_slice().as_ptr() as usize,
++            fw_w: fw_w.as_slice().as_ule_slice().as_ptr() as usize,
++            bw_w: bw_w.as_slice().as_ule_slice().as_ptr() as usize,
++            ids: embedding.dim().0,
++            rows: fw_w.dim().0 * fw_w.dim().1,
++            embedd_dim: fw_w.dim().2,
++            sample: embedding_bits.rotate_left(21) ^ fw_bits.rotate_left(42) ^ bw_bits,
++        }
++    }
++}
++
++fn sample_matrix(slice: &ZeroSlice<f32>) -> u64 {
++    let ule = slice.as_ule_slice();
++    let first = ule.first().map_or(0, |v| f32::from_unaligned(*v).to_bits());
++    let last = ule.last().map_or(0, |v| f32::from_unaligned(*v).to_bits());
++    (u64::from(first) << 32) | u64::from(last)
++}
++
++fn compute_pre(
++    embedding: MatrixZero<'_, 1>,
++    fw_w: MatrixZero<'_, 3>,
++    bw_w: MatrixZero<'_, 3>,
++    rows: usize,
++    embedd_dim: usize,
++) -> Option<Box<[f32]>> {
++    let emb = embedding.as_slice();
++    let fw = fw_w.as_slice();
++    let bw = bw_w.as_slice();
++    let mut out = Vec::with_capacity(rows.saturating_mul(2));
++    for row in 0..rows {
++        let range = row * embedd_dim..(row + 1) * embedd_dim;
++        let w_row = fw.get_subslice(range)?;
++        out.push(unrolled_dot_2(emb, w_row));
++    }
++    for row in 0..rows {
++        let range = row * embedd_dim..(row + 1) * embedd_dim;
++        let w_row = bw.get_subslice(range)?;
++        out.push(unrolled_dot_2(emb, w_row));
++    }
++    Some(out.into_boxed_slice())
++}
++
++#[derive(Debug)]
++struct ModelPre {
++    key: ModelKey,
++    pre: Vec<OnceLock<Option<Box<[f32]>>>>,
++}
++
++impl ModelPre {
++    fn get(&self, id: usize) -> Option<&[f32]> {
++        self.pre.get(id)?.get()?.as_deref()
++    }
++
++    fn get_or_fill(
++        &self,
++        id: usize,
++        embedding: MatrixZero<'_, 1>,
++        fw_w: MatrixZero<'_, 3>,
++        bw_w: MatrixZero<'_, 3>,
++    ) -> Option<&[f32]> {
++        let cell = self.pre.get(id)?;
++        cell.get_or_init(|| compute_pre(embedding, fw_w, bw_w, self.key.rows, self.key.embedd_dim))
++            .as_deref()
++    }
++}
++
++static MODEL_PRES: OnceLock<Mutex<Vec<&'static ModelPre>>> = OnceLock::new();
++
++fn model_pre_for(key: ModelKey) -> &'static ModelPre {
++    let list = MODEL_PRES.get_or_init(|| Mutex::new(Vec::new()));
++    let mut guard = match list.lock() {
++        Ok(guard) => guard,
++        Err(poisoned) => poisoned.into_inner(),
++    };
++    if let Some(found) = guard.iter().copied().find(|pre| pre.key == key) {
++        return found;
++    }
++    let pre = ModelPre {
++        key,
++        pre: core::iter::repeat_with(OnceLock::new)
++            .take(key.ids)
++            .collect(),
++    };
++    let leaked = Box::leak(Box::new(pre));
++    guard.push(leaked);
++    leaked
++}
++
+ // A word break iterator using LSTM model. Input string have to be same complex script.
+ #[derive(Debug)]
+ pub(super) struct LstmSegmenterIterator<'data, 's, R: RuleBreakType> {
+@@ -49,6 +164,7 @@ pub(super) struct LstmSegmenter<'data> {
+     timew_bw: MatrixZero<'data, 2>,
+     time_b: MatrixZero<'data, 1>,
+     grapheme: Option<GraphemeClusterSegmenterBorrowed<'data>>,
++    model_pre: &'static ModelPre,
+ }
+
+ impl<'data> LstmSegmenter<'data> {
+@@ -57,6 +173,8 @@ impl<'data> LstmSegmenter<'data> {
+         lstm: &'data LstmData<'data>,
+         grapheme: GraphemeClusterSegmenterBorrowed<'data>,
+     ) -> Self {
++        let key = ModelKey::new(lstm);
++        let model_pre = model_pre_for(key);
+         let LstmData::Float32(lstm) = lstm;
+         let time_w = MatrixZero::from(&lstm.time_w);
+         #[expect(clippy::unwrap_used)] // shape (2, 4, hunits)
+@@ -76,6 +194,7 @@ impl<'data> LstmSegmenter<'data> {
+             timew_bw,
+             time_b: MatrixZero::from(&lstm.time_b),
+             grapheme: (lstm.model == ModelType::GraphemeClusters).then_some(grapheme),
++            model_pre,
+         }
+     }
+
+@@ -227,6 +346,7 @@ struct BiesIterator<'data> {
+     timew_fw: MatrixZero<'data, 2>,
+     timew_bw: MatrixZero<'data, 2>,
+     time_b: MatrixZero<'data, 1>,
++    model_pre: &'static ModelPre,
+     input_seq: core::iter::Enumerate<alloc::vec::IntoIter<u16>>,
+     h_bw: MatrixOwned<2>,
+     curr_fw: MatrixOwned<1>,
+@@ -248,6 +368,7 @@ impl<'data> BiesIterator<'data> {
+             timew_fw,
+             timew_bw,
+             time_b,
++            model_pre,
+             ..
+         }: LstmSegmenter<'data>,
+         input_seq: Vec<u16>,
+@@ -262,14 +383,13 @@ impl<'data> BiesIterator<'data> {
+                 h_bw.as_mut().copy_submatrix::<1>(i + 1, i);
+             }
+             #[expect(clippy::unwrap_used)]
+-            compute_hc(
+-                embedding.submatrix::<1>(g_id as usize).unwrap(), /* shape (dict.len() + 1, hunit), g_id is at most dict.len() */
+-                h_bw.submatrix_mut(i).unwrap(),                   // shape (input_seq.len(), hunits)
+-                c_bw.as_mut(),
+-                bw_w,
+-                bw_u,
+-                bw_b,
+-            );
++            let emb = embedding.submatrix::<1>(g_id as usize).unwrap(); /* shape (dict.len() + 1, hunit), g_id is at most dict.len() */
++            let pre = model_pre
++                .get_or_fill(g_id as usize, emb, fw_w, bw_w)
++                .and_then(|all| all.get(4 * hunits..));
++            #[expect(clippy::unwrap_used)] // shape (input_seq.len(), hunits)
++            let h_bw_i = h_bw.submatrix_mut(i).unwrap();
++            compute_hc(emb, pre, h_bw_i, c_bw.as_mut(), bw_w, bw_u, bw_b);
+         }
+
+         Self {
+@@ -284,6 +404,7 @@ impl<'data> BiesIterator<'data> {
+             timew_fw,
+             timew_bw,
+             time_b,
++            model_pre,
+         }
+     }
+ }
+@@ -295,8 +416,12 @@ impl Iterator for BiesIterator<'_> {
+         let (i, g_id) = self.input_seq.next()?;
+
+         #[expect(clippy::unwrap_used)]
++        let emb = self.embedding.submatrix::<1>(g_id as usize).unwrap(); // shape (dict.len() + 1, hunit), g_id is at most dict.len()
++        let rows = 4 * self.fw_u.dim().1;
++        let pre = self.model_pre.get(g_id as usize).and_then(|all| all.get(..rows));
+         compute_hc(
+-            self.embedding.submatrix::<1>(g_id as usize).unwrap(), // shape (dict.len() + 1, hunit), g_id is at most dict.len()
++            emb,
++            pre,
+             self.curr_fw.as_mut(),
+             self.c_fw.as_mut(),
+             self.fw_w,
+@@ -325,6 +450,7 @@ impl Iterator for BiesIterator<'_> {
+ /// `compute_hc1` implemens the evaluation of one LSTM layer.
+ fn compute_hc<'a>(
+     x_t: MatrixZero<'a, 1>,
++    pre: Option<&[f32]>,
+     mut h_tm1: MatrixBorrowedMut<'a, 1>,
+     mut c_tm1: MatrixBorrowedMut<'a, 1>,
+     w: MatrixZero<'a, 3>,
+@@ -343,7 +469,11 @@ fn compute_hc<'a>(
+
+     let mut s_t = b.to_owned();
+
+-    s_t.as_mut().add_dot_3d_2(x_t, w);
++    if let Some(pre) = pre {
++        s_t.as_mut().set_b_plus_pre(b, pre);
++    } else {
++        s_t.as_mut().add_dot_3d_2(x_t, w);
++    }
+     s_t.as_mut().add_dot_3d_1(h_tm1.as_borrowed(), u);
+
+     #[expect(clippy::unwrap_used)] // first dimension is 4
+diff --git a/src/lib.rs b/src/lib.rs
+index 096550c..1f7206b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -121,6 +121,8 @@
+ //! See [`SentenceSegmenter`] for more examples.
+
+ extern crate alloc;
++#[cfg(not(any(test, doc)))]
++extern crate std;
+
+ mod complex;
+ mod indices;
