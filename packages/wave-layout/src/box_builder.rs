@@ -5,6 +5,8 @@
 //! CSS box tree construction from the DOM flat tree.
 
 use style::counter_style::CounterStyle;
+use std::sync::Arc;
+
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, Image, Quotes};
@@ -26,7 +28,7 @@ use crate::box_tree::{
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
+    extract_box_style, AlignValue, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
     FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
     TextAlign, TrackSize, VerticalAlign, FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT,
     FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
@@ -723,30 +725,7 @@ impl Builder<'_> {
             if let Some(id) = self.tree.style_id_for_computed(key) {
                 return id;
             }
-            let mut style = extract_box_style(computed);
-            let computed_display = *computed.get_box().get_display();
-            if matches!(
-                computed_display,
-                StyloDisplay::RubyBase
-                    | StyloDisplay::RubyBaseContainer
-                    | StyloDisplay::RubyTextContainer
-            ) {
-                style.display = default_display_for_element(el);
-            }
-            // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
-            if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
-                && style.border_collapse == BorderCollapse::Collapse
-            {
-                style.padding = [LengthPct::Px(0.0); 4];
-            }
-            let display = *computed.get_box().get_display();
-            if display.inside() == DisplayInside::WebkitBox {
-                style.display = DisplayMode::Flex;
-                style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
-                    BoxOrient::Vertical => FlexDirection::Column,
-                    _ => FlexDirection::Row,
-                };
-            }
+            let style = element_box_style(el, computed);
             let id = self.tree.push_style(style);
             self.tree.cache_computed_style(key, id);
             id
@@ -2127,10 +2106,50 @@ fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     id
 }
 
+/// The box style of `el`, with what its element or display type changes in the computed style.
+fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
+    let mut style = extract_box_style(computed);
+    let display = *computed.get_box().get_display();
+    if matches!(
+        display,
+        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
+    ) {
+        style.display = default_display_for_element(el);
+    }
+    // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
+    if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
+        && style.border_collapse == BorderCollapse::Collapse
+    {
+        style.padding = [LengthPct::Px(0.0); 4];
+    }
+    if display.inside() == DisplayInside::WebkitBox {
+        style.display = DisplayMode::Flex;
+        style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
+            BoxOrient::Vertical => FlexDirection::Column,
+            _ => FlexDirection::Row,
+        };
+    }
+    // A button that is not a flex or grid container centres its content in the block axis.
+    let flows = !matches!(
+        style.display,
+        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    );
+    if flows && el.ns.is_html() && el.local_name == local_name!("button") {
+        style.align_content = AlignValue::Center;
+        if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+            Arc::make_mut(rare).align_content_unsafe = false;
+        }
+    }
+    style
+}
+
 fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
     doc.with_computed_style(node, |computed| {
         let key = computed as *const _ as usize;
-        let style = extract_box_style(computed);
+        let style = match doc.element(node) {
+            Some(el) => element_box_style(el, computed),
+            None => extract_box_style(computed),
+        };
         if let Some(existing) = tree.style_id_for_computed(key) {
             if tree.style_by_id(existing) == &style {
                 return existing;
