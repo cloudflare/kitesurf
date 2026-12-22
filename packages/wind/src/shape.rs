@@ -523,7 +523,13 @@ pub struct DictEntry {
 pub struct DictObject {
     entries: Vec<DictEntry>,
     index: HashMap<Atom, u32, FxBuildHasher>,
+    live: usize,
 }
+
+/// Slot atom marking a removed entry whose order position is no longer used.
+const REMOVED_ATOM: Atom = Atom::INVALID;
+/// Smallest slot array that is compacted after removals.
+const DICT_COMPACT_MIN: usize = 32;
 
 impl DictObject {
     /// Creates an empty dictionary.
@@ -534,13 +540,13 @@ impl DictObject {
     /// Returns the number of properties.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.live
     }
 
     /// Returns `true` when no properties are present.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live == 0
     }
 
     /// Returns the entry for `atom`.
@@ -563,14 +569,18 @@ impl DictObject {
         self.index.contains_key(&atom)
     }
 
-    /// Iterates entries in insertion order.
+    /// Iterates live entries in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = &DictEntry> {
-        self.entries.iter()
+        self.entries
+            .iter()
+            .filter(|entry| entry.atom != REMOVED_ATOM)
     }
 
-    /// Iterates entries mutably in insertion order.
+    /// Iterates live entries mutably in insertion order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut DictEntry> {
-        self.entries.iter_mut()
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.atom != REMOVED_ATOM)
     }
 
     /// Inserts or replaces a property, preserving the original position on replace.
@@ -595,20 +605,33 @@ impl DictObject {
         let position = self.entries.len() as u32;
         self.entries.push(entry);
         self.index.insert(atom, position);
+        self.live += 1;
         None
     }
 
     /// Removes `atom` while keeping the insertion order of remaining entries.
     pub fn remove(&mut self, atom: Atom) -> Option<DictEntry> {
         let position = self.index.remove(&atom)? as usize;
-        let entry = self.entries.remove(position);
-        self.reindex_from(position);
-        Some(entry)
+        let slot = self.entries.get_mut(position)?;
+        let removed = *slot;
+        *slot = DictEntry {
+            atom: REMOVED_ATOM,
+            flags: PropertyFlags::NONE,
+            value: Value::UNDEFINED,
+            setter: Value::UNDEFINED,
+        };
+        self.live = self.live.saturating_sub(1);
+        if self.entries.len() >= DICT_COMPACT_MIN && self.live * 2 < self.entries.len() {
+            self.compact();
+        }
+        Some(removed)
     }
 
-    fn reindex_from(&mut self, start: usize) {
-        for (offset, entry) in self.entries.iter().enumerate().skip(start) {
-            self.index.insert(entry.atom, offset as u32);
+    fn compact(&mut self) {
+        self.entries.retain(|entry| entry.atom != REMOVED_ATOM);
+        self.index.clear();
+        for (position, entry) in self.entries.iter().enumerate() {
+            self.index.insert(entry.atom, position as u32);
         }
     }
 }
@@ -818,5 +841,38 @@ mod tests {
         assert!(PropertyFlags::ACCESSOR.invalidates_prototype_ic());
         assert!(PropertyFlags::ENUMERABLE.invalidates_prototype_ic());
         assert!(PropertyFlags::DEFAULT.contains(PropertyFlags::CONFIGURABLE));
+    }
+    #[test]
+    fn dict_object_removal_keeps_order_and_compacts() {
+        let mut dict = DictObject::new();
+        let flags = PropertyFlags::DEFAULT;
+        for index in 1..=200u32 {
+            dict.insert(
+                atom(index),
+                flags,
+                Value::from_i32(index as i32),
+                Value::UNDEFINED,
+            );
+        }
+        assert_eq!(dict.len(), 200);
+        for index in 1..=150u32 {
+            assert!(dict.remove(atom(index)).is_some());
+        }
+        assert_eq!(dict.len(), 50);
+        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(order, (151..=200u32).collect::<Vec<_>>());
+        assert_eq!(dict.get(atom(150)), None);
+        assert_eq!(
+            dict.get(atom(151)).map(|e| e.value),
+            Some(Value::from_i32(151))
+        );
+        dict.insert(atom(201), flags, Value::from_i32(201), Value::UNDEFINED);
+        let all: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(&all[all.len() - 2..], &[200, 201]);
+        assert_eq!(dict.len(), 51);
+        for entry in dict.iter_mut() {
+            entry.value = Value::TRUE;
+        }
+        assert_eq!(dict.get(atom(201)).map(|e| e.value), Some(Value::TRUE));
     }
 }

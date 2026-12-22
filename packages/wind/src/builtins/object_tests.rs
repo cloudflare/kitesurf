@@ -904,3 +904,24 @@ fn object_constructor_honours_subclass_new_target() {
         );
     }
 }
+
+#[test]
+fn dictionary_delete_and_array_length_keep_order() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var o={}; for(var i=0;i<100;i++)o['k'+i]=i; for(var i=0;i<100;i+=2)delete o['k'+i]; var ks=Object.keys(o); var r=[ks.length,ks[0],ks[49]]; o.new=1; r.push(Object.keys(o)[50]); r.join(',')",
+            "50,k1,k99,new",
+        ),
+        (
+            "var a=[]; for(var i=0;i<50;i++)a.push(i); a.x=1; a.push(50); a.length",
+            "51",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(
+            crate::eval_fresh(source).expect(source),
+            *expected,
+            "{source}"
+        );
+    }
+}

@@ -148,6 +148,14 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
     if header.aux != 0 && header.shape.is_dynamic() {
         vm.heap.overflows.free_raw(header.aux);
     }
+    if header.kind == ObjectKind::Array {
+        let length_atom = vm.atoms.intern("length");
+        if !dict.contains_key(length_atom) {
+            let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
+            let val = Value::from_number(f64::from(len));
+            dict.insert(length_atom, PropertyFlags::WRITABLE, val, Value::UNDEFINED);
+        }
+    }
     let dict_id = vm.heap.alloc_dict(dict);
     let mut next = header;
     next.shape = ShapeId::DICT;
