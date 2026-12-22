@@ -18,6 +18,7 @@ import type {
   NodeListCls,
   scopedQuerySelector as ScopedQuerySelectorImpl,
   scopedQuerySelectorAll as ScopedQuerySelectorAllImpl,
+  scopedQueryElements as ScopedQueryElementsImpl,
 } from "./collections.js";
 import {
   CDATA_SECTION_NODE,
@@ -595,11 +596,18 @@ export function parseFragmentInContext(...args: Parameters<ParseFragmentInContex
 
 type ScopedQuerySelector = typeof ScopedQuerySelectorImpl;
 type ScopedQuerySelectorAll = typeof ScopedQuerySelectorAllImpl;
+type ScopedQueryElements = typeof ScopedQueryElementsImpl;
 let scopedQuerySelectorFn: ScopedQuerySelector | null = null;
 let scopedQuerySelectorAllFn: ScopedQuerySelectorAll | null = null;
-export function setScopedQueries(qs: ScopedQuerySelector, qsa: ScopedQuerySelectorAll): void {
+let scopedQueryElementsFn: ScopedQueryElements | null = null;
+export function setScopedQueries(
+  qs: ScopedQuerySelector,
+  qsa: ScopedQuerySelectorAll,
+  qse: ScopedQueryElements,
+): void {
   scopedQuerySelectorFn = qs;
   scopedQuerySelectorAllFn = qsa;
+  scopedQueryElementsFn = qse;
 }
 export function scopedQuerySelector(
   ...args: Parameters<ScopedQuerySelector>
@@ -610,6 +618,11 @@ export function scopedQuerySelectorAll(
   ...args: Parameters<ScopedQuerySelectorAll>
 ): ReturnType<ScopedQuerySelectorAll> {
   return wired(scopedQuerySelectorAllFn, "scopedQuerySelectorAll")(...args);
+}
+export function scopedQueryElements(
+  ...args: Parameters<ScopedQueryElements>
+): ReturnType<ScopedQueryElements> {
+  return wired(scopedQueryElementsFn, "scopedQueryElements")(...args);
 }
 
 export let AttrCls: AttrConstructor;

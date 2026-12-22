@@ -47,6 +47,7 @@ import {
 import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
 import {
+  asciiLowercase,
   cssPropCamelToKebab,
   cssPropToCamel,
   styleDeclKey,
@@ -4721,7 +4722,7 @@ function makeNamedNodeMap(
 }
 
 function filterByQualifiedName(candidates: Element[], qname: string): Element[] {
-  const asciiLower = qname.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const asciiLower = asciiLowercase(qname);
   const out: Element[] = [];
   for (const el of candidates) {
     const ns = el.namespaceURI || HTML_NS;
@@ -4737,17 +4738,17 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
 }
 
 function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
-  const all = scopedQuerySelectorAll(rootId, selector);
-  return all.length > 0 ? all[0] : null;
+  return scopedQueryElements(rootId, selector)[0] ?? null;
 }
 
 const pseudoElementRegex =
   /(?<!:)::(?:first-line|first-letter|before|after|placeholder|selection|backdrop|marker|file-selector-button|cue|cue-region|target-text|spelling-error|grammar-error|highlight|part|slotted|view-transition|view-transition-group|view-transition-image-pair|view-transition-old|view-transition-new)(?![a-zA-Z0-9_-])|(?<!:):(?:first-line|first-letter|before|after)(?![a-zA-Z0-9_-])(?!\s*\()/;
 export function selectorHasPseudoElement(selector: string): boolean {
+  if (selector.indexOf(":") < 0) return false;
   return pseudoElementRegex.test(selector);
 }
 
-function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
+function scopedQueryElements(rootId: number, selectorArg: unknown): Element[] {
   let selector: string;
   if (typeof selectorArg === "string") {
     selector = selectorArg;
@@ -4775,15 +4776,14 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
         "SyntaxError",
       );
     }
-    return makeStaticNodeList([]);
+    return [];
   }
-  let ids: number[];
+  let ids: ArrayLike<number>;
   try {
-    ids = Array.from<number>(
+    ids =
       rootId === DOCUMENT_ID
         ? dom.querySelectorAll(selector)
-        : dom.querySelectorAllInSubtree(rootId, selector),
-    );
+        : dom.querySelectorAllInSubtree(rootId, selector);
   } catch (err) {
     throw new DOMException(
       "Failed to execute 'querySelectorAll': '" +
@@ -4794,11 +4794,15 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
     );
   }
   const matches: Element[] = [];
-  for (const id of ids) {
-    const el = elementFor(id);
+  for (let i = 0; i < ids.length; i++) {
+    const el = elementFor(ids[i]);
     if (el) matches.push(el);
   }
-  return makeStaticNodeList(matches);
+  return matches;
+}
+
+function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
+  return makeStaticNodeListFromArray(scopedQueryElements(rootId, selectorArg));
 }
 
 const nodeListLenSym = Symbol.for("kitesurf.nodeListLength");
@@ -4811,20 +4815,23 @@ Object.defineProperty(NodeListCls.prototype, "length", {
   },
 });
 
-/** Creates a NodeList snapshot whose contents do not track later DOM changes. */
-function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCls<T> {
+function makeStaticNodeListFromArray<T extends NodeBase>(snapshot: T[]): NodeListCls<T> {
   // SAFETY: every numeric index and the length slot are installed before return.
   type WritableNodeList = {
     -readonly [K in keyof NodeListCls<T>]: NodeListCls<T>[K];
   } & { [nodeListLenSym]: number };
   const writable = Object.create(NodeListCls.prototype) as WritableNodeList;
-  const snapshot = Array.from(items);
   const n = snapshot.length;
   for (let i = 0; i < n; i++) writable[i] = snapshot[i];
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
   nodeListGetters.set(writable, () => snapshot);
   return writable;
+}
+
+/** Creates a NodeList snapshot whose contents do not track later DOM changes. */
+function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCls<T> {
+  return makeStaticNodeListFromArray(Array.from(items));
 }
 
 export {
@@ -4854,6 +4861,7 @@ export {
   makeStyleSheetList,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   makeStaticNodeList,
   filterByQualifiedName,
 };
