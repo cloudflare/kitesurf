@@ -111,6 +111,7 @@ import {
   getSelection,
 } from "./range.js";
 import { DocumentImpl, DOMImplementationCls, DetachedDocument, XMLDocument } from "./document.js";
+import { CaretPosition } from "./caret-position.js";
 import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 import { XMLSerializer } from "./xml-serializer.js";
 import { NodeFilter, TreeWalker, NodeIterator } from "./traversal.js";
@@ -718,6 +719,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   );
   finalizeInterface(DOMRect, idlInterfaceMeta("DOMRect", { brandOps: true, brandAttrs: true }));
   finalizeInterface(
+    CaretPosition,
+    idlInterfaceMeta("CaretPosition", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
     DOMRectList,
     idlInterfaceMeta("DOMRectList", { brandOps: true, brandAttrs: true }),
   );
@@ -846,6 +851,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DOMRectReadOnly,
     DOMRectList,
     SVGRect: DOMRect,
+    CaretPosition,
     AbstractRange: AbstractRangeImpl,
     Range: RangeImpl,
     StaticRange: StaticRangeImpl,

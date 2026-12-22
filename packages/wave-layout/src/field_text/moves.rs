@@ -14,7 +14,6 @@ use super::paragraphs::Place;
 use super::FieldText;
 use crate::geometry::PhysicalPoint;
 use crate::query::Run;
-use crate::round_grid::LAYOUT_UNIT;
 
 /// A caret in the text that shows, by its byte offset.
 /// A plain offset has no hint, and is at the start of a line rather than behind the one before.
@@ -258,32 +257,17 @@ impl FieldText {
         let Some(line) = self.value.line(place) else {
             return self.value.bytes_on(place).start.into();
         };
-        // Where the direction of the text changes, the ends of two runs meet at one place but have
-        // different offsets. The one in the clicked run counts.
-        let distance = |run: &Run<'_>| (run.x - x).max(x - run.x - run.width).max(0.0);
+        let distance = |run: &Run<'_>| run.distance_to(x - run.x);
         let run = line
             .runs()
             .min_by(|a, b| distance(a).total_cmp(&distance(b)));
         let Some(run) = run else {
             return line.base.into();
         };
-        let carets = run.carets(line.text);
-        let distance = |at: f32| (run.x + at - x).abs();
-        let nearest = carets.iter().map(|&(_, at)| at);
-        let nearest = nearest.min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
-        let nearest = nearest.unwrap_or(0.0);
-        let is_after = (x >= run.x + nearest) != (run.is_rtl() == Some(true));
-        // The spaces at which a line wraps have no width. A click beside them goes behind them all,
-        // and one on the letter before goes in front.
-        let mut here = carets
-            .iter()
-            .filter(|&&(_, at)| (at - nearest).abs() < LAYOUT_UNIT.0);
-        let here = if is_after {
-            here.next_back()
-        } else {
-            here.next()
-        };
-        let offset = here.map_or(run.source.start, |&(offset, _)| offset);
+        let near = run.caret_near(line.text, x - run.x);
+        // A click beside the spaces at which a line wraps goes behind them all, and one on the
+        // letter before goes in front.
+        let offset = if near.is_after { near.last } else { near.first };
         self.caret_on(place, line.base + offset)
     }
 }

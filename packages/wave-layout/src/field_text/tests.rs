@@ -376,3 +376,19 @@ fn the_caret_of_an_empty_field_does_not_follow_the_placeholder() {
     assert_eq!(text.caret_rect(0.into()).x, WIDTH * 0.5);
     assert_eq!(page.click(10.0, 15.0), 0);
 }
+
+#[test]
+fn a_script_finds_a_caret_far_from_the_view() {
+    let mut page = Page::textarea("", &"one\n".repeat(200));
+    let field = page.node("#x");
+    for line in [0, 150] {
+        let (doc, text) = (&page.doc, &mut page.text);
+        let found = page.engine.field_caret_rect(doc, text, field, 4 * line);
+        let wanted = rect(LEFT, TOP + LINE * line as f32, 0.0, LINE);
+        assert_eq!(found, Some(wanted), "line {line}");
+    }
+    let (_, field) = page.field();
+    let lines = field.value.lines_in(0.0..2.0 * LINE);
+    let ranges: Vec<_> = lines.map(|line| line.own_range(&(1..6))).collect();
+    assert_eq!(ranges, [1..6, 0..2], "each paragraph counts from its start");
+}

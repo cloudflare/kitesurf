@@ -176,6 +176,12 @@ export interface BuildDocumentOpts {
   // Reads the page's layout, or gives null while there is none that could be read. The page first
   // has to register its fonts and to leave print.
   readGeometry?: <T>(read: (dom: DomHandle) => T) => T | null;
+  // Carets are a node and an offset in its text. A point is in the viewport, and so is `goal`, a
+  // place along the line or NaN.
+  getCaretFromPoint?: (x: number, y: number) => number[] | null;
+  getCaretRect?: (id: number, offset: number) => number[] | null;
+  getCaretLine?: (id: number, offset: number) => number[] | null;
+  getCaretBeside?: (id: number, offset: number, lines: number, goal: number) => number[] | null;
   getScrollInfoByAuthId?: (id: number) => AuthScrollInfoSnapshot | null;
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
@@ -240,6 +246,10 @@ export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = n
 export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
 export let getRangeRects: BuildDocumentOpts["getRangeRects"];
 export let readGeometry: BuildDocumentOpts["readGeometry"];
+export let getCaretFromPoint: BuildDocumentOpts["getCaretFromPoint"];
+export let getCaretRect: BuildDocumentOpts["getCaretRect"];
+export let getCaretLine: BuildDocumentOpts["getCaretLine"];
+export let getCaretBeside: BuildDocumentOpts["getCaretBeside"];
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;
 export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot | null) | null =
   null;
@@ -710,6 +720,10 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getClientRectsByAuthId = o?.getClientRectsByAuthId;
   getRangeRects = o?.getRangeRects;
   readGeometry = o?.readGeometry;
+  getCaretFromPoint = o?.getCaretFromPoint;
+  getCaretRect = o?.getCaretRect;
+  getCaretLine = o?.getCaretLine;
+  getCaretBeside = o?.getCaretBeside;
   getScrollInfoByAuthId =
     o && typeof o.getScrollInfoByAuthId === "function" ? o.getScrollInfoByAuthId : null;
   getOffsetMetricsByAuthId =

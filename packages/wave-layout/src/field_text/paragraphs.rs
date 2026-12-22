@@ -157,6 +157,11 @@ impl<'a> FieldLine<'a> {
         &self.lines.glyphs
     }
 
+    /// A range of the whole text as the runs and the glyphs of the line count it.
+    pub fn own_range(&self, range: &Range<usize>) -> Range<usize> {
+        range.start.saturating_sub(self.base)..range.end.saturating_sub(self.base)
+    }
+
     pub(super) fn runs(&self) -> impl Iterator<Item = Run<'a>> + 'a {
         let lines = self.lines;
         self.items().iter().filter_map(move |item| lines.run(item))

@@ -23,6 +23,7 @@ use super::{
 use crate::fc::inline::run_font_box;
 use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem};
 use crate::geometry::PhysicalRect;
+use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{extract_box_style, text_white_space, BoxStyle};
 use crate::{BoxId, LayoutEngine};
 
@@ -116,6 +117,15 @@ fn text_style(doc: &Document, node: NodeId) -> Option<BoxStyle> {
         node
     };
     doc.with_computed_style(styled, extract_box_style)
+}
+
+/// The offsets that the caret nearest to a click can have. The spaces at which a line wraps have no
+/// width, so all carets from `first` to `last` are at one place.
+pub(crate) struct NearCaret {
+    pub(crate) first: usize,
+    pub(crate) last: usize,
+    /// Whether the click was on that place or behind it, in reading order.
+    pub(crate) is_after: bool,
 }
 
 pub(crate) struct Run<'a> {
@@ -274,13 +284,22 @@ impl<'a> Run<'a> {
         (-place).max(place - self.width).max(0.0)
     }
 
-    /// The offset of the caret nearest to `place`. A click in a field and one on the page both
-    /// come here, so they agree on what is between two letters.
-    pub(crate) fn caret_near(&self, text: &str, place: f32) -> usize {
-        let distance = |(_, at): &(usize, f32)| (at - place).abs();
-        let carets = self.carets(text).into_iter();
-        let nearest = carets.min_by(|a, b| distance(a).total_cmp(&distance(b)));
-        nearest.map_or(self.source.start, |(offset, _)| offset)
+    /// The carets nearest to `place`. A click in a field and one on the page both come here, so
+    /// they agree on what is between two letters.
+    pub(crate) fn caret_near(&self, text: &str, place: f32) -> NearCaret {
+        let carets = self.carets(text);
+        let distance = |at: f32| (at - place).abs();
+        let places = carets.iter().map(|&(_, at)| at);
+        let nearest = places.min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        let nearest = nearest.unwrap_or(0.0);
+        let is_here = |&&(_, at): &&(usize, f32)| (at - nearest).abs() < LAYOUT_UNIT.0;
+        let mut here = carets.iter().filter(is_here).map(|&(offset, _)| offset);
+        let first = here.next().unwrap_or(self.source.start);
+        NearCaret {
+            first,
+            last: here.next_back().unwrap_or(first),
+            is_after: (place > nearest - LAYOUT_UNIT.0) != (self.is_rtl() == Some(true)),
+        }
     }
 }
 

@@ -312,13 +312,14 @@ fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>
 /// Whether nothing was cascaded between the two, not even to an equal style. Whoever keeps
 /// something made from a style only has to look again if this is false.
 fn are_same_styles(old: &ElementStyles, new: &ElementStyles) -> bool {
-    let first_line = &PseudoElement::FirstLine;
+    let (first_line, selection) = (&PseudoElement::FirstLine, &PseudoElement::Selection);
     generated_styles(old)
         .into_iter()
         .zip(generated_styles(new))
         .chain([
             (old.get_primary(), new.get_primary()),
             (old.pseudos.get(first_line), new.pseudos.get(first_line)),
+            (old.pseudos.get(selection), new.pseudos.get(selection)),
         ])
         .all(|pair| match pair {
             (Some(old), Some(new)) => ServoArc::ptr_eq(old, new),
@@ -2637,7 +2638,41 @@ fn inherited_search_direction(element: WaveNode<'_>) -> ElementSelectorFlags {
     )
 }
 
+/// The `::selection` style that rules give to one element, and which colours they set. The style
+/// alone does not tell, as it has values for all properties.
+pub struct HighlightStyle {
+    pub style: ServoArc<ComputedValues>,
+    pub sets_background: bool,
+    pub sets_color: bool,
+}
+
 impl Document {
+    /// The `::selection` style of `node` itself. What it does not set comes from the one of its
+    /// parent, and not from `node` as it does for other pseudo-elements.
+    pub fn highlight_style(&self, node: NodeId) -> Option<HighlightStyle> {
+        let style = self.probe_pseudo_style(node, PseudoElement::Selection)?;
+        let guard = self.shared_lock.read();
+        let rules = style.rules.as_ref()?;
+        let sets = |wanted: LonghandId| {
+            let mut sources = rules
+                .self_and_ancestors()
+                .filter_map(|rule| rule.style_source());
+            sources.any(|source| {
+                let mut declarations = source.read(&guard).declarations().iter();
+                declarations.any(|declaration| {
+                    matches!(declaration.id(), PropertyDeclarationId::Longhand(id) if id == wanted)
+                })
+            })
+        };
+        let sets_background = sets(LonghandId::BackgroundColor);
+        let sets_color = sets(LonghandId::Color);
+        Some(HighlightStyle {
+            style,
+            sets_background,
+            sets_color,
+        })
+    }
+
     /// Whether the user agent style sheet gives `node` a block start or end margin.
     pub fn has_default_margin(&self, node: NodeId, end: bool) -> bool {
         let Some(el) = self.element(node) else {

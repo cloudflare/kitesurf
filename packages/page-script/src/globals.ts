@@ -2033,6 +2033,7 @@ export function installGlobals(
       "DOMRectReadOnly",
       "DOMRect",
       "DOMRectList",
+      "CaretPosition",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -5400,6 +5401,7 @@ export function installGlobals(
       "DOMRect",
       "DOMRectReadOnly",
       "DOMRectList",
+      "CaretPosition",
       "DOMPoint",
       "DOMPointReadOnly",
       "DOMQuad",

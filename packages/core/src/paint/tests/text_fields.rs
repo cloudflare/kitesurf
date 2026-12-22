@@ -27,6 +27,7 @@ fn page(field: &str) -> DomHandle {
          #field,#ref{{position:absolute;left:10px;margin:0;width:100px;border:0;padding:0;\
          font:20px/24px sans-serif;white-space:pre-wrap}}\
          #field{{top:{FIELD_TOP}px;height:48px;color:transparent;background:white;caret-color:red}}\
+         #field::selection{{background:#3367d1;color:transparent}}\
          #ref{{top:{REFERENCE_TOP}px;visibility:hidden}}</style>\
          {field}<p id=ref>{TEXT}</p>"
     );
@@ -82,7 +83,7 @@ fn is_red(pixel: &[u8]) -> bool {
 }
 
 fn is_highlight(pixel: &[u8]) -> bool {
-    pixel[0] < 220 && pixel[2] > 240
+    pixel[0] < 120 && pixel[2] > 180
 }
 
 #[test]

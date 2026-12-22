@@ -7,7 +7,7 @@
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
 use crate::box_styles::{BoxStyles, PseudoBox};
 use crate::effects_replaced::{extract_mask_spec, pop_effects, push_effects, EffectLayerSpec};
-use crate::selected_text::{source_text, SourceText};
+use crate::selected_text::{source_text, split_selected, SourceText};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
@@ -158,9 +158,6 @@ fn decoration_style(kind: style::values::computed::TextDecorationStyle) -> Decor
         Style::Solid | Style::None => DecorationStyle::Solid,
     }
 }
-
-/// UA default selection highlight colour for text and form controls.
-pub const SELECTION_HIGHLIGHT_COLOR: Rgba8 = Rgba8::new(51, 144, 255, 102);
 
 /// Semantic form control appearance and text payload.
 #[derive(Clone, Debug, PartialEq)]
@@ -2156,6 +2153,8 @@ fn paint_text_run<S: PaintSink>(
         ),
         vert,
         &selected.unwrap_or_default(),
+        text.map_or(Rgba8::TRANSPARENT, SourceText::background)
+            .with_opacity(style.opacity),
     );
     sink.set_glyph_run_style(Some(style.glyph_style));
     let wants_hint = sink.wants_text_run_hint();
@@ -2228,19 +2227,27 @@ fn paint_text_run<S: PaintSink>(
     if let Some(node) = node_id {
         sink.begin_part(*node, PaintPartKind::Text);
     }
-    if let Some(text) = text_hint {
-        sink.begin_text_run_hint(text);
-    }
-    sink.draw_glyph_run(PaintGlyphRun {
-        font_id: *font_id,
-        font_size_px: *font_size_px,
-        color: style.color.with_opacity(style.opacity),
-        baseline_y: by,
-        is_vertical: vert,
-        glyphs: glyph_scratch.as_slice(),
-    });
-    if text_hint.is_some() {
-        sink.end_text_run_hint();
+    let glyphs = glyph_scratch.as_slice();
+    let parts = match text {
+        Some(text) => text.parts(glyphs),
+        None => split_selected(glyphs, &(0..0)).map(|(part, _)| (part, None)),
+    };
+    for (glyphs, selected_color) in parts.into_iter().filter(|(part, _)| !part.is_empty()) {
+        if let Some(text) = text_hint {
+            sink.begin_text_run_hint(text);
+        }
+        let color = selected_color.unwrap_or(style.color);
+        sink.draw_glyph_run(PaintGlyphRun {
+            font_id: *font_id,
+            font_size_px: *font_size_px,
+            color: color.with_opacity(style.opacity),
+            baseline_y: by,
+            is_vertical: vert,
+            glyphs,
+        });
+        if text_hint.is_some() {
+            sink.end_text_run_hint();
+        }
     }
     if node_id.is_some() {
         sink.end_part();
@@ -2530,9 +2537,10 @@ fn paint_text_run_selection<S: PaintSink>(
     line_height: f32,
     vert: bool,
     selected: &Range<f32>,
+    color: Rgba8,
 ) {
     let (start, length) = (selected.start, selected.end - selected.start);
-    if length <= 0.0 {
+    if length <= 0.0 || color.is_transparent() {
         return;
     }
     let highlight = if vert {
@@ -2540,7 +2548,7 @@ fn paint_text_run_selection<S: PaintSink>(
     } else {
         rect(bx + start, line_start, length, line_height)
     };
-    sink.fill_rect(highlight.pixel_snapped(), SELECTION_HIGHLIGHT_COLOR);
+    sink.fill_rect(highlight.pixel_snapped(), color);
 }
 
 /// The chevron that marks a dropdown.
@@ -3242,7 +3250,8 @@ mod tests {
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
         paint_line_boxes_with_context(&mut sink, &tree, &frag, &ctx, &mut budget, &mut Vec::new());
-        let highlight = sink.fills.iter().find(|(_, c)| *c == super::SELECTION_HIGHLIGHT_COLOR).expect("highlight rect");
+        let color = crate::selected_text::Highlight::DEFAULT.background;
+        let highlight = sink.fills.iter().find(|(_, c)| *c == color).expect("highlight rect");
         assert_rect_close(highlight.0, rect(35.0, 20.0, 30.0, 16.0));
         assert!(sink.events.iter().position(|e| *e == "fill").unwrap() < sink.events.iter().position(|e| *e == "glyph").unwrap());
     }

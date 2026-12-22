@@ -8,17 +8,85 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use style::selector_parser::PseudoElement;
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{FragmentTree, LineItem};
 use wave_layout::query::RunText;
 
+use crate::style_extract::{absolute_to_rgba8, current_color, resolve_color};
+use crate::{PaintGlyph, Rgba8};
+
 #[cfg(test)]
 mod tests;
+
+/// The colours of selected text. Without a `color` it keeps the one it has.
+/// The default pair is what a page with no `::selection` colours gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Highlight {
+    pub(crate) background: Rgba8,
+    pub(crate) color: Option<Rgba8>,
+}
+
+impl Highlight {
+    pub(crate) const DEFAULT: Self = Self {
+        background: Rgba8::new(51, 103, 209, 255),
+        color: Some(Rgba8::WHITE),
+    };
+
+    /// The highlight in `element`. Each colour comes from the nearest element whose `::selection`
+    /// sets it. If one does, the default for the other colour no longer applies.
+    pub(crate) fn of(doc: &Document, element: NodeId) -> Self {
+        if !doc.may_have_pseudo_rules(&PseudoElement::Selection) {
+            return Self::DEFAULT;
+        }
+        let (mut background, mut color) = (None, None);
+        let mut current = Some(element);
+        while let Some(id) = current.filter(|_| background.is_none() || color.is_none()) {
+            if let Some(own) = doc.highlight_style(id) {
+                let text = current_color(&own.style);
+                let fill = &own.style.get_background().background_color;
+                let own_background = own.sets_background.then(|| resolve_color(fill, &text));
+                let own_color = own.sets_color.then(|| absolute_to_rgba8(&text));
+                (background, color) = (background.or(own_background), color.or(own_color));
+            }
+            current = flat_parent(doc, id);
+        }
+        if background.is_none() && color.is_none() {
+            return Self::DEFAULT;
+        }
+        Self {
+            background: background.unwrap_or(Rgba8::TRANSPARENT),
+            color,
+        }
+    }
+}
+
+/// Split the glyphs of a run where the selection starts and ends, each part with whether it is
+/// selected. A run has one direction, so its selected glyphs are side by side if there are any.
+pub(crate) fn split_selected<'g>(
+    glyphs: &'g [PaintGlyph],
+    selected: &Range<usize>,
+) -> [(&'g [PaintGlyph], bool); 3] {
+    let is_selected = |glyph: &PaintGlyph| {
+        let end = glyph.source_end.max(glyph.source_start.saturating_add(1));
+        (glyph.source_start as usize) < selected.end && end as usize > selected.start
+    };
+    let first = glyphs.iter().position(is_selected).unwrap_or(glyphs.len());
+    let last = glyphs.iter().rposition(is_selected);
+    let last = last.map_or(first, |last| last + 1);
+    [
+        (&glyphs[..first], false),
+        (&glyphs[first..last], true),
+        (&glyphs[last..], false),
+    ]
+}
 
 pub(crate) struct SourceText<'a> {
     node: NodeId,
     text: Option<RunText<'a>>,
     selected: Option<Range<usize>>,
+    highlight: Highlight,
 }
 
 impl<'a> SourceText<'a> {
@@ -26,12 +94,31 @@ impl<'a> SourceText<'a> {
         let selected = selected_offsets(doc, node);
         let is_needed = wants_text || selected.is_some();
         let text = is_needed.then(|| RunText::of_node(doc, node)).flatten();
+        let element = selected.as_ref().and_then(|_| flat_parent(doc, node));
+        let highlight = element.map_or(Highlight::DEFAULT, |id| Highlight::of(doc, id));
         let selected = text.as_ref().zip(selected);
         Self {
             node,
             selected: selected.map(|(text, offsets)| text.run_range(offsets)),
             text,
+            highlight,
         }
+    }
+
+    pub(crate) fn background(&self) -> Rgba8 {
+        self.highlight.background
+    }
+
+    /// The parts of a run to draw, each with the colour that the selection gives it.
+    /// Text whose colour does not change stays in one part.
+    pub(crate) fn parts<'g>(
+        &self,
+        glyphs: &'g [PaintGlyph],
+    ) -> [(&'g [PaintGlyph], Option<Rgba8>); 3] {
+        let color = self.highlight.color;
+        let selected = self.selected.clone().filter(|_| color.is_some());
+        split_selected(glyphs, &selected.unwrap_or_default())
+            .map(|(part, is_selected)| (part, color.filter(|_| is_selected)))
     }
 
     pub(crate) fn text(&self) -> Option<&str> {

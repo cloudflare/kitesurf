@@ -13,12 +13,14 @@ use wave_layout::geometry::PhysicalRect;
 use wave_layout::LayoutEngine;
 use wave_text::TextContext;
 
-use crate::backgrounds_text::SELECTION_HIGHLIGHT_COLOR;
+use super::Highlight;
 use crate::{ClipShape, DisplayListBuilder, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
 
 #[derive(Default)]
 struct Painted {
     highlights: Vec<PhysicalRect>,
+    fills: Vec<Rgba8>,
+    letters: Vec<(Rgba8, String)>,
     wants_text: bool,
     hint: Option<String>,
     texts: Vec<(String, Vec<Range<u32>>)>,
@@ -32,9 +34,10 @@ impl PaintSink for Painted {
     fn push_opacity(&mut self, _: f32) {}
     fn pop_opacity(&mut self) {}
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
-        if color == SELECTION_HIGHLIGHT_COLOR {
+        if color == Highlight::DEFAULT.background {
             self.highlights.push(rect);
         }
+        self.fills.push(color);
     }
     fn wants_text_run_hint(&self) -> bool {
         self.wants_text
@@ -48,6 +51,8 @@ impl PaintSink for Painted {
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
         let ranges = run.glyphs.iter().map(|g| g.source_start..g.source_end);
         let hint = self.hint.clone().unwrap_or_default();
+        let letters = run.glyphs.iter().filter_map(|g| char::from_u32(g.glyph_id));
+        self.letters.push((run.color, letters.collect()));
         self.texts.push((hint, ranges.collect()));
     }
     fn begin_part(&mut self, _: NodeId, _: PaintPartKind) {}
@@ -109,6 +114,75 @@ impl Page {
         let rects = self.highlights((text, offsets.start), (text, offsets.end));
         rects.iter().map(|rect| (rect.x, rect.width)).collect()
     }
+}
+
+const WHITE: Rgba8 = Rgba8::WHITE;
+const BLACK: Rgba8 = Rgba8::BLACK;
+const RED: Rgba8 = Rgba8::new(255, 0, 0, 255);
+const LIME: Rgba8 = Rgba8::new(0, 255, 0, 255);
+const YELLOW: Rgba8 = Rgba8::new(255, 255, 0, 255);
+
+/// What a selection of the whole text paints: the colours of the highlights, and the letters in
+/// each colour.
+fn colors(css: &str, body: &str) -> (BTreeSet<[u8; 4]>, Vec<(Rgba8, String)>) {
+    let mut page = Page::new(css, body);
+    let before: BTreeSet<_> = page.paint(false).fills.iter().map(|fill| fill.0).collect();
+    let texts = page.texts();
+    let last = *texts.last().expect("text");
+    assert!(page.doc.set_dom_selection(texts[0], 0, last, usize::MAX));
+    let painted = page.paint(false);
+    let fills = painted.fills.iter().map(|fill| fill.0);
+    let letters = painted.letters.into_iter();
+    let letters = letters.filter(|(_, letters)| !letters.trim().is_empty());
+    let trimmed = letters.map(|(color, letters)| (color, letters.trim().to_owned()));
+    let fills = fills.filter(|fill| !before.contains(fill)).collect();
+    (fills, trimmed.collect())
+}
+
+#[test]
+fn the_page_chooses_the_colours_of_its_highlight() {
+    let blue = Highlight::DEFAULT.background;
+    let half_red = Rgba8::new(255, 0, 0, 128);
+    let cases: &[(&str, Option<Rgba8>, Rgba8)] = &[
+        ("", Some(blue), WHITE),
+        ("p::selection{color:red}", None, RED),
+        ("p::selection{background:transparent}", None, BLACK),
+        ("p::selection{background:#ff0}", Some(YELLOW), BLACK),
+        ("p::selection{background:#ff0;color:red}", Some(YELLOW), RED),
+        ("p::selection{background:rgba(255,0,0,.5)}", Some(half_red), BLACK),
+        ("::selection{background:#ff0}", Some(YELLOW), BLACK),
+        ("div::selection{color:lime}", None, LIME),
+        ("p::selection{cursor:help}", Some(blue), WHITE),
+        ("a::selection{color:red}", Some(blue), WHITE),
+    ];
+    for &(css, background, color) in cases {
+        let (fills, letters) = colors(css, "<div><p id=x>one <b>two</b></p></div>");
+        let background: BTreeSet<_> = background.iter().map(|fill| fill.0).collect();
+        assert_eq!(fills, background, "{css}");
+        let wanted = ["one", "two"].map(|text| (color, text.to_owned()));
+        assert_eq!(letters, wanted, "{css}");
+    }
+}
+
+#[test]
+fn a_highlight_inherits_from_the_one_of_the_parent() {
+    let css = "p::selection{background:#ff0}b::selection{color:lime}b{color:red}i{color:blue}";
+    let body = "<p id=x>one <b>two <i>six</i></b> end</p>";
+    let (fills, letters) = colors(css, body);
+    assert_eq!(fills, BTreeSet::from([YELLOW.0]), "the colour of the paragraph");
+    let wanted = [(BLACK, "one"), (LIME, "two"), (LIME, "six"), (BLACK, "end")];
+    assert_eq!(letters, wanted.map(|(color, text)| (color, text.to_owned())));
+}
+
+#[test]
+fn only_selected_letters_change_their_colour() {
+    let mut page = Page::new("", "<p id=x>\n   abcdef</p>");
+    let text = page.texts()[0];
+    assert!(page.doc.set_dom_selection(text, 6, text, 8));
+    let painted = page.paint(true);
+    let wanted = [(BLACK, "ab"), (WHITE, "cd"), (BLACK, "ef")];
+    assert_eq!(painted.letters, wanted.map(|(color, text)| (color, text.to_owned())));
+    assert_eq!(glyph_texts(&painted), ["a", "b", "c", "d", "e", "f"]);
 }
 
 /// The pixels that rects cover, on which line. A highlight is as high as its line and the rect of

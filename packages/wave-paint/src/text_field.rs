@@ -13,7 +13,8 @@ use wave_layout::field_text::{FieldText, CARET_WIDTH};
 use wave_layout::fragment::{Fragment, FragmentGlyph, FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 
-use crate::backgrounds_text::{glyph_run_style, paint_control_box, SELECTION_HIGHLIGHT_COLOR};
+use crate::backgrounds_text::{glyph_run_style, paint_control_box};
+use crate::selected_text::{split_selected, Highlight};
 use crate::style_extract::{accent_color, caret_color};
 use crate::{
     control_text_color, draws_native_box, local_to_abs, placeholder_color, shift_rect, ClipShape,
@@ -31,6 +32,12 @@ pub(crate) struct TextField<'a> {
     pub scroll: PhysicalPoint,
     pub bounds: PhysicalRect,
     pub provider: Option<&'a dyn PaintResourceProvider>,
+}
+
+struct Letters {
+    color: Rgba8,
+    selected: Range<usize>,
+    selected_color: Rgba8,
 }
 
 impl TextField<'_> {
@@ -73,13 +80,27 @@ impl TextField<'_> {
         };
         let (anchor, caret) = self.text.selection(self.doc, self.node);
         let selected = anchor.min(caret.offset)..anchor.max(caret.offset);
+        let highlight = (!selected.is_empty()).then(|| Highlight::of(self.doc, self.node));
+        let background = highlight.map_or(Rgba8::TRANSPARENT, |highlight| highlight.background);
         let top = clip.y - origin.y;
         let rows = top..top + clip.height;
         for letters in self.text.letter_rects(&selected, rows.clone()) {
             let letters = shift_rect(letters, origin.x, origin.y).pixel_snapped();
-            sink.fill_rect(letters, SELECTION_HIGHLIGHT_COLOR);
+            if !background.is_transparent() {
+                sink.fill_rect(letters, background);
+            }
         }
-        self.paint_lines(sink, origin, rows);
+        let color = if self.text.shows_placeholder() {
+            placeholder_color(self.doc, self.node)
+        } else {
+            control_text_color(self.style)
+        };
+        let letters = Letters {
+            color,
+            selected: selected.clone(),
+            selected_color: highlight.and_then(|own| own.color).unwrap_or(color),
+        };
+        self.paint_lines(sink, origin, rows, &letters);
         let has_focus = self.doc.get_focussed_node_id() == Some(self.node);
         if has_focus && selected.is_empty() {
             let caret = self.text.caret_rect(caret);
@@ -95,21 +116,26 @@ impl TextField<'_> {
         }
     }
 
-    fn paint_lines<S: PaintSink>(&self, sink: &mut S, origin: PhysicalPoint, rows: Range<f32>) {
-        let color = if self.text.shows_placeholder() {
-            placeholder_color(self.doc, self.node)
-        } else {
-            control_text_color(self.style)
-        };
+    fn paint_lines<S: PaintSink>(
+        &self,
+        sink: &mut S,
+        origin: PhysicalPoint,
+        rows: Range<f32>,
+        letters: &Letters,
+    ) {
         let mut glyphs = Vec::new();
         sink.set_glyph_run_style(self.style.map(|cv| glyph_run_style(self.provider, cv)));
         for line in self.text.shown_lines(rows) {
+            let letters = Letters {
+                selected: line.own_range(&letters.selected),
+                ..*letters
+            };
             let start = PhysicalPoint {
                 x: origin.x,
                 y: snap_to_pixel(origin.y + line.top() + line.baseline()),
             };
             for item in line.items() {
-                paint_run(sink, line.glyphs(), item, start, color, &mut glyphs);
+                paint_run(sink, line.glyphs(), item, start, &letters, &mut glyphs);
             }
         }
         sink.set_glyph_run_style(None);
@@ -121,7 +147,7 @@ fn paint_run<S: PaintSink>(
     line_glyphs: &[FragmentGlyph],
     item: &LineItem,
     start: PhysicalPoint,
-    color: Rgba8,
+    letters: &Letters,
     glyphs: &mut Vec<PaintGlyph>,
 ) {
     let LineItem::TextRun {
@@ -149,15 +175,19 @@ fn paint_run<S: PaintSink>(
         });
         pen += glyph.advance;
     }
-    if glyphs.is_empty() {
-        return;
+    let parts = split_selected(glyphs, &letters.selected).into_iter();
+    for (glyphs, is_selected) in parts.filter(|(part, _)| !part.is_empty()) {
+        sink.draw_glyph_run(PaintGlyphRun {
+            font_id: *font_id,
+            font_size_px: *font_size_px,
+            color: if is_selected {
+                letters.selected_color
+            } else {
+                letters.color
+            },
+            baseline_y: start.y,
+            is_vertical: false,
+            glyphs,
+        });
     }
-    sink.draw_glyph_run(PaintGlyphRun {
-        font_id: *font_id,
-        font_size_px: *font_size_px,
-        color,
-        baseline_y: start.y,
-        is_vertical: false,
-        glyphs,
-    });
 }

@@ -6,10 +6,12 @@
 //! to count in the DOM, where the markup is indented.
 
 use super::inline_eviction::{is_evicted, setup_with};
+use crate::layout::caret_moves::{caret_on_line_of, caret_rect};
 use crate::layout::client_rects::range_rects;
 use crate::layout::hit_test::caret_at;
 use crate::test_support::query_selector_id;
 use crate::DomHandle;
+use wave_layout::query::LineStep;
 
 const SPACE: usize = "\n          ".len();
 
@@ -54,6 +56,42 @@ fn offscreen_text_gets_its_highlight_when_it_comes_into_view() {
         scene
     });
     assert!(plain != selected, "the selection is not painted");
+}
+
+#[test]
+fn a_caret_goes_down_through_text_without_lines() {
+    let [keep, evict] = both();
+    for dom in [&keep, &evict] {
+        let text_in = |row: usize| {
+            let texts = dom.child_ids(query_selector_id(dom, &format!("#p{row}")));
+            dom.resolve_node_id(texts[0]).expect("text")
+        };
+        let offset = SPACE + 5;
+        let (mut caret, mut goal) = ((text_in(0), offset), None);
+        for row in 1..200 {
+            let mut doc = dom.doc_for_test().borrow_mut();
+            let next = caret_on_line_of(&mut doc, caret, LineStep::Next, goal);
+            let (found, at) = next.expect("a next row");
+            assert_eq!(found, (text_in(row), offset), "row {row}");
+            (caret, goal) = (found, Some(at));
+        }
+    }
+}
+
+#[test]
+fn the_caret_rect_of_a_field_is_where_a_click_finds_it() {
+    let html = "<!DOCTYPE html><style>body{margin:0}textarea{font:16px/20px monospace;width:90px;\
+        height:80px;padding:3px;border:2px solid}</style><textarea>caf\u{e9} and more</textarea>";
+    let dom = setup_with(html, None);
+    let field = dom.resolve_node_id(query_selector_id(&dom, "textarea"));
+    let field = field.expect("field");
+    let mut doc = dom.doc_for_test().borrow_mut();
+    for offset in 0..=13 {
+        let rect = caret_rect(&mut doc, (field, offset)).expect("a caret has a rect");
+        assert_eq!((rect.width, rect.height), (0.0, 20.0));
+        let caret = caret_at(&mut doc, rect.x, rect.y + 10.0);
+        assert_eq!(caret, Some((field, offset)));
+    }
 }
 
 #[test]

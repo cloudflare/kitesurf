@@ -17,7 +17,7 @@ use crate::query::{
 };
 use crate::FragmentId;
 
-fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
+pub(crate) fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
     let Some(root) = tree.root() else {
         return;
     };
@@ -296,7 +296,7 @@ pub(crate) fn hit_candidates<'a>(
         .flat_map(|(inline, base)| inline.into_iter().chain([base]))
 }
 
-fn has_vertical_lines(tree: &FragmentTree, fragment: &Fragment) -> bool {
+pub(crate) fn has_vertical_lines(tree: &FragmentTree, fragment: &Fragment) -> bool {
     let lines = tree.lines_for(fragment).iter();
     let mut items = lines.flat_map(|line| tree.line_items(line));
     let first = items.find_map(|item| match item {
@@ -306,32 +306,14 @@ fn has_vertical_lines(tree: &FragmentTree, fragment: &Fragment) -> bool {
     first == Some(true)
 }
 
-/// A caret in `fragment`, and how far away the point is along the line. Boxes side by side have
-/// lines at the same height, so only that tells which of them the point is in.
-fn caret_in_fragment(
-    tree: &FragmentTree,
-    doc: &wave_dom::Document,
-    fragment: &Fragment,
-    lx: f32,
-    ly: f32,
-) -> Option<(f32, (NodeId, usize))> {
-    let is_vertical = has_vertical_lines(tree, fragment);
-    let line = tree.lines_for(fragment).iter().find(|line| {
-        let (at, start, size) = if is_vertical {
-            (lx, line.rect.x, line.rect.width)
-        } else {
-            (ly, line.rect.y, line.rect.height)
-        };
-        at >= start && at < start + size
-    })?;
-    let (along, box_length) = if is_vertical {
-        (ly, fragment.border_rect.height)
-    } else {
-        (lx, fragment.border_rect.width)
-    };
-    // A `<br>` leaves an empty run at the end of its line too, but it has no offsets, so the caret
-    // has to stay in the text beside it.
-    let runs = tree.line_items(line).iter().filter_map(|item| {
+/// The runs of text nodes on a line. A `<br>` leaves an empty run at the end of its line too, but
+/// it has no offsets, so a caret has to stay in the text beside it.
+pub(crate) fn text_runs<'a>(
+    tree: &'a FragmentTree,
+    doc: &'a wave_dom::Document,
+    line: &LineBox,
+) -> impl Iterator<Item = (NodeId, Run<'a>)> + 'a {
+    tree.line_items(line).iter().filter_map(move |item| {
         let LineItem::TextRun {
             node_id: Some(node),
             ..
@@ -341,14 +323,62 @@ fn caret_in_fragment(
         };
         doc.text(*node)?;
         Some((*node, Run::new(tree.glyphs(), item)?))
-    });
+    })
+}
+
+/// The caret on a line that is nearest to a place along it, and how far that is from its text.
+/// Where the direction of the text changes, the run that the place is in decides.
+pub(crate) fn caret_on_line(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    line: &LineBox,
+    is_vertical: bool,
+    along: f32,
+) -> Option<(f32, (NodeId, usize))> {
     let place = |run: &Run<'_>| along - if is_vertical { run.y } else { run.x };
     let distance = |run: &Run<'_>| run.distance_to(place(run));
+    let runs = text_runs(tree, doc, line);
     let (node, run) = runs.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
     let text = RunText::of_node(doc, node)?;
-    let caret = text.caret_offset(run.caret_near(text.text(), place(&run)));
+    let caret = text.caret_offset(run.caret_near(text.text(), place(&run)).first);
+    Some((distance(&run), (node, caret)))
+}
+
+/// A caret in `fragment`, and how far away the point is along the line. A point in its box counts
+/// as on the nearest line. Others need a line at their height, as boxes side by side have.
+fn caret_in_fragment(
+    tree: &FragmentTree,
+    doc: &wave_dom::Document,
+    fragment: &Fragment,
+    lx: f32,
+    ly: f32,
+) -> Option<(f32, (NodeId, usize))> {
+    let is_vertical = has_vertical_lines(tree, fragment);
+    let (width, height) = (fragment.border_rect.width, fragment.border_rect.height);
+    let is_inside = rect_contains(rect(0.0, 0.0, width, height), crate::query::point(lx, ly));
+    let (along, box_length, across) = if is_vertical {
+        (ly, height, lx)
+    } else {
+        (lx, width, ly)
+    };
+    let rows = |line: &LineBox| {
+        let rect = line.rect;
+        if is_vertical {
+            rect.x..rect.x + rect.width
+        } else {
+            rect.y..rect.y + rect.height
+        }
+    };
+    let gap = |line: &LineBox| (rows(line).start - across).max(across - rows(line).end);
+    let lines = tree.lines_for(fragment);
+    let line = lines.iter().find(|line| rows(line).contains(&across));
+    let line = line.or_else(|| {
+        let nearest = lines.iter().min_by(|a, b| gap(a).total_cmp(&gap(b)));
+        nearest.filter(|_| is_inside)
+    })?;
+    let (from_text, caret) = caret_on_line(tree, doc, line, is_vertical, along)?;
     let from_box = (along - along.clamp(0.0, box_length.max(0.0))).abs();
-    Some((distance(&run).min(from_box), (node, caret)))
+    Some((from_text.min(from_box), caret))
 }
 
 fn caret_in_letter_beside(

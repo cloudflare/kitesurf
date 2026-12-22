@@ -944,6 +944,9 @@ impl WaveDoc {
         let mut paints_outside_boxes = false;
         let mut has_untracked_mutation = false;
         let mut moves = !svgs.repainted.is_empty();
+        let shows_selection =
+            self.dom.text_selection().is_some() || self.dom.get_focussed_node_id().is_some();
+        let mut has_new_highlight = false;
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
         let mut compared = FxHashSet::default();
@@ -964,6 +967,7 @@ impl WaveDoc {
             let Some(new) = new_all.get_primary() else {
                 continue;
             };
+            has_new_highlight |= shows_selection && highlight_changed(old_all, &new_all);
             let filter_reach = filter_reach(&new_all);
             if filter_reach > 0.0 {
                 self.filter_reaches.insert(id, filter_reach);
@@ -1051,6 +1055,13 @@ impl WaveDoc {
             }
         }
         self.moves_without_layout = self.moves_without_layout.wrapping_add(u32::from(moves));
+        if has_new_highlight {
+            // Selected text inherits its colours from here, and no list of nodes names it.
+            // Stylo does not count the style of a highlight as a change of the element.
+            damage.insert(Damage::PAINT);
+            self.dom.mark_damage(Damage::PAINT);
+            paints_outside_boxes = true;
+        }
         for root in svgs.repainted {
             changed_nodes.push(root);
             paint_nodes.push(root);
@@ -4084,6 +4095,17 @@ fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
     let element = dom.element(id)?;
     let data = element.stylo_data.borrow();
     Some(data.styles.clone())
+}
+
+/// Whether `::selection` rules give an element other colours than before. Matching the same rules
+/// again makes a new style each time, so the styles themselves do not tell.
+fn highlight_changed(old: &ElementStyles, new: &ElementStyles) -> bool {
+    let colors = |styles: &ElementStyles| {
+        let style = styles.pseudos.get(&PseudoElement::Selection)?;
+        let background = style.get_background().background_color.clone();
+        Some((background, style.get_inherited_text().color))
+    };
+    colors(old) != colors(new)
 }
 
 /// Whether nothing that a replaced element draws can be outside of its box. Damage rects are

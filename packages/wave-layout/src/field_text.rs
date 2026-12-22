@@ -12,7 +12,9 @@ use std::rc::Rc;
 use style::values::computed::UnicodeBidi;
 use wave_dom::element::{CaretHint, FormControlState};
 use wave_dom::{Document, NodeId};
-use wave_text::bidi_segment::{utf8_to_utf16_offset, OverflowWrap, WhiteSpaceMode};
+use wave_text::bidi_segment::{
+    utf16_to_utf8_offset, utf8_to_utf16_offset, OverflowWrap, WhiteSpaceMode,
+};
 use wave_text::TextContext;
 
 use crate::box_builder::inline_text_style_id;
@@ -20,7 +22,7 @@ use crate::box_tree::{BoxTree, StyleId};
 use crate::fc::inline::{computed_unicode_bidi, node_language};
 use crate::fragment::{Fragment, FragmentTree};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
-use crate::query::{fragment_to_viewport, mat_apply, mat_invert, rect};
+use crate::query::{fragment_to_viewport, mat_apply, mat_invert, rect, transform_local_rect};
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{BoxStyle, DisplayMode, LengthPct, OverflowMode};
 use crate::{FragmentId, LayoutEngine};
@@ -379,8 +381,7 @@ impl FieldText {
     pub fn letter_rects(&self, range: &Range<usize>, rows: Range<f32>) -> Vec<PhysicalRect> {
         let mut rects = Vec::new();
         for line in self.value.lines_in(rows) {
-            let start = range.start.saturating_sub(line.base);
-            let end = range.end.saturating_sub(line.base);
+            let Range { start, end } = line.own_range(range);
             for run in line.runs() {
                 let part = start.max(run.source.start)..end.min(run.source.end);
                 if part.is_empty() {
@@ -622,6 +623,31 @@ impl LayoutEngine {
         let is_fixed = matches!(style.overflow_y, OverflowMode::Hidden | OverflowMode::Clip);
         let height = field.padding_rect(&self.fragments).height;
         (is_multiline && !is_fixed).then_some(height * PAGE_SHARE)
+    }
+
+    /// The viewport rect of the caret at a UTF-16 offset in the value of the text field `node`. It
+    /// has no width, and other nodes have none. A script gives a plain offset, so it has no hint.
+    pub fn field_caret_rect(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        node: NodeId,
+        offset: usize,
+    ) -> Option<PhysicalRect> {
+        let (id, field) = self.fragments.field_of(node)?;
+        let shown = read(doc, node, |content| {
+            let end = utf16_to_utf8_offset(content.value, offset);
+            content.shown(&content.value[..end]).len()
+        })?;
+        let rows = field.value.rows_around(shown, 0.0);
+        self.shape_field(doc, text, id, &rows);
+        let text = self.fragments.field_text(id)?;
+        let to_viewport = fragment_to_viewport(&self.fragments, id, Some(&self.scroll))?;
+        let field = self.fragments.get(id)?;
+        let origin = text.origin(&self.fragments, field, self.scroll.get(id));
+        let caret = text.caret_rect(shown.into());
+        let caret = rect(origin.x + caret.x, origin.y + caret.y, 0.0, caret.height);
+        Some(transform_local_rect(to_viewport, caret))
     }
 
     /// Scroll the text field `node` to its caret, and return whether it moved. Only the user and

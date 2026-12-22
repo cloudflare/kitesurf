@@ -156,6 +156,7 @@ fn a_caret_goes_to_the_box_that_the_point_is_in() {
     assert_eq!(offset(113.0, 15.0), (texts[1], 1));
     assert_eq!(offset(161.0, 15.0), (texts[2], 1));
     assert_eq!(offset(113.0, 45.0), (texts[3], 2));
+    assert_eq!(offset(13.0, 45.0), (texts[0], 1), "below its only line");
 }
 
 #[test]

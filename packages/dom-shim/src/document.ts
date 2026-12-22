@@ -128,6 +128,7 @@ import {
   elementsFromPointForRoot,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
+import { caretPositionFromPoint, caretRangeFromPoint } from "./caret-position.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
@@ -1628,6 +1629,16 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   elementsFromPoint(x: number, y: number): Element[] {
     return elementsFromPointForRoot(x, y, this);
   }
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): ReturnType<typeof caretPositionFromPoint> {
+    return caretPositionFromPoint(arguments.length, x, y, options);
+  }
+  caretRangeFromPoint(x?: number, y?: number): ReturnType<typeof caretRangeFromPoint> {
+    return caretRangeFromPoint(x, y);
+  }
 }
 
 deferReactions(DocumentImpl.prototype, ["adoptNode", "execCommand"]);
@@ -2863,6 +2874,12 @@ class DetachedDocument implements Idl.Document {
     return [];
   }
   set adoptedStyleSheets(_v) {}
+  caretPositionFromPoint(_x: number, _y: number): null {
+    return null;
+  }
+  caretRangeFromPoint(_x?: number, _y?: number): null {
+    return null;
+  }
   getSelection(): null {
     return null;
   }

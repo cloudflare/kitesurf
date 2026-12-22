@@ -68,6 +68,46 @@ test("a selection gives the text that is rendered", async ({ page }) => {
   });
 });
 
+test("a selection of a whole element gives its text as it is shown", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const read = (html: string, selector: string) =>
+    page.evaluate(
+      (markup: string, root: string) => {
+        document.body.innerHTML = markup;
+        const selection = getSelection()!;
+        selection.selectAllChildren(document.querySelector(root)!);
+        return selection.toString();
+      },
+      html,
+      selector,
+    );
+  const cells = "<table><tr><td>a<td>b<tr><td>c<td>d</table>";
+  expect(await read(cells, "table")).toBe("\na\tb\nc\td\n");
+  expect(await read('<p style="text-transform:uppercase">stra\u00dfe</p>', "p")).toBe("STRASSE");
+  const capitals = '<p style="text-transform:capitalize">on<b>e two</b> don\'t</p>';
+  expect(await read(capitals, "p")).toBe("One Two Don't");
+  expect(await read("<p>a</p><p>b</p>", "body")).toBe("a\n\nb");
+  expect(await read("<div>a<br></div><div>b</div>", "body")).toBe("a\nb");
+  expect(await read("<ul><li>x<li>y</ul>", "ul")).toBe("x\ny");
+  const hidden =
+    '<div>one <b>two</b><span style="display:none">hid</span> ' +
+    '<i style="visibility:hidden">vis</i> <button>btn</button> ' +
+    "<input value=val><textarea>ta</textarea></div>";
+  expect(await read(hidden, "div")).toBe("one two  btn ");
+  const images = "<p>a</p> <img> <p>b</p>";
+  expect(await read(images, "body")).toBe("a\n\nb");
+});
+
+test("a selection from the middle of a capitalized word keeps its letters", async ({ page }) => {
+  await setContent(page, '<p id="p" style="text-transform:capitalize">one two</p>');
+  const text = await page.evaluate(() => {
+    const node = document.getElementById("p")!.firstChild!;
+    getSelection()!.setBaseAndExtent(node, 1, node, 5);
+    return getSelection()!.toString();
+  });
+  expect(text).toBe("ne T");
+});
+
 test("a drag selects the letters under the mouse", async ({ page, cdpSession }) => {
   await setContent(page, PAGE);
   const place = (id: string, offset: number) =>

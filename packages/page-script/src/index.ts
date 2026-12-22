@@ -4407,6 +4407,20 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         getRangeRects: (startId: number, startOffset: number, endId: number, endOffset: number) =>
           readViewportRects((dom) => dom.rangeRects(startId, startOffset, endId, endOffset)),
         readGeometry,
+        getCaretFromPoint: (x: number, y: number) =>
+          readGeometry((dom) => {
+            const caret: unknown = dom.caretFromPoint(x + state.scrollX, y + state.scrollY);
+            return Array.isArray(caret) ? caret.map(Number) : null;
+          }),
+        getCaretRect: (id: number, offset: number) =>
+          readViewportRects((dom) => dom.caretRect(id, offset)),
+        getCaretLine: (id: number, offset: number) =>
+          readGeometry((dom) => Array.from(dom.caretLine(id, offset) ?? [])),
+        getCaretBeside: (id: number, offset: number, lines: number, goal: number) =>
+          readGeometry((dom) => {
+            const caret = dom.caretBeside(id, offset, lines, goal);
+            return caret ? Array.from(caret) : null;
+          }),
         getScrollInfoByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
           const paint = geometryDom();
