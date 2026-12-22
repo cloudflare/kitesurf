@@ -4,6 +4,7 @@
 
 //! Element snapshots for precise style invalidation.
 
+use std::iter::once;
 use std::sync::OnceLock;
 
 use markup5ever::{local_name, ns, LocalName, Namespace};
@@ -56,11 +57,8 @@ impl Document {
         if !self.has_computed_style(node) {
             return Some("no computed style yet");
         }
-        if self.has_shadow_roots() {
-            return Some("shadow roots present");
-        }
-        if self.node_or_ancestor_is_slotted(node) {
-            return Some("slotted node");
+        if self.has_far_shadow_rules() {
+            return Some("a shadow tree reads other elements than those it matches");
         }
         if self.has_auto_dir_scope_above(node) {
             return Some("auto-dir scope above node");
@@ -80,11 +78,8 @@ impl Document {
         if local == &local_name!("contenteditable") {
             return Some("contenteditable changes descendant state");
         }
-        if local == &local_name!("slot")
-            || local == &local_name!("part")
-            || local == &local_name!("exportparts")
-        {
-            return Some("shadow matching attribute");
+        if local == &local_name!("exportparts") {
+            return Some("exportparts changes what is a part");
         }
         if local == &local_name!("disabled")
             && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"))
@@ -117,21 +112,11 @@ impl Document {
             .is_some_and(|el| el.stylo_data.borrow().styles.get_primary().is_some())
     }
 
-    fn node_or_ancestor_is_slotted(&self, node: NodeId) -> bool {
-        let mut current = Some(node);
-        while let Some(id) = current {
-            if self.assigned_slot.contains_key(&id) {
-                return true;
-            }
-            current = self.links(id).and_then(|links| links.parent);
-        }
-        false
-    }
-
     pub(crate) fn has_auto_dir_scope_above(&self, node: NodeId) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
-            if self.is_auto_dir_scope(id) {
+            let mut nodes = once(id).chain(self.slots_around(id));
+            if nodes.any(|node| self.is_auto_dir_scope(node)) {
                 return true;
             }
             current = self.links(id).and_then(|links| links.parent);

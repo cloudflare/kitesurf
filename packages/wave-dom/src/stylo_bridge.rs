@@ -16,6 +16,7 @@ use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Names
 use rustc_hash::FxHashMap;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BLOOM_HASH_MASK;
+use selectors::context::SelectorCaches;
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
 use selectors::parser::Component;
 use selectors::sink::Push;
@@ -72,6 +73,7 @@ use style::values::{AtomIdent, AtomString};
 use style::Atom;
 use stylo_dom::ElementState;
 
+use crate::child_lists::LastIndex;
 use crate::element::{
     ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
@@ -97,6 +99,7 @@ thread_local! {
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
         const { RefCell::new(Vec::new()) };
+    static LAST_INDEXES: RefCell<Vec<(NodeId, LastIndex)>> = const { RefCell::new(Vec::new()) };
     static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static FIRST_STYLED: Cell<bool> = const { Cell::new(false) };
@@ -111,7 +114,12 @@ thread_local! {
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
+    /// What the slots took that were asked for since the guard was made. There is none outside of
+    /// `handle_snapshots`, as the slots can take other nodes by then.
+    static SLOTTED_NODES: RefCell<Option<SlottedNodes>> = const { RefCell::new(None) };
 }
+
+type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
 
 #[cfg(test)]
 thread_local! {
@@ -399,6 +407,10 @@ impl<'a> WaveNode<'a> {
         unsafe {
             if let Some(el) = (*ptr).element_mut(self.node_id()) {
                 el.or_selector_flags(flags);
+            } else if let Some(payload) = (*ptr).shadow_payload_idx(self.node_id()) {
+                if let Some(data) = (*ptr).shadows.get_mut(payload) {
+                    data.selector_flags |= flags;
+                }
             } else if (*ptr)
                 .links(self.node_id())
                 .is_some_and(|links| links.kind == NodeKind::Document)
@@ -554,6 +566,21 @@ impl Drop for AutoDirCacheGuard {
     fn drop(&mut self) {
         AUTO_DIR_CACHING.with(|caching| caching.set(false));
         AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
+}
+
+struct SlottedNodesGuard;
+
+impl SlottedNodesGuard {
+    fn enter() -> Self {
+        SLOTTED_NODES.set(Some(FxHashMap::default()));
+        Self
+    }
+}
+
+impl Drop for SlottedNodesGuard {
+    fn drop(&mut self) {
+        SLOTTED_NODES.set(None);
     }
 }
 
@@ -1147,11 +1174,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
             return;
         }
         if let Some(parent) = self.parent_node() {
-            if parent.kind() != Some(NodeKind::ShadowRoot)
-                && (parent.as_element().is_some() || parent.kind() == Some(NodeKind::Document))
-            {
-                parent.or_selector_flags(parent_flags);
-            }
+            parent.or_selector_flags(parent_flags);
         }
     }
     #[inline] fn is_link(&self) -> bool {
@@ -1264,6 +1287,17 @@ impl<'doc> TElement for WaveNode<'doc> {
         }
         let next = doc.links(self.node_id()).and_then(|links| links.first_child);
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
+    }
+    fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
+        let Some(assigned) = self.doc().slot_assignments.get(&self.node_id()) else { return &[] };
+        let nodes = SLOTTED_NODES.with_borrow_mut(|kept| {
+            let entry = kept.as_mut()?.entry(self.node_id());
+            let nodes = entry.or_insert_with(|| assigned.iter().map(|&id| handle(id)).collect());
+            Some(std::ptr::from_ref::<[WaveNode<'static>]>(nodes))
+        });
+        let Some(nodes) = nodes else { return &[] };
+        // SAFETY: the box stays until the guard drops, and that outlives the pass which asks.
+        unsafe { &*nodes }
     }
     #[inline] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
     #[inline] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
@@ -1732,11 +1766,19 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let has_font_hint = data
             .hint
             .intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT);
+        let nth_index = &mut context.thread_local.selector_caches.nth_index;
+        element
+            .doc()
+            .recall_last_index(element.node_id(), nth_index);
         crate::size_containers::begin_element();
         recalc_style_at(self, context, element, &mut data, note_child);
         let node_id = element.node_id();
         let (old_primary, new_primary) = (old_styles.get_primary(), data.styles.get_primary());
         crate::size_containers::end_element(node_id, old_primary, new_primary);
+        let nth_index = &mut context.thread_local.selector_caches.nth_index;
+        if let Some(last) = element.doc().last_index(element.node_id(), nth_index) {
+            LAST_INDEXES.with_borrow_mut(|indexes| indexes.push(last));
+        }
         let bits = data.damage.bits();
         let layout_changed =
             !had_style || (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
@@ -1835,6 +1877,23 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
 
     fn shared_context(&self) -> &SharedStyleContext<'_> {
         &self.shared
+    }
+}
+
+/// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
+/// so by the time it meets a change it may be past the slot of a sibling that depends on it.
+fn handle_snapshots(shared: &SharedStyleContext<'_>) {
+    let _guard = SlottedNodesGuard::enter();
+    let mut caches = SelectorCaches::default();
+    for opaque in shared.snapshot_map.keys() {
+        let id = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw);
+        let Some(element) = id.and_then(|id| handle(id).as_element()) else {
+            continue;
+        };
+        let data = element.mutate_data();
+        if let Some(mut data) = data {
+            data.invalidate_style_if_needed(element, shared, None, &mut caches);
+        }
     }
 }
 
@@ -2049,6 +2108,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
+    LAST_INDEXES.with_borrow_mut(Vec::clear);
     RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
     FIRST_STYLED.set(false);
@@ -2064,6 +2124,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let prior_damage = doc.take_damage();
     let preserve_damage = doc.take_preserve_damage();
     let full_restyle = doc.full_restyle_needed;
+    let rare = doc.rare_doc.as_mut();
+    let has_new_shadow_rules =
+        rare.is_some_and(|rare| std::mem::take(&mut rare.has_new_shadow_rules));
     let had_dirty_styles = root_id.is_some_and(|id| {
         doc.links(id).is_some_and(|links| {
             links.flags
@@ -2195,7 +2258,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             options: GLOBAL_STYLE_DATA.options.clone(),
             guards,
             current_time_for_animations: now,
-            traversal_flags: if full_restyle {
+            traversal_flags: if full_restyle || has_new_shadow_rules {
                 TraversalFlags::ForCSSRuleChanges
             } else {
                 TraversalFlags::empty()
@@ -2204,6 +2267,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             animations: doc_ref.animations().clone(),
             registered_speculative_painters: &NO_PAINTERS,
         };
+        if doc_ref.has_shadow_roots() {
+            handle_snapshots(&shared);
+        }
         let recalc = RecalcStyle {
             shared,
             tracks_markers: doc_ref.has_marker_styles()
@@ -2216,6 +2282,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.finish_style_snapshots(style_snapshots);
+    doc.note_last_indexes(LAST_INDEXES.take());
     let markers = restyle_markers(doc);
     for &(item, damage) in &markers {
         RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));

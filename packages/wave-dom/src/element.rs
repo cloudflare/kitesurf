@@ -367,6 +367,8 @@ pub struct ShadowRootData {
     pub cascade_data: Box<CascadeData>,
     pub author_stylesheets: Box<AuthorStylesheetSet<DocumentStyleSheet>>,
     pub sheet_owners: Vec<(Option<NodeId>, DocumentStyleSheet)>,
+    /// How selectors matched the children of the root by their position.
+    pub selector_flags: ElementSelectorFlags,
 }
 
 impl ShadowRootData {
@@ -381,6 +383,7 @@ impl ShadowRootData {
             cascade_data: Box::new(CascadeData::new()),
             author_stylesheets: Box::new(AuthorStylesheetSet::new()),
             sheet_owners: Vec::new(),
+            selector_flags: ElementSelectorFlags::empty(),
         }
     }
 }

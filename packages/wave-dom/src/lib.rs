@@ -22,6 +22,7 @@ mod presentational_hints;
 mod restyle_reads_tests;
 mod rule_change;
 mod selector_features;
+mod shadow_restyle;
 mod sheet_sets;
 mod simple_query;
 mod size_containers;
@@ -71,7 +72,7 @@ use style::stylesheets::{
     AllowImportRules, CounterStyleRule, CssRule, DocumentStyleSheet, FontFaceRule, Namespaces,
     Origin, Stylesheet, UrlExtraData,
 };
-use style::stylist::{CascadeData, CascadeDataDifference, LayerOrderedMap};
+use style::stylist::{CascadeData, LayerOrderedMap};
 pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
@@ -385,10 +386,13 @@ pub(crate) struct RareDocumentData {
     pub has_sibling_selector: bool,
     pub end_reach: selector_features::EndReach,
     pub child_list_changes: FxHashMap<NodeId, child_lists::ChildListChange>,
+    pub last_indexes: FxHashMap<NodeId, child_lists::LastIndex>,
     pub attr_references: attr_references::AttrReferences,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
+    pub has_far_shadow_rules: bool,
+    pub has_new_shadow_rules: bool,
     pub focus_node: Option<NodeId>,
     pub hover_node: Option<NodeId>,
     pub active_node: Option<NodeId>,
@@ -457,10 +461,13 @@ impl Default for RareDocumentData {
             has_sibling_selector: false,
             end_reach: selector_features::EndReach::default(),
             child_list_changes: FxHashMap::default(),
+            last_indexes: FxHashMap::default(),
             attr_references: attr_references::AttrReferences::default(),
             document_selector_flags: 0,
             fragment_scratch: None,
             shadow_sheet_features: Vec::new(),
+            has_far_shadow_rules: false,
+            has_new_shadow_rules: false,
             focus_node: None,
             hover_node: None,
             active_node: None,
@@ -1565,7 +1572,6 @@ impl Document {
             el.ensure_rare().shadow_root = Some(shadow_id);
         }
         self.mark_preserve_damage();
-        self.full_restyle_needed = true;
         self.mark_node_dirty(host, true, true);
         self.damage
             .insert(Damage::SLOTS | Damage::CONSTRUCT_BOX | Damage::STYLE);
@@ -1714,11 +1720,8 @@ impl Document {
         }
         self.propagate_descendant_flags(slot, NODE_STYLE_DESCENDANT_DIRTY);
         if self.is_auto_dir_scope(slot) {
-            if let Some(assigned) = self.slot_assignments.get(&slot).cloned() {
-                for id in assigned {
-                    self.mark_style_subtree_dirty(id);
-                }
-            }
+            self.mark_style_subtree_dirty(slot);
+            self.mark_sibling_subtrees_dirty(slot);
         }
     }
 
@@ -1765,9 +1768,6 @@ impl Document {
             self.mark_style_subtree_dirty(root);
             return;
         }
-        if self.has_shadow_roots() {
-            self.mark_shadow_roots_dirty_for(node);
-        }
         if let Some(&slot) = self.assigned_slot.get(&node) {
             self.mark_slot_style_path_dirty(slot);
         }
@@ -1796,6 +1796,9 @@ impl Document {
         if let Some(el) = self.element(node) {
             return el.selector_flags();
         }
+        if let Some(data) = self.shadow_root_data(node) {
+            return data.selector_flags;
+        }
         if self
             .links(node)
             .is_some_and(|links| links.kind == NodeKind::Document)
@@ -1818,13 +1821,18 @@ impl Document {
 
     fn mark_child_list_change(&mut self, parent: NodeId, child: NodeId, change: ChildChange) {
         self.restyle_for_child_list_change(parent, child, change);
+        if self.has_far_shadow_rules() {
+            self.mark_style_change_at(parent);
+        }
         if self.is_auto_dir_scope(parent) {
             self.mark_style_subtree_dirty(parent);
             self.mark_sibling_subtrees_dirty(parent);
         }
+        self.mark_auto_dir_slots(parent);
         let mut ancestor = self.next_ancestor_for_dirty(parent);
         while let Some(id) = ancestor {
             self.mark_node_dirty(id, true, false);
+            self.mark_auto_dir_slots(id);
             if self.is_auto_dir_scope(id) {
                 self.mark_style_subtree_dirty(id);
                 self.mark_sibling_subtrees_dirty(id);
@@ -2015,6 +2023,9 @@ impl Document {
         }
         let mut dirty = Vec::new();
         let mut stack = vec![root];
+        // What a slot takes is reached from the slot and from the host, so each host around a node
+        // would double the walk. A node is only looked at again if all below it became dirty.
+        let mut walked = self.has_shadow_roots().then(FxHashSet::default);
         while let Some(id) = stack.pop() {
             let Some(links) = self.links(id).copied() else {
                 continue;
@@ -2022,7 +2033,16 @@ impl Document {
             if links.flags & bits == 0 {
                 continue;
             }
-            if links.flags & NODE_STYLE_SUBTREE_DIRTY != 0 {
+            let is_all_dirty = links.flags & NODE_STYLE_SUBTREE_DIRTY != 0;
+            if let Some(walked) = walked.as_mut() {
+                if walked.contains(&(id, true)) || !walked.insert((id, is_all_dirty)) {
+                    if let Some(links) = self.links_mut(id) {
+                        links.flags &= !NODE_STYLE_SUBTREE_DIRTY;
+                    }
+                    continue;
+                }
+            }
+            if is_all_dirty {
                 let has_children = self.has_traversal_children(id);
                 if let Some(mut_links) = self.links_mut(id) {
                     mut_links.flags &= !NODE_STYLE_SUBTREE_DIRTY;
@@ -2283,17 +2303,12 @@ impl Document {
     /// Whether a selector or the last style of `node` reads the attribute. An inline style can do
     /// so with `attr()`, and no sheet tells about that.
     fn styles_read_attr(&self, node: NodeId, local: &LocalName) -> bool {
-        let local = style::LocalName::from(&**local);
-        let mut origins = self.stylist.iter_origins();
-        let shadows = 0..self.shadows.len() as u32;
-        let mut shadows = shadows.filter_map(|index| self.shadows.get(index));
+        let name = style::LocalName::from(&**local);
         let reads = |style: &style::properties::ComputedValues| {
             let names = style.attribute_references.as_ref();
-            names.is_some_and(|names| names.contains_key(&local))
+            names.is_some_and(|names| names.contains_key(&name))
         };
-        origins.any(|(data, _)| data.might_have_attribute_dependency(&local))
-            || shadows.any(|data| data.cascade_data.might_have_attribute_dependency(&local))
-            || self.with_computed_style(node, reads).unwrap_or(true)
+        self.has_attribute_selector(local) || self.with_computed_style(node, reads).unwrap_or(true)
     }
 
     /// Whether an `<input>` is as wide as the label that its attributes give it.
@@ -2764,7 +2779,7 @@ impl Document {
             self.handle_attr_descendant_state_refresh(node, &local, ns);
         }
         if affects_slots {
-            self.mark_shadow_roots_dirty_for(node);
+            self.mark_slots_dirty_for_attr(node);
         }
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
@@ -2897,7 +2912,7 @@ impl Document {
             self.handle_attr_descendant_state_refresh(node, local, ns);
         }
         if affects_slots {
-            self.mark_shadow_roots_dirty_for(node);
+            self.mark_slots_dirty_for_attr(node);
         }
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
@@ -3667,7 +3682,7 @@ impl Document {
             }
         }
         if affects_slots {
-            self.mark_shadow_roots_dirty_for(node);
+            self.mark_slots_dirty_for_attr(node);
         }
         if let Some(key) = fragment_key {
             self.index_add_name(key, node, value);
@@ -4165,6 +4180,14 @@ impl Document {
     }
 
     fn refresh_select_and_options(&mut self, select: NodeId) {
+        for id in self.reset_selection(select) {
+            self.refresh_state_and_mark(id);
+        }
+    }
+
+    /// Choose the selected option again and return all options. Only those that stop or start to
+    /// be selected match other selectors by that.
+    fn reset_selection(&mut self, select: NodeId) -> Vec<NodeId> {
         let options = self.collect_select_options(select);
         let multiple = self.attr(select, &local_name!("multiple")).is_some();
         let current_selected = self.select_selected_option(select);
@@ -4199,9 +4222,7 @@ impl Document {
             (first_enabled, first_enabled.is_some())
         };
         self.set_select_selection(select, selected, has_selection);
-        for &(id, _, _, _) in &options {
-            self.refresh_state_and_mark(id);
-        }
+        options.into_iter().map(|(id, ..)| id).collect()
     }
 
     fn select_selected_option(&self, select: NodeId) -> Option<NodeId> {
@@ -4417,7 +4438,7 @@ impl Document {
             let explicit = self.attr(child, &local_name!("selected")).is_some();
             let current = self.select_selected_option(select);
             if (multiple && explicit) || (!multiple && current == Some(child)) {
-                self.refresh_select_and_options(select);
+                self.reset_selection(select);
             }
             self.refresh_state_and_mark(child);
             self.refresh_state_and_mark(select);
@@ -4827,17 +4848,8 @@ impl Document {
             data.author_styles_dirty = true;
         }
         drop(guard);
-        self.rare_doc_mut().shadow_sheet_features.push((
-            shadow_root,
-            None,
-            features.has_relative,
-            features.has_sibling,
-        ));
-        self.recompute_selector_features();
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        self.note_shadow_features(shadow_root, None, features);
+        self.note_new_rules();
     }
 
     /// Add an owner-tagged stylesheet (for a `<link>` element).
@@ -4970,9 +4982,6 @@ impl Document {
             }
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
-            if removed_shadow {
-                self.full_restyle_needed = true;
-            }
             self.damage.insert(Damage::STYLE);
             if removed_shadow || !is_local {
                 self.damage
@@ -5015,7 +5024,6 @@ impl Document {
             }
             self.recompute_selector_features();
             self.set_element_has_stylesheet(node, false);
-            self.full_restyle_needed = true;
         }
         removed
     }
@@ -5233,6 +5241,12 @@ impl Document {
 
     fn restyle_for_new_sheet(&mut self) {
         self.full_restyle_needed = true;
+        self.note_new_rules();
+    }
+
+    /// All that changed rules of a shadow tree need. The next style resolution finds the tree by
+    /// itself, and restyles only what they can match.
+    pub(crate) fn note_new_rules(&mut self) {
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         self.bump_style_epoch();
@@ -5286,7 +5300,7 @@ impl Document {
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
-            self.restyle_for_new_sheet();
+            self.note_new_rules();
             return;
         }
         self.remove_parsed_stylesheet(node);
@@ -5371,13 +5385,7 @@ impl Document {
         data.sheet_owners.insert(insert_at, (Some(node), sheet));
         data.author_styles_dirty = true;
         drop(guard);
-        self.rare_doc_mut().shadow_sheet_features.push((
-            shadow,
-            Some(node),
-            features.has_relative,
-            features.has_sibling,
-        ));
-        self.recompute_selector_features();
+        self.note_shadow_features(shadow, Some(node), features);
         true
     }
 
@@ -5483,11 +5491,10 @@ impl Document {
         }
         self.link_child_at_tail(parent, child);
         self.adjust_connected_styles_on_insert(old_parent, parent, child);
-        self.mark_shadow_roots_dirty_for(parent);
+        self.mark_slots_dirty(parent, child);
         if let Some(old) = old_parent {
-            self.mark_shadow_roots_dirty_for(old);
+            self.mark_slots_dirty(old, child);
         }
-        self.mark_shadow_roots_dirty_for(child);
         self.refresh_inserted_inherited_states(parent, child);
         let skip_option_refresh = old_parent.is_none()
             && self.is_html_tag(parent, "select")
@@ -5642,6 +5649,7 @@ impl Document {
             return;
         }
         self.link_child_at_tail(parent, child);
+        self.mark_slots_dirty(parent, child);
         self.adjust_connected_styles_on_insert(None, parent, child);
         self.refresh_inserted_inherited_states(parent, child);
         if self.element(child).is_some() {
@@ -5678,11 +5686,10 @@ impl Document {
         }
         self.link_before(reference, child);
         self.adjust_connected_styles_on_insert(old_parent, parent, child);
-        self.mark_shadow_roots_dirty_for(parent);
+        self.mark_slots_dirty(parent, child);
         if let Some(old) = old_parent {
-            self.mark_shadow_roots_dirty_for(old);
+            self.mark_slots_dirty(old, child);
         }
-        self.mark_shadow_roots_dirty_for(child);
         self.refresh_inserted_inherited_states(parent, child);
         let skip_option_refresh = old_parent.is_none()
             && self.is_html_tag(parent, "select")
@@ -5752,6 +5759,8 @@ impl Document {
         self.link_before(reference, child);
         let parent = self.links(reference).and_then(|links| links.parent);
         if let Some(parent) = parent {
+            self.forget_last_index(parent);
+            self.mark_slots_dirty(parent, child);
             self.adjust_connected_styles_on_insert(None, parent, child);
             self.refresh_inserted_inherited_states(parent, child);
         }
@@ -5782,9 +5791,8 @@ impl Document {
         self.purge_slot_maps_for_subtree(node);
         self.remove_all_stylesheets_in_subtree(node);
         self.propagate_contenteditable(node, false);
-        self.mark_shadow_roots_dirty_for(node);
         if let Some(parent) = old_parent {
-            self.mark_shadow_roots_dirty_for(parent);
+            self.mark_slots_dirty(parent, node);
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
@@ -5857,9 +5865,8 @@ impl Document {
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
-        self.mark_shadow_roots_dirty_for(node);
         if let Some(parent) = old_parent {
-            self.mark_shadow_roots_dirty_for(parent);
+            self.mark_slots_dirty(parent, node);
         }
         self.mark_node_dirty(node, true, true);
         if let Some(parent) = old_parent {
@@ -6179,9 +6186,6 @@ impl Document {
             self.sync_url_target();
         }
         if self.has_shadow_roots() {
-            if self.has_dirty_shadow_roots() {
-                self.full_restyle_needed = true;
-            }
             self.rebuild_dirty_shadow_styles();
             flat_tree::assign_all_dirty_slots(self);
         }
@@ -6237,52 +6241,6 @@ impl Document {
             }
         }
         nodes
-    }
-
-    fn has_dirty_shadow_roots(&self) -> bool {
-        let count = self.shadows.len() as u32;
-        for index in 0..count {
-            if self
-                .shadows
-                .get(index)
-                .is_some_and(|data| data.slot_assignment_dirty || data.author_styles_dirty)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn rebuild_dirty_shadow_styles(&mut self) {
-        if self.shadows.live_count() == 0 {
-            return;
-        }
-        let device = make_stylo_device(
-            self.viewport,
-            self.quirks_mode,
-            self.is_print_media(),
-            self.is_dark_color_scheme(),
-        );
-        let quirks = self.quirks_mode;
-        let guard = self.shared_lock.read();
-        let custom_media = style::stylesheets::CustomMediaMap::default();
-        let count = self.shadows.len() as u32;
-        for index in 0..count {
-            let Some(data) = self.shadows.get_mut(index) else {
-                continue;
-            };
-            if !data.author_styles_dirty {
-                continue;
-            }
-            data.author_styles_dirty = false;
-            let (flusher, _invalidations) =
-                data.author_stylesheets
-                    .flush(Some(&device), &custom_media, &guard);
-            let mut difference = CascadeDataDifference::default();
-            let _ =
-                data.cascade_data
-                    .rebuild(&device, quirks, flusher.sheets, &guard, &mut difference);
-        }
     }
 
     /// Return the computed styles for `node`, if resolved.
@@ -6919,59 +6877,48 @@ impl Document {
         }
     }
 
-    fn mark_shadow_roots_dirty_for(&mut self, node: NodeId) {
-        if !self.has_shadow_roots() {
-            return;
-        }
-        let mut current = Some(node);
-        while let Some(id) = current {
-            if self
-                .links(id)
-                .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
-            {
-                self.mark_shadow_root_dirty(id);
-                self.full_restyle_needed = true;
-            }
-            let shadow_of_element = self.element(id).and_then(|el| el.shadow_root());
-            if let Some(shadow) = shadow_of_element {
-                self.mark_shadow_root_dirty(shadow);
-                self.full_restyle_needed = true;
-            }
-            current = self.links(id).and_then(|links| links.parent);
-        }
-    }
-
     fn purge_slot_maps_for_node(&mut self, node: NodeId) {
-        if self.assigned_slot.is_empty() && self.slot_assignments.is_empty() {
+        self.forget_assigned_slot(node);
+        self.forget_assigned_nodes(node);
+    }
+
+    fn forget_assigned_slot(&mut self, node: NodeId) {
+        let Some(slot) = self.assigned_slot.remove(&node) else {
             return;
+        };
+        let empty = if let Some(list) = self.slot_assignments.get_mut(&slot) {
+            list.retain(|&id| id != node);
+            list.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.slot_assignments.remove(&slot);
+            self.mark_style_subtree_dirty(slot);
         }
-        if let Some(slot) = self.assigned_slot.remove(&node) {
-            let empty = if let Some(list) = self.slot_assignments.get_mut(&slot) {
-                list.retain(|&id| id != node);
-                list.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.slot_assignments.remove(&slot);
-            }
+        if self.is_auto_dir_scope(slot) {
+            self.mark_slot_style_path_dirty(slot);
         }
-        if let Some(list) = self.slot_assignments.remove(&node) {
-            for id in list {
-                if self.assigned_slot.get(&id) == Some(&node) {
-                    self.assigned_slot.remove(&id);
-                }
+    }
+
+    fn forget_assigned_nodes(&mut self, slot: NodeId) {
+        for id in self.slot_assignments.remove(&slot).into_iter().flatten() {
+            if self.assigned_slot.get(&id) == Some(&slot) {
+                self.assigned_slot.remove(&id);
             }
         }
     }
 
+    /// Forget which slot takes `root`, as that goes by its parent, and what the slots in it take,
+    /// as that goes by their tree. A host in it brings its own slots along, so those stay filled.
     fn purge_slot_maps_for_subtree(&mut self, root: NodeId) {
         if self.assigned_slot.is_empty() && self.slot_assignments.is_empty() {
             return;
         }
+        self.forget_assigned_slot(root);
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            self.purge_slot_maps_for_node(id);
+            self.forget_assigned_nodes(id);
             let mut child = self.links(id).and_then(|links| links.first_child);
             while let Some(child_id) = child {
                 child = self.links(child_id).and_then(|links| links.next_sibling);
@@ -7015,20 +6962,6 @@ impl Document {
             self.rare_doc_mut()
                 .template_owners
                 .insert(contents, template);
-        }
-    }
-
-    fn invalidate_all_slot_assignments(&mut self) {
-        if self.slot_assignments.is_empty() && self.assigned_slot.is_empty() {
-            return;
-        }
-        self.slot_assignments.clear();
-        self.assigned_slot.clear();
-        let count = self.shadows.len() as u32;
-        for index in 0..count {
-            if let Some(data) = self.shadows.get_mut(index) {
-                data.slot_assignment_dirty = true;
-            }
         }
     }
 
@@ -7130,9 +7063,6 @@ impl Document {
                 freed_raws.insert(node.raw() as usize);
             }
             self.purge_slot_maps_for_node(node);
-            if links.kind == NodeKind::ShadowRoot {
-                self.invalidate_all_slot_assignments();
-            }
             let owner = self
                 .rare_doc
                 .as_mut()
@@ -7168,6 +7098,10 @@ impl Document {
         if links.payload_idx == NO_PAYLOAD {
             return;
         }
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.child_list_changes.remove(&node);
+            rare.last_indexes.remove(&node);
+        }
         match links.kind {
             NodeKind::Element => {
                 if let Some(el) = self.elements.free(links.payload_idx) {
@@ -7190,7 +7124,6 @@ impl Document {
                         && el.has_attr(&self.attr_pool, &local_name!("disabled"));
                     if let Some(rare) = self.rare_doc.as_mut() {
                         rare.dynamic_state.remove(&node);
-                        rare.child_list_changes.remove(&node);
                         rare.dirty_controls.remove(&node);
                         rare.linked_stylesheet_urls.remove(&node);
                         rare.enabled_links.remove(&node);

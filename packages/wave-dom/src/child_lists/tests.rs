@@ -4,7 +4,10 @@
 
 use markup5ever::LocalName;
 use style::color::AbsoluteColor;
+use stylo_dom::ElementState;
 
+use super::LastIndex;
+use crate::flat_tree::flat_children;
 use crate::stylo_bridge::{computed_style, reset_restyle_count, restyle_count};
 use crate::{Document, NamespaceId, NodeId, ShadowRootMode, LINK_READS};
 
@@ -117,6 +120,87 @@ fn many_changes_before_a_flush_count_the_rows_once() {
     }
 }
 
+/// The nodes that a style resolution reads after an append, less those it reads without `selector`
+/// having to know the index of the new row.
+fn reads_for_index(selector: &str, rows: usize) -> usize {
+    let [with, without] = [selector, "li:first-child"].map(|selector| {
+        let (mut doc, list) = list(&format!("{selector}{{color:red}}"), rows);
+        append(&mut doc, list);
+        doc.resolve_styles();
+        append(&mut doc, list);
+        let before = LINK_READS.get();
+        doc.resolve_styles();
+        LINK_READS.get() - before
+    });
+    with.saturating_sub(without)
+}
+
+#[test]
+fn a_new_row_counts_on_from_the_last_one() {
+    // The selector crate checks each cached index in a debug build, by counting from the start.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    for selector in ["li:nth-child(even)", "li:nth-of-type(3n)"] {
+        let reads = [1000, 4000].map(|rows| reads_for_index(selector, rows));
+        assert!(
+            reads.iter().all(|&reads| reads < 100),
+            "{selector}: {reads:?}"
+        );
+    }
+}
+
+#[test]
+fn the_last_index_is_forgotten_once_a_row_before_it_can_have_moved() {
+    let (mut doc, list) = list("li:nth-child(even){color:red}", 4);
+    let last = |doc: &Document| {
+        let rare = doc.rare_doc.as_deref()?;
+        rare.last_indexes.get(&list).copied()
+    };
+    let index = |node, child| {
+        Some(LastIndex {
+            node,
+            child: Some(child),
+            of_type: None,
+        })
+    };
+    let rows = doc.children(list);
+    assert_eq!(last(&doc), index(rows[3], 4));
+    append(&mut doc, list);
+    assert_eq!(last(&doc), index(rows[3], 4), "an append moves nothing");
+    doc.resolve_styles();
+    let added = doc.last_child(list).expect("the new row");
+    assert_eq!(last(&doc), index(added, 5));
+    doc.remove_node(rows[1]);
+    assert_eq!(last(&doc), None);
+    doc.resolve_styles();
+    let row = create(&mut doc, "li");
+    assert!(doc.insert_before(added, row));
+    assert_eq!(last(&doc), None);
+}
+
+#[test]
+fn removing_the_selected_option_looks_at_no_other_state() {
+    for (css, attr) in [("", ""), ("option:checked{color:red}", " selected")] {
+        let options = "<option>x</option>".repeat(1000);
+        let mut doc = Document::from_html(&format!(
+            "<!doctype html><style>{css}</style>\
+             <select id=list><option{attr}>1</option><option disabled>2</option>{options}</select>"
+        ));
+        doc.resolve_styles();
+        let select = doc.get_element_by_id("list").expect("the select");
+        let options = doc.children(select);
+        doc.remove_node(options[0]);
+        let snapshots = doc.style_snapshots.as_ref().map_or(0, |map| map.len());
+        assert!(snapshots <= 4, "{snapshots} elements changed");
+        let checked = [1, 2, 3].map(|index: usize| {
+            let option = doc.element(options[index]).expect("an option");
+            option.state.contains(ElementState::CHECKED)
+        });
+        assert_eq!(checked, [false, true, false]);
+    }
+}
+
 const SELECTORS: &[&str] = &[
     "li:nth-child(even)",
     "li:nth-last-child(2)",
@@ -149,6 +233,7 @@ const SELECTORS: &[&str] = &[
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Insert(&'static str, bool),
+    Mark(NodeId),
     Text,
     Move(NodeId),
     Detach(NodeId),
@@ -173,6 +258,13 @@ fn apply(doc: &mut Document, Step { op, parent, before }: Step) {
             node
         }
         Op::Text => doc.create_text("text"),
+        Op::Mark(node) => {
+            let class = LocalName::from("class");
+            if !doc.remove_attr(node, &class, NamespaceId::None) {
+                assert!(doc.set_attr(node, class, NamespaceId::None, None, "a"));
+            }
+            return;
+        }
         Op::Move(node) => node,
         Op::Detach(node) => return doc.detach_node(node),
         Op::Drop(node) => return doc.remove_node(node),
@@ -185,13 +277,29 @@ fn apply(doc: &mut Document, Step { op, parent, before }: Step) {
     };
 }
 
+/// The elements below `root`, also those in shadow trees.
 fn elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(element) = doc.element(node) {
+            found.push(node);
+            stack.extend(doc.children(node));
+            let shadow = element.shadow_root();
+            stack.extend(shadow.into_iter().flat_map(|root| doc.children(root)));
+        }
+    }
+    found
+}
+
+/// The elements below `root` that can have a box. Others may keep a style that nobody updates.
+fn shown_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
     let mut found = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if doc.element(node).is_some() {
             found.push(node);
-            stack.extend(doc.children(node));
+            stack.extend(flat_children(doc, node));
         }
     }
     found
@@ -206,14 +314,21 @@ fn random(state: &mut u32, below: usize) -> usize {
 
 fn random_step(doc: &Document, top: NodeId, detached: &mut Vec<NodeId>, state: &mut u32) -> Step {
     let all = elements(doc, top);
-    let parent = all[random(state, all.len())];
+    let shadow = |&node: &NodeId| doc.element(node)?.shadow_root();
+    let mut parents = all.clone();
+    parents.extend(all.iter().filter_map(shadow));
+    let parent = parents[random(state, parents.len())];
     let children = doc.children(parent);
     let place = random(state, children.len() + 1);
     let before = children.get(place).copied();
     let taken = all[random(state, all.len())];
-    let op = match random(state, 12) {
+    // Whether what is around a slot can move into something that the slot takes depends on when the
+    // slots were last filled, and that differs between the two pages.
+    let has_slot = |&node: &NodeId| doc.is_html_tag(node, "slot");
+    let op = match random(state, 16) {
         0 => Op::Text,
-        1 | 2 if taken != top => Op::Move(taken),
+        1 | 2 if taken != top && !elements(doc, taken).iter().any(has_slot) => Op::Move(taken),
+        12..=15 => Op::Mark(taken),
         3 if taken != top => {
             detached.push(taken);
             Op::Detach(taken)
@@ -221,7 +336,7 @@ fn random_step(doc: &Document, top: NodeId, detached: &mut Vec<NodeId>, state: &
         4..=6 if taken != top => Op::Drop(taken),
         7 if !detached.is_empty() => Op::Move(detached.remove(0)),
         _ => {
-            let tag = ["li", "li", "i", "b", "ul"][random(state, 5)];
+            let tag = ["li", "li", "i", "b", "ul", "slot"][random(state, 6)];
             Op::Insert(tag, random(state, 2) == 0)
         }
     };
@@ -237,20 +352,46 @@ fn colors(doc: &Document, node: NodeId) -> (AbsoluteColor, AbsoluteColor) {
     )
 }
 
-/// Each page has two of the selectors, so that a parent also gets their flags together. The fresh
-/// page repeats all steps and then resolves its styles for the first time.
+/// A page with two of the selectors, so that a parent also gets their flags together. With a host,
+/// the rules of its tree have both as well, on the inside and for what the slots take.
+fn page(first: &str, second: &str, has_host: bool) -> Document {
+    let mut doc = Document::from_html(&format!(
+        "<!doctype html><style>*{{color:#000;background-color:#fff}}\
+         {first}{{color:#f00}}{second}{{background-color:#0f0}}</style>\
+         <div id=top><ul><li class=a><b>1</b></li><li>2</li><i>3</i><li><b>4</b></li></ul>\
+         <ul></ul><div id=host><li>5</li><i class=a>6</i></div></div>"
+    ));
+    if has_host {
+        let host = doc.get_element_by_id("host").expect("the host");
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        let shadow = shadow.expect("a shadow root");
+        doc.add_shadow_stylesheet(
+            shadow,
+            &format!(
+                "{first}{{color:#00f}}{second}{{background-color:#0ff}}\
+                 ::slotted(.a){{color:#ff0}}::slotted(:nth-child(even)){{background-color:#ff0}}\
+                 :host(.a) li,ul.a ::slotted(i){{color:#f0f}}:host(:empty) b{{color:#888}}"
+            ),
+        );
+        let list = create(&mut doc, "ul");
+        assert!(doc.append_child(shadow, list));
+        for tag in ["li", "slot", "b", "li"] {
+            let node = create(&mut doc, tag);
+            assert!(doc.append_child(list, node));
+        }
+    }
+    doc
+}
+
+/// The fresh page repeats all steps and then resolves its styles for the first time.
 #[test]
 fn random_changes_give_the_colors_of_a_fresh_page() {
-    for (index, first) in SELECTORS.iter().enumerate() {
+    for index in 0..SELECTORS.len() * 2 {
+        let first = SELECTORS[index % SELECTORS.len()];
         let second = SELECTORS[(index * 5 + 3) % SELECTORS.len()];
-        let html = format!(
-            "<!doctype html><style>*{{color:#000;background-color:#fff}}\
-             {first}{{color:#f00}}{second}{{background-color:#0f0}}</style>\
-             <div id=top><ul><li class=a><b>1</b></li><li>2</li><i>3</i><li><b>4</b></li></ul>\
-             <ul></ul></div>"
-        );
+        let has_host = index >= SELECTORS.len();
         let mut state = 0x9e37_79b9 ^ (index as u32 + 1);
-        let mut doc = Document::from_html(&html);
+        let mut doc = page(first, second, has_host);
         doc.resolve_styles();
         let top = doc.get_element_by_id("top").expect("the top");
         let mut detached = Vec::new();
@@ -262,14 +403,16 @@ fn random_changes_give_the_colors_of_a_fresh_page() {
                 steps.push(step);
             }
             doc.resolve_styles();
-            let mut fresh = Document::from_html(&html);
+            let mut fresh = page(first, second, has_host);
             steps.iter().for_each(|&step| apply(&mut fresh, step));
             fresh.resolve_styles();
-            for node in elements(&fresh, top) {
+            let shown = shown_elements(&fresh, top);
+            assert_eq!(shown_elements(&doc, top), shown, "after {steps:?}");
+            for node in shown {
                 assert_eq!(
                     colors(&doc, node),
                     colors(&fresh, node),
-                    "{first} and {second} on {node:?} after {steps:?}"
+                    "{first} and {second}, host: {has_host}, on {node:?} after {steps:?}"
                 );
             }
         }

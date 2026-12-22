@@ -9,11 +9,13 @@ use std::iter::successors;
 
 use rustc_hash::FxHashSet;
 use selectors::matching::ElementSelectorFlags;
+use selectors::{Element as _, NthIndexCache};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::restyle_hints::RestyleHint;
 
 use crate::selector_features::{EndReach, SelectorFeatures};
-use crate::{Document, NodeId};
+use crate::stylo_bridge::WaveNode;
+use crate::{Document, NodeId, SelectorImpl};
 
 const NTH_FLAGS: ElementSelectorFlags = ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
     .union(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF);
@@ -31,6 +33,15 @@ const OWNER_FLAGS: ElementSelectorFlags = ElementSelectorFlags::HAS_EMPTY_SELECT
 /// The closest elements before and after a child, skipping text and comments. No selector counts
 /// those, so their coming and going moves nothing.
 pub(crate) type Neighbors = [Option<NodeId>; 2];
+
+/// The last element of a child list when a style resolution counted it, with its index among all
+/// elements and among those of its type. Later ones count on from there instead of from the start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LastIndex {
+    node: NodeId,
+    child: Option<i32>,
+    of_type: Option<i32>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ChildChange {
@@ -137,6 +148,9 @@ impl Document {
         }
         if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
             self.invalidate_relative_selector_ts_dependency(parent, TSStateForInvalidation::EMPTY);
+            if self.is_emptied_or_filled_host(parent, child) {
+                self.apply_restyle_hint(parent, RestyleHint::restyle_subtree());
+            }
         }
         if flags.intersects(OWNER_FLAGS) {
             self.apply_restyle_hint(parent, RestyleHint::RESTYLE_SELF);
@@ -148,6 +162,9 @@ impl Document {
             ChildChange::Inserted => self.element_neighbors(child),
             ChildChange::Removed(neighbors) => neighbors,
         };
+        if !matches!((change, neighbors[1]), (ChildChange::Inserted, None)) {
+            self.forget_last_index(parent);
+        }
         if flags.contains(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) {
             self.restyle_edges(neighbors);
         }
@@ -216,6 +233,13 @@ impl Document {
             self.restart_counting_animations(parent);
         }
         if counts_siblings || reach.is_unbounded() || (has_later && change.at_start) {
+            // A shadow root has no style, and with that no hint to hand down to its children.
+            if self.element(parent).is_none() {
+                for id in self.elements_from(self.first_child_of(parent)) {
+                    self.restyle_for_position(id, states);
+                }
+                return;
+            }
             self.apply_restyle_hint(parent, RestyleHint::RESTYLE_DESCENDANTS);
             if !states.is_empty() {
                 for id in self.elements_from(self.first_child_of(parent)) {
@@ -233,6 +257,69 @@ impl Document {
         }
         for id in moved {
             self.restyle_for_position(id, states);
+        }
+    }
+
+    /// Give `cache` the index that `child` can count on from.
+    pub(crate) fn recall_last_index(&self, child: NodeId, cache: &mut NthIndexCache) {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return;
+        };
+        if rare.last_indexes.is_empty() {
+            return;
+        }
+        let parent = self.links(child).and_then(|links| links.parent);
+        let Some(last) = parent.and_then(|parent| rare.last_indexes.get(&parent)) else {
+            return;
+        };
+        let element = WaveNode::new(last.node).opaque();
+        for (is_of_type, index) in [(false, last.child), (true, last.of_type)] {
+            let cache = cache.get::<SelectorImpl>(is_of_type, false, &[]);
+            if let Some(index) = index.filter(|_| cache.lookup(element).is_none()) {
+                cache.insert(element, index);
+            }
+        }
+    }
+
+    /// The parent of `child` and what `cache` has on it, if it is the last element in there.
+    pub(crate) fn last_index(
+        &self,
+        child: NodeId,
+        cache: &mut NthIndexCache,
+    ) -> Option<(NodeId, LastIndex)> {
+        let links = self.links(child)?;
+        let parent = links.parent?;
+        let flags = self.selector_flags_of(parent);
+        if !flags.contains(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH) {
+            return None;
+        }
+        let mut later = successors(links.next_sibling, |&id| self.next_node(id));
+        if later.any(|id| self.element(id).is_some()) {
+            return None;
+        }
+        let element = WaveNode::new(child).opaque();
+        let [index, of_type] = [false, true].map(|is_of_type| {
+            let cache = cache.get::<SelectorImpl>(is_of_type, false, &[]);
+            cache.lookup(element)
+        });
+        index.or(of_type)?;
+        let last = LastIndex {
+            node: child,
+            child: index,
+            of_type,
+        };
+        Some((parent, last))
+    }
+
+    pub(crate) fn note_last_indexes(&mut self, indexes: Vec<(NodeId, LastIndex)>) {
+        if !indexes.is_empty() {
+            self.rare_doc_mut().last_indexes.extend(indexes);
+        }
+    }
+
+    pub(crate) fn forget_last_index(&mut self, parent: NodeId) {
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.last_indexes.remove(&parent);
         }
     }
 

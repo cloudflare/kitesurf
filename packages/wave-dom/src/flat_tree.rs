@@ -20,7 +20,6 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
     let Some(host) = doc.shadow_root_data(shadow_root).map(|data| data.host) else {
         return;
     };
-    purge_stale_slot_assignments(doc);
     let slots = collect_slots(doc, shadow_root);
     let previous = clear_assignments(doc, host, &slots);
     let slot_map = first_slots_by_name(doc, &slots);
@@ -32,6 +31,7 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
         if doc.slot_assignments.get(&slot) != assigned.as_ref() {
             doc.mark_damage(Damage::ALL);
             doc.mark_layout_dirty(slot);
+            doc.restyle_for_slot_change(slot, assigned.as_deref().unwrap_or_default());
         }
     }
 }
@@ -45,27 +45,6 @@ pub fn assign_all_dirty_slots(doc: &mut Document) {
     roots.sort_unstable_by_key(|root| root.index());
     for root in roots {
         assign_slots(doc, root);
-    }
-}
-
-fn purge_stale_slot_assignments(doc: &mut Document) {
-    if doc.slot_assignments.is_empty() {
-        return;
-    }
-    let stale: Vec<NodeId> = doc
-        .slot_assignments
-        .keys()
-        .copied()
-        .filter(|&slot| doc.links(slot).is_none() || containing_shadow_root(doc, slot).is_none())
-        .collect();
-    for slot in stale {
-        if let Some(assigned) = doc.slot_assignments.remove(&slot) {
-            for node in assigned {
-                if doc.assigned_slot.get(&node) == Some(&slot) {
-                    doc.assigned_slot.remove(&node);
-                }
-            }
-        }
     }
 }
 

@@ -8,7 +8,7 @@
 use markup5ever::local_name;
 use style::stylesheets::DocumentStyleSheet;
 
-use crate::{Damage, Document, NodeId};
+use crate::{Document, NodeId};
 
 /// What gives the preferred set its name. An alternate sheet never does, nor does a link that is
 /// disabled, as it has no sheet.
@@ -86,10 +86,7 @@ impl Document {
             data.author_styles_dirty = true;
             data.author_stylesheets.force_dirty();
         }
-        self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        self.note_new_rules();
         true
     }
 

@@ -132,11 +132,15 @@ impl Document {
         self.compact_grown_attr_pools();
     }
 
-    fn has_attribute_selector(&self, local: &LocalName) -> bool {
+    /// Whether a selector reads the attribute. Those of a shadow tree also match its host and what
+    /// its slots take, so all trees count.
+    pub(crate) fn has_attribute_selector(&self, local: &LocalName) -> bool {
         let local = style::LocalName::from(&**local);
-        self.stylist
-            .iter_origins()
-            .any(|(data, _)| data.might_have_attribute_dependency(&local))
+        let mut origins = self.stylist.iter_origins();
+        let shadows = 0..self.shadows.len() as u32;
+        let mut shadows = shadows.filter_map(|index| self.shadows.get(index));
+        origins.any(|(data, _)| data.might_have_attribute_dependency(&local))
+            || shadows.any(|data| data.cascade_data.might_have_attribute_dependency(&local))
     }
 
     fn store_inline_style(&mut self, node: NodeId, block: Block, text: DeferredText) {
@@ -172,7 +176,7 @@ mod tests {
     use style::properties::{PropertyDeclarationBlock, PropertyId};
     use style::stylesheets::UrlExtraData;
 
-    use crate::{Document, NamespaceId, NodeId};
+    use crate::{Document, NamespaceId, NodeId, ShadowRootMode};
 
     fn page(html: &str) -> (Document, NodeId) {
         let doc = Document::from_html(html);
@@ -263,6 +267,39 @@ mod tests {
         assert!(remove(&mut doc, p, "left"));
         assert_ne!(color(&mut doc, p), red);
         assert_eq!(style_text(&doc, p), Some("top: 0px;"));
+    }
+
+    #[test]
+    fn a_selector_in_a_shadow_tree_sees_the_change() {
+        for rule in [
+            ":host([style*=left]) b{color:red}",
+            "::slotted([style*=left]){color:red}",
+            "b[style*=left]{color:red}",
+        ] {
+            let mut doc = Document::from_html("<div style='top:0;left:0'><p>x</p></div>");
+            let found = ["div", "p"].map(|name| doc.query_selector(doc.root(), name));
+            let [host, p] = found.map(|node| node.expect("a selector").expect("an element"));
+            let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+            let shadow = shadow.expect("a shadow root");
+            doc.add_shadow_stylesheet(shadow, rule);
+            let [b, slot] = ["b", "slot"]
+                .map(|name| doc.create_element(LocalName::from(name), NamespaceId::Html, None));
+            for node in [b, slot] {
+                assert!(doc.append_child(shadow, node));
+            }
+            for node in [p, b] {
+                let style = LocalName::from("style");
+                assert!(doc.set_attr(node, style, NamespaceId::None, None, "top:0;left:0"));
+            }
+            let colors = |doc: &mut Document| [b, p].map(|node| color(doc, node));
+            let before = colors(&mut doc);
+            assert_ne!(before[0], before[1], "{rule}");
+            for node in [host, p, b] {
+                assert!(remove(&mut doc, node, "left"));
+            }
+            let after = colors(&mut doc);
+            assert_eq!(after[0], after[1], "{rule}");
+        }
     }
 
     #[test]
