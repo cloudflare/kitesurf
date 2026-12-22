@@ -33,7 +33,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     if value.is_bool() {
         return value.to_bits() == Value::TRUE.to_bits();
     }
-    if value.is_object() {
+    if value.is_detectable_object() {
         return true;
     }
     if value.is_nullish() {
@@ -55,7 +55,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
             .bigint(id)
             .is_some_and(|big| big != &num_bigint::BigInt::from(0));
     }
-    true
+    !value.is_undetectable()
 }
 
 fn type_error(message: &str) -> JsError {
@@ -321,8 +321,8 @@ pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -
     if left.to_bits() == right.to_bits() {
         return Ok(strict_eq(vm, left, right));
     }
-    if left.is_nullish() || right.is_nullish() {
-        return Ok(left.is_nullish() && right.is_nullish());
+    if left.is_loosely_nullish() || right.is_loosely_nullish() {
+        return Ok(left.is_loosely_nullish() && right.is_loosely_nullish());
     }
     if type_of(left) == type_of(right) {
         return Ok(strict_eq(vm, left, right));
@@ -843,15 +843,15 @@ pub(crate) fn new_regexp_object(
 }
 
 pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
-    if let Some(id) = value.as_object() {
+    if value.is_detectable_object()
+        && let Some(id) = value.as_object()
+    {
         let header = vm.heap.header(id);
         let callable = header.kind == ObjectKind::Closure
             || header.kind == ObjectKind::NativeFn
             || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
             || (header.kind == ObjectKind::Proxy && header.flags & FLAG_CALLABLE != 0);
-        if callable {
-            return type_name(vm, FUNCTION_TYPE);
-        }
+        return type_name(vm, if callable { FUNCTION_TYPE } else { OBJECT_TYPE });
     }
     type_name(vm, type_index(value))
 }
@@ -878,6 +878,7 @@ pub(crate) const TYPE_NAMES: [&str; 8] = [
     "bigint",
     "function",
 ];
+const OBJECT_TYPE: usize = 1;
 const FUNCTION_TYPE: usize = 7;
 
 pub(crate) fn type_of(value: Value) -> &'static str {
@@ -903,7 +904,10 @@ fn type_index(value: Value) -> usize {
     if value.is_bigint() {
         return 6;
     }
-    1
+    if value.is_undetectable() {
+        return 0;
+    }
+    OBJECT_TYPE
 }
 
 #[cfg(test)]

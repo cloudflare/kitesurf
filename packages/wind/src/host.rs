@@ -289,6 +289,12 @@ pub trait HostHooks<V = ()> {
         Ok(false)
     }
 
+    /// Reports whether a native host function is the `Array` of another realm. `map` and the
+    /// other methods that ask for `Symbol.species` then create an array of their own realm.
+    fn host_is_array_constructor(&mut self, _vm: &mut V, _h: HostHandle) -> bool {
+        false
+    }
+
     /// Runs before each collection, while every host object that is about to be freed still exists.
     fn before_gc(&mut self, _vm: &mut V) {}
 

@@ -1004,7 +1004,8 @@ impl<'a> Compiler<'a> {
             }
             self.bind_local(decl.atom, decl.kind, 0, decl.init_pos, false, true)?;
             let idx = self.chunk_atom_idx(decl.atom)?;
-            self.emit_ext(ExtOp::DeclareGlobalLex, 0, idx as u32, span);
+            let constant = u16::from(decl.kind == BindingKind::Const);
+            self.emit_ext(ExtOp::DeclareGlobalLex, constant, idx as u32, span);
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
         for &stmt in stmts.iter().rev() {

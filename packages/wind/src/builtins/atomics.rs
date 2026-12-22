@@ -486,7 +486,9 @@ fn atomics_wait(
 ) -> R<Value> {
     let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
-    Ok(sval(vm, outcome))
+    vm.can_block
+        .then(|| sval(vm, outcome))
+        .ok_or_else(|| type_error("Atomics.wait cannot be called in this context"))
 }
 
 fn wait_async_result(

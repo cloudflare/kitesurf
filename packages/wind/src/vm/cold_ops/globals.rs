@@ -94,6 +94,9 @@ pub(in crate::vm) fn write_global(
 }
 
 fn store(vm: &mut Vm, atom: Atom, slot: u16, value: Value) -> bool {
+    if direct_eval::is_constant_global(vm, atom) {
+        return false;
+    }
     if vm.set_global_at(slot, value) {
         return true;
     }
