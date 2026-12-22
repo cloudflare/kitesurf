@@ -134,7 +134,7 @@ pub(super) fn new_capability(
     {
         vm.root_temp(resolve);
         vm.root_temp(reject);
-        let target = ReactionTarget::Functions { resolve, reject };
+        let target = ReactionTarget::functions(resolve, reject);
         return Ok(Capability { promise, target });
     }
     let message = "Promise capability resolve/reject is not callable";
@@ -147,7 +147,9 @@ pub(super) fn capability_functions(vm: &mut Vm, capability: &Capability) -> (Val
     match capability.target {
         ReactionTarget::Nothing => (Value::UNDEFINED, Value::UNDEFINED),
         ReactionTarget::Promise(promise) => state::resolving_functions(vm, promise),
-        ReactionTarget::Functions { resolve, reject } => (resolve, reject),
+        ReactionTarget::Functions { resolve, reject } => {
+            (Value::from_object(resolve), Value::from_object(reject))
+        }
     }
 }
 
@@ -161,6 +163,7 @@ pub(super) fn resolve_target(
         ReactionTarget::Nothing => {}
         ReactionTarget::Promise(promise) => state::resolve_promise(vm, host, promise, value),
         ReactionTarget::Functions { resolve, .. } => {
+            let resolve = Value::from_object(resolve);
             vm.call_value(resolve, Value::UNDEFINED, &[value], host)?;
         }
     }
@@ -177,6 +180,7 @@ pub(super) fn reject_target(
         ReactionTarget::Nothing => {}
         ReactionTarget::Promise(promise) => state::reject_promise(vm, host, promise, reason),
         ReactionTarget::Functions { reject, .. } => {
+            let reject = Value::from_object(reject);
             vm.call_value(reject, Value::UNDEFINED, &[reason], host)?;
         }
     }

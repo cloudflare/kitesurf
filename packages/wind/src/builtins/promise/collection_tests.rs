@@ -166,7 +166,7 @@ fn waiting_reactions_and_requests_count_as_live_bytes() {
     for (source, least) in [
         (
             "for (let i = 0; i < 100; i++) pending.then(noop); 0",
-            100 * 40,
+            100 * 20,
         ),
         ("for (let i = 0; i < 100; i++) requests.next(); 0", 100 * 16),
     ] {

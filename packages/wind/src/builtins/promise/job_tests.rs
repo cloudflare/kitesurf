@@ -71,7 +71,7 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         jobs,
     };
     let setup = "const done = Promise.resolve(1), f = v => v, start = () => {}; \
-                 async function leaf() { return 1; }";
+                 async function leaf() { return 1; } async function waits() { await 1; }";
     let rows = [
         ("await done;", cost(0, 0, 0, 1)),
         ("await i;", cost(0, 0, 0, 1)),
@@ -80,10 +80,33 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("await done.then(f);", cost(0, 0, 1, 2)),
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
         ("new Promise(start);", cost(0, 2, 3, 0)),
-        ("await leaf();", cost(0, 0, 2, 1)),
+        ("leaf();", cost(0, 0, 1, 0)),
+        ("await leaf();", cost(0, 0, 1, 1)),
+        ("waits();", cost(0, 0, 2, 1)),
+        ("await waits();", cost(0, 0, 2, 2)),
     ];
     for (body, expected) in rows {
         assert_eq!(cost_per_pass(setup, body), expected, "{body}");
+    }
+}
+
+/// A combinator only needs the pair of its result and a record. The functions for the elements
+/// appear when a `then` of the page gets to see them.
+#[test]
+fn combinators_create_no_functions_that_nobody_can_see() {
+    let setup = "const done = Promise.resolve(1), no = Promise.reject(1), \
+                 own = Promise.resolve(1); own.then = own.then; no.catch(() => {});";
+    for (body, expected) in [
+        ("Promise.all([done, i, done]);", 3),
+        ("Promise.allSettled([done, no, i]);", 3),
+        ("Promise.any([no, done]);", 3),
+        ("Promise.race([done, i]);", 2),
+        ("Promise.all([own, done]);", 4),
+        ("Promise.allSettled([own, done]);", 5),
+        ("Promise.any([own, done]);", 4),
+        ("Promise.race([own, done]);", 2),
+    ] {
+        assert_eq!(cost_per_pass(setup, body).functions, expected, "{body}");
     }
 }
 

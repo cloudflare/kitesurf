@@ -351,6 +351,19 @@ impl<'a> Compiler<'a> {
         self.emit(payload, span);
     }
 
+    /// Emits an `await` of the temporary `src`, which it may overwrite. The number of registers
+    /// in use tells a function what to keep while it waits, and zero stands for all of them.
+    pub(crate) fn emit_await_op(&mut self, dst: u8, src: u8, span: Span) {
+        let ctx = self.ctx();
+        // A hidden local that was taken while temporaries were live makes the sum reach too
+        // far, but no register above the highest one so far can have a value.
+        let count = (ctx.locals_next + ctx.temp_live).min(ctx.max_regs);
+        let has_wide = ctx.wide_locals_next > WIDE_SLOT_BASE;
+        let in_use = u8::try_from(count).ok().filter(|_| !has_wide);
+        let payload = u32::from(src) | (u32::from(in_use.unwrap_or(0)) << 8);
+        self.emit_ext(ExtOp::Await, u16::from(dst), payload, span);
+    }
+
     pub(crate) fn add_fixup(&mut self, pc: usize, label: usize, kind: FixupKind) {
         self.ctx_mut().fixups.push(Fixup { pc, label, kind });
     }

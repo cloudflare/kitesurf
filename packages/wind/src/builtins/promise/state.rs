@@ -9,7 +9,8 @@ use crate::builtins::number::{is_construct_call, new_target_prototype};
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
-    ArenaMut, NativeSlots, ObjHeader, ObjectKind, PromiseData, PromiseState, Reaction, SlabClass,
+    ArenaMut, NativeSlots, ObjHeader, ObjectKind, Phase, PromiseData, PromiseState, Reaction,
+    SlabClass,
 };
 use crate::host::{HostHooks, RejectionOp};
 use crate::value::{ObjectId, Value};
@@ -46,8 +47,7 @@ impl Vm {
     /// The state and result of a promise of this realm, for embedders. Promises of the
     /// embedder itself are host objects and answer `None`.
     pub fn promise_state(&self, value: Value) -> Option<(PromiseState, Value)> {
-        let data = data(self, value.as_object()?)?;
-        Some((data.state, data.result))
+        data(self, value.as_object()?).map(PromiseData::outcome)
     }
 }
 
@@ -67,22 +67,26 @@ fn settle(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     promise: ObjectId,
-    state: PromiseState,
-    result: Value,
+    outcome: Result<Value, Value>,
 ) {
-    let pending = data_mut(vm, promise).filter(|data| data.state == PromiseState::Pending);
-    let Some((reactions, handled)) = pending.map(|mut data| {
-        data.state = state;
-        data.result = result;
-        (core::mem::take(&mut data.reactions), data.handled)
-    }) else {
+    let Some(mut data) = data_mut(vm, promise) else {
         return;
     };
-    if state == PromiseState::Rejected && !handled {
+    let Phase::Pending(reactions) = &mut data.phase else {
+        return;
+    };
+    let reactions = core::mem::take(reactions);
+    data.phase = match outcome {
+        Ok(value) => Phase::Fulfilled(value),
+        Err(reason) => Phase::Rejected(reason),
+    };
+    let is_unhandled = outcome.is_err() && !data.handled;
+    drop(data);
+    if is_unhandled {
         enqueue(vm, host, Job::report_rejection(promise));
     }
-    for reaction in reactions {
-        enqueue(vm, host, Job::react(reaction, state, result));
+    for &reaction in reactions.as_slice() {
+        enqueue(vm, host, Job::react(reaction, outcome));
     }
 }
 
@@ -92,7 +96,7 @@ pub(crate) fn reject_promise(
     promise: ObjectId,
     reason: Value,
 ) {
-    settle(vm, host, promise, PromiseState::Rejected, reason);
+    settle(vm, host, promise, Err(reason));
 }
 
 /// The caller keeps `promise` and `resolution` alive: reading `then` can run page code,
@@ -104,7 +108,7 @@ pub(crate) fn resolve_promise(
     resolution: Value,
 ) {
     let Some(target) = resolution.as_object() else {
-        return settle(vm, host, promise, PromiseState::Fulfilled, resolution);
+        return settle(vm, host, promise, Ok(resolution));
     };
     if target == promise {
         let message = "Chaining cycle detected for promise";
@@ -121,10 +125,10 @@ pub(crate) fn resolve_promise(
             }
         },
     };
-    if !is_callable(vm, then) {
-        return settle(vm, host, promise, PromiseState::Fulfilled, resolution);
-    }
-    enqueue(vm, host, Job::call_then(promise, resolution, then));
+    let Some(then) = then.as_object().filter(|_| is_callable(vm, then)) else {
+        return settle(vm, host, promise, Ok(resolution));
+    };
+    enqueue(vm, host, Job::call_then(promise, target, then));
 }
 
 /// `PerformPromiseThen`. The caller keeps `promise` and what `reaction` refers to alive,
@@ -135,29 +139,29 @@ pub(super) fn react_to(
     promise: ObjectId,
     reaction: Reaction,
 ) {
-    let settled = data_mut(vm, promise).and_then(|mut data| {
-        data.handled = true;
-        if data.state == PromiseState::Pending {
-            data.reactions.push(reaction);
-            return None;
-        }
-        let job = Job::react(reaction, data.state, data.result);
-        Some((job, core::mem::take(&mut data.reported)))
-    });
-    let Some((job, was_reported)) = settled else {
+    let Some(mut data) = data_mut(vm, promise) else {
         return;
     };
+    data.handled = true;
+    let outcome = match &mut data.phase {
+        Phase::Pending(reactions) => return reactions.push(reaction),
+        Phase::Fulfilled(value) => Ok(*value),
+        Phase::Rejected(reason) => Err(*reason),
+    };
+    let was_reported = core::mem::take(&mut data.reported);
+    drop(data);
     if was_reported {
         host.on_promise_rejection(vm, promise, RejectionOp::Handle);
     }
-    enqueue(vm, host, job);
+    enqueue(vm, host, Job::react(reaction, outcome));
 }
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.
 /// A handler can arrive between the rejection and the job that wants to report it.
 pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
     data_mut(vm, promise).is_some_and(|mut data| {
-        let unhandled = data.state == PromiseState::Rejected && !data.handled && !data.reported;
+        let is_rejected = matches!(data.phase, Phase::Rejected(_));
+        let unhandled = is_rejected && !data.handled && !data.reported;
         data.reported |= unhandled;
         unhandled
     })
