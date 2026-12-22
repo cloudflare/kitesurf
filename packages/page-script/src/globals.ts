@@ -2088,6 +2088,7 @@ export function installGlobals(
     if (built.StaticRange) globalThis.StaticRange = built.StaticRange;
     if (built.Selection) globalThis.Selection = built.Selection;
     if (built.ValidityState) ksGlobal.ValidityState = built.ValidityState;
+    if (built.ElementInternals) ksGlobalByKey.ElementInternals = built.ElementInternals;
     if (built.CanvasRenderingContext2D)
       ksGlobal.CanvasRenderingContext2D = built.CanvasRenderingContext2D;
     if (built.CanvasGradient) ksGlobal.CanvasGradient = built.CanvasGradient;

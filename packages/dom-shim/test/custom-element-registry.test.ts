@@ -38,15 +38,23 @@ it("connects an element when its class is defined and whenever it is inserted", 
   expect(log).toEqual(["connected", "connected"]);
 });
 
-it("reads the prototype and each callback once, in define, in the standard's order", () => {
+it("reads the class once, in define, in the standard's order", () => {
   const names = [
     "connectedCallback",
     "disconnectedCallback",
     "adoptedCallback",
     "attributeChangedCallback",
   ];
-  class Traced extends UpgradeTarget {}
-  for (const name of names) {
+  const formNames = [
+    "formAssociatedCallback",
+    "formResetCallback",
+    "formDisabledCallback",
+    "formStateRestoreCallback",
+  ];
+  class Traced extends UpgradeTarget {
+    static formAssociated = false;
+  }
+  for (const name of [...names, ...formNames]) {
     Object.defineProperty(Traced.prototype, name, {
       get: () => {
         log.push(name);
@@ -61,11 +69,18 @@ it("reads the prototype and each callback once, in define, in the standard's ord
     },
   });
   registry.define("x-e", elementClass);
-  expect(log).toEqual(["prototype", ...names, "observedAttributes"]);
+  const members = ["observedAttributes", "disabledFeatures", "formAssociated"];
+  const read = ["prototype", ...names, ...members];
+  expect(log).toEqual(read);
+  log = [];
+  Traced.formAssociated = true;
+  registry.define("x-f", elementClass);
+  expect(log).toEqual([...read, ...formNames]);
+  log = [];
   const element = make("x-e");
   parent.append(element);
   parent.removeChild(element);
-  expect(log.filter((name) => names.includes(name))).toEqual(names);
+  expect(log.filter((name) => name.endsWith("Callback"))).toEqual([]);
 });
 
 it("does not call a callback that the class or the element gets after define", () => {

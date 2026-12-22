@@ -5,16 +5,18 @@
 // Implements HTMLLabelElement control lookup and label-to-control association.
 
 import type * as Idl from "../../idl/types.generated.js";
+import { ksInternals } from "../../internals.js";
 import { isLabelable } from "./labelable.js";
 import { elementWithIdInTree } from "../html-tag.js";
 import { HTMLElement } from "../html-element.js";
 
 // https://html.spec.whatwg.org/#the-label-element: without a `for` attribute the labelled
 // control is the first labelable element in the label's subtree, in tree order.
+const BUILTIN_CONTROLS = "button, input, select, textarea, output, progress, meter";
 function firstLabelableDescendant(label: HTMLLabelElement): HTMLElement | null {
-  const candidates = label.querySelectorAll(
-    "button, input, select, textarea, output, progress, meter",
-  );
+  // A form-associated custom element is labelable too, and it can have any name.
+  // Without such a class the built-in names are enough.
+  const candidates = label.querySelectorAll(ksInternals.isFormAssociated ? "*" : BUILTIN_CONTROLS);
   for (const candidate of candidates) {
     if (isLabelable(candidate)) return candidate;
   }

@@ -84,17 +84,21 @@ export class FakeDom {
     return this.nodeInfo(id);
   }
   attributeList(id: number): { attributes: string[]; attributeNamespaces: string[] } {
-    return { attributes: this.nodes[id]?.attributes ?? [], attributeNamespaces: [] };
+    return { attributes: this.nodes[id]?.attributes.slice() ?? [], attributeNamespaces: [] };
   }
   setAttribute(id: number, name: string, value: string): boolean {
+    this.removeAttribute(id, name);
     return this.nodes[id].attributes.push(name, value) > 0;
   }
   setNodeText(id: number, text: string): boolean {
     this.nodes[id].nodeValue = text;
     return true;
   }
-  removeAttribute(_id: number, _name: string): boolean {
-    return false;
+  removeAttribute(id: number, name: string): boolean {
+    const { attributes } = this.nodes[id];
+    const at = attributes.findIndex((entry, i) => i % 2 === 0 && entry === name);
+    if (at >= 0) attributes.splice(at, 2);
+    return at >= 0;
   }
   textContent(id: number): string {
     const node = this.nodes[id];
@@ -105,6 +109,9 @@ export class FakeDom {
   }
   childIds(id: number): number[] {
     return this.nodes[id]?.children.slice() ?? [];
+  }
+  elementChildIds(id: number): number[] {
+    return this.childIds(id).filter((child) => this.nodes[child].nodeType === ELEMENT_NODE);
   }
   childCount(id: number): number {
     return this.childIds(id).length;

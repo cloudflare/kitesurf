@@ -7,12 +7,10 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import {
-  customElementIsValue,
   declarativeShadowRoots,
   dom,
   inScriptlessDocument,
   isElementNode,
-  ksGlobalByKey,
   liveDocument,
   nodeFor,
   shadowRootFor,
@@ -23,6 +21,7 @@ import { ensureTemplateContent, isTemplateElement } from "../node-base.js";
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
+import { ksInternals } from "../internals.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -196,24 +195,11 @@ Object.defineProperty(Element.prototype, "attachShadow", {
       );
     }
     // HTML §4.13.3: a custom element whose definition disables shadow roots cannot attach one.
-    const customElements: unknown = ksGlobalByKey.customElements;
-    const checkDisabled =
-      customElements && typeof customElements === "object"
-        ? Reflect.get(customElements, Symbol.for("kitesurf.customElementDisabledFeatures"))
-        : undefined;
-    if (typeof checkDisabled === "function") {
-      const isAttr = customElementIsValue.get(this) ?? this.getAttribute("is") ?? "";
-      const isDisabled = checkDisabled as (
-        localName: string,
-        isAttr: string,
-        feature: string,
-      ) => boolean;
-      if (isDisabled(this.localName, isAttr, "shadow")) {
-        throw new DOMException(
-          "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
-          "NotSupportedError",
-        );
-      }
+    if (ksInternals.customElementDisables?.(this, "shadow")) {
+      throw new DOMException(
+        "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
+        "NotSupportedError",
+      );
     }
     const rootId = dom.attachShadow(this._id, mode);
     if (rootId < 0) {

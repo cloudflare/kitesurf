@@ -15,7 +15,6 @@ import {
   HTMLFieldSetElement,
   HTMLObjectElement,
   HTMLOutputElement,
-  HTMLElement,
   inputTypeOf,
   isDisabledInFormContext,
   selectOptions,
@@ -25,13 +24,11 @@ import {
   beginFormDataConstruction,
   dirnameEntry,
   endFormDataConstruction,
-  formAssociatedControlsFor,
   formAssociatedEntriesFor,
-  setFormAssociatedValue,
   setFormDataFactory,
   type FormAssociatedValue,
 } from "./element/forms/submission.js";
-import { compareTreeOrder } from "./element/forms/listed.js";
+import { isFormAssociated } from "./element/forms/listed.js";
 import { ksGlobal } from "./state.js";
 import { formBehindProxy } from "./registries.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -119,20 +116,12 @@ class FormData implements Idl.FormData {
       submitterEl = submitter;
     }
     const els = formBehindProxy(form).elements;
-    const associated = formAssociatedControlsFor(form);
-    let nextAssociated = 0;
-    // Emit each form-associated control before the next native control in tree order.
-    const appendAssociatedBefore = (control: Element) => {
-      while (nextAssociated < associated.length) {
-        const candidate = associated[nextAssociated];
-        if (compareTreeOrder(candidate, control) >= 0) return;
-        this.#pushFormAssociatedEntries(candidate);
-        nextAssociated++;
-      }
-    };
     for (let i = 0; i < els.length; i++) {
       const el = els[i];
-      appendAssociatedBefore(el);
+      if (isFormAssociated(el)) {
+        this.#pushFormAssociatedEntries(el);
+        continue;
+      }
       const rawName = el.getAttribute && el.getAttribute("name");
       const name = rawName ? toUsvString(rawName) : "";
       if (isDisabledInFormContext(el)) continue;
@@ -191,10 +180,6 @@ class FormData implements Idl.FormData {
       if (el instanceof HTMLOutputElement) {
         continue;
       }
-    }
-    while (nextAssociated < associated.length) {
-      this.#pushFormAssociatedEntries(associated[nextAssociated]);
-      nextAssociated++;
     }
 
     // Fire after collecting so handlers see the user-agent entries, and keep anything they append
@@ -305,36 +290,16 @@ class FormData implements Idl.FormData {
   }
 }
 
-function toFormAssociatedValue(value: unknown): FormAssociatedValue | null {
+// WebIDL's conversion to a File, a FormData or a string: every other value becomes a string.
+// https://html.spec.whatwg.org/#dom-elementinternals-setformvalue
+export function toFormAssociatedValue(value: unknown): FormAssociatedValue | null {
   if (value === null || value === undefined) return null;
-  if (typeof value === "string") return { kind: "string", value };
   if (value instanceof FileCtor) return { kind: "file", value };
   if (value instanceof FormData) {
     return { kind: "entries", entries: Array.from(value.entries()) };
   }
-  throw new (ksGlobal.DOMException || Error)(
-    "ElementInternals.setFormValue: value must be a string, File, FormData, or null",
-    "TypeError",
-  );
+  return { kind: "string", value: String(value) };
 }
-
-// html-element.ts installs a no-op attachInternals until ElementInternals owns
-// submission values; keep the value here so form collection can read it.
-interface InternalsWithFormValue {
-  setFormValue?: (value: unknown, state?: unknown) => void;
-}
-const attachInternals = HTMLElement.prototype.attachInternals;
-HTMLElement.prototype.attachInternals = function (this: HTMLElement): object {
-  const internals = attachInternals.call(this) as InternalsWithFormValue;
-  internals.setFormValue = (value: unknown) => {
-    // Only a form-associated custom element (a static formAssociated) submits a value.
-    const ctor: unknown = Reflect.get(this, "constructor");
-    if (ctor === null || (typeof ctor !== "object" && typeof ctor !== "function")) return;
-    if (Reflect.get(ctor, "formAssociated") !== true) return;
-    setFormAssociatedValue(this, toFormAssociatedValue(value));
-  };
-  return internals;
-};
 
 // The submission path dispatches formdata through an empty FormData.
 setFormDataFactory(() => new FormData());

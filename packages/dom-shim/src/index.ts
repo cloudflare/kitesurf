@@ -109,6 +109,7 @@ import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./pars
 import { XMLSerializer } from "./xml-serializer.js";
 import { NodeFilter, TreeWalker, NodeIterator } from "./traversal.js";
 import { XPathEvaluator, XPathExpression, XPathResult } from "./xpath.js";
+import { ElementInternalsImpl } from "./element-internals.js";
 import { FormData } from "./form-data.js";
 import "./record.js";
 // UA <select> dropdown overlay — installs ksInternals.toggleSelectDropdown
@@ -668,6 +669,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(XMLSerializer, idlInterfaceMeta("XMLSerializer", { brandOps: true }));
   finalizeInterface(ValidityStateImpl, idlInterfaceMeta("ValidityState", { brandAttrs: true }));
   finalizeInterface(
+    ElementInternalsImpl,
+    idlInterfaceMeta("ElementInternals", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
     DOMRectReadOnly,
     idlInterfaceMeta("DOMRectReadOnly", { brandOps: true, brandAttrs: true }),
   );
@@ -806,6 +811,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     getSelection: getSelection,
     Attr: AttrCls,
     ValidityState: ValidityStateImpl,
+    ElementInternals: ElementInternalsImpl,
     NodeFilter,
     TreeWalker,
     NodeIterator,

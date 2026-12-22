@@ -138,7 +138,7 @@ export function queueDisconnected(node: TreeNode): void {
   const hook = ksInternals.queueDisconnected;
   if (!hook || node.nodeType !== ELEMENT_NODE) return;
   attempt(() => {
-    if (node.isConnected) hook(wrappedCandidates(node._id));
+    if (node.isConnected) hook(wrappedCandidates(node._id), node._id);
   });
 }
 
@@ -147,7 +147,7 @@ export function queueDisconnectedChildren(parent: TreeNode): void {
   if (!hook) return;
   attempt(() => {
     if (!parent.isConnected) return;
-    for (const id of dom.childIds(parent._id)) hook(wrappedCandidates(id));
+    for (const id of dom.childIds(parent._id)) hook(wrappedCandidates(id), id);
   });
 }
 
