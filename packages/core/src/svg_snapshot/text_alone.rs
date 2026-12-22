@@ -7,10 +7,12 @@
 
 use std::iter::successors;
 
+use rustc_hash::FxHashMap;
 use wave_dom::{Document, NodeId};
 
 use super::{
-    inline_svg_root, parse_usvg, rewrite_root_tag, SvgFontResolver, SvgWriter, SYNTHETIC_ID_PREFIX,
+    inline_svg_root, parse_usvg, rewrite_root_tag, synthetic_id, written_elements, SvgFontResolver,
+    SvgWriter, SYNTHETIC_ID_PREFIX,
 };
 use crate::resources::fonts::with_wave_font_registry;
 
@@ -24,6 +26,7 @@ const MEASURING_SHEET: &str = "*{filter:none!important;clip-path:none!important;
 /// then `has_references` says that it is only good until any of them changes.
 pub(crate) struct TextSource {
     pub(crate) source: String,
+    pub(crate) owners: FxHashMap<String, NodeId>,
     pub(crate) has_references: bool,
 }
 
@@ -74,6 +77,20 @@ fn text_path_targets(doc: &Document, text: NodeId) -> Vec<NodeId> {
     paths.into_iter().filter_map(target).collect()
 }
 
+/// The elements in a `<text>` by the ids that they have in its source, because its layout names
+/// the element of a character by that. The text itself is written after `written` others.
+fn owners_in(doc: &Document, text: NodeId, written: usize) -> FxHashMap<String, NodeId> {
+    let mut owners = FxHashMap::default();
+    for (index, node) in written_elements(doc, text).enumerate() {
+        let element = doc.element(node);
+        let id = element.and_then(|element| element.id_str(doc.attr_pool(), doc.strings()));
+        let id = id.filter(|id| !id.is_empty()).map(str::to_string);
+        let id = id.unwrap_or_else(|| synthetic_id(SYNTHETIC_ID_PREFIX, written + index));
+        owners.entry(id).or_insert(node);
+    }
+    owners
+}
+
 /// Serialize `text` with the elements around it, which it inherits from and which selectors name.
 /// They become groups, because usvg shows nothing of a text in `defs` or a symbol.
 pub(crate) fn serialize_text(
@@ -104,6 +121,7 @@ pub(crate) fn serialize_text(
             writer.out.push_str("</defs>");
         }
     }
+    let owners = owners_in(doc, text, writer.written);
     writer.write_element(text, around.len());
     for nesting in (0..around.len()).rev() {
         writer
@@ -114,6 +132,7 @@ pub(crate) fn serialize_text(
     let view_box = format!("0 0 {} {}", side(width), side(height));
     TextSource {
         source: rewrite_root_tag(&writer.out, &[], &[("viewBox", view_box)]),
+        owners,
         has_references: !targets.is_empty(),
     }
 }

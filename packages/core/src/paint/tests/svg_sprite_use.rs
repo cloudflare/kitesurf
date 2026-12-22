@@ -37,7 +37,7 @@ fn svg_tree_for(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<Tree>> {
     let node = doc
         .query_selector(doc.root(), sel)
         .expect("selector must parse")?;
-    doc.svg_snapshots.get(&node).cloned()
+    doc.svgs.tree(node).cloned()
 }
 
 #[test]

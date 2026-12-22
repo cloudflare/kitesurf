@@ -41,6 +41,10 @@ use wave_text::TextContext;
 use crate::paint::damage::{damage_area, filter_reach, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
+use crate::svg_snapshot::{
+    choose_id_prefix, inline_svg_root, is_inline_svg_root, natural_size, serialize_inline_svg,
+    serialize_root, InlineSvgs, SYNTHETIC_ID_PREFIX,
+};
 use crate::paint::wave_sink::{WaveRecordingSink, WaveResourceProvider};
 use crate::resources::net::{
     Bytes, Delivery, KitesurfNetProvider, NetHandler, Request, take_pending_image,
@@ -209,23 +213,17 @@ pub struct WaveDoc {
     pub image_cache_urls: FxHashSet<String>,
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
-    pub svg_snapshots: FxHashMap<NodeId, Arc<usvg::Tree>>,
-    pub svg_snapshot_hashes: FxHashMap<NodeId, u64>,
-    pub svg_id_prefixes: FxHashMap<NodeId, String>,
+    pub(crate) svgs: InlineSvgs,
     pub pending_images: FxHashMap<String, Vec<NodeId>>,
     pub image_node_urls: FxHashMap<NodeId, String>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
     pub svg_image_refs: FxHashMap<String, Vec<(NodeId, String)>>,
     pub svg_image_cached_hrefs: FxHashSet<String>,
-    /// What each inline SVG borrows from the rest of the document by id, and what the id found.
-    /// These SVGs change when that content does, although nothing in them is dirty.
-    svg_borrowed: FxHashMap<NodeId, Vec<(String, Option<NodeId>)>>,
     svg_viewport: Option<(f32, f32)>,
     /// Nodes in inline SVGs that changed after the snapshots of those were made. Scripts change
     /// hundreds in a row, and a snapshot costs as much as the whole SVG.
     svg_changes: FxHashSet<NodeId>,
-    holds_svgs: bool,
     pub(crate) svg_measurements: SvgMeasurements,
     marker_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
@@ -294,6 +292,19 @@ struct Restyled {
     is_resolved: bool,
     needs_layout: bool,
     faded: Vec<NodeId>,
+}
+
+/// What a flush does about inline SVGs that changed. A picture costs as much as the whole SVG, so
+/// a script that changes a chart in small steps must not have it made for each of them.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SvgUpdate {
+    /// Nothing, as only styles are read.
+    /// The next flush of another kind makes up for it.
+    None,
+    /// Only the natural sizes, which are all that boxes need. The pictures stay outdated until a
+    /// flush draws them.
+    Size,
+    Draw,
 }
 
 enum SvgChange {
@@ -381,19 +392,15 @@ impl WaveDoc {
             image_cache_urls: FxHashSet::default(),
             canvas_images: FxHashMap::default(),
             iframe_images: FxHashMap::default(),
-            svg_snapshots: FxHashMap::default(),
-            svg_snapshot_hashes: FxHashMap::default(),
-            svg_id_prefixes: FxHashMap::default(),
+            svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
             image_node_urls: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
             pending_svg_images: FxHashSet::default(),
             svg_image_refs: FxHashMap::default(),
             svg_image_cached_hrefs: FxHashSet::default(),
-            svg_borrowed: FxHashMap::default(),
             svg_viewport: None,
             svg_changes: FxHashSet::default(),
-            holds_svgs: false,
             svg_measurements: SvgMeasurements::default(),
             marker_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
@@ -788,8 +795,12 @@ impl WaveDoc {
     }
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn resolve_style(&mut self, now: f64) -> bool {
+        self.resolve_style_and_svgs(now, SvgUpdate::Draw)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.last_resolve_now = now;
         let had_font_invalidation = self.pending_font_invalidation;
         let replaced_dirty = self.replaced_layout_dirty;
@@ -817,7 +828,7 @@ impl WaveDoc {
             self.last_font_face_style_epoch = epoch;
             self.queue_font_faces_from_document();
         }
-        let svgs = self.refresh_changed_svgs(&restyled, &layout_dirty_nodes, &style_dirty);
+        let svgs = self.refresh_changed_svgs(&restyled, &layout_dirty_nodes, &style_dirty, update);
         let marker_images_changed = self.discover_css_images(&restyled);
         let mut damage = self.dom.damage();
         if replaced_dirty {
@@ -840,7 +851,7 @@ impl WaveDoc {
             }
             // What an inline SVG holds has no boxes, and only shows in the snapshot of its root.
             // `svgs` has those that changed.
-            let svg = crate::svg_snapshot::inline_svg_root(&self.dom, id);
+            let svg = inline_svg_root(&self.dom, id);
             if svg.is_some_and(|root| root != id) {
                 continue;
             }
@@ -1023,6 +1034,12 @@ impl WaveDoc {
 
     /// Run a style-only resolve pass and start demanded font faces.
     pub fn resolve_style_only(&mut self, now: f64) -> bool {
+        self.flush_style(now, SvgUpdate::Draw)
+    }
+
+    /// Like `resolve_style_only`, for readers that can do without the pictures or the sizes of
+    /// the inline SVGs that changed.
+    pub(crate) fn flush_style(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.handle_messages();
         if self.has_pending_critical_resources() {
             return false;
@@ -1031,18 +1048,9 @@ impl WaveDoc {
             return false;
         }
         self.dom.flush_slot_assignments();
-        self.resolve_style(now);
+        self.resolve_style_and_svgs(now, update);
         self.flush_needed_font_faces();
         true
-    }
-
-    /// Like `resolve_style_only`, for readers that need no layout. The SVGs that changed keep
-    /// their snapshots, which are renewed before the next layout.
-    pub fn resolve_style_holding_svgs(&mut self, now: f64) -> bool {
-        self.holds_svgs = true;
-        let is_resolved = self.resolve_style_only(now);
-        self.holds_svgs = false;
-        is_resolved
     }
 
     /// Run incremental layout without resolving styles again, or only finish the restyles since
@@ -1235,20 +1243,6 @@ impl WaveDoc {
         self.iframe_images.remove(&node);
     }
 
-    /// Store an inline SVG snapshot keyed by its DOM node.
-    pub fn set_svg_snapshot(&mut self, node: NodeId, tree: Arc<usvg::Tree>) {
-        self.svg_snapshots.insert(node, tree);
-    }
-
-    /// Synthetic id stamped on `node` inside the inline SVG rooted at `host`.
-    pub fn svg_synthetic_id(&self, host: NodeId, node: NodeId) -> String {
-        let prefix = self
-            .svg_id_prefixes
-            .get(&host)
-            .map_or(crate::svg_snapshot::SYNTHETIC_ID_PREFIX, String::as_str);
-        crate::svg_snapshot::synthetic_id(prefix, node)
-    }
-
     /// Request a stylesheet for a link node (or `None` for an `@import`).
     pub fn request_stylesheet(&mut self, node_id: Option<NodeId>, url: &str) {
         if self.net_provider.is_none() {
@@ -1340,15 +1334,16 @@ impl WaveDoc {
     }
 
     fn refresh_svg_image_refs(&mut self, svg_root: NodeId) {
-        if !self.dom.is_in_document(svg_root)
-            || !crate::svg_snapshot::is_inline_svg_root(&self.dom, svg_root)
-        {
-            return;
-        }
         self.svg_image_refs.retain(|_, refs| {
             refs.retain(|(root, _)| *root != svg_root);
             !refs.is_empty()
         });
+        self.request_svg_images(svg_root);
+    }
+
+    /// Request the images in an inline SVG. The page asks for them as soon as it has the SVG, which
+    /// is long before anything draws it.
+    fn request_svg_images(&mut self, svg_root: NodeId) {
         let mut hrefs = Vec::new();
         let mut stack = vec![svg_root];
         while let Some(id) = stack.pop() {
@@ -1787,8 +1782,7 @@ impl WaveDoc {
         }
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        let svg_nodes: Vec<NodeId> = self.svg_snapshots.keys().copied().collect();
-        self.refresh_svg_snapshots(svg_nodes, true);
+        self.svgs.outdate_text();
     }
 
     /// Count of non-Latin text writes observed so far.
@@ -1854,17 +1848,12 @@ impl WaveDoc {
     /// Note that `node` changes, comes or goes. In an inline SVG this outdates the snapshot, which
     /// the next flush renews, and some of what was measured.
     pub(crate) fn note_svg_change(&mut self, node: NodeId) {
-        let Some(root) = crate::svg_snapshot::inline_svg_root(&self.dom, node) else {
+        let Some(root) = inline_svg_root(&self.dom, node) else {
             return;
         };
         self.svg_measurements.forget(&self.dom, root, node);
         let parent = self.dom.links(node).and_then(|links| links.parent);
         self.svg_changes.extend(parent.into_iter().chain([node]));
-    }
-
-    /// Serialize and re-parse an inline `<svg>` snapshot.
-    pub fn refresh_svg_snapshot(&mut self, node: NodeId) {
-        self.refresh_svg_snapshots(vec![node], true);
     }
 
     /// Choosing another id prefix reads the whole document and refreshing a snapshot adds no ids
@@ -1888,62 +1877,90 @@ impl WaveDoc {
         force: bool,
         document_prefix: &mut Option<String>,
     ) -> SvgChange {
-        let Some(element) = self.dom.element(node) else {
-            return SvgChange::None;
-        };
-        if !element.ns.is_svg() || &*element.local_name != "svg" {
+        if !self.is_svg_shown(node) {
+            self.svgs.leave(node);
             return SvgChange::None;
         }
-        let mut prefix = crate::svg_snapshot::SYNTHETIC_ID_PREFIX;
-        let mut source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, prefix);
+        let mut prefix = SYNTHETIC_ID_PREFIX;
+        let mut source = serialize_inline_svg(&self.dom, node, prefix);
         if source.has_reserved_id {
-            prefix = document_prefix
-                .get_or_insert_with(|| crate::svg_snapshot::choose_id_prefix(&self.dom));
-            source = crate::svg_snapshot::serialize_inline_svg(&self.dom, node, prefix);
+            prefix = document_prefix.get_or_insert_with(|| choose_id_prefix(&self.dom));
+            source = serialize_inline_svg(&self.dom, node, prefix);
         }
-        if source.borrowed.is_empty() {
-            self.svg_borrowed.remove(&node);
-        } else {
-            self.svg_borrowed.insert(node, source.borrowed);
-        }
-        let source = source.text;
-        let hash = crate::paint::scene_record::fx_hash_u64(source.as_bytes());
-        if !force && self.svg_snapshot_hashes.get(&node).copied() == Some(hash) {
-            return SvgChange::None;
-        }
-        let Ok(parsed) = crate::svg_snapshot::parse_svg_data(source.as_bytes(), None) else {
+        let had_images = self.svgs.get(node).is_some_and(|svg| svg.has_images());
+        let Some(svg) = self.svgs.show(node, source, prefix) else {
             return SvgChange::None;
         };
-        self.svg_id_prefixes.insert(node, prefix.to_string());
-        self.svg_snapshot_hashes.insert(node, hash);
-        let tree = parsed.tree;
-        self.svg_snapshots.insert(node, tree.clone());
-        let snapshot = SvgSnapshot {
-            tree: Some((*tree).clone()),
-            natural_width: parsed.natural_width,
-            natural_height: parsed.natural_height,
-            aspect_ratio: parsed.aspect_ratio,
-            source_hash: hash,
-        };
-        let old = self.dom.element(node).and_then(|el| el.replaced());
-        let keeps_size = old.is_some_and(|old| has_natural_size_of(old, &snapshot));
-        if let Some(slot) = self.dom.replaced_mut(node) {
-            *slot = Some(Box::new(ReplacedData::Svg(Box::new(snapshot))));
+        if had_images || svg.has_images() {
+            self.refresh_svg_image_refs(node);
         }
-        self.refresh_svg_image_refs(node);
-        if keeps_size && !force {
+        let Some(size) = svg.size() else {
+            return SvgChange::None;
+        };
+        let is_resized = self.set_svg_size(node, size);
+        if !is_resized && !force {
             self.dom.mark_damage(Damage::PAINT);
             return SvgChange::Paint;
         }
-        if force && !keeps_size {
+        if is_resized && force {
             // The box takes its size from here and from no style, so the next cascade finds no
             // reason for a new one and would drop this damage.
             self.dom.mark_preserve_damage();
         }
-        self.dom.mark_node_dirty(node, false, true);
+        self.mark_svg_box(node);
+        SvgChange::Layout
+    }
+
+    /// Whether the inline SVG at `root` can have a box. The sprite sheets of a page are hidden, and
+    /// an SVG that borrows from one reads its elements.
+    fn is_svg_shown(&self, root: NodeId) -> bool {
+        let element = self.dom.element(root);
+        let is_svg = element.is_some_and(|el| el.ns.is_svg() && &*el.local_name == "svg");
+        let style = self.dom.primary_styles(root);
+        is_svg && style.is_some_and(|style| !style.get_box().get_display().is_none())
+    }
+
+    /// Give the box of an inline SVG its natural size.
+    /// The result says whether that is another one than before.
+    fn set_svg_size(&mut self, root: NodeId, size: SvgSnapshot) -> bool {
+        let old = self.dom.element(root).and_then(|el| el.replaced());
+        if matches!(old, Some(ReplacedData::Svg(old)) if **old == size) {
+            return false;
+        }
+        if let Some(slot) = self.dom.replaced_mut(root) {
+            *slot = Some(Box::new(ReplacedData::Svg(Box::new(size))));
+        }
+        true
+    }
+
+    fn mark_svg_box(&mut self, root: NodeId) {
+        self.dom.mark_node_dirty(root, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        SvgChange::Layout
+    }
+
+    /// Renew only the natural sizes of `roots`, and say whether one changed.
+    /// A size costs the same however large the SVG is.
+    fn resize_svgs(&mut self, roots: &[NodeId]) -> bool {
+        let mut is_resized = false;
+        for &root in roots {
+            if !self.is_svg_shown(root) {
+                continue;
+            }
+            let source = serialize_root(&self.dom, root);
+            let size = source.and_then(|source| natural_size(&source));
+            if size.is_some_and(|size| self.set_svg_size(root, size)) {
+                self.mark_svg_box(root);
+                is_resized = true;
+            }
+        }
+        is_resized
+    }
+
+    /// Whether a flush that did without them left pictures of inline SVGs outdated.
+    /// No node is dirty for these any more.
+    pub(crate) fn has_outdated_svgs(&self) -> bool {
+        self.svgs.has_outdated()
     }
 
     /// Renew the snapshots of the inline SVGs that changed since the last resolve. Lengths in
@@ -1953,13 +1970,16 @@ impl WaveDoc {
         restyled: &[(NodeId, ElementStyles)],
         mutated: &[NodeId],
         style_dirty: &[NodeId],
+        update: SvgUpdate,
     ) -> SvgChanges {
         self.forget_restyled_svg_elements(restyled);
-        if self.holds_svgs {
+        if update == SvgUpdate::None {
+            // This flush clears the marks of `style_dirty`, while those of `mutated` stay until
+            // the next layout.
             let restyled = restyled.iter().map(|&(node, _)| node);
-            let in_svg =
-                |node: &NodeId| crate::svg_snapshot::inline_svg_root(&self.dom, *node).is_some();
-            self.svg_changes.extend(restyled.filter(in_svg));
+            let changed = restyled.chain(style_dirty.iter().copied());
+            let in_svg = |node: &NodeId| inline_svg_root(&self.dom, *node).is_some();
+            self.svg_changes.extend(changed.filter(in_svg));
             return SvgChanges::default();
         }
         let noted = std::mem::take(&mut self.svg_changes).into_iter();
@@ -1972,7 +1992,16 @@ impl WaveDoc {
         } else {
             self.all_svg_roots()
         };
-        self.refresh_svg_snapshots(roots, false)
+        let needs_layout = update == SvgUpdate::Size && self.resize_svgs(&roots);
+        self.svgs.outdate(roots);
+        if update == SvgUpdate::Size {
+            return SvgChanges {
+                needs_layout,
+                ..SvgChanges::default()
+            };
+        }
+        let outdated = self.svgs.take_outdated();
+        self.refresh_svg_snapshots(outdated, false)
     }
 
     fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
@@ -1980,7 +2009,7 @@ impl WaveDoc {
             return;
         }
         for &(node, _) in restyled {
-            if let Some(root) = crate::svg_snapshot::inline_svg_root(&self.dom, node) {
+            if let Some(root) = inline_svg_root(&self.dom, node) {
                 self.svg_measurements.forget_around(&self.dom, root, node);
             }
         }
@@ -1994,7 +2023,7 @@ impl WaveDoc {
                 if links.kind != NodeKind::Element {
                     return None;
                 }
-                crate::svg_snapshot::is_inline_svg_root(&self.dom, id).then_some(id)
+                is_inline_svg_root(&self.dom, id).then_some(id)
             })
             .collect()
     }
@@ -2010,16 +2039,14 @@ impl WaveDoc {
         let restyled = restyled.iter().map(|&(node, _)| node);
         let changed = restyled.chain(mutated.iter().copied());
         let mut roots: FxHashSet<NodeId> = changed
-            .filter_map(|node| crate::svg_snapshot::inline_svg_root(&self.dom, node))
+            .filter_map(|node| inline_svg_root(&self.dom, node))
             .collect();
-        if !self.svg_borrowed.is_empty() {
+        if self.svgs.borrows() {
             // The parent of a removed node only counts as style dirty.
             // Nothing else tells that a borrowed shape is gone.
             roots.extend(self.svgs_borrowing(mutated.iter().chain(style_dirty)));
         }
-        let mut roots: Vec<NodeId> = roots.into_iter().collect();
-        roots.sort_unstable_by_key(|root| root.raw());
-        roots
+        roots.into_iter().collect()
     }
 
     fn svgs_borrowing<'a>(&self, changed: impl Iterator<Item = &'a NodeId>) -> Vec<NodeId> {
@@ -2030,15 +2057,7 @@ impl WaveDoc {
                 current = self.dom.links(id).and_then(|links| links.parent);
             }
         }
-        let is_outdated = |(id, target): &(String, Option<NodeId>)| {
-            target.is_some_and(|target| around.contains(&target))
-                || self.dom.get_element_by_id(id) != *target
-        };
-        let borrowers = self.svg_borrowed.iter();
-        borrowers
-            .filter(|(_, borrowed)| borrowed.iter().any(is_outdated))
-            .map(|(&root, _)| root)
-            .collect()
+        self.svgs.borrowing(&self.dom, &around)
     }
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
@@ -2125,11 +2144,11 @@ impl WaveDoc {
                 roots.push(*root);
             }
         }
-        for root in roots {
-            if self.dom.is_in_document(root) {
-                self.refresh_svg_snapshot(root);
-            }
+        roots.retain(|&root| self.dom.is_in_document(root));
+        for &root in &roots {
+            self.svgs.evict(root);
         }
+        self.refresh_svg_snapshots(roots, true);
     }
 
     fn decode_image_data(
@@ -2395,9 +2414,9 @@ impl WaveDoc {
                 self.scan_img_node(node);
             } else if element.ns.is_svg()
                 && &*element.local_name == "svg"
-                && crate::svg_snapshot::is_inline_svg_root(&self.dom, node)
+                && is_inline_svg_root(&self.dom, node)
             {
-                self.refresh_svg_snapshot(node);
+                self.request_svg_images(node);
             }
         }
         self.queue_font_faces_from_document();
@@ -2491,10 +2510,7 @@ impl WaveDoc {
             self.canvas_images.remove(&id);
             self.filter_reaches.remove(&id);
             self.iframe_images.remove(&id);
-            self.svg_snapshots.remove(&id);
-            self.svg_snapshot_hashes.remove(&id);
-            self.svg_id_prefixes.remove(&id);
-            self.svg_borrowed.remove(&id);
+            self.svgs.leave(id);
             self.svg_measurements.drop_svg(id);
         }
         self.pending_images.retain(|_, waiting| {
@@ -2546,11 +2562,9 @@ impl WaveDoc {
                     self.reload_picture_for_source(id);
                 } else if html && &*name == "style" {
                     saw_style = true;
-                } else if svg
-                    && &*name == "svg"
-                    && crate::svg_snapshot::is_inline_svg_root(&self.dom, id)
-                {
-                    self.refresh_svg_snapshot(id);
+                } else if svg && &*name == "svg" && is_inline_svg_root(&self.dom, id) {
+                    self.svg_changes.insert(id);
+                    self.request_svg_images(id);
                 }
             }
             stack.extend(children.into_iter().map(|child| (child, in_svg)));
@@ -2828,17 +2842,14 @@ impl WaveDoc {
         };
         let svg_snapshot = match &data {
             CoreImageData::Svg {
-                hash,
                 natural_width,
                 natural_height,
                 aspect_ratio,
                 ..
             } => Some(SvgSnapshot {
-                tree: None,
                 natural_width: *natural_width,
                 natural_height: *natural_height,
                 aspect_ratio: *aspect_ratio,
-                source_hash: *hash,
             }),
             CoreImageData::Raster { .. } => None,
         };
@@ -3837,15 +3848,6 @@ fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
     let element = dom.element(id)?;
     let data = element.stylo_data.borrow();
     Some(data.styles.clone())
-}
-
-fn has_natural_size_of(old: &ReplacedData, new: &SvgSnapshot) -> bool {
-    let ReplacedData::Svg(old) = old else {
-        return false;
-    };
-    old.natural_width == new.natural_width
-        && old.natural_height == new.natural_height
-        && old.aspect_ratio == new.aspect_ratio
 }
 
 /// Whether nothing that a replaced element draws can be outside of its box. Damage rects are

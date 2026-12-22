@@ -19,6 +19,7 @@ use paint::render::{DamageFanout, RbiImageRecency};
 use style::transitions::{
     collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
 };
+use wave_doc::SvgUpdate;
 
 mod backend;
 mod dom;
@@ -472,6 +473,15 @@ fn ks_panic_log(location: &str, msg: &str) {
     console_error(&full);
 }
 
+/// What a flush brings up to date. Matrices of SVG elements only depend on boxes, and scripts read
+/// one after each change of a chart.
+#[derive(Copy, Clone, PartialEq)]
+enum Flush {
+    Style,
+    Boxes,
+    All,
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum LayoutMode {
     Full,
@@ -727,6 +737,7 @@ fn now_for_animations() -> f64 {
 struct LayoutDirty {
     layout: std::cell::Cell<bool>,
     style: std::cell::Cell<bool>,
+    pictures: std::cell::Cell<bool>,
 }
 
 impl LayoutDirty {
@@ -734,16 +745,24 @@ impl LayoutDirty {
         Self {
             layout: std::cell::Cell::new(true),
             style: std::cell::Cell::new(true),
+            pictures: std::cell::Cell::new(false),
         }
     }
 
     fn get(&self) -> bool {
+        self.layout.get() || self.pictures.get()
+    }
+
+    /// Whether boxes can be outdated, and not only the pictures of inline SVGs in them.
+    /// Those are left out of a flush for boxes.
+    fn boxes(&self) -> bool {
         self.layout.get()
     }
 
     fn set(&self, dirty: bool) {
         self.layout.set(dirty);
         self.style.set(dirty);
+        self.pictures.set(false);
     }
 }
 
@@ -1296,21 +1315,31 @@ impl DomHandle {
     }
 
     fn ensure_layout(&self) {
-        self.flush_resolve(false);
+        self.flush_resolve(Flush::All);
+    }
+
+    /// For readers of boxes only. The inline SVGs that changed get their pictures with the next
+    /// paint or read of what is in them.
+    fn ensure_boxes(&self) {
+        self.flush_resolve(Flush::Boxes);
     }
 
     /// For readers of computed values only: restyles without layout, which waits for the next
     /// geometry read or paint.
     fn ensure_style(&self) {
-        self.flush_resolve(true);
+        self.flush_resolve(Flush::Style);
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn flush_resolve(&self, requested_style_only: bool) {
+    fn flush_resolve(&self, flush: Flush) {
         if self.layout_mode.get() == LayoutMode::Off {
             return;
         }
-        let dirty = self.layout_dirty.get();
+        let requested_style_only = flush == Flush::Style;
+        let dirty = match flush {
+            Flush::Boxes => self.layout_dirty.boxes(),
+            Flush::Style | Flush::All => self.layout_dirty.get(),
+        };
         if !dirty && !self.animating.get() {
             return;
         }
@@ -1345,19 +1374,20 @@ impl DomHandle {
             if doc.dom.has_size_container() {
                 let _ = sync_container_sizes(&mut doc);
             }
-            let holds_svgs = style_only && !doc.dom.has_size_container();
-            let style_done = if holds_svgs {
-                doc.resolve_style_holding_svgs(now)
-            } else {
-                doc.resolve_style_only(now)
+            let svg_update = match flush {
+                _ if doc.dom.has_size_container() => SvgUpdate::Draw,
+                Flush::Style if style_only => SvgUpdate::None,
+                Flush::Boxes => SvgUpdate::Size,
+                Flush::Style | Flush::All => SvgUpdate::Draw,
             };
+            let style_done = doc.flush_style(now, svg_update);
             let has_container = doc.dom.has_size_container();
             let laid_out = !style_only || !style_done || has_container;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
                 }
-                if holds_svgs {
+                if svg_update == SvgUpdate::None {
                     let _ = doc.resolve_style_only(now);
                 }
                 self.pending_redraw.store(false, Ordering::Relaxed);
@@ -1394,6 +1424,7 @@ impl DomHandle {
                 had_construct_damage: bool,
                 bg_attachment_changed: bool,
                 may_reach_further: bool,
+                has_outdated_svgs: bool,
             }
             let (damage, layout_changed, had_construct_damage, bg_attachment_changed) = if laid_out
             {
@@ -1438,6 +1469,7 @@ impl DomHandle {
                 had_construct_damage,
                 bg_attachment_changed,
                 may_reach_further: doc.may_reach_further(),
+                has_outdated_svgs: svg_update == SvgUpdate::Size && doc.has_outdated_svgs(),
             }
         }));
         drop(doc);
@@ -1454,6 +1486,7 @@ impl DomHandle {
             // overflow, or box construction could have changed.
             Ok(outcome) => {
                 self.layout_dirty.set(false);
+                self.layout_dirty.pictures.set(outcome.has_outdated_svgs);
                 self.animating.set(outcome.animating);
                 self.last_resolve_now.set(now);
                 let has_non_repaint = outcome.damage.contains(Damage::LAYOUT)

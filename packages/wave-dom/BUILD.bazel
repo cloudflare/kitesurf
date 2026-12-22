@@ -25,7 +25,6 @@ _DEPS = [
     "@crates//:stylo_traits",
     "@crates//:tendril",
     "@crates//:url",
-    "@crates//:usvg",
     "@crates//:xml5ever",
 ]
 

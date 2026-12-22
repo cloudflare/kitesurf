@@ -3520,7 +3520,6 @@ dependencies = [
  "stylo_traits",
  "tendril",
  "url",
- "usvg",
  "xml5ever",
 ]
 

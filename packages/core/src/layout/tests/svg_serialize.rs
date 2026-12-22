@@ -163,7 +163,7 @@ fn a_resolve_reads_the_document_at_most_once_to_pick_ids_for_every_svg() {
         dom.set_viewport(width, 300);
         let before = PREFIX_CHOICES.get();
         let _ = dom.doc_for_test().borrow_mut().resolve_style(0.0);
-        assert_eq!(dom.doc_for_test().borrow().svg_snapshots.len(), 12);
+        assert_eq!(dom.doc_for_test().borrow().svgs.counts().0, 12);
         PREFIX_CHOICES.get() - before
     };
     assert_eq!(choices("", 500), 0, "no author id is in the way");

@@ -597,16 +597,6 @@ pub(super) fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Opt
     Some(doc.strings().get(entry.value))
 }
 
-fn svg_snapshot(doc: &WaveDoc, host: NodeId) -> Option<&usvg::Tree> {
-    if let Some(tree) = doc.svg_snapshots.get(&host) {
-        return Some(&**tree);
-    }
-    match doc.element(host).and_then(|element| element.replaced()) {
-        Some(ReplacedData::Svg(snapshot)) => snapshot.tree.as_ref(),
-        _ => None,
-    }
-}
-
 fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
     let mut cur = doc.links(node)?.parent;
     while let Some(pid) = cur {
@@ -614,7 +604,7 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
         if !element.ns.is_svg() {
             break;
         }
-        if svg_snapshot(doc, pid).is_some() {
+        if doc.svgs.get(pid).is_some() {
             return Some(pid);
         }
         cur = doc.links(pid)?.parent;
@@ -625,7 +615,10 @@ fn svg_host_of(doc: &WaveDoc, node: NodeId) -> Option<NodeId> {
 fn svg_lookup_key(doc: &WaveDoc, host: NodeId, node: NodeId) -> String {
     match attr_value(doc, node, "id").filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
-        None => doc.svg_synthetic_id(host, node),
+        None => {
+            let id = doc.svgs.synthetic_id(&doc.dom, host, node);
+            id.unwrap_or_default()
+        }
     }
 }
 
@@ -746,7 +739,7 @@ fn svg_descendant_rect_for_node(
         return None;
     }
     let host = svg_host_of(doc, node_id)?;
-    let tree = svg_snapshot(doc, host)?;
+    let tree = doc.svgs.tree(host)?;
     let fragments = doc.layout.fragments();
     let host_frag = node_fragment(doc, host)?;
     let host_fragment = fragments.get(host_frag)?;

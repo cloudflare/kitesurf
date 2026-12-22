@@ -543,7 +543,7 @@ impl DomHandle {
         if let Ok(mut doc) = self.doc.try_borrow_mut() {
             doc.layout.set_page_scroll(next.x, next.y);
         }
-        if !self.layout_dirty.get() {
+        if !self.layout_dirty.boxes() {
             self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
         } else {
             self.sticky_scroll_dirty.set(true);

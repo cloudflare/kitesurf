@@ -13,7 +13,7 @@ fn svg_tree_of(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<usvg::Tree>>
     let node = doc
         .query_selector(doc.root(), sel)
         .expect("selector must parse")?;
-    doc.svg_snapshots.get(&node).cloned()
+    doc.svgs.tree(node).cloned()
 }
 
 fn first_fill_rgb(tree: &usvg::Tree) -> Option<(u8, u8, u8)> {

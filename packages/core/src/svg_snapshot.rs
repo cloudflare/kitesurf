@@ -25,16 +25,20 @@ use style::context::QuirksMode;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style_traits::ToCss as _;
 use usvg::roxmltree;
-use wave_dom::element::{ElementData, NamespaceId};
+use wave_dom::element::{ElementData, NamespaceId, SvgSnapshot};
 use wave_dom::{Document, NodeId, NodeKind, Viewport};
 use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
 mod relative;
+mod shared;
 mod text_alone;
 mod viewport;
 use relative::has_relative_content;
 pub(crate) use relative::RelativeSvg;
+pub(crate) use shared::InlineSvgs;
+#[cfg(test)]
+pub(crate) use shared::TREES;
 pub(crate) use text_alone::{lay_out_text, serialize_style_elements, serialize_text, svg_parent};
 pub(crate) use viewport::{
     image_transform, parse_preserve_aspect, parse_view_box, PreserveAspect, SvgLength, SvgViewport,
@@ -468,9 +472,50 @@ pub(crate) fn choose_id_prefix(doc: &Document) -> String {
     SYNTHETIC_ID_PREFIX.to_string()
 }
 
-/// The synthetic id stamped on an SVG descendant that has no author id.
-pub(crate) fn synthetic_id(prefix: &str, node: NodeId) -> String {
-    format!("{prefix}{}", node.raw())
+/// The synthetic id stamped on an SVG descendant that has no author id, which is the one at
+/// `index` among the elements that are written.
+fn synthetic_id(prefix: &str, index: usize) -> String {
+    format!("{prefix}{index}")
+}
+
+/// Whether an element gets into the source. One with a colon in its name, which the HTML parser
+/// leaves in foreign content, would need a namespace declaration, and usvg skips other namespaces.
+fn is_written(element: &ElementData, is_root: bool) -> bool {
+    !element.local_name.contains(':') && (is_root || element.ns.is_svg())
+}
+
+/// What only says something about an SVG.
+/// Titles differ between icons that look the same.
+fn is_description(element: &ElementData) -> bool {
+    matches!(&*element.local_name, "title" | "desc" | "metadata")
+}
+
+/// The elements of an SVG that get into its source, in the order in which they are written there.
+/// Synthetic ids count them.
+pub(crate) fn written_elements(doc: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || loop {
+        let node = pending.pop()?;
+        let is_root = node == root;
+        let written = doc
+            .element(node)
+            .filter(|element| is_written(element, is_root));
+        let Some(element) = written else {
+            continue;
+        };
+        if is_root || !is_description(element) {
+            pending.extend(doc.children(node).into_iter().rev());
+        }
+        return Some(node);
+    })
+}
+
+/// Attributes that only name an element. They show through the selectors of a `<style>` in the
+/// SVG alone, and lists give every icon others.
+fn is_name(attribute: &str) -> bool {
+    matches!(attribute, "class" | "role")
+        || attribute.starts_with("aria-")
+        || attribute.starts_with("data-")
 }
 
 /// Whether `node` is an `<svg>` root rather than a nested SVG element.
@@ -499,6 +544,7 @@ pub(crate) struct SvgSource {
     pub(crate) text: String,
     pub(crate) borrowed: Vec<(String, Option<NodeId>)>,
     pub(crate) has_reserved_id: bool,
+    has_styles: bool,
 }
 
 /// Serialize an inline `<svg>` subtree for usvg, with CSS baked in and ids stamped. If an author
@@ -506,15 +552,46 @@ pub(crate) struct SvgSource {
 pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> SvgSource {
     #[cfg(test)]
     SERIALIZATIONS.set(SERIALIZATIONS.get() + 1);
+    let source = write_inline_svg(doc, host, prefix, false);
+    match source.has_styles {
+        true => write_inline_svg(doc, host, prefix, true),
+        false => source,
+    }
+}
+
+fn write_inline_svg(doc: &Document, host: NodeId, prefix: &str, keeps_names: bool) -> SvgSource {
     let mut writer = SvgWriter::new(doc, host, prefix);
+    writer.keeps_names = keeps_names;
     writer.write_element(host, 0);
     let mut source = SvgSource {
         text: writer.out,
         borrowed: Vec::new(),
         has_reserved_id: writer.has_reserved_id,
+        has_styles: writer.has_styles,
     };
-    hoist_external_refs(doc, &mut source);
+    hoist_external_refs(doc, &mut source, keeps_names);
     source
+}
+
+/// The source of an inline SVG up to the attributes of its root.
+/// This is all that `natural_size` reads.
+pub(crate) fn serialize_root(doc: &Document, host: NodeId) -> Option<String> {
+    let mut writer = SvgWriter::new(doc, host, SYNTHETIC_ID_PREFIX);
+    writer.write_tag(host, doc.element(host)?, 0, "svg");
+    Some(writer.out)
+}
+
+/// The natural size of an inline SVG. Its root alone decides that, so the box of a chart that a
+/// script changes needs no picture of the chart.
+pub(crate) fn natural_size(source: &str) -> Option<SvgSnapshot> {
+    let end = root_tag_bounds(source).map_or(source.len(), |(_, end)| end);
+    let root = format!("{}></svg>", &source[..end]);
+    let parsed = parse_svg_data(root.as_bytes(), None).ok()?;
+    Some(SvgSnapshot {
+        natural_width: parsed.natural_width,
+        natural_height: parsed.natural_height,
+        aspect_ratio: parsed.aspect_ratio,
+    })
 }
 
 /// The inline `<svg>` that draws `node`, which can be a text in it. Nothing in it has a box, and
@@ -585,6 +662,9 @@ struct SvgWriter<'a> {
     verbatim: bool,
     root_font_px: f32,
     has_reserved_id: bool,
+    keeps_names: bool,
+    has_styles: bool,
+    written: usize,
 }
 
 /// The computed font size of `node`, which `em` and, on the root, `rem` lengths refer to.
@@ -605,6 +685,9 @@ impl<'a> SvgWriter<'a> {
             verbatim: false,
             root_font_px: computed_font_size(doc, host),
             has_reserved_id: false,
+            keeps_names: true,
+            has_styles: false,
+            written: 0,
         }
     }
 
@@ -637,10 +720,12 @@ impl<'a> SvgWriter<'a> {
                     && &*attr.local == "id"
                     && !self.doc.strings().get(attr.value).is_empty()
             });
-            (!has_id).then(|| synthetic_id(self.prefix, node))
+            (!has_id).then(|| synthetic_id(self.prefix, self.written))
         } else {
             None
         };
+        self.written += 1;
+        self.has_styles |= name == "style";
         self.out.push('<');
         self.out.push_str(name);
         if nesting == 0 && !self.verbatim {
@@ -665,9 +750,14 @@ impl<'a> SvgWriter<'a> {
         let Some(element) = self.doc.element(node) else {
             return;
         };
-        // A colon-named element (an HTML parser foreign-content leftover) or a non-SVG one
-        // would need a namespace declaration the serializer does not emit; usvg skips them.
-        if element.local_name.contains(':') || (nesting > 0 && !element.ns.is_svg()) {
+        if !is_written(element, nesting == 0) {
+            return;
+        }
+        if nesting > 0 && is_description(element) {
+            // Selectors such as `:first-child` can tell that it is there.
+            // Nothing else about it shows.
+            self.written += 1;
+            self.out.push_str("<title />");
             return;
         }
         self.write_tag(node, element, nesting, &element.local_name);
@@ -725,6 +815,9 @@ impl<'a> SvgWriter<'a> {
                 continue;
             }
             if stamp_id.is_some() && local == "id" {
+                continue;
+            }
+            if !self.keeps_names && is_name(local) {
                 continue;
             }
             if attr.ns == NamespaceId::Custom {
@@ -1322,7 +1415,7 @@ fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
     }
 }
 
-fn hoist_external_refs(doc: &Document, source: &mut SvgSource) {
+fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool) {
     let outer_html = &mut source.text;
     if !outer_html.contains("href=\"#") {
         return;
@@ -1356,9 +1449,13 @@ fn hoist_external_refs(doc: &Document, source: &mut SvgSource) {
             verbatim: true,
             root_font_px: 16.0,
             has_reserved_id: false,
+            keeps_names,
+            has_styles: false,
+            written: 0,
         };
         writer.write_element(target_id, 0);
         source.has_reserved_id |= writer.has_reserved_id;
+        source.has_styles |= writer.has_styles;
         defs.push_str(&writer.out);
         collect_fragment_refs(&defs[before..], &mut queue);
         collect_ids(&defs[before..], &mut present);

@@ -23,7 +23,7 @@ use crate::layout::scroll::{node_fragment, page_scroll};
 use crate::svg_snapshot::{
     computed_font_size, css_transform, image_transform, inline_svg_root, lay_out_text,
     parse_preserve_aspect, parse_view_box, resolve_viewport_unit, serialize_style_elements,
-    serialize_text, svg_parent, synthetic_id, SvgViewport, SYNTHETIC_ID_PREFIX,
+    serialize_text, svg_parent, written_elements, SvgViewport,
 };
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
@@ -481,8 +481,7 @@ impl<'a> Reader<'a> {
             .styles
             .get_or_insert_with(|| serialize_style_elements(doc, root).into())
             .clone();
-        let owners = owners_in(doc, text);
-        let size = if owners.values().any(|&node| self.has_relative_place(node)) {
+        let size = if written_elements(doc, text).any(|node| self.has_relative_place(node)) {
             self.viewport_size(text)
         } else {
             self.with_any_layout(|reader| reader.viewport_size(text))
@@ -490,7 +489,7 @@ impl<'a> Reader<'a> {
         let source = serialize_text(doc, text, &styles, [size.width, size.height]);
         let scale = self.scale(text);
         let layout = lay_out_text(&source.source, |laid_out| {
-            TextLayout::new(laid_out, text, &owners, scale)
+            TextLayout::new(laid_out, text, &source.owners, scale)
         });
         let layout = Rc::new(layout.unwrap_or_default());
         if source.has_references {
@@ -500,23 +499,6 @@ impl<'a> Reader<'a> {
         }
         layout
     }
-}
-
-/// The elements in a `<text>` by the ids that they have in its source, because its layout names
-/// the element of a character by that.
-fn owners_in(doc: &Document, text: NodeId) -> FxHashMap<String, NodeId> {
-    let mut owners = FxHashMap::default();
-    let mut pending = vec![text];
-    while let Some(node) = pending.pop() {
-        if doc.element(node).is_none() {
-            continue;
-        }
-        let id = attr_value(doc, node, "id").filter(|id| !id.is_empty());
-        let id = id.map_or_else(|| synthetic_id(SYNTHETIC_ID_PREFIX, node), str::to_string);
-        owners.entry(id).or_insert(node);
-        pending.extend(doc.children(node));
-    }
-    owners
 }
 
 /// Read `node` with what is known of its SVG, and keep what the read adds to that. The second
@@ -572,14 +554,14 @@ impl DomHandle {
         read: &impl Fn(&mut Reader<'_>, NodeId) -> T,
     ) -> Option<(T, bool)> {
         let node = self.resolve_node_id(node_id)?;
-        let is_stale = self.layout_dirty.get();
+        let is_stale = self.layout_dirty.boxes();
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let read = panic::AssertUnwindSafe(|| read_with(&mut doc, node, is_stale, read));
         panic::catch_unwind(read).ok()
     }
 
-    /// Most reads need new styles but no layout, and the snapshot that a layout makes of the whole
-    /// SVG would cost more than the read.
+    /// Most reads need new styles but no layout, and none needs the picture of the SVG, which would
+    /// cost more than the read.
     fn read_svg<T>(&self, node_id: u32, read: impl Fn(&mut Reader<'_>, NodeId) -> T) -> Option<T> {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
@@ -589,7 +571,7 @@ impl DomHandle {
         if !wants_layout {
             return Some(value);
         }
-        self.ensure_layout();
+        self.ensure_boxes();
         let (value, _) = self.read_svg_once(node_id, &read)?;
         Some(value)
     }
@@ -622,9 +604,7 @@ impl DomHandle {
     /// The caller knows how far the page is scrolled.
     #[wasm_bindgen(js_name = "svgMatrix")]
     pub fn svg_matrix(&self, node_id: u32, to_document: bool) -> Vec<f64> {
-        if self.layout_mode.get() != LayoutMode::Off {
-            self.ensure_layout();
-        }
+        self.ensure_boxes();
         let matrix = self.read_svg(node_id, |reader, node| reader.matrix(node, to_document));
         matrix.unwrap_or_default().as_coeffs().to_vec()
     }

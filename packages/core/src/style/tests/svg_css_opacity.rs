@@ -5,7 +5,6 @@
 #![cfg(test)]
 
 use crate::DomHandle;
-use wave_dom::ReplacedData;
 
 fn svg_tree(html: &str) -> usvg::Tree {
     let dom = DomHandle::new(html, "https://example.com/");
@@ -14,15 +13,8 @@ fn svg_tree(html: &str) -> usvg::Tree {
     let id = dom.query_selector("svg").unwrap_or(-1);
     assert!(id > 0, "svg must match");
     let doc = dom.doc_for_test().borrow();
-    let elem = doc
-        .element(crate::wave_node_id(id as u32))
-        .expect("element");
-    let tree = match elem.replaced() {
-        Some(ReplacedData::Svg(snapshot)) => snapshot.tree.clone().expect("svg tree"),
-        _ => panic!("expected svg image data"),
-    };
-    drop(doc);
-    tree
+    let tree = doc.svgs.tree(crate::wave_node_id(id as u32));
+    usvg::Tree::clone(tree.expect("svg tree"))
 }
 
 /// The opacity and blend mode of the group around each path, in paint order.

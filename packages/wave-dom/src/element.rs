@@ -260,14 +260,13 @@ pub struct ImageResourceState {
     pub failed: bool,
 }
 
-/// Cached SVG snapshot and intrinsic dimensions.
-#[derive(Clone, Debug, Default)]
+/// The natural size of an SVG, which is all that its box depends on.
+/// Whoever draws it keeps the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SvgSnapshot {
-    pub tree: Option<usvg::Tree>,
     pub natural_width: Option<f32>,
     pub natural_height: Option<f32>,
     pub aspect_ratio: Option<f32>,
-    pub source_hash: u64,
 }
 
 /// Form control state kept for replaced form elements.

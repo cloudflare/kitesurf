@@ -1435,7 +1435,10 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
         let doc = self.doc;
-        if let Some(tree) = doc.svg_snapshots.get(&node) {
+        if doc.svgs.get(node).is_some() {
+            let Some(tree) = doc.svgs.tree(node) else {
+                return true;
+            };
             let view_box = html5ever::LocalName::from("viewBox");
             let view_box_lower = html5ever::LocalName::from("viewbox");
             let has_viewbox =
