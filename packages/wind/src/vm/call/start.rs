@@ -238,6 +238,14 @@ fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
     })
 }
 
+/// Pushes the frame of a suspended generator, whose registers the caller then has to fill. `None`
+/// leaves everything as it was, for code that is not loaded or that suspends in another way.
+pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
+    let (index, chunk, _) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, Entry::RESUMES)?;
+    Some(push(vm, &target, place))
+}
+
 impl Vm {
     /// The first register above the running function. Whatever is there is left over, and a
     /// call that cannot use the call window of its caller starts there.

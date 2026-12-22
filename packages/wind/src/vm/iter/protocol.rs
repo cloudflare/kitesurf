@@ -21,6 +21,25 @@ pub(super) fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
     Err(value_not_iterable(vm, value))
 }
 
+/// Whether calling the `[Symbol.iterator]` method of an iterator only gives back the iterator,
+/// as it does for generators and other built-in ones.
+pub(super) fn returns_receiver(vm: &Vm, method: Value, receiver: Value) -> bool {
+    let same = method.is_object() && method.as_object() == vm.intrinsics.iterator_self;
+    same && receiver.is_object()
+}
+
+fn open_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: Value,
+    value: Value,
+) -> Result<Value, JsError> {
+    if returns_receiver(vm, method, value) {
+        return Ok(value);
+    }
+    vm.call_value(method, value, &[], host)
+}
+
 pub(super) fn iterator_pair(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -29,7 +48,7 @@ pub(super) fn iterator_pair(
     let Some(method) = iterator_method(vm, host, value)? else {
         return Ok(None);
     };
-    let iterator = vm.call_value(method, value, &[], host)?;
+    let iterator = open_iterator(vm, host, method, value)?;
     if !iterator.is_object() {
         return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }
@@ -47,7 +66,7 @@ pub(crate) fn get_iterator(
     value: Value,
 ) -> Result<(Value, Value), JsError> {
     let method = iterator_method(vm, host, value)?.ok_or_else(|| value_not_iterable(vm, value))?;
-    let iterator = vm.call_value(method, value, &[], host)?;
+    let iterator = open_iterator(vm, host, method, value)?;
     if !iterator.is_object() {
         return Err(not_an_object(vm, iterator, CHECK_ITERATOR));
     }

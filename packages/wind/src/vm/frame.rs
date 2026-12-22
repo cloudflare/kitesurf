@@ -31,6 +31,15 @@ pub const FRAME_IS_SUPER: u16 = 1 << 7;
 /// The instance of this constructor still tells how much room later ones need. Without the flag
 /// its return would look that up in the prototype every time, long after the answer is known.
 pub const FRAME_IS_SAMPLED: u16 = 1 << 8;
+/// A generator that runs for a loop, which has no use for a result object. The instruction
+/// the loop waits in says where the value goes.
+pub const FRAME_FEEDS_LOOP: u16 = 1 << 9;
+/// A generator that runs for the `yield*` of the generator in the frame below. What it yields
+/// goes past that one, and only what it returns stays there.
+pub const FRAME_IS_DELEGATE: u16 = 1 << 10;
+/// A generator that runs for a spread. Nothing happens there between two values, so it leaves
+/// them on the handle stack and goes on at once.
+pub const FRAME_COLLECTS: u16 = 1 << 11;
 
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.

@@ -173,6 +173,8 @@ pub fn install_all(
     super::json::install_json_builtins(vm, &mut intrinsics);
     super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
+    intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.iterator_self = vm.intrinsics.iterator_self;
     super::collections::install_collections_builtins(vm);
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;

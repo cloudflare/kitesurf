@@ -207,6 +207,9 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
     if super::call::finish_invoked(vm) {
         return ReturnOutcome::Invoked(value);
     }
+    if let Some(outcome) = super::iter::finish_generator(vm, value) {
+        return outcome;
+    }
     let pending = vm
         .frames
         .len()
@@ -711,6 +714,7 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
     };
+    super::iter::abandon_generator(vm, frame);
     if vm.open_upvals_top >= frame.reg_base {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
