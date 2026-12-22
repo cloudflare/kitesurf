@@ -464,7 +464,8 @@ impl LayoutEngine {
         keep: Option<(f32, f32)>,
         eviction_disabled: bool,
     ) -> Vec<(FragmentId, f32, (f32, f32))> {
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(FragmentId, f32, (f32, f32))> = Vec::new();
+        let mut column_parents = FxHashSet::default();
         let mut stack = vec![(root, 0.0f32, 0.0f32, root_band)];
         while let Some((id, parent_y, accum_scroll, band)) = stack.pop() {
             let Some(fragment) = self.fragments.get(id) else {
@@ -479,7 +480,24 @@ impl LayoutEngine {
                 && matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
             {
                 let reshape_band = reshape_band_for(band, keep, accum_scroll, eviction_disabled);
-                candidates.push((id, visual_y, reshape_band));
+                let columns = fragment.parent.filter(|&pid| {
+                    self.fragments.get(pid).is_some_and(|parent| {
+                        matches!(parent.payload(), FragmentPayload::Columns(_))
+                    })
+                });
+                let sliced = columns.is_some_and(|_| {
+                    fragment
+                        .node_id
+                        .is_some_and(|node| self.fragments.fragments_for_node(node).len() > 1)
+                });
+                match columns.filter(|_| sliced) {
+                    Some(pid) => {
+                        if column_parents.insert(pid) {
+                            candidates.push((pid, parent_y - accum_scroll, reshape_band));
+                        }
+                    }
+                    None => candidates.push((id, visual_y, reshape_band)),
+                }
             }
             let is_root = Some(id) == self.fragments.root();
             let clips = fragment.clips_overflow() || is_root;
@@ -629,9 +647,16 @@ impl LayoutEngine {
         });
         let old_logical = old_content.to_logical(mode);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-        let (available_inline, pct_inline, used_inline) = if is_flex_or_grid_item {
+        let in_columns = parent_fragment
+            .is_some_and(|parent| matches!(parent.payload(), FragmentPayload::Columns(_)));
+        let (available_inline, pct_inline, used_inline) = if is_flex_or_grid_item || in_columns {
             let used = old_logical.inline.max(0.0);
-            (used, parent_logical.inline, Some(used))
+            let pct = if in_columns {
+                used
+            } else {
+                parent_logical.inline
+            };
+            (used, pct, Some(used))
         } else {
             (parent_logical.inline, parent_logical.inline, None)
         };

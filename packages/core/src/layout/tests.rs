@@ -133,4 +133,5 @@ mod vertical_static_position;
 mod word_shaping;
 mod zero_size_block_rect;
 mod multicol;
+mod multicol_evicted_text;
 mod natural_sizes;

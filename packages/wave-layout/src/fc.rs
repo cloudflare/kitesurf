@@ -402,7 +402,12 @@ impl<'a> LayoutCtx<'a> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
                 && space.keeps_inline_block(space.abs_block_y, entry.height);
+            let sliced = prev
+                .get(prev_id)
+                .and_then(|fragment| fragment.node_id)
+                .is_some_and(|node| prev.fragments_for_node(node).len() > 1);
             prev.get(prev_id).is_some()
+                && !sliced
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
                 && entry.flags

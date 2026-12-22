@@ -520,6 +520,10 @@ pub(super) fn split_fragment(
     if cut_local <= EPS || cut_local >= old_extent - EPS {
         return None;
     }
+    let evicted = match fragment.payload() {
+        FragmentPayload::EvictedInline { line_count } => Some(line_count),
+        _ => None,
+    };
     let node = boxes.get(fragment.box_id);
     let style = node.map(|n| boxes.style_by_id(n.style_id));
     let mode = style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
@@ -627,8 +631,14 @@ pub(super) fn split_fragment(
     if let Some(perspective) = tree.perspective_transform(frag_id) {
         tree.set_perspective_transform(bottom_id, Some(perspective.matrix), perspective.origin_pct);
     }
-    let top_payload = push_lines(tree, &top_lines, 0.0, axis);
-    let bottom_payload = push_lines(tree, &bottom_lines, -cut_local, axis);
+    let top_payload = match evicted {
+        Some(line_count) => FragmentPayload::EvictedInline { line_count },
+        None => push_lines(tree, &top_lines, 0.0, axis),
+    };
+    let bottom_payload = match evicted {
+        Some(line_count) => FragmentPayload::EvictedInline { line_count },
+        None => push_lines(tree, &bottom_lines, -cut_local, axis),
+    };
     if let Some(top) = tree.get_mut(frag_id) {
         if axis.vertical {
             if axis.reversed {

@@ -1171,7 +1171,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut first_baseline = None;
     let mut last_baseline = None;
     let mut visible_line_count = 0u32;
-    if !retain_lines && !has_atomic_or_oof {
+    let mut evicted_pieces: Vec<FragmentId> = Vec::new();
+    let has_inline_pieces = s.items.iter().any(|item| matches!(item, Item::Edge(edge) if edge.node_id.is_some()));
+    if !retain_lines && !has_atomic_or_oof && !has_inline_pieces {
         let (mut first_plan, mut last_plan) = (None, None);
         for plan in &s.plans {
             if !plan.visible {
@@ -1247,6 +1249,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 visible_line_count = visible_line_count.saturating_add(1);
                 if retain_lines {
                     s.lines.push(line);
+                } else {
+                    keep_inline_pieces(ctx, box_id, &s.line_items, &mut evicted_pieces);
                 }
             }
         }
@@ -1299,6 +1303,11 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .payload(payload),
     );
     for &child in &s.children { ctx.fragments.append_child(fragment, child); }
+    for &piece in &evicted_pieces {
+        if let Some(piece_fragment) = ctx.fragments.get_mut(piece) {
+            piece_fragment.parent = Some(fragment);
+        }
+    }
     if ctx.boxes.has_ruby() {
         if let Some(gap) = s.plans.iter().rev().find(|plan| plan.visible).map(|plan| plan.bottom_gap) {
             ctx.fragments.set_inline_bottom_gap(fragment, gap);
@@ -1580,6 +1589,15 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 prior_space = false;
             }
             _ => {}
+        }
+    }
+}
+
+/// Record the boxes of a line's inline elements when the line itself is not kept.
+fn keep_inline_pieces(ctx: &mut LayoutCtx<'_>, box_id: BoxId, line: &[LineItem], pieces: &mut Vec<FragmentId>) {
+    for item in line {
+        if let LineItem::InlineBoxDecoration { node_id: Some(node), rect, .. } = item {
+            pieces.push(ctx.fragments.alloc_fragment(FragmentInit::new(box_id, Some(*node), *rect)));
         }
     }
 }
@@ -3523,11 +3541,8 @@ fn render_line(
     let has_atomic_or_oof = s.items[plan.start..plan.end]
         .iter()
         .any(|i| matches!(i, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..)));
-    let (item_start, item_len) = if retain_lines || has_atomic_or_oof {
-        emit_line_items(ctx, s, input, origin, block, has_atomic_or_oof, ascent, descent, line_height, scroll)
-    } else {
-        (0, 0)
-    };
+    let (item_start, item_len) =
+        emit_line_items(ctx, s, input, origin, block, has_atomic_or_oof, ascent, descent, line_height, scroll);
     if !plan.visible { return None; }
     let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, line_height, container, style.writing_mode, line_direction);
     let baseline = if style.writing_mode.is_vertical() && !style.writing_mode.over_is_right() { descent } else { ascent };
@@ -3734,14 +3749,12 @@ fn emit_line_items(
     visual_reorder_levels_into(&s.levels, &mut s.order);
     reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.visuals, &mut s.order);
     if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
-    if retain_lines {
-        for span in s.active_spans.iter_mut() {
-            span.min_x = f32::INFINITY;
-            span.max_x = f32::NEG_INFINITY;
-        }
-        s.item_extents.clear();
-        s.item_extents.resize(plan.end.saturating_sub(plan.start), (f32::INFINITY, f32::NEG_INFINITY));
+    for span in s.active_spans.iter_mut() {
+        span.min_x = f32::INFINITY;
+        span.max_x = f32::NEG_INFINITY;
     }
+    s.item_extents.clear();
+    s.item_extents.resize(plan.end.saturating_sub(plan.start), (f32::INFINITY, f32::NEG_INFINITY));
     let line_used: f32 = s.visuals.iter().map(|entry| entry.width).sum();
     let container_inline = if style.writing_mode.is_vertical() { container.height } else { container.width };
     let high_start = inline_start_is_high(style.writing_mode, style.direction);
@@ -3775,12 +3788,10 @@ fn emit_line_items(
             _ => {}
         }
         let extent = visual_item_extent(s, entry, cursor, style.writing_mode);
-        if retain_lines {
-            if let Some((_, x0, x1)) = extent {
-                // Relative offsets move a box without making the boxes around it any wider.
-                let offset = relative_offset_x(s, entry);
-                record_item_extent(s, plan, entry, x0 - offset, x1 - offset);
-            }
+        if let Some((_, x0, x1)) = extent {
+            // Relative offsets move a box without making the boxes around it any wider.
+            let offset = relative_offset_x(s, entry);
+            record_item_extent(s, plan, entry, x0 - offset, x1 - offset);
         }
         if let Some((Some(owner), x0, x1)) = extent {
             let (x0, x1) = inside_edge_border(s, entry, x0, x1);
@@ -3796,10 +3807,8 @@ fn emit_line_items(
         }
     }
     record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, line_descent, container, style);
-    if retain_lines {
-        let truncated_end = ellipsis.is_some().then(|| container_inline - edges.logical.inline_end);
-        apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, truncated_end);
-    }
+    let truncated_end = ellipsis.is_some().then(|| container_inline - edges.logical.inline_end);
+    apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, truncated_end);
     if has_atomic_or_oof {
         collect_line_oofs(s, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction);
     }
