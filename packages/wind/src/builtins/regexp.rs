@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::number::{is_construct_call, new_target_prototype};
 use super::number_ops::to_uint32;
 use super::object::{define_data, set_function_meta};
-use super::proxy::{construct_function, is_constructor_value};
+use super::proxy::{construct_function, is_callable_value as is_callable, is_constructor_value};
 use super::regexp_cache::{
     RegExpMatch, escape_regexp_pattern, escape_regexp_source, parse_regexp_flags_from_heap,
     regexp_flags_to_string,
@@ -25,7 +25,7 @@ use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPECIES, SYMBOL_SPLIT,
 };
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
+use crate::heap::{ObjectKind, ObjHeader, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
@@ -263,15 +263,6 @@ fn regexp_data(vm: &Vm, value: V) -> R<(Oid, RegExpData, Flags)> {
 fn parse_flags(vm: &mut Vm, host: H<'_>, value: V) -> R<Flags> {
     let id = to_str(vm, host, value)?;
     parse_regexp_flags_from_heap(&vm.heap, id)
-}
-
-fn is_callable(vm: &Vm, value: V) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
-        || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
 }
 
 fn get_last_index(vm: &mut Vm, host: H<'_>, rx: V) -> R<V> {

@@ -980,5 +980,8 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
 }
 
 #[cfg(test)]
+#[path = "proxied_callback_tests.rs"]
+mod proxied_callback_tests;
+#[cfg(test)]
 #[path = "proxy_tests.rs"]
 mod tests;
