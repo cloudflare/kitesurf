@@ -1973,7 +1973,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             inherited_table.border_spacing.0.height.px(),
         ),
         caption_side: caption_side(inherited_table.caption_side),
-        font_size,
+        font_size: used_font_size(font_size),
         line_height: line_height(font.line_height, font_size),
         font_families,
         generic_family,
@@ -2805,6 +2805,14 @@ map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTem
 map_fn!(table_layout(value: StyloTableLayout) -> TableLayoutMode; StyloTableLayout::Auto => TableLayoutMode::Auto, StyloTableLayout::Fixed => TableLayoutMode::Fixed);
 map_fn!(border_collapse(value: StyloBorderCollapse) -> BorderCollapse; StyloBorderCollapse::Separate => BorderCollapse::Separate, StyloBorderCollapse::Collapse => BorderCollapse::Collapse);
 map_fn!(caption_side(value: StyloCaptionSide) -> CaptionSide; StyloCaptionSide::Top => CaptionSide::Top, StyloCaptionSide::Bottom => CaptionSide::Bottom);
+/// The size text is shaped and painted at: whole hundredths of a pixel, rounded down. Lengths in
+/// `em` and unitless line heights keep the computed size.
+pub fn used_font_size(computed: f32) -> f32 {
+    /// Keeps a size that is already a whole hundredth from rounding to the one below it.
+    const SLACK: f32 = 1e-3;
+    (computed * 100.0 + SLACK).floor() / 100.0
+}
+
 map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(font_size * number.0), LineHeight::Length(length) => Some(length.px()));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);

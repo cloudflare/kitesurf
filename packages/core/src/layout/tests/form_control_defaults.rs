@@ -45,7 +45,7 @@ fn form_controls_keep_their_own_default_size_inside_a_large_font() {
         .map(|rect| [rect[2], rect[3]])
         .collect();
     let expected = [
-        [157.0, 24.0],
+        [156.0, 24.0],
         [86.0, 24.0],
         [182.0, 42.0],
         [13.0, 13.0],

@@ -2638,7 +2638,10 @@ pub fn form_control_metrics(cv: &ComputedValues) -> (f32, f32) {
         LineHeight::Number(number) => (font_size * number.0).max(1.0),
         LineHeight::Length(length) => length.px().max(1.0),
     };
-    (font_size, line_height)
+    (
+        wave_layout::style_extract::used_font_size(font_size),
+        line_height,
+    )
 }
 
 /// Extract the visual bidi mode for a text form control.
