@@ -131,6 +131,9 @@ pub struct TypedArrayData {
     pub length: u32,
     /// Element kind code.
     pub kind: u8,
+    /// Where the bytes of the buffer are in their arena. That never changes, and knowing it saves
+    /// every access a look at the buffer object.
+    pub data: u32,
 }
 
 /// `WeakMap` ephemeron entries.

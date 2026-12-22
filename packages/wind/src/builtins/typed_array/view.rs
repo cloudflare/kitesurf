@@ -212,11 +212,13 @@ pub(super) fn alloc_view_flags(
     proto: Option<ObjectId>,
     extra_flags: u16,
 ) -> ObjectId {
+    let data = vm.heap.header(buf).payload as u32;
     let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
         buffer: Some(buf),
         byte_offset,
         length,
         kind,
+        data,
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
@@ -657,6 +659,7 @@ pub(super) fn alloc_ta_filled(
             byte_offset: 0,
             length,
             kind: kind.code(),
+            data: vm.heap.header(buf).payload as u32,
         };
         let mut data = buffer_mut(vm, buf)?;
         for (index, &element) in elements.iter().enumerate() {
