@@ -527,6 +527,7 @@ const __ksReflectSetProto = Reflect.setPrototypeOf;
 const __ksReflectHas = Reflect.has;
 const __ksReflectDelete = Reflect.deleteProperty;
 const __ksReflectIsExtensible = Reflect.isExtensible;
+const __ksReflectPreventExtensions = Reflect.preventExtensions;
 const __ksObjectProto = Object.prototype;
 const __ksObjectKeys = Object.keys;
 const __ksArrayBufferIsView = ArrayBuffer.isView;
@@ -11088,6 +11089,67 @@ function __ks_bridge_tramp_shims() {
     console.log("[build-wasm]   prepended direct bridge trampolines");
   }
 }
+
+// REFLECT-INTRINSICS-PASS-BEGIN
+console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// REFLECT-INTRINSICS-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const start = original.indexOf("function __wbg_get_imports() {");
+    const end = original.indexOf("\nasync function __wbg_load(", start);
+    if (start < 0 || end < 0) {
+      console.error(
+        "[build-wasm] FATAL: expected __wbg_get_imports in glue; " +
+          "wasm-bindgen codegen shape may have changed, revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const replacements = new Map([
+      ["apply", "__ksBridgeApply"],
+      ["construct", "__ksReflectConstruct"],
+      ["defineProperty", "__ksReflectDefine"],
+      ["deleteProperty", "__ksReflectDelete"],
+      ["get", "__ksReflectGet"],
+      ["getOwnPropertyDescriptor", "__ksReflectGopd"],
+      ["getPrototypeOf", "__ksReflectGetProto"],
+      ["has", "__ksReflectHas"],
+      ["isExtensible", "__ksReflectIsExtensible"],
+      ["ownKeys", "__ksReflectOwnKeys"],
+      ["preventExtensions", "__ksReflectPreventExtensions"],
+      ["set", "__ksReflectSet"],
+      ["setPrototypeOf", "__ksReflectSetProto"],
+    ]);
+    const body = original.slice(start, end);
+    const rewritten = body.replace(/\bReflect\.([A-Za-z]+)\(/g, (match, name) => {
+      const target = replacements.get(name);
+      if (!target) {
+        console.error(
+          `[build-wasm] FATAL: uncaptured ${match} in wasm-bindgen imports; ` +
+            "add its captured intrinsic before the post-pass.",
+        );
+        process.exit(1);
+      }
+      return `${target}(`;
+    });
+    if (!rewritten.includes("__ksReflectConstruct(")) {
+      console.error(
+        "[build-wasm] FATAL: expected Reflect.construct in wasm-bindgen imports; " +
+          "revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const out = original.slice(0, start) + rewritten + original.slice(end);
+    writeFileSync(
+      gluePath,
+      "// REFLECT-INTRINSICS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" + out,
+    );
+    console.log("[build-wasm]   rewrote Reflect intrinsics in wasm-bindgen imports");
+  }
+}
+// REFLECT-INTRINSICS-PASS-END
 
 // LEASE-FLUSH-PASS-BEGIN
 console.log("[build-wasm] post-pass: flush Boa leases at wasm entries");
