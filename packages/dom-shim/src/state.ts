@@ -5,7 +5,8 @@
 // Holds per-document shim state and forward declarations used to wire module dependencies.
 
 import type { DomHandle as WasmDomHandle } from "../../core/pkg/kitesurf_core";
-import type { RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { DocumentHistory, RawCdpMutation } from "@kitesurf/jsrpc-types/shared";
+import type { HistoryHandling } from "@kitesurf/jsrpc-types/page-script";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import type { ShimWindow } from "./window.js";
 import type {
@@ -119,6 +120,14 @@ export type UrlChangeKind =
   | "replaceState"
   | "traverse";
 
+// `history` is the distance of a "traverse", or what a "navigate" does to the current entry when
+// it does not add one.
+export type SetCurrentUrl = (
+  newUrl: string,
+  kind: UrlChangeKind,
+  history?: number | HistoryHandling,
+) => void;
+
 export interface BuildDocumentOpts {
   pageUrl: string;
   initialCookieString: string;
@@ -138,7 +147,9 @@ export interface BuildDocumentOpts {
   referrer?: string;
   getCurrentUrl?: () => string;
   getDocumentUrl?: () => string;
-  setCurrentUrl?: (newUrl: string, kind: UrlChangeKind, historyDelta?: number) => void;
+  setCurrentUrl?: SetCurrentUrl;
+  history?: DocumentHistory;
+  traverseHistory?: (delta: number) => void; // to an entry of another document
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;
@@ -220,9 +231,7 @@ export let topNavigationAllowed: boolean = true;
 
 export let getCurrentUrl: () => string = () => "";
 export let getDocumentUrl: () => string = () => "";
-export let setCurrentUrl:
-  | ((url: string, kind: UrlChangeKind, historyDelta?: number) => void)
-  | null = null;
+export let setCurrentUrl: SetCurrentUrl | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
 export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
 export let getRangeRects: BuildDocumentOpts["getRangeRects"];

@@ -375,6 +375,12 @@ export interface TargetState {
   navigationHistoryIndex: number;
   navigationHistoryScroll: Map<number, { x: number; y: number }>;
   nextNavigationHistoryId: number;
+  // What the pending navigation does to the history once it commits: take the entry with this id,
+  // or replace the current one. Absent when it reloads or adds an entry.
+  pendingHistoryEntry?: number | "replace";
+  // Set when the live document came from a reload or from the history: it then gets its scroll
+  // position back, and Navigation Timing names the reason.
+  historyNavigation?: "reload" | "back_forward";
   viewportWidth: number | null;
   viewportHeight: number | null;
   viewportMobile: boolean;

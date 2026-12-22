@@ -38,11 +38,13 @@ import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   GET_COMPUTED_STYLE_INTERNAL,
+  MAX_HISTORY_STATE_UNITS,
   MAX_SESSION_HISTORY_ENTRIES,
   MS_PER_SECOND,
   notSupported,
 } from "./constants.js";
 import { ksSpan } from "./otel.js";
+import { decodeHistoryState, encodeHistoryState } from "./util/history-state.js";
 import { cssPropCamelToKebab } from "./util/strings.js";
 import { normalizeScrollArgs } from "./util/scroll-args.js";
 import {
@@ -63,6 +65,7 @@ import {
   KsPopStateEvent,
   postMessageEvent,
 } from "./events/event.js";
+import type { HistoryEntryRecord } from "@kitesurf/jsrpc-types/shared";
 import type * as Idl from "./idl/types.generated.js";
 import type { DocumentImpl } from "./document.js";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -135,13 +138,15 @@ export function locationMutate(
     return;
   }
   const url = next.toString();
+  // A document that is still loading takes no new entry unless the user acts, so a page that
+  // redirects does not trap the back button. https://html.spec.whatwg.org/#location-object-navigate
+  const redirects = readyState !== "complete" && !getInternalState().dispatchingUserEvent;
+  const replaces = replace || redirects || url === cur.toString();
   if (kind === "navigate") {
-    setCurrentUrl(url, kind);
+    if (replaces) setCurrentUrl(url, kind, "replace");
+    else setCurrentUrl(url, kind);
     return;
   }
-  // A document that is still loading takes no new entry, so a router that sets its first
-  // fragment does not trap the back button. https://html.spec.whatwg.org/#location-object-navigate
-  const replaces = replace || readyState !== "complete" || url === cur.toString();
   ksInternals.enterFragment?.(url, replaces);
   setCurrentUrl(url, replaces ? "hashReplace" : "hash");
 }
@@ -239,7 +244,7 @@ Object.defineProperties(location, {
   reload: {
     value: () => {
       const cur = locUrl();
-      if (cur && setCurrentUrl) setCurrentUrl(cur.toString(), "navigate");
+      if (cur && setCurrentUrl) setCurrentUrl(cur.toString(), "navigate", "reload");
     },
     writable: false,
     enumerable: true,
@@ -391,21 +396,40 @@ export function installWindow(document: DocumentImpl): ReturnType<typeof buildWi
 }
 
 function buildWindow(document: DocumentImpl) {
-  type HistoryEntry = {
-    url: string;
-    state: unknown;
-    scrollX: number;
-    scrollY: number;
+  // `kept` is the state as the engine gave it back, until something reads it: a page can have
+  // many large states and mostly needs the current one.
+  type HistoryEntry = Omit<HistoryEntryRecord, "state"> & { state: unknown; kept?: string | null };
+
+  const given = opts?.history;
+  const historyStack: HistoryEntry[] = given
+    ? given.entries.map((entry) => ({ ...entry, state: null, kept: entry.state }))
+    : [
+        {
+          url: getCurrentUrl() || "",
+          state: null,
+          scrollX: 0,
+          scrollY: 0,
+          scrollRestoration: "auto",
+        },
+      ];
+  let historyIndex = given?.index ?? 0;
+  // The tab's entries on either side of this document's own. They count in history.length, and
+  // going to one is left to the engine.
+  let entriesBefore = given?.before ?? 0;
+  let entriesAfter = given?.after ?? 0;
+
+  const stateOf = (entry: HistoryEntry): unknown => {
+    if (entry.kept !== undefined) {
+      entry.state = decodeHistoryState(entry.kept);
+      entry.kept = undefined;
+    }
+    return entry.state;
   };
 
-  const historyStack: HistoryEntry[] = [
-    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0 },
-  ];
-  let historyIndex = 0;
-  // scrollRestoration belongs to the History object, not to an entry, so traversing between
-  // same-document entries must not change it.
-  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
-  let scrollRestoration: "auto" | "manual" = "auto";
+  // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeforstorage
+  // The clone also turns an object of the boa realm into one the engine's text form can read.
+  const cloneState = (state: unknown): unknown =>
+    state === null || state === undefined ? null : ksGlobal.structuredClone(state);
 
   const resolveHistoryUrl = (
     rawUrl: string | null | undefined,
@@ -465,14 +489,32 @@ function buildWindow(document: DocumentImpl) {
 
   const pushEntry = (url: string, state: unknown): void => {
     rememberScroll();
+    const { scrollRestoration } = historyStack[historyIndex];
     historyStack.length = historyIndex + 1;
-    historyStack.push({ url, state, scrollX: 0, scrollY: 0 });
-    if (historyStack.length > MAX_SESSION_HISTORY_ENTRIES) historyStack.shift();
+    historyStack.push({ url, state, scrollX: 0, scrollY: 0, scrollRestoration });
+    entriesAfter = 0;
+    if (entriesBefore + historyStack.length > MAX_SESSION_HISTORY_ENTRIES) {
+      if (entriesBefore > 0) entriesBefore--;
+      else historyStack.shift();
+    }
     historyIndex = historyStack.length - 1;
   };
 
+  ksInternals.historyEntries = () => {
+    rememberScroll();
+    const entries: HistoryEntryRecord[] = [];
+    let room = MAX_HISTORY_STATE_UNITS;
+    for (let i = historyStack.length - 1; i >= 0; i--) {
+      const { kept, state: live, ...entry } = historyStack[i];
+      const state = kept === undefined ? encodeHistoryState(live) : kept;
+      room -= state?.length ?? 0;
+      entries.unshift({ ...entry, state: room < 0 ? null : state });
+    }
+    return { entries, index: historyIndex };
+  };
+
   const restoreScroll = (entry: HistoryEntry): void => {
-    if (historyStack[historyIndex] !== entry || scrollRestoration === "manual") return;
+    if (historyStack[historyIndex] !== entry || entry.scrollRestoration === "manual") return;
     windowObj.scrollTo(entry.scrollX, entry.scrollY);
   };
 
@@ -498,7 +540,8 @@ function buildWindow(document: DocumentImpl) {
   const queueHistoryEvents = (oldURL: string, afterPopstate?: () => void): void => {
     const entry = historyStack[historyIndex];
     if (!entry) return;
-    const { url: newURL, state } = entry;
+    const { url: newURL } = entry;
+    const state = stateOf(entry);
     queueWindowEvent(() => new KsPopStateEvent("popstate", { state }), afterPopstate);
     if (fragmentOf(oldURL) === fragmentOf(newURL)) return;
     queueWindowEvent(() => new KsHashChangeEvent("hashchange", { oldURL, newURL }));
@@ -508,8 +551,10 @@ function buildWindow(document: DocumentImpl) {
   // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-fragid
   ksInternals.enterFragment = (url, replace) => {
     const oldURL = getDocumentUrl();
-    if (replace) historyStack[historyIndex] = { url, state: null, scrollX: 0, scrollY: 0 };
-    else pushEntry(url, null);
+    if (replace) {
+      const { scrollRestoration } = historyStack[historyIndex];
+      historyStack[historyIndex] = { url, state: null, scrollX: 0, scrollY: 0, scrollRestoration };
+    } else pushEntry(url, null);
     queueHistoryEvents(oldURL);
   };
 
@@ -536,33 +581,44 @@ function buildWindow(document: DocumentImpl) {
 
   const history = {
     get state() {
-      return historyStack[historyIndex]?.state ?? null;
+      return stateOf(historyStack[historyIndex]);
     },
     get length() {
-      return historyStack.length;
+      return entriesBefore + historyStack.length + entriesAfter;
     },
     get scrollRestoration(): "auto" | "manual" {
-      return scrollRestoration;
+      return historyStack[historyIndex].scrollRestoration;
     },
     set scrollRestoration(value: unknown) {
       // Enum setter: ignore values outside "auto" | "manual".
       // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
       if (value !== "auto" && value !== "manual") return;
-      scrollRestoration = value;
+      historyStack[historyIndex].scrollRestoration = value;
     },
     pushState(state: unknown, _title: string, url?: string | null) {
+      const cloned = cloneState(state);
       const target = resolveHistoryUrl(url, "pushState");
-      pushEntry(target, state ?? null);
+      pushEntry(target, cloned);
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
+      const cloned = cloneState(state);
       const target = resolveHistoryUrl(url, "replaceState");
-      Object.assign(historyStack[historyIndex], { url: target, state: state ?? null });
+      const entry = historyStack[historyIndex];
+      Object.assign(entry, { url: target, state: cloned, kept: undefined });
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
     go(n?: number) {
       const delta = n == null ? 0 : Number(n) | 0;
-      if (delta !== 0) traverse(delta);
+      if (delta === 0) {
+        location.reload();
+        return;
+      }
+      const index = historyIndex + delta;
+      if (historyStack[index]) traverse(delta);
+      else if (index >= -entriesBefore && index < historyStack.length + entriesAfter) {
+        opts?.traverseHistory?.(delta);
+      }
     },
     back() {
       history.go(-1);

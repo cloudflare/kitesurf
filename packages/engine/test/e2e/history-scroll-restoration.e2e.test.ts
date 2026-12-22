@@ -46,7 +46,7 @@ test("same-document history.back honours history.scrollRestoration", async ({ pa
   });
 });
 
-test("history.scrollRestoration survives same-document traversal", async ({ page }) => {
+test("history.scrollRestoration belongs to the entry it was set on", async ({ page }) => {
   await page.goto(PAGE_A, { waitUntil: "load" });
   const result = await page.evaluate(() => {
     const initial = history.scrollRestoration;
@@ -54,10 +54,12 @@ test("history.scrollRestoration survives same-document traversal", async ({ page
     history.back();
     history.scrollRestoration = "manual";
     history.forward();
-    return { initial, afterForward: history.scrollRestoration };
+    const afterForward = history.scrollRestoration;
+    history.back();
+    return { initial, afterForward, afterBack: history.scrollRestoration };
   });
 
-  expect(result).toEqual({ initial: "auto", afterForward: "manual" });
+  expect(result).toEqual({ initial: "auto", afterForward: "auto", afterBack: "manual" });
 });
 
 test("cross-document goBack restores the prior entry's scroll position", async ({ page }) => {
