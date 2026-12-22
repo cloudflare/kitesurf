@@ -15,7 +15,9 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
-use super::call::{enter_getter, enter_setter};
+use super::call::{
+    enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
+};
 use super::private_ops::{self, PrivateSite};
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
@@ -479,6 +481,9 @@ pub(crate) fn read_prop_ic(
         if enter_getter(vm, cache, obj, dest, instr_pc) {
             return OpResult::Caught;
         }
+        if let Some(result) = enter_get(vm, obj, cache.atom, instr_pc) {
+            return result;
+        }
     }
     get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
 }
@@ -591,6 +596,9 @@ pub(crate) fn get_elem_slow(
         };
         vm.regs[slot] = key;
     }
+    if let Some(result) = enter_get_element(vm, obj, key, instr_pc) {
+        return result;
+    }
     match property::get_element(vm, host, obj, key) {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
@@ -623,6 +631,9 @@ pub(crate) fn set_elem_slow(
             }
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
+    }
+    if let Some(result) = enter_set_element(vm, target, key, value, instr_pc) {
+        return result;
     }
     match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),
@@ -678,6 +689,9 @@ pub(crate) fn set_prop_ic(
     // A definition replaces an accessor, but it can share its cache with an assignment.
     if !defines && enter_setter(vm, cache, target, value, instr_pc) {
         return OpResult::Caught;
+    }
+    if !defines && let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc) {
+        return result;
     }
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::WriteMiss);

@@ -13,12 +13,12 @@ use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{cached_getter, cached_setter};
 use super::start::{Place, find_plain, push};
 
-struct Call {
-    function: Value,
-    this: Value,
-    argument: Option<Value>,
-    dest: u16,
-    resume_pc: u32,
+pub(super) struct Call<const N: usize> {
+    pub(super) function: Value,
+    pub(super) this: Value,
+    pub(super) args: [Value; N],
+    pub(super) dest: u16,
+    pub(super) resume_pc: u32,
 }
 
 /// Pushes the frame of a getter that `cache` promises. False leaves everything as it was, and
@@ -36,11 +36,11 @@ pub(crate) fn enter_getter(
     let call = Call {
         function,
         this: object,
-        argument: None,
+        args: [],
         dest: u16::from(dest),
         resume_pc: instr_pc + 1,
     };
-    enter(vm, call).is_some()
+    enter(vm, call, [], 0).is_some()
 }
 
 pub(crate) fn enter_setter(
@@ -56,11 +56,11 @@ pub(crate) fn enter_setter(
     let call = Call {
         function,
         this: object,
-        argument: Some(value),
+        args: [value],
         dest: NO_RESULT,
         resume_pc: instr_pc + 1,
     };
-    enter(vm, call).is_some()
+    enter(vm, call, [], 0).is_some()
 }
 
 /// Does the same for the getter or setter of a private member. The caller has found it in the
@@ -73,14 +73,32 @@ pub(crate) fn enter_private(
     dest: Option<u8>,
     instr_pc: u32,
 ) -> bool {
-    let call = Call {
-        function,
-        this,
-        argument,
-        dest: dest.map_or(NO_RESULT, u16::from),
-        resume_pc: instr_pc + 1,
+    let dest = dest.map_or(NO_RESULT, u16::from);
+    let resume_pc = instr_pc + 1;
+    let entered = match argument {
+        Some(value) => {
+            let args = [value];
+            let call = Call {
+                function,
+                this,
+                args,
+                dest,
+                resume_pc,
+            };
+            enter(vm, call, [], 0)
+        }
+        None => {
+            let call = Call {
+                function,
+                this,
+                args: [],
+                dest,
+                resume_pc,
+            };
+            enter(vm, call, [], 0)
+        }
     };
-    enter(vm, call).is_some()
+    entered.is_some()
 }
 
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
@@ -89,36 +107,47 @@ pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc
     let call = Call {
         function: init,
         this: object,
-        argument: None,
+        args: [],
         dest: NO_RESULT,
         resume_pc: instr_pc + 2,
     };
-    enter(vm, call).is_some()
+    enter(vm, call, [], 0).is_some()
 }
 
-/// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
-/// functions, generators and async functions do more than to run a frame, or throw.
-fn enter(vm: &mut Vm, call: Call) -> Option<()> {
+/// `this` is always an object here, so sloppy functions need no conversion. The caller owns `note`
+/// until the function returns, in registers that neither of the two can name.
+pub(super) fn enter<const N: usize, const M: usize>(
+    vm: &mut Vm,
+    call: Call<N>,
+    note: [Value; M],
+    purpose: u16,
+) -> Option<()> {
     let callee = call.function.as_object()?;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
     }
+    // Classes, bound functions, generators and async functions do more than to run a frame, or
+    // they throw.
     let target = find_plain(vm, callee)?;
     // A call may reuse the registers after its arguments, but in the middle of an expression
     // any of them can hold a value that is still needed.
-    let base = vm.register_top();
+    let mut base = vm.register_top();
+    if M > 0 {
+        vm.claim_registers(base + M);
+        vm.regs[base..base + M].copy_from_slice(&note);
+        base += M;
+    }
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = call.resume_pc;
     }
     let place = Place {
         ret_dst: call.dest,
-        ..Place::new(base, usize::from(call.argument.is_some()))
+        flags: purpose,
+        ..Place::new(base, N)
     };
     push(vm, &target, place);
     vm.regs[base] = call.this;
-    if let Some(argument) = call.argument {
-        vm.regs[base + 1] = argument;
-    }
+    vm.regs[base + 1..=base + N].copy_from_slice(&call.args);
     Some(())
 }
 

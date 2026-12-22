@@ -5,8 +5,9 @@
 //! 32-bit constant loads and register-sourced regular expressions.
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ObjHeader, ObjectKind, SlabClass};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::builtins::regexp_cache::{alloc_regexp, parse_regexp_flags_from_heap};
+use crate::heap::RegExpData;
+use crate::value::{ObjectId, Value};
 
 use super::Vm;
 
@@ -56,13 +57,9 @@ pub(super) fn new_regexp_from_values(
     let (Some(source), Some(flag_id)) = (pattern.as_string(), flags.as_string()) else {
         return Err(JsError::new(ErrorKind::TypeError, "invalid RegExp"));
     };
-    let (aux, payload) = crate::builtins::regexp_cache::alloc_regexp_literal(vm, source, flag_id)?;
-    let mut header = ObjHeader::new(ObjectKind::RegExp);
-    header.proto = vm.intrinsics.regexp_proto;
-    header.shape = ShapeId::DICT;
-    header.aux = aux;
-    header.payload = payload;
-    Ok(vm.rooted_alloc_object(SlabClass::Class0, header))
+    let bits = parse_regexp_flags_from_heap(&vm.heap, flag_id)?;
+    let data = RegExpData::new(source, flag_id, bits.0);
+    Ok(alloc_regexp(vm, data, vm.intrinsics.regexp_proto))
 }
 
 pub(super) fn new_regexp_regs(

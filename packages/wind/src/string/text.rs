@@ -28,6 +28,17 @@ impl<'a> Text<'a> {
         }
     }
 
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Latin1(bytes) => bytes.len(),
+            Self::Utf16(units) => units.len(),
+        }
+    }
+
+    pub(crate) fn range(self, range: &std::ops::Range<u32>) -> Self {
+        self.part(range.start, range.end.saturating_sub(range.start))
+    }
+
     pub(crate) fn part(self, start: u32, len: u32) -> Self {
         let bounds = |size: usize| {
             let begin = (start as usize).min(size);

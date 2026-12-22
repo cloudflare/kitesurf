@@ -40,6 +40,9 @@ pub const FRAME_IS_DELEGATE: u16 = 1 << 10;
 /// A generator that runs for a spread. Nothing happens there between two values, so it leaves
 /// them on the handle stack and goes on at once.
 pub const FRAME_COLLECTS: u16 = 1 << 11;
+/// Runs the trap of a proxy. Its return has to check the answer against the target first. The
+/// caller has that in its last registers, which `call::trap` adds to it for as long.
+pub const FRAME_IS_TRAP: u16 = 1 << 13;
 
 /// An async function. Its `await` ends the loop that runs it and leaves the frame in place, for
 /// the code that started the loop to put away.

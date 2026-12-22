@@ -12,10 +12,11 @@ use super::number_ops::to_uint32;
 use super::object::{define_data, set_function_meta};
 use super::proxy::{construct_function, is_constructor_value};
 use super::regexp_cache::{
-    RegExpMatch, escape_regexp_pattern, escape_regexp_source, parse_regexp_flags_from_heap,
-    regexp_flags_to_string,
+    RegExpMatch, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
+    parse_regexp_flags_from_heap, regexp_flags_to_string,
 };
 use engine::CompiledPattern;
+use plain::Replacement;
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
     to_bool, to_num, to_str, to_text, with_roots,
@@ -25,7 +26,7 @@ use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPECIES, SYMBOL_SPLIT,
 };
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
+use crate::heap::{FLAG_CALLABLE, ObjectKind, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
@@ -313,26 +314,13 @@ fn fresh_null(vm: &mut Vm) -> V {
     fresh(vm, None, SlabClass::Class3)
 }
 
-fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oid>) -> R<V> {
+fn new_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oid>) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(sv(src));
         vm.root_temp(sv(ftext));
         let data = RegExpData::new(src, ftext, bits.0);
-        let raw = vm.heap.regexps.alloc_raw(data);
-        let mut dict = DictObject::new();
-        let atom = plain::last_index_atom(vm);
-        dict.insert(atom, PFlags::WRITABLE, V0, V::UNDEFINED);
-        let aux = vm.heap.alloc_dict(dict).raw();
-        let header = ObjHeader {
-            proto: proto.or(vm.intrinsics.regexp_proto),
-            shape: ShapeId::DICT,
-            aux,
-            payload: u64::from(raw),
-            ..ObjHeader::new(ObjectKind::RegExp)
-        };
-        Ok(V::from_object(
-            vm.rooted_alloc_object(SlabClass::Class1, header),
-        ))
+        let proto = proto.or(vm.intrinsics.regexp_proto);
+        Ok(V::from_object(alloc_regexp(vm, data, proto)))
     })
 }
 
@@ -382,7 +370,7 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let _ = compiled_for(vm, source, bits)?;
         let canonical = regexp_flags_to_string(bits);
         let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
-        alloc_regexp(vm, source, canonical_id, bits, proto)
+        new_regexp(vm, source, canonical_id, bits, proto)
     })
 }
 
@@ -887,6 +875,27 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
     })
 }
 
+/// Runs `input.replace(rx, value)`, or `replaceAll` if `all` is set, when no script can notice how.
+/// `None` means that nothing has happened and that the methods of `rx` have to be called.
+pub(crate) fn replace_text(
+    vm: &mut Vm,
+    host: H<'_>,
+    rx: V,
+    [input, value]: [V; 2],
+    all: bool,
+) -> Option<R<V>> {
+    let input = input.as_string()?;
+    let replacement = match value.as_string() {
+        Some(template) => Replacement::Template(template),
+        None => Replacement::Function(Some(value).filter(|&value| is_callable(vm, value))?),
+    };
+    if !plain::is_plain(vm, rx) || !plain::replaces_as_built_in(vm) {
+        return None;
+    }
+    let global = regexp_data(vm, rx).ok()?.2.0 & Flags::GLOBAL != 0;
+    (global || !all).then(|| plain::replace(vm, host, rx, input, replacement))
+}
+
 /// Implements `RegExp.prototype[Symbol.replace]`.
 #[rustfmt::skip]
 pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
@@ -898,12 +907,19 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let replace_value = arg(args, 1);
         vm.root_temp(replace_value);
         let function = is_callable(vm, replace_value).then_some(replace_value);
-        let template = if function.is_some() { Vec::new() } else {
-            let id = to_str(vm, host, replace_value)?;
-            vm.root_temp(sv(id));
-            vm.heap.strings.code_units(id)
+        let replacement = match function {
+            Some(function) => Replacement::Function(function),
+            None => {
+                let id = to_str(vm, host, replace_value)?;
+                vm.root_temp(sv(id));
+                Replacement::Template(id)
+            }
         };
-        if plain::is_plain(vm, this) { return plain::replace(vm, host, this, input, function, template); }
+        if plain::is_plain(vm, this) { return plain::replace(vm, host, this, input, replacement); }
+        let template = match replacement {
+            Replacement::Template(id) => vm.heap.strings.code_units(id),
+            Replacement::Function(_) => Vec::new(),
+        };
         let flags = flags_string(vm, host, this)?;
         let unicode = flags.contains('u') || flags.contains('v');
         let global = flags.contains('g');

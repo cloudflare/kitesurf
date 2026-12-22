@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use super::super::R;
 use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
@@ -21,6 +22,10 @@ use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
 const PATTERN_CACHE_CAPACITY: usize = 256;
+
+/// The matches of one operation. Most texts are short and have only a few, which then need no
+/// memory of their own.
+pub(super) type Matches = SmallVec<[RegExpMatch; 4]>;
 
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
 
@@ -70,13 +75,13 @@ impl CompiledPattern {
 
     /// Every match of a global loop from index zero. Collecting them first is what the
     /// specification does, and it lets the whole loop share one view and one budget.
-    pub fn exec_all_fuel(&self, vm: &mut Vm, input: StringId) -> R<Vec<RegExpMatch>> {
+    pub(super) fn exec_all_fuel(&self, vm: &mut Vm, input: StringId) -> R<Matches> {
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
         let strings = &mut vm.heap.strings;
         let found = strings.with_view(input, self.needs_units(), |text| {
-            let mut found = Vec::new();
+            let mut found = Matches::new();
             let mut from = 0u32;
             while let Some(matched) = self.exec_view(text, from, &mut steps) {
                 from = matched.range.end;

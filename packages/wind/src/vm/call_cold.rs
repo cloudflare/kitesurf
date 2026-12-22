@@ -16,7 +16,7 @@ use super::call::{
 };
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
-    FRAME_IS_SUPER, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+    FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
 use super::{OpResult, ReturnOutcome, exception, property, upvalue};
@@ -176,6 +176,12 @@ pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> Retu
         if frame.has_flag(FRAME_IS_SAMPLED) {
             instance::learn(vm, instance);
         }
+    }
+    if frame.has_flag(FRAME_IS_TRAP) {
+        value = match super::call::finish_trap(vm, frame, value) {
+            Ok(answer) => answer,
+            Err(error) => return construct_return_error(vm, frame, error),
+        };
     }
     upvalue::close_upvalues(vm, frame.reg_base);
     finish_return(vm, frame_index, frame, value)

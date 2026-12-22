@@ -97,6 +97,7 @@ fn the_usual_operands_need_no_call() {
         "set.add(i); set.has(i)",
         "weak.set(key, i); weak.get(key); weak.has(o)",
         "Date.now()",
+        "Reflect.get(o, 'x') + Reflect.get(o, 'y', key); Reflect.has(o, 'x') && Reflect.has(o, 'y')",
         "steps.next().value",
     ] {
         run(
@@ -190,6 +191,29 @@ fn own_properties_agree_with_the_functions() {
          for (const value of [...targets, new Proxy([], {}), revoked.proxy, Array.prototype])
              same(Array.isArray, Array, Array, [value]);
          same(Array.isArray, Array, Array, []);",
+    );
+}
+
+/// Only a getter can tell which receiver it was given.
+/// Everything that is not a plain object has more to say than its names.
+#[test]
+fn reflection_agrees_with_the_functions() {
+    compare(
+        "const trap = () => { throw new RangeError('trap') };
+         const targets = [{ a: 1 }, {}, Object.create({ a: 2 }), Object.create(null), Object.freeze({ a: 5 }),
+             { get a() { return this.v }, v: 3 }, { set a(v) {} }, { 7: 1, [Symbol.iterator]: 4 }, [7], [],
+             new Proxy({ a: 4 }, {}), new Proxy({}, { get: trap, has: trap }), Object.create(new Proxy({ a: 6 }, {})),
+             function f(a) {}, new String('ab'), new Uint8Array(2), /a/g, null, undefined, 5, 'text'];
+         const keys = ['a', 'missing', '0', '7', 7, 'length', 'xax'.slice(1, 2), Symbol.iterator, null, undefined,
+             { toString: () => 'a' }, { toString: trap }];
+         for (const f of [Reflect.get, Reflect.has]) for (const target of targets) {
+             same(f, Reflect, Reflect, []);
+             same(f, Reflect, Reflect, [target]);
+             for (const key of keys) {
+                 same(f, Reflect, Reflect, [target, key]);
+                 same(f, null, null, [target, key, { v: 6 }]);
+             }
+         }",
     );
 }
 

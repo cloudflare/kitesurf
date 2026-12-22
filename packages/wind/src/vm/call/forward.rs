@@ -7,6 +7,7 @@
 
 use smallvec::SmallVec;
 
+use crate::atom::Atom;
 use crate::builtins::proxy::copy_elements;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind};
@@ -16,8 +17,9 @@ use crate::value::{ObjectId, UpvalId, Value};
 use super::super::call_cold::BOUND_CHUNK_FLAG;
 use super::super::dispatch_cold::Pin;
 use super::super::frame::CallFrame;
+use super::super::iter::array_from_registers;
 use super::super::property::is_callable;
-use super::super::{CallOutcome, Vm, arguments};
+use super::super::{CallOutcome, Vm, arguments, plain_object};
 use super::{CallSite, body_of, call_known, current_site, fail_call, push_closure_fast};
 
 type Args = SmallVec<[Value; 8]>;
@@ -73,6 +75,9 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
         vm.regs[given..given + items.len()].copy_from_slice(&items);
         return Some(enter(vm, target, site, items.len()));
     }
+    if vm.heap.kind_of(callee) == ObjectKind::Proxy {
+        return through_proxy(vm, callee, site);
+    }
     let bound = bound_function(vm, callee)?;
     let target = target_of(vm, bound.target)?;
     let count = bound.args.len();
@@ -81,6 +86,28 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
     vm.regs[given..given + count].copy_from_slice(&bound.args);
     vm.regs[window + 1] = bound.this;
     Some(enter(vm, target, site, count + argc))
+}
+
+/// Undoes a call of a proxy. An `apply` trap gets the arguments in an array, and its result needs
+/// no check. Without the trap the call goes to the target as it is.
+fn through_proxy(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+    let raw = vm.heap.header(callee).payload as u32;
+    let data = *vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked)?;
+    let target = target_of(vm, data.target)?;
+    let trap = plain_object::read(vm, data.handler.as_object()?, Atom::APPLY)?;
+    let argc = usize::from(site.argc);
+    let Some(trap) = trap.filter(|trap| !trap.is_nullish()) else {
+        return Some(enter(vm, target, site, argc));
+    };
+    let trap = target_of(vm, trap)?;
+    make_room(vm, site, 3)?;
+    let this = site.caller_base + usize::from(site.a) + 1;
+    let given = this + 1;
+    let list = array_from_registers(vm, given..given + argc);
+    let args = [data.target, vm.regs[this], list];
+    vm.regs[this] = data.handler;
+    vm.regs[given..given + args.len()].copy_from_slice(&args);
+    Some(enter(vm, trap, site, args.len()))
 }
 
 /// Runs `target.apply(this, arguments)` for a function that keeps its arguments in registers.

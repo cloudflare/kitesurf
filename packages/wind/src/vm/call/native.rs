@@ -5,6 +5,7 @@
 //! Calls of built-in functions. Many do less than a call costs, so the frequent ones are
 //! answered right here as long as their operands are the usual ones.
 
+use crate::atom::Atom;
 use crate::builtins::array::join;
 use crate::builtins::array_ops::{IndexEqMode, index_of_dense};
 use crate::builtins::collections::{keyed, weak};
@@ -65,6 +66,8 @@ impl Shortcut {
     /// The `next` of generators, which run in the current loop. Unlike all others it can push a
     /// frame, and it has no name in `MARKS` because scripts reach it only through a generator.
     const NEXT: Self = Self(31);
+    const REFLECT_GET: Self = Self(32);
+    const REFLECT_HAS: Self = Self(33);
 }
 
 /// Where the realm keeps a built-in: on a global object, or on the prototype of a global
@@ -75,7 +78,7 @@ enum Owner {
     Prototype(&'static str),
 }
 
-const MARKS: [(Owner, &[(&str, Shortcut)]); 12] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 13] = [
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -142,6 +145,13 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 12] = [
         ],
     ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
+    (
+        Owner::Object("Reflect"),
+        &[
+            ("get", Shortcut::REFLECT_GET),
+            ("has", Shortcut::REFLECT_HAS),
+        ],
+    ),
 ];
 
 /// Marks the built-ins of a new realm. This has to happen before a script can run, because the
@@ -438,6 +448,8 @@ fn answer(
             Some(this)
         }
         Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
+        Shortcut::REFLECT_GET => Some(property(vm, first, second)?.unwrap_or_default()),
+        Shortcut::REFLECT_HAS => Some(bool_value(property(vm, first, second)?.is_some())),
         _ => None,
     }
 }
@@ -546,6 +558,18 @@ fn is_array(vm: &Vm, value: Value) -> Option<Value> {
 fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
     let (found, payload) = vm.heap.kind_payload_of(this.as_object()?);
     (found == kind).then_some(payload)
+}
+
+/// Traps of proxies mostly end with one of these. The third argument is the receiver, which only
+/// a getter can notice, and for those the outer `None` leaves the call to the function.
+#[inline(always)]
+fn property(vm: &mut Vm, target: Value, key: Value) -> Option<Option<Value>> {
+    let id = target.as_object()?;
+    let atom = match key.as_symbol() {
+        Some(symbol) => Atom::from_symbol(symbol),
+        None => ops::string_to_atom(vm, key.as_string()?),
+    };
+    plain_object::read(vm, id, atom)
 }
 
 /// The outer `None` is for keys and receivers that need the full check, and the inner one for

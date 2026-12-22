@@ -11,6 +11,7 @@ mod native;
 mod start;
 pub(crate) mod instance;
 mod super_call;
+mod trap;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, Entry, Opcode, decode_op};
@@ -20,7 +21,7 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
-    FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
+    FRAME_IS_SAMPLED, FRAME_IS_TRAP, MAX_CALL_DEPTH,
 };
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
 use native::Native;
@@ -130,6 +131,9 @@ pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
 pub(crate) use start::{Place, closure_payload, push_frame, push_suspended, restart_frame};
 pub(crate) use super_call::push_super;
+pub(crate) use trap::{
+    enter_get, enter_get_element, enter_has, enter_set, enter_set_element, finish_trap,
+};
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };
@@ -141,6 +145,9 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         frame.cold_idx,
     );
     vm.frames.pop();
+    if frame.has_flag(FRAME_IS_TRAP) {
+        trap::drop_note(vm);
+    }
 }
 /// Pushes a frame for a call from Rust, above all registers that are in use.
 pub(super) fn push_from_rust(
