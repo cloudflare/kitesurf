@@ -84,6 +84,13 @@ const fake = vi.hoisted(() => {
       const node = this.nodes[id];
       if (node) node.attributes.push(name, value);
     }
+    adjacentSiblingId(id: number, forward: boolean): number {
+      const siblings = this.childIds(this.parentId(id));
+      return siblings[siblings.indexOf(id) + (forward ? 1 : -1)] ?? -1;
+    }
+    insertBeforeNode(parent: number, child: number, _reference: number): void {
+      this.appendChildNode(parent, child);
+    }
     appendChildNode(parent: number, child: number): void {
       const parentNode = this.nodes[parent];
       const childNode = this.nodes[child];

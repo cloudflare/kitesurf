@@ -82,7 +82,9 @@ test("a parsed node placed beside page nodes is an ordinary page node", async ({
   });
 });
 
-test("a parsed custom element upgrades in place when insertBefore connects it", async ({ page }) => {
+test("a parsed custom element upgrades in place when insertBefore connects it", async ({
+  page,
+}) => {
   await setContent(page, '<div id="dest"><i></i></div>');
 
   const result = await page.evaluate(() => {

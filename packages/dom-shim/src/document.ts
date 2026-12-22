@@ -41,6 +41,7 @@ import {
   elemNs,
   tagNameSelector,
   xmlOwned,
+  detachedDocuments,
   hostIdToDoc,
   elementOwnerIsHtml,
   nodeOwnerDoc,
@@ -49,7 +50,6 @@ import {
   stampedPiIds,
   commentData,
   formBehindProxy,
-  hasParsedHandle,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import {
@@ -284,11 +284,6 @@ interface DocumentImpl
     >,
     SharedDocumentTypeGaps {}
 
-type ForeignDocumentMethod =
-  | "querySelector"
-  | "querySelectorAll"
-  | "getElementById"
-  | "getElementsByTagName";
 const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
 const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
 
@@ -319,20 +314,6 @@ function doctypeCompatMode(
   return /^-\/\/w3c\/\/dtd html 4\.01 transitional\/\//i.test(publicId)
     ? "BackCompat"
     : "CSS1Compat";
-}
-
-// DOMPurify calls document.getElementsByTagName on a parsed document, which
-// must not answer from the live DOM. Such a receiver (a registered parsed
-// document) answers with its own method. It isn't a DocumentImpl, whatever the
-// method's `this` type says, so the cast below carries the same fiction.
-function foreignDocumentMethod<K extends ForeignDocumentMethod>(
-  self: unknown,
-  name: K,
-): DocumentImpl[K] | null {
-  if (!self || typeof self !== "object" || !hasParsedHandle(self)) return null;
-  const method: unknown = Reflect.get(self, name);
-  if (typeof method !== "function" || method === DocumentImpl.prototype[name]) return null;
-  return method as DocumentImpl[K];
 }
 
 const documentStyleSheets = new WeakMap<object, ReturnType<typeof makeStyleSheetList>>();
@@ -736,6 +717,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         copyImportedAttributes(el, clone);
       } catch {}
       upgradeCopied(el, clone);
+      // The content of a template is not among its children. Reading it first also takes it out of
+      // them in a template that the parser made.
+      const content = deep && localName === "template" ? el.content : undefined;
+      for (const child of content ? Array.from(content.childNodes) : []) {
+        const childClone = this.importNode(child, true);
+        if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
+      }
       if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
@@ -957,9 +945,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "querySelector");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelector(DOCUMENT_ID, selector);
   }
   querySelectorAll(selector: string): NodeListCls<Element> {
@@ -968,14 +953,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.",
       );
     }
-    const foreign = foreignDocumentMethod(this, "querySelectorAll");
-    if (foreign) return foreign.call(this, selector);
     return scopedQuerySelectorAll(DOCUMENT_ID, selector);
   }
   getElementById(id: string): Element | null {
-    // Cross-doc receiver, see getElementsByTagName.
-    const foreign = foreignDocumentMethod(this, "getElementById");
-    if (foreign) return foreign.call(this, id);
     // DOMString conversion: null searches for "null". No element matches "".
     const key = String(id);
     if (key === "") return null;
@@ -983,8 +963,6 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return nid >= 0 ? elementFor(nid) : null;
   }
   getElementsByTagName(name: string): HtmlCollectionCls {
-    const foreign = foreignDocumentMethod(this, "getElementsByTagName");
-    if (foreign) return foreign.call(this, name);
     // The query only narrows the candidates: the name the page sees, with its prefix and case, is
     // in elemNs rather than in the wasm node, so the filter still decides.
     const qname = String(name);
@@ -1929,6 +1907,7 @@ class DetachedDocument implements Idl.Document {
       enumerable: false,
     });
     hostIdToDoc.set(hostId, this);
+    detachedDocuments.add(this);
     fastpathMarkSpecial(hostId);
     Object.defineProperty(this, "nodeType", {
       value: DOCUMENT_NODE,

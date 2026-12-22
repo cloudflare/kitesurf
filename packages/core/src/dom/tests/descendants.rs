@@ -175,3 +175,48 @@ fn lists_connected_resources_in_shadow_including_order() {
     assert!(dom.append_child_node(detached, script));
     assert!(dom.inserted_resource_descendants(detached).is_empty());
 }
+
+#[test]
+fn siblings_include_text_and_comments() {
+    let dom = DomHandle::new("<p id=a></p>text<b id=b></b><!--c-->", "https://e.test/");
+    let [a, b] = ["#a", "#b"].map(|s| id(&dom, s));
+    let text = u32::try_from(dom.adjacent_sibling_id(a, true)).expect("text");
+    assert_eq!(dom.text_content(text), "text");
+    assert_eq!(
+        dom.adjacent_sibling_id(text, true),
+        i32::try_from(b).unwrap()
+    );
+    assert_eq!(
+        dom.adjacent_sibling_id(text, false),
+        i32::try_from(a).unwrap()
+    );
+    assert_eq!(dom.adjacent_sibling_id(a, false), -1);
+    assert!(dom.adjacent_sibling_id(b, true) >= 0);
+}
+
+#[test]
+fn a_template_has_one_content_node_whoever_made_it() {
+    let dom = DomHandle::new(
+        "<template id=t><p>a</p></template><i></i>",
+        "https://e.test/",
+    );
+    let parsed = id(&dom, "#t");
+    let contents = dom.template_contents_id(parsed).expect("contents");
+    let child = dom.child_ids(contents)[0];
+    assert_eq!(dom.parent_id(child), i32::try_from(contents).unwrap());
+    assert_eq!(dom.template_contents_id(parsed), Some(contents));
+    let markup = r#"<template id="t"><p>a</p></template>"#;
+    assert_eq!(dom.outer_html(dom.deep_clone_node(parsed)), markup);
+
+    let made = dom.create_element("template");
+    let text = dom.create_text_node("b");
+    assert!(dom.append_child_node(made, text));
+    let contents = dom.template_contents_id(made).expect("contents");
+    assert_eq!(dom.child_ids(contents), [text]);
+    assert_eq!(dom.outer_html(made), "<template>b</template>");
+    assert_eq!(dom.template_contents_id(id(&dom, "i")), None);
+
+    let page = DomHandle::new("", "https://e.test/");
+    let copy = page.import_subtree(&dom, parsed)[0];
+    assert_eq!(page.outer_html(copy), markup);
+}

@@ -85,7 +85,7 @@ import {
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
 import type { DetachedDocument } from "./document.js";
-import type { ParsedElement } from "./parser.js";
+import type { ParsedElement, ParsedFragment } from "./parser.js";
 import type { Element } from "./element/element.js";
 import {
   ELEMENT_NODE,
@@ -482,19 +482,23 @@ function copyOneNodeAcross(
 // A node type that cannot be copied is left out with its subtree.
 type CopiedNodes = Array<[sourceId: number, copyId: number]>;
 
-// Copies an XML element's subtree into the live document with each name's namespace and prefix.
+// Copies an XML element's subtree with each name's namespace and prefix.
 // Null for a node that is not an element.
-function importXmlSubtree(sourceDom: DomHandle, sourceId: number): CopiedNodes | null {
-  const ids = dom.importSubtree(sourceDom, sourceId);
+function importXmlSubtree(
+  sourceDom: DomHandle,
+  sourceId: number,
+  destDom: DomHandle,
+): CopiedNodes | null {
+  const ids = destDom.importSubtree(sourceDom, sourceId);
   if (ids.length === 0) return null;
-  for (const id of ids) {
+  for (const id of destDom === dom ? ids : []) {
     const name = dom.elementName(id);
     if (name) recordElementName(id, name);
   }
   // The core lists only the elements it copied. Both trees have the same order, so they pair up
   // unless a node was left out; then only the root's pair is certain.
   const sourceIds = sourceDom.descendantsOf(sourceId);
-  const copyIds = dom.descendantsOf(ids[0]);
+  const copyIds = destDom.descendantsOf(ids[0]);
   const copied: CopiedNodes = [[sourceId, ids[0]]];
   if (sourceIds.length === copyIds.length) {
     for (let i = 0; i < sourceIds.length; i++) copied.push([sourceIds[i], copyIds[i]]);
@@ -509,8 +513,8 @@ export function copyNodeAcross(
   sourceId: number,
   destDom: DomHandle,
 ): CopiedNodes | null {
-  if (destDom === dom && weakSetContains(parsedHandleExactNames, sourceDom)) {
-    const imported = importXmlSubtree(sourceDom, sourceId);
+  if (weakSetContains(parsedHandleExactNames, sourceDom)) {
+    const imported = importXmlSubtree(sourceDom, sourceId, destDom);
     if (imported !== null) return imported;
   }
   const rootId = copyOneNodeAcross(sourceDom, sourceId, destDom);
@@ -546,7 +550,10 @@ export function pageSource(): ParsedSource {
   return pageSourceMemo;
 }
 
-function parserWrapper(source: ParsedSource, id: number): ParsedElement | undefined {
+function parserWrapper(
+  source: ParsedSource,
+  id: number,
+): ParsedElement | ParsedFragment | undefined {
   return source.handle === dom ? liveAdoptedWrapper(id) : source.wrappers.get(id);
 }
 

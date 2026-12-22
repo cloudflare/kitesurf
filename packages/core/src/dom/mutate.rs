@@ -10,6 +10,7 @@ use wasm_bindgen::prelude::*;
 use wave_dom::element::{AttrEntry, NamespaceId};
 use wave_dom::{Document, NodeId, NodeKind};
 
+use crate::dom::tree::children_parent;
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, NodeHandleMap};
 
@@ -689,7 +690,9 @@ impl DomHandle {
             if let Some(parent) = parent {
                 to.append_child(parent, id);
             }
-            let children = from.children(from_id);
+            // A template's content becomes its children, as in markup that was just parsed.
+            // The shim moves them into the content when a page reads it.
+            let children = from.children(children_parent(&from, from_id));
             pending.extend(children.into_iter().rev().map(|child| (child, Some(id))));
         }
         drop(to);
@@ -786,6 +789,28 @@ impl DomHandle {
             .borrow_mut()
             .insert(template, contents);
         true
+    }
+
+    /// The node that holds the content of a template element, or `undefined` for another node. A
+    /// template that a script or the XML parser made has its children there from now on.
+    #[wasm_bindgen(js_name = "templateContents")]
+    pub fn template_contents_id(&self, node_id: u32) -> Option<u32> {
+        let node_id = self.resolve_node_id(node_id)?;
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let element = doc.element(node_id)?;
+        if !element.ns.is_html() || &*element.local_name != "template" {
+            return None;
+        }
+        let known = element.template_contents();
+        let contents = known.unwrap_or_else(|| doc.create_node(NodeKind::Document));
+        if known.is_none() {
+            doc.set_template_contents(node_id, Some(contents));
+            for child in doc.children(node_id) {
+                doc.append_child(contents, child);
+            }
+        }
+        drop(doc);
+        Some(self.external_node_id(contents))
     }
 
     #[wasm_bindgen(js_name = "removeNode")]

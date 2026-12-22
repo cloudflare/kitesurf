@@ -172,11 +172,33 @@ export class FakeDom {
   insertedResourceDescendants(): number[] {
     return [];
   }
+  // The only selectors are a name and `*`. The shim's own queries need no more, and the core's
+  // selector matching has its tests there.
+  querySelectorAllInSubtree(root: number, name: string): number[] {
+    return this.descendantsOf(root).filter((id) => {
+      const { localName } = this.nodes[id];
+      return name === "*" ? localName !== "" : localName === name;
+    });
+  }
+  querySelectorInSubtree(root: number, name: string): number {
+    return this.querySelectorAllInSubtree(root, name)[0] ?? -1;
+  }
   querySelectorAll(name: string): number[] {
-    return this.descendantsOf(0).filter((id) => this.nodes[id].localName === name);
+    return this.querySelectorAllInSubtree(0, name);
   }
   querySelector(name: string): number {
-    return this.querySelectorAll(name)[0] ?? -1;
+    return this.querySelectorInSubtree(0, name);
+  }
+  adjacentSiblingId(id: number, forward: boolean): number {
+    const siblings = this.childIds(this.parentId(id));
+    return siblings[siblings.indexOf(id) + (forward ? 1 : -1)] ?? -1;
+  }
+  deepCloneNode(id: number): number {
+    const node = this.nodes[id];
+    const copy = this.nodes.push({ ...node, parent: -1, children: [] }) - 1;
+    this.nodes[copy].attributes = node.attributes.slice();
+    for (const child of node.children) this.appendChildNode(copy, this.deepCloneNode(child));
+    return copy;
   }
   createElement(name: string): number {
     return this.add(ELEMENT_NODE, name.toUpperCase(), name);

@@ -19,7 +19,7 @@ import type {
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
-import type { ParsedDocument, ParsedElement } from "./parser.js";
+import type { ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 
 export interface InputControlState {
   valueDirty: boolean;
@@ -188,6 +188,10 @@ export function tagNameSelector(name: string): string {
 
 export const hostIdToDoc = new Map<number, DetachedDocument>();
 
+// Every document of the page but `document` itself, by its wrapper. The map above finds them by
+// the id of their host.
+export const detachedDocuments = new WeakSet<object>();
+
 // Attrs hold their owner; wrapper keys preserve identity without rooting removed trees.
 export const attrInstances = new WeakMap<Element, Map<string, AttrCls>>();
 
@@ -317,7 +321,7 @@ export function registerFinalizationHeld(
 // here, so it is unreachable, and the handle free to go, once a script holds none of them.
 export interface ParsedSource {
   readonly handle: DomHandle;
-  readonly wrappers: Map<number, ParsedElement>;
+  readonly wrappers: Map<number, ParsedElement | ParsedFragment>;
 }
 
 // A parser wrapper's source, kept off the page-visible object: page code can

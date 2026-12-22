@@ -1044,10 +1044,11 @@ class Element extends NodeBase implements Idl.Element {
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
     if (this.prototype.isPrototypeOf(v)) return true;
-    // ParsedDocument wrappers use this marker instead of the Element prototype.
-    if (this === Element && (v as { __ks_isParsedElement?: unknown }).__ks_isParsedElement === true)
-      return true;
-    return false;
+    // One wrapper class stands for every kind of parsed node, so the marker alone would also make
+    // an element of a text node.
+    const parsed = v as { __ks_isParsedElement?: unknown; nodeType?: unknown };
+    if (this !== Element || parsed.__ks_isParsedElement !== true) return false;
+    return parsed.nodeType === ELEMENT_NODE;
   }
   declare _attrFlatCache: string[] | null;
   declare _attrFlatCacheSeq: number;

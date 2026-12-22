@@ -341,7 +341,7 @@ pub(crate) fn serialized_children(
 
 /// The node whose light children DOM reads expose: a parsed template's contents fragment while
 /// it still holds the parsed children, then the template element's own children.
-fn children_parent(doc: &Document, node: NodeId) -> NodeId {
+pub(crate) fn children_parent(doc: &Document, node: NodeId) -> NodeId {
     let is_template = doc
         .element(node)
         .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template");
@@ -2285,6 +2285,21 @@ impl DomHandle {
             Err(_) => return -1,
         };
         let found = adjacent_sibling(&doc, internal_id, forward, true);
+        drop(doc);
+        found.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
+    /// The next (`forward = true`) or previous (`forward = false`) sibling of `node_id`, or -1 when
+    /// there is none.
+    #[wasm_bindgen(js_name = "adjacentSiblingId")]
+    pub fn adjacent_sibling_id(&self, node_id: u32, forward: bool) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let Ok(doc) = self.doc.try_borrow() else {
+            return -1;
+        };
+        let found = adjacent_sibling(&doc, internal_id, forward, false);
         drop(doc);
         found.map_or(-1, |id| self.external_node_id_i32(id))
     }

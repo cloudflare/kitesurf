@@ -2,12 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Builds parser-owned DOMParser documents and their limited wrapper and mutation surface.
+// Builds parser-owned DOMParser documents and the wrappers of their nodes, which read and change
+// the document's own handle.
 
 import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
 import {
   liveAdoptedWrapper,
+  nodeListGetters,
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
@@ -19,6 +21,7 @@ import {
   type ParsedSource,
 } from "./registries.js";
 import {
+  ATTRIBUTE_NODE,
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
@@ -31,7 +34,14 @@ import {
 } from "./constants.js";
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
-import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
+import {
+  validateAndExtract,
+  validateAttrName,
+  validateXMLName,
+  XML_NS,
+  XMLNS_NS,
+} from "./util/validation.js";
+import { asciiLowercase, cssEscape, cssString } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
 import { Element, syncInlineStyle } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
@@ -42,9 +52,11 @@ import {
   selectorHasPseudoElement,
 } from "./collections.js";
 import { RangeImpl } from "./range.js";
+import { isInclusiveAncestor, runIteratorPreRemove } from "./traversal.js";
 import {
   adoptIntoDom,
   assertCanHaveChildren,
+  compareDocumentPosition,
   copyNodeAcross,
   isEqualNode,
   KEYED_BY_OBJECT,
@@ -98,15 +110,6 @@ function requireParsedSource(node: object): ParsedSource {
   return source;
 }
 
-function getOrCreateParsedNode(
-  source: ParsedSource,
-  id: number,
-  ownerDoc: ParsedOwnerDocumentValue | undefined,
-): ParsedElement | null {
-  if (id == null || id < 0) return null;
-  return parsedNodeFor(source, id, ownerDoc);
-}
-
 function parsedNodeFor(
   source: ParsedSource,
   id: number,
@@ -116,7 +119,8 @@ function parsedNodeFor(
   // wrappers they return, or it would free a tree that a script still holds one of.
   const isPage = source.handle === dom;
   const cached = isPage ? liveAdoptedWrapper(id) : source.wrappers.get(id);
-  if (cached && (isPage || !ownerDoc || cached.ownerDocument === ownerDoc)) return cached;
+  const isCurrent = isPage || !ownerDoc || cached?.ownerDocument === ownerDoc;
+  if (cached instanceof ParsedElement && isCurrent) return cached;
   const el = new ParsedElement(source, id, ownerDoc);
   source.wrappers.set(id, el);
   return el;
@@ -282,34 +286,505 @@ function moveIntoParsed(
   throw notSupported("appendChild: this node cannot move between documents");
 }
 
-// Appends `child`, or the children of a fragment, to a node of a parsed document. An id is read
-// only once the node is in that document's handle.
-function appendToParsed(
-  parent: { _id: number; ownerDocument: ParsedOwnerDocumentValue },
-  child: AdoptableNode,
-): void {
-  const source = requireParsedSource(parent);
-  if (Reflect.get(child, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
-    const kids: unknown = Reflect.get(child, "childNodes");
-    for (const kid of Array.from(Object(kids) as ArrayLike<AdoptableNode>)) {
-      appendToParsed(parent, kid);
-    }
-    return;
+// SAFETY: a parsed node has the members that read a tree. The shared algorithms are typed for the
+// interface and read nothing else.
+const asNode = (value: object): Idl.Node => value as Idl.Node;
+
+// Where a node is in its handle, and the document that the wrappers of its nodes name. The
+// wrapper of a document has no id of its own.
+interface TreePlace {
+  source: ParsedSource;
+  id: number;
+  ownerDoc: ParsedOwnerDocumentValue;
+}
+
+function placeOf(node: ParsedTreeNode): TreePlace {
+  const source = requireParsedSource(node);
+  if (node instanceof ParsedDocument) {
+    return { source, id: source.handle.documentNodeId(), ownerDoc: node };
   }
-  const childId = moveIntoParsed(source, child, parent.ownerDocument);
-  source.handle.appendChildNode(parent._id, childId);
-  if (parsedHandle(child)) child.ownerDocument = parent.ownerDocument;
+  return { source, id: node._id, ownerDoc: node.ownerDocument };
+}
+
+// The place of a node whose tree is about to change. A parser wrapper that adoption left in the
+// page would change the page without telling it.
+function changeablePlaceOf(node: ParsedTreeNode): TreePlace {
+  const place = placeOf(node);
+  if (place.source.handle === dom) throw notSupported("a change of a parser wrapper in the page");
+  return place;
+}
+
+// The core lists the content of a template that the parser made as if it were its children. Their
+// parent tells them apart.
+function childIdsOf(node: ParsedTreeNode): number[] {
+  const { source, id } = placeOf(node);
+  const { handle } = source;
+  const ids = Array.from<number>(handle.childIds(id));
+  if (ids.length === 0 || Reflect.get(node, "localName") !== "template") return ids;
+  return handle.parentId(ids[0]) === id ? ids : [];
+}
+
+function nodeAt(node: ParsedTreeNode, id: number | undefined): ParsedElement | null {
+  if (id === undefined || id < 0) return null;
+  const { source, ownerDoc } = placeOf(node);
+  return parsedNodeFor(source, id, ownerDoc);
+}
+
+function childNodesOf(node: ParsedTreeNode): ParsedElement[] {
+  const { source, ownerDoc } = placeOf(node);
+  return childIdsOf(node).map((id) => parsedNodeFor(source, id, ownerDoc));
+}
+
+const childElementsOf = (node: ParsedTreeNode): ParsedElement[] =>
+  childNodesOf(node).filter((child) => child.nodeType === ELEMENT_NODE);
+
+function parentOf(node: ParsedTreeNode): ParsedTreeNode | null {
+  const parent: unknown = node.parentNode;
+  return parent instanceof ParsedTreeNode ? parent : null;
+}
+
+// A list of the nodes there are now. Array methods that NodeList lacks are gone from it, and its
+// item() reads the list through the registry.
+function parsedList(nodes: ParsedElement[]): ReadonlyArray<ParsedElement> {
+  const list: unknown = nodes;
+  nodeListGetters.set(nodes, () => list as NodeBase[]);
+  Object.setPrototypeOf(nodes, NodeListCls.prototype);
+  return Object.freeze(nodes);
+}
+
+function queryAll(node: ParsedTreeNode, selector: string): ParsedElement[] {
+  const { source, id, ownerDoc } = placeOf(node);
+  const { handle } = source;
+  const isDocument = node.nodeType === DOCUMENT_NODE;
+  const ids = isDocument
+    ? handle.querySelectorAll(selector)
+    : handle.querySelectorAllInSubtree(id, selector);
+  return Array.from<number, ParsedElement>(ids, (found) => parsedNodeFor(source, found, ownerDoc));
+}
+
+function queryFirst(node: ParsedTreeNode, selector: string): number {
+  const { source, id } = placeOf(node);
+  const { handle } = source;
+  if (node.nodeType === DOCUMENT_NODE) return handle.querySelector(selector);
+  return handle.querySelectorInSubtree(id, selector);
+}
+
+// HTML elements of an HTML document have lowercase names, however a page writes them.
+// Everything else in it, and XML, keeps its case.
+function foldName(element: ParsedElement, name: string): string {
+  const doc: unknown = element.ownerDocument;
+  const isHtml = isParsedObject(doc) && doc.contentType === "text/html";
+  return isHtml && element.namespaceURI === HTML_NS ? asciiLowercase(name) : name;
+}
+
+// A selector that finds at least the elements with a local name. A name that a selector would have
+// to escape is rare enough to look at every element.
+const selectorForName = (local: string): string =>
+  /^[a-zA-Z][a-zA-Z0-9-]*$/.test(local) ? local : "*";
+
+function createParsedText(owner: ParsedTreeNode, text: string): ParsedElement {
+  const { source, ownerDoc } = changeablePlaceOf(owner);
+  return parsedNodeFor(source, source.handle.createTextNode(text), ownerDoc);
+}
+
+function createParsedFragment(owner: ParsedTreeNode): ParsedFragment {
+  const { source, ownerDoc } = changeablePlaceOf(owner);
+  return new ParsedFragment(source, source.handle.createElement("kitesurf-fragment"), ownerDoc);
+}
+
+// The nodes and strings that a method such as append() takes, as one fragment. That takes the
+// nodes out of their trees before the method looks for its place, as the standard has it.
+function fragmentOf(owner: ParsedTreeNode, nodes: readonly unknown[]): ParsedFragment {
+  const fragment = createParsedFragment(owner);
+  for (const node of nodes) {
+    const isNode = isParsedNamespaceNode(node);
+    fragment.appendChild(isNode ? node : createParsedText(owner, String(node)));
+  }
+  return fragment;
+}
+
+function hierarchyError(op: string, reason: string): DOMException {
+  return new DOMException(`${op}: ${reason}`, "HierarchyRequestError");
+}
+
+const nodesToInsert = (child: AdoptableNode & { nodeType: number }): AdoptableNode[] => {
+  if (child.nodeType !== DOCUMENT_FRAGMENT_NODE) return [child];
+  return Array.from(Reflect.get(child, "childNodes") as ArrayLike<AdoptableNode>);
+};
+
+function assertFitsDocument(
+  doc: ParsedDocument,
+  nodes: readonly AdoptableNode[],
+  op: string,
+  replaced?: object,
+): void {
+  const types = nodes.map((node) => Reflect.get(node, "nodeType"));
+  if (types.includes(TEXT_NODE)) throw hierarchyError(op, "a document has no text");
+  const root = doc.documentElement;
+  const keepsRoot = root !== null && root !== replaced && !nodes.includes(root);
+  const elements = types.filter((type) => type === ELEMENT_NODE).length + (keepsRoot ? 1 : 0);
+  if (elements > 1) throw hierarchyError(op, "a document has only one element");
+}
+
+// The checks that come before any change, so that a call that fails leaves both trees alone.
+// https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
+function assertCanInsert(
+  parent: ParsedTreeNode,
+  child: unknown,
+  reference: object | null | undefined,
+  op: string,
+  replaced?: object,
+): asserts child is AdoptableNode & { nodeType: number } {
+  assertCanHaveChildren(parent, op);
+  if (!isParsedNamespaceNode(child)) throw new TypeError(`${op}: the argument is not a Node`);
+  if (isInclusiveAncestor(asNode(child), asNode(parent))) {
+    throw hierarchyError(op, "the new child contains the parent");
+  }
+  if (reference && Reflect.get(reference, "parentNode") !== parent) {
+    throw new DOMException(`${op}: the reference is not a child of the parent`, "NotFoundError");
+  }
+  if (child.nodeType === DOCUMENT_NODE) throw hierarchyError(op, "a document has no parent");
+  if (parent instanceof ParsedDocument) {
+    assertFitsDocument(parent, nodesToInsert(child), op, replaced);
+  }
+}
+
+// Iterators look for their next node from the one they are at. If that one leaves, they have to
+// step off it first, or a sanitizer that removes as it goes would stop there.
+function removeParsed(child: ParsedElement): void {
+  const { source, id } = changeablePlaceOf(child);
+  runIteratorPreRemove(asNode(child));
+  source.handle.removeNode(id);
+}
+
+function placeParsed(
+  parent: ParsedTreeNode,
+  child: AdoptableNode & { nodeType: number },
+  before: ParsedElement | null,
+): void {
+  const { source, id, ownerDoc } = changeablePlaceOf(parent);
+  for (const node of nodesToInsert(child)) {
+    if (parsedHandle(node) && node.parentNode) runIteratorPreRemove(asNode(node));
+    const nodeId = moveIntoParsed(source, node, ownerDoc);
+    source.handle.insertBeforeNode(id, nodeId, before ? before._id : 0);
+    if (parsedHandle(node)) node.ownerDocument = ownerDoc;
+  }
+}
+
+function insertParsed(
+  parent: ParsedTreeNode,
+  child: unknown,
+  reference: object | null | undefined,
+  op: string,
+): void {
+  assertCanInsert(parent, child, reference, op);
+  // SAFETY: the check found the reference among the children of a parsed node.
+  // All of those are parsed nodes.
+  const before = (reference ?? null) as ParsedElement | null;
+  placeParsed(parent, child, before && before === child ? before.nextSibling : before);
+}
+
+const escapeAttribute = (text: string): string =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+
+// The namespace declarations in scope at an element, by attribute name.
+// The closest one of each counts.
+function declarationsAt(context: ParsedElement | null, handle: DomHandle): Map<string, string> {
+  const declarations = new Map<string, string>();
+  const declare = (name: string, uri: string) => {
+    if (!declarations.has(name)) declarations.set(name, uri);
+  };
+  for (let node: unknown = context; node instanceof ParsedElement; node = node.parentNode) {
+    for (const { name, value } of parsedAttrs(handle, node._id)) {
+      if (name === "xmlns" || name.startsWith("xmlns:")) declare(name, value);
+    }
+    declare(node.prefix ? `xmlns:${node.prefix}` : "xmlns", node.namespaceURI ?? "");
+  }
+  return declarations;
+}
+
+// Copies the nodes of an XML fragment into the handle and returns their ids. A root element that
+// declares what is in scope makes a document of the fragment.
+function parseXmlFragment(
+  handle: DomHandle,
+  context: ParsedElement | null,
+  markup: string,
+): number[] {
+  const declarations = Array.from(
+    declarationsAt(context, handle),
+    ([name, uri]) => ` ${name}="${escapeAttribute(uri)}"`,
+  );
+  const parsed = parseXml(`<x${declarations.join("")}>${markup}</x>`, parserBaseUrl());
+  const { error } = parsed;
+  const from = parsed.intoHandle();
+  try {
+    if (error !== undefined) throw new DOMException(`Not well-formed: ${error}`, "SyntaxError");
+    weakSetInsert(parsedHandleExactNames, from);
+    const [root] = from.childIds(from.documentNodeId());
+    const ids = Array.from<number>(from.childIds(root));
+    return ids.flatMap((id) => copyNodeAcross(from, id, handle)?.[0][1] ?? []);
+  } finally {
+    from.free();
+  }
+}
+
+function parseHtmlFragment(
+  handle: DomHandle,
+  context: ParsedElement | null,
+  markup: string,
+): number[] {
+  const namespace = context?.namespaceURI ?? HTML_NS;
+  const name = context && context.localName !== "html" ? context.localName : "body";
+  const isHtml = namespace === HTML_NS;
+  const scratch = isHtml ? handle.createElement(name) : handle.createElementNS(namespace, name);
+  const op = { kind: "setInnerHtml", node: scratch, html: markup, scriptingOff: true };
+  handle.applyOps(JSON.stringify([op]));
+  const ids = Array.from<number>(handle.childIds(scratch));
+  for (const id of ids) handle.removeNode(id);
+  handle.dropNode(scratch);
+  return ids;
+}
+
+// Parses markup as the children of an element, or of a body without one.
+// Its scripts stay inert, as those of the document do.
+function parseMarkup(
+  owner: ParsedTreeNode,
+  context: ParsedElement | null,
+  value: unknown,
+): ParsedFragment {
+  const markup = value === null ? "" : String(value);
+  const fragment = createParsedFragment(owner);
+  const { handle } = requireParsedSource(owner);
+  const isXml = weakSetContains(parsedHandleExactNames, handle);
+  const parse = isXml ? parseXmlFragment : parseHtmlFragment;
+  for (const id of parse(handle, context, markup)) handle.appendChildNode(fragment._id, id);
+  return fragment;
+}
+
+type ParsedTreeParent = ParsedOwnerDocumentValue | ParsedElement | ParsedFragment | ParsedNode;
+
+// What a parsed document, its elements and its fragments have in common. The page's own members
+// work on its one handle and record each change, and a parsed tree is no part of either.
+abstract class ParsedTreeNode extends KsEventTarget {
+  declare _id: number;
+  declare nodeType: number;
+  declare nodeName: string;
+  declare ownerDocument: ParsedOwnerDocumentValue;
+  abstract readonly parentNode: ParsedTreeParent | null;
+
+  get childNodes(): ReadonlyArray<ParsedElement> {
+    return parsedList(childNodesOf(this));
+  }
+  get children(): ReadonlyArray<ParsedElement> {
+    return parsedList(childElementsOf(this));
+  }
+  get childElementCount(): number {
+    return childElementsOf(this).length;
+  }
+  get firstChild(): ParsedElement | null {
+    return nodeAt(this, childIdsOf(this)[0]);
+  }
+  get lastChild(): ParsedElement | null {
+    return nodeAt(this, childIdsOf(this).at(-1));
+  }
+  get firstElementChild(): ParsedElement | null {
+    return childElementsOf(this)[0] ?? null;
+  }
+  get lastElementChild(): ParsedElement | null {
+    return childElementsOf(this).at(-1) ?? null;
+  }
+  hasChildNodes(): boolean {
+    return childIdsOf(this).length > 0;
+  }
+  get isConnected(): boolean {
+    return this.getRootNode().nodeType === DOCUMENT_NODE;
+  }
+  getRootNode(): ParsedTreeNode {
+    let root: ParsedTreeNode = this;
+    for (let next = parentOf(root); next; next = parentOf(root)) root = next;
+    return root;
+  }
+  contains(other: Idl.Node | null): boolean {
+    return other != null && isInclusiveAncestor(asNode(this), other);
+  }
+  compareDocumentPosition(other: Idl.Node): number {
+    return compareDocumentPosition(asNode(this), other);
+  }
+  isSameNode(other: Idl.Node | null): boolean {
+    return Object.is(this, other);
+  }
+  isEqualNode(other: Idl.Node | null): boolean {
+    return isEqualNode(this, other);
+  }
+  lookupNamespaceURI(prefix: string | null): string | null {
+    return lookupParsedNamespaceURI(this, prefix);
+  }
+  normalize(): void {
+    normalizeParsedSubtree(this);
+  }
+  // A document has none, and setting it does nothing.
+  // https://dom.spec.whatwg.org/#dom-node-textcontent
+  get textContent(): string | null {
+    if (this.nodeType === DOCUMENT_NODE) return null;
+    return requireParsedHandle(this).textContent(this._id);
+  }
+  set textContent(value: unknown) {
+    if (this.nodeType === DOCUMENT_NODE) return;
+    const text = value === null ? "" : String(value);
+    this.replaceChildren(...(text === "" ? [] : [text]));
+  }
+
+  querySelector(selector: unknown): ParsedElement | null {
+    if (arguments.length === 0) {
+      throw new TypeError("querySelector: 1 argument required");
+    }
+    return nodeAt(
+      this,
+      runParsedQuery(selector, -1, (text) => queryFirst(this, text)),
+    );
+  }
+  querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement> {
+    if (arguments.length === 0) {
+      throw new TypeError("querySelectorAll: 1 argument required");
+    }
+    return parsedList(
+      runParsedQuery<ParsedElement[]>(selector, [], (text) => queryAll(this, text)),
+    );
+  }
+  // The name counts with its prefix, which no selector can say, so the selector only narrows. The
+  // HTML parser makes the prefix part of the local name.
+  getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement> {
+    const qualified = String(name);
+    if (qualified === "*") return parsedList(queryAll(this, "*"));
+    const isXml = weakSetContains(parsedHandleExactNames, requireParsedHandle(this));
+    const local = isXml ? qualified.slice(qualified.indexOf(":") + 1) : qualified;
+    const isNamed = (element: ParsedElement): boolean => {
+      const { prefix, localName } = element;
+      const own = prefix ? `${prefix}:${localName}` : localName;
+      return own === foldName(element, qualified);
+    };
+    return parsedList(queryAll(this, selectorForName(local)).filter(isNamed));
+  }
+  getElementsByTagNameNS(namespace: unknown, name: unknown): ReadonlyArray<ParsedElement> {
+    const uri = namespace == null || namespace === "" ? null : String(namespace);
+    const local = String(name);
+    const isNamed = ({ namespaceURI, localName }: ParsedElement): boolean =>
+      (uri === "*" || namespaceURI === uri) && (local === "*" || localName === local);
+    return parsedList(queryAll(this, selectorForName(local)).filter(isNamed));
+  }
+  getElementsByClassName(names: unknown): ReadonlyArray<ParsedElement> {
+    const classes = String(names).split(/[\t\n\f\r ]+/).filter(Boolean);
+    if (classes.length === 0) return parsedList([]);
+    return parsedList(queryAll(this, classes.map((name) => `.${cssEscape(name)}`).join("")));
+  }
+
+  appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
+    insertParsed(this, child, null, "appendChild");
+    return child;
+  }
+  insertBefore<T extends AdoptableNode | null | undefined>(child: T, reference: object | null): T {
+    insertParsed(this, child, reference, "insertBefore");
+    return child;
+  }
+  removeChild<T extends object>(child: T): T {
+    if (!isParsedNamespaceNode(child)) throw new TypeError("removeChild: argument is not a Node");
+    if (!(child instanceof ParsedElement) || child.parentNode !== this) {
+      throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
+    }
+    removeParsed(child);
+    return child;
+  }
+  replaceChild<T extends object>(child: AdoptableNode, old: T): T {
+    assertCanInsert(this, child, old, "replaceChild", old);
+    if (!(old instanceof ParsedElement)) throw new TypeError("replaceChild: no Node to replace");
+    const { nextSibling } = old;
+    const next = nextSibling && nextSibling === child ? nextSibling.nextSibling : nextSibling;
+    removeParsed(old);
+    placeParsed(this, child, next);
+    return old;
+  }
+  append(...nodes: unknown[]): void {
+    this.appendChild(fragmentOf(this, nodes));
+  }
+  prepend(...nodes: unknown[]): void {
+    const fragment = fragmentOf(this, nodes);
+    this.insertBefore(fragment, this.firstChild);
+  }
+  replaceChildren(...nodes: unknown[]): void {
+    assertCanHaveChildren(this, "replaceChildren");
+    for (const node of nodes) {
+      if (isParsedNamespaceNode(node) && isInclusiveAncestor(asNode(node), asNode(this))) {
+        throw hierarchyError("replaceChildren", "the new child contains the parent");
+      }
+    }
+    const fragment = fragmentOf(this, nodes);
+    for (const child of childNodesOf(this)) removeParsed(child);
+    this.appendChild(fragment);
+  }
+}
+
+// An attribute as it is now, with what readers and sanitizers use of one. Changes go through the
+// element.
+interface ParsedAttrNode extends ParsedAttribute {
+  ownerElement: ParsedElement | null;
+  cloneNode(): ParsedAttrNode;
+}
+const parsedAttrPrototype = {
+  nodeType: ATTRIBUTE_NODE,
+  specified: true,
+  cloneNode(this: ParsedAttrNode): ParsedAttrNode {
+    return Object.assign(Object.create(parsedAttrPrototype), this, { ownerElement: null });
+  },
+};
+
+function attributesOf(element: ParsedElement): ParsedAttrNode[] {
+  if (element.nodeType !== ELEMENT_NODE) return [];
+  return parsedAttrs(requireParsedHandle(element), element._id).map((attribute) =>
+    Object.assign(Object.create(parsedAttrPrototype), attribute, { ownerElement: element }),
+  );
+}
+
+const isNamedNS = (namespace: unknown, name: unknown) => (attribute: ParsedAttribute) =>
+  attribute.localName === String(name) &&
+  attribute.namespaceURI === (namespace == null || namespace === "" ? null : String(namespace));
+
+const isCharacterData = (node: ParsedElement): boolean =>
+  node.nodeType === TEXT_NODE || node.nodeType === COMMENT_NODE;
+
+// The first sibling after a node that does not itself move.
+// It still marks the place once the others are gone.
+function nextOutside(node: ParsedElement, moving: readonly unknown[]): ParsedElement | null {
+  let next = node.nextSibling;
+  while (next && moving.includes(next)) next = next.nextSibling;
+  return next;
+}
+
+// Where insertAdjacent*() puts something: the parent and the node after it.
+// Without a parent, there is no such place outside the element.
+function adjacentPlace(
+  node: ParsedElement,
+  position: unknown,
+  op: string,
+): [parent: ParsedTreeNode | null, before: ParsedElement | null] {
+  switch (String(position).toLowerCase()) {
+    case "beforebegin":
+      return [parentOf(node), node];
+    case "afterbegin":
+      return [node, node.firstChild];
+    case "beforeend":
+      return [node, null];
+    case "afterend":
+      return [parentOf(node), node.nextSibling];
+    default:
+      throw new DOMException(`${op}: '${String(position)}' is not a position`, "SyntaxError");
+  }
 }
 
 interface ParsedElement extends Pick<Element, "classList" | "dataset" | "style"> {}
-class ParsedElement extends KsEventTarget {
-  declare _id: number;
+class ParsedElement extends ParsedTreeNode {
   declare __ks_isParsedElement: true;
-  declare nodeType: number;
-  declare nodeName: string;
   declare tagName: string;
   declare localName: string;
-  declare ownerDocument: ParsedOwnerDocumentValue;
   declare namespaceURI: string | null;
   declare prefix: string | null;
   constructor(source: ParsedSource, id: number, ownerDoc?: ParsedOwnerDocumentValue) {
@@ -367,12 +842,12 @@ class ParsedElement extends KsEventTarget {
       this.namespaceURI = info?.namespaceURI || HTML_NS;
     }
   }
-  get textContent(): string {
-    try {
-      return requireParsedHandle(this).textContent(this._id);
-    } catch {
-      return "";
-    }
+  override get textContent(): string | null {
+    return isCharacterData(this) ? this.nodeValue : super.textContent;
+  }
+  override set textContent(value: unknown) {
+    if (isCharacterData(this)) this.nodeValue = value === null ? "" : String(value);
+    else super.textContent = value;
   }
   get innerText(): string | undefined {
     if (this.namespaceURI === SVG_NS || this.namespaceURI === MATHML_NS) {
@@ -382,24 +857,39 @@ class ParsedElement extends KsEventTarget {
       const rendered: unknown = requireParsedHandle(this).innerTextRendered(this._id);
       if (typeof rendered === "string") return rendered;
     } catch {}
-    return this.textContent;
+    return this.textContent ?? "";
   }
   get innerHTML(): string {
-    try {
-      return parsedInnerHTML(requireParsedHandle(this), this._id);
-    } catch {
-      return "";
-    }
+    return parsedInnerHTML(requireParsedHandle(this), this._id);
+  }
+  set innerHTML(value: unknown) {
+    const fragment = parseMarkup(this, this, value);
+    (this.content ?? this).replaceChildren(fragment);
   }
   get outerHTML(): string {
-    try {
-      return parsedOuterHTML(requireParsedHandle(this), this._id);
-    } catch {
-      return "";
+    return parsedOuterHTML(requireParsedHandle(this), this._id);
+  }
+  // Without a parent there is no place for the new nodes, and the standard has that do nothing.
+  // https://html.spec.whatwg.org/#dom-element-outerhtml
+  set outerHTML(value: unknown) {
+    const parent = parentOf(this);
+    if (!parent) return;
+    if (parent instanceof ParsedDocument) {
+      throw new DOMException("outerHTML: the parent is a document", "NoModificationAllowedError");
     }
+    const context = parent instanceof ParsedElement ? parent : null;
+    parent.replaceChild(parseMarkup(this, context, value), this);
+  }
+  // The node that holds a template's content is a document in the core. Here it is a fragment, the
+  // same one each time.
+  get content(): ParsedFragment | undefined {
+    if (this.localName !== "template" || this.namespaceURI !== HTML_NS) return undefined;
+    const { source, id, ownerDoc } = changeablePlaceOf(this);
+    const contents = source.handle.templateContents(id);
+    return contents === undefined ? undefined : fragmentAt(source, contents, ownerDoc);
   }
   get nodeValue(): string | null {
-    if (this.nodeType !== TEXT_NODE && this.nodeType !== COMMENT_NODE) return null;
+    if (!isCharacterData(this)) return null;
     let info;
     try {
       info = requireParsedHandle(this).nodeInfo(this._id);
@@ -409,15 +899,13 @@ class ParsedElement extends KsEventTarget {
     return info ? info.nodeValue || "" : null;
   }
   set nodeValue(value) {
-    if (this.nodeType !== TEXT_NODE && this.nodeType !== COMMENT_NODE) return;
-    if (!this.ownerDocument?._mutable) {
-      throw notSupported("CharacterData.nodeValue on DOMParser result (read-only)");
-    }
+    if (!isCharacterData(this)) return;
+    const { handle } = changeablePlaceOf(this).source;
     const text = String(value ?? "");
     const updated =
       this.nodeType === COMMENT_NODE
-        ? requireParsedHandle(this).setCommentData(this._id, text)
-        : requireParsedHandle(this).setNodeText(this._id, text);
+        ? handle.setCommentData(this._id, text)
+        : handle.setNodeText(this._id, text);
     if (!updated) {
       throw new Error("CharacterData.nodeValue: stale parsed node");
     }
@@ -430,28 +918,36 @@ class ParsedElement extends KsEventTarget {
   set data(value: string | undefined) {
     this.nodeValue = value ?? null;
   }
-  isEqualNode(other: Idl.Node | null): boolean {
-    return isEqualNode(this, other);
+  getAttributeNode(name: unknown): ParsedAttrNode | null {
+    const key = foldName(this, String(name));
+    return attributesOf(this).find((attribute) => attribute.name === key) ?? null;
   }
-  getAttribute(name: string): string | null {
-    if (this.nodeType !== ELEMENT_NODE) return null;
-    const attrs = parsedAttrs(requireParsedHandle(this), this._id);
-    for (const a of attrs) if (a.name === name) return a.value;
-    return null;
+  getAttributeNodeNS(namespace: unknown, name: unknown): ParsedAttrNode | null {
+    return attributesOf(this).find(isNamedNS(namespace, name)) ?? null;
   }
-  lookupNamespaceURI(prefix: string | null): string | null {
-    return lookupParsedNamespaceURI(this, prefix);
+  getAttribute(name: unknown): string | null {
+    return this.getAttributeNode(name)?.value ?? null;
   }
-  hasAttribute(name: string): boolean {
-    return this.getAttribute(name) !== null;
+  getAttributeNS(namespace: unknown, name: unknown): string | null {
+    return this.getAttributeNodeNS(namespace, name)?.value ?? null;
+  }
+  hasAttribute(name: unknown): boolean {
+    return this.getAttributeNode(name) !== null;
+  }
+  hasAttributeNS(namespace: unknown, name: unknown): boolean {
+    return this.getAttributeNodeNS(namespace, name) !== null;
+  }
+  hasAttributes(): boolean {
+    return attributesOf(this).length > 0;
   }
   getAttributeNames(): string[] {
-    return parsedAttrs(requireParsedHandle(this), this._id).map((a) => a.name);
+    return attributesOf(this).map((attribute) => attribute.name);
   }
-  get attributes(): ParsedAttribute[] {
-    const list = parsedAttrs(requireParsedHandle(this), this._id);
-    Object.defineProperty(list, "getNamedItem", {
-      value: (name: unknown) => list.find((a) => a.name === name) || null,
+  get attributes(): ParsedAttrNode[] {
+    const list = attributesOf(this);
+    Object.defineProperties(list, {
+      item: { value: (index: number) => list[index] ?? null },
+      getNamedItem: { value: (name: unknown) => this.getAttributeNode(name) },
     });
     return list;
   }
@@ -467,263 +963,149 @@ class ParsedElement extends KsEventTarget {
   set className(v) {
     this.setAttribute("class", String(v));
   }
-  get children(): Array<ParsedElement | null> {
-    const ids = this._childIds();
-    const out: (ParsedElement | null)[] = [];
-    for (const id of ids) {
-      let info;
-      try {
-        info = requireParsedHandle(this).nodeInfo(id);
-      } catch {
-        continue;
-      }
-      if (info && info.nodeType === ELEMENT_NODE)
-        out.push(getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument));
+  get parentNode(): ParsedTreeParent | null {
+    const { source, id, ownerDoc } = placeOf(this);
+    const { handle } = source;
+    const parentId = handle.parentId(id);
+    if (parentId < 0) return null;
+    const fragment = source.wrappers.get(parentId);
+    if (fragment instanceof ParsedFragment) return fragment;
+    if (handle.nodeInfo(parentId)?.nodeType !== DOCUMENT_NODE) {
+      return parsedNodeFor(source, parentId, ownerDoc);
     }
-    return out;
+    const isContent = parentId !== handle.documentNodeId();
+    return isContent ? fragmentAt(source, parentId, ownerDoc) : ownerDoc;
   }
-  hasChildNodes(): boolean {
-    return this._childIds().length > 0;
-  }
-  get childNodes(): Array<ParsedElement | null> {
-    return this._childIds().map((id) =>
-      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
-    );
-  }
-  normalize(): void {
-    normalizeParsedSubtree(this);
-  }
-  get firstChild(): ParsedElement | null {
-    const ids = this._childIds();
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this.ownerDocument)
-      : null;
-  }
-  get lastChild(): ParsedElement | null {
-    const ids = this._childIds();
-    return ids.length > 0
-      ? getOrCreateParsedNode(requireParsedSource(this), ids[ids.length - 1], this.ownerDocument)
-      : null;
-  }
-  get firstElementChild(): ParsedElement | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[0] : null;
-  }
-  get lastElementChild(): ParsedElement | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
-  }
-  get parentNode(): ParsedOwnerDocumentValue | ParsedElement | null {
-    let pid;
-    try {
-      pid = requireParsedHandle(this).parentId(this._id);
-    } catch {
-      return null;
-    }
-    if (pid < 0) return null;
-    let info;
-    try {
-      info = requireParsedHandle(this).nodeInfo(pid);
-    } catch {
-      return null;
-    }
-    if (!info) return null;
-    if (info.nodeType === DOCUMENT_NODE) return this.ownerDocument || null;
-    return getOrCreateParsedNode(requireParsedSource(this), pid, this.ownerDocument);
-  }
-  get parentElement(): ParsedOwnerDocumentValue | ParsedElement {
-    const p = this.parentNode;
-    return p && p.nodeType === ELEMENT_NODE ? p : null;
+  get parentElement(): ParsedElement | null {
+    const parent = this.parentNode;
+    return parent instanceof ParsedElement ? parent : null;
   }
   get nextSibling(): ParsedElement | null {
-    return this._sibling(1);
+    return nodeAt(this, requireParsedHandle(this).adjacentSiblingId(this._id, true));
   }
   get previousSibling(): ParsedElement | null {
-    return this._sibling(-1);
+    return nodeAt(this, requireParsedHandle(this).adjacentSiblingId(this._id, false));
   }
-  _childIds(): number[] {
-    try {
-      return Array.from<number>(requireParsedHandle(this).childIds(this._id));
-    } catch {
-      return [];
-    }
+  get nextElementSibling(): ParsedElement | null {
+    return nodeAt(this, requireParsedHandle(this).adjacentElementSiblingId(this._id, true));
   }
-  _sibling(offset: number): ParsedElement | null {
-    const parentId: number = requireParsedHandle(this).parentId(this._id);
-    if (parentId < 0) return null;
-    const siblings = Array.from<number>(requireParsedHandle(this).childIds(parentId));
-    const index = siblings.indexOf(this._id);
-    const siblingId = index < 0 ? undefined : siblings[index + offset];
-    return siblingId === undefined
-      ? null
-      : getOrCreateParsedNode(requireParsedSource(this), siblingId, this.ownerDocument);
+  get previousElementSibling(): ParsedElement | null {
+    return nodeAt(this, requireParsedHandle(this).adjacentElementSiblingId(this._id, false));
   }
-  querySelector(selector: unknown): ParsedElement | null {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelector: 1 argument required");
-    }
-    const id = runParsedQuery<number>(selector, -1, (text) =>
-      requireParsedHandle(this).querySelectorInSubtree(this._id, text),
-    );
-    return id >= 0
-      ? getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument)
-      : null;
+  matches(selector: unknown): boolean {
+    if (arguments.length === 0) throw new TypeError("matches: 1 argument required");
+    const handle = requireParsedHandle(this);
+    return runParsedQuery(selector, false, (text) => handle.matchesInSubtree(this._id, text));
   }
-  querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelectorAll: 1 argument required");
-    }
-    const ids = runParsedQuery<number[]>(selector, [], (text) =>
-      Array.from(requireParsedHandle(this).querySelectorAllInSubtree(this._id, text)),
-    );
-    const arr = ids.map((id) =>
-      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
-    );
-    Object.setPrototypeOf(arr, NodeListCls.prototype);
-    Object.freeze(arr);
-    return arr;
-  }
-  getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll(name);
-  }
-  getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll("." + String(name).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
-  }
-  matches(selector: string): boolean {
-    if (arguments.length === 0) {
-      throw new TypeError("matches: 1 argument required");
-    }
-    const pid = requireParsedHandle(this).parentId(this._id);
-    const rootId = pid >= 0 ? pid : this._id;
-    let ids;
-    try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAllInSubtree(rootId, selector));
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'matches' on 'Element': '" +
-          selector +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
-    return ids.indexOf(this._id) >= 0;
-  }
-  webkitMatchesSelector(selector: string): boolean {
+  webkitMatchesSelector(selector: unknown): boolean {
     return this.matches(selector);
   }
-  contains(other: Idl.Node | null): boolean {
-    if (!other || !(other instanceof ParsedElement)) return false;
-    if (parsedHandle(other) !== requireParsedHandle(this)) return false;
-    if (other._id === this._id) return true;
-    let descendants;
-    try {
-      descendants = Array.from(requireParsedHandle(this).descendantsOf(this._id));
-    } catch {
-      return false;
-    }
-    return descendants.indexOf(other._id) >= 0;
-  }
-  // Page-owned wrappers use dynamic slots across live and parser-owned handles.
-  appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("appendChild on DOMParser result (read-only)");
-    }
-    assertCanHaveChildren(this, "appendChild");
-    if (!child) throw notSupported("appendChild: null/undefined child");
-    appendToParsed(this, child);
-    return child;
-  }
-  // Page-owned wrappers may carry dynamic handle metadata.
-  removeChild<T extends Idl.Node>(child: T): T {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("removeChild on DOMParser result (read-only)");
-    }
-    const childId: unknown = child ? Reflect.get(Object(child), "_id") : undefined;
-    if (typeof childId !== "number") {
-      throw notSupported("removeChild: invalid child");
-    }
-    if (nodeHandle(child) !== requireParsedHandle(this)) {
-      throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
-    }
-    try {
-      requireParsedHandle(this).removeNode(childId);
-    } catch {}
-    return child;
-  }
-  // Node wrappers stay dynamic; a non-null reference remains unsupported.
-  insertBefore<T extends AdoptableNode | null | undefined>(
-    newChild: T,
-    refChild: Idl.Node | null,
-  ): T {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("insertBefore on DOMParser result (read-only)");
-    }
-    assertCanHaveChildren(this, "insertBefore");
-    if (refChild == null) return this.appendChild(newChild);
-    throw notSupported(
-      "insertBefore with non-null refChild on iframe doc " +
-        "(Phase-iframes-2 limitation; appendChild-equivalent only)",
+  closest(selector: unknown): ParsedElement | null {
+    if (arguments.length === 0) throw new TypeError("closest: 1 argument required");
+    const handle = requireParsedHandle(this);
+    return nodeAt(
+      this,
+      runParsedQuery(selector, -1, (text) => handle.closestInTree(this._id, text)),
     );
   }
-  replaceChild(): never {
-    throw notSupported("replaceChild on DOMParser result (read-only)");
+
+  remove(): void {
+    parentOf(this)?.removeChild(this);
   }
-  setAttribute(name: string, value: string | Idl.TrustedType): void {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("setAttribute on DOMParser result (read-only)");
+  before(...nodes: unknown[]): void {
+    const parent = parentOf(this);
+    if (!parent) return;
+    let previous = this.previousSibling;
+    while (previous && nodes.includes(previous)) previous = previous.previousSibling;
+    const fragment = fragmentOf(this, nodes);
+    parent.insertBefore(fragment, previous ? previous.nextSibling : parent.firstChild);
+  }
+  after(...nodes: unknown[]): void {
+    const parent = parentOf(this);
+    const next = nextOutside(this, nodes);
+    if (parent) parent.insertBefore(fragmentOf(this, nodes), next);
+  }
+  replaceWith(...nodes: unknown[]): void {
+    const parent = parentOf(this);
+    if (!parent) return;
+    const next = nextOutside(this, nodes);
+    const fragment = fragmentOf(this, nodes);
+    // The node can be one of those that replace it.
+    // It is in the fragment then, and only its place is left.
+    if (this.parentNode === parent) parent.replaceChild(fragment, this);
+    else parent.insertBefore(fragment, next);
+  }
+  insertAdjacentElement<T extends object>(position: unknown, element: T): T | null {
+    if (Reflect.get(element, "nodeType") !== ELEMENT_NODE) {
+      throw new TypeError("insertAdjacentElement: the argument is not an Element");
     }
+    const [parent, before] = adjacentPlace(this, position, "insertAdjacentElement");
+    if (!parent) return null;
+    parent.insertBefore(element, before);
+    return element;
+  }
+  insertAdjacentText(position: unknown, data: unknown): void {
+    const [parent, before] = adjacentPlace(this, position, "insertAdjacentText");
+    parent?.insertBefore(createParsedText(this, String(data)), before);
+  }
+  // The place decides what the markup parses into, so a cell beside a cell stays a cell.
+  // https://html.spec.whatwg.org/#dom-element-insertadjacenthtml
+  insertAdjacentHTML(position: unknown, markup: unknown): void {
+    const [parent, before] = adjacentPlace(this, position, "insertAdjacentHTML");
+    if (!parent || parent instanceof ParsedDocument) {
+      const reason = "insertAdjacentHTML: there is no parent element";
+      throw new DOMException(reason, "NoModificationAllowedError");
+    }
+    const context = parent instanceof ParsedElement ? parent : null;
+    parent.insertBefore(parseMarkup(this, context, String(markup)), before);
+  }
+  setAttribute(name: unknown, value: unknown): void {
+    const key = foldName(this, String(name));
+    validateAttrName(key);
     const text = String(value);
-    try {
-      requireParsedHandle(this).setAttribute(this._id, String(name), text);
-    } catch {}
-    if (name === "style") syncInlineStyle(this, text);
+    changeablePlaceOf(this).source.handle.setAttribute(this._id, key, text);
+    if (key === "style") syncInlineStyle(this, text);
   }
-  setAttributeNS(
-    _namespaceURI: string | null,
-    qualifiedName: string,
-    value: string | Idl.TrustedType,
-  ): void {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("setAttributeNS on DOMParser result (read-only)");
-    }
-    const name = String(qualifiedName);
-    try {
-      requireParsedHandle(this).setAttribute(this._id, name, String(value));
-    } catch {}
+  setAttributeNS(namespace: unknown, name: unknown, value: unknown): void {
+    const uri = namespace == null || namespace === "" ? null : String(namespace);
+    const qualified = String(name);
+    validateAndExtract(uri, qualified);
+    const text = String(value);
+    const { handle } = changeablePlaceOf(this).source;
+    handle.setAttributeNS(this._id, uri ?? "", qualified, text);
+    if (uri === null && qualified === "style") syncInlineStyle(this, text);
   }
-  getAttributeNS(_namespaceURI: unknown, localName: unknown): string | null {
-    return this.getAttribute(String(localName));
-  }
-  hasAttributeNS(_namespaceURI: unknown, localName: unknown): boolean {
-    return this.hasAttribute(String(localName));
-  }
-  removeAttributeNS(_namespaceURI: unknown, localName: unknown): void {
-    this.removeAttribute(String(localName));
-  }
-  cloneNode(_deep?: unknown): ParsedElement | null {
-    let newId = -1;
-    try {
-      newId = requireParsedHandle(this).deepCloneNode(this._id);
-    } catch {}
-    if (newId < 0) {
-      try {
-        const tag = (this.tagName || "div").toLowerCase();
-        newId = requireParsedHandle(this).createElement(tag);
-      } catch {
-        throw notSupported("cloneNode: wasm trap");
-      }
-    }
-    return getOrCreateParsedNode(requireParsedSource(this), newId, this.ownerDocument);
+  // Takes an attribute of either kind of document, as readers do that rename an element.
+  // The element gets a copy.
+  setAttributeNode(attribute: ParsedAttribute): ParsedAttrNode | null {
+    const { name, value, namespaceURI } = attribute;
+    const old = this.getAttributeNode(name);
+    if (namespaceURI) this.setAttributeNS(namespaceURI, name, value);
+    else this.setAttribute(name, value);
+    return old;
   }
   removeAttribute(name: unknown): void {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("removeAttribute on DOMParser result (read-only)");
-    }
-    try {
-      requireParsedHandle(this).removeAttribute(this._id, String(name));
-    } catch {}
-    if (name === "style") syncInlineStyle(this, null);
+    const key = foldName(this, String(name));
+    changeablePlaceOf(this).source.handle.removeAttribute(this._id, key);
+    if (key === "style") syncInlineStyle(this, null);
+  }
+  removeAttributeNS(namespace: unknown, name: unknown): void {
+    const attribute = this.getAttributeNodeNS(namespace, name);
+    if (attribute) this.removeAttribute(attribute.name);
+  }
+  toggleAttribute(name: unknown, force?: boolean): boolean {
+    const isThere = this.hasAttribute(name);
+    const isWanted = force === undefined ? !isThere : Boolean(force);
+    if (isWanted && !isThere) this.setAttribute(name, "");
+    if (!isWanted && isThere) this.removeAttribute(name);
+    return isWanted;
+  }
+  cloneNode(deep?: boolean): ParsedElement {
+    const { source, id, ownerDoc } = changeablePlaceOf(this);
+    const { handle } = source;
+    const copy = handle.deepCloneNode(id);
+    if (!deep) for (const child of handle.childIds(copy)) handle.dropNode(child);
+    return parsedNodeFor(source, copy, ownerDoc);
   }
 }
 
@@ -734,12 +1116,8 @@ for (const name of ["classList", "dataset", "style"] as const) {
   if (accessor) Object.defineProperty(ParsedElement.prototype, name, accessor);
 }
 
-class ParsedFragment extends KsEventTarget {
-  declare _id: number;
-  declare nodeType: number;
-  declare nodeName: string;
-  declare ownerDocument: ParsedOwnerDocumentValue;
-  declare parentNode: ParsedNode | ParsedOwnerDocumentValue;
+class ParsedFragment extends ParsedTreeNode {
+  declare parentNode: null;
   constructor(source: ParsedSource, id: number, ownerDoc: ParsedOwnerDocumentValue) {
     super();
     registerParsedSource(this, source);
@@ -748,134 +1126,34 @@ class ParsedFragment extends KsEventTarget {
     this.nodeName = "#document-fragment";
     this.ownerDocument = ownerDoc || null;
     this.parentNode = null;
-  }
-  lookupNamespaceURI(prefix: string | null): string | null {
-    return lookupParsedNamespaceURI(this, prefix);
-  }
-  isEqualNode(other: Idl.Node | null): boolean {
-    return isEqualNode(this, other);
-  }
-  get childNodes(): Array<ParsedElement | null> {
-    let kids;
-    try {
-      kids = Array.from(requireParsedHandle(this).childIds(this._id));
-    } catch {
-      return [];
-    }
-    return kids.map((cid) =>
-      getOrCreateParsedNode(requireParsedSource(this), cid, this.ownerDocument),
-    );
-  }
-  get children(): Array<ParsedElement | null> {
-    const out: Array<ParsedElement | null> = [];
-    let kids;
-    try {
-      kids = Array.from(requireParsedHandle(this).childIds(this._id));
-    } catch {
-      return out;
-    }
-    for (const cid of kids) {
-      let info;
-      try {
-        info = requireParsedHandle(this).nodeInfo(cid);
-      } catch {
-        continue;
-      }
-      if (info && info.nodeType === ELEMENT_NODE)
-        out.push(getOrCreateParsedNode(requireParsedSource(this), cid, this.ownerDocument));
-    }
-    return out;
-  }
-  get firstChild(): ParsedElement | null {
-    const k = this.childNodes;
-    return k.length > 0 ? k[0] : null;
-  }
-  get lastChild(): ParsedElement | null {
-    const k = this.childNodes;
-    return k.length > 0 ? k[k.length - 1] : null;
-  }
-  normalize(): void {
-    normalizeParsedSubtree(this);
-  }
-  // Page-owned wrappers use dynamic slots across live and parser-owned handles.
-  appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("appendChild on read-only fragment");
-    }
-    if (!child) throw notSupported("appendChild: null/undefined child");
-    appendToParsed(this, child);
-    return child;
-  }
-  removeChild<T extends Idl.Node>(child: T): T {
-    if (!this.ownerDocument || !this.ownerDocument._mutable) {
-      throw notSupported("removeChild on read-only fragment");
-    }
-    const handle = requireParsedHandle(this);
-    if (!isParsedObject(child) || parsedHandle(child) !== handle || typeof child._id !== "number") {
-      throw notSupported("removeChild: unsupported fragment child");
-    }
-    if (handle.parentId(child._id) !== this._id || !handle.removeNode(child._id)) {
-      throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
-    }
-    return child;
-  }
-  querySelector(selector: unknown): ParsedElement | null {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelector: 1 argument required");
-    }
-    const sel = String(selector);
-    if (selectorHasPseudoElement(sel)) return null;
-    let id;
-    try {
-      id = requireParsedHandle(this).querySelectorInSubtree(this._id, sel);
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'querySelector' on DocumentFragment: '" +
-          sel +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
-    return id >= 0
-      ? getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument)
-      : null;
-  }
-  querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelectorAll: 1 argument required");
-    }
-    const sel = String(selector);
-    if (selectorHasPseudoElement(sel)) {
-      const empty: Array<ParsedElement | null> = [];
-      Object.setPrototypeOf(empty, NodeListCls.prototype);
-      Object.freeze(empty);
-      return empty;
-    }
-    let ids;
-    try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAllInSubtree(this._id, sel));
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'querySelectorAll' on DocumentFragment: '" +
-          sel +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
-    const arr = ids.map((id) =>
-      getOrCreateParsedNode(requireParsedSource(this), id, this.ownerDocument),
-    );
-    Object.setPrototypeOf(arr, NodeListCls.prototype);
-    Object.freeze(arr);
-    return arr;
+    // Its children find it here as their parent.
+    // To the core it is an element or a document, which would get another wrapper.
+    source.wrappers.set(id, this);
   }
   getElementById(id: unknown): ParsedElement | null {
-    const ids = this.querySelectorAll("#" + String(id).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
-    return ids.length > 0 ? ids[0] : null;
+    const key = String(id);
+    return key === "" ? null : this.querySelector(`[id=${cssString(key)}]`);
+  }
+  cloneNode(deep?: boolean): ParsedFragment {
+    const { source, id } = changeablePlaceOf(this);
+    const { handle } = source;
+    const copy = createParsedFragment(this);
+    for (const child of deep ? handle.childIds(id) : []) {
+      handle.appendChildNode(copy._id, handle.deepCloneNode(child));
+    }
+    return copy;
   }
 }
+
+function fragmentAt(
+  source: ParsedSource,
+  id: number,
+  ownerDoc: ParsedOwnerDocumentValue,
+): ParsedFragment {
+  const known = source.wrappers.get(id);
+  return known instanceof ParsedFragment ? known : new ParsedFragment(source, id, ownerDoc);
+}
+
 Object.assign(ParsedFragment.prototype, {
   ELEMENT_NODE: 1,
   ATTRIBUTE_NODE: 2,
@@ -958,7 +1236,7 @@ function leadingDoctype(source: string, html: boolean): DoctypeInfo | null {
 // rejects ">" anywhere; accepts any non-ASCII ≥ \u00C0 (broader than
 // the spec, matches Chrome/Firefox).
 
-class ParsedDocument extends KsEventTarget {
+class ParsedDocument extends ParsedTreeNode {
   declare _baseUrl: string;
   declare _contentType: string;
   declare _characterSet: string;
@@ -969,9 +1247,6 @@ class ParsedDocument extends KsEventTarget {
   declare _implementation: DOMImplementationCls | undefined;
   declare _mutable: boolean;
   declare _isXml: boolean;
-  declare _id: number;
-  declare nodeType: number;
-  declare nodeName: string;
   declare ownerDocument: null;
   declare defaultView: null;
   declare parentNode: null;
@@ -1091,7 +1366,7 @@ class ParsedDocument extends KsEventTarget {
         } catch {}
         if (text) sheet.replaceSync(text);
         try {
-          styleSheetFields(sheet).ownerNode = getOrCreateParsedNode(source, id, this);
+          styleSheetFields(sheet).ownerNode = parsedNodeFor(source, id, this);
         } catch {}
         list.push(sheet);
       }
@@ -1112,132 +1387,21 @@ class ParsedDocument extends KsEventTarget {
     }
   }
   get documentElement(): ParsedElement | null {
-    const source = requireParsedSource(this);
-    const { handle } = source;
-    const rootId = handle.documentNodeId();
-    let kids;
-    try {
-      kids = Array.from(handle.childIds(rootId));
-    } catch {
-      return null;
-    }
-    for (const id of kids) {
-      let info;
-      try {
-        info = handle.nodeInfo(id);
-      } catch {
-        continue;
-      }
-      if (info && info.nodeType === ELEMENT_NODE) {
-        return getOrCreateParsedNode(source, id, this);
-      }
-    }
-    return null;
+    return this.firstElementChild;
   }
-  lookupNamespaceURI(prefix: string | null): string | null {
+  override lookupNamespaceURI(prefix: string | null): string | null {
     const root = this.documentElement;
     return root ? root.lookupNamespaceURI(prefix) : null;
   }
   get body(): ParsedElement | null {
-    let ids;
-    try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAll("body"));
-    } catch {
-      return null;
-    }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this) : null;
+    return queryAll(this, "body")[0] ?? null;
   }
   get head(): ParsedElement | null {
-    let ids;
-    try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAll("head"));
-    } catch {
-      return null;
-    }
-    return ids.length > 0 ? getOrCreateParsedNode(requireParsedSource(this), ids[0], this) : null;
-  }
-  get children(): ParsedElement[] {
-    const docEl = this.documentElement;
-    return docEl ? [docEl] : [];
-  }
-  normalize(): void {
-    normalizeParsedSubtree(this);
-  }
-  isEqualNode(other: Idl.Node | null): boolean {
-    return isEqualNode(this, other);
-  }
-  get childNodes(): Array<ParsedElement | null> {
-    const source = requireParsedSource(this);
-    const { handle } = source;
-    const ids = Array.from<number>(handle.childIds(handle.documentNodeId()));
-    return ids.map((id) => getOrCreateParsedNode(source, id, this));
-  }
-  get firstChild(): ParsedElement | null {
-    return this.childNodes[0] ?? null;
-  }
-  get firstElementChild(): ParsedElement | null {
-    return this.documentElement;
-  }
-  querySelector(selector: unknown): ParsedElement | null {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelector: 1 argument required");
-    }
-    const sel = String(selector);
-    if (selectorHasPseudoElement(sel)) return null;
-    let id;
-    try {
-      id = requireParsedHandle(this).querySelector(sel);
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'querySelector' on Document: '" +
-          sel +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
-    return id >= 0 ? getOrCreateParsedNode(requireParsedSource(this), id, this) : null;
-  }
-  querySelectorAll(selector: unknown): ReadonlyArray<ParsedElement | null> {
-    if (arguments.length === 0) {
-      throw new TypeError("querySelectorAll: 1 argument required");
-    }
-    const sel = String(selector);
-    if (selectorHasPseudoElement(sel)) {
-      const empty: Array<ParsedElement | null> = [];
-      Object.setPrototypeOf(empty, NodeListCls.prototype);
-      Object.freeze(empty);
-      return empty;
-    }
-    let ids;
-    try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAll(sel));
-    } catch (err) {
-      throw new DOMException(
-        "Failed to execute 'querySelectorAll' on Document: '" +
-          sel +
-          "' is not a valid selector. " +
-          (err && (err as Error).message ? (err as Error).message : String(err)),
-        "SyntaxError",
-      );
-    }
-    const arr = ids.map((id) => getOrCreateParsedNode(requireParsedSource(this), id, this));
-    Object.setPrototypeOf(arr, NodeListCls.prototype);
-    Object.freeze(arr);
-    return arr;
+    return queryAll(this, "head")[0] ?? null;
   }
   getElementById(id: unknown): ParsedElement | null {
-    if (typeof id !== "string" || id === "") return null;
-    const escaped = id.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-    return this.querySelector("#" + escaped);
-  }
-  getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll(name);
-  }
-  getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    if (typeof name !== "string" || name === "") return [];
-    const escaped = name.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-    return this.querySelectorAll("." + escaped);
+    const key = String(id);
+    return key === "" ? null : nodeAt(this, requireParsedHandle(this).getElementById(key));
   }
   createElement(tagName: unknown): ParsedElement {
     if (!this._mutable) {
@@ -1297,19 +1461,49 @@ class ParsedDocument extends KsEventTarget {
     el.ownerDocument = this;
     return el;
   }
+  createComment(data: unknown): ParsedElement {
+    const source = requireParsedSource(this);
+    return parsedNodeFor(source, source.handle.createComment(String(data)), this);
+  }
   createDocumentFragment(): ParsedFragment {
-    if (!this._mutable) {
-      throw notSupported("Document.createDocumentFragment on DOMParser result");
+    return createParsedFragment(this);
+  }
+  // Copies by handle, because a clone in the page would run the constructors of custom elements.
+  // Only the page has a registry.
+  importNode(node: unknown, deep?: boolean): ParsedElement | ParsedFragment {
+    if (!isParsedNamespaceNode(node)) throw new TypeError("importNode: argument is not a Node");
+    if (node.nodeType === DOCUMENT_NODE) {
+      throw new DOMException("importNode: cannot import a Document", "NotSupportedError");
     }
-    let id;
-    try {
-      id = requireParsedHandle(this).createElement("kitesurf-fragment");
-    } catch (e) {
-      throw new Error(
-        "createDocumentFragment: wasm trap: " + (e instanceof Error ? e.message : String(e)),
-      );
+    if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
+      const fragment = createParsedFragment(this);
+      const children = deep ? Array.from(node.childNodes as ArrayLike<unknown>) : [];
+      for (const child of children) fragment.appendChild(this.importNode(child, true));
+      return fragment;
     }
-    return new ParsedFragment(requireParsedSource(this), id, this);
+    const source = requireParsedSource(this);
+    const { handle } = source;
+    const from = nodeHandle(node);
+    const id = Number(node._id);
+    const isOwn = from === handle;
+    const copy = isOwn ? handle.deepCloneNode(id) : copyNodeAcross(from, id, handle)?.[0][1];
+    if (copy === undefined) throw notSupported("importNode: this kind of node");
+    if (!deep) for (const child of handle.childIds(copy)) handle.dropNode(child);
+    return parsedNodeFor(source, copy, this);
+  }
+  // A node of the page gets a new wrapper here, so the page has to use what this returns.
+  // Nodes of parsed documents keep theirs.
+  adoptNode(node: unknown): ParsedElement | ParsedFragment {
+    if (!isParsedNamespaceNode(node)) throw new TypeError("adoptNode: argument is not a Node");
+    if (node.nodeType === DOCUMENT_NODE) {
+      throw new DOMException("adoptNode: cannot adopt a Document", "NotSupportedError");
+    }
+    const holder = createParsedFragment(this);
+    holder.appendChild(node);
+    const adopted = holder.firstChild;
+    if (!adopted || node.nodeType === DOCUMENT_FRAGMENT_NODE) return holder;
+    removeParsed(adopted);
+    return adopted;
   }
   createRange(): RangeImpl {
     return new RangeImpl(this);
@@ -1514,7 +1708,6 @@ export {
   ParsedElement,
   ParsedFragment,
   ParsedDocument,
-  getOrCreateParsedNode,
   makeParseErrorDocument,
   parseFrameDocument,
 };
