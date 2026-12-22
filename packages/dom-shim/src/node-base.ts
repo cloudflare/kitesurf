@@ -69,11 +69,11 @@ import {
   parsedHandle,
   parsedHandleExactNames,
   parsedHandleXml,
-  parsedNodeCache,
-  registerParsedHandle,
-  unregisterParsedHandle,
-  weakMapLookup,
+  parsedSource,
+  registerParsedSource,
+  unregisterParsedSource,
   weakSetContains,
+  type ParsedSource,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
@@ -174,7 +174,7 @@ function sameNode(a: object, b: object): boolean {
 export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
   const isLive = doc === liveWindow().document;
   if (nodeHandle(node) !== dom) {
-    adoptIntoDom(dom, node, doc);
+    adoptIntoDom(pageSource(), node, doc);
     if (nodeHandle(node) !== dom) {
       throw new DOMException("This node cannot move between documents", "NotSupportedError");
     }
@@ -515,64 +515,69 @@ function becomesLive(sourceDom: DomHandle): boolean {
   );
 }
 
-function parserWrapper(handle: DomHandle, id: number): ParsedElement | undefined {
-  if (handle === dom) return liveAdoptedWrapper(id);
-  return weakMapLookup(parsedNodeCache, handle)?.get(id);
+let pageSourceMemo: ParsedSource | null = null;
+
+// The page as the source of the parser wrappers that adoption moved into it. The sweep decides how
+// long those live, and the page's handle is never freed through here.
+export function pageSource(): ParsedSource {
+  if (pageSourceMemo?.handle !== dom) pageSourceMemo = { handle: dom, wrappers: adoptedWrappers };
+  return pageSourceMemo;
 }
 
-// Points a wrapper at the copy of its node in `destDom`. The source must forget the wrapper, or the
+function parserWrapper(source: ParsedSource, id: number): ParsedElement | undefined {
+  return source.handle === dom ? liveAdoptedWrapper(id) : source.wrappers.get(id);
+}
+
+// Points a wrapper at the copy of its node in `dest`. The source must forget the wrapper, or the
 // adopted tree could not be freed before the parsed document.
 function rebindWrapper(
   wrapper: AdoptableNode,
-  sourceDom: DomHandle,
+  source: ParsedSource,
   sourceId: number,
-  destDom: DomHandle,
+  dest: ParsedSource,
   newId: number,
   destOwnerDoc?: NodeOwnerDocument | null,
 ): void {
-  registerParsedHandle(wrapper, destDom);
-  if (sourceDom === dom) {
+  registerParsedSource(wrapper, dest);
+  source.wrappers.delete(sourceId);
+  if (source.handle === dom) {
     if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
-    adoptedWrappers.delete(sourceId);
     weakAdoptedWrappers.delete(sourceId);
-  } else {
-    weakMapLookup(parsedNodeCache, sourceDom)?.delete(sourceId);
   }
   wrapper._id = newId;
   nodeListCache.delete(wrapper);
-  if (destDom === dom && becomesLive(sourceDom)) {
+  if (dest.handle === dom && becomesLive(source.handle)) {
     becomeLiveWrapper(wrapper, newId);
     if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
     return;
   }
   // SAFETY: only parser.ts registers handles, so this is a ParsedElement or a ParsedFragment, and
   // readers of this map use only what the two share.
-  const wrappers = destDom === dom ? adoptedWrappers : weakMapLookup(parsedNodeCache, destDom);
-  wrappers?.set(newId, wrapper as ParsedElement);
+  dest.wrappers.set(newId, wrapper as ParsedElement);
   if (destOwnerDoc !== undefined) wrapper.ownerDocument = destOwnerDoc;
 }
 
 export function adoptIntoDom(
-  destDom: DomHandle,
+  dest: ParsedSource,
   wrapper: AdoptableNode | null | undefined,
   destOwnerDoc?: NodeOwnerDocument | null,
 ): void {
   if (!wrapper) return;
   // Only a wrapper this shim created and registered has a handle to move.
-  const sourceDom = parsedHandle(wrapper);
-  if (!sourceDom || sourceDom === destDom) return;
+  const source = parsedSource(wrapper);
+  if (!source || source.handle === dest.handle) return;
   // wasm-bindgen converts a node id argument to a number; do it here.
   const sourceId = Number(wrapper._id);
-  const copied = copyNodeAcross(sourceDom, sourceId, destDom);
+  const copied = copyNodeAcross(source.handle, sourceId, dest.handle);
   if (copied === null) return;
   // Adoption moves the node out of its old tree. Leaving it there made
   // `while (src.firstChild) dest.appendChild(src.firstChild)` loop forever.
   try {
-    sourceDom.removeNode(sourceId);
+    source.handle.removeNode(sourceId);
   } catch {}
   for (const [fromId, toId] of copied) {
-    const moved = fromId === sourceId ? wrapper : parserWrapper(sourceDom, fromId);
-    if (moved) rebindWrapper(moved, sourceDom, fromId, destDom, toId, destOwnerDoc);
+    const moved = fromId === sourceId ? wrapper : parserWrapper(source, fromId);
+    if (moved) rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
   }
   const [, newId] = copied[0];
   if (parsedHandle(wrapper) === dom && wrapper instanceof NodeBase) cache.set(newId, wrapper);
@@ -598,7 +603,7 @@ function becomeLiveWrapper(wrapper: object, id: number): void {
   if (Reflect.get(wrapper, "nodeType") === DOCUMENT_FRAGMENT_NODE) fragmentIds.add(id);
   const live = nodeFor(id);
   if (!live) return;
-  unregisterParsedHandle(wrapper);
+  unregisterParsedSource(wrapper);
   for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
   Object.assign(wrapper, live);

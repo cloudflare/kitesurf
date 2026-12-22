@@ -245,10 +245,6 @@ export const postMutationHooks: Array<(hint?: MutationHint) => void> = [];
 
 export const moPendingObservers = new Set<MutationObserverImpl>();
 
-// The wrappers of each parsed document's nodes, by handle. Nodes of the page's own handle are in
-// `adoptedWrappers` instead, since that handle never dies.
-export const parsedNodeCache = new WeakMap<object, Map<number, ParsedElement>>();
-
 export const parsedHandleXml = new WeakSet<object>();
 // XML handles whose elements carry their namespace and prefix (core's XmlDocument), where the
 // other XML handles hold HTML-parsed elements whose namespace the shim infers from xmlns.
@@ -315,24 +311,35 @@ export function registerFinalizationHeld(
   if (finalizationRegister) finalizationRegister(registry, target, held);
 }
 
-// A parser wrapper's wasm handle, kept off the page-visible object: page code can
+// A wasm handle and the parser wrappers of its nodes. Only those wrappers and the document's lead
+// here, so it is unreachable, and the handle free to go, once a script holds none of them.
+export interface ParsedSource {
+  readonly handle: DomHandle;
+  readonly wrappers: Map<number, ParsedElement>;
+}
+
+// A parser wrapper's source, kept off the page-visible object: page code can
 // read and replace any property it can see.
-const parsedHandles = new WeakMap<object, DomHandle>();
+const parsedSources = new WeakMap<object, ParsedSource>();
+
+export function parsedSource(node: object): ParsedSource | undefined {
+  return weakMapLookup(parsedSources, node);
+}
 
 export function parsedHandle(node: object): DomHandle | undefined {
-  return weakMapLookup(parsedHandles, node);
+  return parsedSource(node)?.handle;
 }
 
 export function hasParsedHandle(node: object): boolean {
   return parsedHandle(node) !== undefined;
 }
 
-export function registerParsedHandle(node: object, handle: DomHandle): void {
-  weakMapStore(parsedHandles, node, handle);
+export function registerParsedSource(node: object, source: ParsedSource): void {
+  weakMapStore(parsedSources, node, source);
 }
 
-export function unregisterParsedHandle(node: object): void {
-  weakMapRemove(parsedHandles, node);
+export function unregisterParsedSource(node: object): void {
+  weakMapRemove(parsedSources, node);
 }
 
 export const boundFromGlobal = new WeakMap<object, Function>();
