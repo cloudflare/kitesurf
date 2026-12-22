@@ -1014,6 +1014,21 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let last_baselines = row_baselines(&laid, size.rows, true);
     let inline_baselines = col_inline_baselines(&laid, size.cols, false);
     let last_inline_baselines = col_inline_baselines(&laid, size.cols, true);
+    let vertical = mode.is_vertical();
+    let reverse_x = if vertical {
+        matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
+    } else {
+        dir == Direction::Rtl
+    };
+    let reverse_y = vertical && ((dir == Direction::Rtl) != (mode == WritingMode::SidewaysLr));
+    let end_x_padding = if reverse_x { padding[3] } else { padding[1] };
+    let end_y_padding = if reverse_y { padding[0] } else { padding[2] };
+    let scroll_end = crate::fc::ScrollEnd::new(style, end_x_padding, end_y_padding);
+    let (end_x, end_y) = if scroll_end.include_margins {
+        (scroll_end.padding_x, scroll_end.padding_y)
+    } else {
+        (0.0, 0.0)
+    };
     let (mut ink, mut max_x, mut max_y) = (root_rect, root_rect.width, root_rect.height);
     for child in &mut laid {
         if matches!(
@@ -1099,8 +1114,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 ink_overflow.height,
             );
             ink = union(ink, ink_parent);
-            max_x = max_x.max(fragment.border_rect.x + fragment.border_rect.width + margin.right);
-            max_y = max_y.max(fragment.border_rect.y + fragment.border_rect.height + margin.bottom);
+            max_x = max_x
+                .max(fragment.border_rect.x + fragment.border_rect.width + margin.right + end_x);
+            max_y = max_y
+                .max(fragment.border_rect.y + fragment.border_rect.height + margin.bottom + end_y);
         }
     }
     let first = container_baseline(ctx, &laid, false, mode);

@@ -483,7 +483,8 @@ mod inner {
                 }
             }
         }
-        let align_shift = align_content_shift(style, content_block, border_block, pb_block, cursor.max(0.0));
+        let align_extent = cursor.max(0.0).max(if establishes { exclusions.max_float_block_end() } else { 0.0 });
+        let align_shift = align_content_shift(style, content_block, border_block, pb_block, align_extent);
         if align_shift != 0.0 {
             let (dx, dy) = physical_shift(align_shift, mode);
             let children: Vec<FragmentId> = ctx.fragments.children(fragment_id).collect();

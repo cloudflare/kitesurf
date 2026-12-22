@@ -51,6 +51,27 @@ fn align_content_shifts_children_floats_and_static_positions() {
 }
 
 #[test]
+fn align_content_center_counts_floats_in_the_content_extent() {
+    let body = "\
+        <style>.t{height:50px;width:100px;margin-bottom:4px}.f{float:left;width:10px;height:20px}.b{margin-top:10px;width:100px}</style>\
+        <div class='t' id='A' style='align-content:center'><div class='f' id='Af'></div></div>\
+        <div class='t' id='B' style='align-content:center'><div class='f' id='Bf'></div><div class='b' id='Bb'><div class='f' id='Bf2'></div></div></div>\
+        <div class='t' id='C' style='align-content:start'><div class='f' id='Cf'></div><div class='b' id='Cb'><div class='f' id='Cf2'></div></div></div>";
+    let r = rects(body, &["#Af", "#Bf", "#Bb", "#Bf2", "#Cf", "#Cb", "#Cf2"]);
+    for (index, name, expected_y) in [
+        (0, "A float", 15.0),
+        (1, "B float", 64.0),
+        (2, "B block", 74.0),
+        (3, "B inner float", 74.0),
+        (4, "C float", 108.0),
+        (5, "C block", 118.0),
+        (6, "C inner float", 118.0),
+    ] {
+        assert_eq!(r[index].1, expected_y, "{name} y");
+    }
+}
+
+#[test]
 fn an_absolute_box_anchors_inside_its_laid_out_ancestor() {
     let r = rects(
         "<div style='position:relative'><div id=gap style='height:30px'></div>\
