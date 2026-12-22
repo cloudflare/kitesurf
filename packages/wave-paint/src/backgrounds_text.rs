@@ -955,7 +955,8 @@ fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, nearest: Option<NodeId>) 
             break;
         }
         let Some((value, boundary)) = doc.with_computed_style(id, |cv| {
-            (box_opacity(cv), is_decoration_boundary(cv, doc, id))
+            let boundary = is_decoration_boundary(cv, doc, id) || is_item_container(cv);
+            (box_opacity(cv), boundary)
         }) else {
             break;
         };
@@ -1228,11 +1229,15 @@ fn is_decoration_boundary(
     if display.outside() == DisplayOutside::Inline && display.inside() != DisplayInside::Flow {
         return true;
     }
-    if doc.is_quirks_mode() && is_html_table_element(doc, node) {
-        return true;
-    }
+    doc.is_quirks_mode() && is_html_table_element(doc, node)
+}
+
+/// Whether `cv` is a container whose items paint as units of their own, so its opacity reaches
+/// text through the item's fragment rather than through the text.
+fn is_item_container(cv: &ComputedValues) -> bool {
+    use style::values::specified::box_::DisplayInside;
     matches!(
-        display.inside(),
+        cv.get_box().display.inside(),
         DisplayInside::Flex
             | DisplayInside::Grid
             | DisplayInside::GridLanes
@@ -1429,6 +1434,7 @@ fn resolve_text_run_style(
         let step = doc.with_computed_style(id, |cv| {
             let opacity = if below_frag { box_opacity(cv) } else { 1.0 };
             let boundary = is_decoration_boundary(cv, doc, id);
+            below_frag &= !is_item_container(cv);
             (opacity, boundary, text_decoration_run(cv, *font_size_px))
         });
         let mut boundary = false;

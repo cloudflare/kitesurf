@@ -535,7 +535,12 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         recompute_logical(&mut root_edges, mode, direction);
     }
     let (pb_inline, _) = extents(root_edges.logical);
-    let (sizing, width_value, min_width_value, max_width_value) = (style.box_sizing, style.width, style.min_width, style.max_width);
+    let sizing = style.box_sizing;
+    let (inline_value, min_inline_value, max_inline_value) = if mode.is_vertical() {
+        (style.height, style.min_height, style.max_height)
+    } else {
+        (style.width, style.min_width, style.max_width)
+    };
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     collect(ctx, box_id, space, &mut s);
@@ -545,9 +550,9 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, space, mode) });
     }
     let mut result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
-    let min_w = bound_inline_height(min_width_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
-    let max_w = bound_inline_height(max_width_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
-    let (mut min, mut max) = match bound_inline_height(width_value, space.pct_inline, pb_inline, sizing) {
+    let min_w = bound_inline_height(min_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
+    let max_w = bound_inline_height(max_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
+    let (mut min, mut max) = match bound_inline_height(inline_value, space.pct_inline, pb_inline, sizing) {
         Some(width) => (width, width),
         None => (result.min_content, result.max_content.max(result.min_content)),
     };
@@ -646,8 +651,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         root_inline_plan(style, available, basis, pb_inline, cb_direction, measured_inline, shrink_inline)
     };
     let block_basis = if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block };
-    let min_h = bound_inline_height(style.min_height, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
-    let max_h = bound_inline_height(style.max_height, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
+    let min_h = bound_inline_height(if vertical { style.min_width } else { style.min_height }, block_basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
+    let max_h = bound_inline_height(if vertical { style.max_width } else { style.max_height }, block_basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min_h);
     let inline_min = bound_inline_height(if vertical { style.min_height } else { style.min_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0);
     let inline_max = bound_inline_height(if vertical { style.max_height } else { style.max_width }, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(inline_min);
     let inline_definite = space.used_inline.is_some() || inline_intrinsic || inline_value.resolve(Some(basis)).filter(|v| v.is_finite()).is_some();
@@ -782,7 +787,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         } else {
             child_baselines.0.or(child_baselines.1).unwrap_or(bottom_margin_edge)
         };
-        atom.baseline = baseline.clamp(0.0, bottom_margin_edge.max(0.0));
+        // Items may overflow a grid or a flex container, and their baseline with them.
+        atom.baseline = baseline.max(0.0);
         ctx.fragments.set_padding(fragment, atom.padding);
         ctx.fragments.set_border(fragment, atom.border);
         ctx.fragments.set_margin(fragment, atom.margin);
@@ -3376,7 +3382,7 @@ impl Atomic {
     #[inline]
     fn cursor_margin(&self, mode: WritingMode) -> f32 { if mode.is_vertical() { self.margin.top } else { self.margin.left } }
     #[inline]
-    fn descent_metric(&self) -> f32 { (self.block + self.margin_after - self.baseline).max(0.0) }
+    fn descent_metric(&self) -> f32 { self.block + self.margin_after - self.baseline }
     fn shift(&self) -> BaselineShift {
         let extents = BoxExtents { over: self.ascent_metric(), under: self.descent_metric(), line_height: self.line_height };
         self.base.child(self.valign, extents, || self.parent)

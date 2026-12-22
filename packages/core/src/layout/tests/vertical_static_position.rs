@@ -93,3 +93,43 @@ fn horizontal_grid_keeps_same_orientation_offsets() {
         iy - cy
     );
 }
+
+/// Size of the border box of `#v`, which `rect` replaces by the extent of its text.
+fn border_box(html: &str) -> (f32, f32) {
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector("#v").expect("valid selector");
+    let node = dom.resolve_node_id(id as u32).expect("live element");
+    let doc = dom.doc_for_test();
+    let rect = crate::layout::geometry::bounding_rect_for_node(&doc.borrow(), node);
+    (rect.width, rect.height)
+}
+
+#[test]
+fn a_vertical_block_takes_its_inline_size_from_its_height() {
+    let size = |style: &str| {
+        let html = format!(
+            "<!DOCTYPE html><body style='margin:0'><div id=v style='writing-mode:vertical-lr;\
+             width:200px;{style}'><i style='display:inline-block;width:20px;height:30px'></i></div>"
+        );
+        border_box(&html)
+    };
+    assert_eq!(size(""), (200.0, 30.0));
+    assert_eq!(size("height:50px"), (200.0, 50.0));
+    assert_eq!(size("min-height:100px"), (200.0, 100.0));
+    assert_eq!(size("max-height:20px"), (200.0, 20.0));
+}
+
+#[test]
+fn an_overflowing_grid_item_carries_the_baseline_out_of_the_grid() {
+    let html = |align: &str| {
+        format!(
+            "<!DOCTYPE html><body style='margin:0'><div id=v><i style='display:inline-grid;\
+             grid-template-rows:100px;width:100px;vertical-align:{align}'>\
+             <b style='height:200px'></b></i></div>"
+        )
+    };
+    assert!(border_box(&html("baseline")).1 > 200.0);
+    assert_eq!(border_box(&html("top")).1, 100.0);
+}
