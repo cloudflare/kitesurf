@@ -64,7 +64,6 @@ pub struct LayoutCtx<'a> {
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
-    pub(crate) prepared: inline::PreparedInlines,
     flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
@@ -97,7 +96,6 @@ impl<'a> LayoutCtx<'a> {
             last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,
-            prepared: inline::PreparedInlines::default(),
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
             anchors: std::cell::OnceCell::new(),

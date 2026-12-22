@@ -111,9 +111,19 @@ impl MeasureCache {
             .collect();
     }
 
-    pub(crate) fn begin_pass(&mut self, boxes: &BoxTree, doc: &Document) {
+    pub(crate) fn pass(&self) -> u32 {
+        self.pass
+    }
+
+    /// Whether what was derived from the content of `box_id` in pass `measured` still holds.
+    pub(crate) fn holds(&self, box_id: BoxId, measured: u32) -> bool {
+        measured >= valid_from_at(&self.valid_from, box_id)
+    }
+
+    /// `is_shared` says that something outside this cache relies on [`Self::holds`].
+    pub(crate) fn begin_pass(&mut self, boxes: &BoxTree, doc: &Document, is_shared: bool) {
         self.pass += 1;
-        if self.intrinsic.is_empty() && self.probed.is_empty() {
+        if !is_shared && self.intrinsic.is_empty() && self.probed.is_empty() {
             self.valid_from.clear();
             return;
         }

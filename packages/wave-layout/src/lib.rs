@@ -278,6 +278,7 @@ impl LayoutEngine {
             // No key finds the old layouts of a restyled box any more, and piling up they would
             // make the cache evict boxes that did not change.
             for id in restyled.into_iter().flatten() {
+                self.cache.prepared.forget_around(&self.boxes, id);
                 self.cache.invalidate_box(id);
             }
         }
@@ -324,7 +325,8 @@ impl LayoutEngine {
         let mut exclusions = ExclusionSpace::new();
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
-        self.cache.measures.begin_pass(&self.boxes, doc);
+        let has_measured = !self.cache.prepared.is_empty();
+        self.cache.measures.begin_pass(&self.boxes, doc, has_measured);
         let (root_frag, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
@@ -343,6 +345,7 @@ impl LayoutEngine {
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
+        self.cache.prepared.end_pass();
         self.fragments.set_root(root_frag);
         round_grid::round_tree(
             &mut self.fragments,

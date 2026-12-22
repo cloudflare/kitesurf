@@ -3,14 +3,16 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Collected and shaped inline content, shared by the measurements, trial layouts and final
-//! layout of a box within one pass, so that its text is shaped once.
+//! layout of a box, and by later passes while the box stays clean.
 
 use std::mem::size_of;
 
 use super::*;
 
-/// Dropped as a whole beyond this size: a pass may measure far more text than it keeps.
-const MAX_BYTES: usize = 8 << 20;
+/// How much content outlives a pass. The first boxes of a longer page keep theirs.
+const MAX_KEPT_BYTES: usize = 8 << 20;
+/// Content beyond that is dropped as a whole at this size, and at the end of the pass.
+const MAX_RECENT_BYTES: usize = 2 << 20;
 
 /// What the content of a box depends on besides the box.
 #[derive(Clone, Copy, PartialEq)]
@@ -39,11 +41,14 @@ pub(super) struct SizeUse {
 
 struct Content {
     key: ContentKey,
+    /// The pass that prepared it.
+    prepared: u32,
     size_use: SizeUse,
     style_count: usize,
     text: Box<str>,
     generated: Box<[(u32, BoxId)]>,
     pieces: Box<[TextPiece]>,
+    source_offsets: Box<[(u32, u32)]>,
     raw: Box<[Raw]>,
     items: Box<[Item]>,
     parts: Box<[Part]>,
@@ -75,7 +80,8 @@ impl Content {
     }
 
     fn bytes(&self) -> usize {
-        self.text.len()
+        size_of::<Self>()
+            + self.text.len()
             + self.raw.len() * size_of::<Raw>()
             + self.items.len() * size_of::<Item>()
             + self.parts.len() * size_of::<Part>()
@@ -84,14 +90,76 @@ impl Content {
     }
 }
 
-/// The contents prepared in this pass.
 #[derive(Default)]
-pub(crate) struct PreparedInlines {
+struct Store {
     contents: FxHashMap<BoxId, Content>,
     bytes: usize,
 }
 
-/// Fill `s` with the shaped content of `root`, from an earlier use in this pass if one fits.
+impl Store {
+    fn insert(&mut self, root: BoxId, content: Content) {
+        self.bytes += content.bytes();
+        if let Some(old) = self.contents.insert(root, content) {
+            self.bytes -= old.bytes();
+        }
+    }
+    fn remove(&mut self, root: BoxId) {
+        if let Some(old) = self.contents.remove(&root) {
+            self.bytes -= old.bytes();
+        }
+    }
+}
+
+/// The prepared contents of a box tree. Style ids in them hold for as long as it does.
+#[derive(Default)]
+pub(crate) struct PreparedInlines {
+    kept: Store,
+    recent: Store,
+}
+
+impl std::fmt::Debug for PreparedInlines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedInlines").field("bytes", &self.kept.bytes).finish_non_exhaustive()
+    }
+}
+
+impl PreparedInlines {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kept.contents.is_empty()
+    }
+
+    /// Forget contents that can hold the old style of `box_id`: its own and those of its ancestors.
+    pub(crate) fn forget_around(&mut self, boxes: &BoxTree, box_id: BoxId) {
+        let mut current = Some(box_id).filter(|_| !self.is_empty());
+        while let Some(id) = current {
+            self.kept.remove(id);
+            current = boxes.get(id).and_then(|node| node.parent);
+        }
+    }
+
+    pub(crate) fn end_pass(&mut self) {
+        self.recent = Store::default();
+    }
+
+    fn get(&self, root: BoxId) -> Option<&Content> {
+        self.kept.contents.get(&root).or_else(|| self.recent.contents.get(&root))
+    }
+
+    fn insert(&mut self, root: BoxId, content: Content, can_outlive_pass: bool) {
+        self.kept.remove(root);
+        if can_outlive_pass && self.kept.bytes + content.bytes() <= MAX_KEPT_BYTES {
+            self.recent.remove(root);
+            self.kept.insert(root, content);
+            return;
+        }
+        if self.recent.bytes > MAX_RECENT_BYTES {
+            self.recent = Store::default();
+        }
+        self.recent.insert(root, content);
+    }
+}
+
+/// Fill `s` with the shaped content of `root`, from an earlier use if one fits.
 pub(super) fn prepare(
     ctx: &mut LayoutCtx<'_>,
     root: BoxId,
@@ -100,8 +168,8 @@ pub(super) fn prepare(
     s: &mut InlineScratch,
 ) {
     let style_count = ctx.boxes.style_count();
-    if let Some(content) = ctx.prepared.contents.get(&root) {
-        if content.fits(&key, style_count) {
+    if let Some(content) = ctx.cache.prepared.get(root) {
+        if content.fits(&key, style_count) && ctx.cache.measures.holds(root, content.prepared) {
             restore(content, s);
             return;
         }
@@ -110,11 +178,13 @@ pub(super) fn prepare(
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     let content = Content {
         key,
+        prepared: ctx.cache.measures.pass(),
         size_use: s.size_use,
         style_count,
         text: s.collapsed_buf.as_str().into(),
         generated: s.generated_texts.as_slice().into(),
         pieces: s.text_pieces.as_slice().into(),
+        source_offsets: s.source_offsets.as_slice().into(),
         raw: s.raw.as_slice().into(),
         items: s.items.as_slice().into(),
         parts: s.parts_pool.as_slice().into(),
@@ -125,20 +195,16 @@ pub(super) fn prepare(
         styles: s.dom_styles.clone(),
         breakable: s.breakable.as_slice().into(),
     };
-    let prepared = &mut ctx.prepared;
-    if prepared.bytes > MAX_BYTES {
-        *prepared = PreparedInlines::default();
-    }
-    prepared.bytes += content.bytes();
-    if let Some(old) = prepared.contents.insert(root, content) {
-        prepared.bytes -= old.bytes();
-    }
+    // The first line gets its style from sources that every pass collects again.
+    let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
+    ctx.cache.prepared.insert(root, content, can_outlive_pass);
 }
 
 fn restore(content: &Content, s: &mut InlineScratch) {
     s.collapsed_buf.push_str(&content.text);
     s.generated_texts.extend_from_slice(&content.generated);
     s.text_pieces.extend_from_slice(&content.pieces);
+    s.source_offsets.extend_from_slice(&content.source_offsets);
     s.raw.extend_from_slice(&content.raw);
     s.items.extend_from_slice(&content.items);
     s.parts_pool.extend_from_slice(&content.parts);
