@@ -418,6 +418,21 @@ impl WordShapeCache {
         self.order.push_back(key);
     }
 
+    /// Give back the room that nothing uses. A long page fills the cache several times, and after
+    /// the last time most of it is empty.
+    fn release_spare(&mut self) {
+        if self.glyph_buf.capacity() > self.glyph_buf.len() * 2 {
+            self.glyph_buf.shrink_to_fit();
+        }
+        if self.word_buf.capacity() > self.word_buf.len() * 2 {
+            self.word_buf.shrink_to_fit();
+        }
+        if self.entries.capacity() > self.entries.len() * 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+    }
+
     fn clear(&mut self) {
         self.entries = FxHashMap::default();
         self.order.clear();
@@ -603,6 +618,11 @@ impl Shaper {
             context_text: String::new(),
             context_runs: 0,
         }
+    }
+
+    /// Give back the memory that the cache of words does not use. Call it after a layout.
+    pub fn release_spare(&mut self) {
+        self.cache.release_spare();
     }
 
     /// Shape one run and append its glyphs and run record to `out`.

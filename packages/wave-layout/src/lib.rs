@@ -405,6 +405,7 @@ impl LayoutEngine {
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
         self.cache.prepared.end_pass();
+        text.shaper.release_spare();
         self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
         round_grid::round_tree(
