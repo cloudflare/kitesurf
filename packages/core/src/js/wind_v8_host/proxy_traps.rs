@@ -15,9 +15,11 @@ use wind::vm::{
     own_property_keys, prevent_extensions,
 };
 
+use super::construct_result::construct_result_to_v8;
 use super::convert::{
-    convert_args, global_value, key_to_wind, make_closure, make_closure2, make_fallible_closure,
-    prop_named, proxy_value_for_target, set_trap, v8_to_wind_in, wind_to_v8_in, with_active_host,
+    convert_args, global_value, key_to_wind, make_closure, make_fallible_closure,
+    make_fallible_closure2, prop_named, proxy_value_for_target, set_trap, v8_to_wind_in,
+    wind_to_v8_in, with_active_host,
 };
 use super::handles::{SharedRef, VmSwap};
 
@@ -143,14 +145,15 @@ fn trampoline_apply(
     })
 }
 
-fn trampoline_construct(shared: &SharedRef, fn_value: Value, args: &JsValue) -> JsValue {
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+fn trampoline_construct(
+    shared: &SharedRef,
+    fn_value: Value,
+    args: &JsValue,
+) -> Result<JsValue, JsValue> {
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let args_wind = convert_args(vm, host, shared, args);
-        let out = vm
-            .construct_value(host, fn_value, &args_wind)
-            .unwrap_or(Value::UNDEFINED);
-        shared.borrow_mut().clear_v8_errors();
-        wind_to_v8_in(vm, host, shared, out, 0)
+        let outcome = vm.construct_value(host, fn_value, &args_wind);
+        construct_result_to_v8(vm, host, shared, outcome)
     })
 }
 
@@ -216,7 +219,8 @@ pub(super) fn bound_method(
         trampoline_apply(&s, fn_value, holder, &this, &args)
     });
     let s = shared.clone();
-    let construct = make_closure2(move |_t, args| trampoline_construct(&s, fn_value, &args));
+    let construct =
+        make_fallible_closure2(move |_t, args| trampoline_construct(&s, fn_value, &args));
     let s = shared.clone();
     let define = make_closure(move |t, k, d| match t.dyn_ref::<Object>() {
         Some(shell) => define_property_on(&s, fn_value, shell, &k, &d),

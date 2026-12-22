@@ -16,6 +16,7 @@ use wind::vm::{Vm, get_element, get_property, set_element};
 
 use super::backend::V8Host;
 use super::classes;
+use super::construct_result::construct_result_to_v8;
 use super::handles::{SharedRef, V8_ERROR_NAMES, wind_error_intrinsic, with_active_vm};
 use super::proxy_traps;
 use crate::js::wind_bridge::WindBridgeHost;
@@ -698,6 +699,13 @@ where
         .into_js_value()
 }
 
+pub(super) fn make_fallible_closure2<F>(f: F) -> JsValue
+where
+    F: Fn(JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
+{
+    Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f).into_js_value()
+}
+
 pub(super) fn make_closure2<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue) -> JsValue + 'static,
@@ -744,7 +752,7 @@ fn ensure_proxy_handler(shared: &SharedRef) -> JsValue {
     let s = shared.clone();
     let apply = make_fallible_closure(move |t, this, args| proxy_apply(&s, &t, &this, &args));
     let s = shared.clone();
-    let construct = make_closure2(move |t, args| proxy_construct(&s, &t, &args));
+    let construct = make_fallible_closure2(move |t, args| proxy_construct(&s, &t, &args));
     set_trap(&handler, "get", &get);
     set_trap(&handler, "set", &set);
     set_trap(&handler, "has", &has);
@@ -942,16 +950,17 @@ fn proxy_apply(
     })
 }
 
-fn proxy_construct(shared: &SharedRef, target: &JsValue, args: &JsValue) -> JsValue {
+fn proxy_construct(
+    shared: &SharedRef,
+    target: &JsValue,
+    args: &JsValue,
+) -> Result<JsValue, JsValue> {
     let Some(value) = proxy_value_for_target(shared, target) else {
-        return JsValue::UNDEFINED;
+        return Ok(JsValue::UNDEFINED);
     };
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
+    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
         let args_wind = convert_args(vm, host, shared, args);
-        let out = vm
-            .construct_value(host, value, &args_wind)
-            .unwrap_or(Value::UNDEFINED);
-        shared.borrow_mut().clear_v8_errors();
-        wind_to_v8_in(vm, host, shared, out, 0)
+        let outcome = vm.construct_value(host, value, &args_wind);
+        construct_result_to_v8(vm, host, shared, outcome)
     })
 }

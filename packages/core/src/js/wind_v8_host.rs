@@ -29,6 +29,8 @@ mod error;
 mod cc;
 #[path = "wind_v8_host/runtime.rs"]
 mod runtime;
+#[path = "wind_v8_host/construct_result.rs"]
+mod construct_result;
 
 pub(crate) use dom::{bind as fastpath_bind, mark_special as fastpath_mark_special};
 pub(crate) use dom::stats_json as fastpath_stats;
