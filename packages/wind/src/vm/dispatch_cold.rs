@@ -14,7 +14,7 @@ use super::dispatch::{bool_value, cell_base};
 use super::property::{is_integer_indexed, typed_numeric_index_valid};
 use super::frame::{
     CallFrame, CallFrameCold, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_INVOKE,
+    FRAME_IS_INVOKE, FRAME_IS_SUPER,
 };
 use super::ops::strict_eq_value;
 use super::{ops, OpResult, Vm};
@@ -826,6 +826,9 @@ pub(super) fn fast_return(
     let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
     if dest < top {
         pin.set_reg(dest, value);
+    }
+    if frame.has_flag(FRAME_IS_SUPER) {
+        pin.set_reg(caller.reg_base as usize, value);
     }
     true
 }
