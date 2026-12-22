@@ -134,7 +134,7 @@ fn precedes(
     }
     let positioned_before = preorder[existing_place + 1..oof_place]
         .iter()
-        .any(|&id| !is_ancestor(ctx.boxes, id, oof) && paints_in_positioned_layer(ctx, id));
+        .any(|&id| paints_in_positioned_layer(ctx, id));
     !owns_layer && !positioned_before
 }
 
@@ -228,7 +228,7 @@ fn mixed_containing_blocks_keep_paint_order_and_positions() {
          <i id='z' style='left:0;top:0;z-index:-1'></i></div>",
     );
     let root = engine.fragments().root().expect("root fragment");
-    assert_eq!(child_ids(&doc, &engine, root), ["fx", "body", "fy"]);
+    assert_eq!(child_ids(&doc, &engine, root), ["body", "fx", "fy"]);
     let order = child_ids_of(&doc, &engine, "cb");
     let expected = [
         "a", "b", "p1", "c", "d", "p2", "n", "p4", "k", "q", "m", "z",
@@ -280,7 +280,7 @@ fn reordered_flex_items_and_positioned_rows_keep_their_order() {
     );
     assert_eq!(child_ids_of(&doc, &engine, "flex"), ["t", "w", "u", "v"]);
     let order = child_ids_of(&doc, &engine, "table");
-    assert_eq!(order, ["r0", "rows", "r1", "r2"]);
+    assert_eq!(order, ["rows", "r0", "r1", "r2"]);
     let table = rect_of(&doc, &engine, "table");
     for (id, y) in [("r0", 2.0), ("r1", 12.0), ("r2", 22.0)] {
         let rect = rect_of(&doc, &engine, id);

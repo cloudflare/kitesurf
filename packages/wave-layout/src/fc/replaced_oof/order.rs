@@ -188,6 +188,9 @@ fn close_frame(
     let Some(closed) = open.pop() else {
         return;
     };
+    let start = slots
+        .get(&closed.box_id)
+        .map_or(end, |slot| slot.position + 1);
     if let Some(slot) = slots.get_mut(&closed.box_id) {
         slot.lead_end = closed.lead_end.unwrap_or(end);
     }
@@ -195,9 +198,12 @@ fn close_frame(
         return;
     };
     if parent.lead_end.is_none() {
-        parent.lead_end = closed
-            .lead_end
-            .or_else(|| paints_in_positioned_layer(ctx, closed.box_id).then_some(end));
+        // A positioned box paints before the boxes it holds, so it ends the lead at its start.
+        parent.lead_end = if paints_in_positioned_layer(ctx, closed.box_id) {
+            Some(start)
+        } else {
+            closed.lead_end
+        };
     }
 }
 

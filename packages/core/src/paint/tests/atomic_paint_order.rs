@@ -73,6 +73,19 @@ fn later_block_background_paints_behind_earlier_inline_box() {
 }
 
 #[test]
+fn fixed_child_paints_over_its_positioned_ancestor() {
+    for ancestor in ["position:relative;left:50px", "position:static"] {
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}div{{width:100px;height:100px}}</style>\
+             <div style=\"{ancestor};background:red\">\
+             <div style=\"position:fixed;background:green\"></div></div>"
+        );
+        let painted = pixels(&dom(&html));
+        assert_eq!(pixel(&painted, 75, 50), [0, 128, 0, 255], "{ancestor}");
+    }
+}
+
+#[test]
 fn positioned_table_paints_column_background() {
     let html = "<!DOCTYPE html><style>body{margin:0}</style>\
         <table style=\"border-spacing:0;position:absolute;top:0;left:0\">\
