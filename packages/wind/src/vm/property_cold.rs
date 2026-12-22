@@ -325,7 +325,7 @@ fn get_dict_property(
     dict_raw: u32,
     recv: Value,
     atom: Atom,
-) -> Result<Option<Value>, JsError> {
+) -> Result<Option<GetStep>, JsError> {
     let Some(dict) = vm.heap.dicts.get_raw(dict_raw) else {
         return Ok(None);
     };
@@ -342,36 +342,23 @@ fn get_dict_property(
             getter,
             entry.setter,
         )? {
-            return Ok(Some(value));
+            return Ok(Some(GetStep::Value(value)));
         }
         if is_callable(vm, getter) {
-            let value = vm.call_value(getter, recv, &[], host)?;
-            return Ok(Some(value));
+            return Ok(Some(GetStep::Getter(getter)));
         }
-        return Ok(Some(Value::UNDEFINED));
+        return Ok(Some(GetStep::Value(Value::UNDEFINED)));
     }
-    Ok(Some(entry.value))
+    Ok(Some(GetStep::Value(entry.value)))
 }
-pub(super) type GetStep = Option<(Option<Value>, Option<ObjectId>)>;
-fn get_on_proto_chain(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    proto: ObjectId,
-    recv: Value,
-    atom: Atom,
-) -> Result<Value, JsError> {
-    let mut current = proto;
-    while let Some(next) = get_on_object(vm, host, current, recv, atom)? {
-        if let Some(value) = next.0 {
-            return Ok(value);
-        }
-        let Some(parent) = next.1 else {
-            break;
-        };
-        current = parent;
-    }
-    Ok(Value::UNDEFINED)
+/// What one object says about a property. The search goes on with its prototype, and a getter is
+/// left to the caller.
+pub(super) enum GetStep {
+    Value(Value),
+    Getter(Value),
+    Proto(Option<ObjectId>),
 }
+#[inline(never)]
 pub(super) fn get_primitive_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -390,12 +377,33 @@ pub(super) fn get_primitive_property(
         }
     }
     match super::inherited_set::primitive_proto(vm, host, recv)? {
-        Some(proto) => get_on_proto_chain(vm, host, proto, recv, atom),
+        Some(proto) => get_from(vm, host, proto, recv, atom),
         None => Ok(Value::UNDEFINED),
     }
 }
 
-pub(super) fn get_on_object(
+/// Searches `start` and its prototypes. A getter runs only after the search is over, since a
+/// recursion through one repeats all frames that are there at that time.
+#[inline(always)]
+pub(super) fn get_from(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    start: ObjectId,
+    recv: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    let mut current = start;
+    loop {
+        match get_on_object(vm, host, current, recv, atom)? {
+            GetStep::Value(value) => return Ok(value),
+            GetStep::Getter(getter) => return vm.call_value(getter, recv, &[], host),
+            GetStep::Proto(Some(proto)) => current = proto,
+            GetStep::Proto(None) => return Ok(Value::UNDEFINED),
+        }
+    }
+}
+#[inline(never)]
+fn get_on_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
@@ -405,12 +413,12 @@ pub(super) fn get_on_object(
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let value = host.host_get_prop(vm, header.host_handle(), recv, atom)?;
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     let header = super::observe_closure_meta(vm, id, header, atom);
     if header.kind == ObjectKind::TypedArray
@@ -422,30 +430,28 @@ pub(super) fn get_on_object(
         } else {
             Value::UNDEFINED
         };
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     if header.kind == ObjectKind::Arguments
         && let Some(index) = atom_index(vm, atom)
         && let Some((_, value)) = super::arguments::mapped_props(vm, id, index)
     {
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     if let Some(value) = dense_element(vm, header, atom) {
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
-        return Ok(Some((
-            Some(current_array_length(vm, id, header, atom)),
-            None,
-        )));
+        let length = current_array_length(vm, id, header, atom);
+        return Ok(GetStep::Value(length));
     }
     if header.shape == ShapeId::DICT {
-        if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
-            return Ok(Some((Some(value), None)));
+        if let Some(step) = get_dict_property(vm, host, header.aux, recv, atom)? {
+            return Ok(step);
         }
     } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
-        return Ok(Some((Some(value), None)));
+        return Ok(GetStep::Value(value));
     }
     if header.kind == ObjectKind::TypedArray
         && atom == Atom::LENGTH
@@ -453,9 +459,9 @@ pub(super) fn get_on_object(
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
         let length = typed_view(vm, id).map_or(0, |view| view.length);
-        return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
+        return Ok(GetStep::Value(Value::from_number(f64::from(length))));
     }
-    Ok(Some((None, header.proto)))
+    Ok(GetStep::Proto(header.proto))
 }
 pub(super) fn try_set_own(
     vm: &mut Vm,

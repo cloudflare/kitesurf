@@ -177,6 +177,25 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     propagate(vm, instruction_pc)
 }
 
+/// Turns the result of an instruction into its outcome. An error stays where it is until it is
+/// raised, so callers that run code of the page need no second place for it.
+#[inline(always)]
+pub(crate) fn outcome_of(vm: &mut Vm, pc: u32, result: Result<Value, JsError>) -> OpResult {
+    if let Ok(value) = result {
+        return OpResult::Value(value);
+    }
+    raise_failed(vm, pc, result)
+}
+
+#[cold]
+#[inline(never)]
+fn raise_failed(vm: &mut Vm, pc: u32, result: Result<Value, JsError>) -> OpResult {
+    match result {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => raise_error(vm, pc, error),
+    }
+}
+
 /// The value that a `catch` around the failed call would bind. It is no longer rooted by the
 /// VM afterwards, so callers root it before they allocate.
 pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
@@ -353,6 +372,8 @@ pub(crate) fn fetch_error(vm: &mut Vm, chunk: ChunkId, _instr_pc: u32) {
     vm.pending_error = Some(JsError::new(ErrorKind::InternalError, message));
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
     raise_error(
         vm,

@@ -789,6 +789,7 @@ impl Vm {
     }
 
     /// Runs the tier-up trampoline until the current entry completes.
+    #[inline(always)]
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::NestedRun);
@@ -802,18 +803,26 @@ impl Vm {
 
     /// Runs the frame pushed last until it returns or throws. The caller holds the guard that
     /// cleans up after a panic, because one guard can cover many calls.
-    #[inline]
+    #[inline(always)]
     fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         loop {
             let RunStep::Return(value) = self.run_u32(host) else {
                 continue;
             };
             if self.pending_error.is_some() || self.pending_throw.is_some() {
-                return Err(self.take_failure(host));
+                return self.fail_run(host);
             }
             self.clear_pending_thrown();
             return Ok(value);
         }
+    }
+
+    /// Creates the error right where the caller has to return it. That frame is there once for
+    /// every callback that nests, and would need as much space again for a copy.
+    #[cold]
+    #[inline(never)]
+    fn fail_run(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        Err(self.take_failure(host))
     }
 
     #[cold]

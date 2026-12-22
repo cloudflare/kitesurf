@@ -150,12 +150,20 @@ pub(crate) fn for_legacy_frame(
 /// Leaves the arguments in their registers, where `apply_arguments` finds them. When there are
 /// more than `kept`, the variables are about to overwrite the rest, so the object cannot wait.
 pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc: u32) -> OpResult {
+    let argc = vm.frames.last().map_or(0, |frame| frame.argc);
+    if argc <= u16::from(kept) {
+        return OpResult::Value(Value::UNDEFINED);
+    }
+    create_early(vm, host, instr_pc)
+}
+
+/// Kept apart from `keep`, which is a part of the main loop. The frame of that loop is repeated
+/// for every nested callback, and it has no room for errors.
+#[inline(never)]
+fn create_early(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u32) -> OpResult {
     let Some(frame) = vm.frames.last().copied() else {
         return OpResult::Unhandled;
     };
-    if frame.argc <= u16::from(kept) {
-        return OpResult::Value(Value::UNDEFINED);
-    }
     match create(vm, host, frame.reg_base as usize, frame, 0) {
         Ok(object) => OpResult::Value(object),
         Err(error) => exception::raise_error(vm, instr_pc, error),

@@ -83,31 +83,33 @@ impl NativeFn {
         if self.has_state {
             return call_stateful_function(vm, host, callee, args);
         }
-        match (self.func)(vm, host, this, args) {
-            Err(error) => self.call_host(vm, host, this, args, error),
-            result => result,
+        let result = (self.func)(vm, host, this, args);
+        if result.is_ok() || self.branded.is_none() {
+            return result;
         }
+        self.call_host(vm, host, this, args, result)
     }
 
     // A branded method checks its receiver before anything else, so it had no effect yet.
     // Calling the receiver's own property instead could reenter an override that called us.
     #[cold]
-    fn call_host(
+    #[inline(never)]
+    pub(super) fn call_host(
         self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
         this: Value,
         args: &[Value],
-        error: JsError,
+        failed: Result<Value, JsError>,
     ) -> Result<Value, JsError> {
         let Some(class) = self.branded.filter(|_| is_host_object(vm, this)) else {
-            return Err(error);
+            return failed;
         };
         let name = vm.atoms.resolve(self.name).unwrap_or("");
         let name = name.strip_prefix("get ").unwrap_or(name).to_owned();
         let (class, _) = CLASSES[usize::from(class)];
         host.host_call_builtin(vm, class, &name, this, args)
-            .unwrap_or(Err(error))
+            .unwrap_or(failed)
     }
 }
 

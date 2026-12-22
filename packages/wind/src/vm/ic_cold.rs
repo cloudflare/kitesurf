@@ -253,6 +253,7 @@ fn describe_setter(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> 
     describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
 }
 
+#[inline(never)]
 fn populate_get_ic(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache, id: ObjectId) {
     let header = vm.heap.header(id);
     if let Some(entry) = describe_get(vm, id, header, cache.atom) {
@@ -449,7 +450,11 @@ fn populate_set_ic(
     cache
 }
 
-pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpResult {
+#[cold]
+#[inline(never)]
+fn missing_cache(vm: &mut Vm, instr_pc: u32) -> OpResult {
+    let message = "inline cache index out of range";
+    let error = JsError::new(ErrorKind::InternalError, message);
     exception::raise_error(vm, instr_pc, error)
 }
 
@@ -473,6 +478,8 @@ pub(crate) fn read_prop_ic(
     get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
 }
 
+/// The general path. A getter that no cache knows yet runs from here, so what belongs to host
+/// objects and to the cache is in functions that have returned by then.
 pub(crate) fn get_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -484,11 +491,7 @@ pub(crate) fn get_prop_ic(
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
-        );
+        return missing_cache(vm, instr_pc);
     };
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
@@ -506,54 +509,63 @@ pub(crate) fn get_prop_ic(
         return OpResult::Value(Value::from_number(f64::from(length)));
     }
     if let Some(id) = obj.as_object() {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            if cache.kind() == IcKind::Uninitialized {
-                let mut next = cache;
-                next.shape = header.shape;
-                next.slot_or_pic = 0;
-                next.aux = pack_kind(IcKind::HostDirect);
-                store_ic(vm, chunk, ic_index, next);
-            }
-            return match host.host_get_prop(vm, header.host_handle(), obj, cache.atom) {
-                Ok(value) => OpResult::Value(value),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+        if vm.heap.kind_of(id) == ObjectKind::Host {
+            return get_host_prop(vm, host, chunk, ic_index, obj, instr_pc);
         }
         if let Some(getter) = cached_getter(vm, cache, obj) {
             if !property::is_callable(vm, getter) {
                 return OpResult::Value(Value::UNDEFINED);
             }
-            return match vm.call_value(getter, obj, &[], host) {
-                Ok(value) => OpResult::Value(value),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+            let result = vm.call_value(getter, obj, &[], host);
+            return exception::outcome_of(vm, instr_pc, result);
         }
-        return match property::get_property(vm, host, obj, cache.atom) {
-            Ok(value) => {
-                let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
-                populate_get_ic(vm, chunk, ic_index, fresh, id);
-                OpResult::Value(value)
-            }
-            Err(error) => exception::raise_error(vm, instr_pc, error),
-        };
-    }
-    match property::get_property(vm, host, obj, cache.atom) {
-        Ok(value) => {
-            if obj.is_string()
-                && cache.kind() == IcKind::Uninitialized
-                && !answered_by_kind(vm, cache.atom)
-            {
-                let mut next = cache;
-                next.aux = pack_kind(IcKind::StringMember);
-                store_ic(vm, chunk, ic_index, next);
-            }
-            OpResult::Value(value)
+        let result = property::get_property(vm, host, obj, cache.atom);
+        if result.is_ok() {
+            let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
+            populate_get_ic(vm, chunk, ic_index, fresh, id);
         }
-        Err(error) => exception::raise_error(vm, instr_pc, error),
+        return exception::outcome_of(vm, instr_pc, result);
     }
+    let result = property::get_property(vm, host, obj, cache.atom);
+    if result.is_ok()
+        && obj.is_string()
+        && cache.kind() == IcKind::Uninitialized
+        && !answered_by_kind(vm, cache.atom)
+    {
+        let mut next = cache;
+        next.aux = pack_kind(IcKind::StringMember);
+        store_ic(vm, chunk, ic_index, next);
+    }
+    exception::outcome_of(vm, instr_pc, result)
 }
 
+#[inline(never)]
+fn get_host_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    ic_index: usize,
+    obj: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let (Some(cache), Some(id)) = (load_ic(vm, chunk, ic_index), obj.as_object()) else {
+        return missing_cache(vm, instr_pc);
+    };
+    let header = vm.heap.header(id);
+    if cache.kind() == IcKind::Uninitialized {
+        let mut next = cache;
+        next.shape = header.shape;
+        next.slot_or_pic = 0;
+        next.aux = pack_kind(IcKind::HostDirect);
+        store_ic(vm, chunk, ic_index, next);
+    }
+    let result = host.host_get_prop(vm, header.host_handle(), obj, cache.atom);
+    exception::outcome_of(vm, instr_pc, result)
+}
+
+/// Not a part of the main loop, whose frame is repeated for every nested callback.
+/// The same goes for `set_prop_ic`.
+#[inline(never)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -636,6 +648,7 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
     existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
+#[inline(never)]
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -647,11 +660,7 @@ pub(crate) fn set_prop_ic(
 ) -> OpResult {
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
-        );
+        return missing_cache(vm, instr_pc);
     };
     let strict = is_strict_frame(vm);
     let defines = decode_op(word) == Opcode::DefinePropIc;

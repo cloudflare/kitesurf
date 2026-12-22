@@ -18,14 +18,14 @@ mod assignment_tests;
 #[cfg(test)]
 mod large_shape_tests;
 use super::inherited_set::{Inherited, set_on_proto};
-use super::property_cold::{atom_index, get_on_object, get_primitive_property, try_set_own};
+use super::property_cold::{atom_index, get_from, get_primitive_property, try_set_own};
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};
 pub use super::property_cold::{delete_property, get_own_property_desc, own_enumerable_keys};
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 pub(crate) use super::ic::element_value_to_index as index_of_key;
-use super::reflect_api::nullish_error;
+use super::reflect_api::{nullish_error, refuse_nullish};
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
@@ -237,8 +237,7 @@ pub fn get_property(
     atom: Atom,
 ) -> Result<Value, JsError> {
     if recv.is_nullish() {
-        let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
-        return Err(nullish_error(recv, property, false));
+        return refuse_nullish(vm, recv, atom);
     }
     if super::call_cold::is_private_atom(atom) {
         return super::call_cold::get_private(vm, host, recv, atom);
@@ -246,17 +245,7 @@ pub fn get_property(
     let Some(id) = recv.as_object() else {
         return get_primitive_property(vm, host, recv, atom);
     };
-    let mut current = id;
-    while let Some(next) = get_on_object(vm, host, current, recv, atom)? {
-        if let Some(value) = next.0 {
-            return Ok(value);
-        }
-        let Some(proto) = next.1 else {
-            break;
-        };
-        current = proto;
-    }
-    Ok(Value::UNDEFINED)
+    get_from(vm, host, id, recv, atom)
 }
 /// Implements `[[Set]]` for an atom key.
 pub fn set_property(
@@ -802,17 +791,7 @@ pub(crate) fn get_super_property(
     recv: Value,
     atom: Atom,
 ) -> Result<Value, JsError> {
-    let mut current = start;
-    while let Some(step) = get_on_object(vm, host, current, recv, atom)? {
-        if let Some(value) = step.0 {
-            return Ok(value);
-        }
-        let Some(proto) = step.1 else {
-            break;
-        };
-        current = proto;
-    }
-    Ok(Value::UNDEFINED)
+    get_from(vm, host, start, recv, atom)
 }
 pub(crate) fn copy_data_properties(
     vm: &mut Vm,

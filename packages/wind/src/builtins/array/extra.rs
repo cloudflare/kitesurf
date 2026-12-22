@@ -139,6 +139,25 @@ impl Elements<'_> {
     }
 }
 
+/// Does what all of these methods start with, and leaves its values rooted for the caller. It has
+/// returned before the first callback, whose recursion repeats the frame of the method.
+#[inline(never)]
+fn start(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    callback: Value,
+    this_arg: Value,
+) -> R<(Value, u64)> {
+    let source = to_object(vm, host, this)?;
+    vm.root_temp(source);
+    vm.root_temp(callback);
+    vm.root_temp(this_arg);
+    let len = length_of(vm, host, source)?;
+    require_callable(vm, callback)?;
+    Ok((source, len))
+}
+
 #[inline]
 fn with_elements<T>(
     vm: &mut Vm,
@@ -148,14 +167,9 @@ fn with_elements<T>(
     this_arg: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<T>,
 ) -> R<T> {
-    let source = to_object(vm, host, this)?;
     let callback = arg(args, 0);
     with_roots(vm, |vm| {
-        vm.root_temp(source);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, source)?;
-        require_callable(vm, callback)?;
+        let (source, len) = start(vm, host, this, callback, this_arg)?;
         with_callback(vm, host, callback, this_arg, |vm, host, callback| {
             let list = Elements {
                 source,
@@ -357,6 +371,7 @@ fn array_some(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     Ok(if holds { TRUE } else { FALSE })
 }
 
+#[inline(never)]
 fn reduce_initial(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -380,6 +395,7 @@ fn reduce_initial(
     Ok((get_at(vm, host, this, cursor)?, cursor + 1))
 }
 
+#[inline(never)]
 fn reduce_right_initial(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

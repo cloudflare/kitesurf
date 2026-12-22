@@ -19,23 +19,35 @@ pub(super) fn sort_generic(
 ) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(target);
-        let len = length_of(vm, host, target)?;
         let mut values: Vec<Value> = Vec::new();
-        let mut undefined_count: u64 = 0;
-        for index in 0..len {
-            match present_at(vm, host, target, index)? {
-                None => {}
-                Some(value) if value.is_undefined() => undefined_count += 1,
-                Some(value) => {
-                    vm.root_temp(value);
-                    values.push(value);
-                }
+        let (len, undefined_count) = collect(vm, host, target, &mut values)?;
+        sort_defined_values(vm, host, &mut values, comparator)?;
+        write_sorted_values(vm, host, target, len, &values, undefined_count)
+    })
+}
+
+/// Roots all values and leaves the undefined ones out, which always go last. The result is the
+/// length of `target` and the number of those.
+#[inline(never)]
+fn collect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    values: &mut Vec<Value>,
+) -> R<(u64, u64)> {
+    let len = length_of(vm, host, target)?;
+    let mut undefined_count = 0;
+    for index in 0..len {
+        match present_at(vm, host, target, index)? {
+            None => {}
+            Some(value) if value.is_undefined() => undefined_count += 1,
+            Some(value) => {
+                vm.root_temp(value);
+                values.push(value);
             }
         }
-        sort_defined_values(vm, host, &mut values, comparator)?;
-        write_sorted_values(vm, host, target, len, &values, undefined_count)?;
-        Ok(())
-    })
+    }
+    Ok((len, undefined_count))
 }
 
 /// Sorts rooted values, none of them undefined, in the order in which V8 compares them.
@@ -45,14 +57,31 @@ pub(super) fn sort_defined_values(
     values: &mut [Value],
     comparator: Value,
 ) -> R<()> {
-    if !comparator.is_undefined() {
-        let this = Value::UNDEFINED;
-        return with_callback(vm, host, comparator, this, |vm, host, comparator| {
-            power_sort_values(values, |left, right| {
-                compare_sort(vm, host, comparator, left, right)
-            })
-        });
+    if comparator.is_undefined() {
+        return sort_by_text(vm, host, values);
     }
+    sort_by_function(vm, host, values, comparator)
+}
+
+/// Kept apart from the ways that need no function, because a comparator can sort in turn. Then
+/// this frame is on the stack once for every level.
+#[inline(never)]
+fn sort_by_function(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &mut [Value],
+    comparator: Value,
+) -> R<()> {
+    let this = Value::UNDEFINED;
+    with_callback(vm, host, comparator, this, |vm, host, comparator| {
+        power_sort_values(values, |left, right| {
+            compare_sort(vm, host, comparator, left, right)
+        })
+    })
+}
+
+#[inline(never)]
+fn sort_by_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, values: &mut [Value]) -> R<()> {
     if values
         .iter()
         .any(|value| value.is_object() || value.is_symbol())
@@ -122,6 +151,11 @@ fn compare_sort(
     if let Some(order) = result.as_i32() {
         return Ok(order.cmp(&0));
     }
+    order_of(vm, host, result)
+}
+
+#[inline(never)]
+fn order_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, result: Value) -> R<Ordering> {
     let number = to_num(vm, host, result)?;
     if number.is_nan() || number == 0.0 {
         return Ok(Ordering::Equal);
@@ -133,6 +167,7 @@ fn compare_sort(
     })
 }
 
+#[inline(never)]
 fn write_sorted_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

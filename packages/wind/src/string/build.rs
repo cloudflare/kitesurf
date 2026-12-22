@@ -220,9 +220,16 @@ impl StringArena {
             let right = self.primitive_text(right)?;
             return Some(self.concat(left, right));
         }
+        self.add_short(left, right).map(Ok)
+    }
+
+    /// Kept apart from its caller, which goes on to call `valueOf` for objects. The buffer in
+    /// here would then be on the stack once for every level of a recursion.
+    #[inline(never)]
+    fn add_short(&mut self, left: Value, right: Value) -> Option<StringId> {
         let mut out = TextBuilder::default();
         let known = out.push_primitive(self, left) && out.push_primitive(self, right);
-        known.then(|| Ok(out.finish(self)))
+        known.then(|| out.finish(self))
     }
 
     /// Joins the parts of a template. `None` means that a part needs a conversion that can run

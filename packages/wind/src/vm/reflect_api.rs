@@ -189,6 +189,17 @@ pub(super) fn nullish_error(recv: Value, property: &str, set: bool) -> JsError {
     )
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn refuse_nullish(
+    vm: &Vm,
+    recv: Value,
+    atom: crate::atom::Atom,
+) -> Result<Value, JsError> {
+    let property = vm.atoms.resolve(atom).unwrap_or("<symbol>");
+    Err(nullish_error(recv, property, false))
+}
+
 pub(super) fn nullish_key_label(vm: &Vm, key: Value) -> String {
     if let Some(id) = key.as_string() {
         vm.heap.strings.to_rust_string_lossy(id)

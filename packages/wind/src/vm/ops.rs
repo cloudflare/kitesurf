@@ -5,16 +5,14 @@
 //! ECMAScript conversions, arithmetic slow paths, equality, and ordering.
 
 use crate::atom::Atom;
-use crate::builtins::object::is_callable;
+use crate::builtins::{bigint_ops, number_ops, object::is_callable, symbol::SYMBOL_TO_PRIMITIVE};
 use crate::compiler::bytecode::Opcode;
-use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
-use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
-use super::{OpResult, Vm, exception, property};
+use super::{OpResult, Vm, call_cold::fail, exception, property, property::type_error};
 
 use num_bigint::BigInt;
 use std::cmp::Ordering;
@@ -58,10 +56,6 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
     true
 }
 
-fn type_error(message: &str) -> JsError {
-    JsError::new(ErrorKind::TypeError, message)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrimitiveHint {
     Default,
@@ -96,14 +90,14 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     let exotic = property::get_property(vm, host, value, exotic_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
-            return Err(type_error("toPrimitive is not a function"));
+            return fail("toPrimitive is not a function");
         }
         let hint_value = crate::builtins::sval(vm, hint.text());
         let result = vm.call_value(exotic, value, &[hint_value], host)?;
         if !result.is_object() {
             return Ok(result);
         }
-        return Err(type_error("Cannot convert object to primitive value"));
+        return fail("Cannot convert object to primitive value");
     }
     let order = if hint == PrimitiveHint::String {
         ["toString", "valueOf"]
@@ -120,7 +114,7 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
             }
         }
     }
-    Err(type_error("Cannot convert object to primitive value"))
+    fail("Cannot convert object to primitive value")
 }
 
 /// Converts both operands left to right. `right` is rooted first because the left's valueOf
@@ -133,16 +127,32 @@ fn to_primitives(
     hint: Hint,
     numeric: bool,
 ) -> Res<Pair> {
-    vm.with_root(right, |vm| {
-        let left = to_primitive(vm, host, left, hint)?;
-        // ToNumeric rejects a left Symbol before the right operand converts. `+` and the
-        // relational operators convert both operands first.
-        if numeric && left.is_symbol() {
-            to_number(vm, host, left)?;
-        }
-        vm.root_temp(left);
-        Ok((left, to_primitive(vm, host, right, hint)?))
-    })
+    let base = vm.enter_roots();
+    vm.root_temp(right);
+    let pair = to_rooted_primitives(vm, host, left, right, hint, numeric);
+    vm.exit_roots(base);
+    pair
+}
+
+/// A part of `to_primitives`, and not a function of its own at run time: `valueOf` can call
+/// itself through an operator, which repeats the frames of all functions in between.
+#[inline(always)]
+fn to_rooted_primitives(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    hint: Hint,
+    numeric: bool,
+) -> Res<Pair> {
+    let left = to_primitive(vm, host, left, hint)?;
+    // ToNumeric rejects a left Symbol before the right operand converts. `+` and the
+    // relational operators convert both operands first.
+    if numeric && left.is_symbol() {
+        to_number(vm, host, left)?;
+    }
+    vm.root_temp(left);
+    Ok((left, to_primitive(vm, host, right, hint)?))
 }
 
 /// Converts `value` to an IEEE 754 number.
@@ -478,10 +488,16 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     if let Some(text) = vm.heap.strings.add_primitives(left, right) {
         return text_result(vm, pc, text);
     }
-    let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Default, pc) {
-        Ok(pair) => pair,
-        Err(result) => return result,
-    };
+    match primitive_pair(vm, host, left, right, PrimitiveHint::Default, pc) {
+        Ok((left, right)) => add_converted(vm, host, left, right, pc),
+        Err(result) => result,
+    }
+}
+
+/// Adds two primitives. Converting an object can run code of the page, which must not find the
+/// temporary texts and numbers of this function on the stack.
+#[inline(never)]
+fn add_converted(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
     if left.is_string() || right.is_string() {
         let a = match string_arg(vm, host, left, pc) {
             Ok(id) => id,
@@ -673,6 +689,7 @@ pub(crate) fn bitwise_slow(
     OpResult::Value(Value::from_i32(result))
 }
 
+#[inline(never)]
 pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
     let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,

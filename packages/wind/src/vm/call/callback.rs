@@ -33,18 +33,20 @@ struct Direct {
     closure: ObjectId,
     chunk: ChunkId,
     this: Value,
-    bound: SmallVec<[Value; 8]>,
+    /// On the heap, because this struct is on the stack once for every callback that nests, and
+    /// few functions are bound to any arguments.
+    bound: Box<[Value]>,
 }
 
 impl Direct {
     fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
         let mut closure = callee.as_object()?;
         let mut this = this;
-        let mut bound = SmallVec::new();
+        let mut bound = Box::default();
         if let Some(function) = forward::bound_function(vm, closure) {
             closure = function.target.as_object()?;
             this = function.this;
-            bound = function.args;
+            bound = function.args.into_boxed_slice();
         }
         let target = find_plain(vm, closure)?;
         if target.entry.has(Entry::CONVERTS_THIS) && !this.is_object() {
@@ -65,7 +67,7 @@ impl Direct {
         })
     }
 
-    #[inline]
+    #[inline(never)]
     fn push(&self, vm: &mut Vm, args: &[Value]) -> Result<(), JsError> {
         // The embedder may evict the code between two calls, as no frame keeps it then. So
         // every call looks the function up again, and reports that before it pushes a frame.
@@ -73,7 +75,7 @@ impl Direct {
         if self.bound.is_empty() {
             return push_invoke_frame(vm, closure, chunk, this, args);
         }
-        let mut all = self.bound.clone();
+        let mut all = SmallVec::<[Value; 8]>::from_slice(&self.bound);
         all.extend_from_slice(args);
         push_invoke_frame(vm, closure, chunk, this, &all)
     }

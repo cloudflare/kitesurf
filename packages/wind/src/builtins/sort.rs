@@ -21,9 +21,19 @@ where
     let mut compare = compare;
     let len = values.len();
     if len < K_MAX_BINARY_INSERTION_SORT_LENGTH {
-        binary_insertion_sort(values, 0, 0, len, &mut compare)?;
-        return Ok(());
+        return binary_insertion_sort(values, 0, 0, len, &mut compare);
     }
+    sort_runs(values, compare)
+}
+
+/// Kept apart, so that a comparator that sorts a short list itself does not repeat the frame that
+/// long ones need.
+#[inline(never)]
+fn sort_runs<F>(values: &mut [Value], compare: F) -> Result<(), JsError>
+where
+    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+{
+    let len = values.len();
     let mut state = PowerSort {
         values,
         temp: vec![Value::UNDEFINED; len.max(1)],
