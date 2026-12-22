@@ -12,7 +12,9 @@ use crate::value::StringId;
 
 pub(crate) use build::TextBuilder;
 pub(crate) use text::Text;
+pub use ascii::AsciiText;
 
+mod ascii;
 mod build;
 mod key;
 mod text;
@@ -59,7 +61,7 @@ const STATIC_LATIN1: [u8; 128] = build_static_latin1();
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringKind {
     /// ASCII code units stored as UTF-8 so regex can borrow a `&str`.
-    Ascii(Box<str>),
+    Ascii(AsciiText),
     /// Latin-1 code units stored one byte each (`0x00..=0xFF`).
     Latin1(Box<[u8]>),
     /// UTF-16 code units, preserving lone surrogates losslessly.
@@ -75,7 +77,6 @@ pub enum StringKind {
         left: StringId,
         right: StringId,
         len: u32,
-        is_utf16: bool,
     },
 }
 
@@ -186,12 +187,16 @@ impl StringArena {
     }
 
     fn alloc_with_ascii(&mut self, kind: StringKind, ascii: bool) -> StringId {
+        self.alloc_with_traits(kind, key::Traits::new(ascii))
+    }
+
+    fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
         let bytes = payload_bytes(&kind);
         let raw = self.dynamic.alloc_raw_with_bytes(
             JsStringData {
                 hash: 0,
                 kind,
-                traits: key::Traits::new(ascii),
+                traits,
             },
             bytes,
         );
@@ -251,11 +256,14 @@ impl StringArena {
         if !id.is_gc_managed() {
             return false;
         }
-        match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Utf16(_)) => true,
-            Some(StringKind::Slice { parent, .. }) => self.is_utf16(*parent),
-            Some(StringKind::Rope { is_utf16, .. }) => *is_utf16,
-            _ => false,
+        let Some(data) = self.get(id) else {
+            return false;
+        };
+        match &data.kind {
+            StringKind::Utf16(_) => true,
+            StringKind::Slice { parent, .. } => self.is_utf16(*parent),
+            StringKind::Rope { .. } => data.traits.is_wide(),
+            StringKind::Ascii(_) | StringKind::Latin1(_) => false,
         }
     }
 
@@ -266,6 +274,9 @@ impl StringArena {
         }
         if bytes.len() == 1 && bytes[0] < 128 {
             return StringId(u32::from(bytes[0]) + 1);
+        }
+        if let Some(text) = AsciiText::short(bytes) {
+            return self.alloc_with_ascii(StringKind::Ascii(text), true);
         }
         self.alloc_latin1(bytes.to_vec())
     }
@@ -294,7 +305,7 @@ impl StringArena {
             if bytes.len() == 1 {
                 return StringId(u32::from(bytes[0]) + 1);
             }
-            return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
+            return self.alloc(StringKind::Ascii(text.into()));
         }
         if let Some(bytes) = latin1_from_str(text) {
             return self.intern_latin1(&bytes);
@@ -391,7 +402,7 @@ impl StringArena {
                     match kind {
                         StringKind::Ascii(text) => text
                             .get(begin..end)
-                            .map(|sliced| StringKind::Ascii(sliced.to_owned().into_boxed_str())),
+                            .map(|sliced| StringKind::Ascii(sliced.into())),
                         StringKind::Latin1(bytes) => bytes
                             .get(begin..end)
                             .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
@@ -463,7 +474,7 @@ impl StringArena {
             match &data.kind {
                 StringKind::Ascii(text) => text
                     .get(begin..end)
-                    .map(|sliced| StringKind::Ascii(sliced.to_owned().into_boxed_str())),
+                    .map(|sliced| StringKind::Ascii(sliced.into())),
                 StringKind::Latin1(bytes) => bytes
                     .get(begin..end)
                     .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
@@ -516,15 +527,8 @@ impl StringArena {
     fn alloc_rope(&mut self, left: StringId, right: StringId, len: u32) -> StringId {
         let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
         let ascii = self.is_ascii_root(left) && self.is_ascii_root(right);
-        self.alloc_with_ascii(
-            StringKind::Rope {
-                left,
-                right,
-                len,
-                is_utf16,
-            },
-            ascii,
-        )
+        let traits = key::Traits::new(ascii).with_wide(is_utf16);
+        self.alloc_with_traits(StringKind::Rope { left, right, len }, traits)
     }
 
     /// Creates a rope concatenating `left` and `right`.
@@ -681,7 +685,7 @@ impl StringArena {
             };
             match &data.kind {
                 StringKind::Ascii(text) => {
-                    out.extend(text.bytes().map(u16::from));
+                    out.extend(text.as_bytes().iter().map(|&byte| u16::from(byte)));
                 }
                 StringKind::Latin1(bytes) => {
                     out.extend(bytes.iter().map(|&byte| u16::from(byte)));
