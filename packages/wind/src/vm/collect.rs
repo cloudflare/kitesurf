@@ -33,3 +33,9 @@ impl Vm {
         crate::gc::collect_young(&mut self.heap, &roots, host)
     }
 }
+
+// The gc_zeal build collects before every allocation, so a loop never finds a collection due
+// there and never asks the embedder.
+#[cfg(all(test, not(feature = "gc_zeal")))]
+#[path = "collect_tests.rs"]
+mod tests;
