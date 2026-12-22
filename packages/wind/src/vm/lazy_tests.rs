@@ -341,3 +341,49 @@ fn generator_new_getter_to_primitive_and_promise_calls_run_stubs() {
         .expect("promise");
     assert_eq!(engine.eval_script("out").expect("settled"), "2");
 }
+
+fn padding() -> String {
+    "var padding = 1; ".repeat(40)
+}
+
+#[test]
+fn indirect_eval_lazy_function_captures_eval_scope() {
+    let pad = padding();
+    let source = format!("(0, eval)(\"let a = 4; (function () {{ {pad} return a; }})\")()");
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(engine.eval_script(&source).expect("indirect eval"), "4");
+}
+
+#[test]
+fn lazy_function_caller_matches_sloppy_and_strict_rules() {
+    let pad = padding();
+    let sloppy = format!("function f() {{ {pad} }} f.caller === null");
+    let strict = format!(
+        "\"use strict\"; function f() {{ {pad} }} try {{ f.caller; 'ok' }} catch (e) {{ e.name }}"
+    );
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(engine.eval_script(&sloppy).expect("sloppy caller"), "true");
+    assert_eq!(
+        engine.eval_script(&strict).expect("strict caller"),
+        "TypeError"
+    );
+}
+
+#[test]
+fn lazy_function_with_three_hundred_locals_sums() {
+    let mut decls = String::new();
+    let mut sum = String::new();
+    for value in 0..300 {
+        decls.push_str(&format!("let v{value} = {value}; "));
+        if value > 0 {
+            sum.push_str(" + ");
+        }
+        sum.push_str(&format!("v{value}"));
+    }
+    let source = format!("function f() {{ {decls} return {sum}; }} f()");
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine.eval_script(&source).expect("spilled lazy function"),
+        "44850"
+    );
+}
