@@ -839,9 +839,7 @@ impl<'a> Compiler<'a> {
                 undefined_vars.retain(|&(atom, ..)| atom != self.atom_arguments);
             }
         }
-        for &(_, reg, wide) in &undefined_vars {
-            self.emit_undefined_local(reg, wide, span)?;
-        }
+        self.emit_undefined_vars(&undefined_vars, func, span)?;
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {
             for &stmt in body_stmts {

@@ -306,12 +306,20 @@ impl Programs {
 
     fn switch(&mut self, depth: u32, loops: u32, breaks: u32) -> String {
         let default = self.pick(4);
-        let clauses: String = (0..3)
+        let calls = self.pick(4);
+        let clauses: String = (0..self.pick(5) + 3)
             .map(|index| {
                 let clause = self.list(depth, loops, breaks + 1);
                 let other = self.list(depth, loops, breaks + 1);
                 let extra = (default == index).then(|| format!("default: {other}"));
-                format!("{} case w({index}): {clause}", extra.unwrap_or_default())
+                // Enough literals in a row become a table, and a call in between splits it. The
+                // texts never match the numbers that look the same.
+                let test = match self.pick(4) {
+                    kind if kind < calls => format!("w({index})"),
+                    2 => format!("'{index}'"),
+                    _ => index.to_string(),
+                };
+                format!("{} case {test}: {clause}", extra.unwrap_or_default())
             })
             .collect();
         format!("switch (r()) {{ {clauses} }}")
@@ -321,7 +329,7 @@ impl Programs {
 const PROGRAM_SETUP: &str = "var seed, fuel, log, v; \
     function step() { seed = (seed * 75 + 74) % 65537; return seed; } \
     function t() { fuel--; return fuel > 0 && step() % 3 !== 0; } \
-    function r() { return step() % 4; } \
+    function r() { var n = step() % 10; return n > 6 ? '' + (n - 5) : n; } \
     function w(n) { log += 'w' + n; return n; } \
     function f(n) { log += ',' + n; return n; }";
 

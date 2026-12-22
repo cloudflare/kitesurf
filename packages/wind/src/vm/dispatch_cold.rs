@@ -108,10 +108,10 @@ impl Pin {
         unsafe { &*self.body }
     }
     #[inline(always)]
-    pub(super) fn const_at(self, index: u16) -> Value {
+    pub(super) fn const_at(self, index: usize) -> Value {
         // SAFETY: verify_chunk bounds every const index, and the consts slice
         // stays resident with the body.
-        unsafe { *self.body().consts.as_ptr().add(usize::from(index)) }
+        unsafe { *self.body().consts.as_ptr().add(index) }
     }
     #[inline(always)]
     pub(super) fn raw(self, vm: &mut Vm) -> super::ic::RawView {

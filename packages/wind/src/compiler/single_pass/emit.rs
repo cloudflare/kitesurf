@@ -183,6 +183,15 @@ impl<'a> SinglePass<'a> {
         self.emit_load_prim(PrimKind::Undefined, dst, span);
     }
 
+    /// Initializes a declared variable. In a script the instruction before can be a store of the
+    /// completion value, which is removed if nothing uses it, so it must not grow there.
+    pub(super) fn emit_undefined_local(&mut self, reg: u8, span: Span) {
+        if self.is_root_frame() {
+            return self.emit_undefined(reg, span);
+        }
+        self.ctx_mut().emit_prim_run(PrimKind::Undefined, reg, span);
+    }
+
     pub(super) fn emit_bool(&mut self, value: bool, dst: u8, span: Span) {
         let prim = if value {
             PrimKind::True
@@ -193,29 +202,8 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn intern_const(&mut self, value: Value) -> R<u16> {
-        let bits = value.to_bits();
-        let f = self.ctx_mut();
-        if f.consts.len() < 8 {
-            if let Some(idx) = f.consts.iter().position(|v| v.to_bits() == bits) {
-                return Ok(idx as u16);
-            }
-        } else if let Some(&idx) = f.const_map.get(&bits) {
-            return u16::try_from(idx).map_err(|_| ());
-        }
-        if f.consts.len() >= u16::MAX as usize {
-            return Err(());
-        }
-        let idx = f.consts.len() as u32;
-        if idx as usize == 8 && f.const_map.is_empty() {
-            for (i, entry) in f.consts.iter().enumerate() {
-                f.const_map.insert(entry.to_bits(), i as u32);
-            }
-        }
-        f.consts.push(value);
-        if idx as usize >= 8 {
-            f.const_map.insert(bits, idx);
-        }
-        Ok(idx as u16)
+        let index = self.ctx_mut().add_const(value).ok_or(())?;
+        u16::try_from(index).map_err(|_| ())
     }
 
     pub(super) fn emit_const_value(&mut self, dst: u8, value: Value, span: Span) -> R<()> {
@@ -237,13 +225,12 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn emit_string_units(&mut self, dst: u8, units: &[u16], span: Span) -> R<()> {
-        let id = self.heap.strings.intern_utf16(units);
-        self.emit_const_value(dst, Value::from_string(id), span)
+        let value = self.string_const_value(units);
+        self.emit_const_value(dst, value, span)
     }
 
     pub(super) fn string_const_value(&mut self, units: &[u16]) -> Value {
-        let id = self.heap.strings.intern_utf16(units);
-        Value::from_string(id)
+        Value::from_string(self.heap.strings.literal(units))
     }
 
     pub(super) fn emit_atom_key_const(&mut self, atom: Atom, dst: u8, span: Span) -> R<()> {

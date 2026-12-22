@@ -37,9 +37,6 @@ mod stmt_try;
 #[path = "stmt_labels.rs"]
 mod stmt_labels;
 
-#[path = "stmt_switch.rs"]
-mod stmt_switch;
-
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
@@ -422,8 +419,7 @@ impl<'a> Compiler<'a> {
 
     fn store_undefined_binding(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
         if let Resolved::Local { reg, .. } = self.resolve_name(atom)? {
-            self.emit_undefined(reg, span);
-            return Ok(());
+            return self.emit_undefined_local(reg, None, span);
         }
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;

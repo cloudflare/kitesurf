@@ -4,6 +4,7 @@
 
 //! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
 
+use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::error::{ErrorKind, JsError};
@@ -17,6 +18,7 @@ pub use ascii::AsciiText;
 mod ascii;
 mod build;
 mod key;
+mod literal;
 mod text;
 mod view;
 pub(crate) use view::TextView;
@@ -135,6 +137,9 @@ enum Piece {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     view: view::ViewCache,
+    /// The string of each literal by the hash of its text. It keeps no string alive, so an id
+    /// can be that of another string by now, and its text has to be compared.
+    literals: FxHashMap<u32, StringId>,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -828,6 +833,9 @@ impl StringArena {
 
     pub(crate) fn sweep(&mut self, full: bool) -> usize {
         let freed = self.dynamic.sweep(full, drop);
+        if full {
+            self.forget_freed_literals();
+        }
         if self.get(self.view.id()).is_none() {
             self.view = view::ViewCache::default();
         }

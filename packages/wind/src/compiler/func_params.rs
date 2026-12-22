@@ -11,11 +11,12 @@ use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
-    Binding, BindingKind, LexDecl, LexDecls, NameList, analyze_params, pattern_names,
+    Binding, BindingKind, LexDecl, LexDecls, NameList, TRACKED, analyze_params, early_reads,
+    pattern_names,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{PatId, PatKind};
+use crate::parser::ast::{FunctionAst, LazyBits, PatId, PatKind};
 
 /// Every call of the function clears these registers, so there should not be many of them.
 /// Longer argument lists are rare, and still work with an object.
@@ -27,6 +28,35 @@ impl<'a> Compiler<'a> {
         plans
             .iter()
             .any(|plan| !matches!(plan.kind, ParamKind::Simple))
+    }
+
+    /// Gives an initial value to every variable that something can read before the function has
+    /// written it.
+    pub(super) fn emit_undefined_vars(
+        &mut self,
+        vars: &[(Atom, u8, Option<u16>)],
+        func: &FunctionAst,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mut early = u64::MAX;
+        if !vars.is_empty() && !func.lazy.has(LazyBits::DYNAMIC) {
+            let names: Vec<Atom> = vars.iter().map(|&(atom, ..)| atom).collect();
+            early = early_reads(self.arena, self.arena.stmt_items(func.body), &names);
+        }
+        let needed = |index: usize| index >= TRACKED || early & (1 << index) != 0;
+        let last = (0..vars.len()).rfind(|&index| needed(index));
+        let first = (0..vars.len()).find(|&index| needed(index));
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(());
+        };
+        for (index, &(_, reg, wide)) in vars.iter().enumerate().take(last + 1).skip(first) {
+            // One instruction fills a row of registers. A variable in the middle that needs no
+            // value gets one as well, because leaving it out would take a second instruction.
+            if wide.is_none() || needed(index) {
+                self.emit_undefined_local(reg, wide, span)?;
+            }
+        }
+        Ok(())
     }
 
     /// Binds a parameter name; duplicate sloppy parameters share the last slot.

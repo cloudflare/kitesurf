@@ -15,11 +15,13 @@ use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
 
+mod early_reads;
 mod refscan;
 pub(crate) mod small_collections;
 
 pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
+pub(crate) use early_reads::{TRACKED, early_reads};
 pub(crate) use refscan::{
     Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
     expr_references_any, visit_expr, visit_function,

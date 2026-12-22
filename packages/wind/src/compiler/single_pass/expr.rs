@@ -8,9 +8,11 @@ use smallvec::smallvec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::case_table::strict_key;
 use crate::compiler::emit::FixupKind;
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
+use crate::value::Value;
 
 use super::lexer::{P, Tk};
 use super::operand_scan::Operand;
@@ -539,7 +541,19 @@ impl SinglePass<'_> {
         label: usize,
         span: Span,
     ) -> R<()> {
+        let (left, right) = match (left, right) {
+            (constant @ Ev::Const(_), value) if op == Op::StrictEq => (value, constant),
+            operands => operands,
+        };
         let lreg = self.value_reg(left, span)?;
+        if op == Op::StrictEq
+            && let Some(constant) = self.strict_constant(&right)
+            && self
+                .ctx_mut()
+                .emit_constant_jump(lreg, constant, label, false, span)
+        {
+            return Ok(());
+        }
         let fused = match op {
             Op::Lt => Opcode::LtJmpFalse,
             Op::Le => Opcode::LeJmpFalse,
@@ -576,6 +590,16 @@ impl SinglePass<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Returns a constant operand in the form that all equal numbers share. NaN is not one,
+    /// because no value is equal to it.
+    pub(super) fn strict_constant(&mut self, ev: &Ev) -> Option<Value> {
+        match ev {
+            Ev::Const(CV::Str(units)) => Some(self.string_const_value(units)),
+            Ev::Const(cv) => cv_value(cv).and_then(strict_key),
+            _ => None,
+        }
     }
 
     pub(super) fn emit_binary_const_fused(
