@@ -155,12 +155,47 @@ fn range_sourced_parts(
             return out;
         }
     }
-    for (kind, text) in start_parts {
+    let has_date = start_parts.iter().any(|(kind, _)| {
+        matches!(
+            kind.as_str(),
+            "weekday" | "era" | "year" | "month" | "day" | "relatedYear" | "yearName"
+        )
+    });
+    let has_time = start_parts.iter().any(|(kind, _)| {
+        matches!(
+            kind.as_str(),
+            "dayPeriod" | "hour" | "minute" | "second" | "fractionalSecond" | "timeZoneName"
+        )
+    });
+    let mut prefix = 0;
+    let mut suffix = 0;
+    if has_date && has_time {
+        while prefix < start_parts.len()
+            && prefix < end_parts.len()
+            && start_parts[prefix] == end_parts[prefix]
+        {
+            prefix += 1;
+        }
+        while suffix < start_parts.len() - prefix
+            && suffix < end_parts.len() - prefix
+            && start_parts[start_parts.len() - 1 - suffix]
+                == end_parts[end_parts.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+    }
+    for (kind, text) in &start_parts[..prefix] {
+        out.push((kind.clone(), text.clone(), "shared"));
+    }
+    for (kind, text) in &start_parts[prefix..start_parts.len() - suffix] {
         out.push((kind.clone(), text.clone(), "startRange"));
     }
     out.push(("literal".to_owned(), " – ".to_owned(), "shared"));
-    for (kind, text) in end_parts {
+    for (kind, text) in &end_parts[prefix..end_parts.len() - suffix] {
         out.push((kind.clone(), text.clone(), "endRange"));
+    }
+    for (kind, text) in &end_parts[end_parts.len() - suffix..] {
+        out.push((kind.clone(), text.clone(), "shared"));
     }
     out
 }

@@ -5,6 +5,8 @@
 //! ECMA-402 `Intl` namespace, locale identifiers, and `Intl.Locale`.
 
 mod date_time_format;
+#[cfg(test)]
+mod gaps_tests;
 mod misc;
 mod number_format;
 
@@ -24,6 +26,7 @@ pub(super) const BRAND_SLOT: SymbolId = SymbolId(15);
 pub(super) const STATE_SLOT: SymbolId = SymbolId(16);
 pub(super) const BOUND_SLOT: SymbolId = SymbolId(17);
 const BOXED_SYMBOL_SLOT: SymbolId = SymbolId(18);
+pub(super) const INPUT_SLOT: SymbolId = SymbolId(19);
 pub(super) const BRAND_LOCALE: i32 = 1;
 pub(super) const BRAND_NUMBER_FORMAT: i32 = 2;
 pub(super) const BRAND_DATE_TIME_FORMAT: i32 = 3;
@@ -459,6 +462,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
         loc.language = mapped.to_owned(); loc.script = None; loc.region = None; loc.variants.clear();
     } else {
         canonicalize_language(&mut loc); canonicalize_region(&mut loc); canonicalize_variants(&mut loc);
+        misc::canonicalize_grandfathered_variants(&mut loc);
     }
     loc.variants.sort(); loc.keywords.sort_by(|a, b| a.0.cmp(&b.0)); loc.others.sort();
     loc.transformed = loc.transformed.take().map(|text| text.to_ascii_lowercase());
@@ -566,7 +570,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
             return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32))
         }
-        if own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, Value::from_object(id), atom) }
+        if own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
         if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(value) }
         match header.proto { Some(proto) => id = proto, None => return Ok(Value::UNDEFINED) }
     }
@@ -864,6 +868,9 @@ const OPTION_KEYS: &[&str] = &[
     let Some(id) = this.as_object() else { return Err(err(ErrorKind::TypeError, "not a Date")) };
     if vm.heap.kind_of(id) != ObjectKind::Date { return Err(err(ErrorKind::TypeError, "not a Date")) }
     let millis = f64::from_bits(vm.heap.header(id).payload);
+    if !millis.is_finite() {
+        return Ok(sval(vm, "Invalid Date"));
+    }
     let provided = arg(args, 1);
     let date_keys = ["weekday", "era", "year", "month", "day", "dateStyle"];
     let time_keys = ["dayPeriod", "hour", "minute", "second", "fractionalSecondDigits", "timeStyle"];

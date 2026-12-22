@@ -5,7 +5,7 @@
 //! `Intl.Segmenter` segmentation, iterators, and resolved options.
 
 use super::super::{
-    BRAND_SEGMENTER, DEFAULT_LOCALE, Host, STATE_SLOT, add_method, brand_state,
+    BRAND_SEGMENTER, DEFAULT_LOCALE, Host, INPUT_SLOT, STATE_SLOT, add_method, brand_state,
     canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum, hidden_value,
     install_constructor, join_fields, make_array_owned, new_object, object_proto,
     options_object_strict, receiver_for_call, set_data_prop,
@@ -13,10 +13,10 @@ use super::super::{
 use super::{split_state, supported_locales_of_common};
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
-use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, to_text, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::shape::PropertyFlags;
-use crate::value::Value;
+use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -51,7 +51,7 @@ fn is_combining(ch: char) -> bool {
         | 0x0F71..=0x0F84 | 0x0F86..=0x0F87 | 0x0F8D..=0x0FBC | 0x1F3FB..=0x1F3FF
         | 0x1100..=0x11FF | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
 }
-fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, bool)> {
+fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = Vec::new();
     let utf16_len = |byte: usize| text[..byte].encode_utf16().count();
@@ -64,50 +64,64 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, b
                 let (byte, ch) = chars[index];
                 let join = index > start && (is_combining(ch) || prev_zwj || ch == '\u{200d}');
                 if !join && index > start {
-                    out.push((
-                        utf16_len(start),
-                        utf16_len(byte),
-                        text[start..byte].to_owned(),
-                        false,
-                    ));
+                    out.push((utf16_len(start), utf16_len(byte), false));
                     start = byte;
                 }
                 prev_zwj = ch == '\u{200d}';
                 index += 1;
             }
             if start < text.len() {
-                out.push((
-                    utf16_len(start),
-                    utf16_len(text.len()),
-                    text[start..].to_owned(),
-                    false,
-                ));
+                out.push((utf16_len(start), utf16_len(text.len()), false));
             }
         }
         "word" => {
             let mut start = 0usize;
             let mut current_kind: Option<bool> = None;
+            let mut leading_combining = false;
             let mut index = 0usize;
             while index < chars.len() {
                 let (byte, ch) = chars[index];
-                let kind = ch.is_alphanumeric()
-                    || ch == '_'
-                    || (ch == '.'
-                        && index > 0
-                        && index + 1 < chars.len()
-                        && chars[index - 1].1.is_ascii_digit()
-                        && chars[index + 1].1.is_ascii_digit());
-                if let Some(prev) = current_kind
-                    && prev != kind
-                    && byte > start
-                {
-                    out.push((
-                        utf16_len(start),
-                        utf16_len(byte),
-                        text[start..byte].to_owned(),
-                        prev,
-                    ));
+                if ch == '\u{FFFD}' {
+                    if byte > start {
+                        out.push((
+                            utf16_len(start),
+                            utf16_len(byte),
+                            current_kind.unwrap_or(false),
+                        ));
+                    }
+                    let end_byte = byte + ch.len_utf8();
+                    out.push((utf16_len(byte), utf16_len(end_byte), false));
+                    start = end_byte;
+                    current_kind = None;
+                    leading_combining = false;
+                    index += 1;
+                    continue;
+                }
+                let combining = is_combining(ch);
+                if leading_combining && !combining && byte > start {
+                    out.push((utf16_len(start), utf16_len(byte), false));
                     start = byte;
+                    current_kind = None;
+                    leading_combining = false;
+                }
+                let kind = if combining {
+                    current_kind.unwrap_or(false)
+                } else {
+                    ch.is_alphanumeric()
+                        || ch == '_'
+                        || (ch == '.'
+                            && index > 0
+                            && index + 1 < chars.len()
+                            && chars[index - 1].1.is_ascii_digit()
+                            && chars[index + 1].1.is_ascii_digit())
+                };
+                if let Some(prev) = current_kind {
+                    if prev != kind && byte > start {
+                        out.push((utf16_len(start), utf16_len(byte), prev));
+                        start = byte;
+                    }
+                } else if combining {
+                    leading_combining = true;
                 }
                 current_kind = Some(kind);
                 index += 1;
@@ -116,7 +130,6 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, b
                 out.push((
                     utf16_len(start),
                     utf16_len(text.len()),
-                    text[start..].to_owned(),
                     current_kind.unwrap_or(false),
                 ));
             }
@@ -132,12 +145,7 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, b
                         next += 1
                     }
                     let end_byte = chars.get(next).map_or(text.len(), |(b, _)| *b);
-                    out.push((
-                        utf16_len(start),
-                        utf16_len(end_byte),
-                        text[start..end_byte].to_owned(),
-                        false,
-                    ));
+                    out.push((utf16_len(start), utf16_len(end_byte), false));
                     start = end_byte;
                     index = next;
                     continue;
@@ -145,32 +153,31 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, String, b
                 index += 1;
             }
             if start < text.len() {
-                out.push((
-                    utf16_len(start),
-                    utf16_len(text.len()),
-                    text[start..].to_owned(),
-                    false,
-                ));
+                out.push((utf16_len(start), utf16_len(text.len()), false));
             }
         }
     }
     out
 }
-fn segment_create(vm: &mut Vm, text: &str, granularity: &str) -> R<Value> {
+fn segment_create(vm: &mut Vm, input_id: StringId, text: &str, granularity: &str) -> R<Value> {
     let raw = split_segments(text, granularity);
     with_roots(vm, |vm| {
+        let input_value = Value::from_string(input_id);
+        vm.root_temp(input_value);
         let mut values = Vec::with_capacity(raw.len());
         let is_word = granularity == "word";
-        for (start, _end, segment, word_like) in raw {
+        for (start, end, word_like) in raw {
             let id = new_object(vm, object_proto(vm));
             let object = Value::from_object(id);
             vm.root_temp(object);
-            let segment_value = sval(vm, &segment);
+            let segment_id = vm
+                .heap
+                .strings
+                .slice(input_id, start as u32, (end - start) as u32);
+            let segment_value = Value::from_string(segment_id);
             vm.root_temp(segment_value);
             set_data_prop(vm, object, "segment", segment_value)?;
             set_data_prop(vm, object, "index", Value::from_i32(start as i32))?;
-            let input_value = sval(vm, text);
-            vm.root_temp(input_value);
             set_data_prop(vm, object, "input", input_value)?;
             if is_word {
                 set_data_prop(
@@ -184,12 +191,13 @@ fn segment_create(vm: &mut Vm, text: &str, granularity: &str) -> R<Value> {
         }
         let array = make_array_owned(vm, values)?;
         vm.root_temp(array);
-        let state = sval(vm, &format!("{granularity}\u{1f}{text}"));
+        let state = sval(vm, granularity);
         vm.root_temp(state);
         let array_id = array
             .as_object()
             .ok_or_else(|| err(ErrorKind::InternalError, "segments array missing"))?;
         super::super::define_hidden(vm, array_id, STATE_SLOT, state)?;
+        super::super::define_hidden(vm, array_id, INPUT_SLOT, input_value)?;
         let containing = super::super::make_native(vm, segment_containing, "containing", 1);
         vm.root_temp(containing);
         set_data_prop(vm, array, "containing", containing)?;
@@ -228,10 +236,13 @@ fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value])
     let state_value = hidden_value(vm, id, STATE_SLOT)
         .and_then(|value| value.as_string())
         .ok_or_else(|| err(ErrorKind::TypeError, "invalid segments receiver"))?;
-    let state = vm.heap.strings.to_rust_string_lossy(state_value);
-    let mut fields = state.split('\u{1f}');
-    let granularity = fields.next().unwrap_or("grapheme");
-    let text = fields.next().unwrap_or("");
+    let input_value = hidden_value(vm, id, INPUT_SLOT)
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid segments receiver"))?;
+    let input_id = input_value
+        .as_string()
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid segments receiver"))?;
+    let granularity = vm.heap.strings.to_rust_string_lossy(state_value);
+    let text = vm.heap.strings.to_rust_string_lossy(input_id);
     let number = to_num(vm, arg(args, 0))?;
     if number.is_infinite() {
         return Ok(Value::UNDEFINED);
@@ -241,30 +252,35 @@ fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value])
     } else {
         number.trunc() as i64
     };
-    if index < 0 || index >= text.encode_utf16().count() as i64 {
+    if index < 0 || index >= vm.heap.strings.len(input_id) as i64 {
         return Ok(Value::UNDEFINED);
     }
-    for (start, end, segment, word_like) in split_segments(text, granularity) {
+    for (start, end, word_like) in split_segments(&text, &granularity) {
         if index >= start as i64 && index < end as i64 {
-            let object_id = new_object(vm, object_proto(vm));
-            let object = Value::from_object(object_id);
-            vm.root_temp(object);
-            let segment_value = sval(vm, &segment);
-            vm.root_temp(segment_value);
-            set_data_prop(vm, object, "segment", segment_value)?;
-            set_data_prop(vm, object, "index", Value::from_i32(start as i32))?;
-            let input_value = sval(vm, text);
-            vm.root_temp(input_value);
-            set_data_prop(vm, object, "input", input_value)?;
-            if granularity == "word" {
-                set_data_prop(
-                    vm,
-                    object,
-                    "isWordLike",
-                    if word_like { TRUE } else { FALSE },
-                )?;
-            }
-            return Ok(object);
+            return with_roots(vm, |vm| {
+                let object_id = new_object(vm, object_proto(vm));
+                let object = Value::from_object(object_id);
+                vm.root_temp(object);
+                vm.root_temp(input_value);
+                let segment_id =
+                    vm.heap
+                        .strings
+                        .slice(input_id, start as u32, (end - start) as u32);
+                let segment_value = Value::from_string(segment_id);
+                vm.root_temp(segment_value);
+                set_data_prop(vm, object, "segment", segment_value)?;
+                set_data_prop(vm, object, "index", Value::from_i32(start as i32))?;
+                set_data_prop(vm, object, "input", input_value)?;
+                if granularity == "word" {
+                    set_data_prop(
+                        vm,
+                        object,
+                        "isWordLike",
+                        if word_like { TRUE } else { FALSE },
+                    )?;
+                }
+                Ok(object)
+            });
         }
     }
     Ok(Value::UNDEFINED)
@@ -272,9 +288,11 @@ fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value])
 fn segment_method(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_SEGMENTER)?;
     let fields = split_state(&state);
-    let text = to_text(vm, arg(args, 0))?;
+    let input_id = to_str(vm, arg(args, 0))?;
+    let text = vm.heap.strings.to_rust_string_lossy(input_id);
     segment_create(
         vm,
+        input_id,
         &text,
         fields.get(1).map(String::as_str).unwrap_or("grapheme"),
     )

@@ -19,8 +19,9 @@ pub(super) use display_names::install_display_names;
 pub(super) use duration::{DURATION_UNITS, duration_fractional_text, duration_values};
 pub(super) use list_format::{install_list_format, list_parts};
 pub(super) use locale_data::{
-    calendars_for_locale, collations_for_locale, hour_cycles_for_locale, maximize_id, minimize_id,
-    numbering_systems_for_locale, week_info_for_locale, zones_for_region,
+    calendars_for_locale, canonicalize_grandfathered_variants, collations_for_locale,
+    hour_cycles_for_locale, maximize_id, minimize_id, numbering_systems_for_locale,
+    week_info_for_locale, zones_for_region,
 };
 pub(super) use plural_rules::install_plural_rules;
 pub(super) use relative_time_format::install_relative_time_format;

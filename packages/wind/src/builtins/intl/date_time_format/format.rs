@@ -412,15 +412,28 @@ fn format_date_parts(config: &Config, parts: DateParts) -> Vec<(String, String)>
         return out;
     }
     if has_year && has_month && has_day && numeric_month {
-        push(
-            &mut out,
-            "month",
-            localize_text(&month_number_text(config, &parts)),
-        );
-        push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
-        push(&mut out, "literal", "/".to_owned());
-        push(&mut out, "year", localize_text(&year_text(config, &parts)));
+        let language = config.locale.split('-').next().unwrap_or("en");
+        if language == "de" {
+            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+            push(&mut out, "literal", ".".to_owned());
+            push(
+                &mut out,
+                "month",
+                localize_text(&month_number_text(config, &parts)),
+            );
+            push(&mut out, "literal", ".".to_owned());
+            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+        } else {
+            push(
+                &mut out,
+                "month",
+                localize_text(&month_number_text(config, &parts)),
+            );
+            push(&mut out, "literal", "/".to_owned());
+            push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+            push(&mut out, "literal", "/".to_owned());
+            push(&mut out, "year", localize_text(&year_text(config, &parts)));
+        }
         push_era(&mut out, config, era_text);
         return out;
     }

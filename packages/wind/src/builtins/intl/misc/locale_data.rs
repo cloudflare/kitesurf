@@ -4,7 +4,24 @@
 
 //! Likely subtags and locale-info data for `Intl.Locale`.
 
-const LIKELY: &str = "und:en:Latn:US en:en:Latn:US en_Shaw:en:Shaw:GB en_Arab:en:Arab:US en_Latn:en:Latn:US zh:zh:Hans:CN zh_TW:zh:Hant:TW zh_HK:zh:Hant:HK zh_MO:zh:Hant:MO zh_Hani:zh:Hani:CN zh_Hant:zh:Hant:TW ja:ja:Jpan:JP ko:ko:Kore:KR th:th:Thai:TH ru:ru:Cyrl:RU de:de:Latn:DE fr:fr:Latn:FR es:es:Latn:ES it:it:Latn:IT pt:pt:Latn:PT ar:ar:Arab:EG he:he:Hebr:IL hi:hi:Deva:IN bn:bn:Beng:BD ta:ta:Taml:IN te:te:Telu:IN ml:ml:Mlym:IN gu:gu:Gujr:IN pa:pa:Guru:IN ur:ur:Arab:PK fa:fa:Arab:IR tr:tr:Latn:TR vi:vi:Latn:VN id:id:Latn:ID ms:ms:Latn:MY fil:fil:Latn:PH sv:sv:Latn:SE no:no:Latn:NO nb:nb:Latn:NO nn:nn:Latn:NO da:da:Latn:DK fi:fi:Latn:FI nl:nl:Latn:NL pl:pl:Latn:PL cs:cs:Latn:CZ sk:sk:Latn:SK hu:hu:Latn:HU ro:ro:Latn:RO bg:bg:Cyrl:BG el:el:Grek:GR uk:uk:Cyrl:UA sr:sr:Cyrl:RS hr:hr:Latn:HR bs:bs:Latn:BA sl:sl:Latn:SI mk:mk:Cyrl:MK be:be:Cyrl:BY kk:kk:Cyrl:KZ ky:ky:Cyrl:KG uz:uz:Latn:UZ az:az:Latn:AZ hy:hy:Armn:AM ka:ka:Geor:GE am:am:Ethi:ET sw:sw:Latn:TZ af:af:Latn:ZA sa:sa:Deva:IN ps:ps:Arab:AF tg:tg:Cyrl:TJ mn:mn:Cyrl:MN my:my:Mymr:MM km:km:Khmr:KH lo:lo:Laoo:LA ne:ne:Deva:NP si:si:Sinh:LK ku:ku:Latn:TR pap:pap:Latn:CW aae:aae:Latn:IT hak:hak:Hans:CN hsn:hsn:Hans:CN jbo:jbo:Latn:GB xtg:xtg:Latn:GB gss:gss:Latn:GR und_Thai:th:Thai:TH und_Cyrl:bg:Cyrl:BG und_Arab:ar:Arab:EG und_Latn:en:Latn:US und_Hani:zh:Hani:CN und_Armn:hy:Armn:AM und_Geor:ka:Geor:GE und_US:en:Latn:US und_419:es:Latn:419 und_AT:de:Latn:AT und_GB:en:Latn:GB und_AQ:en:Latn:AQ und_150:en:Latn:150 und_DE:de:Latn:DE und_CW:pap:Latn:CW";
+const LIKELY: &str = "und:en:Latn:US en:en:Latn:US en_Shaw:en:Shaw:GB en_Arab:en:Arab:US en_Latn:en:Latn:US zh:zh:Hans:CN zh_TW:zh:Hant:TW zh_HK:zh:Hant:HK zh_MO:zh:Hant:MO zh_Hani:zh:Hani:CN zh_Hant:zh:Hant:TW ja:ja:Jpan:JP ko:ko:Kore:KR th:th:Thai:TH ru:ru:Cyrl:RU de:de:Latn:DE fr:fr:Latn:FR es:es:Latn:ES it:it:Latn:IT pt:pt:Latn:PT ar:ar:Arab:EG he:he:Hebr:IL hi:hi:Deva:IN bn:bn:Beng:BD ta:ta:Taml:IN te:te:Telu:IN ml:ml:Mlym:IN gu:gu:Gujr:IN pa:pa:Guru:IN ur:ur:Arab:PK fa:fa:Arab:IR tr:tr:Latn:TR vi:vi:Latn:VN id:id:Latn:ID ms:ms:Latn:MY fil:fil:Latn:PH sv:sv:Latn:SE no:no:Latn:NO nb:nb:Latn:NO nn:nn:Latn:NO da:da:Latn:DK fi:fi:Latn:FI nl:nl:Latn:NL pl:pl:Latn:PL cs:cs:Latn:CZ sk:sk:Latn:SK hu:hu:Latn:HU ro:ro:Latn:RO bg:bg:Cyrl:BG el:el:Grek:GR uk:uk:Cyrl:UA sr:sr:Cyrl:RS hr:hr:Latn:HR bs:bs:Latn:BA sl:sl:Latn:SI mk:mk:Cyrl:MK be:be:Cyrl:BY kk:kk:Cyrl:KZ ky:ky:Cyrl:KG uz:uz:Latn:UZ az:az:Latn:AZ hy:hy:Armn:AM hyw:hyw:Armn:AM aa:aa:Latn:ET ka:ka:Geor:GE am:am:Ethi:ET sw:sw:Latn:TZ af:af:Latn:ZA sa:sa:Deva:IN ps:ps:Arab:AF tg:tg:Cyrl:TJ mn:mn:Cyrl:MN my:my:Mymr:MM km:km:Khmr:KH lo:lo:Laoo:LA ne:ne:Deva:NP si:si:Sinh:LK ku:ku:Latn:TR pap:pap:Latn:CW aae:aae:Latn:IT hak:hak:Hans:CN hsn:hsn:Hans:CN jbo:jbo:Latn:001 gss:gss:Latn:GR und_Thai:th:Thai:TH und_Cyrl:bg:Cyrl:BG und_Arab:ar:Arab:EG und_Latn:en:Latn:US und_Hani:zh:Hani:CN und_Armn:hy:Armn:AM und_Geor:ka:Geor:GE und_US:en:Latn:US und_419:es:Latn:419 und_AT:de:Latn:AT und_GB:en:Latn:GB und_AQ:en:Latn:AQ und_150:en:Latn:150 und_DE:de:Latn:DE und_CW:pap:Latn:CW";
+
+pub(in super::super) fn canonicalize_grandfathered_variants(loc: &mut super::super::LocaleId) {
+    const ALIASES: &[(&str, &str, &str)] = &[
+        ("art", "lojban", "jbo"),
+        ("cel", "gaulish", "xtg"),
+        ("zh", "guoyu", "zh"),
+        ("zh", "hakka", "hak"),
+        ("zh", "xiang", "hsn"),
+    ];
+    for &(language, variant, replacement) in ALIASES {
+        if loc.language == language && loc.variants.iter().any(|existing| existing == variant) {
+            loc.language = replacement.to_owned();
+            loc.variants.retain(|existing| existing != variant);
+            break;
+        }
+    }
+}
 fn likely_entry(
     language: &str,
     script: Option<&str>,
