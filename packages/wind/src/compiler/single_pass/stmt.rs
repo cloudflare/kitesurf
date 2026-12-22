@@ -24,6 +24,32 @@ impl<'a> SinglePass<'a> {
             .is_some_and(|frame| frame.bindings.iter().any(|b| b.captured))
     }
 
+    pub(super) fn push_break_target(&mut self, brk: usize, cont: usize) {
+        let depth = self.ctx().scopes.len();
+        let f = self.ctx_mut();
+        f.break_stack.push((None, brk, cont));
+        f.break_depths.push(depth);
+    }
+
+    pub(super) fn pop_break_target(&mut self) {
+        let f = self.ctx_mut();
+        f.break_stack.pop();
+        f.break_depths.pop();
+    }
+
+    /// Closes the scopes that a jump to `break_stack[target]` leaves, because it skips the ends
+    /// of their blocks. The functions of all iterations would share one variable otherwise.
+    fn close_exited_scopes(&mut self, target: usize, span: Span) {
+        let depth = self.ctx().break_depths[target];
+        let func = self.cur_func;
+        let mut exited = depth..self.ctx().scopes.len();
+        let Some(outermost) = exited.find(|&scope| self.scope_captured(func, scope)) else {
+            return;
+        };
+        let start = self.ctx().scopes[outermost].start_reg;
+        self.emit_ext(ExtOp::CloseUpvals, u16::from(start), 0, span);
+    }
+
     pub(super) fn expect_semicolon(&mut self) -> R<()> {
         if self.at_p(P::Semicolon) {
             self.bump()?;
@@ -334,9 +360,9 @@ impl<'a> SinglePass<'a> {
         self.expect_p(P::LParen)?;
         self.parse_branch_false(end)?;
         self.expect_p(P::RParen)?;
-        self.ctx_mut().break_stack.push((None, end, start));
+        self.push_break_target(end, start);
         let result = self.parse_statement();
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.emit_jmp_label(start, span);
         self.bind_label(end);
@@ -350,9 +376,9 @@ impl<'a> SinglePass<'a> {
         let cont = self.new_label();
         let end = self.new_label();
         self.bind_label(start);
-        self.ctx_mut().break_stack.push((None, end, cont));
+        self.push_break_target(end, cont);
         let result = self.parse_statement();
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         result?;
         self.bind_label(cont);
         self.expect_kw(Kw::While)?;
@@ -446,9 +472,9 @@ impl<'a> SinglePass<'a> {
         let update_cp = self.checkpoint();
         let after_header = self.scan_after_for_header()?;
         self.restore(after_header);
-        self.ctx_mut().break_stack.push((None, end, update_label));
+        self.push_break_target(end, update_label);
         let body = self.parse_statement();
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         body?;
         let captured_loop = lexical_scope.is_some_and(|(scope_idx, _)| {
             let func_idx = self.cur_func;
@@ -561,6 +587,7 @@ impl<'a> SinglePass<'a> {
             .ok_or(())?;
         let (_, end, cont) = self.ctx().break_stack[index];
         self.escape_completion(index);
+        self.close_exited_scopes(index, span);
         self.emit_jmp_label(if is_continue { cont } else { end }, span);
         self.expect_semicolon()?;
         Ok(())
