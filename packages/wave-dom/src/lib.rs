@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
+use std::sync::atomic::AtomicBool;
 
 use arena::ChunkedArena;
 use cssparser::Parser as CssParser;
@@ -4604,33 +4605,31 @@ impl Document {
     ) -> bool {
         self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
-        let arc = self.build_stylesheet(css, media, base_url);
+        let entry = AuthorSheetEntry {
+            sheet: self.build_stylesheet(css, media, base_url),
+            owner: Some(node),
+            media: media.map(str::to_owned),
+            disabled: false,
+            has_has_selector: has_has,
+            has_sibling_selector: has_sibling,
+        };
+        self.insert_parsed_stylesheet(node, entry, index);
+        true
+    }
+
+    fn insert_parsed_stylesheet(&mut self, node: NodeId, entry: AuthorSheetEntry, index: usize) {
+        let sheet = DocumentStyleSheet(entry.sheet.clone());
         let insert_at = index.min(self.author_stylesheets.len());
         let before = self
             .author_stylesheets
             .get(insert_at)
             .map(|entry| DocumentStyleSheet(entry.sheet.clone()));
-        self.author_stylesheets.insert(
-            insert_at,
-            AuthorSheetEntry {
-                sheet: arc.clone(),
-                owner: Some(node),
-                media: media.map(str::to_owned),
-                disabled: false,
-                has_has_selector: has_has,
-                has_sibling_selector: has_sibling,
-            },
-        );
+        self.author_stylesheets.insert(insert_at, entry);
         self.recompute_selector_features();
         let guard = self.shared_lock.read();
         match before {
-            Some(before) => {
-                self.stylist
-                    .insert_stylesheet_before(DocumentStyleSheet(arc), before, &guard)
-            }
-            None => self
-                .stylist
-                .append_stylesheet(DocumentStyleSheet(arc), &guard),
+            Some(before) => self.stylist.insert_stylesheet_before(sheet, before, &guard),
+            None => self.stylist.append_stylesheet(sheet, &guard),
         }
         drop(guard);
         self.set_element_has_stylesheet(node, true);
@@ -4638,7 +4637,6 @@ impl Document {
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         self.bump_style_epoch();
-        true
     }
 
     /// Insert a stylesheet owned by `node` at an explicit cascade index.
@@ -4713,6 +4711,37 @@ impl Document {
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_stylesheet_entry(node, css, media, insert_at, base.as_ref());
+    }
+
+    /// Give the stylesheet owned by `node` another media list. The new sheet shares the parsed
+    /// rules, so nobody has to keep the text for a `media` that changes after the load.
+    pub fn set_linked_stylesheet_media(&mut self, node: NodeId, media: Option<&str>) -> bool {
+        let mut entries = self.author_stylesheets.iter();
+        let Some(old) = entries.find(|entry| entry.owner == Some(node)) else {
+            return false;
+        };
+        let guard = self.shared_lock.read();
+        let contents = old.sheet.contents.read_with(&guard).clone();
+        drop(guard);
+        let entry = AuthorSheetEntry {
+            sheet: ServoArc::new(Stylesheet {
+                contents: self.shared_lock.wrap(contents),
+                shared_lock: self.shared_lock.clone(),
+                media: self.parse_media_list(media),
+                disabled: AtomicBool::new(old.disabled),
+            }),
+            owner: Some(node),
+            media: media.map(str::to_owned),
+            disabled: old.disabled,
+            has_has_selector: old.has_has_selector,
+            has_sibling_selector: old.has_sibling_selector,
+        };
+        self.remove_stylesheet_for_node(node);
+        let len = self.author_stylesheets.len();
+        let insert_at =
+            self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
+        self.insert_parsed_stylesheet(node, entry, insert_at);
+        true
     }
 
     /// Remove every stylesheet owned by `node` from the document or its shadow root.
