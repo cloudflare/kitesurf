@@ -243,8 +243,8 @@ struct RealmState { intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_
 #[rustfmt::skip]
 impl RealmState {
     fn empty() -> Self { Self { intrinsics: Intrinsics::default(), globals: Vec::new(), global_index: FxHashMap::default(), global_object: None, hidden_globals: FxHashMap::default() } }
-    fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding { atom, value, defined: true })) }
-    fn declare(&mut self, atom: Atom, value: Value) { if let Some(&slot) = self.global_index.get(&atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding { atom, value, defined: true }); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
+    fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding::new(atom, value, true))) }
+    fn declare(&mut self, atom: Atom, value: Value) { if let Some(&slot) = self.global_index.get(&atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding::new(atom, value, true)); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
 }
 #[rustfmt::skip]
 #[derive(Clone, Copy)]
@@ -255,7 +255,7 @@ struct RealmTable { realms: Vec<RealmState>, active: usize, thrower: Option<Valu
 thread_local! { static REALMS: RefCell<RealmTable> = const { RefCell::new(RealmTable { realms: Vec::new(), active: 0, thrower: None, factory: None, own_keys: None, define_prop: None, set_proto: None, reflect_construct: None, wrappers: Vec::new(), agents: false }) }; }
 
 #[rustfmt::skip]
-fn take_vm_realm(vm: &mut Vm) -> RealmState { RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take(), hidden_globals: vm.replace_hidden_globals(FxHashMap::default()) } }
+fn take_vm_realm(vm: &mut Vm) -> RealmState { vm.resolve_globals_by_name(); RealmState { intrinsics: vm.intrinsics, globals: std::mem::take(&mut vm.globals), global_index: std::mem::take(&mut vm.global_index), global_object: vm.global_object.take(), hidden_globals: vm.replace_hidden_globals(FxHashMap::default()) } }
 #[rustfmt::skip]
 fn install_realm(vm: &mut Vm, state: RealmState) { vm.intrinsics = state.intrinsics; vm.globals = state.globals; vm.global_index = state.global_index; vm.global_object = state.global_object; let _ = vm.replace_hidden_globals(state.hidden_globals); }
 #[rustfmt::skip]

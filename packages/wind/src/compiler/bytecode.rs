@@ -81,11 +81,15 @@ pub enum Opcode {
     CmpImmJmp = 58,
     CmpPrimJmp = 59,
     CompileLazy = 60,
+    /// Global accesses that have resolved their name. Only the running VM writes these two over
+    /// `GetGlobalIc` and `SetGlobalIc`, because their operand is a slot of its global table.
+    GetGlobalSlot = 61,
+    SetGlobalSlot = 62,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 61;
+    pub const COUNT: usize = 63;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -151,6 +155,8 @@ impl Opcode {
             58 => Self::CmpImmJmp,
             59 => Self::CmpPrimJmp,
             60 => Self::CompileLazy,
+            61 => Self::GetGlobalSlot,
+            62 => Self::SetGlobalSlot,
             _ => Self::Invalid,
         }
     }
@@ -922,6 +928,10 @@ impl ChunkArena {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
+        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
     }
 
     pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {

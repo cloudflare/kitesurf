@@ -276,7 +276,8 @@ fn instruction_words(op: Opcode) -> usize {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => 2,
+        | Opcode::CmpPrimJmp
+        | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
 }

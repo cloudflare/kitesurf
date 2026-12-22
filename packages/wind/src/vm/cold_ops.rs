@@ -21,6 +21,8 @@ use super::{
 
 mod call_spread;
 mod define;
+mod globals;
+pub(super) use globals::{read_global, write_global};
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
@@ -34,8 +36,7 @@ mod with_env;
 use define::{define_accessor_prop, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
-    GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
-    tdz_error,
+    GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
 
@@ -440,23 +441,8 @@ fn run_ext(
             }
         }
         ExtOp::SetGlobalIc => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
-            };
-            let value = read_reg(vm, base, args.reg0());
-            let atom = match chunk_atom(vm, chunk, args.atom16()) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let strict = vm
-                .frames
-                .last()
-                .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
-            match direct_eval::assign_global_identifier(vm, host, atom, value, strict) {
-                Ok(_) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = write_global(vm, host, args.reg0(), args.atom16(), instr_pc);
+            from_op_result(result)
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
             let chunk = match top_chunk(vm) {
@@ -475,6 +461,8 @@ fn run_ext(
                 }
                 direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
             });
+            // A lexical declaration can take over a name that was a property until then.
+            vm.forget_place(atom);
             match declared {
                 Ok(()) => ExtOutcome::Continue,
                 Err(error) => error_outcome(vm, instr_pc, error),

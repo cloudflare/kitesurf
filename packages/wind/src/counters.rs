@@ -17,10 +17,11 @@ pub(crate) enum Event {
     StatefulFunction,
     NestedRun,
     SlowInstanceOf,
+    GlobalMiss,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u32>; 8] = const { [const { Cell::new(0) }; 8] };
+    static COUNTS: [Cell<u32>; 9] = const { [const { Cell::new(0) }; 9] };
 }
 
 pub(crate) fn count(event: Event) {
