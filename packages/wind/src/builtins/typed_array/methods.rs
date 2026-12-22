@@ -590,6 +590,10 @@ pub(super) fn ta_set(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let parts = resolve_ta(vm, this)?;
+    if buffer_is_immutable(vm, parts.buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     let offset_value = arg(args, 1);
     let offset_int = if offset_value.is_undefined() {
         0.0

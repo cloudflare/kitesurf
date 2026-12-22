@@ -47,6 +47,17 @@ fn shared_array_buffer_slice_uses_species_constructor() {
 }
 
 #[test]
+fn set_rejects_an_immutable_buffer_before_reading_its_arguments() {
+    check(
+        "var calls=[];var ta=new Uint8Array(new ArrayBuffer(4).transferToImmutable());\
+         try{ta.set({get length(){calls.push('length');return 1}},\
+         {valueOf(){calls.push('offset');return 1}});calls.push('no')}\
+         catch(e){calls.push(e.constructor.name)}calls.join(',')",
+        "TypeError",
+    );
+}
+
+#[test]
 fn set_checks_offset_then_target_and_wraps_primitives() {
     check(
         "var ta=new Int32Array(4);Number.prototype.length=4;Number.prototype[3]=-1;\
