@@ -12,21 +12,20 @@ use rustc_hash::FxHashSet;
 use selectors::parser::Selector;
 use servo_arc::Arc as ServoArc;
 use style::invalidation::stylesheets::RuleChangeKind;
-use style::properties::{ComputedValues, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId};
+use style::properties::ComputedValues;
 use style::selector_parser::{PseudoElement, SelectorImpl};
-use style::shared_lock::{Locked, SharedRwLockReadGuard};
+use style::shared_lock::SharedRwLockReadGuard;
 use style::stylesheets::{CssRule, DocumentStyleSheet, StylesheetContents};
 use style::Atom;
+use url::Url;
 
+use crate::linked_rules::SheetSource;
 use crate::selector_features::SelectorFeatures;
 use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
 
 /// What tells the rules of a `<style>` apart when its text changes: a hash of the text of each
 /// rule, in their order. Keeping the text itself would double what a sheet needs.
-pub(crate) struct RuleTexts {
-    hashes: Vec<u64>,
-    may_count: bool,
-}
+pub(crate) struct RuleTexts(Vec<u64>);
 
 impl RuleTexts {
     /// Returns `None` when the rules do not line up with the text, as when a compat rule was added
@@ -39,10 +38,7 @@ impl RuleTexts {
         let texts = split_rules(css);
         let made = rules_by_text(&texts, contents.rules(guard), guard)?;
         let valid = texts.iter().zip(&made).filter(|(_, rule)| rule.is_some());
-        Some(Self {
-            hashes: valid.map(|(text, _)| text.hash()).collect(),
-            may_count: mentions_counters(css),
-        })
+        Some(Self(valid.map(|(text, _)| text.hash()).collect()))
     }
 }
 
@@ -150,36 +146,6 @@ fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
     kept
 }
 
-fn mentions_counters(css: &str) -> bool {
-    css.as_bytes()
-        .windows(8)
-        .any(|window| window.eq_ignore_ascii_case(b"counter-"))
-}
-
-/// Layout reads counter properties from the text of the page's `<style>` elements, where a rule
-/// counts even if another one overrides it. No computed style shows that such a rule changed.
-fn sets_counters(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
-    let block = match rule {
-        CssRule::Style(rule) => Some(&rule.read_with(guard).block),
-        CssRule::NestedDeclarations(rule) => Some(&rule.read_with(guard).block),
-        _ => None,
-    };
-    let counts = |block: &ServoArc<Locked<PropertyDeclarationBlock>>| {
-        [
-            LonghandId::CounterReset,
-            LonghandId::CounterIncrement,
-            LonghandId::CounterSet,
-        ]
-        .into_iter()
-        .any(|id| {
-            let id = PropertyDeclarationId::Longhand(id);
-            block.read_with(guard).contains(id)
-        })
-    };
-    let children = rule.children(guard);
-    block.is_some_and(counts) || children.iter().any(|child| sets_counters(child, guard))
-}
-
 /// Whether Stylo finds every element that `rule` can affect. It has no answer for the other kinds
 /// of rules, or one that leaves out what they do to layout.
 fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
@@ -213,31 +179,27 @@ fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
 }
 
 impl Document {
-    /// How the text `css` changes the rules of the sheet that `node` has. `None` asks for a new
+    /// How `source` changes the rules of the sheet that `node` has. `None` asks for a new
     /// sheet: there is none yet, or its rules would not be read today as they were then.
-    pub(crate) fn rule_change(
-        &self,
-        node: NodeId,
-        media: Option<&str>,
-        css: &str,
-    ) -> Option<RuleChange> {
+    pub(crate) fn rule_change(&self, node: NodeId, source: &SheetSource) -> Option<RuleChange> {
         let mut entries = self.author_stylesheets.iter();
         let index = entries.position(|entry| entry.owner == Some(node))?;
         let entry = &self.author_stylesheets[index];
         let old = entry.rule_texts.as_ref()?;
         let guard = self.shared_lock.read();
         let contents = entry.sheet.contents.read_with(&guard);
-        let is_current = !entry.disabled && entry.media.as_deref() == media;
-        if !is_current || !self.parses_like(contents) {
+        let base = source.base.as_ref();
+        let is_current = !entry.disabled && entry.media == source.media;
+        if !is_current || !self.parses_like(contents, base) {
             return None;
         }
-        let texts = split_rules(css);
+        let texts = split_rules(&source.css);
         let hashes: Vec<u64> = texts.iter().map(RuleText::hash).collect();
-        let kept = align(&old.hashes, &hashes);
+        let kept = align(&old.0, &hashes);
         let unknown = texts.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
         let unknown: Vec<&str> = unknown.map(|(text, _)| text.css).collect();
         let new_css = unknown.join("\n");
-        let (made, added_features) = self.parse_rules(&new_css, unknown.len(), &guard)?;
+        let (made, added_features) = self.parse_rules(&new_css, unknown.len(), base, &guard)?;
 
         let old_rules = contents.rules(&guard);
         let added = made.iter().flatten().cloned().collect();
@@ -251,10 +213,7 @@ impl Document {
         let (hashes, rules) = valid.filter_map(|(hash, rule)| Some((hash, rule?))).unzip();
         Some(RuleChange {
             index,
-            texts: RuleTexts {
-                hashes,
-                may_count: old.may_count || mentions_counters(&new_css),
-            },
+            texts: RuleTexts(hashes),
             rules,
             added,
             removed,
@@ -269,18 +228,19 @@ impl Document {
         &self,
         css: &str,
         count: usize,
+        base: Option<&Url>,
         guard: &SharedRwLockReadGuard,
     ) -> Option<(Vec<Option<CssRule>>, SelectorFeatures)> {
-        let sheet = self.build_stylesheet(css, None, None);
+        let sheet = self.build_stylesheet(css, None, base);
         let contents = sheet.contents.read_with(guard);
         let made = rules_by_text(&split_rules(css), contents.rules(guard), guard)?;
-        let is_usable = made.len() == count && self.parses_like(contents);
+        let is_usable = made.len() == count && self.parses_like(contents, base);
         is_usable.then(|| (made, self.selector_features(&sheet)))
     }
 
-    fn parses_like(&self, contents: &StylesheetContents) -> bool {
+    fn parses_like(&self, contents: &StylesheetContents, base: Option<&Url>) -> bool {
         let namespaces = &contents.namespaces;
-        contents.url_data == self.url_extra_data
+        contents.url_data == self.sheet_url_data(base)
             && contents.quirks_mode == self.quirks_mode
             && namespaces.default.is_none()
             && namespaces.prefixes.is_empty()
@@ -361,7 +321,7 @@ impl Document {
     fn is_local_change(&self, change: &RuleChange) -> bool {
         let guard = self.shared_lock.read();
         let rules = change.added.iter().chain(&change.removed);
-        self.are_local(rules, change.texts.may_count, &guard)
+        self.are_local(rules, &guard)
     }
 
     /// Whether all that a sheet does when it comes or goes is to restyle the elements that Stylo
@@ -369,8 +329,7 @@ impl Document {
     pub(crate) fn is_local_sheet(&self, entry: &AuthorSheetEntry) -> bool {
         let guard = self.shared_lock.read();
         let rules = entry.sheet.contents.read_with(&guard).rules(&guard);
-        let texts = entry.rule_texts.as_ref();
-        texts.is_some_and(|texts| self.are_local(rules.iter(), texts.may_count, &guard))
+        entry.rule_texts.is_some() && self.are_local(rules.iter(), &guard)
     }
 
     /// Whether these rules change nothing but the styles of elements that Stylo finds for them.
@@ -378,7 +337,6 @@ impl Document {
     fn are_local<'r>(
         &self,
         rules: impl Iterator<Item = &'r CssRule>,
-        may_count: bool,
         guard: &SharedRwLockReadGuard,
     ) -> bool {
         if self.full_restyle_needed {
@@ -388,7 +346,7 @@ impl Document {
         for rule in rules {
             if let CssRule::Keyframes(rule) = rule {
                 keyframes.insert(rule.read_with(guard).name.as_atom().clone());
-            } else if !is_judged(rule, guard) || (may_count && sets_counters(rule, guard)) {
+            } else if !is_judged(rule, guard) {
                 return false;
             }
         }

@@ -5,7 +5,7 @@
 //! A rule that a script adds to a `<style>` costs what the elements it matches cost, and leaves
 //! the page as if the rule had been there from the start. So does a rule that goes away.
 
-use super::restyle_without_layout::{differences, laid_out, passes, view, BODY, RULES};
+use super::restyle_without_layout::{differences, laid_out, passes, view, BODY, RULES, SIZE};
 use crate::test_support::query_selector_id;
 use crate::wave_doc::FLUSH_VISITS;
 use crate::DomHandle;
@@ -116,7 +116,7 @@ struct Sheet {
     write: fn(dom: &DomHandle, old: &str, rules: &str),
 }
 
-const SHEETS: [Sheet; 2] = [
+const SHEETS: [Sheet; 4] = [
     Sheet {
         name: "style",
         open: open_style,
@@ -126,6 +126,16 @@ const SHEETS: [Sheet; 2] = [
         name: "adopted",
         open: open_adopted,
         write: write_adopted,
+    },
+    Sheet {
+        name: "linked",
+        open: open_linked,
+        write: write_linked,
+    },
+    Sheet {
+        name: "linked and edited before",
+        open: open_edited_link,
+        write: write_linked,
     },
 ];
 
@@ -171,6 +181,40 @@ fn write_adopted(dom: &DomHandle, old: &str, rules: &str) {
         Some(added) => dom.append_node_text(dom.child_ids(mirror)[0], added),
         None => dom.set_node_text(mirror, &format!("i{{}}{rules}")),
     };
+    assert!(is_written);
+}
+
+fn open_linked(rules: &str, body: &str) -> DomHandle {
+    let html =
+        format!("<!doctype html><style>{RULES}</style><link rel=stylesheet href=/a.css>{body}");
+    let dom = DomHandle::new(&html, "https://test.example/");
+    dom.set_viewport(SIZE, SIZE);
+    let css = format!("i{{}}{rules}");
+    assert!(dom.deliver_resource(1, css.into_bytes()));
+    dom.resolve_layout();
+    dom
+}
+
+fn open_edited_link(rules: &str, body: &str) -> DomHandle {
+    let dom = open_linked(rules, body);
+    assert!(dom.set_linked_rules(query_selector_id(&dom, "link"), linked_rules(rules)));
+    dom.resolve_layout();
+    dom
+}
+
+fn linked_rules(rule: &str) -> Vec<String> {
+    let rules = ["i{}", rule].into_iter();
+    let rules = rules.filter(|rule| !rule.is_empty());
+    rules.map(str::to_owned).collect()
+}
+
+/// Like the page does it: the one rule that changed, or all of them if the engine has none yet.
+/// The sheets here have one rule besides the first.
+fn write_linked(dom: &DomHandle, old: &str, rule: &str) {
+    let link = query_selector_id(dom, "link");
+    let changed = linked_rules(rule).into_iter().nth(1);
+    let is_written = dom.splice_linked_rule(link, 1, u32::from(!old.is_empty()), changed)
+        || dom.set_linked_rules(link, linked_rules(rule));
     assert!(is_written);
 }
 

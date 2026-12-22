@@ -13,6 +13,7 @@ mod css_compat;
 pub mod element;
 pub mod flat_tree;
 pub mod parse;
+mod linked_rules;
 mod presentational_hints;
 mod rule_change;
 mod selector_features;
@@ -27,6 +28,7 @@ pub mod ua_css;
 mod url_target_tests;
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::cell::Cell;
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
@@ -383,6 +385,8 @@ pub(crate) struct RareDocumentData {
     pub style_text_epoch: u32,
     pub pending_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
+    pub linked_loads: u32,
+    pub edited_links: FxHashMap<NodeId, Vec<String>>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
@@ -444,6 +448,8 @@ impl Default for RareDocumentData {
             style_text_epoch: 0,
             pending_style_elements: Vec::new(),
             linked_stylesheet_urls: FxHashMap::default(),
+            linked_loads: 0,
+            edited_links: FxHashMap::default(),
             marker_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
@@ -509,6 +515,7 @@ pub(crate) struct AuthorSheetEntry {
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
     pub rule_texts: Option<rule_change::RuleTexts>,
+    pub load: u32,
 }
 
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
@@ -4515,6 +4522,13 @@ impl Document {
         ServoArc::new(self.shared_lock.wrap(list))
     }
 
+    fn sheet_url_data(&self, base_url: Option<&Url>) -> UrlExtraData {
+        match base_url {
+            Some(url) => UrlExtraData::from(url.clone()),
+            None => self.url_extra_data.clone(),
+        }
+    }
+
     fn build_stylesheet(
         &self,
         css: &str,
@@ -4525,13 +4539,9 @@ impl Document {
         SHEET_PARSES.set(SHEET_PARSES.get() + 1);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css);
         let css = rewritten.as_deref().unwrap_or(css);
-        let url_data = match base_url {
-            Some(url) => UrlExtraData::from(url.clone()),
-            None => self.url_extra_data.clone(),
-        };
         let sheet = Stylesheet::from_str(
             css,
-            url_data,
+            self.sheet_url_data(base_url),
             Origin::Author,
             self.parse_media_list(media),
             self.shared_lock.clone(),
@@ -4561,6 +4571,7 @@ impl Document {
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts: None,
+            load: 0,
         });
         self.recompute_selector_features();
         self.full_restyle_needed = true;
@@ -4574,12 +4585,6 @@ impl Document {
     pub fn author_stylesheets(&self) -> impl Iterator<Item = &ServoArc<Stylesheet>> {
         debug_assert!(!self.has_pending_style_elements(), "unsettled sheets");
         self.author_stylesheets.iter().map(|entry| &entry.sheet)
-    }
-
-    /// Whether the document has author stylesheets, counting those that are not parsed yet.
-    /// Layout asks this, and it runs without a style resolution while a critical sheet loads.
-    pub fn has_author_stylesheets(&self) -> bool {
-        !self.author_stylesheets.is_empty() || self.has_pending_style_elements()
     }
 
     fn author_counter_styles(
@@ -4661,7 +4666,8 @@ impl Document {
     pub fn stylesheet_disabled(&self, node: NodeId) -> bool {
         // A changed `<style>` gets a new sheet, which starts out enabled. The entry in the list is
         // the one that the pending parse replaces.
-        !self.is_style_pending(node)
+        let starts_over = self.is_style_pending(node) && self.linked_sheet(node).is_none();
+        !starts_over
             && self
                 .author_stylesheets
                 .iter()
@@ -4715,6 +4721,7 @@ impl Document {
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts: None,
+            load: 0,
         };
         self.insert_parsed_stylesheet(node, entry, index);
         self.restyle_for_new_sheet();
@@ -4816,6 +4823,13 @@ impl Document {
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_stylesheet_entry(node, css, media, insert_at, base.as_ref());
+        let rare = self.rare_doc_mut();
+        rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
+        let load = rare.linked_loads;
+        let mut entries = self.author_stylesheets.iter_mut();
+        if let Some(entry) = entries.find(|entry| entry.owner == Some(node)) {
+            entry.load = load;
+        }
     }
 
     /// Give the stylesheet owned by `node` another media list. The new sheet shares the parsed
@@ -4842,6 +4856,7 @@ impl Document {
             has_has_selector: old.has_has_selector,
             has_sibling_selector: old.has_sibling_selector,
             rule_texts: None,
+            load: old.load,
         };
         self.remove_stylesheet_for_node(node);
         let len = self.author_stylesheets.len();
@@ -4864,6 +4879,9 @@ impl Document {
     /// Remove every stylesheet owned by `node` from the document or its shadow root.
     pub fn remove_stylesheet_for_node(&mut self, node: NodeId) -> bool {
         let was_pending = self.forget_pending_style(node);
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.edited_links.remove(&node);
+        }
         self.remove_parsed_stylesheet(node) || was_pending
     }
 
@@ -5122,6 +5140,10 @@ impl Document {
             self.remove_stylesheet_for_node(node);
             return;
         }
+        self.queue_sheet(node);
+    }
+
+    fn queue_sheet(&mut self, node: NodeId) {
         let pending = &mut self.rare_doc_mut().pending_style_elements;
         if !pending.contains(&node) {
             pending.push(node);
@@ -5129,8 +5151,8 @@ impl Document {
         self.damage.insert(Damage::STYLE);
     }
 
-    /// Parse the sheets of the `<style>` elements that changed. Every reader of the sheet lists
-    /// goes through this first, and so does every change to what a parse depends on.
+    /// Parse the sheets of the `<style>` elements and links that changed. Every reader of the sheet
+    /// lists goes through this first, and so does every change to what a parse depends on.
     pub fn settle_style_elements(&mut self) {
         if !self.has_pending_style_elements() {
             return;
@@ -5139,8 +5161,8 @@ impl Document {
         // reversal keeps the order of the changes, in which a sheet mostly goes last in its list.
         self.rare_doc_mut().pending_style_elements.reverse();
         while let Some(node) = self.rare_doc_mut().pending_style_elements.pop() {
-            if self.style_element_applies(node) {
-                self.parse_style_element(node);
+            if self.linked_sheet(node).is_some() || self.style_element_applies(node) {
+                self.parse_owned_sheet(node);
             }
         }
     }
@@ -5192,18 +5214,26 @@ impl Document {
         }
     }
 
-    fn parse_style_element(&mut self, node: NodeId) {
-        let media = self.attr(node, &local_name!("media")).map(str::to_owned);
-        let css = self.collect_element_text(node);
-        if let Some(change) = self.rule_change(node, media.as_deref(), &css) {
-            drop(css);
+    fn parse_owned_sheet(&mut self, node: NodeId) {
+        let source = self.sheet_source(node);
+        if let Some(change) = self.rule_change(node, &source) {
+            drop(source);
             self.apply_rule_change(change);
             self.trim_style_text(node);
             return;
         }
-        let shadow = self.containing_shadow_root_for(node);
+        let linked_rules::SheetSource { css, media, base } = source;
+        // An edit leaves a linked sheet what it was: disabled or not, and in the document's list
+        // even if the link is in a shadow tree.
+        let linked = self.linked_sheet(node);
+        let (load, is_disabled) = linked.map_or((0, false), |entry| (entry.load, entry.disabled));
+        let shadow = match load {
+            0 => self.containing_shadow_root_for(node),
+            _ => None,
+        };
         let references = attr_references::AttrReferences::in_css(&css);
-        let sheet = self.build_stylesheet(&css, media.as_deref(), None);
+        let sheet = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+        sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let guard = self.shared_lock.read();
         let contents = sheet.contents.read_with(&guard);
@@ -5228,10 +5258,11 @@ impl Document {
             sheet,
             owner: Some(node),
             media,
-            disabled: false,
+            disabled: is_disabled,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
             rule_texts,
+            load,
         };
         let is_local = self.is_local_sheet(&entry);
         let len = self.author_stylesheets.len();
@@ -7604,9 +7635,18 @@ struct CachedUaSheets {
     quirks: ServoArc<Stylesheet>,
 }
 
-fn cached_ua_sheets() -> &'static CachedUaSheets {
-    static UA: std::sync::OnceLock<CachedUaSheets> = std::sync::OnceLock::new();
-    UA.get_or_init(|| {
+thread_local! {
+    // Every document takes the lock of these sheets, and a rule change writes under it. Tests run
+    // side by side on threads, where one lock for all of them would make those writes panic.
+    static UA_SHEETS: Rc<CachedUaSheets> = Rc::new(CachedUaSheets::parse());
+}
+
+fn cached_ua_sheets() -> Rc<CachedUaSheets> {
+    UA_SHEETS.with(Rc::clone)
+}
+
+impl CachedUaSheets {
+    fn parse() -> Self {
         let lock = SharedRwLock::new();
         let url = Url::parse("about:ua").expect("static URL must parse");
         let build = |css: &str| {
@@ -7630,13 +7670,13 @@ fn cached_ua_sheets() -> &'static CachedUaSheets {
         );
         let scripting = build(&scripting_css);
         let quirks = build(ua_css::QUIRKS_UA_CSS);
-        CachedUaSheets {
+        Self {
             lock,
             base,
             scripting,
             quirks,
         }
-    })
+    }
 }
 
 /// What the fragment of `url` can name: the fragment as written, then percent-decoded when that
@@ -8591,7 +8631,7 @@ mod tests {
         doc.add_author_stylesheet("p { color: blue; }");
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();
-        doc.update_style_element(style);
+        assert!(doc.set_text(text, "@font-face { font-family: a; src: url(a) }"));
         doc.settle_style_elements();
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();

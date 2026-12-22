@@ -243,7 +243,6 @@ fn readers_outside_a_style_resolution_see_a_pending_sheet() {
     let (mut doc, style, text) = page();
     set(&mut doc, style, "type", "text/plain");
     assert!(!doc.owns_stylesheet(style));
-    assert!(!doc.has_author_stylesheets());
     append(
         &mut doc,
         text,
@@ -252,7 +251,6 @@ fn readers_outside_a_style_resolution_see_a_pending_sheet() {
     append(&mut doc, text, "#a::before { content: attr(title) }");
     assert!(doc.remove_attr(style, &LocalName::from("type"), NamespaceId::None));
     assert!(doc.owns_stylesheet(style));
-    assert!(doc.has_author_stylesheets());
 
     assert_eq!(doc.collect_font_face_rules().len(), 1);
 
@@ -285,6 +283,8 @@ fn only_rules_whose_elements_are_known_are_local() {
         "@layer one, two;",
         "@keyframes unused { to { color: red } }",
         "#a { color: red } } #b { color: red }",
+        "#a { counter-increment: n }",
+        "@media screen { #a { counter-reset: n } }",
     ];
     let page_wide = [
         "@font-face { font-family: f; src: url(f.woff2) }",
@@ -295,8 +295,6 @@ fn only_rules_whose_elements_are_known_are_local() {
         "p::first-line { color: red }",
         "p::first-letter { color: red }",
         "::selection { color: red }",
-        "#a { counter-increment: n }",
-        "@media screen { #a { counter-reset: n } }",
     ];
     for (rules, expected) in [(&local[..], true), (&page_wide[..], false)] {
         for rule in rules {
@@ -419,17 +417,21 @@ fn a_rule_and_the_class_it_matches_can_change_in_one_step() {
 #[test]
 fn an_animation_in_a_shadow_tree_goes_on_after_a_rule_change() {
     let mut doc = Document::from_html(
-        "<!doctype html><style id=s>@keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
-         </style><body><div id=host></div></body>",
+        "<!doctype html><style id=s>i { color: blue }</style><body><div id=host></div></body>",
     );
     let text = doc.last_child(by_id(&doc, "s")).expect("style text");
     let host = by_id(&doc, "host");
     let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+    let shadow = shadow.expect("shadow root");
+    let sheet = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+    let rules = doc.create_text("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
+    assert!(doc.append_child(sheet, rules));
+    assert!(doc.append_child(shadow, sheet));
     let outer = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
     let inner = doc.create_element(LocalName::from("p"), NamespaceId::Html, None);
     set(&mut doc, inner, "style", "animation: fade 10s linear");
     assert!(doc.append_child(outer, inner));
-    assert!(doc.append_child(shadow.expect("shadow root"), outer));
+    assert!(doc.append_child(shadow, outer));
     let opacity = |doc: &mut Document, now: f64| {
         doc.resolve_styles_at(now);
         let style = doc.computed_style(inner).expect("computed style");
@@ -441,6 +443,19 @@ fn an_animation_in_a_shadow_tree_goes_on_after_a_rule_change() {
     for (now, expected) in [(2.0, 2.0), (3.0, 3.0), (4.0, 4.0)] {
         assert_eq!(opacity(&mut doc, now), expected, "at {now} seconds");
     }
+}
+
+#[test]
+fn a_counter_style_without_symbols_does_not_replace_an_earlier_one() {
+    let (mut doc, _, text) = page();
+    let whole = "@counter-style c { system: cyclic; symbols: x }";
+    append(&mut doc, text, whole);
+    append(&mut doc, text, "@counter-style c { system: cyclic }");
+    doc.resolve_styles();
+    let has_symbols =
+        |rule: &style::stylesheets::CounterStyleRule| rule.descriptors().symbols.is_some();
+    let shown = doc.with_counter_style_rule(&Atom::from("c"), has_symbols);
+    assert_eq!(shown, Some(true));
 }
 
 #[test]

@@ -1123,6 +1123,27 @@ impl OuterHtmlStream {
     }
 }
 
+impl DomHandle {
+    fn edit_linked_rules(
+        &self,
+        node_id: u32,
+        edit: impl FnOnce(&mut Document, NodeId) -> bool,
+    ) -> bool {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return false;
+        };
+        let has_changed = edit(&mut doc.dom, internal_id);
+        drop(doc);
+        if has_changed {
+            self.layout_dirty.set(true);
+        }
+        has_changed
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     /// Starts [`OuterHtmlStream`] with the marker and doctype rule of `outerHTMLBytes`. Returns
@@ -1328,6 +1349,40 @@ impl DomHandle {
             self.force_full_restyle();
         }
         true
+    }
+
+    /// The number of the load that the sheet of the link `node_id` came from, 0 while it has none.
+    /// Rules read from an earlier load are out of date.
+    #[wasm_bindgen(js_name = "linkedSheetLoad")]
+    pub fn linked_sheet_load(&self, node_id: u32) -> u32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return 0;
+        };
+        self.doc
+            .try_borrow()
+            .map_or(0, |doc| doc.linked_sheet_load(internal_id))
+    }
+
+    /// Give the sheet of the link `node_id` other rules, one text for each. Returns `false` when
+    /// the link has no sheet in the cascade.
+    #[wasm_bindgen(js_name = "setLinkedRules")]
+    pub fn set_linked_rules(&self, node_id: u32, rules: Vec<String>) -> bool {
+        self.edit_linked_rules(node_id, |doc, node| doc.set_linked_rules(node, rules))
+    }
+
+    /// Put `rule` in the place of `removed` rules from `index` on. Returns `false` when the rules
+    /// are not here, before the first edit and after a load; the caller then sets all of them.
+    #[wasm_bindgen(js_name = "spliceLinkedRule")]
+    pub fn splice_linked_rule(
+        &self,
+        node_id: u32,
+        index: u32,
+        removed: u32,
+        rule: Option<String>,
+    ) -> bool {
+        self.edit_linked_rules(node_id, |doc, node| {
+            doc.splice_linked_rule(node, index as usize, removed as usize, rule)
+        })
     }
 
     /// Moves whenever the first connected `<base href>` can change, so callers re-resolve
