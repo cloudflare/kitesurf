@@ -58,15 +58,16 @@ classified_longhands! {
     get_box: layout [
         _servo_top_layer alignment_baseline baseline_shift baseline_source block_step_align
         block_step_insert block_step_round block_step_size break_after break_before break_inside
-        clear contain container_type display fit_tolerance float line_clamp overflow_x
-        overflow_y position reading_flow reading_order resize scrollbar_gutter
+        clear contain container_type content_visibility display fit_tolerance float line_clamp
+        overflow_x overflow_y position reading_flow reading_order resize scrollbar_gutter
         shape_image_threshold shape_margin shape_outside will_change zoom
     ], overflow [
         offset_path perspective perspective_origin rotate scale transform transform_box
         transform_origin transform_style translate
     ];
     get_column: layout [
-        column_count column_fill column_rule_width column_span column_width
+        column_count column_fill column_height column_rule_width column_span column_width
+        column_wrap
     ], overflow [];
     get_counters: layout [
         content counter_increment counter_reset counter_set
@@ -224,6 +225,9 @@ mod tests {
             ("", "box-shadow:0 0 3px red;width:9px", StyleChange::Layout),
             ("", "margin-inline-start:4px", StyleChange::Layout),
             ("", "writing-mode:vertical-rl", StyleChange::Layout),
+            ("", "content-visibility:hidden", StyleChange::Layout),
+            ("", "column-height:90px", StyleChange::Layout),
+            ("", "column-wrap:wrap", StyleChange::Layout),
         ] {
             assert_eq!(change(from, to), expected, "{from:?} to {to:?}");
             assert_eq!(change(to, from), expected, "{to:?} to {from:?}");
