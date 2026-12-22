@@ -412,14 +412,14 @@ var __ks_async_func_proto;
     requireObject(this);
     var sep = ",";
     if (separator !== undefined) {
-      try { sep = String(separator); } catch (e) { closeValidation(this); throw e; }
+      try { sep = `${separator}`; } catch (e) { closeValidation(this); throw e; }
     }
     var record = getIteratorDirect(this); var out = ""; var first = true;
     while (true) {
       var r = stepRecord(record);
       if (r.done) { return out; }
       var text;
-      try { text = (r.value === null || r.value === undefined) ? "" : String(r.value); }
+      try { text = (r.value === null || r.value === undefined) ? "" : `${r.value}`; }
       catch (e) { closeAbrupt(record); throw e; }
       if (!first) { out = out + sep; }
       first = false; out = out + text;

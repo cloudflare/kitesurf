@@ -350,6 +350,39 @@ mod tests {
     }
 
     #[test]
+    fn iterator_join_rejects_symbols_and_closes() {
+        let mut realm = make_realm();
+        let src = r#"
+            var closed = false;
+            var steps = 0;
+            var source = {
+              [Symbol.iterator]: function() { return this; },
+              next: function() { steps++; return steps === 1 ? {value: Symbol("x"), done: false} : {value: undefined, done: true}; },
+              return: function() { closed = true; return {value: undefined, done: true}; }
+            };
+            var valueError = "";
+            try { Iterator.from(source).join(","); } catch (e) { valueError = e.name; }
+            var sepClosed = false;
+            var sepSteps = 0;
+            var sepSource = {
+              [Symbol.iterator]: function() { return this; },
+              next: function() { sepSteps++; return sepSteps === 1 ? {value: 1, done: false} : {value: undefined, done: true}; },
+              return: function() { sepClosed = true; return {value: undefined, done: true}; }
+            };
+            var sepError = "";
+            try { Iterator.from(sepSource).join(Symbol("s")); } catch (e) { sepError = e.name; }
+            var log = [];
+            var obj = {toString: function() { log.push("ts"); return "T"; }, valueOf: function() { log.push("vo"); return 1; }};
+            var joined = Iterator.from([obj, 2]).join(",");
+            [valueError, closed, sepError, sepClosed, joined, log.join(",")].join("|");
+        "#;
+        assert_eq!(
+            eval_js(&mut realm, src).expect("join"),
+            "TypeError|true|TypeError|true|T,2|ts"
+        );
+    }
+
+    #[test]
     fn generators_start_suspended_and_inherit_iterator_helpers() {
         let mut realm = make_realm();
         let empty = r#"
