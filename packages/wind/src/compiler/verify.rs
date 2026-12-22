@@ -480,7 +480,7 @@ fn verify_instruction(
     let b = decode_b(word);
     let c = decode_c(word);
     match op {
-        Opcode::Mov => {
+        Opcode::Mov | Opcode::KeepArguments => {
             check_reg2(a, b, max)?;
         }
         Opcode::LoadConst => {
@@ -582,6 +582,10 @@ fn verify_instruction(
         }
         Opcode::Construct => {
             check_window(a, u16::from(b) + 1, max)?;
+        }
+        Opcode::ApplyArguments => {
+            check_window(a, 4, max)?;
+            check_reg(b, max)?;
         }
         Opcode::Return => check_reg(a, max)?,
         Opcode::NewObject => {

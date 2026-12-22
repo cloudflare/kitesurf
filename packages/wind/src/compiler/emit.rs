@@ -92,6 +92,9 @@ pub(crate) struct FuncCtx {
     pub name: Atom,
     pub flags: u16,
     pub param_count: u16,
+    /// How many arguments stay in their registers because no `arguments` object exists before a
+    /// call needs it, or 0 when the function starts by making one.
+    pub kept_arguments: u8,
     pub eval: crate::compiler::dynamic_scope::EvalState,
     pub source_span: Span,
     pub text_span: Span,
@@ -155,6 +158,7 @@ impl FuncCtx {
             name,
             flags: 0,
             param_count: 0,
+            kept_arguments: 0,
             eval: Default::default(),
             source_span: Span::default(),
             text_span: Span::default(),

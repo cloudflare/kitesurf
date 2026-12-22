@@ -327,6 +327,7 @@ impl<'a> SinglePass<'a> {
             name,
             flags: 0,
             param_count: 0,
+            kept_arguments: 0,
             eval: Default::default(),
             source_span: Span::default(),
             text_span: Span::default(),

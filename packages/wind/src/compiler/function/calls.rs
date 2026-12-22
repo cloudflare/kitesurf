@@ -86,6 +86,14 @@ impl<'a> Compiler<'a> {
             return self.emit_spread_call_into(dst, callee, arg_ids, span);
         }
         if self.is_method_call(callee) {
+            if let Some(list) = self.applied_arguments(callee, arg_ids) {
+                let mark = self.temp_mark();
+                let base = self.prepare_call_base(dst, span)?;
+                self.emit_apply_arguments(base, list, callee, arg_ids[0], span)?;
+                self.emit_mov(dst, base, span);
+                self.free_temps(mark);
+                return Ok(());
+            }
             if self.window_fits(dst, 1 + argc)
                 && self.try_emit_method_chain(dst, callee, args, span)?
             {
@@ -268,7 +276,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
+    pub(super) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
         while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
             callee = inner;
         }
