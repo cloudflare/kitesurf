@@ -452,6 +452,12 @@ pub trait PaintSink {
     }
     fn begin_text_run_hint(&mut self, _text: &str) {}
     fn end_text_run_hint(&mut self) {}
+    /// How far the baseline of a control's label sits below the middle of its line, when the font
+    /// of the current part is known.
+    fn form_text_baseline_shift(&self, _text: &str, _font_size: f32) -> Option<f32> {
+        None
+    }
+
     fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {
         let _ = (rect, text, color);
     }
@@ -1213,7 +1219,6 @@ fn paint_fragment_entry<S: PaintSink>(
     let corner_shapes = style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
         style_extract::border_corner_shapes(cv)
     });
-    let corner_shape = uniform_corner_shape(corner_shapes);
     let all_corners_round = corner_shapes
         .iter()
         .all(|shape| *shape == borders_shadows::CornerShape::Round);
@@ -1227,13 +1232,11 @@ fn paint_fragment_entry<S: PaintSink>(
         Vec::new()
     };
     let is_canvas_source = frag.node_id.is_some() && frag.node_id == propagated_node;
-    // Mixed corner shapes fall back to the round shadow path, which cannot skip its clip.
     let outset_shadow_clip = if style.is_some_and(|cv| {
         !is_canvas_source
             && cv.get_effects().opacity >= 1.0
             && style_extract::background_covers_border_box(cv)
-    }) && corner_shape == borders_shadows::CornerShape::Round
-        && all_corners_round
+    }) && all_corners_round
     {
         borders_shadows::OutsetShadowClip::Unclipped
     } else {
@@ -1245,7 +1248,7 @@ fn paint_fragment_entry<S: PaintSink>(
             sink,
             bounds,
             circular_radii,
-            corner_shape,
+            corner_shapes,
             &outset,
             outset_shadow_clip,
         );
@@ -1354,7 +1357,7 @@ fn paint_fragment_entry<S: PaintSink>(
             sink,
             padding_abs,
             padding_circular,
-            corner_shape,
+            corner_shapes,
             &inset,
             borders_shadows::OutsetShadowClip::ToBorderShape,
         );
@@ -1677,17 +1680,6 @@ fn paint_table_column_box<S: PaintSink>(
     );
 }
 
-/// Collapse per-corner shapes for `paint_box_shadows`, which takes one shape.
-/// Mixed corners keep the round fallback because the shadow path cannot split them.
-fn uniform_corner_shape(shapes: [borders_shadows::CornerShape; 4]) -> borders_shadows::CornerShape {
-    let first = shapes[0];
-    if shapes.iter().all(|shape| *shape == first) {
-        first
-    } else {
-        borders_shadows::CornerShape::Round
-    }
-}
-
 fn elliptical_radii_xy(radii: [borders_shadows::CornerRadius; 4]) -> [f32; 8] {
     let mut xy = [0.0_f32; 8];
     for (index, radius) in radii.iter().enumerate() {
@@ -1947,7 +1939,17 @@ fn paint_replaced_fallback<S: PaintSink>(
                 || borders.bottom > 0.0
                 || borders.left > 0.0
         });
-        let draw_box = !has_author_box;
+        let appearance = style.map_or(
+            style::values::computed::Appearance::None,
+            |cv| cv.get_box().appearance,
+        );
+        let appearance_none = appearance == style::values::computed::Appearance::None;
+        let draw_box = !has_author_box
+            && !matches!(
+                appearance,
+                style::values::computed::Appearance::None
+                    | style::values::computed::Appearance::BaseSelect
+            );
         let is_text_field = matches!(
             state,
             FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
@@ -1968,6 +1970,7 @@ fn paint_replaced_fallback<S: PaintSink>(
             line_height,
             bidi,
             draw_box,
+            appearance_none,
             resources,
         };
         let spec = form_control_spec(state, &ctx);
@@ -2036,6 +2039,7 @@ struct FormControlContext<'a> {
     line_height: f32,
     bidi: backgrounds_text::TextControlBidi,
     draw_box: bool,
+    appearance_none: bool,
     resources: Option<&'a dyn PaintResourceProvider>,
 }
 
@@ -2208,13 +2212,19 @@ fn form_control_spec(
                 accent: ctx.accent,
             }
         }
-        FormControlState::Select { label, .. } | FormControlState::Button { label } => {
-            Spec::Select {
-                label: label.clone(),
-                text_color: ctx.text_color,
-                font_size: ctx.font_size,
-                draw_box: ctx.draw_box,
-            }
+        FormControlState::Select { label, .. } => Spec::Select {
+            label: label.clone(),
+            text_color: ctx.text_color,
+            font_size: ctx.font_size,
+            draw_box: ctx.draw_box,
+            appearance_none: ctx.appearance_none,
+        },
+        FormControlState::Button { label } => Spec::Select {
+            label: label.clone(),
+            text_color: ctx.text_color,
+            font_size: ctx.font_size,
+            draw_box: ctx.draw_box,
+            appearance_none: false,
         }
     }
 }

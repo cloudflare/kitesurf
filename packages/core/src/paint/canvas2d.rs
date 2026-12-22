@@ -2974,6 +2974,7 @@ fn shape_text(font: &FontSpec, text: &str, lang: &str, kerning: bool) -> Option<
         small_caps: font.small_caps,
         extra_features: Box::default(),
         language: (!lang.is_empty()).then(|| lang.into()),
+        ..ShapeFeatures::default()
     };
     let mut shaper = Shaper::new();
     let mut shaped = ShapedBuffer::default();

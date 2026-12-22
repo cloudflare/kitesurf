@@ -1359,8 +1359,8 @@ pub fn paint_outline<S: PaintSink>(
     sink.fill_path(&ring, color);
 }
 
-fn coverage_radii(radii: [f32; 4], shape: CornerShape) -> [f32; 4] {
-    let factor = match shape {
+fn coverage_radii(radii: [f32; 4], shapes: [CornerShape; 4]) -> [f32; 4] {
+    let factor = |shape: CornerShape| match shape {
         CornerShape::Round => 1.0,
         CornerShape::Bevel => 1.53,
         CornerShape::Scoop => 1.91,
@@ -1369,7 +1369,7 @@ fn coverage_radii(radii: [f32; 4], shape: CornerShape) -> [f32; 4] {
         CornerShape::Superellipse(k) if k >= 1.0 => 1.0 / f64::from(k),
         CornerShape::Superellipse(_) => 1.0,
     };
-    radii.map(|r| (non_negative(r) * factor) as f32)
+    [0, 1, 2, 3].map(|i| (non_negative(radii[i]) * factor(shapes[i])) as f32)
 }
 
 fn paint_contour_shadow<S: PaintSink>(
@@ -1495,15 +1495,16 @@ pub fn paint_box_shadows<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [f32; 4],
-    shape: CornerShape,
+    shapes: [CornerShape; 4],
     shadows: &[BoxShadowParams],
     outset_clip: OutsetShadowClip,
 ) {
+    let all_round = shapes.iter().all(|shape| *shape == CornerShape::Round);
     for shadow in shadows.iter().rev() {
         if shadow.color.is_transparent() {
             continue;
         }
-        if shadow.blur_radius <= 0.0 && !shadow.inset && shape == CornerShape::Round {
+        if shadow.blur_radius <= 0.0 && !shadow.inset && all_round {
             let elliptical = shadow.radii_xy.map_or_else(
                 || radii.map(CornerRadius::circular),
                 |xy| {
@@ -1518,13 +1519,13 @@ pub fn paint_box_shadows<S: PaintSink>(
             paint_round_outset_shadow(sink, bounds, elliptical, shadow, outset_clip);
             continue;
         }
-        if shadow.blur_radius <= 0.0 && shape != CornerShape::Round {
-            paint_contour_shadow(sink, bounds, radii, [shape; 4], shadow);
+        if shadow.blur_radius <= 0.0 && !all_round {
+            paint_contour_shadow(sink, bounds, radii, shapes, shadow);
             continue;
         }
         let mut params = *shadow;
         params.rect = bounds;
-        params.radii = coverage_radii(radii, shape);
+        params.radii = coverage_radii(radii, shapes);
         sink.draw_box_shadow(params);
     }
 }
@@ -3303,7 +3304,7 @@ mod tests {
     }
     fn shadows(shape: CornerShape, list: &[BoxShadowParams]) -> RecordingSink {
         let mut sink = RecordingSink::default();
-        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], shape, list, super::OutsetShadowClip::ToBorderShape);
+        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [shape; 4], list, super::OutsetShadowClip::ToBorderShape);
         sink
     }
     #[test]
@@ -3462,10 +3463,10 @@ mod tests {
     fn outset_shadow_clip_can_be_skipped_for_opaque_backgrounds() {
         let plain = shadow(Rgba8::new(0, 0, 0, 255), 0.0, 10.0, false);
         let mut clipped = RecordingSink::default();
-        paint_box_shadows(&mut clipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], CornerShape::Round, &[plain], super::OutsetShadowClip::ToBorderShape);
+        paint_box_shadows(&mut clipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], super::OutsetShadowClip::ToBorderShape);
         assert_eq!(clipped.paths.len(), 1); assert_eq!(clipped.clips.len(), 1);
         let mut unclipped = RecordingSink::default();
-        paint_box_shadows(&mut unclipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], CornerShape::Round, &[plain], super::OutsetShadowClip::Unclipped);
+        paint_box_shadows(&mut unclipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], super::OutsetShadowClip::Unclipped);
         assert_eq!(unclipped.paths.len(), 1); assert!(unclipped.clips.is_empty());
     }
     #[test]

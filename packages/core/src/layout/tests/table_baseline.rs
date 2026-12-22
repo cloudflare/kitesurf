@@ -801,3 +801,36 @@ table {{ margin: 30px; border-collapse: collapse; }}
         );
     }
 }
+
+// A cell's vertical-align offset measures its content height, so a float nested inside an
+// in-flow block raises the cell unless that block clips its overflow.
+#[test]
+fn cell_vertical_align_counts_nested_floats() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>html,body{margin:0}table{border-spacing:0}td{padding:0}</style>\
+         <table id=a><tr><td id=ca><div id=da style=\"height:50px\">\
+         <div style=\"float:left;width:20px;height:200px\"></div></div></td></tr></table>\
+         <table id=b><tr><td id=cb><div id=db style=\"height:50px;overflow:hidden\">\
+         <div style=\"float:left;width:20px;height:200px\"></div></div></td></tr></table>",
+    );
+    let ca = rect(&dom, "#ca");
+    let da = rect(&dom, "#da");
+    assert!(
+        close(ca.0, 0.0) && close(ca.1, 0.0) && close(ca.2, 20.0) && close(ca.3, 200.0),
+        "the cell holds the nested float: {ca:?}"
+    );
+    assert!(
+        close(da.0, 0.0) && close(da.1, 0.0) && close(da.2, 20.0) && close(da.3, 50.0),
+        "the block sits at the top of the tall cell: {da:?}"
+    );
+    let cb = rect(&dom, "#cb");
+    let db = rect(&dom, "#db");
+    assert!(
+        close(cb.0, 0.0) && close(cb.1, 200.0) && close(cb.2, 20.0) && close(cb.3, 50.0),
+        "the clipping block keeps the cell at 50: {cb:?}"
+    );
+    assert!(
+        close(db.0, 0.0) && close(db.1, 200.0) && close(db.2, 20.0) && close(db.3, 50.0),
+        "the clipping block stays at the cell top: {db:?}"
+    );
+}

@@ -2337,7 +2337,13 @@ fn in_flow_content_height(
             }
             let margin = child_frag.margin(ctx.fragments);
             lo = lo.min(child_frag.border_rect.x - margin.left);
-            hi = hi.max(child_frag.border_rect.x + child_frag.border_rect.width + margin.right);
+            let mut extent = child_frag.border_rect.x + child_frag.border_rect.width + margin.right;
+            if !child_frag.clips_overflow() {
+                extent = extent.max(
+                    child_frag.border_rect.x + child_frag.scroll_overflow(ctx.fragments).width,
+                );
+            }
+            hi = hi.max(extent);
         }
         return (hi - lo).max(0.0);
     }
@@ -2360,8 +2366,12 @@ fn in_flow_content_height(
             continue;
         }
         let margin = child_frag.margin(ctx.fragments);
-        bottom =
-            bottom.max(child_frag.border_rect.y + child_frag.border_rect.height + margin.bottom);
+        let mut extent = child_frag.border_rect.y + child_frag.border_rect.height + margin.bottom;
+        if !child_frag.clips_overflow() {
+            extent = extent
+                .max(child_frag.border_rect.y + child_frag.scroll_overflow(ctx.fragments).height);
+        }
+        bottom = bottom.max(extent);
     }
     (bottom - top).max(0.0)
 }

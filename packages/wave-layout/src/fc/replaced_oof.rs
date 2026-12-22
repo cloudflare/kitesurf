@@ -16,6 +16,7 @@ use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, Pos
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use wave_dom::{Document, NodeId};
 
 mod order;
 
@@ -169,6 +170,20 @@ pub(crate) fn control_metadata(
     let (Some(doc), Some(id)) = (ctx.doc, node.node_id) else {
         return meta;
     };
+    if doc.element(id).is_some_and(|el| &*el.local_name == "select") {
+        let style = ctx.boxes.style_by_id(node.style_id);
+        let mut width = 0.0_f32;
+        let mut height = 0.0_f32;
+        for label in select_option_labels(doc, id) {
+            let size = super::inline::control_text_size(ctx.text, style, &label);
+            width = width.max(size.width);
+            height = height.max(size.height);
+        }
+        meta.natural_width = Some(width.ceil());
+        meta.natural_height = Some(height);
+        meta.aspect_ratio = None;
+        return meta;
+    }
     if !doc.element(id).is_some_and(|el| &*el.local_name == "input") {
         return meta;
     }
@@ -193,6 +208,26 @@ pub(crate) fn control_metadata(
     meta.natural_height = Some(size.height);
     meta.aspect_ratio = None;
     meta
+}
+
+fn select_option_labels(doc: &Document, select: NodeId) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut stack: Vec<NodeId> = doc.children(select).into_iter().rev().collect();
+    while let Some(id) = stack.pop() {
+        let Some(el) = doc.element(id) else {
+            continue;
+        };
+        if !el.ns.is_html() {
+            continue;
+        }
+        let name: &str = &el.local_name;
+        if name == "option" {
+            labels.push(doc.text_content(id));
+        } else if name != "select" && name != "selectedcontent" {
+            stack.extend(doc.children(id).into_iter().rev());
+        }
+    }
+    labels
 }
 
 /// Measure the intrinsic inline size of a replaced box.

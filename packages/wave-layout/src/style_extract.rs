@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHasher};
@@ -331,6 +332,73 @@ pub enum FontFamilyEntry {
     Generic(GenericFamily),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontStyleData {
+    families: Box<[FontFamilyEntry]>,
+    variant_caps: FontVariantCapsMode,
+    feature_settings: Box<[([u8; 4], u32)]>,
+}
+
+/// Font family list plus the caps and feature settings that shape its text.
+#[derive(Clone, Debug, Default)]
+pub struct FontFamilies(Option<Arc<FontStyleData>>);
+
+impl FontFamilies {
+    pub fn new(
+        families: Vec<FontFamilyEntry>,
+        variant_caps: FontVariantCapsMode,
+        feature_settings: Vec<([u8; 4], u32)>,
+    ) -> Self {
+        if families.is_empty()
+            && variant_caps == FontVariantCapsMode::Normal
+            && feature_settings.is_empty()
+        {
+            return Self(None);
+        }
+        Self(Some(Arc::new(FontStyleData {
+            families: families.into_boxed_slice(),
+            variant_caps,
+            feature_settings: feature_settings.into_boxed_slice(),
+        })))
+    }
+
+    pub fn variant_caps(&self) -> FontVariantCapsMode {
+        self.0
+            .as_ref()
+            .map_or(FontVariantCapsMode::Normal, |data| data.variant_caps)
+    }
+
+    pub fn feature_settings(&self) -> &[([u8; 4], u32)] {
+        self.0
+            .as_ref()
+            .map_or(&[], |data| data.feature_settings.as_ref())
+    }
+}
+
+impl Deref for FontFamilies {
+    type Target = [FontFamilyEntry];
+
+    fn deref(&self) -> &[FontFamilyEntry] {
+        self.0.as_ref().map_or(&[], |data| data.families.as_ref())
+    }
+}
+
+impl PartialEq for FontFamilies {
+    fn eq(&self, other: &Self) -> bool {
+        self.variant_caps() == other.variant_caps()
+            && self.feature_settings() == other.feature_settings()
+            && self.deref() == other.deref()
+    }
+}
+
+impl Eq for FontFamilies {}
+
+impl From<Vec<FontFamilyEntry>> for FontFamilies {
+    fn from(families: Vec<FontFamilyEntry>) -> Self {
+        Self::new(families, FontVariantCapsMode::Normal, Vec::new())
+    }
+}
+
 /// One evaluated piece of a CSS `content` property.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPiece {
@@ -498,7 +566,7 @@ pub struct BoxStyle {
     pub caption_side: CaptionSide,
     pub font_size: f32,
     pub line_height: Option<f32>,
-    pub font_families: Arc<[FontFamilyEntry]>,
+    pub font_families: FontFamilies,
     pub generic_family: GenericFamily,
     pub font_weight: f32,
     pub font_style: FontStyle,
@@ -582,7 +650,7 @@ impl Default for BoxStyle {
             caption_side: CaptionSide::Top,
             font_size: 16.0,
             line_height: None,
-            font_families: Vec::new().into(),
+            font_families: FontFamilies::default(),
             generic_family: GenericFamily::Serif,
             font_weight: 400.0,
             font_style: FontStyle::Normal,
@@ -623,6 +691,18 @@ impl BoxStyle {
     #[inline]
     pub fn has_inline_edges(&self) -> bool {
         self.flag(FLAG_HAS_INLINE_EDGES)
+    }
+
+    /// Which capitals variant the style requests.
+    #[inline]
+    pub fn font_variant_caps(&self) -> FontVariantCapsMode {
+        self.font_families.variant_caps()
+    }
+
+    /// OpenType feature settings from `font-feature-settings`.
+    #[inline]
+    pub fn font_feature_settings(&self) -> &[([u8; 4], u32)] {
+        self.font_families.feature_settings()
     }
 
     /// Whether the element has any transform, translate, rotate, or scale.
@@ -1066,6 +1146,12 @@ impl BoxStyle {
         h.f32(self.font_stretch);
         h.bool(self.font_kerning);
         h.bool(self.font_ligatures);
+        h.hash(&self.font_variant_caps());
+        h.u32(self.font_feature_settings().len() as u32);
+        for (tag, value) in self.font_feature_settings().iter() {
+            h.u32(u32::from_be_bytes(*tag));
+            h.u32(*value);
+        }
         h.hash(&self.text_align);
         h.white_space(self.white_space);
         h.lp(self.text_indent);
@@ -1633,6 +1719,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         flex_direction(pos.flex_direction)
     };
     let (font_families, generic_family) = font_families(&font.font_family);
+    let font_caps = font_variant_caps_mode(font.font_variant_caps);
+    let font_settings = font_feature_settings(&font.font_feature_settings);
     let transform_list_has = !box_style.transform.0.is_empty()
         || !matches!(box_style.translate, Translate::None)
         || !matches!(box_style.rotate, Rotate::None)
@@ -2006,7 +2094,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         caption_side: caption_side(inherited_table.caption_side),
         font_size: used_font_size(font_size),
         line_height: line_height(font.line_height, font_size),
-        font_families,
+        font_families: FontFamilies::new(font_families, font_caps, font_settings),
         generic_family,
         font_weight: font.font_weight.value(),
         font_style: font_style(font.font_style),
@@ -2040,7 +2128,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     }
 }
 
-fn font_families(value: &FontFamily) -> (Arc<[FontFamilyEntry]>, GenericFamily) {
+fn font_families(value: &FontFamily) -> (Vec<FontFamilyEntry>, GenericFamily) {
     let mut families = Vec::new();
     let mut generic = GenericFamily::Serif;
     let mut has_generic = false;
@@ -2062,7 +2150,7 @@ fn font_families(value: &FontFamily) -> (Arc<[FontFamilyEntry]>, GenericFamily) 
     if families.len() == 1 && families[0] == FontFamilyEntry::Generic(GenericFamily::Serif) {
         families.clear();
     }
-    (families.into(), generic)
+    (families, generic)
 }
 
 fn generic_family(value: GenericFontFamily) -> GenericFamily {
@@ -2092,6 +2180,46 @@ fn font_style(value: StyloFontStyle) -> FontStyle {
 fn font_ligatures(value: FontVariantLigatures) -> bool {
     !value.contains(FontVariantLigatures::NONE)
         && !value.contains(FontVariantLigatures::NO_COMMON_LIGATURES)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum FontVariantCapsMode {
+    #[default]
+    Normal,
+    SmallCaps,
+    AllSmallCaps,
+    PetiteCaps,
+    AllPetiteCaps,
+    Unicase,
+    TitlingCaps,
+}
+
+fn font_variant_caps_mode(value: style::values::computed::FontVariantCaps) -> FontVariantCapsMode {
+    use style::values::computed::FontVariantCaps as Caps;
+    match value {
+        Caps::Normal => FontVariantCapsMode::Normal,
+        Caps::SmallCaps => FontVariantCapsMode::SmallCaps,
+        Caps::AllSmallCaps => FontVariantCapsMode::AllSmallCaps,
+        Caps::PetiteCaps => FontVariantCapsMode::PetiteCaps,
+        Caps::AllPetiteCaps => FontVariantCapsMode::AllPetiteCaps,
+        Caps::Unicase => FontVariantCapsMode::Unicase,
+        Caps::TitlingCaps => FontVariantCapsMode::TitlingCaps,
+    }
+}
+
+fn font_feature_settings(
+    settings: &style::values::computed::FontFeatureSettings,
+) -> Vec<([u8; 4], u32)> {
+    settings
+        .0
+        .iter()
+        .map(|setting| {
+            (
+                setting.tag.0.to_be_bytes(),
+                u32::try_from(setting.value).unwrap_or(0),
+            )
+        })
+        .collect()
 }
 
 fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> VerticalAlign {

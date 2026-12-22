@@ -31,7 +31,7 @@ use crate::fc::block::{clear_flags, logical_place, ratio_block_from_inline, rati
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
+use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
 pub(super) const FIT_SLACK: f32 = 1e-3;
 type NodeId = wave_dom::NodeId;
@@ -1924,6 +1924,8 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
         && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
         && a.word_spacing.to_bits() == b.word_spacing.to_bits()
         && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
+        && a.font_variant_caps() == b.font_variant_caps()
+        && a.font_feature_settings() == b.font_feature_settings()
 }
 fn joins_across(ch: char) -> bool { !ch.is_whitespace() && !is_bidi_control_char(ch) && ch != '\u{00AD}' }
 fn piece_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, font: Option<FontId>) -> ShapeContext<'a> {
@@ -2212,7 +2214,8 @@ fn shape_text(
                     word_spacing: style.word_spacing,
                     options: shape_options(style, weight),
                 };
-                let run = shaper.shape_hyphen(params, shaped);
+                let features = shape_features_for(style);
+                let run = shaper.shape_hyphen_with_features(params, &features, shaped);
                 let (ascent, descent, line_height) = part_metrics(fonts, Some(font), style);
                 parts_pool.push(Part {
                     run,
@@ -2510,6 +2513,31 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
         shape_piece_with_font(input, run_start, run_end, None, font, weight);
     }
 }
+fn shape_features_for(style: &BoxStyle) -> wave_text::shape::ShapeFeatures {
+    use wave_text::shape::{CapsMode, ShapeFeatures};
+    let caps = match style.font_variant_caps() {
+        FontVariantCapsMode::Normal => CapsMode::Normal,
+        FontVariantCapsMode::SmallCaps => CapsMode::SmallCaps,
+        FontVariantCapsMode::AllSmallCaps => CapsMode::AllSmallCaps,
+        FontVariantCapsMode::PetiteCaps => CapsMode::PetiteCaps,
+        FontVariantCapsMode::AllPetiteCaps => CapsMode::AllPetiteCaps,
+        FontVariantCapsMode::Unicase => CapsMode::Unicase,
+        FontVariantCapsMode::TitlingCaps => CapsMode::TitlingCaps,
+    };
+    let extra_features: Box<[([u8; 4], u32)]> = style
+        .font_feature_settings()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    ShapeFeatures {
+        small_caps: false,
+        caps,
+        synthetic_caps: false,
+        extra_features,
+        language: None,
+    }
+}
 fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>, font: Option<FontId>, weight: f32) {
     let style = input.style;
     let level = input.level;
@@ -2554,6 +2582,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         None => ShapeContext::default(),
     };
     let (ascent, descent, line_height) = part_metrics(input.fonts, font, style);
+    let features = shape_features_for(style);
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {
             map_original_to_transformed(cluster_map.as_deref(), input.trim.saturating_sub(start), shaped_text.len())
@@ -2562,8 +2591,15 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         };
         let known_single_word =
             shaped_text.is_ascii() && tab.is_none() && style.white_space.collapses_spaces();
-        let (advance, trailing_width) =
-            input.shaper.measure_run_advance_in_context(params, context, trim_local, known_single_word, input.out);
+        let (advance, trailing_width) = input.shaper
+            .measure_run_advance_in_context_with_features(
+                params,
+                context,
+                trim_local,
+                known_single_word,
+                &features,
+                input.out,
+            );
         *input.trailing += trailing_width;
         let run = ShapedRun {
             font_id,
@@ -2601,54 +2637,64 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
     }
     let run_index = input.out.runs.len();
     let glyph_start = input.out.glyphs.len();
-    input.shaper.shape_run_in_context(params, context, input.out);
-    let Some(mut run) = input.out.runs.get(run_index).copied() else { return };
+    input.shaper.shape_run_in_context_with_features(params, context, &features, input.out);
+    if run_index == input.out.runs.len() { return; }
     if let Some(map) = cluster_map.as_deref() {
         remap_glyph_clusters(&mut input.out.glyphs[glyph_start..], offset, map);
     }
-    let mut trailing_start = u16::MAX;
-    let mut trailing_len = 0u16;
-    let mut trailing_width = 0.0;
-    if tab.is_none() {
-        for i in glyph_start..input.out.glyphs.len() {
-            let glyph = &input.out.glyphs[i];
-            let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
-            let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
-            if input.trim < end && cluster >= input.trim && cluster < end {
-                let rel = u16::try_from(i - glyph_start).unwrap_or(u16::MAX);
-                if trailing_start == u16::MAX {
-                    trailing_start = rel;
+    let run_end = input.out.runs.len();
+    for index in run_index..run_end {
+        let mut run = input.out.runs[index];
+        if let Some(map) = cluster_map.as_deref() {
+            let local_start = run.source_start.saturating_sub(offset);
+            let local_end = run.source_end.saturating_sub(offset);
+            run.source_start = offset.saturating_add(map_transformed_to_original(map, local_start));
+            run.source_end = offset.saturating_add(map_transformed_to_original(map, local_end));
+        }
+        let mut trailing_start = u16::MAX;
+        let mut trailing_len = 0u16;
+        let mut trailing_width = 0.0;
+        if tab.is_none() {
+            let run_glyph_start = run.glyph_start as usize;
+            let run_glyph_end = run_glyph_start
+                .saturating_add(run.glyph_len as usize)
+                .min(input.out.glyphs.len());
+            for i in run_glyph_start..run_glyph_end {
+                let glyph = &input.out.glyphs[i];
+                let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
+                let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
+                if input.trim < end && cluster >= input.trim && cluster < end {
+                    let rel = u16::try_from(i - run_glyph_start).unwrap_or(u16::MAX);
+                    trailing_start = trailing_start.min(rel);
+                    trailing_len = trailing_len.saturating_add(1);
+                    *input.trailing += advance;
+                    trailing_width += advance;
                 }
-                trailing_len = trailing_len.saturating_add(1);
-                *input.trailing += advance;
-                trailing_width += advance;
             }
         }
+        if let Some(record) = input.out.runs.get_mut(index) { *record = run; }
+        input.parts_pool.push(Part {
+            run,
+            node_id: input.node_id,
+            level,
+            tab,
+            trailing_start,
+            trailing_len,
+            trailing_width,
+            line_height,
+            ascent,
+            descent,
+            base: input.base,
+            offset_x: input.offset_x,
+            offset_y: input.offset_y,
+            soft_hyphen: false,
+            text_base: input.text_base,
+            span_owner: input.span_owner,
+            bidi_only: false,
+            hidden: style.visibility_hidden,
+            first_line: input.first_line,
+        });
     }
-    run.source_start = u32::try_from(start).unwrap_or(u32::MAX);
-    run.source_end = u32::try_from(end).unwrap_or(u32::MAX);
-    if let Some(record) = input.out.runs.get_mut(run_index) { *record = run; }
-    input.parts_pool.push(Part {
-        run,
-        node_id: input.node_id,
-        level,
-        tab,
-        trailing_start,
-        trailing_len,
-        trailing_width,
-        line_height,
-        ascent,
-        descent,
-        base: input.base,
-        offset_x: input.offset_x,
-        offset_y: input.offset_y,
-        soft_hyphen: false,
-        text_base: input.text_base,
-        span_owner: input.span_owner,
-        bidi_only: false,
-        hidden: style.visibility_hidden,
-        first_line: input.first_line,
-    });
 }
 fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, parent_mode: WritingMode) -> Atomic {
     let boxes = ctx.boxes;
@@ -3127,8 +3173,9 @@ fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxSty
     };
     let glyph_start = u32::try_from(s.shaped.glyphs.len()).unwrap_or(u32::MAX);
     let run_index = s.shaped.runs.len();
-    ctx.text.shaper.shape_run(params, &mut s.shaped);
-    let advance = s.shaped.runs.get(run_index).map_or(0.0, |run| run.advance);
+    let features = shape_features_for(style);
+    ctx.text.shaper.shape_run_with_features(params, &features, &mut s.shaped);
+    let advance = s.shaped.runs[run_index..].iter().map(|run| run.advance).sum::<f32>();
     let glyph_len = u32::try_from(s.shaped.glyphs.len()).unwrap_or(0).saturating_sub(glyph_start);
     Some(EllipsisShape { glyph_start, glyph_len, advance, font_id, ascent, descent, is_vertical })
 }
@@ -3939,8 +3986,11 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
         options: shape_options(style, resolved.map_or(style.font_weight, |face| face.weight)),
     };
     let height = part_metrics(fonts, font, style).2;
+    let features = shape_features_for(style);
     let width = if value.is_empty() { 0.0 } else {
-        text.shaper.measure_run_advance(params, value.len(), &mut ShapedBuffer::default()).0
+        text.shaper
+            .measure_run_advance_with_features(params, &features, value.len(), &mut ShapedBuffer::default())
+            .0
     };
     PhysicalSize { width, height }
 }

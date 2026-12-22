@@ -205,6 +205,7 @@ pub enum FormControlPaintSpec {
         text_color: Rgba8,
         font_size: f32,
         draw_box: bool,
+        appearance_none: bool,
     },
 }
 
@@ -1207,16 +1208,6 @@ fn inline_piece_edges(
     InlinePieceEdges { cut, border, radii }
 }
 
-fn inline_corner_shape(cv: &ComputedValues) -> crate::borders_shadows::CornerShape {
-    let shapes = crate::style_extract::border_corner_shapes(cv);
-    let first = shapes[0];
-    if shapes.iter().all(|shape| *shape == first) {
-        first
-    } else {
-        crate::borders_shadows::CornerShape::Round
-    }
-}
-
 fn inline_has_background_image(cv: &ComputedValues) -> bool {
     cv.get_background()
         .background_image
@@ -1350,7 +1341,7 @@ fn paint_inline_outer_shadows<S: PaintSink>(
         sink,
         target,
         crate::borders_shadows::shadow_radii(radii),
-        inline_corner_shape(cv),
+        crate::style_extract::border_corner_shapes(cv),
         &outset,
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
     );
@@ -1387,7 +1378,7 @@ fn paint_inline_inset_shadows<S: PaintSink>(
         sink,
         padding,
         crate::borders_shadows::shadow_radii(padding_radii),
-        inline_corner_shape(cv),
+        crate::style_extract::border_corner_shapes(cv),
         &inset,
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
     );
@@ -2564,17 +2555,24 @@ pub fn paint_form_control<S: PaintSink>(
             text_color,
             font_size,
             draw_box,
+            appearance_none,
         } => {
             if *draw_box {
                 paint_control_box(sink, control, SELECT_BORDER_COLOR);
             }
-            paint_select_arrow(sink, control, *text_color);
+            let inset = if *appearance_none { 0.0 } else { SELECT_LABEL_INSET };
+            let arrow_space = if *appearance_none { 0.0 } else { SELECT_ARROW_SPACE };
+            if !*appearance_none {
+                paint_select_arrow(sink, control, *text_color);
+            }
             let size = positive_or(*font_size, 0.0).min(control.height.max(0.0));
-            let width = control.width - SELECT_LABEL_INSET - SELECT_ARROW_SPACE;
+            let width = control.width - inset - arrow_space;
             if !label.is_empty() && size > 0.0 && width > 0.0 {
-                // The text sits on the bottom of its box, and Latin text centers a little above it.
-                let y = control.y + (control.height - size) * 0.5 - size * 0.12;
-                let text_rect = rect(control.x + SELECT_LABEL_INSET, y, width, size);
+                let middle = control.y + control.height * 0.5;
+                let y = sink
+                    .form_text_baseline_shift(label, size)
+                    .map_or(middle - size * 0.62, |shift| (middle + shift).round() - size);
+                let text_rect = rect(control.x + inset, y, width, size);
                 sink.push_clip(ClipShape::Rect(control));
                 sink.draw_form_control_text(text_rect, label, *text_color);
                 sink.pop_clip();
@@ -3332,7 +3330,7 @@ mod tests {
         let radio = paint_control(4, rect(0.0, 0.0, 16.0, 16.0), &FormControlPaintSpec::Radio { checked: true, accent });
         assert_eq!(radio.parts, [PaintPartKind::Radio { checked: true }]);
         let text_color = Rgba8::new(9, 8, 7, 255);
-        let select_spec = |draw_box| FormControlPaintSpec::Select { label: "Choice".to_owned(), text_color, font_size: 12.0, draw_box };
+        let select_spec = |draw_box| FormControlPaintSpec::Select { label: "Choice".to_owned(), text_color, font_size: 12.0, draw_box, appearance_none: false };
         let select = paint_control(2, rect(0.0, 0.0, 120.0, 21.0), &select_spec(true));
         assert_eq!(select.parts, [PaintPartKind::FormControl]);
         assert_eq!(select.fills[0].0, rect(0.0, 0.0, 120.0, 21.0));

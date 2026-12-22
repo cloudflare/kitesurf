@@ -188,3 +188,49 @@ fn changing_the_property_swaps_the_marker() {
     live.set_attribute(list, "style", "");
     assert!(pixels(&live) == fresh("disc", ""));
 }
+
+fn marker_svg(style: &str) -> String {
+    format!(
+        "<!doctype html><style>body,ul{{margin:0}}ul{{padding:0 {EDGE}px;color:#000;\
+         font:16px/24px serif;list-style-image:url(\"data:image/svg+xml,\
+         <svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' style='{style}'></svg>\")}}\
+         </style><ul><li>item</ul>"
+    )
+}
+
+fn color_bounds(
+    pixels: &[u8],
+    matches: impl Fn([u8; 4]) -> bool,
+) -> Option<([u32; 2], [u32; 2], usize)> {
+    let mut bounds: Option<([u32; 2], [u32; 2], usize)> = None;
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        let rgba = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        if !matches(rgba) {
+            continue;
+        }
+        let (x, y) = (index as u32 % WIDTH, index as u32 / WIDTH);
+        let entry = bounds.get_or_insert(([x, x + 1], [y, y + 1], 0));
+        entry.0 = [entry.0[0].min(x), entry.0[1].max(x + 1)];
+        entry.1 = [entry.1[0].min(y), entry.1[1].max(y + 1)];
+        entry.2 += 1;
+    }
+    bounds
+}
+
+// An SVG marker whose root sets only the `background` shorthand still paints its fill.
+#[test]
+fn svg_marker_root_background_shorthand_paints() {
+    let blue = |pixel: [u8; 4]| pixel[2] > 200 && pixel[0] < 64 && pixel[1] < 64;
+    let marker = pixels(&dom(&marker_svg("background: blue")));
+    let bounds = color_bounds(&marker, blue).expect("the background shorthand paints blue");
+    assert_eq!(bounds.0, [23, 33], "blue columns x=23..32");
+    assert_eq!(bounds.1, [8, 18], "blue rows y=8..17");
+    assert_eq!(bounds.2, 100, "a 10x10 blue box");
+
+    let green = |pixel: [u8; 4]| pixel[1] > 100 && pixel[0] < 64 && pixel[2] < 64;
+    let longhand = pixels(&dom(&marker_svg("background-color: green")));
+    let bounds = color_bounds(&longhand, green).expect("the longhand paints green");
+    assert_eq!(bounds.0, [23, 33], "green columns x=23..32");
+    assert_eq!(bounds.1, [8, 18], "green rows y=8..17");
+    assert_eq!(bounds.2, 100, "a 10x10 green box");
+}

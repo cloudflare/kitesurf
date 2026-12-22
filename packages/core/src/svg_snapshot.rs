@@ -1122,6 +1122,45 @@ fn parse_css_color(value: &str) -> Option<String> {
     None
 }
 
+fn root_background_color(root: &roxmltree::Node) -> Option<String> {
+    use style::properties::{LonghandId, PropertyDeclaration, PropertyDeclarationId};
+    let style = root.attribute("style")?;
+    if !style.contains("background") {
+        return None;
+    }
+    let url = UrlExtraData::from(url::Url::parse("about:kitesurf-svg").ok()?);
+    let block = parse_style_attribute(style, &url, None, QuirksMode::NoQuirks, CssRuleType::Style);
+    let mut result = None;
+    let mut important = false;
+    for (declaration, declaration_importance) in block.declaration_importance_iter() {
+        let is_important = declaration_importance.important();
+        if important && !is_important {
+            continue;
+        }
+        match declaration {
+            PropertyDeclaration::BackgroundColor(color) => {
+                result = color
+                    .to_computed_color(None)
+                    .ok()
+                    .and_then(|computed| match computed {
+                        GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
+                        _ => None,
+                    });
+                important = is_important;
+            }
+            PropertyDeclaration::CSSWideKeyword(_)
+                if declaration.id()
+                    == PropertyDeclarationId::Longhand(LonghandId::BackgroundColor) =>
+            {
+                result = None;
+                important = is_important;
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 fn escape_attr(value: &str, out: &mut String) {
     let mut start = 0;
     for (index, ch) in value.char_indices() {
@@ -1521,6 +1560,9 @@ fn parse_svg_text_with_fonts(
         declared_height: declared_height.and_then(DeclaredLength::viewport_length),
     };
     let mut source = text.to_string();
+    if let Some(color) = root_background_color(&root) {
+        source = rewrite_root_tag(&source, &[], &[("background-color", color)]);
+    }
     if let Some([x, y, width, height]) = view_viewbox {
         source = rewrite_root_tag(
             &source,

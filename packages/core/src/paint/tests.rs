@@ -7,6 +7,7 @@
 mod atomic_paint_order;
 mod background_clip_text;
 mod box_shadow_blur_accuracy;
+mod box_shadow_corner_shapes;
 mod canvas2d_text_and_metrics;
 mod canvas2d_wpt_pixels;
 mod canvas_draw_sources;
@@ -16,6 +17,7 @@ mod css_filters;
 mod damaged_subtree_skip;
 mod filter_and_svg_sizes;
 mod first_letter;
+mod font_variant_caps;
 mod glyph_cache_panic;
 mod gradient_interpolation;
 mod ink_rect;

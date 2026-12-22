@@ -234,7 +234,7 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
             .dom
             .with_computed_style(node_id, |cv| {
                 let box_style = extract_box_style(cv);
-                let families: Vec<FontFamilyRef<'_>> = box_style
+                let mut families: Vec<FontFamilyRef<'_>> = box_style
                     .font_families
                     .iter()
                     .map(|family| match family {
@@ -242,6 +242,12 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
                         FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
                     })
                     .collect();
+                if !families
+                    .iter()
+                    .any(|family| matches!(family, FontFamilyRef::Generic(_)))
+                {
+                    families.push(FontFamilyRef::Generic(box_style.generic_family));
+                }
                 doc.text
                     .fonts
                     .resolve_ordered_detailed(
@@ -1511,6 +1517,13 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn set_glyph_run_style(&mut self, style: Option<GlyphRunStyle>) {
         self.glyph_run_style = style;
+    }
+
+    fn form_text_baseline_shift(&self, text: &str, font_size: f32) -> Option<f32> {
+        let node = self.part_stack.last().and_then(|part| part.node);
+        let font = resolve_form_font(self.doc, node, text.chars().next())?;
+        let metrics = self.doc.text.fonts.metrics(font, font_size)?;
+        Some((metrics.ascent.round() - metrics.descent.abs().round()) * 0.5)
     }
 
     fn draw_form_control_text(&mut self, rect: PhysicalRect, text: &str, color: Rgba8) {

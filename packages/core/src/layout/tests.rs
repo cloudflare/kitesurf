@@ -29,6 +29,7 @@ mod font_size_steps;
 mod form_control_baseline;
 mod form_control_defaults;
 mod form_control_sizes;
+mod font_variant_caps_synthesis;
 mod flex_and_stretch_sizes;
 mod flex_item_sizes;
 mod grid_baseline;
