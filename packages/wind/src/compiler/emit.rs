@@ -21,7 +21,9 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{AstArena, ExprId, ExprKind, PatKind, PropKey, StmtKind, StringPool, VarKind};
+use crate::parser::ast::{
+    AstArena, ExprId, ExprKind, PatKind, PropKey, Range, StmtKind, StringPool, VarKind,
+};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
@@ -117,6 +119,9 @@ pub(crate) struct FuncCtx {
     /// call needs it, or 0 when the function starts by making one.
     pub kept_arguments: u8,
     pub eval: crate::compiler::dynamic_scope::EvalState,
+    /// The statements of a function. Looking for them among all functions of a large bundle,
+    /// once for each function with a constant, would take longer than compiling it.
+    pub body: Range,
     pub source_span: Span,
     pub text_span: Span,
     pub expected_slots: u8,
@@ -187,6 +192,7 @@ impl FuncCtx {
             param_count: 0,
             kept_arguments: 0,
             eval: Default::default(),
+            body: Range::EMPTY,
             source_span: Span::default(),
             text_span: Span::default(),
             expected_slots: 0,
@@ -863,17 +869,8 @@ impl<'a> Compiler<'a> {
             return;
         }
         self.funcs[owner].const_scan_done = true;
-        let span = self.funcs[owner].source_span;
         let arena = self.arena;
-        let Some(body) = arena
-            .functions
-            .iter()
-            .find(|func| func.span == span)
-            .map(|func| func.body)
-        else {
-            return;
-        };
-        for &stmt_id in arena.stmt_items(body) {
+        for &stmt_id in arena.stmt_items(self.funcs[owner].body) {
             let (kind, decls) = match &arena.stmt(stmt_id).kind {
                 StmtKind::FunctionDecl { .. } | StmtKind::Empty => continue,
                 StmtKind::VarDecl { kind, decls } => (*kind, *decls),
