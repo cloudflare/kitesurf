@@ -140,26 +140,46 @@ impl StringArena {
         }
     }
 
-    /// Returns the string as ASCII text, copied to `buffer` when it is a short rope. A script
-    /// often joins a key right before its use, and to flatten that takes three allocations.
-    pub(crate) fn short_ascii<'a>(&'a self, id: StringId, buffer: &'a mut [u8]) -> Option<&'a str> {
-        let kind = self.get(id).map(|data| &data.kind);
-        if !matches!(kind, Some(StringKind::Rope { .. })) {
-            return self.ascii_text(id);
+    /// Runs `read` on the string as UTF-8, to find the name that it stands for. A script often
+    /// joins a key right before its use, and to flatten that takes three allocations.
+    #[inline]
+    pub(crate) fn with_key_text<T>(&self, id: StringId, read: impl FnOnce(&[u8]) -> T) -> T {
+        match self.flat_ascii(id) {
+            Some(text) => read(text),
+            None => self.with_joined_text(id, read),
         }
-        let copy = buffer.get_mut(..self.len(id) as usize)?;
-        self.copy_ascii(id, copy)?;
-        std::str::from_utf8(copy).ok()
+    }
+
+    fn with_joined_text<T>(&self, id: StringId, read: impl FnOnce(&[u8]) -> T) -> T {
+        let mut buffer = [0; 40];
+        if let Some(copy) = buffer.get_mut(..self.len(id) as usize)
+            && self.copy_ascii(id, copy).is_some()
+        {
+            return read(copy);
+        }
+        read(self.to_rust_string_lossy(id).as_bytes())
+    }
+
+    /// The bytes of a string that is ASCII and in one piece.
+    #[inline]
+    fn flat_ascii(&self, id: StringId) -> Option<&[u8]> {
+        if let Some(StringKind::Ascii(text)) = self.get(id).map(|data| &data.kind) {
+            return Some(text.as_bytes());
+        }
+        match self.text(id)? {
+            Text::Latin1(bytes) if bytes.is_ascii() => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
     /// cannot call itself more often than there are characters.
     fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
-        if let Some(text) = self.ascii_text(id) {
+        if let Some(text) = self.flat_ascii(id) {
             if text.len() != out.len() {
                 return None;
             }
-            out.copy_from_slice(text.as_bytes());
+            out.copy_from_slice(text);
             return Some(());
         }
         let StringKind::Rope { left, right, .. } = self.get(id)?.kind else {
@@ -250,22 +270,18 @@ mod tests {
         let key = arena.intern_latin1(b"key");
         let digits = arena.intern_latin1(b"123");
         let mut rope = arena.rope(key, digits);
-        let mut buffer = [0; 16];
-        assert_eq!(arena.short_ascii(rope, &mut buffer), Some("key123"));
+        let read = |arena: &StringArena, id| arena.with_key_text(id, <[u8]>::to_vec);
+        assert_eq!(read(&arena, rope), b"key123");
         assert_eq!(arena.ascii_text(rope), None);
         rope = arena.rope(digits, rope);
         rope = arena.rope(rope, rope);
-        assert_eq!(arena.short_ascii(rope, &mut buffer), None);
-        let mut buffer = [0; 18];
-        let text = arena.short_ascii(rope, &mut buffer);
-        assert_eq!(text, Some("123key123123key123"));
+        assert_eq!(read(&arena, rope), b"123key123123key123");
+        rope = arena.rope(rope, rope);
+        rope = arena.rope(rope, rope);
+        assert_eq!(read(&arena, rope), b"123key123123key123".repeat(4));
         for id in samples {
-            let mut buffer = [0; 32];
             let copied = arena.to_rust_string_lossy(id);
-            match arena.short_ascii(id, &mut buffer) {
-                Some(text) => assert_eq!(text, copied),
-                None => assert_eq!(arena.ascii_text(id), None, "{copied}"),
-            }
+            assert_eq!(read(&arena, id), copied.as_bytes());
         }
     }
 
