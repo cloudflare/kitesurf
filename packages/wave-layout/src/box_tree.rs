@@ -13,7 +13,7 @@ use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style_extract::{BoxStyle, DisplayMode};
+use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType};
 use crate::BoxId;
 
 /// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
@@ -568,6 +568,26 @@ impl BoxTree {
         let source = self.pseudo_sources.get(&id)?;
         let is_text = self.get(id)?.kind == BoxKind::Text;
         (!is_text).then_some(*source)
+    }
+
+    /// Whether `id` is the text box of an inside `disc`, `circle` or `square` marker. Such a
+    /// marker takes its advance from the font size, not from the glyph it holds.
+    pub fn is_symbol_marker_text(&self, id: BoxId) -> bool {
+        let Some(node) = self.get(id) else {
+            return false;
+        };
+        if node.kind != BoxKind::Text || node.is_outside_marker() {
+            return false;
+        }
+        let marker = self
+            .pseudo_sources
+            .get(&id)
+            .is_some_and(|source| source.pseudo == PseudoElement::Marker);
+        marker
+            && matches!(
+                self.style_by_id(node.style_id).list_style_type,
+                ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square
+            )
     }
 
     /// The element that a hit on generated box `id` targets. A hit on bare generated text has

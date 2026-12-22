@@ -127,25 +127,6 @@ fn implicit_counter_is_scoped_to_the_creating_element() {
 }
 
 #[test]
-fn reversed_prescan_stops_at_a_real_list_item_reset() {
-    let dom = setup(
-        r#"<!DOCTYPE html><html><head><style>
-          .item::before { content: "[" counter(list-item) "]"; }
-        </style></head><body><div>
-          <div class="item" style="display:list-item; counter-reset: reversed(list-item)"></div>
-          <ol style="counter-reset: list-item 3">
-            <li style="counter-increment: list-item -2"></li>
-            <li style="counter-increment: list-item -2"></li>
-          </ol>
-        </div></body></html>"#,
-    );
-    // Negative control: a following reset that does mention list-item still
-    // shadows the prescan, so only the origin's own -1 counts and it lands
-    // on 1.
-    assert_eq!(counter_values(&dom), vec![1]);
-}
-
-#[test]
 fn reversed_without_an_author_reset_still_counts_down() {
     let dom = setup(
         r#"<!DOCTYPE html><html><head><style>

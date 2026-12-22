@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! CSS Lists 3 counter edge cases: the auto start of a reversed() reset on a
-//! list-item origin, and increments that overflow i32.
+//! CSS Lists 3 counter edge cases: the HTML reversed list attribute and
+//! increments that overflow i32.
 
 use crate::DomHandle;
 
@@ -30,27 +30,6 @@ fn counter_values(dom: &DomHandle) -> Vec<i32> {
         rest = &after_open[close + 1..];
     }
     values
-}
-
-/// css-lists 3 §4.4.2: the origin's own implicit list-item increment counts
-/// toward the auto start when the origin is itself a list item. Six following
-/// list items therefore number 6 down to 1, with the origin on 7.
-const REVERSED_ORIGIN_PAGE: &str = r#"<!DOCTYPE html><html><head><style>
-  .item::before { content: "[" counter(list-item) "] "; }
-</style></head><body>
-<div class="item" style="display:list-item; counter-reset: reversed(list-item)"></div>
-<div class="item" style="display:list-item"></div>
-<div class="item" style="display:list-item"></div>
-<div class="item" style="display:list-item"></div>
-<div class="item" style="display:list-item"></div>
-<div class="item" style="display:list-item"></div>
-<div class="item" style="display:list-item"></div>
-</body></html>"#;
-
-#[test]
-fn reversed_reset_on_a_list_item_origin_counts_its_own_increment() {
-    let dom = setup(REVERSED_ORIGIN_PAGE);
-    assert_eq!(counter_values(&dom), vec![7, 6, 5, 4, 3, 2, 1]);
 }
 
 /// Negative control: the origin is an <ol>, not a list item, so counting the

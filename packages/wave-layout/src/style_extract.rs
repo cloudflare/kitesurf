@@ -2073,6 +2073,33 @@ impl StyleHasher {
     }
 }
 
+/// Whether an inline box paints a background, an outline or a box shadow of its own.
+pub fn paints_own_box(cv: &ComputedValues) -> bool {
+    let background = cv.get_background();
+    let current = cv.get_inherited_text().color;
+    if background
+        .background_color
+        .resolve_to_absolute(&current)
+        .alpha
+        > 0.0
+    {
+        return true;
+    }
+    if background
+        .background_image
+        .0
+        .iter()
+        .any(|image| !matches!(image, Image::None))
+    {
+        return true;
+    }
+    let outline = cv.get_outline();
+    if !outline.outline_style.none_or_hidden() && outline.outline_width.0.to_f32_px() > 0.0 {
+        return true;
+    }
+    !cv.get_effects().box_shadow.0.is_empty()
+}
+
 /// Extract concrete layout style values from a Stylo computed style.
 pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let box_style = cv.get_box();

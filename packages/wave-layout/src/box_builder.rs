@@ -1519,7 +1519,11 @@ impl Builder<'_> {
             self.alloc_marker_image(image, text_style, inside)
         } else {
             let marker_text_style = if inside {
-                text_style
+                let mut style = self.tree.style_by_id(text_style).clone();
+                // The suffix space stays, and no break may part the marker from its content.
+                style.white_space = WhiteSpaceMode::Pre;
+                style.list_style_type = symbol.unwrap_or(ListStyleType::None);
+                self.tree.push_style(style)
             } else {
                 if symbol.is_some() {
                     text.truncate(text.trim_end().len());
@@ -2641,18 +2645,19 @@ enum CounterPairKind {
 }
 
 fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<CounterOp>) {
+    // No counter property takes a function, so one makes the whole declaration invalid.
+    if value.contains('(') {
+        return;
+    }
     let tokens: Vec<&str> = value.split_whitespace().collect();
     let mut index = 0usize;
     while index < tokens.len() {
-        let token = tokens[index];
+        let name = tokens[index];
         index += 1;
-        if token.eq_ignore_ascii_case("none") {
+        if name.eq_ignore_ascii_case("none") {
             continue;
         }
-        let (name, reversed) = parse_counter_name(token);
-        if name.is_empty() {
-            continue;
-        }
+        let name = name.to_string();
         let next = tokens
             .get(index)
             .and_then(|value| value.parse::<i32>().ok());
@@ -2660,7 +2665,6 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
             index += 1;
         }
         let amount = next.unwrap_or(match kind {
-            CounterPairKind::Reset if reversed => i32::MIN,
             CounterPairKind::Reset => 0,
             CounterPairKind::Increment => 1,
             CounterPairKind::Set => 0,
@@ -2669,7 +2673,7 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
             CounterPairKind::Reset => CounterOp::Reset {
                 name,
                 value: amount,
-                reversed,
+                reversed: false,
             },
             CounterPairKind::Increment => CounterOp::Increment {
                 name,
@@ -2682,17 +2686,6 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
         };
         ops.push(op);
     }
-}
-
-fn parse_counter_name(token: &str) -> (String, bool) {
-    let trimmed = token.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("reversed(")
-        .and_then(|value| value.strip_suffix(')'))
-    {
-        return (inner.trim().to_string(), true);
-    }
-    (trimmed.to_string(), false)
 }
 
 fn collect_style_text(doc: &Document) -> String {
