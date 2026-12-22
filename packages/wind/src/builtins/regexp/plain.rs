@@ -34,13 +34,13 @@ pub(super) fn match_shape(vm: &mut Vm) -> ShapeId {
     shape
 }
 
-fn dict_of(vm: &Vm, id: Oid) -> Option<&DictObject> {
+pub(super) fn dict_of(vm: &Vm, id: Oid) -> Option<&DictObject> {
     let header = vm.heap.header(id);
     let raw = (header.shape == ShapeId::DICT).then_some(header.aux)?;
     vm.heap.dicts.get_raw(raw)
 }
 
-fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
+pub(super) fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
