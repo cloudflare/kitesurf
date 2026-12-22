@@ -445,9 +445,10 @@ struct InheritedMeta {
 }
 
 // 512 fixed entries in 256 two-way sets: 16 KiB total, one 64-byte cache line per set.
+// The entry array lives on the heap so each nested host does not put 16 KiB on the stack.
 // Inherited-only generation and holder slots live in a small side table.
 pub(crate) struct PropLeaseTable {
-    entries: [PropLeaseEntry; PROP_LEASE_ENTRIES],
+    entries: Box<[PropLeaseEntry]>,
     dirty: RefCell<Vec<u16>>,
     recorded: RefCell<Vec<u16>>,
     inherited: RefCell<Vec<InheritedMeta>>,
@@ -455,9 +456,12 @@ pub(crate) struct PropLeaseTable {
 }
 
 impl PropLeaseTable {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        let entries = std::iter::repeat_with(|| PropLeaseEntry::EMPTY)
+            .take(PROP_LEASE_ENTRIES)
+            .collect::<Box<[PropLeaseEntry]>>();
         Self {
-            entries: [const { PropLeaseEntry::EMPTY }; PROP_LEASE_ENTRIES],
+            entries,
             dirty: RefCell::new(Vec::new()),
             recorded: RefCell::new(Vec::new()),
             inherited: RefCell::new(Vec::new()),
@@ -485,7 +489,7 @@ impl PropLeaseTable {
 
     #[inline]
     fn find(
-        entries: &[PropLeaseEntry; PROP_LEASE_ENTRIES],
+        entries: &[PropLeaseEntry],
         base: usize,
         slot: u32,
         key_id: u32,

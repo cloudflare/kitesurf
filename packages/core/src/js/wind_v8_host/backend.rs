@@ -15,9 +15,13 @@ use wind::value::{ObjectId, StringId, Value};
 use wind::vm::{Vm, get_property};
 
 use super::convert::{host_object_for_slot, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host};
-use super::handles::{Shared, SharedRef, VmSwap};
+use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
+
+fn enter_crossing<'a>(vm: &'a mut Vm, shared: &SharedRef) -> Result<VmSwap<'a>, JsError> {
+    VmSwap::enter(vm, shared.clone()).ok_or_else(crossing_error)
+}
 
 /// Per-realm V8 host implementation over the shared handle table.
 pub(crate) struct V8Host {
@@ -89,18 +93,12 @@ impl V8Host {
         this: &JsValue,
         args: &[Value],
     ) -> Result<Value, JsError> {
-        if super::handles::reentry_depth() >= 12 {
-            return Err(JsError::new(
-                wind::error::ErrorKind::RangeError,
-                "RuntimeLimitError: Maximum call stack size exceeded",
-            ));
-        }
         let array = Array::new();
         for &arg in args {
             array.push(&wind_to_v8(vm, &self.shared, arg));
         }
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = enter_crossing(vm, &self.shared)?;
             Reflect::apply(function, this, &array)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -122,7 +120,7 @@ impl V8Host {
         };
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::set(&target, key_js, &value_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -275,7 +273,7 @@ fn get_v8_property(
     receiver: Option<&JsValue>,
 ) -> Result<(JsValue, Option<JsValue>), JsError> {
     let (desc, value) = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         (
             own_descriptor(target, key),
             reflect_get(target, key, receiver),
@@ -420,7 +418,7 @@ impl V8HostCallbacks for V8Host {
         let key = JsValue::from_f64(f64::from(idx));
         let value_js = wind_to_v8(vm, &self.shared, value);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::set(&target, &key, &value_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -502,7 +500,7 @@ impl V8HostCallbacks for V8Host {
             JsValue::UNDEFINED
         };
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             match new_target_js.dyn_ref::<Function>() {
                 Some(new_target_fn) => {
                     Reflect::construct_with_new_target(&function, &array, new_target_fn)
@@ -526,7 +524,7 @@ impl V8HostCallbacks for V8Host {
         let ctor = self.value(ctor_slot)?;
         let lhs_js = wind_to_v8(vm, &self.shared, lhs);
         let has_instance = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let has_instance_key: JsValue = js_sys::Symbol::has_instance().into();
             match Reflect::get(&ctor, &has_instance_key) {
                 Ok(has_inst) if !has_inst.is_undefined() && !has_inst.is_null() => {
@@ -549,7 +547,7 @@ impl V8HostCallbacks for V8Host {
             return Some(Ok(false));
         }
         let ctor_proto = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::get(&ctor, &JsValue::from_str("prototype"))
         };
         let ctor_proto = match ctor_proto {
@@ -562,7 +560,7 @@ impl V8HostCallbacks for V8Host {
             )));
         }
         let found = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             let mut cur = Object::get_prototype_of(&lhs_js);
             let mut found = false;
             for _ in 0..256 {
@@ -586,7 +584,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::has(&target, &key_js)
         };
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
@@ -601,7 +599,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::delete_property(object, &key_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -616,7 +614,7 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let keys = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::own_keys(&target)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
@@ -640,7 +638,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key_js = wind_key_value(vm, &self.shared, key);
         let desc = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             own_descriptor(&target, &key_js)
         };
         let Some(desc) = desc else {
@@ -689,7 +687,7 @@ impl V8HostCallbacks for V8Host {
         set_bool_field(&descriptor, &FIELD_ENUMERABLE, desc.enumerable);
         set_bool_field(&descriptor, &FIELD_CONFIGURABLE, desc.configurable);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::define_property(object, &key_js, &descriptor)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -717,7 +715,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(None);
         };
         let proto = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::get_prototype_of(&target)
         };
         let proto = proto.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
@@ -742,7 +740,7 @@ impl V8HostCallbacks for V8Host {
             wind_to_v8(vm, &self.shared, Value::from_object(id))
         });
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::set_prototype_of(object, &proto_js)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
@@ -757,7 +755,7 @@ impl V8HostCallbacks for V8Host {
             return Ok(false);
         };
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             Reflect::is_extensible(object)
         };
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
@@ -767,7 +765,7 @@ impl V8HostCallbacks for V8Host {
         let Some(target) = self.value(slot) else {
             return Ok(false);
         };
-        let _swap = VmSwap::enter(vm, self.shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
         Ok(js_sys::Array::is_array(&target))
     }
 
@@ -875,7 +873,7 @@ impl V8HostCallbacks for V8Host {
         }
         vm.push_host_microtask(job);
         let result = {
-            let _swap = VmSwap::enter(vm, self.shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
             queue.call1(&JsValue::UNDEFINED, &callback)
         };
         if result.is_err() {

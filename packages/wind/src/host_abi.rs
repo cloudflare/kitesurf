@@ -92,6 +92,9 @@ impl Vm {
     pub fn is_empty(&self) -> bool {
         self.heap.alloc_count() == 0
             && self.heap.live_bytes() == 0
+            && self.native_depth == 0
+            && self.stack_base == 0
+            && self.stack_weight == 0
             && self.frames.is_empty()
             && self.cold_frames.is_empty()
             && self.regs.is_empty()

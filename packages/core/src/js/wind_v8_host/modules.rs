@@ -146,7 +146,7 @@ pub(crate) fn call_v8_import(
 ) -> Result<JsValue, JsError> {
     let global = js_sys::global();
     let hook = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::get(&global, &JsValue::from_str("__ks_import"))
     }
     .ok()
@@ -157,7 +157,7 @@ pub(crate) fn call_v8_import(
     args.push(referrer);
     args.push(opts);
     let result = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::apply(&hook, &JsValue::UNDEFINED, &args)
     };
     result.map_err(|error| v8_error_to_wind(vm, shared, &error))

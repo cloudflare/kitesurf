@@ -301,7 +301,7 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
         let v8 = match minted {
             Some(value) => value,
             None => {
-                let _swap = VmSwap::enter(vm, shared.clone());
+                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
                 self.wrapper
                     .call1(&JsValue::NULL, &id)
                     .ok()

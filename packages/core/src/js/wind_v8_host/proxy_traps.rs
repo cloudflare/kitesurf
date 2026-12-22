@@ -524,7 +524,7 @@ fn call_v8_setter(
     };
     let args = Array::of1(val);
     let result = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::apply(setter, receiver, &args)
     };
     result.is_ok()
@@ -541,7 +541,7 @@ fn define_on_v8_receiver(
         return false;
     }
     let existing = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         let object: &Object = receiver.unchecked_ref();
         Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
     };
@@ -559,7 +559,7 @@ fn define_on_v8_receiver(
         let _ = Reflect::set(&value_descriptor, &JsValue::from_str("value"), val);
         let object: &Object = receiver.unchecked_ref();
         let result = {
-            let _swap = VmSwap::enter(vm, shared.clone());
+            let _swap = VmSwap::enter_unchecked(vm, shared.clone());
             Reflect::define_property(object, key, &value_descriptor)
         };
         return result.unwrap_or(false);
@@ -579,7 +579,7 @@ fn define_on_v8_receiver(
     );
     let object: &Object = receiver.unchecked_ref();
     let result = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::define_property(object, key, &descriptor)
     };
     result.unwrap_or(false)
@@ -610,7 +610,7 @@ pub(super) fn set_with_v8_receiver(
                 return false;
             }
             let desc = {
-                let _swap = VmSwap::enter(vm, shared.clone());
+                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
                 let object: &Object = v8_target.unchecked_ref();
                 Reflect::get_own_property_descriptor(object, key).unwrap_or(JsValue::UNDEFINED)
             };

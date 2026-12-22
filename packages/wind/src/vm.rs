@@ -31,6 +31,8 @@ pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;
+mod stack_guard;
+pub(crate) use stack_guard::NativeCallGuard;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
@@ -108,8 +110,6 @@ pub const MAX_TIER_UP_INTERVAL: u32 = 65_536;
 pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 /// Maximum dense element slots materialized by array length growth.
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = crate::builtins::MAX_DENSE_ARRAY_LEN;
-/// Maximum nested native or Rust-entry calls before `RangeError`.
-pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
     "RuntimeLimitError: reached the maximum number of iteration loops on this execution";
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
@@ -1013,51 +1013,6 @@ impl Vm {
         self.heap.set_header(id, &patched);
         self.exit_roots(base);
         id
-    }
-}
-
-/// RAII guard counting one nested native or Rust-entry call on a VM.
-pub(crate) struct NativeCallGuard<'a> {
-    pub(crate) vm: &'a mut Vm,
-    weight: u32,
-}
-
-impl<'a> NativeCallGuard<'a> {
-    pub(crate) fn enter(vm: &'a mut Vm) -> Option<Self> {
-        Self::enter_weighted(vm, 1)
-    }
-
-    pub(crate) fn enter_weighted(vm: &'a mut Vm, weight: u32) -> Option<Self> {
-        if vm.native_depth >= MAX_NATIVE_DEPTH {
-            return None;
-        }
-        let probe = 0u8;
-        let addr = core::hint::black_box(&probe as *const u8 as usize);
-        if vm.native_depth == 0 {
-            vm.stack_base = addr;
-        } else {
-            let estimate = vm.stack_base.abs_diff(addr)
-                + 512usize * (vm.stack_weight.saturating_add(weight) as usize);
-            if estimate > crate::nesting::STACK_BUDGET {
-                return None;
-            }
-        }
-        vm.native_depth = vm.native_depth.saturating_add(1);
-        vm.stack_weight = vm.stack_weight.saturating_add(weight);
-        crate::nesting::set_anchor(vm.stack_base, vm.stack_weight);
-        Some(Self { vm, weight })
-    }
-}
-
-impl Drop for NativeCallGuard<'_> {
-    fn drop(&mut self) {
-        self.vm.native_depth = self.vm.native_depth.saturating_sub(1);
-        self.vm.stack_weight = self.vm.stack_weight.saturating_sub(self.weight);
-        if self.vm.native_depth == 0 {
-            self.vm.stack_base = 0;
-            self.vm.stack_weight = 0;
-        }
-        crate::nesting::set_anchor(self.vm.stack_base, self.vm.stack_weight);
     }
 }
 

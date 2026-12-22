@@ -230,7 +230,7 @@ pub(crate) fn marshal_in(
         return Ok(v8);
     }
     let json = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         js_sys::JSON::stringify(&v8)
     };
     let Ok(json) = json else {

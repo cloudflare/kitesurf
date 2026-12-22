@@ -607,10 +607,6 @@ thread_local! {
     static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) fn reentry_depth() -> u32 {
-    CTX_REENTRY_DEPTH.with(std::cell::Cell::get)
-}
-
 pub(crate) fn reentry_stats() -> (u32, u32, u32) {
     let depth = CTX_REENTRY_DEPTH.with(std::cell::Cell::get);
     let max = CTX_REENTRY_MAX.with(std::cell::Cell::get);
@@ -709,20 +705,48 @@ impl Drop for VmLease {
     }
 }
 
+/// Estimated V8 stack bytes for one crossing, in 512-byte stack-1 weight units.
+const CROSSING_STACK_WEIGHT: u32 = 10;
+/// Headroom kept free so an outbound crossing can fail before a V8 callback is refused.
+const CROSSING_RESERVE_WEIGHT: u32 = 64;
+
+/// Builds the RangeError returned when a crossing exhausts the stack budget.
+pub(crate) fn crossing_error() -> JsError {
+    JsError::new(
+        wind::error::ErrorKind::RangeError,
+        "RuntimeLimitError: Maximum call stack size exceeded",
+    )
+}
+
 /// Moves the live Vm into the parked slot for the duration of a V8 call.
 pub(crate) struct VmSwap<'a> {
     vm: &'a mut Vm,
     shared: SharedRef,
+    weight: u32,
 }
 
 impl<'a> VmSwap<'a> {
-    pub(crate) fn enter(vm: &'a mut Vm, shared: SharedRef) -> Self {
+    pub(crate) fn enter(vm: &'a mut Vm, shared: SharedRef) -> Option<Self> {
+        let weight = CROSSING_STACK_WEIGHT;
+        if !vm.enter_stack_guard_reserved(weight, CROSSING_RESERVE_WEIGHT) {
+            return None;
+        }
+        Some(Self::finish_enter(vm, shared, weight))
+    }
+
+    pub(crate) fn enter_unchecked(vm: &'a mut Vm, shared: SharedRef) -> Self {
+        let weight = CROSSING_STACK_WEIGHT;
+        vm.enter_stack_guard_unchecked(weight);
+        Self::finish_enter(vm, shared, weight)
+    }
+
+    fn finish_enter(vm: &'a mut Vm, shared: SharedRef, weight: u32) -> Self {
         let placeholder = PLACEHOLDER_VMS
             .with(|slot| slot.borrow_mut().pop())
             .unwrap_or_default();
         let real = std::mem::replace(vm, placeholder);
         return_parked_vm(real, &shared);
-        Self { vm, shared }
+        Self { vm, shared, weight }
     }
 }
 
@@ -739,6 +763,7 @@ impl Drop for VmSwap<'_> {
                     }
                 });
             }
+            self.vm.leave_stack_guard(self.weight);
         }
     }
 }

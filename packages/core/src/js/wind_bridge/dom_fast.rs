@@ -154,7 +154,7 @@ impl IndexSlot {
 
 /// Direct-mapped index lease cache replacing per-crossing hash lookups.
 pub struct IndexLeases {
-    slots: [IndexSlot; INDEX_LEASE_SLOTS],
+    slots: Box<[IndexSlot]>,
     used: bool,
     epoch: u32,
 }
@@ -168,8 +168,11 @@ impl Default for IndexLeases {
 impl IndexLeases {
     /// Creates an empty lease cache.
     pub fn new() -> Self {
+        let slots = std::iter::repeat_with(|| IndexSlot::EMPTY)
+            .take(INDEX_LEASE_SLOTS)
+            .collect::<Box<[IndexSlot]>>();
         Self {
-            slots: [const { IndexSlot::EMPTY }; INDEX_LEASE_SLOTS],
+            slots,
             used: false,
             epoch: 1,
         }

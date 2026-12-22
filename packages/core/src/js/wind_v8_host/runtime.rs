@@ -207,7 +207,7 @@ pub(crate) fn fire_rejection(
     promise: JsValue,
     reason: JsValue,
 ) {
-    let _swap = VmSwap::enter(vm, shared.clone());
+    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
     REJECTION_HOOK.with(|cell| {
         let Some(hook) = cell.borrow().clone() else {
             return;
@@ -235,7 +235,7 @@ pub(crate) fn fire_exception(vm: &mut Vm, shared: &SharedRef, error: JsValue) {
     let Some(function) = hook.dyn_ref::<Function>() else {
         return;
     };
-    let _swap = VmSwap::enter(vm, shared.clone());
+    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
     let _ = function.call1(&JsValue::UNDEFINED, &error);
 }
 

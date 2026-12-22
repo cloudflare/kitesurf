@@ -28,7 +28,7 @@ pub(super) fn js_has_surrogates(value: &JsValue) -> bool {
 
 pub(super) fn attach_host_proto(vm: &mut Vm, shared: &SharedRef, value: &JsValue, id: ObjectId) {
     let proto = {
-        let _swap = VmSwap::enter(vm, shared.clone());
+        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::get_prototype_of(value)
     };
     let Ok(proto) = proto else {
