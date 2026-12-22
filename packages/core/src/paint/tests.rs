@@ -38,6 +38,7 @@ mod slotted_text;
 mod svg_geometry_properties;
 mod svg_mutation_resnapshot;
 mod svg_pattern_fallbacks;
+mod svg_root_background;
 mod svg_sprite_use;
 mod svg_view_fragment;
 mod svg_zero_viewbox;

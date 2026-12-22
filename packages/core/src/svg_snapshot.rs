@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
+use html5ever::LocalName;
 use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
 use style::color::ColorSpace;
@@ -24,7 +25,9 @@ use style::stylesheets::{CssRuleType, UrlExtraData};
 use style_traits::ToCss as _;
 use usvg::roxmltree;
 use wave_dom::element::{ElementData, NamespaceId};
-use wave_dom::{Document, NodeId, NodeKind};
+use wave_dom::{Document, NodeId, NodeKind, Viewport};
+use wave_paint::style_extract::{current_color, resolve_color};
+use wave_paint::Rgba8;
 
 /// Default prefix for synthetic SVG descendant ids used by geometry lookups.
 pub(crate) const SYNTHETIC_ID_PREFIX: &str = "__ks_n_";
@@ -37,6 +40,10 @@ const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
 const SVG_RASTER_MAX_DIM: u32 = 600;
 const MAX_SVG_IMAGE_CACHE_ENTRIES: usize = 32;
+const BACKGROUND: &str = "background";
+/// usvg fills only the viewBox with a root `background-color`. This sheet turns that off: usvg
+/// reads it before the sheets of the SVG and keeps the first important value that it finds.
+const NO_VIEWBOX_BACKGROUND: &str = "*{background-color:initial!important}";
 
 const SVG_COLOR_ATTRS: [&str; 6] = [
     "fill",
@@ -225,8 +232,7 @@ fn svg_image_kind_from_bytes(
         || trimmed.starts_with(b"<?xml")
         || bytes.starts_with(&[0x1f, 0x8b]);
     if is_svg {
-        let parsed = parse_svg_data(bytes).ok()?;
-        return Some(usvg::ImageKind::SVG((*parsed.tree).clone()));
+        return nested_svg_kind(bytes);
     }
     let format = image::guess_format(bytes).ok()?;
     let data = Arc::new(bytes.to_vec());
@@ -240,9 +246,44 @@ fn svg_image_kind_from_bytes(
     validate_svg_image_kind(kind)
 }
 
+fn mentions_background(svg: &[u8]) -> bool {
+    std::str::from_utf8(svg).is_ok_and(|text| text.contains(BACKGROUND))
+}
+
+/// The SVG that an SVG `<image>` draws. usvg keeps nothing but its tree, so a background is added
+/// by wrapping it in an SVG of the same size that fills itself first.
+fn nested_svg_kind(bytes: &[u8]) -> Option<usvg::ImageKind> {
+    let ParsedSvg {
+        tree, background, ..
+    } = parse_svg_image(bytes).ok()?;
+    let Some(Rgba8([red, green, blue, alpha])) = background else {
+        return Some(usvg::ImageKind::SVG((*tree).clone()));
+    };
+    let (width, height) = (tree.size().width(), tree.size().height());
+    let opacity = f32::from(alpha) / 255.0;
+    let source = format!(
+        "<svg xmlns='{SVG_NS}' width='{width}' height='{height}'>\
+         <rect width='{width}' height='{height}' fill='rgb({red},{green},{blue})' \
+         fill-opacity='{opacity}'/>\
+         <image width='{width}' height='{height}' href='nested'/></svg>"
+    );
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(move |_, _, _| Some(usvg::ImageKind::SVG((*tree).clone()))),
+        },
+        ..Default::default()
+    };
+    let wrapper = usvg::Tree::from_str(&source, &usvg::Options::default(), &resolvers).ok()?;
+    Some(usvg::ImageKind::SVG(wrapper))
+}
+
 fn svg_image_href_resolver() -> usvg::ImageHrefResolver<'static> {
     usvg::ImageHrefResolver {
         resolve_data: Box::new(|mime, data, opts, resolvers| {
+            if mime == "image/svg+xml" && mentions_background(&data) {
+                return nested_svg_kind(&data);
+            }
             let kind =
                 usvg::ImageHrefResolver::default_data_resolver()(mime, data, opts, resolvers)?;
             validate_svg_image_kind(kind)
@@ -331,6 +372,9 @@ pub(crate) struct ParsedSvg {
     pub natural_width: Option<f32>,
     pub natural_height: Option<f32>,
     pub aspect_ratio: Option<f32>,
+    /// What the root of an image paints behind the whole image. The tree cannot hold it, because
+    /// an image can be drawn larger than its tree, which is then centred in it.
+    pub background: Option<Rgba8>,
 }
 
 /// Choose a synthetic id prefix that no author id in `doc` starts with.
@@ -424,8 +468,19 @@ pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -
     source
 }
 
-/// Parse an SVG image (or serialized inline subtree), normalizing its root size.
+/// Parse a serialized inline `<svg>`, normalizing its root size. It gets no background, because
+/// the CSS box of the element in the page already paints that.
 pub(crate) fn parse_svg_data(data: &[u8]) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg(data, false)
+}
+
+/// Parse an SVG that is used as an image, normalizing its root size. No box paints its root, so
+/// the result has the background that the image must fill itself with.
+pub(crate) fn parse_svg_image(data: &[u8]) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg(data, true)
+}
+
+fn parse_svg(data: &[u8], is_image: bool) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(data);
         let mut decoded = Vec::with_capacity(data.len() * 2);
@@ -438,7 +493,7 @@ pub(crate) fn parse_svg_data(data: &[u8]) -> Result<ParsedSvg, usvg::Error> {
     };
     let bytes = decompressed.as_deref().unwrap_or(data);
     let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
-    parse_svg_text(text)
+    parse_svg_text(text, is_image)
 }
 
 struct SvgWriter<'a> {
@@ -1452,14 +1507,63 @@ fn parse_usvg(
     usvg::Tree::from_str(source, options, resolvers)
 }
 
-fn parse_svg_text(text: &str) -> Result<ParsedSvg, usvg::Error> {
+/// The colour that the root paints like a page's canvas: over the whole image, whatever opacity
+/// or `display` it has. Only the root is styled, so its rules cannot depend on its content.
+fn root_background(svg: &roxmltree::Document, size: usvg::Size) -> Option<Rgba8> {
+    let root = svg.root_element();
+    let is_css = |style: &roxmltree::Node| {
+        let kind = style.attribute("type").unwrap_or_default().trim();
+        kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
+    };
+    let sheets: Vec<(String, Option<&str>)> = svg
+        .descendants()
+        .filter(|node| node.has_tag_name("style") && is_css(node))
+        .map(|style| {
+            let text = style.children().filter(|child| child.is_text());
+            let css = text.filter_map(|child| child.text()).collect();
+            (css, style.attribute("media"))
+        })
+        .collect();
+    let inline = root.attribute("style").unwrap_or_default();
+    if !inline.contains(BACKGROUND) && !sheets.iter().any(|(css, _)| css.contains(BACKGROUND)) {
+        return None;
+    }
+    let base_url = url::Url::parse("about:kitesurf-svg").ok()?;
+    let viewport = Viewport {
+        width: size.width(),
+        height: size.height(),
+        hidpi_scale: 1.0,
+    };
+    let mut doc = Document::with_base_url(base_url, viewport);
+    doc.set_xml(true);
+    let host = doc.create_element(LocalName::from("svg"), NamespaceId::Svg, None);
+    for attr in root.attributes().filter(|attr| attr.namespace().is_none()) {
+        let name = LocalName::from(attr.name());
+        doc.set_attr(host, name, NamespaceId::None, None, attr.value());
+    }
+    doc.append_child(doc.root(), host);
+    for (css, media) in &sheets {
+        let style = doc.create_element(LocalName::from("style"), NamespaceId::Svg, None);
+        doc.append_child(host, style);
+        doc.add_linked_stylesheet(style, css, *media);
+    }
+    doc.resolve_styles();
+    let color = doc.with_computed_style(host, |style| {
+        let color = &style.get_background().background_color;
+        resolve_color(color, &current_color(style))
+    })?;
+    (!color.is_transparent()).then_some(color)
+}
+
+fn parse_svg_text(text: &str, is_image: bool) -> Result<ParsedSvg, usvg::Error> {
     crate::resources::fonts::with_wave_font_registry(|registry| {
-        parse_svg_text_with_fonts(text, registry)
+        parse_svg_text_with_fonts(text, is_image, registry)
     })
 }
 
 fn parse_svg_text_with_fonts(
     text: &str,
+    is_image: bool,
     registry: &FontRegistry,
 ) -> Result<ParsedSvg, usvg::Error> {
     let xml_options = roxmltree::ParsingOptions {
@@ -1483,6 +1587,8 @@ fn parse_svg_text_with_fonts(
     }
     let mut options = usvg::Options::default();
     options.font_size = 16.0;
+    let may_have_background = is_image && text.contains(BACKGROUND);
+    options.style_sheet = may_have_background.then(|| NO_VIEWBOX_BACKGROUND.to_string());
     let font_resolver = SvgFontResolver { registry };
     let resolvers = usvg::Resolvers {
         image_href: svg_image_href_resolver(),
@@ -1534,10 +1640,16 @@ fn parse_svg_text_with_fonts(
         .map(|(width, height)| width / height)
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
         .or(viewbox_ratio);
+    let background = if may_have_background {
+        root_background(&doc, tree.size())
+    } else {
+        None
+    };
     Ok(ParsedSvg {
         tree: Arc::new(tree),
         natural_width,
         natural_height,
         aspect_ratio,
+        background,
     })
 }

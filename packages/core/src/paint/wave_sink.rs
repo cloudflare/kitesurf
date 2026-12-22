@@ -146,7 +146,9 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
         match self.doc.image_cache.get(url)? {
-            CoreImageData::Svg { tree, .. } => Some(svg_tree_work(tree)),
+            CoreImageData::Svg {
+                tree, background, ..
+            } => Some(svg_tree_work(tree) + u64::from(background.is_some())),
             CoreImageData::Raster { .. } => None,
         }
     }
@@ -927,8 +929,16 @@ impl<'a> WaveRecordingSink<'a> {
                 rgba,
             } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
             CoreImageData::Svg {
-                tree, aspect_ratio, ..
+                tree,
+                aspect_ratio,
+                background,
+                ..
             } => {
+                // An SVG that keeps its ratio can leave bars around the tree. The background of
+                // its root fills them too, because it belongs to the image and not to the tree.
+                if let Some(color) = background {
+                    self.fill_rect(rect, *color);
+                }
                 if aspect_ratio.is_none() {
                     self.paint_svg_tree_stretch(rect, tree);
                 } else {
@@ -1383,12 +1393,8 @@ impl PaintSink for WaveRecordingSink<'_> {
             self.paint_raster_image(rect, width, height, rgba, image_hash);
             return;
         }
-        if let Some((tree, aspect_ratio)) = find_svg_by_hash(doc, image_hash) {
-            if aspect_ratio.is_none() {
-                self.paint_svg_tree_stretch(rect, tree);
-            } else {
-                self.paint_svg_tree(rect, tree);
-            }
+        if let Some(image) = find_svg_by_hash(doc, image_hash) {
+            self.paint_image_data(rect, image);
         }
     }
 
@@ -1871,21 +1877,14 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
     None
 }
 
-fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, Option<f32>)> {
-    for image in doc.image_cache.values().chain(doc.images.values()) {
-        if let CoreImageData::Svg {
-            hash: image_hash,
-            tree,
-            aspect_ratio,
-            ..
-        } = image
-        {
-            if *image_hash == hash {
-                return Some((tree.as_ref(), *aspect_ratio));
-            }
-        }
-    }
-    None
+fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<&CoreImageData> {
+    let mut images = doc.image_cache.values().chain(doc.images.values());
+    images.find(|image| match image {
+        CoreImageData::Svg {
+            hash: image_hash, ..
+        } => *image_hash == hash,
+        CoreImageData::Raster { .. } => false,
+    })
 }
 
 fn svg_tree_sizes(rect: PhysicalRect, tree: &usvg::Tree) -> Option<(f64, f64, f64, f64)> {

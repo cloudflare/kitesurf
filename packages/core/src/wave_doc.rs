@@ -25,7 +25,7 @@ use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
 use wave_layout::LayoutEngine;
-use wave_paint::DisplayListBuilder;
+use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
@@ -57,6 +57,7 @@ pub enum CoreImageData {
         natural_width: Option<f32>,
         natural_height: Option<f32>,
         aspect_ratio: Option<f32>,
+        background: Option<Rgba8>,
     },
 }
 
@@ -1890,7 +1891,7 @@ impl WaveDoc {
             });
         }
         if looks_like_svg(url, bytes) {
-            if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes) {
+            if let Ok(parsed) = crate::svg_snapshot::parse_svg_image(bytes) {
                 return Some(CoreImageData::Svg {
                     hash,
                     width: parsed.tree.size().width(),
@@ -1899,6 +1900,7 @@ impl WaveDoc {
                     natural_width: parsed.natural_width,
                     natural_height: parsed.natural_height,
                     aspect_ratio: parsed.aspect_ratio,
+                    background: parsed.background,
                 });
             }
         }
