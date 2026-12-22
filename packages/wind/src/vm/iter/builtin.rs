@@ -11,6 +11,10 @@ use crate::builtins::object::own_entry;
 use crate::builtins::{array, collections};
 use crate::compiler::bytecode::ExtOp;
 use crate::realm::IteratorIds;
+use crate::vm::ic;
+
+#[cfg(test)]
+mod tests;
 
 /// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
 /// its `next` method or the array, and the one after that whether it is done.
@@ -85,10 +89,60 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
     true
 }
 
+/// When loops over arrays were last checked, for which prototype, and whether everything they
+/// use was still the original. Any change of a prototype moves the epoch, which ends this.
+pub(crate) type KnownIteration = Option<(u64, ObjectId, bool)>;
+
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
 /// the iterator, on the array or its prototype, or the `next` method of all array iterators.
-pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
+pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.proto == vm.intrinsics.array_proto
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && (is_intact(vm) || creates_iterators(vm))
+}
+
+/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
+/// `return` method unless a page adds one.
+fn has_no_return(vm: &mut Vm) -> bool {
+    is_intact(vm) || inherits_no_return(vm)
+}
+
+/// Whether both of these are true. Short patterns such as `[key, value]` ask three times for each
+/// pair, and looking everything up again took longer than reading the values.
+#[inline]
+fn is_intact(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    match vm.array_iteration {
+        Some((seen, proto, intact))
+            if seen == epoch && Some(proto) == vm.intrinsics.array_proto =>
+        {
+            intact
+        }
+        _ => check(vm),
+    }
+}
+
+#[inline(never)]
+fn check(vm: &mut Vm) -> bool {
+    let (Some(arrays), Some(iterators)) = (
+        vm.intrinsics.array_proto,
+        vm.intrinsics.array_iterator.proto,
+    ) else {
+        return false;
+    };
+    let intact = creates_iterators(vm) && inherits_no_return(vm);
+    if intact {
+        ic::watch(vm, arrays, Some(arrays));
+        ic::watch(vm, iterators, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    vm.array_iteration = Some((epoch, arrays, intact));
+    intact
+}
+
+fn creates_iterators(vm: &Vm) -> bool {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;
     };
@@ -100,16 +154,11 @@ pub(super) fn is_plain_array(vm: &Vm, id: ObjectId) -> bool {
         })
     };
     let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
-    header.kind == ObjectKind::Array
-        && header.proto == Some(array_proto)
-        && own_entry(vm, id, iterator_atom()).is_none()
-        && holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
+    holds(array_proto, iterator_atom(), vm.intrinsics.array_values)
         && proto.is_some_and(|proto| holds(proto, Atom::NEXT, next))
 }
 
-/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
-/// `return` method unless a page adds one.
-fn has_no_return(vm: &Vm) -> bool {
+fn inherits_no_return(vm: &Vm) -> bool {
     let mut current = vm.intrinsics.array_iterator.proto;
     while let Some(id) = current {
         let header = vm.heap.header(id);
