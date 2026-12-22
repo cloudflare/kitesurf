@@ -884,6 +884,7 @@ fn run_ext(
                     if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_resident_mut()) {
                         body.consts[first] = value;
                     }
+                    vm.chunks.renew_constants(chunk);
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue
                 }

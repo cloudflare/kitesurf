@@ -17,6 +17,8 @@ pub(crate) use mark::Work;
 mod burst_tests;
 #[cfg(test)]
 mod check;
+#[cfg(test)]
+pub(crate) use check::is_old;
 mod code;
 mod gray;
 mod mark;

@@ -38,7 +38,10 @@ pub struct ChunkArena {
     free: Vec<ChunkId>,
     /// What was compiled since the last collection, in this order.
     /// A `ChunkMark` is a position in it.
-    recent: Vec<ChunkId>,
+    pub(super) recent: Vec<ChunkId>,
+    /// Older chunks that were given other constants since then.
+    /// They can be in the list more than once.
+    pub(super) renewed: Vec<ChunkId>,
     /// Chunks that something outside the VM knows by number.
     /// No collection can see that, so they stay for good.
     held: Vec<ChunkId>,
@@ -138,7 +141,7 @@ impl ChunkArena {
         self.free.clear();
         // Both are only needed while something is being compiled, and it never is during a
         // collection. The first compilation of a page would leave a lot of memory in them.
-        self.recent = Vec::new();
+        self.constants_are_marked();
         self.fast_regs = FxHashMap::default();
         self.body_bytes = reached.bytes();
         let mut freed = 0;
@@ -235,7 +238,6 @@ impl ChunkArena {
         // Code of the page in one of these places would count as engine code.
         // That code may read the hidden globals.
         self.free.clear();
-        self.recent = Vec::new();
         self.body_bytes = 0;
         self.text_bytes = 0;
     }
@@ -268,6 +270,7 @@ impl ChunkArena {
             if let Some(stub) = self.get_mut(target) {
                 stub.storage = storage;
             }
+            self.renew_constants(target);
         }
         if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
             body.flags.0 |= ChunkFlags::HAS_RUN;

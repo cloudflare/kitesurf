@@ -5,6 +5,7 @@
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
 mod arena;
+mod constants;
 mod source_text;
 
 pub use arena::{ChunkArena, ChunkMark};
