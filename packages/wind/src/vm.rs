@@ -18,6 +18,8 @@ pub(crate) mod cold_ops;
 pub(crate) use cold_ops::sync_global_definition;
 #[macro_use]
 mod compare_jumps;
+#[macro_use]
+mod indexed_ops;
 mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;

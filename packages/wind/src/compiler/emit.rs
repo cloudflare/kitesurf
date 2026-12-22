@@ -27,11 +27,18 @@ mod scope_ops;
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
-/// Max normal register index (255 is reserved for the compare fallback scratch).
+/// Registers that an instruction can name. The last index stays free, because some operands use
+/// it to say that there is no register.
 pub(crate) const MAX_LOCAL_REG: u16 = 255;
 
-/// Fast local limit leaving 191 registers below MAX_LOCAL_REG for expression temporaries.
-const MAX_FAST_LOCAL: u16 = 64;
+/// Locals with a register that every instruction can name. An expression that needs more than the
+/// remaining ones for temporaries has the source compiled again with the smaller limit.
+pub(crate) const MAX_FAST_LOCAL: u16 = if crate::tuning::MANY_LOCALS {
+    160
+} else {
+    SMALL_FAST_LOCAL
+};
+const SMALL_FAST_LOCAL: u16 = 64;
 
 /// One pending exception table entry resolved from labels at finalization.
 #[derive(Clone, Copy, Debug)]
@@ -89,7 +96,7 @@ pub(crate) struct FuncCtx {
     pub max_regs: u16,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
     pub func_scope: usize,
-    pub used_scratch: bool,
+    pub locals: crate::compiler::local_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
     pub param_count: u16,
@@ -161,7 +168,7 @@ impl FuncCtx {
             max_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
-            used_scratch: false,
+            locals: Default::default(),
             name,
             flags: 0,
             param_count: 0,
@@ -185,12 +192,14 @@ impl FuncCtx {
         }
     }
 
+    /// Inserts a word in front of the instruction at `at`. Jumps to that instruction then run what
+    /// was inserted, too, such as those from the end of a loop body to its update.
     pub(crate) fn insert_word(&mut self, at: usize, word: u32, span: Span) {
         self.last_op = None;
         self.code.insert(at, word);
         self.spans.insert(at, span);
         for pos in self.labels.iter_mut().flatten() {
-            if *pos >= at {
+            if *pos > at {
                 *pos += 1;
             }
         }
@@ -488,8 +497,11 @@ impl<'a> Compiler<'a> {
 
     /// Allocates a local register or a wide local slot past 255.
     pub(crate) fn alloc_local_slot(&mut self, span: Span) -> Result<(u8, Option<u16>), JsError> {
-        let fast = self.ctx().locals_next + self.ctx().temp_live < MAX_FAST_LOCAL;
-        if fast {
+        let limit = match self.spill {
+            true => SMALL_FAST_LOCAL,
+            false => MAX_FAST_LOCAL,
+        };
+        if self.ctx().locals_next + self.ctx().temp_live < limit {
             return Ok((self.alloc_hidden_local(span)?, None));
         }
         let f = self.ctx_mut();
@@ -508,10 +520,15 @@ impl<'a> Compiler<'a> {
         Ok((0, Some(slot)))
     }
 
-    /// Emits `GetWideLocal` copying wide slot `slot` into `dst`.
+    /// Copies wide slot `slot` into `dst`. The source of a `Mov` has 16 bits, so reading a wide
+    /// slot costs no more than reading a register.
     #[inline]
     pub(crate) fn emit_get_wide_local(&mut self, dst: u8, slot: u16, span: Span) {
-        self.emit_ext(ExtOp::GetWideLocal, u16::from(dst), u32::from(slot), span);
+        if crate::tuning::MANY_LOCALS {
+            self.emit_abx(Opcode::Mov, dst, slot, span);
+        } else {
+            self.emit_ext(ExtOp::GetWideLocal, u16::from(dst), u32::from(slot), span);
+        }
     }
 
     /// Emits `SetWideLocal` storing `src` into wide slot `slot`.
@@ -962,11 +979,7 @@ impl<'a> Compiler<'a> {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;
         crate::compiler::resolve_jumps(&mut f)?;
-        let max_regs = if f.used_scratch {
-            f.max_regs.max(256)
-        } else {
-            f.max_regs.max(1)
-        };
+        let max_regs = f.max_regs.max(1);
         let mut handlers = Vec::with_capacity(f.handlers_pending.len());
         for pending in &f.handlers_pending {
             let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;

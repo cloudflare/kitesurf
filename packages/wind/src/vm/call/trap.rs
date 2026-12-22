@@ -7,7 +7,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::proxy::checks;
-use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
+use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::JsError;
 use crate::heap::{ObjectKind, ProxyData};
 use crate::value::{ShapeId, Value};
@@ -49,6 +49,10 @@ impl Answer {
             Opcode::GetPropIc | Opcode::GetElem | Opcode::GetElemRef => (u16::from(a), 1),
             Opcode::SetPropIc | Opcode::SetElem => (NO_RESULT, 1),
             Opcode::Ext if a == ExtOp::In as u8 => (decode_bx(word) & 0xFF, 2),
+            Opcode::GetElemAt if !ElemIndex::from_word(*code.get(at + 1)?).value_to_int() => {
+                (u16::from(a), 2)
+            }
+            Opcode::SetElemAt => (NO_RESULT, 2),
             _ => return None,
         };
         Some(Self {

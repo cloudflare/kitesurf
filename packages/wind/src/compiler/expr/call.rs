@@ -275,7 +275,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn is_scratch_reg(&self, reg: u8) -> bool {
+    pub(crate) fn is_scratch_reg(&self, reg: u8) -> bool {
         u16::from(reg) >= self.ctx().locals_next
     }
 
@@ -536,9 +536,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;
-        let key = self.alloc_temp(span)?;
-        self.compile_expr_to(key_expr, key)?;
-        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+        self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }

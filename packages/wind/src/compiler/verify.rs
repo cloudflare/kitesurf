@@ -13,6 +13,7 @@ use crate::compiler::bytecode::{
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
+use crate::tuning;
 
 pub(super) fn ext_op_from_byte(raw: u8) -> Option<ExtOp> {
     ExtOp::from_byte(raw)
@@ -31,6 +32,9 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
         | Opcode::CmpPrimJmp
+        | Opcode::GetElemAt
+        | Opcode::SetElemAt
+        | Opcode::AddWrap
         | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
@@ -490,9 +494,15 @@ fn verify_instruction(
     let b = decode_b(word);
     let c = decode_c(word);
     match op {
-        Opcode::Mov | Opcode::KeepArguments => {
-            check_reg2(a, b, max)?;
+        Opcode::Mov => {
+            // The source may be a slot above the 256 that other operands can name, so all 16 bits
+            // count here.
+            check_reg(a, max)?;
+            if decode_bx(word) >= max {
+                return Err(invalid("copied register out of bounds"));
+            }
         }
+        Opcode::KeepArguments => check_reg2(a, b, max)?,
         Opcode::LoadConst => {
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
@@ -565,6 +575,18 @@ fn verify_instruction(
         }
         Opcode::GetElem | Opcode::GetElemRef | Opcode::SetElem => {
             check_reg3(a, b, c, max)?;
+        }
+        // Stored code can come from a build that has this instruction. The interpreter loop would
+        // end there without an error.
+        Opcode::AddWrap if !tuning::WRAPPED_SUMS => {
+            return Err(invalid("wrapped sums are switched off"));
+        }
+        Opcode::GetElemAt | Opcode::SetElemAt | Opcode::AddWrap => {
+            if pc + 1 >= body.code.len() {
+                return Err(invalid("truncated instruction with a computed operand"));
+            }
+            check_reg3(a, b, c, max)?;
+            return Ok(pc + 2);
         }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;

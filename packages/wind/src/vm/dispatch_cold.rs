@@ -11,7 +11,7 @@ use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_el
 use super::dispatch::{bool_value, cell_base};
 use super::frame::CallFrame;
 use super::ops::strict_eq_value;
-use super::{ops, OpResult, Vm};
+use super::{exception, ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
 /// What the loop keeps of the running function. V8 has few registers, so anything that one read
@@ -495,7 +495,29 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
         BinaryConstOp::StrictEq => strict_eq_fast(left, right).map(bool_value),
         BinaryConstOp::Lt => compare_fast(Opcode::Lt, left, right).map(bool_value),
         BinaryConstOp::Le => compare_fast(Opcode::Le, left, right).map(bool_value),
+        _ => compare_constant(op, left, right).map(bool_value),
     }
+}
+/// The comparisons that the interpreter loop leaves out to stay small.
+/// All arguments and the result of this call fit in machine registers.
+#[inline(never)]
+fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool> {
+    Some(match op {
+        BinaryConstOp::Gt => compare_fast(Opcode::Lt, right, left)?,
+        BinaryConstOp::Ge => compare_fast(Opcode::Le, right, left)?,
+        BinaryConstOp::StrictNotEq => !strict_eq_fast(left, right)?,
+        BinaryConstOp::Eq | BinaryConstOp::NotEq => {
+            let equal = if left.is_loosely_nullish() || right.is_loosely_nullish() {
+                left.is_loosely_nullish() && right.is_loosely_nullish()
+            } else if left.is_number() && right.is_number() {
+                left.as_f64() == right.as_f64()
+            } else {
+                return None;
+            };
+            equal == (op == BinaryConstOp::Eq)
+        }
+        _ => return None,
+    })
 }
 #[inline(never)]
 #[cold]
@@ -523,6 +545,15 @@ pub(super) fn binary_const_slow(
         BinaryConstOp::StrictEq => OpResult::Value(bool_value(strict_eq_value(vm, left, right))),
         BinaryConstOp::Lt => ops::lt_slow(vm, host, left, right, pc),
         BinaryConstOp::Le => ops::le_slow(vm, host, left, right, pc),
+        BinaryConstOp::Gt => ops::gt_slow(vm, host, left, right, pc),
+        BinaryConstOp::Ge => ops::ge_slow(vm, host, left, right, pc),
+        BinaryConstOp::StrictNotEq => {
+            OpResult::Value(bool_value(!strict_eq_value(vm, left, right)))
+        }
+        BinaryConstOp::Eq | BinaryConstOp::NotEq => match ops::loose_eq(vm, host, left, right) {
+            Ok(equal) => OpResult::Value(bool_value(equal == (op == BinaryConstOp::Eq))),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
     }
 }
 #[inline(always)]
