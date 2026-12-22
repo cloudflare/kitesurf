@@ -7,6 +7,9 @@
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
 pub const HTML_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
+@namespace math url(http://www.w3.org/1998/Math/MathML);
+math|math { display: math; }
+math|math[display="block" i] { display: block math; }
 head, title, base, link, meta, style, script, template, param, datalist, area, basefont, noembed,
 noframes, audio:not([controls]) {
   display: none;

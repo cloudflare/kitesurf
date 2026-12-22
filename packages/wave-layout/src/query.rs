@@ -703,8 +703,8 @@ pub fn bounding_client_rect(
         }
     }
     let rects = node_rects(tree, node, scroll);
-    // Empty-height pieces do not stretch the bounds of a box that has others.
-    let shown = |rect: &PhysicalRect| rect.height > 0.0;
+    // Empty pieces do not stretch the bounds of a box that has others.
+    let shown = |rect: &PhysicalRect| rect.width > 0.0 && rect.height > 0.0;
     union_rects(rects.iter().copied().filter(shown)).or_else(|| rects.first().copied())
 }
 

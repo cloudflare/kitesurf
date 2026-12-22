@@ -135,3 +135,71 @@ fn an_end_edge_after_a_space_does_not_start_a_line() {
         assert_eq!(line_rects(&html, "b"), want, "{width} {text}");
     }
 }
+
+/// The text of an inside marker is ordinary text: the line can break after it, and its last
+/// space hangs there.
+#[test]
+fn a_line_can_break_after_the_text_of_an_inside_marker() {
+    let gap = "<i style='display:inline-block;width:45px;height:5px'></i>";
+    let marker = "<style>#n::marker{content:'M '}</style>";
+    let item = |text: &str| {
+        let html = format!(
+            "{marker}<div style='width:60px'>{gap}\
+             <li id=n style='display:inline list-item;position:relative'>{text}</li></div>"
+        );
+        line_rects(&html, "#n")
+    };
+    let first = [45.0, 0.0, 10.0, 10.0];
+    assert_eq!(item("BB"), [first, [0.0, 10.0, 20.0, 10.0]]);
+    assert_eq!(item("BB C"), [first, [0.0, 10.0, 40.0, 10.0]]);
+    let block = format!(
+        "{marker}<div style='width:35px'><li id=n style='list-style-position:inside'>BB</li></div>"
+    );
+    assert_eq!(line_rects(&block, "#n"), [[0.0, 0.0, 35.0, 20.0]]);
+}
+
+/// An empty formula stands on the baseline and gives its line a height; as a block it does not.
+#[test]
+fn an_empty_formula_makes_a_line() {
+    let cases = [
+        ("<div id=n><math></math></div>", 10.0),
+        ("<div id=n><math display=block></math></div>", 0.0),
+        ("<div id=n><span></span></div>", 0.0),
+    ];
+    for (html, height) in cases {
+        assert_eq!(
+            line_rects(html, "#n"),
+            [[0.0, 0.0, 800.0, height]],
+            "{html}"
+        );
+    }
+    let inline = line_rects("<div>a<math id=n></math>b</div>", "#n");
+    assert_eq!(inline, [[10.0, 8.0, 0.0, 0.0]]);
+}
+
+/// The bounding box of an inline box leaves out the pieces without a width.
+#[test]
+fn an_empty_first_line_does_not_stretch_the_bounds() {
+    let bounds = |html: &str| {
+        let dom = DomHandle::new(
+            &format!("<!DOCTYPE html><style>body{{margin:0;font:10px/10px Ahem}}</style>{html}"),
+            "https://test.example/",
+        );
+        dom.set_viewport(800, 600);
+        super::form_control_baseline::deliver_ahem(&dom);
+        dom.resolve_layout();
+        let id = dom.query_selector("#n").expect("valid selector");
+        let node = dom.resolve_node_id(id as u32).expect("live element");
+        let doc = dom.doc_for_test();
+        let rect = crate::layout::geometry::bounding_rect_for_node(&doc.borrow(), node);
+        [rect.x, rect.y, rect.width, rect.height]
+    };
+    assert_eq!(
+        bounds("<div><span id=n><br>x</span></div>"),
+        [0.0, 10.0, 10.0, 10.0]
+    );
+    assert_eq!(
+        bounds("<div><span id=n><br></span></div>"),
+        [0.0, 0.0, 0.0, 10.0]
+    );
+}

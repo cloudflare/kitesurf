@@ -3480,7 +3480,7 @@ fn display_fallback(display: StyloDisplay) -> DisplayMode {
     match display.outside() {
         DisplayOutside::None => DisplayMode::None,
         DisplayOutside::Inline => match display.inside() {
-            DisplayInside::FlowRoot => DisplayMode::InlineBlock,
+            DisplayInside::FlowRoot | DisplayInside::Math => DisplayMode::InlineBlock,
             DisplayInside::Flex => DisplayMode::InlineFlex,
             DisplayInside::Grid => DisplayMode::InlineGrid,
             DisplayInside::Table => DisplayMode::InlineTable,

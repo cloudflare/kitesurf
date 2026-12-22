@@ -1339,7 +1339,10 @@ impl Builder<'_> {
                 .borrow()
                 .styles
                 .get_primary()
-                .is_some_and(|style| *style.get_box().get_display() == StyloDisplay::Inline)
+                .is_some_and(|style| {
+                    let display = *style.get_box().get_display();
+                    display == StyloDisplay::Inline || display.inside() == DisplayInside::Math
+                })
     }
 
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
@@ -1572,8 +1575,11 @@ impl Builder<'_> {
         } else {
             let marker_text_style = if inside {
                 let mut style = self.tree.style_by_id(text_style).clone();
-                // The suffix space stays, and no break may part the marker from its content.
-                style.white_space = WhiteSpaceMode::Pre;
+                if symbol.is_some() {
+                    // The space is the gap after the symbol, and no break may part them from
+                    // the content.
+                    style.white_space = WhiteSpaceMode::Pre;
+                }
                 style.list_style_type = symbol.unwrap_or(ListStyleType::None);
                 self.tree.push_style(style)
             } else {
