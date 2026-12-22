@@ -7,7 +7,6 @@
 use std::panic;
 
 use html5ever::local_name;
-use peniko::Blob;
 use wasm_bindgen::prelude::*;
 use wave_dom::Damage;
 
@@ -151,25 +150,11 @@ impl DomHandle {
                     height,
                     rgba,
                     ..
-                } if !rgba.is_empty() => {
-                    let expected = (*width as usize)
-                        .checked_mul(*height as usize)
-                        .and_then(|pixels| pixels.checked_mul(4));
-                    if expected == Some(rgba.len()) {
-                        return Some(ResolvedImage {
-                            width: *width,
-                            height: *height,
-                            rgba: Blob::new(rgba.clone()),
-                        });
-                    }
-                    let decoded = image::load_from_memory(rgba).ok()?.into_rgba8();
-                    let (w, h) = decoded.dimensions();
-                    Some(ResolvedImage {
-                        width: w,
-                        height: h,
-                        rgba: Blob::new(std::sync::Arc::new(decoded.into_raw())),
-                    })
-                }
+                } if !rgba.is_empty() => Some(ResolvedImage {
+                    width: *width,
+                    height: *height,
+                    bytes: rgba.clone(),
+                }),
                 _ => None,
             }
         };
