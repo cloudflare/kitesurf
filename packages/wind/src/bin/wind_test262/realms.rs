@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_hash::FxHashMap;
 use wind::builtins::install_bootstrap_realm;
@@ -614,6 +615,16 @@ fn cross_construct_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Valu
     let result = call_helper(vm, host, helper, &[target, call_args, effective_new_target])?;
     if let Some(proto_id) = proto_id { set_value_proto(vm, result, proto_id); }
     Ok(result)
+}
+/// Sends every script through a file of stored functions, see `Vm::store_every_script`.
+pub(crate) static STORED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn new_realm(lazy: bool) -> Result<Realm, JsError> {
+    let mut realm = Realm::with_options(test262_options(lazy))?;
+    if STORED.load(Ordering::Relaxed) {
+        realm.vm.store_every_script();
+    }
+    Ok(realm)
 }
 pub(crate) fn test262_options(lazy: bool) -> wind::realm::RealmOptions {
     let policy = if lazy {

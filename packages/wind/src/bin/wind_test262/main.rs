@@ -11,15 +11,15 @@ mod realms;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use wind::error::{ErrorKind, JsError};
 use wind::eval_fresh_with_options;
 use wind::module::runtime::take_thrown_value;
-use wind::realm::Realm;
 use wind::vm::{Vm, get_property};
 
-use realms::{RealmHost, install_host, normalize_path, test262_options, value_text};
+use realms::{RealmHost, install_host, new_realm, normalize_path, test262_options, value_text};
 
 const FUEL_PER_TEST: u64 = 5_000_000;
 const AGENT_DRAIN_MS: u64 = 5_000;
@@ -36,7 +36,9 @@ struct Meta {
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let lazy = args.iter().any(|arg| arg == "--lazy");
-    args.retain(|arg| arg != "--lazy");
+    let stored = args.iter().any(|arg| arg == "--stored");
+    realms::STORED.store(stored, Ordering::Relaxed);
+    args.retain(|arg| arg != "--lazy" && arg != "--stored");
     if args.first().map(String::as_str) == Some("--eval") {
         return match eval_fresh_with_options(
             &args.get(1).cloned().unwrap_or_default(),
@@ -63,7 +65,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: wind_test262 [--lazy] --eval <code> | \
-                 run [--lazy] --test262-path <dir> --output <dir>"
+                 run [--lazy] [--stored] --test262-path <dir> --output <dir>"
             );
             ExitCode::FAILURE
         }
@@ -309,7 +311,7 @@ fn run_script_variant(
     lazy: bool,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::with_options(test262_options(lazy)) {
+    let mut realm = match new_realm(lazy) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
@@ -393,7 +395,7 @@ fn run_module_variant(
     lazy: bool,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::with_options(test262_options(lazy)) {
+    let mut realm = match new_realm(lazy) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };

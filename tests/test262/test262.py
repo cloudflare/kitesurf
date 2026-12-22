@@ -106,7 +106,7 @@ def stderr_tail(stderr):
     return "\n".join(lines[-STDERR_TAIL_LINES:]) or "(no stderr)"
 
 
-def run(revision, runner, shared, shard, output):
+def run(revision, runner, shared, shard, output, *flags):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with zipfile.ZipFile(shared) as support, zipfile.ZipFile(shard) as tests:
@@ -117,7 +117,7 @@ def run(revision, runner, shared, shard, output):
         report = root / "report"
         argv = [
             os.path.abspath(runner), "run", "--test262-path", str(root),
-            "--output", str(report),
+            "--output", str(report), *flags,
         ]
         # Set WIND_TEST262_LAZY=1 in the action environment to force deferred functions.
         if os.environ.get("WIND_TEST262_LAZY"):
