@@ -419,6 +419,7 @@ pub(super) fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Va
 pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16, guarded: bool) -> Result<Value, JsError> {
     let header = vm.heap.header(closure);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
+    crate::stored::ensure_loaded(vm, chunk)?;
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
     let mut regs = vec![Value::UNDEFINED; max_regs];
     regs[0] = this;

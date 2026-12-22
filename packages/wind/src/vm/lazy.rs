@@ -126,6 +126,9 @@ pub(super) fn exec_lazy_compile(
     lazy_id: u32,
     chunk_id: ChunkId,
 ) -> Result<(), JsError> {
+    if crate::stored::is_stub(vm, chunk_id) {
+        return crate::stored::load_function(vm, chunk_id);
+    }
     crate::compiler::lazy_store::compile_lazy_at(vm, lazy_id, chunk_id)
 }
 

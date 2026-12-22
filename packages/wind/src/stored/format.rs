@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! The layout of a stored script. Everything is a little-endian 32-bit word except the text at
-//! the end. The sections follow each other in the order of the header, which only counts.
+//! the end. The sections follow each other in the order of `Layout`, so the header only counts.
 
 use crate::error::Span;
 
@@ -74,6 +74,14 @@ fn digest_words(digest: &[u8; 32]) -> impl Iterator<Item = u32> + '_ {
         .map(|part| u32::from_le_bytes([part[0], part[1], part[2], part[3]]))
 }
 
+fn digest_of(words: &[u32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (part, word) in out.chunks_exact_mut(4).zip(words) {
+        part.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
 impl Header {
     pub(super) fn to_words(self) -> Vec<u32> {
         let counts = self.counts;
@@ -94,6 +102,67 @@ impl Header {
         debug_assert_eq!(words.len(), HEADER_WORDS);
         words
     }
+
+    /// Reads the header of a stored script, or returns `None` for something else.
+    pub(super) fn from_words(words: &[u32]) -> Option<Self> {
+        if words.len() != HEADER_WORDS || words[0] != MAGIC {
+            return None;
+        }
+        let counts = &words[18..];
+        Some(Self {
+            proposals: words[1] != 0,
+            build: digest_of(&words[2..10]),
+            source: digest_of(&words[10..18]),
+            counts: Counts {
+                source_len: counts[0],
+                functions: counts[1],
+                upvalues: counts[2],
+                names: counts[3],
+                name_bytes: counts[4],
+                literals: counts[5],
+                literal_bytes: counts[6],
+                code_words: counts[7],
+                data_words: counts[8],
+            },
+        })
+    }
+}
+
+/// Where each section starts, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Layout {
+    pub(super) records: usize,
+    pub(super) upvalues: usize,
+    pub(super) names: usize,
+    pub(super) literals: usize,
+    pub(super) code: usize,
+    pub(super) data: usize,
+    pub(super) name_bytes: usize,
+    pub(super) literal_bytes: usize,
+    pub(super) end: usize,
+}
+
+impl Layout {
+    pub(super) fn new(counts: &Counts) -> Self {
+        let mut at = HEADER_WORDS * 4;
+        let mut section = |count: u32, size: usize| {
+            let start = at;
+            at += count as usize * size;
+            start
+        };
+        Self {
+            records: section(counts.functions, RECORD_WORDS * 4),
+            upvalues: section(counts.upvalues, 4),
+            // One more than names, so that each name ends where the next one starts.
+            names: section(counts.names + 1, 4),
+            literals: section(counts.literals, LITERAL_WORDS * 4),
+            code: section(counts.code_words, 4),
+            data: section(counts.data_words, 4),
+            name_bytes: section(counts.name_bytes, 1),
+            literal_bytes: section(counts.literal_bytes, 1),
+            end: at,
+        }
+    }
 }
 
 /// Short code that is loaded together with the function around it. A stub would cost as much.
@@ -107,6 +176,8 @@ pub(super) const LITERAL_WORDS: usize = 2;
 pub(super) const LITERAL_LATIN1: u32 = 0;
 pub(super) const LITERAL_UTF16: u32 = 1;
 pub(super) const LITERAL_BIGINT: u32 = 2;
+/// `[start, end, handler, register | finally << 8]` of an exception handler.
+pub(super) const HANDLER_WORDS: usize = 4;
 
 /// A chunk refers to a name by its place in the name table of the script. This is no name.
 pub(super) const NO_NAME: u32 = u32::MAX;
@@ -154,6 +225,10 @@ const fn pair(low: u16, high: u16) -> u32 {
 }
 
 impl Record {
+    pub(super) const fn has(&self, bit: u16) -> bool {
+        self.bits & bit != 0
+    }
+
     pub(super) const fn to_words(self) -> [u32; RECORD_WORDS] {
         let samples = u16::from_le_bytes([self.expected_slots, self.ctor_samples]);
         [
@@ -177,5 +252,32 @@ impl Record {
             self.text_span.start,
             self.text_span.end,
         ]
+    }
+
+    pub(super) const fn from_words(words: &[u32; RECORD_WORDS]) -> Self {
+        let samples = (words[3] >> 16) as u16;
+        Self {
+            name: words[0],
+            flags: words[1] as u16,
+            param_count: (words[1] >> 16) as u16,
+            length: words[2] as u16,
+            max_regs: (words[2] >> 16) as u16,
+            bits: words[3] as u16,
+            expected_slots: samples as u8,
+            ctor_samples: (samples >> 8) as u8,
+            code_at: words[4],
+            code_len: words[5],
+            data_at: words[6],
+            consts: words[7],
+            atoms: words[8],
+            ics: words[9],
+            handlers: words[10],
+            upvalues_at: words[11],
+            upvalues: words[12],
+            first_child: words[13],
+            children: words[14],
+            source_span: Span::new(words[15], words[16]),
+            text_span: Span::new(words[17], words[18]),
+        }
     }
 }
