@@ -486,3 +486,26 @@ fn backtracking_restores_nested_loops_and_open_groups() {
         r#"["--"] false false ["a",""] ["aa","a"] ["",""] ["aa","aa"] ["abc","b",null]"#
     );
 }
+
+#[test]
+fn case_rules_differ_between_unicode_and_other_patterns() {
+    // Outside unicode mode a character beyond ASCII never equals an ASCII one.
+    check(
+        r#"[/\u212a/i.test("k"), /\u212a/iu.test("k"), /[a-z]/i.test("\u017f"),
+            /[a-z]/iu.test("\u017f"), /\W/i.test("\u017f"), /\W/iu.test("\u017f")].join()"#,
+        "false,true,false,true,true,false",
+    );
+    check(
+        r#"["\u03c2", "\u03c3", "\u03a3"].map((c) => /[\u03c2]/i.test(c) && /\u03c3/i.test(c)).join()"#,
+        "true,true,true",
+    );
+}
+
+#[test]
+fn a_group_reference_does_not_match_half_of_a_pair() {
+    check(
+        r#"[/(\ud83d)\1/u.test("\ud83d\ud83d\ude00"), /(\ud83d)\1/.test("\ud83d\ud83d\ude00"),
+            /(\u{1f600})\1/u.test("\u{1f600}\u{1f600}")].join()"#,
+        "false,true,true",
+    );
+}
