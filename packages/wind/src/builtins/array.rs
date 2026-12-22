@@ -47,8 +47,8 @@ use crate::vm::{
 use from::{array_from, array_of};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, has_at, index_atom, is_callable, present_at,
-    proto_range_clear, put_at, species_info, to_object, value_at,
+    charged_dense_range, define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
+    present_at, proto_range_clear, put_at, species_info, to_object, value_at,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -926,7 +926,7 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let end = normalize_index_u64(vm, host, arg(args, 2), len, len)?;
         if start < end
             && let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
-            && let Some(id) = charged_dense(vm, this, end - start)?
+            && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut(elements)
@@ -958,11 +958,12 @@ fn array_copy_within(
         if count == 0 {
             return Ok(this);
         }
+        let touched = start.min(target)..start.max(target) + count;
         if let (Ok(start32), Ok(target32), Ok(count32)) = (
             u32::try_from(start),
             u32::try_from(target),
             u32::try_from(count),
-        ) && let Some(id) = charged_dense(vm, this, count)?
+        ) && let Some(id) = charged_dense_range(vm, this, count, touched)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::copy_within_dense(&mut kind, start32, target32, count32)
