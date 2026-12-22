@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 use crate::atom::Atom;
-use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, with_roots};
+use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, generator::iterator_proto, with_roots};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
@@ -783,7 +783,7 @@ fn construct_closure(
         } else {
             None
         };
-        let proto = resolved.or(vm.intrinsics.object_proto);
+        let proto = resolved.or_else(|| iterator_proto(vm, callee).or(vm.intrinsics.object_proto));
         let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
         instance_header.shape = ShapeId::EMPTY;
         instance_header.proto = proto;

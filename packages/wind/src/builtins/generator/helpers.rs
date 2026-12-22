@@ -453,6 +453,7 @@ pub(super) fn install_iterator_natives(
         )?;
         let iter_native = create_iterator_ctor(vm, host, iterator)?;
         vm.root_temp(iter_native);
+        crate::builtins::generator::record_intrinsic_iterator(vm, iter_native, proto);
         for &(name, wrapper, length) in &static_methods {
             let key = vm.atoms.intern(name);
             let hidden = format!("__ks_iter_impl_{name}");

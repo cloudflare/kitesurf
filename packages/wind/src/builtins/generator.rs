@@ -22,6 +22,30 @@ use super::err;
 pub use crate::heap::GeneratorState;
 
 pub(crate) const GENERATOR_PROTO_GLOBAL: &str = "__ksGeneratorProto";
+const ITERATOR_CTOR_HIDDEN: &str = "\0ks_iterator_ctor";
+const ITERATOR_PROTO_HIDDEN: &str = "\0ks_iterator_proto";
+
+/// Records the intrinsic Iterator constructor and prototype for fallback lookups.
+pub(crate) fn record_intrinsic_iterator(vm: &mut Vm, ctor: Value, proto: Value) {
+    let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
+    vm.declare_hidden(ctor_atom, ctor);
+    let proto_atom = vm.atoms.intern(ITERATOR_PROTO_HIDDEN);
+    vm.declare_hidden(proto_atom, proto);
+}
+
+/// Returns the intrinsic Iterator prototype when `callee` is the Iterator constructor.
+pub(crate) fn iterator_proto(
+    vm: &mut Vm,
+    callee: crate::value::ObjectId,
+) -> Option<crate::value::ObjectId> {
+    let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
+    let ctor = vm.global_binding(ctor_atom)?.value;
+    if ctor.as_object() != Some(callee) {
+        return None;
+    }
+    let proto_atom = vm.atoms.intern(ITERATOR_PROTO_HIDDEN);
+    vm.global_binding(proto_atom)?.value.as_object()
+}
 
 /// Async generator suspension state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

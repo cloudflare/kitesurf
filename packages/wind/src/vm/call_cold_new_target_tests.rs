@@ -92,3 +92,14 @@ fn dynamic_function_constructors_parse_before_reading_new_target_prototype() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+#[test]
+fn iterator_falls_back_to_its_prototype_when_new_target_prototype_is_not_object() {
+    let source = "function N(){} N.prototype = null; \
+        var r = Reflect.construct(Iterator, [1], N); \
+        var bound = Reflect.construct(Iterator.bind(null), [1], N); \
+        [Object.getPrototypeOf(r) === Iterator.prototype, \
+         Object.getPrototypeOf(r) === Object.prototype, \
+         Object.getPrototypeOf(bound) === Iterator.prototype].join('|')";
+    assert_eq!(eval(source), "true|false|true");
+}
