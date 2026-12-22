@@ -13,9 +13,10 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::context::ConstraintSpace;
+use crate::context::{ConstraintSpace, OofCandidate};
 use crate::fc::measure_cache::MeasureCache;
 use crate::fc::inline::PreparedInlines;
+use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
@@ -816,6 +817,10 @@ pub struct FragmentTree {
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
     recent_spaces: Vec<Rc<ConstraintSpace>>,
+    /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
+    /// static positions count from fragments in it, so they stay right wherever it goes.
+    pending_oofs: FxHashMap<FragmentId, Vec<OofCandidate>>,
+    left_floats: FxHashMap<FragmentId, LeftFloats>,
 }
 
 impl FragmentTree {
@@ -1464,6 +1469,8 @@ impl FragmentTree {
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
                 self.evicted_layouts.remove(&id);
+                self.pending_oofs.remove(&id);
+                self.left_floats.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -1508,15 +1515,61 @@ impl FragmentTree {
                 self.inline_bottom_gaps.insert(*new, value);
             }
         }
+        self.copy_left_behind(src, &mapping);
         Some((root, mapping))
+    }
+
+    /// Copy what each of the boxes left to those around it, so that the next layout can reuse any
+    /// of them. A list that lost a fragment has no copy, and its box is laid out again.
+    fn copy_left_behind(&mut self, src: &FragmentTree, mapping: &[(FragmentId, FragmentId)]) {
+        if src.pending_oofs.is_empty() && src.left_floats.is_empty() {
+            return;
+        }
+        let mut copies = FxHashMap::default();
+        for &(old, new) in mapping {
+            if let Some(floats) = src.left_floats.get(&old) {
+                self.left_floats.insert(new, floats.clone());
+            }
+            let Some(pending) = src.pending_oofs.get(&old) else {
+                continue;
+            };
+            if copies.is_empty() {
+                copies.extend(mapping.iter().copied());
+            }
+            if let Some(pending) = copy_pending(pending, &copies) {
+                self.pending_oofs.insert(new, pending);
+            }
+        }
+    }
+
+    pub(crate) fn keep_pending(&mut self, id: FragmentId, pending: Vec<OofCandidate>) {
+        self.pending_oofs.insert(id, pending);
+    }
+
+    pub(crate) fn pending(&self, id: FragmentId) -> Option<&[OofCandidate]> {
+        self.pending_oofs.get(&id).map(Vec::as_slice)
+    }
+
+    pub(crate) fn keep_left_floats(&mut self, id: FragmentId, floats: LeftFloats) {
+        self.left_floats.insert(id, floats);
+    }
+
+    pub(crate) fn left_floats(&self, id: FragmentId) -> Option<&LeftFloats> {
+        self.left_floats.get(&id)
+    }
+
+    pub(crate) fn has_left_floats(&self) -> bool {
+        !self.left_floats.is_empty()
     }
 
     /// Find what a copy of evicted text needs. Only the tree of the last pass is copied from, so
     /// one call per pass is enough and no layout has to keep the index up to date.
     pub(crate) fn index_evicted_text(&mut self) {
         let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
+        // Until its text has lines, everything in a sticky box is linked to the box itself, and not
+        // to the child that says the text is evicted.
         let evicted = |id: FragmentId| {
-            let payload = self.get(id)?.payload();
+            let payload = self.get(self.text_fragment(id)?)?.payload();
             matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
         };
         for &id in &self.alloc_order {
@@ -1578,6 +1631,8 @@ impl FragmentTree {
                 LineItem::AtomicBox { .. } => {}
             }
         }
+        self.pending_oofs
+            .retain(|_, pending| renumber_pending(pending, &new_id));
     }
 
     fn copy_inline_extra_mappings(
@@ -1682,6 +1737,8 @@ impl FragmentTree {
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::Sticky(new_index));
                 }
+                self.copy_evicted_text(src, src_id, new_id);
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::Grid(index) => {
                 let Some(info) = src.grid_info(index).cloned() else {
@@ -1927,6 +1984,7 @@ impl FragmentTree {
         self.remove_perspective(new_id);
         self.split_blocks.remove(&new_id);
         self.evicted_layouts.remove(&new_id);
+        self.left_floats.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
     }
 
@@ -2152,6 +2210,11 @@ impl FragmentTree {
     pub fn sticky(&self, idx: u32) -> Option<&StickyConstraint> {
         self.sticky_constraints.get(idx as usize)
     }
+    pub(crate) fn set_sticky(&mut self, idx: u32, constraint: StickyConstraint) {
+        if let Some(slot) = self.sticky_constraints.get_mut(idx as usize) {
+            *slot = constraint;
+        }
+    }
     pub fn push_grid_info(&mut self, info: DetailedGridInfo) -> u32 {
         let index = u32_len(self.grid_infos.len());
         self.grid_infos.push(info);
@@ -2311,6 +2374,16 @@ impl LayoutCache {
     }
     pub(crate) fn is_from_last_pass(&self, entry: &LayoutCacheEntry) -> bool {
         entry.pass == self.pass.wrapping_sub(1)
+    }
+    /// The fragments that the last pass made of a box. There are several if its parent laid it out
+    /// under more than one set of constraints.
+    pub(crate) fn fragments_of(&self, box_id: BoxId) -> impl Iterator<Item = FragmentId> + '_ {
+        let hashes = self.by_box.get(&box_id).into_iter().flatten();
+        let entries = hashes.filter_map(move |&hash| self.lookup(box_id, hash));
+        let entries = entries.map(|(entry, _)| entry);
+        entries
+            .filter(move |entry| self.is_from_last_pass(entry))
+            .filter_map(|entry| entry.prev_frag_id)
     }
     /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
     /// which would add up: a flex item gets another width each time that its list grows.

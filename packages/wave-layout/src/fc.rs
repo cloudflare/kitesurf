@@ -16,6 +16,7 @@ pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;
+pub(crate) mod replay;
 pub mod ruby;
 mod split_inline;
 pub mod table;
@@ -62,6 +63,7 @@ pub struct LayoutCtx<'a> {
     /// because looking up the entries of each one costs more than the copy.
     pub(crate) copied: Vec<(FragmentId, FragmentId)>,
     pub oof_candidates: Vec<OofCandidate>,
+    float_replay: replay::FloatReplay,
     pub first_line_sources:
         rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
     pub last_block_is_solid: bool,
@@ -100,6 +102,7 @@ impl<'a> LayoutCtx<'a> {
             cache_misses: 0,
             copied: Vec::new(),
             oof_candidates: Vec::new(),
+            float_replay: replay::FloatReplay::default(),
             first_line_sources: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
@@ -439,19 +442,22 @@ impl<'a> LayoutCtx<'a> {
     ) -> Option<FragmentId> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
-                && space.keeps_inline_block(space.abs_block_y, entry.height);
+                && space.keeps_inline_block(space.abs_block_y, entry.height)
+                && has_evicted_in_band(prev, prev_id, space);
             is_as_laid_out(prev, prev_id, &entry)
                 && !evicted_in_band
-                && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
-                && entry.flags
-                    & (SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT | SubtreeFlags::CONTAINS_STICKY)
-                    == 0
+                && self.can_replay(prev, prev_id, entry.flags)
         });
         if !reuse {
             return None;
         }
         let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
+        let mark = self.fragments.mark();
         let (root, copied) = self.fragments.copy_subtree_from(prev, prev_id)?;
+        if !self.replay(root, entry.flags, &copied) {
+            self.fragments.rollback(mark);
+            return None;
+        }
         // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
         if !self.suppress_cache {
             self.copied.extend(copied);
@@ -513,7 +519,10 @@ impl<'a> LayoutCtx<'a> {
             .set_inline_level(frag_id, is_inline_level_box(node.kind, style.display));
     }
 
+    /// What to check before the layout of `root` is reused. A float in it only matters if it grew
+    /// the exclusions around it, which the caller knows. This also keeps the boxes that wait.
     fn subtree_flags(&mut self, root: FragmentId) -> u32 {
+        self.keep_pending(root);
         let mut flags = 0u32;
         self.flag_scratch.clear();
         self.flag_scratch.push(root);
@@ -521,11 +530,7 @@ impl<'a> LayoutCtx<'a> {
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let (payload, is_float, mut child) = (
-                fragment.payload(),
-                fragment.is_float(),
-                fragment.first_child,
-            );
+            let (payload, mut child) = (fragment.payload(), fragment.first_child);
             match payload {
                 crate::fragment::FragmentPayload::EvictedInline { .. } => {
                     flags |= CACHE_FLAG_EVICTED;
@@ -537,9 +542,6 @@ impl<'a> LayoutCtx<'a> {
                     flags |= SubtreeFlags::CONTAINS_STICKY;
                 }
                 _ => {}
-            }
-            if is_float {
-                flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
             }
             while let Some(child_id) = child {
                 let next = self.fragments.get(child_id).and_then(|f| f.next_sibling);
@@ -1060,9 +1062,34 @@ fn is_as_laid_out(prev: &FragmentTree, id: FragmentId, entry: &LayoutCacheEntry)
     let is_close = |a: f32, b: f32| (a - b).abs() < LAYOUT_UNIT.0;
     !is_sliced
         && !fragment.has_moved_content()
-        && !matches!(fragment.payload(), FragmentPayload::Sticky(_))
         && is_close(fragment.border_rect.width, entry.width)
         && is_close(fragment.border_rect.height, entry.height)
+}
+
+/// Whether text without lines in `root` is now where text keeps them. A tall box or a scroller
+/// reaches in there with other text on every layout, and can be reused all the same.
+fn has_evicted_in_band(prev: &FragmentTree, root: FragmentId, space: &ConstraintSpace) -> bool {
+    // The position of the box is along its block axis, and the ones below count down the page.
+    // They cannot be added up in vertical text.
+    if space.writing_mode.is_vertical() {
+        return true;
+    }
+    let mut stack = vec![(root, space.abs_block_y)];
+    while let Some((id, y)) = stack.pop() {
+        let Some(fragment) = prev.get(id) else {
+            continue;
+        };
+        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+        if is_evicted && space.keeps_inline_block(y, fragment.border_rect.height) {
+            return true;
+        }
+        let children = prev.children(id).filter_map(|child| {
+            let top = prev.get(child)?.border_rect.y;
+            Some((child, y + top))
+        });
+        stack.extend(children);
+    }
+    false
 }
 
 fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {

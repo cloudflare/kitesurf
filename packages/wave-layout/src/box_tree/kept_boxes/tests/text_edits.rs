@@ -11,16 +11,16 @@ use crate::fc::LAID_OUT;
 use crate::geometry::PhysicalPoint;
 
 #[derive(Clone, Copy, Debug)]
-enum Edit {
+pub(super) enum Edit {
     Set,
     Append,
     Replace,
 }
 
-const EDITS: [Edit; 3] = [Edit::Set, Edit::Append, Edit::Replace];
+pub(super) const EDITS: [Edit; 3] = [Edit::Set, Edit::Append, Edit::Replace];
 
 impl Page {
-    fn only(&self, selector: &str) -> NodeId {
+    pub(super) fn only(&self, selector: &str) -> NodeId {
         let found = self.select(selector);
         assert_eq!(found.len(), 1, "{selector}");
         found[0]
@@ -34,7 +34,7 @@ impl Page {
 
     /// `Replace` does what `textContent` does: the old text goes, and a new node takes its place
     /// if there is any new text.
-    fn edit(&mut self, element: NodeId, edit: Edit, value: &str) {
+    pub(super) fn edit(&mut self, element: NodeId, edit: Edit, value: &str) {
         let text = self.doc.children(element).first().copied();
         match (edit, text) {
             (Edit::Set, Some(text)) => assert!(self.doc.set_text(text, value)),
@@ -52,7 +52,7 @@ impl Page {
 
     /// Lay the page out, and count how often that built the boxes and how many of them it laid
     /// out.
-    fn work_of_layout(&mut self) -> (u32, u32) {
+    pub(super) fn work_of_layout(&mut self) -> (u32, u32) {
         TREE_BUILDS.with(|count| count.set(0));
         LAID_OUT.with(|count| count.set(0));
         self.layout();
@@ -79,7 +79,7 @@ impl Page {
         }
     }
 
-    fn describe_boxes(&self, engine: &LayoutEngine) -> Vec<String> {
+    pub(super) fn describe_boxes(&self, engine: &LayoutEngine) -> Vec<String> {
         let tree = engine.boxes();
         let mut out = Vec::new();
         let mut stack = vec![(tree.root().expect("root"), 0)];
@@ -387,7 +387,7 @@ const EDITED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const VALUES: &[&str] = &[
+pub(super) const VALUES: &[&str] = &[
     "",
     " ",
     "\n",
@@ -402,17 +402,17 @@ const VALUES: &[&str] = &[
     "one\ntwo",
 ];
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % limit as u64) as usize
     }
 
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len())]
     }
 }
