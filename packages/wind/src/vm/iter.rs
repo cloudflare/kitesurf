@@ -427,10 +427,8 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
     regs[0] = this;
     for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
     let async_gen = chunk_is_async(vm, chunk);
-    let (prologue_end, code_len) = {
-        let body = vm.chunks.get(chunk).and_then(|e| e.as_resident()).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
-        (super::iter_gen::prologue_end_pc(body), body.code.len())
-    };
+    let body = vm.chunks.get(chunk).and_then(|e| e.as_resident()).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
+    let prologue_end = body.body_start as usize;
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(closure)); vm.root_temp(this);
     for &arg in args { vm.root_temp(arg); }
@@ -438,15 +436,11 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
         if prologue_end == 0 {
             return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::SuspendedStart, &regs);
         }
-        if prologue_end >= code_len {
-            super::iter_gen::run_prologue_frame(vm, host, closure, chunk, None, this, args, guarded)?;
-            return create_generator_for_call(vm, host, closure, argc, empty_meta(0), GeneratorState::Completed, &regs);
-        }
         let gen_value = create_generator(vm, closure, argc, empty_meta(prologue_end as u32), GeneratorState::SuspendedStart, &regs, None)?;
         let gen_id = gen_value.as_object().ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator value is not an object"))?;
         vm.root_temp(gen_value);
         let prologue_chunk = super::iter_gen::cached_prologue_chunk(vm, host, chunk, prologue_end)?;
-        super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, Some(gen_id), this, args, guarded)?;
+        super::iter_gen::run_prologue_frame(vm, host, closure, prologue_chunk, gen_id, this, args, guarded)?;
         if async_gen {
             let proto = async_generator_proto(vm, host, closure);
             patch_generator_proto(vm, gen_id, proto);

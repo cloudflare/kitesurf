@@ -844,6 +844,11 @@ impl<'a> Compiler<'a> {
         for (atom, func_id) in func_decls {
             self.emit_hoisted_function(atom, func_id, span)?;
         }
+        if is_generator {
+            let label = self.new_label();
+            self.bind_label(label);
+            self.ctx_mut().body_label = Some(label);
+        }
         if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
             && !self.pending_instance_fields.is_empty()
         {

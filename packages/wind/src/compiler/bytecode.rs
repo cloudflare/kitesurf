@@ -721,6 +721,9 @@ pub struct ChunkBody {
     pub source_span: Span,
     /// Where the text of the function is in its script. Empty for code that the engine adds.
     pub text_span: Span,
+    /// Where the body of a generator starts, after the code for its parameters. A call runs that
+    /// code at once. 0 when there is none.
+    pub body_start: u32,
     pub expected_slots: u8,
     pub ctor_samples: u8,
 }
@@ -752,6 +755,7 @@ impl Default for ChunkBody {
             spans: Vec::new(),
             source_span: Span::default(),
             text_span: Span::default(),
+            body_start: 0,
             expected_slots: 0,
             ctor_samples: 0,
         }

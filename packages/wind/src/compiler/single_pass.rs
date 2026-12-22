@@ -332,6 +332,7 @@ impl<'a> SinglePass<'a> {
             eval: Default::default(),
             source_span: Span::default(),
             text_span: Span::default(),
+            body_label: None,
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
@@ -711,6 +712,7 @@ impl<'a> SinglePass<'a> {
             spans: f.spans,
             source_span: f.source_span,
             text_span: f.text_span,
+            body_start: 0,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };

@@ -115,6 +115,10 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             }
         }
     }
+    // The code before this runs on its own, so an instruction cannot reach across.
+    if (body.body_start as usize) <= len {
+        jump_target[body.body_start as usize] = true;
+    }
     let mut pc = 0usize;
     while pc + 1 < len {
         let word = body.code[pc];

@@ -100,6 +100,8 @@ pub(crate) struct FuncCtx {
     pub eval: crate::compiler::dynamic_scope::EvalState,
     pub source_span: Span,
     pub text_span: Span,
+    /// The label of `ChunkBody::body_start`.
+    pub body_label: Option<usize>,
     pub expected_slots: u8,
     pub ctor_samples: u8,
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
@@ -169,6 +171,7 @@ impl FuncCtx {
             eval: Default::default(),
             source_span: Span::default(),
             text_span: Span::default(),
+            body_label: None,
             expected_slots: 0,
             ctor_samples: 0,
             break_stack: SmallVec::new(),
@@ -957,6 +960,10 @@ impl<'a> Compiler<'a> {
                 is_finally: pending.is_finally,
             });
         }
+        let body_start = match f.body_label {
+            Some(label) => crate::compiler::label_pos(&f, label)? as u32,
+            None => 0,
+        };
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
@@ -974,6 +981,7 @@ impl<'a> Compiler<'a> {
             spans: f.spans,
             source_span: f.source_span,
             text_span: f.text_span,
+            body_start,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };

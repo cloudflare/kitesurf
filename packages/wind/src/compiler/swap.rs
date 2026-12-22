@@ -11,7 +11,7 @@ use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 2;
+pub(crate) const SWAP_VERSION: u16 = 3;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -137,6 +137,7 @@ fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     }
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
+    w.u32(body.body_start);
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
     Ok(())
@@ -222,6 +223,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let child_chunks = read_children(&mut r)?;
     let spans = read_spans(&mut r)?;
     let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
+    let body_start = r.u32()?;
     let expected_slots = r.u8()?;
     let ctor_samples = r.u8()?;
     if r.pos != body_bytes.len() {
@@ -244,6 +246,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         spans,
         source_span,
         text_span: crate::error::Span::default(),
+        body_start,
         expected_slots,
         ctor_samples,
     })

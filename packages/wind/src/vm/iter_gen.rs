@@ -11,10 +11,7 @@ use smallvec::SmallVec;
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
-use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
-    decode_sbx, decode_sjx, encode_abx,
-};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, encode_abx};
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 
@@ -278,115 +275,6 @@ fn span_at(spans: &[Span], index: usize) -> Span {
     spans.get(index).copied().unwrap_or_default()
 }
 
-fn instruction_words(op: Opcode) -> usize {
-    match op {
-        Opcode::Ext
-        | Opcode::BinaryConst
-        | Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp
-        | Opcode::SetGlobalSlot => 2,
-        _ => 1,
-    }
-}
-
-fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
-    let func_span = body.source_span;
-    let code = &body.code;
-    let spans = &body.spans;
-    let eq = *code.get(pc + 1)?;
-    if span_at(spans, pc + 1) != func_span
-        || decode_op(eq) != Opcode::StrictEq
-        || decode_a(eq) != cmp
-        || decode_c(eq) != cmp
-    {
-        return None;
-    }
-    let jmp = *code.get(pc + 2)?;
-    if span_at(spans, pc + 2) != func_span {
-        return None;
-    }
-    if decode_op(jmp) == Opcode::JmpIfFalse && decode_a(jmp) == cmp {
-        let target = pc as i64 + 3 + i64::from(decode_sbx(jmp));
-        return usize::try_from(target).ok();
-    }
-    if decode_op(jmp) == Opcode::JmpIfTrue
-        && decode_a(jmp) == cmp
-        && decode_bx(jmp) == 1
-        && let Some(&tail) = code.get(pc + 3)
-        && span_at(spans, pc + 3) == func_span
-        && decode_op(tail) == Opcode::Jmp
-    {
-        let target = pc as i64 + 4 + i64::from(decode_sjx(tail));
-        return usize::try_from(target).ok();
-    }
-    None
-}
-
-fn next_func_span_pc(body: &ChunkBody, start: usize) -> Option<usize> {
-    let func_span = body.source_span;
-    let mut pc = start;
-    while pc < body.code.len() {
-        let op = decode_op(body.code[pc]);
-        if span_at(&body.spans, pc) == func_span {
-            return Some(pc);
-        }
-        pc += instruction_words(op);
-    }
-    None
-}
-
-fn is_implicit_return(body: &ChunkBody, pc: usize) -> bool {
-    let len = body.code.len();
-    if pc + 1 >= len || span_at(&body.spans, pc + 1) != body.source_span {
-        return false;
-    }
-    let word = body.code[pc];
-    decode_op(word) == Opcode::LoadPrim
-        && decode_bx(word) == PrimKind::Undefined as u16
-        && decode_op(body.code[pc + 1]) == Opcode::Return
-}
-
-/// Finds the pc of the first generator body instruction after its parameter prologue.
-pub(super) fn prologue_end_pc(body: &ChunkBody) -> usize {
-    let func_span = body.source_span;
-    if func_span == Span::default() {
-        return 0;
-    }
-    let len = body.code.len();
-    let mut pc = 0usize;
-    while pc < len {
-        let word = body.code[pc];
-        let op = decode_op(word);
-        if span_at(&body.spans, pc) != func_span {
-            if let Some(next) = next_func_span_pc(body, pc)
-                && !is_implicit_return(body, next)
-            {
-                pc = next;
-                continue;
-            }
-            return pc;
-        }
-        if op == Opcode::LoadPrim && decode_bx(word) == PrimKind::Undefined as u16 {
-            let cmp = decode_a(word);
-            if let Some(target) = default_guard_end(body, pc, cmp)
-                && target > pc
-                && target <= len
-            {
-                pc = target;
-                continue;
-            }
-        }
-        pc += instruction_words(op);
-    }
-    len
-}
-
 fn build_prologue_chunk(
     vm: &mut Vm,
     original: ChunkId,
@@ -427,6 +315,7 @@ fn build_prologue_chunk(
         spans,
         source_span: body.source_span,
         text_span: Span::default(),
+        body_start: 0,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };
@@ -494,7 +383,7 @@ pub(super) fn run_prologue_frame(
     host: &mut dyn HostHooks<Vm>,
     closure: ObjectId,
     chunk: ChunkId,
-    gen_id: Option<ObjectId>,
+    gen_id: ObjectId,
     this: Value,
     args: &[Value],
     guarded: bool,
@@ -516,7 +405,7 @@ fn run_prologue_frame_inner(
     host: &mut dyn HostHooks<Vm>,
     closure: ObjectId,
     chunk: ChunkId,
-    gen_id: Option<ObjectId>,
+    gen_id: ObjectId,
     this: Value,
     args: &[Value],
 ) -> Result<(), JsError> {
@@ -533,15 +422,13 @@ fn run_prologue_frame_inner(
             )
         });
     crate::vm::call::push_invoke_frame(vm, closure, chunk, max_regs, strict, this, args)?;
-    if let Some(gen_id) = gen_id {
-        let cold_idx = vm.cold_frames.len() as u16;
-        let mut cold = CallFrameCold::new();
-        cold.dynamic_env = Some(gen_id);
-        vm.cold_frames.push(cold);
-        if let Some(frame) = vm.frames.last_mut() {
-            frame.flags |= FRAME_HAS_COLD;
-            frame.cold_idx = cold_idx;
-        }
+    let cold_idx = vm.cold_frames.len() as u16;
+    let mut cold = CallFrameCold::new();
+    cold.dynamic_env = Some(gen_id);
+    vm.cold_frames.push(cold);
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.flags |= FRAME_HAS_COLD;
+        frame.cold_idx = cold_idx;
     }
     while let RunStep::TierUpYield = vm.run_u32(host) {}
     let outcome = if let Some(error) = vm.pending_error.take() {
@@ -574,6 +461,55 @@ mod tests {
             crate::eval_fresh("[...[1, 2]].join(',')").expect("dense array"),
             "1,2"
         );
+    }
+
+    #[test]
+    fn the_parameters_of_a_generator_are_read_at_the_call() {
+        for (head, args, expected) in [
+            ("{ a }", "null", "TypeError"),
+            ("[a]", "{}", "TypeError"),
+            ("{ a = x() }", "{}", "ReferenceError"),
+            ("[{ a }] = [null]", "", "TypeError"),
+            ("{ a } = null, b = log.push(1)", "", "TypeError"),
+            ("...[a = x()]", "", "ReferenceError"),
+            (
+                "a, { b = log.push(a) }, c = (() => a)()",
+                "7, {}",
+                "1;7,1,7",
+            ),
+            (
+                "[a, ...b], { c, ...d }",
+                "[1, 2, 3], { c: 4, e: 5 }",
+                "0;1,2,3,4,5",
+            ),
+        ] {
+            for kind in [
+                "function*",
+                "async function*",
+                "({ async *m",
+                "class { static *m",
+            ] {
+                let body = "{ if (0) yield; return [a, b, c, typeof d === 'object' ? d.e : d] }";
+                let (open, close) = match kind {
+                    "({ async *m" => ("({ async *m", "}).m"),
+                    "class { static *m" => ("(class { static *m", "}).m"),
+                    _ => (kind, ""),
+                };
+                let source = format!(
+                    "var log = [], b, c, d; const g = {open}({head}) {body}{close};
+                     let it; try {{ it = g({args}) }} catch (e) {{ log = e.name }}
+                     typeof log === 'string' ? log : log.length + ';'
+                         + ('next' in it && !g.toString().includes('async')
+                             ? it.next().value.flat().filter((x) => x !== undefined).join() : '')"
+                );
+                let result = crate::eval_fresh(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+                let expected = match kind.contains("async") {
+                    true => expected.split_inclusive(';').next().unwrap(),
+                    false => expected,
+                };
+                assert_eq!(result, expected, "{source}");
+            }
+        }
     }
 
     #[test]
