@@ -64,53 +64,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let arg_ids = self.arena.expr_items(args);
-        let argc = arg_ids.len() as u16;
         let flat = self.alloc_temp(span)?;
-        let arg_base = self.alloc_temps(argc, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            let reg = arg_base + index as u8;
-            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
-                self.compile_expr_to(inner, reg)?;
-            } else {
-                self.compile_expr_to(arg, reg)?;
-                self.wrap_spread_argument(reg, span);
-            }
-        }
-        let payload = u32::from(arg_base) | ((u32::from(argc)) << 8);
-        self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(flat), payload, span);
-        let length_atom = self.atoms.intern("length");
-        let len = self.alloc_temp(span)?;
-        let key = self.alloc_temp(span)?;
-        self.emit_atom_key_const(length_atom, key, span)?;
-        self.emit_abc(Opcode::GetElem, len, flat, key, span);
-        let index_reg = self.alloc_temp(span)?;
-        let cond = self.alloc_temp(span)?;
-        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        let max_args = usize::from(MAX_LOCAL_REG).saturating_sub(used);
-        if max_args == 0 {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "register pressure exceeds 255 registers",
-            ));
-        }
-        let win = self.alloc_temps(max_args as u16, span)?;
-        for offset in 0..max_args {
-            self.emit_number(index_reg, offset as f64, span)?;
-            let reg = (usize::from(win) + offset) as u8;
-            self.emit_abc(Opcode::GetElem, reg, flat, index_reg, span);
-        }
-        let done = self.new_label();
-        for count in 0..=max_args {
-            let next = self.new_label();
-            self.emit_number(index_reg, count as f64, span)?;
-            self.emit_abc(Opcode::StrictEq, cond, len, index_reg, span);
-            self.emit_jmp_if_false_label(cond, next, span);
-            let payload = u32::from(win) | ((count as u32) << 8);
-            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
-            self.emit_jmp_label(done, span);
-            self.bind_label(next);
-        }
-        self.bind_label(done);
+        self.emit_argument_array(flat, arg_ids, span)?;
+        let payload = u32::from(flat) | (1u32 << 16);
+        self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
         Ok(())
     }
 
@@ -346,6 +303,153 @@ impl<'a> Compiler<'a> {
         self.operand_reg_or_scratch(left, dst)
     }
 
+    /// Evaluates `args` left-to-right into a fresh dense Array in `dst` (constant registers).
+    pub(crate) fn emit_argument_array(
+        &mut self,
+        dst: u8,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let mark = self.temp_mark();
+        let target = self.array_target_reg(dst, span)?;
+        self.emit_empty_array(target, span)?;
+        let index = self.alloc_temp(span)?;
+        self.emit_number(index, 0.0, span)?;
+        for &arg in arg_ids {
+            let elem_mark = self.temp_mark();
+            if let ExprKind::Spread { arg: inner } = arena.expr(arg).kind {
+                self.emit_spread_append(target, index, inner, span)?;
+            } else {
+                let reg = if let Some(reg) = self.try_direct_local(arg)? {
+                    reg
+                } else {
+                    let reg = self.alloc_temp(span)?;
+                    self.compile_expr_to(arg, reg)?;
+                    reg
+                };
+                self.emit_abc(Opcode::SetElem, target, index, reg, span);
+                self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
+            }
+            self.free_temps(elem_mark);
+        }
+        if target != dst {
+            self.emit_mov(dst, target, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Large `callee(args...)` via `CallSpread` with one array argument holder.
+    pub(crate) fn emit_large_plain_call(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(3, span)?;
+        self.emit_callee(callee, base, span)?;
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Large `o.m(args...)` (Member Ident, non-optional, non-super). Returns the base register;
+    /// the caller owns the outer temp mark (discarded calls pass `want_result = false`).
+    pub(crate) fn emit_large_method_call(
+        &mut self,
+        dst: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        want_result: bool,
+        span: Span,
+    ) -> Result<u8, JsError> {
+        let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(callee).kind
+        else {
+            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+        };
+        let MemberProp::Ident(atom) = property else {
+            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+        };
+        let base = self.alloc_temps(3, span)?;
+        self.compile_expr_to(object, base + 1)?;
+        if let Some(slot) = self.reusable_ic_slot(atom) {
+            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+        } else {
+            let inner = self.temp_mark();
+            let key = self.alloc_temp(span)?;
+            self.emit_atom_key_const(atom, key, span)?;
+            self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+            self.free_temps(inner);
+        }
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if want_result && base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        Ok(base)
+    }
+
+    /// Large `o[k](args...)` via CallSpread with one array argument holder.
+    pub(crate) fn emit_large_computed_method_call(
+        &mut self,
+        dst: u8,
+        object: ExprId,
+        key_expr: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(3, span)?;
+        self.compile_expr_to(object, base + 1)?;
+        let key_mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.compile_expr_to(key_expr, key)?;
+        self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
+        self.free_temps(key_mark);
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Large `o.#m(args...)` via CallSpread with one array argument holder.
+    pub(crate) fn emit_large_private_method_call(
+        &mut self,
+        dst: u8,
+        object: ExprId,
+        raw: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(3, span)?;
+        self.compile_expr_to(object, base + 1)?;
+        self.emit_private_get(base, base + 1, raw, span)?;
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
     pub(super) fn emit_computed_method_call(
         &mut self,
         dst: u8,
@@ -357,6 +461,9 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
+        if !self.temps_fit(2 + argc) {
+            return self.emit_large_computed_method_call(dst, object, key_expr, arg_ids, span);
+        }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;
@@ -385,6 +492,9 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
+        if !self.temps_fit(2 + argc) {
+            return self.emit_large_private_method_call(dst, object, raw, arg_ids, span);
+        }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc, span)?;
         self.compile_expr_to(object, base + 1)?;

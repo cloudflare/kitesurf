@@ -88,6 +88,9 @@ impl<'a> Compiler<'a> {
         let has_spread = arg_ids
             .iter()
             .any(|id| matches!(self.arena.expr(*id).kind, ExprKind::Spread { .. }));
+        if !self.temps_fit(2 + argc) {
+            return self.emit_large_method_call(0, callee, arg_ids, false, span);
+        }
         if has_spread {
             let base = self.alloc_temps(2 + argc, span)?;
             self.fill_method_window(base, callee, args, span)?;
@@ -113,6 +116,23 @@ impl<'a> Compiler<'a> {
             return Ok(dst);
         }
         self.alloc_temp(span)
+    }
+
+    pub(crate) fn temps_fit(&self, count: u16) -> bool {
+        let ctx = self.ctx();
+        u32::from(ctx.locals_next) + u32::from(ctx.temp_live) + u32::from(count)
+            <= u32::from(crate::compiler::emit::MAX_LOCAL_REG)
+    }
+
+    pub(crate) fn window_fits(&self, dst: u8, after: u16) -> bool {
+        let ctx = self.ctx();
+        let temp_start = u32::from(ctx.locals_next) + u32::from(ctx.temp_live);
+        let needed = if u32::from(dst) + 1 == temp_start {
+            temp_start + u32::from(after)
+        } else {
+            temp_start + 1 + u32::from(after)
+        };
+        needed <= u32::from(crate::compiler::emit::MAX_LOCAL_REG)
     }
 
     fn fill_method_two_phase(
@@ -353,13 +373,31 @@ impl<'a> Compiler<'a> {
             .iter()
             .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }))
         {
+            if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+                if self.is_method_call(callee) {
+                    let mark = self.temp_mark();
+                    let _ = self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
+                    self.free_temps(mark);
+                    return Ok(());
+                }
+                if !matches!(arena.expr(callee).kind, ExprKind::Member { .. }) {
+                    return self.emit_large_plain_call(dst, callee, arg_ids, span);
+                }
+            }
             return self.emit_spread_call_into(dst, callee, arg_ids, span);
         }
         if self.is_method_call(callee) {
-            if self.try_emit_method_chain(dst, callee, args, span)? {
+            if self.window_fits(dst, 1 + argc)
+                && self.try_emit_method_chain(dst, callee, args, span)?
+            {
                 return Ok(());
             }
             let mark = self.temp_mark();
+            if !self.window_fits(dst, 1 + argc) {
+                let _ = self.emit_large_method_call(dst, callee, arg_ids, true, span)?;
+                self.free_temps(mark);
+                return Ok(());
+            }
             let base = self.prepare_call_base(dst, span)?;
             let result = self.fill_method_two_phase(base, callee, arg_ids, span);
             if result.is_ok() && base != dst {
@@ -395,6 +433,11 @@ impl<'a> Compiler<'a> {
             if result.is_ok() && base != dst {
                 self.emit_mov(dst, base, span);
             }
+            self.free_temps(mark);
+            return result;
+        }
+        if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+            let result = self.emit_large_plain_call(dst, callee, arg_ids, span);
             self.free_temps(mark);
             return result;
         }
@@ -541,6 +584,11 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         if self.args_have_spread(args) {
             self.emit_super_spread_call(dst, args, span)?;
+        } else if !self.temps_fit(argc.max(1)) {
+            let flat = self.alloc_temp(span)?;
+            self.emit_argument_array(flat, arg_ids, span)?;
+            let payload = u32::from(flat) | (1u32 << 16);
+            self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
         } else {
             let base = self.alloc_temps(argc.max(1), span)?;
             for (index, &arg) in arg_ids.iter().enumerate() {
@@ -598,6 +646,18 @@ impl<'a> Compiler<'a> {
             .iter()
             .any(|id| matches!(arena.expr(*id).kind, ExprKind::Spread { .. }));
         let mark = self.temp_mark();
+        if !self.window_fits(dst, argc) {
+            let base = self.prepare_window_base(dst, 1, span)?;
+            self.compile_expr_to(callee, base)?;
+            self.emit_argument_array(base + 1, arg_ids, span)?;
+            let payload = u32::from(base + 1) | (1u32 << 8) | (1u32 << 16);
+            self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
+            if base != dst {
+                self.emit_mov(dst, base, span);
+            }
+            self.free_temps(mark);
+            return Ok(());
+        }
         let base = self.prepare_window_base(dst, argc, span)?;
         let result = self.emit_new_window(base, argc, callee, arg_ids, has_spread, span);
         if result.is_ok() && base != dst {

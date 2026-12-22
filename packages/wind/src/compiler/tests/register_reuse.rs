@@ -510,6 +510,141 @@ fn method_chain_uses_fixed_window() {
     assert!(body.max_regs <= 20, "max_regs {}", body.max_regs);
 }
 
+fn args(n: usize) -> String {
+    (0..n)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn side_args(n: usize) -> String {
+    (0..n)
+        .map(|index| format!("(log.push('a{index}'),{index})"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn large_argument_lists_use_array_spread_path() {
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!(
+                "(function(){{function f(){{return arguments.length}} return f({})}})()",
+                args(300)
+            ),
+            "300",
+        ),
+        (
+            format!(
+                "(function(){{function f(){{return arguments.length}} return f({})+':'+f({})}})()",
+                args(251),
+                args(252)
+            ),
+            "251:252",
+        ),
+        (
+            format!(
+                "(function(){{var o={{v:7,m:function(){{return this.v+':'+arguments.length+':'+arguments[299]}}}}; return o.m({})}})()",
+                args(300)
+            ),
+            "7:300:299",
+        ),
+        (
+            format!(
+                "(function(){{function C(){{this.n=arguments.length;this.last=arguments[299]}} return new C({}).n+':'+new C({}).last}})()",
+                args(300),
+                args(300)
+            ),
+            "300:299",
+        ),
+        (
+            format!(
+                "(function(){{class A{{constructor(){{this.n=arguments.length}}}} class B extends A{{constructor(){{super({});this.d=1}}}} var b=new B(); return b.n+':'+b.d}})()",
+                args(300)
+            ),
+            "300:1",
+        ),
+        (
+            format!("Math.max({})", args(300)),
+            "299",
+        ),
+        (
+            format!(
+                "(function(){{var log=[];function f(){{log.push('body');return arguments.length}}return (log.push('callee'),f)({})+':'+log.slice(0,4).join(',')+':'+log[log.length-1]}})()",
+                side_args(300)
+            ),
+            "300:callee,a0,a1,a2:body",
+        ),
+        (
+            format!(
+                "(function(){{var log=[];var o={{get m(){{log.push('get');return function(){{log.push('body');return (this===o)+':'+arguments.length}}}}}};return (log.push('obj'),o).m({})+':'+log.slice(0,4).join(',')+':'+log[log.length-1]}})()",
+                side_args(300)
+            ),
+            "true:300:obj,get,a0,a1:body",
+        ),
+        (
+            format!(
+                "(function(){{var log=[];class A{{constructor(){{log.push('base')}}}}class B extends A{{constructor(){{super({});log.push('after')}}}}new B();return log.slice(0,4).join(',')+':'+log[log.length-1]}})()",
+                side_args(300)
+            ),
+            "a0,a1,a2,a3:after",
+        ),
+        (
+            "(function(){function f(){return arguments.length} var a=[];for(var i=0;i<400;i++)a.push(i);return f(...a)+':'+f(...[1,2],99)})()".to_string(),
+            "400:3",
+        ),
+        (
+            format!(
+                "(function(){{function f(){{return arguments.length}} return f(...[1,2],{})}})()",
+                args(300)
+            ),
+            "302",
+        ),
+        (
+            format!(
+                "(function(){{function f(){{return arguments.length}} function g(){{let p0=0,p1=0;return f({})}} return g()}})()",
+                args(240)
+            ),
+            "240",
+        ),
+        (
+            format!(
+                "(function(){{function f(){{return arguments.length+'|'+arguments[0]+'|'+arguments[299]}}var oi=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function(){{throw new Error('iter')}};try{{return f({})}}finally{{Array.prototype[Symbol.iterator]=oi}}}})()",
+                args(300)
+            ),
+            "300|0|299",
+        ),
+        (
+            format!(
+                "(function(){{var o={{v:7,f:function(){{return this.v+':'+arguments.length+':'+arguments[299]}}}};var k='f';return o[k]({})}})()",
+                args(300)
+            ),
+            "7:300:299",
+        ),
+        (
+            format!(
+                "(function(){{class C{{#m(){{return this.v+':'+arguments.length+':'+arguments[299]}}constructor(){{this.v=9}}f(){{return this.#m({})}}}}return new C().f()}})()",
+                args(300)
+            ),
+            "9:300:299",
+        ),
+        (
+            format!(
+                "(function(){{class A{{constructor(...a){{this.n=a.length;this.last=a[a.length-1]}}}}class B extends A{{f=7;constructor(...a){{super(...a);this.m=2}}}}var b=new B({});return [b.n,b.last,b.f,b.m].join(':')}})()",
+                args(300)
+            ),
+            "300:299:7:2",
+        ),
+        (
+            "(function(){class A{constructor(...a){this.n=a.length}} class B extends A{f=1;constructor(){super(...arguments);this.m=2}} var b=new B(1,2,3); return [b.n,b.f,b.m].join('|')})()".to_string(),
+            "3|1|2",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(&source), expected, "{source}");
+    }
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;

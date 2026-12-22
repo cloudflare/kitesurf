@@ -230,6 +230,15 @@ fn define_computed_prop(
     }
 }
 
+#[rustfmt::skip]
+fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
+    let Some(id) = holder.as_object() else { return Vec::new(); };
+    let len = crate::builtins::array_len(vm, id);
+    (0..len)
+        .map(|index| crate::builtins::array_get(vm, id, index))
+        .collect()
+}
+
 fn call_spread(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -244,9 +253,14 @@ fn call_spread(
     } else {
         read_reg(vm, base, args.reg0().saturating_add(1))
     };
-    let flattened = match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
-        Ok(values) => values,
-        Err(error) => return error_outcome(vm, instr_pc, error),
+    let flattened = if args.b2() == 1 {
+        let holder = read_reg(vm, base, args.b0());
+        holder_array_values(vm, holder)
+    } else {
+        match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
+            Ok(values) => values,
+            Err(error) => return error_outcome(vm, instr_pc, error),
+        }
     };
     let result = if construct {
         super::call::construct_value(vm, host, callee, &flattened)
@@ -765,7 +779,12 @@ fn run_ext(
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
+            let values = if args.b2() == 1 {
+                let holder = read_reg(vm, base, args.b0());
+                holder_array_values(vm, holder)
+            } else {
+                iter::collect_window_values(vm, base, args.b0(), args.b1())
+            };
             match super::call_cold::super_construct(vm, host, frame.closure, &values) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
