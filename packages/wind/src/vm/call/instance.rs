@@ -174,4 +174,17 @@ mod tests {
             "1858,01234567891011"
         );
     }
+
+    /// The heap moves while it grows, and a constructor must not look for the variables it
+    /// captured in the old place.
+    #[test]
+    fn constructors_find_captured_variables_while_the_heap_grows() {
+        let source = "(() => {
+            const make = (k) => function C() { this.a = k };
+            const C = make(7), keep = [];
+            for (let i = 0; i < 100000; i++) keep.push(new C());
+            return keep.every((object) => object.a === 7);
+        })()";
+        assert_eq!(crate::eval_fresh(source).expect("run"), "true");
+    }
 }

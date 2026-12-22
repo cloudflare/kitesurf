@@ -177,3 +177,12 @@ fn super_methods_take_more_arguments_than_there_are_registers() {
     );
     check(&[(class.as_str(), "301,301")]);
 }
+
+#[test]
+fn a_parent_from_another_script_keeps_its_private_members() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let parent = "class A { #n = 0; constructor() { this.#n = 1 } get n() { return this.#n } }";
+    engine.eval_script(parent).expect("parent");
+    let child = "class B extends A { last; constructor() { super() } } String(new B().n)";
+    assert_eq!(engine.eval_script(child).expect("child"), "1");
+}
