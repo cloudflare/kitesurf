@@ -157,6 +157,10 @@ export const OPS = {
     `c.clearRect(0, 0, 200, 100); c.fillStyle = "rgba(" + (i & 255) + ",10,20,.5)"; c.fillRect(5, 5, 90, 50); c.beginPath(); c.moveTo(5, 5); c.bezierCurveTo(20, 90, 60, 10, 99, 80); c.arc(50, 50, 20, 0, 6); c.stroke(); c.font = "14px Arial"; c.fillText("Hello " + i, 10, 60); sink += c.measureText("Hello").width + c.getImageData(0, 0, 20, 20).data[3];`,
     `const canvas = document.createElement("canvas"); canvas.width = 200; canvas.height = 100; root.append(canvas); const c = canvas.getContext("2d");`,
   ),
+  "canvas-pixels": dom(
+    `c.fillRect(i % 200, 0, 1, 1); const { data } = c.getImageData(0, 0, 200, 100); sink += data[i % data.length];`,
+    `const canvas = document.createElement("canvas"); canvas.width = 200; canvas.height = 100; root.append(canvas); const c = canvas.getContext("2d"); const fade = c.createLinearGradient(0, 0, 200, 100); fade.addColorStop(0, "rgba(200,90,20,.1)"); fade.addColorStop(1, "rgba(20,90,200,.9)"); c.fillStyle = fade; c.fillRect(0, 0, 200, 100);`,
+  ),
   globals: dom(
     `for (let j = 0; j < 40; j++) { window["g" + (j % 9)] = j; sink += self.g1 + window.innerWidth + document.body.nodeType + navigator.userAgent.length + (typeof window.missing === "undefined" ? 1 : 0) + performance.now(); }`,
   ),
