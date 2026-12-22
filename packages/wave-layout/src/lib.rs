@@ -111,7 +111,6 @@ pub struct LayoutCacheEntry {
 pub struct LayoutEngine {
     boxes: BoxTree,
     fragments: FragmentTree,
-    prev_fragments: FragmentTree,
     cache: LayoutCache,
     scroll: ScrollState,
     has_laid_out: bool,
@@ -228,9 +227,8 @@ impl LayoutEngine {
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
         let page_scroll = self.capture_scroll_offsets();
-        std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
-        self.round_backup.restore(&mut self.prev_fragments);
-        self.fragments.clear();
+        let mut prev_fragments = std::mem::take(&mut self.fragments);
+        self.round_backup.restore(&mut prev_fragments);
         let mut reuse_allowed = self.has_laid_out
             && !viewport_changed
             && !style_epoch_changed
@@ -262,7 +260,7 @@ impl LayoutEngine {
             self.cache.clear();
         }
         if !reuse_allowed {
-            self.prev_fragments.clear();
+            prev_fragments.clear();
         }
         self.last_style_epoch = style_epoch;
         self.last_font_generation = font_generation;
@@ -292,17 +290,19 @@ impl LayoutEngine {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
             let cache = &mut self.cache;
-            let prev = &self.prev_fragments;
             let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
             ctx.first_line_sources = first_line_sources;
             ctx.cache_enabled = reuse_allowed || incremental;
             ctx.has_cell_rows = self.round_grid.is_some();
             if reuse_allowed {
-                ctx = ctx.with_prev_fragments(prev);
+                ctx = ctx.with_prev_fragments(&prev_fragments);
             }
             let frag = ctx.layout_child(root_box, &space, &mut exclusions);
             (frag, ctx.cache_hits, ctx.cache_misses)
         };
+        // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
+        // and so do the caller's next steps: keeping the tree would add its size to their peaks.
+        drop(prev_fragments);
         self.fragments.set_root(root_frag);
         round_grid::round_tree(
             &mut self.fragments,
@@ -879,7 +879,6 @@ impl LayoutEngine {
     /// Release transient layout scratch storage.
     pub fn release_scratch(&mut self) {
         self.cache.clear();
-        self.prev_fragments.clear();
         self.round_backup.clear();
     }
 }
@@ -2297,7 +2296,7 @@ mod tests {
     }
 
     #[test]
-    fn release_scratch_drops_prev_fragments() {
+    fn release_scratch_forgets_layouts_a_pass_would_reuse() {
         let mut html =
             String::from("<!doctype html><html><head><style>body{margin:0}</style></head><body>");
         for i in 0..20 {
@@ -2309,11 +2308,19 @@ mod tests {
         let mut text = TextContext::new();
         let mut engine = LayoutEngine::new();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert!(!engine.prev_fragments.is_empty());
+        let first = rect_of(&doc, &engine, "b19");
+        // The tree of the pass before is all that reuse needs, so passes in a row keep hitting.
+        // An engine that kept no tree between passes would lay every block out again.
+        for pass in 0..3 {
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+            assert!(engine.last_cache_hits() > 0, "pass {pass}");
+            assert_eq!(rect_of(&doc, &engine, "b19"), first, "pass {pass}");
+        }
         engine.release_scratch();
-        assert!(engine.prev_fragments.is_empty());
         assert!(engine.cache.is_empty());
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_eq!(engine.last_cache_hits(), 0);
+        assert_eq!(rect_of(&doc, &engine, "b19"), first);
     }
 
     #[test]
