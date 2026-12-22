@@ -291,8 +291,8 @@ test("selector and document ops match native-V8 truth, with cross-path identity"
   const boaSide = await page.evaluate(SELECTOR_PROBE);
   expect(boaSide).toBe(await page.evaluate(`window.__selTruth`));
   const stats = await fastpathStats(page);
-  // querySelector(All), matches, closest on elements and the document ops.
-  for (const bit of [17, 18, 19, 20, 21, 22, 23, 24, 25]) {
+  // getElementById, body and head. V8 always runs the selector methods.
+  for (const bit of [21, 24, 25]) {
     expect(stats.hitsByOp[bit], `op ${bit}`).toBeGreaterThan(0);
   }
   expect(stats.deoptMask).toBe(0);
@@ -327,8 +327,48 @@ test("an Element.prototype.matches patch from V8 reaches boa", async ({ page }) 
 		return JSON.stringify([before, p.matches("p")]);
 	})()`);
   expect(out).toBe(JSON.stringify([true, "patched"]));
-  const stats = await fastpathStats(page);
-  expect(stats.deoptMask & (1 << 19)).toBeTruthy();
+});
+
+test("selector methods replaced from evaluated code run once with their receiver", async ({
+  page,
+}) => {
+  await setContent(page, `<p id="p"></p>`);
+  const out = await page.evaluate(`(() => {
+		const p = document.getElementById("p");
+		const calls = [];
+		for (const name of ["querySelector", "querySelectorAll", "matches", "closest"]) {
+			const original = Element.prototype[name];
+			Element.prototype[name] = function (selector) {
+				calls.push([name, this === p, selector]);
+				return original.call(this, selector);
+			};
+		}
+		document.querySelector = function (selector) {
+			calls.push(["document", this === document, selector]);
+			throw new TypeError("host property is not callable");
+		};
+		const caught = (() => { try { document.querySelector("#p"); } catch (e) { return e.message; } })();
+		return JSON.stringify([
+			p.querySelector("a"), p.querySelectorAll("a").length, p.matches("p"),
+			p.closest("body") === document.body, caught, calls,
+		]);
+	})()`);
+  expect(out).toBe(
+    JSON.stringify([
+      null,
+      0,
+      true,
+      true,
+      "host property is not callable",
+      [
+        ["document", true, "#p"],
+        ["querySelector", true, "a"],
+        ["querySelectorAll", true, "a"],
+        ["matches", true, "p"],
+        ["closest", true, "body"],
+      ],
+    ]),
+  );
 });
 
 // A cached fast method kept the pin handle of the proxy it was first read from. After a

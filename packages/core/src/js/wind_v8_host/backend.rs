@@ -790,7 +790,7 @@ impl V8HostCallbacks for V8Host {
         key_id: u32,
         recv: Value,
         args: &[Value],
-    ) -> Option<Result<Value, JsError>> {
+    ) -> Option<Value> {
         let key = self.shared.borrow().fast_key(key_id)?;
         let id = recv.as_object()?;
         if !vm.heap.is_live(id) {
@@ -803,20 +803,9 @@ impl V8HostCallbacks for V8Host {
         let slot = header.host_handle().raw();
         let handle = HostHandle::new(slot);
         let shared = self.shared.clone();
-        if let Some(value) = super::dom::with_shared(shared.clone(), || {
+        super::dom::with_shared(shared, || {
             crate::js::wind_dom_fastpath::try_fast_call(vm, handle, &key, args)
-        }) {
-            return Some(Ok(value));
-        }
-        let op = super::dom::with_shared(shared, || {
-            crate::js::wind_dom_fastpath::fastpath_method_gate(handle, &key)
-        })?;
-        let result = V8HostCallbacks::call_method(self, vm, slot, key_id, recv, args);
-        match &result {
-            Ok(_) => crate::js::wind_dom_fastpath::fastpath_record_hit(op),
-            Err(_) => crate::js::wind_dom_fastpath::fastpath_record_fallback(),
-        }
-        Some(result)
+        })
     }
 
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {

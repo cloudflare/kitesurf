@@ -682,37 +682,6 @@ pub fn try_fast_call(vm: &mut Vm, handle: HostHandle, key: &str, args: &[Value])
     }
 }
 
-/// Returns the op for a selector method that the fast path gates and leaves to V8.
-pub fn fastpath_method_gate(handle: HostHandle, key: &str) -> Option<u8> {
-    if !matches!(
-        key,
-        "querySelector" | "querySelectorAll" | "matches" | "closest"
-    ) {
-        return None;
-    }
-    let nid = node_for(handle)?;
-    let op = if nid == DOCUMENT_NID {
-        doc_op_for_key(key)?
-    } else {
-        op_for_key(key)?
-    };
-    ensure_valid(op);
-    if deopted(op) || (nid != DOCUMENT_NID && is_special(nid)) {
-        return None;
-    }
-    Some(op)
-}
-
-/// Records a fast-path hit for `op` from a gated V8 method call.
-pub fn fastpath_record_hit(op: u8) {
-    count_hit(op);
-}
-
-/// Records a fast-path fallback from a gated V8 method call.
-pub fn fastpath_record_fallback() {
-    count_fallback();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

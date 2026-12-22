@@ -67,7 +67,6 @@ pub struct HostOwnDesc {
     pub desc: Option<PropDesc>,
     pub ran_js: bool,
 }
-type FastCall = Option<Result<Value, JsError>>;
 /// V8 host callbacks mapped one-to-one to Kitesurf's `__ks_v8_*` imports.
 /// Backends own V8 value conversion and host-object caching; the bridge owns
 /// key interning, lease records, writeback, and HostHooks routing.
@@ -153,22 +152,6 @@ pub trait V8HostCallbacks {
     fn own_keys(&mut self, vm: &mut Vm, slot: u32) -> Result<HostOwnKeys, JsError>;
     /// Reads an own property descriptor from a V8 object.
     fn get_own_desc(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<HostOwnDesc, JsError>;
-    /// Fused named method call in one crossing.
-    fn call_method(
-        &mut self,
-        vm: &mut Vm,
-        slot: u32,
-        key_id: u32,
-        recv: Value,
-        args: &[Value],
-    ) -> Result<Value, JsError> {
-        let (callee, info) = self.get_prop(vm, slot, recv, key_id)?;
-        if info.is_fn && info.fn_slot != 0 {
-            return self.call(vm, info.fn_slot, recv, args);
-        }
-        let _ = callee;
-        Err(type_error("host property is not callable"))
-    }
     /// Evaluates `lhs instanceof ctor_slot`; `None` uses the generic walk.
     fn instanceof(
         &mut self,
@@ -222,7 +205,13 @@ pub trait V8HostCallbacks {
         None
     }
     /// Answers a branded DOM fast-path method call, or returns `None` for the slow path.
-    fn dom_fast_call(&mut self, _v: &mut Vm, _key: u32, _rcv: Value, _args: &[Value]) -> FastCall {
+    fn dom_fast_call(
+        &mut self,
+        _v: &mut Vm,
+        _key: u32,
+        _rcv: Value,
+        _args: &[Value],
+    ) -> Option<Value> {
         None
     }
     /// Forwards a promise rejection state change to the V8 host.
@@ -719,7 +708,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
             return Some(Err(error));
         }
         if let Some(fast) = self.backend.dom_fast_call(vm, key_id, recv, args) {
-            return Some(self.finish_v8(vm, fast));
+            return Some(self.finish_v8(vm, Ok(fast)));
         }
         let result = match self.dom.lookup(h.raw(), key_id, self.epoch) {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
