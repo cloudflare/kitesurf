@@ -15,7 +15,7 @@ use anyrender::{
     NormalizedCoord, Paint, PaintRef, RenderContext,
 };
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
-use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef};
+use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef, WeakBlob};
 
 const OP_PUSH_LAYER: usize = 0;
 const OP_PUSH_CLIP_LAYER: usize = 1;
@@ -1343,7 +1343,7 @@ impl RecordingScene {
             Some(key) => key,
             None => {
                 let content_hash = if encoded_payload {
-                    blob_content_hash(rgba)
+                    blob_content_hash(&img.data)
                 } else {
                     image_hash_u64(rgba)
                 };
@@ -1412,7 +1412,7 @@ impl RecordingScene {
         if let Some(id) = self.fonts.iter().position(|(k, _)| *k == key) {
             return id as u32;
         }
-        let blob_hash = blob_content_hash(font.data.data());
+        let blob_hash = blob_content_hash(&font.data);
         let mut coord_bytes = Vec::with_capacity(coords.len() * 2);
         for c in coords {
             coord_bytes.extend_from_slice(&c.to_le_bytes());
@@ -2278,20 +2278,34 @@ fn extract_glyph_outline(
     Some(pen.out)
 }
 
-pub(crate) fn blob_content_hash(blob_bytes: &[u8]) -> u64 {
+const MAX_CACHED_BLOB_HASHES: usize = 256;
+
+type BlobHashCache = HashMap<(usize, usize), (WeakBlob<u8>, u64)>;
+
+/// Content hash of `blob`, remembered by address while its data is alive. A freed address can be
+/// reused by other data, so an entry whose blob is gone never counts.
+pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
     thread_local! {
-        static BLOB_HASH_CACHE: std::cell::RefCell<HashMap<usize, u64>> =
+        static BLOB_HASH_CACHE: std::cell::RefCell<BlobHashCache> =
             std::cell::RefCell::new(HashMap::new());
     }
-    let ptr = blob_bytes.as_ptr() as usize;
+    let key = (blob.data().as_ptr() as usize, blob.len());
     BLOB_HASH_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        if let Some(h) = cache.get(&ptr) {
-            return *h;
+        if let Some((owner, hash)) = cache.get(&key) {
+            if owner.upgrade().is_some() {
+                return *hash;
+            }
         }
-        let h = fx_hash_u64(blob_bytes);
-        cache.insert(ptr, h);
-        h
+        if cache.len() >= MAX_CACHED_BLOB_HASHES {
+            cache.retain(|_, (owner, _)| owner.upgrade().is_some());
+            if cache.len() >= MAX_CACHED_BLOB_HASHES {
+                cache.clear();
+            }
+        }
+        let hash = fx_hash_u64(blob.data());
+        cache.insert(key, (blob.downgrade(), hash));
+        hash
     })
 }
 
@@ -2561,5 +2575,21 @@ mod tests {
             !is_pure_skew(Affine::new([1.0, 0.3, 0.2, 1.0, 0.0, 0.0])),
             "a vertical shear is not something a terminal can drop"
         );
+    }
+
+    #[test]
+    fn a_reused_address_gets_the_hash_of_its_new_content() {
+        let mut reused = 0;
+        for round in 0..200u32 {
+            let first = Blob::from(vec![round as u8; 4096]);
+            let address = first.data().as_ptr();
+            assert_eq!(blob_content_hash(&first), fx_hash_u64(first.data()));
+            drop(first);
+
+            let second = Blob::from(vec![!round as u8; 4096]);
+            reused += u32::from(second.data().as_ptr() == address);
+            assert_eq!(blob_content_hash(&second), fx_hash_u64(second.data()));
+        }
+        assert!(reused > 0, "the allocator never reused an address");
     }
 }
