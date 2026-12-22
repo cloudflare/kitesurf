@@ -650,9 +650,14 @@ impl DisplayListBuilder {
                 continue;
             };
             let pseudo = styles.pseudo(fragments, frag);
+            let element_style = if pseudo.is_none() {
+                frag.node_id.and_then(|nid| doc.computed_style(nid))
+            } else {
+                None
+            };
             let style = match &pseudo {
-                Some(pseudo) => Some(pseudo.style.clone()),
-                None => frag.node_id.and_then(|nid| doc.computed_style(nid)),
+                Some(pseudo) => Some(&*pseudo.style),
+                None => element_style.as_deref(),
             };
             let bounds = PhysicalRect {
                 x: entry.abs_origin.x,
@@ -686,7 +691,7 @@ impl DisplayListBuilder {
                 bounds,
                 clip,
                 scroll,
-                style.as_deref(),
+                style,
                 pseudo.as_ref().map(|pseudo| pseudo.origin),
                 propagated_node,
                 resources,
@@ -825,7 +830,13 @@ fn begin_effect_scope<S: PaintSink>(
     };
     let doc = styles.doc;
     let foreign_anchor = node_override.is_some() && frag.node_id != node_override;
+    let has_transform = border_rect_override.is_none()
+        && !foreign_anchor
+        && fragments.transform(fragment_id).is_some();
     let push = |cv: &style::properties::ComputedValues| {
+        if !style_has_effects(cv, has_transform) {
+            return Some(effects_replaced::ActiveEffectGuard::default());
+        }
         let mut spec = match border_rect_override {
             Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, doc, rect),
             None => style_extract::extract_effect_spec(
@@ -862,6 +873,27 @@ fn begin_effect_scope<S: PaintSink>(
         None => styles.with_style(fragments, frag, push),
     };
     pushed.unwrap_or(Some(effects_replaced::ActiveEffectGuard::default()))
+}
+
+fn style_has_effects(cv: &style::properties::ComputedValues, has_transform: bool) -> bool {
+    use style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::{Blend, Isolation};
+    use style::values::specified::box_::WillChangeBits;
+    if has_transform {
+        return true;
+    }
+    let effects = cv.get_effects();
+    effects.opacity < 1.0
+        || effects.mix_blend_mode != Blend::Normal
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || !matches!(cv.get_svg().clip_path, ClipPath::None)
+        || matches!(cv.get_box().isolation, Isolation::Isolate)
+        || cv
+            .get_box()
+            .will_change
+            .bits
+            .intersects(WillChangeBits::BACKDROP_ROOT)
 }
 
 /// The mask of a pseudo-element's own box. The sink finds an element's mask by its node, which
@@ -1188,12 +1220,22 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let grid_child_id = if matches!(
-        entry.phase,
-        stacking::PaintPhase::BackgroundAndBorders
-            | stacking::PaintPhase::Floats
-            | stacking::PaintPhase::Positioned
-    ) {
+    let needs_same_box_child = matches!(frag.payload(), FragmentPayload::Sticky(_))
+        || (frag.is_table_part()
+            && style.is_none_or(|cv| {
+                matches!(
+                    *cv.get_box().get_display(),
+                    style::values::computed::Display::Table
+                        | style::values::computed::Display::InlineTable
+                )
+            }));
+    let grid_child_id = if needs_same_box_child
+        && matches!(
+            entry.phase,
+            stacking::PaintPhase::BackgroundAndBorders
+                | stacking::PaintPhase::Floats
+                | stacking::PaintPhase::Positioned
+        ) {
         fragments.children(entry.fragment_id).find(|&id| {
             fragments
                 .get(id)
