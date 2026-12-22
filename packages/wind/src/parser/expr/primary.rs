@@ -101,6 +101,7 @@ impl Parser<'_> {
 
     fn parse_private_name_expression(&mut self, has_escape: bool) -> Result<ExprId, JsError> {
         self.has_private = true;
+        self.check_expressions = true;
         let span = self.bump()?;
         let inner_span = Span::new(span.start + 1, span.end);
         let atom = if has_escape {

@@ -119,6 +119,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::PrivateIdent { has_escape } => {
                 self.has_private = true;
+                self.check_expressions = true;
                 self.bump()?;
                 let inner_span = Span::new(token.span.start + 1, token.span.end);
                 let atom = if has_escape {

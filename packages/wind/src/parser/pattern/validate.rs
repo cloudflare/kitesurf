@@ -4,8 +4,10 @@
 
 //! Post-parse early errors: cover initializers, private names, declarations.
 
+mod flat;
+
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 use super::super::ast::{
     ArrayElem, AstArena, ClassAst, ClassElementAst, ClassId, ExportDecl, ExprId, ExprKind, FnId,
@@ -37,11 +39,17 @@ struct LexName {
     duplicate_ok: bool,
 }
 
-/// Runs all post-parse early-error validations over a parsed program.
+/// How many names of a scope are compared one by one. Most scopes have few names, and a table
+/// would allocate for each of them.
+const FEW_NAMES: usize = 16;
+
+/// Runs all post-parse early-error validations over a parsed program. Most programs contain no
+/// expression that can be an early error, which the parser tells with `check_expressions`.
 pub(crate) fn validate_program(
     arena: &AstArena,
     program: &Program,
     eval_privates: &[Atom],
+    check_expressions: bool,
 ) -> Result<(), JsError> {
     let mut private_scopes = Vec::new();
     if !eval_privates.is_empty() {
@@ -53,10 +61,14 @@ pub(crate) fn validate_program(
         strict: program.strict,
     };
     if program.is_module {
-        validator.validate_module(program.module_body)?;
+        validator.validate_module(program.module_body, check_expressions)?;
     } else {
         let stmts = arena.stmt_items(program.body);
-        check_scope_list(arena, stmts, &[], &[], program.strict, ScopeKind::TopLevel)?;
+        let kind = ScopeKind::TopLevel;
+        check_scope_list(arena, stmts, Range::EMPTY, &[], program.strict, kind)?;
+        if !check_expressions && validator.check_lists().is_ok() {
+            return Ok(());
+        }
         for &stmt in stmts {
             validator.visit_stmt(stmt)?;
         }
@@ -264,7 +276,7 @@ fn collect_var_range(arena: &AstArena, range: Range, out: &mut SmallVec<[Atom; 8
 fn check_scope_list(
     arena: &AstArena,
     stmts: &[StmtId],
-    params: &[Atom],
+    params: Range,
     extra_lexical: &[(Atom, Span)],
     strict: bool,
     kind: ScopeKind,
@@ -285,25 +297,25 @@ fn check_scope_list(
     if lexical.is_empty() {
         return Ok(());
     }
-    let mut seen: FxHashMap<Atom, bool> = FxHashMap::default();
-    for entry in &lexical {
-        if params.contains(&entry.atom) {
+    let mut param_names: SmallVec<[Atom; 8]> = SmallVec::new();
+    for &param in arena.pat_items(params) {
+        collect_pat_names(arena, param, &mut param_names);
+    }
+    let mut table: FxHashMap<Atom, bool> = FxHashMap::default();
+    for (index, entry) in lexical.iter().enumerate() {
+        let previous = if lexical.len() > FEW_NAMES {
+            table.insert(entry.atom, entry.duplicate_ok)
+        } else {
+            let mut same = lexical[..index].iter().rev();
+            same.find(|other| other.atom == entry.atom)
+                .map(|other| other.duplicate_ok)
+        };
+        let allowed = previous.is_none_or(|ok| ok && entry.duplicate_ok && !strict);
+        if !allowed || param_names.contains(&entry.atom) {
             return Err(JsError::syntax(
                 "Identifier has already been declared",
                 entry.span,
             ));
-        }
-        if let Some(previous_all_duplicate_ok) = seen.get_mut(&entry.atom) {
-            let duplicate_allowed = !strict && entry.duplicate_ok && *previous_all_duplicate_ok;
-            if !duplicate_allowed {
-                return Err(JsError::syntax(
-                    "Identifier has already been declared",
-                    entry.span,
-                ));
-            }
-            *previous_all_duplicate_ok = true;
-        } else {
-            seen.insert(entry.atom, entry.duplicate_ok);
         }
     }
     let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
@@ -318,9 +330,10 @@ fn check_scope_list(
         }
         collect_var_stmt(arena, stmt, &mut vars);
     }
-    let var_set: FxHashSet<Atom> = vars.iter().copied().collect();
+    let many = vars.len() > FEW_NAMES && lexical.len() > 1;
+    let table: FxHashSet<Atom> = vars.iter().copied().filter(|_| many).collect();
     for entry in &lexical {
-        if var_set.contains(&entry.atom) {
+        if table.contains(&entry.atom) || (!many && vars.contains(&entry.atom)) {
             return Err(JsError::syntax(
                 "Identifier has already been declared",
                 entry.span,
@@ -331,7 +344,11 @@ fn check_scope_list(
 }
 
 impl Validator<'_> {
-    fn validate_module(&mut self, module_body: Range) -> Result<(), JsError> {
+    fn validate_module(
+        &mut self,
+        module_body: Range,
+        check_expressions: bool,
+    ) -> Result<(), JsError> {
         let items = self.arena.module_item_ids(module_body);
         let mut import_names: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
         let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
@@ -349,11 +366,14 @@ impl Validator<'_> {
         check_scope_list(
             self.arena,
             &stmts,
-            &[],
+            Range::EMPTY,
             &import_names,
             true,
             ScopeKind::Module,
         )?;
+        if !check_expressions && self.check_lists().is_ok() {
+            return Ok(());
+        }
         for &item_id in items {
             let item = &self.arena.module_items[item_id.0 as usize];
             match item {
@@ -395,7 +415,7 @@ impl Validator<'_> {
 
     fn visit_stmt_list(&mut self, range: Range, kind: ScopeKind) -> Result<(), JsError> {
         let stmts = self.arena.stmt_items(range);
-        check_scope_list(self.arena, stmts, &[], &[], self.strict, kind)?;
+        check_scope_list(self.arena, stmts, Range::EMPTY, &[], self.strict, kind)?;
         for &stmt in stmts {
             self.visit_stmt(stmt)?;
         }
@@ -487,7 +507,8 @@ impl Validator<'_> {
                         all.push(stmt);
                     }
                 }
-                check_scope_list(self.arena, &all, &[], &[], self.strict, ScopeKind::Block)?;
+                let kind = ScopeKind::Block;
+                check_scope_list(self.arena, &all, Range::EMPTY, &[], self.strict, kind)?;
                 for &stmt in &all {
                     self.visit_stmt(stmt)?;
                 }
@@ -571,7 +592,7 @@ impl Validator<'_> {
         Ok(())
     }
 
-    fn visit_catch(&mut self, param: PatId, body: StmtId) -> Result<(), JsError> {
+    fn catch_names(&self, param: PatId) -> Result<SmallVec<[Atom; 8]>, JsError> {
         let mut names: SmallVec<[Atom; 8]> = SmallVec::new();
         collect_pat_names(self.arena, param, &mut names);
         for (index, atom) in names.iter().enumerate() {
@@ -582,8 +603,14 @@ impl Validator<'_> {
                 ));
             }
         }
-        self.visit_pat_defaults(param)?;
-        let simple = param.is_none() || matches!(self.arena.pat(param).kind, PatKind::Ident(_));
+        Ok(names)
+    }
+
+    fn check_catch_body(&self, param: PatId, names: &[Atom], body: StmtId) -> Result<(), JsError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let simple = matches!(self.arena.pat(param).kind, PatKind::Ident(_));
         let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
         if !simple {
             collect_var_stmt(self.arena, body, &mut vars);
@@ -608,6 +635,13 @@ impl Validator<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn visit_catch(&mut self, param: PatId, body: StmtId) -> Result<(), JsError> {
+        let names = self.catch_names(param)?;
+        self.visit_pat_defaults(param)?;
+        self.check_catch_body(param, &names, body)?;
         self.visit_stmt(body)
     }
 
@@ -683,10 +717,8 @@ impl Validator<'_> {
             (func.params, func.body, func.expr_body, func.strict);
         let saved_strict = self.strict;
         self.strict = func_strict;
-        let mut params: SmallVec<[Atom; 8]> = SmallVec::new();
         let result = (|| -> Result<(), JsError> {
             for &param in self.arena.pat_items(params_range) {
-                collect_pat_names(self.arena, param, &mut params);
                 self.visit_pat_defaults(param)?;
             }
             if !expr_body.is_none() {
@@ -696,7 +728,7 @@ impl Validator<'_> {
             check_scope_list(
                 self.arena,
                 stmts,
-                &params,
+                params_range,
                 &[],
                 func_strict,
                 ScopeKind::TopLevel,
@@ -781,7 +813,7 @@ impl Validator<'_> {
 
     fn visit_expr(&mut self, id: ExprId, target: bool) -> Result<(), JsError> {
         let _guard = crate::nesting::guard()?;
-        let mut pending: Vec<(ExprId, bool)> = vec![(id, target)];
+        let mut pending: SmallVec<[(ExprId, bool); 8]> = smallvec![(id, target)];
         while let Some((id, target)) = pending.pop() {
             if id.is_none() {
                 continue;

@@ -211,6 +211,9 @@ impl Parser<'_> {
             self.bump()?;
             let value = self.parse_assignment_expression()?;
             let key = self.normalize_proto_key(parsed.key);
+            if let PropKey::String(id) = key {
+                self.check_expressions |= self.arena.strings.eq_ascii(id, "__proto__");
+            }
             return Ok(self.arena.push_prop(PropAst::Init {
                 key,
                 value,
@@ -225,6 +228,7 @@ impl Parser<'_> {
         if self.at_punct(Punct::Assign) {
             self.bump()?;
             let init = self.parse_assignment_expression()?;
+            self.check_expressions = true;
             return Ok(self.arena.push_prop(PropAst::CoverInitialized {
                 name: info.atom,
                 init,
