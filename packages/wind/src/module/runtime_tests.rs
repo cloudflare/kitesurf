@@ -499,6 +499,38 @@ fn import_conversions_keep_active_host() {
 }
 
 #[test]
+fn urls_resolve_after_the_module_has_run() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "const { resolve } = import.meta;\
+        export const later = () => resolve('./dep');\
+        export const shape = resolve.name + resolve.length;";
+    l.source("dir/main", src);
+    let ns = load_typed(&mut rt, &mut r, &mut l, "dir/main", None);
+    let later = get(&mut r.vm, ns, "later");
+    let mut host = ResolvingHost;
+    let url =
+        r.vm.call_value(later, Value::UNDEFINED, &[], &mut host)
+            .expect("resolve");
+    assert_eq!(as_text(&r.vm, url), "./dep from dir/main");
+    let shape = get(&mut r.vm, ns, "shape");
+    assert_eq!(as_text(&r.vm, shape), "resolve1");
+}
+
+/// The host of a page after its modules have run, which does not know their loader.
+struct ResolvingHost;
+
+impl HostHooks<Vm> for ResolvingHost {
+    fn resolve_module(
+        &mut self,
+        spec: &str,
+        referrer: Option<&str>,
+        _mod_type: Option<&str>,
+    ) -> Result<String, String> {
+        Ok(format!("{spec} from {}", referrer.unwrap_or("nowhere")))
+    }
+}
+
+#[test]
 fn functions_import_relative_to_their_module_after_it_has_run() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
     let src = "export const load = () => import('./dep');";

@@ -5,7 +5,7 @@
 //! Functions that carry state, such as the pair an executor receives. A native function is
 //! only a table entry, so these keep theirs in a heap record that dies with the function.
 
-use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, with_roots};
+use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, SlabClass,
@@ -13,6 +13,7 @@ use crate::heap::{
 };
 use crate::host::HostHooks;
 use crate::value::{ObjectId, StringId, Value};
+use crate::vm::ops::to_string_value_with_host;
 use crate::vm::{Vm, is_callable, thrown_error};
 
 use super::{combinators, protocol, state};
@@ -134,6 +135,7 @@ pub(crate) fn call(
                 value,
                 throws: true,
             } => Err(thrown_error(vm, value)),
+            NativeSlots::ResolveUrl { referrer } => resolve_url(vm, host, referrer, value),
             NativeSlots::Element {
                 combinator,
                 index,
@@ -147,6 +149,39 @@ pub(crate) fn call(
             }
         }
     })
+}
+
+/// Creates the `import.meta.resolve` of the module at the URL `referrer`. A page can keep it and
+/// call it at any time, so it asks the host of that call and not the loader of the module.
+pub(crate) fn module_url_resolver(vm: &mut Vm, referrer: Value) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(referrer);
+        let name = sval(vm, "resolve");
+        vm.root_temp(name);
+        let function = alloc(vm, NativeSlots::ResolveUrl { referrer }, 1);
+        if let Some(id) = function.as_object() {
+            vm.heap.set_inline(id, 1, name);
+        }
+        Ok(function)
+    })
+}
+
+fn resolve_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    referrer: Value,
+    specifier: Value,
+) -> R<Value> {
+    let specifier = to_string_value_with_host(vm, host, specifier)?;
+    let text = |value: Value| {
+        let id = value.as_string()?;
+        Some(vm.heap.strings.to_rust_string_lossy(id))
+    };
+    let (specifier, referrer) = (text(specifier).unwrap_or_default(), text(referrer));
+    let url = host
+        .resolve_module(&specifier, referrer.as_deref(), None)
+        .map_err(|message| err(ErrorKind::TypeError, &message))?;
+    Ok(sval(vm, &url))
 }
 
 /// Creates the two wrappers that `finally` passes to `then`; both stay rooted.

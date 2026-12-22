@@ -13,7 +13,7 @@ mod reactions;
 mod state;
 mod statics;
 
-pub(crate) use functions::call as call_stateful_function;
+pub(crate) use functions::{call as call_stateful_function, module_url_resolver};
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
 pub(crate) use reactions::{await_value, resolve_intrinsic};
 pub(crate) use state::{new_promise, reject_promise, resolve_promise};

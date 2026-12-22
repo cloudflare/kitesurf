@@ -7,7 +7,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
-use crate::builtins::promise::Job;
+use crate::builtins::promise::{Job, module_url_resolver};
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
@@ -34,12 +34,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 type Res<T> = Result<T, JsError>;
 
 const HOST_STRIDE: u32 = 1 << 16;
+/// Keeps these handles apart from the ones of the embedder, which it counts up from zero.
+const HOST_HANDLE_BIT: u32 = 1 << 31;
 const SYNC_MICROTASK_STEPS: usize = 4096;
 static NEXT_HOST_BASE: AtomicU32 = AtomicU32::new(1);
 fn next_host_base() -> u32 {
     NEXT_HOST_BASE
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_mul(HOST_STRIDE)
+        | HOST_HANDLE_BIT
 }
 
 fn err(kind: ErrorKind, message: &str) -> JsError {
@@ -81,12 +84,6 @@ struct PreparedModule {
     immutable: Vec<ImmutableBinding>,
 }
 
-#[derive(Clone, Debug)]
-enum HostEntry {
-    ResolveUrl(String),
-    Deferred(ModuleId),
-}
-
 pub enum ImportProgress {
     Done(Value),
     Waiting(Vec<Value>),
@@ -98,7 +95,7 @@ pub struct ModuleRuntime {
     modules: Modules,
     namespaces: FxHashMap<ModuleId, Value>,
     deferred_namespaces: FxHashMap<ModuleId, Value>,
-    host_entries: Vec<HostEntry>,
+    deferred_helpers: Vec<ModuleId>,
     host_base: u32,
     seed: u32,
     pending_async: Vec<(ModuleId, Value)>,
@@ -112,7 +109,7 @@ impl Default for ModuleRuntime {
             modules: Modules::default(),
             namespaces: FxHashMap::default(),
             deferred_namespaces: FxHashMap::default(),
-            host_entries: Vec::new(),
+            deferred_helpers: Vec::new(),
             host_base: next_host_base(),
             seed: 0,
             pending_async: Vec::new(),
@@ -252,7 +249,7 @@ impl ModuleLoader for GraphLoader<'_, '_> {
 
 struct EvalHooks<'a, 'h> {
     loader: &'a mut dyn ModuleSourceLoader,
-    referrers: &'a [HostEntry],
+    deferred_helpers: &'a [ModuleId],
     host_base: u32,
     intrinsics: Intrinsics,
     referrer: String,
@@ -264,7 +261,7 @@ struct EvalHooks<'a, 'h> {
 #[allow(clippy::too_many_arguments)]
 fn eval_hooks<'a, 'h>(
     loader: &'a mut dyn ModuleSourceLoader,
-    referrers: &'a [HostEntry],
+    deferred_helpers: &'a [ModuleId],
     host_base: u32,
     intrinsics: Intrinsics,
     graph: &'a ModuleGraph,
@@ -273,7 +270,7 @@ fn eval_hooks<'a, 'h>(
 ) -> EvalHooks<'a, 'h> {
     EvalHooks {
         loader,
-        referrers,
+        deferred_helpers,
         host_base,
         intrinsics,
         referrer: String::new(),
@@ -293,9 +290,9 @@ fn raise(vm: &mut Vm, failure: EvaluationError) -> JsError {
 }
 
 impl EvalHooks<'_, '_> {
-    fn entry_for(&self, raw: u32) -> Option<HostEntry> {
+    fn deferred_module(&self, raw: u32) -> Option<ModuleId> {
         let index = raw.checked_sub(self.host_base)? as usize;
-        self.referrers.get(index).cloned()
+        self.deferred_helpers.get(index).copied()
     }
     fn ensure_deferred(&mut self, vm: &mut Vm, module: ModuleId) -> Res<()> {
         let modules = self.modules;
@@ -303,7 +300,7 @@ impl EvalHooks<'_, '_> {
         let mut no_pending = Vec::new();
         let hooks = EvalHooks {
             loader: &mut *self.loader,
-            referrers: self.referrers,
+            deferred_helpers: self.deferred_helpers,
             host_base: self.host_base,
             intrinsics: self.intrinsics,
             referrer: String::new(),
@@ -315,16 +312,6 @@ impl EvalHooks<'_, '_> {
         graph
             .ensure_deferred(module, &mut host)
             .map_err(|failure| raise(vm, failure))
-    }
-    fn resolve_url(&mut self, vm: &mut Vm, referrer: &str, args: &[Value]) -> Res<Value> {
-        let spec = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let value = crate::vm::ops::to_string_value_with_host(vm, self, spec)?;
-        let id = value
-            .as_string()
-            .ok_or_else(|| err(ErrorKind::TypeError, "bad spec"))?;
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        let resolved = self.loader.resolve_specifier(&text, Some(referrer), None)?;
-        Ok(sval(vm, &resolved))
     }
 }
 
@@ -363,11 +350,20 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_buffer_read(vm: &mut Vm, h: HostHandle, offset: u32, out: &mut [u8]) -> bool;
         host_buffer_write(vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool;
         host_buffer_op(vm: &mut Vm, h: HostHandle, view: Option<BufferViewSpec>, method: &str, args: &[Value]) -> Option<Res<Value>>;
-        resolve_module(spec: &str, referrer: Option<&str>, mod_type: Option<&str>) -> Result<String, String>;
         before_gc(vm: &mut Vm) -> ();
         on_host_object_swept(h: HostHandle) -> ();
         on_external_object_swept(h: HostHandle) -> ();
         on_promise_rejection(vm: &mut Vm, promise: crate::value::ObjectId, op: RejectionOp) -> ();
+    }
+    fn resolve_module(
+        &mut self,
+        spec: &str,
+        referrer: Option<&str>,
+        mod_type: Option<&str>,
+    ) -> Result<String, String> {
+        self.loader
+            .resolve_specifier(spec, referrer, mod_type)
+            .map_err(|error| error.message)
     }
     fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
         match self.outer.as_deref() {
@@ -411,14 +407,8 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         }
     }
     fn host_call(&mut self, vm: &mut Vm, h: HostHandle, this: Value, args: &[Value]) -> Res<Value> {
-        let raw = h.raw();
-        if let Some(entry) = self.entry_for(raw) {
-            return match entry {
-                HostEntry::ResolveUrl(referrer) => self.resolve_url(vm, &referrer, args),
-                HostEntry::Deferred(module) => {
-                    self.ensure_deferred(vm, module).map(|()| Value::UNDEFINED)
-                }
-            };
+        if let Some(module) = self.deferred_module(h.raw()) {
+            return self.ensure_deferred(vm, module).map(|()| Value::UNDEFINED);
         }
         if let Some(outer) = self.outer.as_deref_mut() {
             return outer.host_call(vm, h, this, args);
@@ -717,7 +707,7 @@ impl ModuleRuntime {
         {
             let hooks = eval_hooks(
                 &mut *loader,
-                &self.host_entries,
+                &self.deferred_helpers,
                 self.host_base,
                 intrinsics,
                 &self.graph,
@@ -782,7 +772,7 @@ impl ModuleRuntime {
                 let intrinsics = vm.intrinsics;
                 let hooks = eval_hooks(
                     &mut *loader,
-                    &self.host_entries,
+                    &self.deferred_helpers,
                     self.host_base,
                     intrinsics,
                     &self.graph,
@@ -854,13 +844,13 @@ impl ModuleRuntime {
         self.namespaces.get(&id).copied()
     }
 
-    fn push_host_entry(&mut self, entry: HostEntry) -> Res<u32> {
-        let index = self.host_entries.len();
+    fn push_deferred_helper(&mut self, module: ModuleId) -> Res<u32> {
+        let index = self.deferred_helpers.len();
         if index >= HOST_STRIDE as usize {
             return Err(internal("module host table overflow"));
         }
         let raw = self.host_base + index as u32;
-        self.host_entries.push(entry);
+        self.deferred_helpers.push(module);
         Ok(raw)
     }
 
@@ -933,7 +923,7 @@ impl ModuleRuntime {
                 }
             }
             if !matches!(kind, ModuleKind::Namespace(_)) {
-                let helper_raw = self.push_host_entry(HostEntry::Deferred(id))?;
+                let helper_raw = self.push_deferred_helper(id)?;
                 let helper = vm.alloc_host_object(HostHandle::new(helper_raw), true);
                 vm.heap.keep_alive_until_job_end(helper);
                 let helper_atom = defer_helper_atom(vm, seed, id);
@@ -1010,7 +1000,6 @@ impl ModuleRuntime {
     }
 
     fn build_import_meta(&mut self, vm: &mut Vm, seed: u32, id: ModuleId, url: &str) -> Res<Atom> {
-        let raw = self.push_host_entry(HostEntry::ResolveUrl(url.to_owned()))?;
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
         header.proto = None;
         let object = vm.rooted_alloc_object(SlabClass::Class2, header);
@@ -1020,7 +1009,7 @@ impl ModuleRuntime {
         vm.heap.keep_alive_until_job_end(url_value);
         let url_atom = vm.atoms.intern("url");
         set_prop(vm, object_value, url_atom, url_value)?;
-        let resolve = vm.alloc_host_object(HostHandle::new(raw), true);
+        let resolve = module_url_resolver(vm, url_value)?;
         vm.heap.keep_alive_until_job_end(resolve);
         let resolve_atom = vm.atoms.intern("resolve");
         set_prop(vm, object_value, resolve_atom, resolve)?;

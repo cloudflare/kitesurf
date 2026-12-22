@@ -199,7 +199,7 @@ pub(crate) enum ElementOutcome {
     Rejected,
 }
 
-/// State of a function that the engine creates for one promise operation.
+/// State of a function that the engine creates for one promise operation or module.
 /// `FLAG_EXOTIC` on a native function says that its payload is an index of one of these.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum NativeSlots {
@@ -220,6 +220,10 @@ pub(crate) enum NativeSlots {
     Outcome {
         value: Value,
         throws: bool,
+    },
+    /// The `import.meta.resolve` of the module at the URL `referrer`.
+    ResolveUrl {
+        referrer: Value,
     },
     Element {
         combinator: ObjectId,
@@ -252,6 +256,7 @@ impl NativeSlots {
                 visit(ctor);
             }
             Self::Outcome { value, .. } => visit(value),
+            Self::ResolveUrl { referrer } => visit(referrer),
             Self::Element { combinator, .. } => visit(Value::from_object(combinator)),
             Self::Combinator {
                 values,
