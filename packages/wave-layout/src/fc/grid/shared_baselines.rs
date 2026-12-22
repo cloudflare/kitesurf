@@ -175,8 +175,7 @@ pub(super) fn grow_columns_for_baselines(
             .map_or(base + rest, |(_, _, b, d)| *b + *d);
         let list = if is_extra { &mut *extra } else { &mut *items };
         if let Some(item) = list.get_mut(idx) {
-            item.contribution.min_i = item.contribution.min_i.max(required);
-            item.contribution.max_i = item.contribution.max_i.max(required);
+            item.contribution.baseline_i = required;
         }
     }
 }

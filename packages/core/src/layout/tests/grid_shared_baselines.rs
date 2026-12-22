@@ -245,3 +245,16 @@ fn inline_baselines_group_by_the_side_an_item_starts_from() {
         );
     }
 }
+
+#[test]
+fn a_baseline_group_widens_the_column_and_not_its_items() {
+    let dom = resolve(
+        r#"<style>body{margin:0}.g{display:grid;width:100px;grid-auto-rows:20px;justify-content:start;justify-items:baseline}</style>
+<div class=g><div style="width:40px"></div><div id=b style="grid-row:2;height:10px"></div><div id=c style="grid-row:3;width:10px;height:10px;grid-column:2"></div></div>"#,
+    );
+    let (b_x, _, b_w, b_h) = rect(&dom, "#b");
+    assert_close(b_x, 0.0);
+    assert_close(b_w, 0.0);
+    assert_close(b_h, 10.0);
+    assert_close(rect(&dom, "#c").0, 40.0);
+}

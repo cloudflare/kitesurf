@@ -104,6 +104,8 @@ struct Contribution {
     block_auto: bool,
     zero_min_i: Option<f32>,
     zero_min_b: Option<f32>,
+    /// Column size the item's inline baseline group needs. It widens the column, not the item.
+    baseline_i: f32,
 }
 #[derive(Clone)]
 struct Item {
@@ -1864,6 +1866,7 @@ fn contribution(
             inline_auto: width_auto,
             block_auto: height_auto,
             zero_min_i: None,
+            baseline_i: 0.0,
             zero_min_b: None,
         };
     }
@@ -2027,6 +2030,7 @@ fn contribution(
         natural_b: None,
         inline_auto: width_auto,
         block_auto: height_auto,
+        baseline_i: 0.0,
         zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
         zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
     }
@@ -3640,7 +3644,11 @@ fn start_of(i: &Item, a: Axis) -> usize {
 }
 fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     if a == Axis::Columns {
-        (i.contribution.min_i, i.contribution.max_i)
+        let group = i.contribution.baseline_i;
+        (
+            i.contribution.min_i.max(group),
+            i.contribution.max_i.max(group),
+        )
     } else {
         (i.contribution.min_b, i.contribution.max_b)
     }
