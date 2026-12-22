@@ -3314,19 +3314,18 @@ const elementAttributes = {
   remove: Element.prototype.removeAttribute,
 };
 
-// The inline style declaration only needs getAttribute and setAttribute, so a
-// node built outside Element (a DOMParser or frame document) can reuse it.
-// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
-function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> {
-  return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
+// The declaration that a node's `style` gave out keeps what it parsed. A parsed node, which writes
+// its attributes itself, has to report a change.
+function syncInlineStyle(target: object, text: string | null): void {
+  inlineStyleResync.get(target)?.(text);
 }
 
 export {
   Element,
   assertXmlFragment,
   elementAttributes,
-  inlineStyleOf,
   isXmlDocument,
   renderedTextFragmentNodes,
   resolveXmlFragmentNamespaces,
+  syncInlineStyle,
 };

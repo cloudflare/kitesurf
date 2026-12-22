@@ -32,9 +32,8 @@ import {
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
-import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
-import { inlineStyleOf } from "./element/element.js";
+import { Element, syncInlineStyle } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   NodeListCls,
@@ -48,6 +47,8 @@ import {
   assertCanHaveChildren,
   copyNodeAcross,
   isEqualNode,
+  KEYED_BY_OBJECT,
+  KsEventTarget,
   nodeHandle,
   parsedAttrs,
   type AdoptableNode,
@@ -300,7 +301,8 @@ function appendToParsed(
   if (parsedHandle(child)) child.ownerDocument = parent.ownerDocument;
 }
 
-class ParsedElement {
+interface ParsedElement extends Pick<Element, "classList" | "dataset" | "style"> {}
+class ParsedElement extends KsEventTarget {
   declare _id: number;
   declare __ks_isParsedElement: true;
   declare nodeType: number;
@@ -311,6 +313,7 @@ class ParsedElement {
   declare namespaceURI: string | null;
   declare prefix: string | null;
   constructor(source: ParsedSource, id: number, ownerDoc?: ParsedOwnerDocumentValue) {
+    super();
     registerParsedSource(this, source);
     const { handle } = source;
     this._id = id;
@@ -463,29 +466,6 @@ class ParsedElement {
   }
   set className(v) {
     this.setAttribute("class", String(v));
-  }
-  get dataset(): Record<string, string | undefined> {
-    const element = this;
-    return new Proxy(Object.create(null), {
-      get(_target, property) {
-        if (typeof property !== "string") return undefined;
-        return element.getAttribute("data-" + camelToDash(property)) ?? undefined;
-      },
-      has(_target, property) {
-        return (
-          typeof property === "string" && element.hasAttribute("data-" + camelToDash(property))
-        );
-      },
-    });
-  }
-  get classList(): string[] & { contains(token: string): boolean } {
-    const cls = this.className;
-    const tokens = cls.split(/\s+/).filter(Boolean);
-    // The snapshot is an array with one extra method, not a live DOMTokenList.
-    const out = tokens.slice() as string[] & { contains(token: string): boolean };
-    out.contains = (t: string) => tokens.indexOf(t) >= 0;
-    out.length = tokens.length;
-    return out;
   }
   get children(): Array<ParsedElement | null> {
     const ids = this._childIds();
@@ -689,19 +669,15 @@ class ParsedElement {
   replaceChild(): never {
     throw notSupported("replaceChild on DOMParser result (read-only)");
   }
-  // Frame documents build their elements here rather than as Elements, but the
-  // inline style declaration only reads and writes the style attribute.
-  // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
-  get style(): ReturnType<typeof inlineStyleOf> {
-    return inlineStyleOf(this);
-  }
   setAttribute(name: string, value: string | Idl.TrustedType): void {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("setAttribute on DOMParser result (read-only)");
     }
+    const text = String(value);
     try {
-      requireParsedHandle(this).setAttribute(this._id, String(name), String(value));
+      requireParsedHandle(this).setAttribute(this._id, String(name), text);
     } catch {}
+    if (name === "style") syncInlineStyle(this, text);
   }
   setAttributeNS(
     _namespaceURI: string | null,
@@ -747,20 +723,25 @@ class ParsedElement {
     try {
       requireParsedHandle(this).removeAttribute(this._id, String(name));
     } catch {}
-  }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  dispatchEvent(): boolean {
-    return false;
+    if (name === "style") syncInlineStyle(this, null);
   }
 }
-class ParsedFragment {
+
+// The page's own accessors need no more of an element than its attribute methods. What they return
+// belongs to the wrapper, so it keeps working when the node moves into the page.
+for (const name of ["classList", "dataset", "style"] as const) {
+  const accessor = Object.getOwnPropertyDescriptor(Element.prototype, name);
+  if (accessor) Object.defineProperty(ParsedElement.prototype, name, accessor);
+}
+
+class ParsedFragment extends KsEventTarget {
   declare _id: number;
   declare nodeType: number;
   declare nodeName: string;
   declare ownerDocument: ParsedOwnerDocumentValue;
   declare parentNode: ParsedNode | ParsedOwnerDocumentValue;
   constructor(source: ParsedSource, id: number, ownerDoc: ParsedOwnerDocumentValue) {
+    super();
     registerParsedSource(this, source);
     this._id = id;
     this.nodeType = DOCUMENT_FRAGMENT_NODE;
@@ -894,11 +875,6 @@ class ParsedFragment {
     const ids = this.querySelectorAll("#" + String(id).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
     return ids.length > 0 ? ids[0] : null;
   }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  dispatchEvent(): boolean {
-    return false;
-  }
 }
 Object.assign(ParsedFragment.prototype, {
   ELEMENT_NODE: 1,
@@ -982,7 +958,7 @@ function leadingDoctype(source: string, html: boolean): DoctypeInfo | null {
 // rejects ">" anywhere; accepts any non-ASCII ≥ \u00C0 (broader than
 // the spec, matches Chrome/Firefox).
 
-class ParsedDocument {
+class ParsedDocument extends KsEventTarget {
   declare _baseUrl: string;
   declare _contentType: string;
   declare _characterSet: string;
@@ -1001,6 +977,7 @@ class ParsedDocument {
   declare parentNode: null;
   declare parentElement: null;
   constructor(handle: DomHandle, baseUrl: string, contentType?: string, compatMode?: string) {
+    super();
     const source: ParsedSource = { handle, wrappers: new Map() };
     registerParsedSource(this, source);
     // The registry holds the handle, so its target must be what every wrapper of the document
@@ -1372,11 +1349,6 @@ class ParsedDocument {
       });
     }
     return impl;
-  }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  dispatchEvent(): boolean {
-    return false;
   }
 }
 
