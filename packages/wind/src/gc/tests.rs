@@ -800,6 +800,8 @@ fn a_symbol_lives_as_long_as_the_property_it_names() {
     }
 }
 
+// With `gc_zeal`, allocating the object already collects the symbols that it should keep.
+#[cfg(not(feature = "gc_zeal"))]
 #[test]
 fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
     let mut heap = Heap::new();
