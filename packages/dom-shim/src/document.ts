@@ -26,6 +26,7 @@ import {
   DOCUMENT_ID,
   scopedQuerySelector,
   scopedQuerySelectorAll,
+  scopedQueryElements,
   nextSyntheticId,
   fastpathMarkSpecial,
   createElementInternal,
@@ -976,7 +977,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const qname = String(name);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, "*"));
+        const cand = scopedQueryElements(DOCUMENT_ID, "*");
         if (qname === "*") return cand;
         return filterByQualifiedName(cand, qname);
       } catch {
@@ -991,7 +992,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const ln = String(localName);
     return makeHtmlCollection(() => {
       try {
-        const cand = Array.from(scopedQuerySelectorAll(DOCUMENT_ID, "*"));
+        const cand = scopedQueryElements(DOCUMENT_ID, "*");
         return cand.filter((el) => {
           const elNs = el.namespaceURI || null;
           if (ns !== "*" && elNs !== ns) return false;
@@ -1025,7 +1026,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
     return makeHtmlCollection(() => {
       try {
-        return Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, sel));
+        return scopedQueryElements(DOCUMENT_ID, sel);
       } catch {
         return [];
       }
