@@ -262,6 +262,10 @@ fn relative_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
     let unit = to_str(vm, host, arg(args, 1))?;
     let unit = vm.heap.strings.with_text(unit, relative_unit);
     let unit = unit.ok_or_else(|| err(ErrorKind::RangeError, "invalid unit"))?;
+    Ok(format_relative(&formatter, number, unit))
+}
+#[inline(never)]
+fn format_relative(formatter: &RelativeFormatter, number: f64, unit: &'static str) -> TaggedParts {
     let (size, negative) = (number.abs(), number.is_sign_negative());
     let mut out = TaggedParts::default();
     if formatter.numeric == "auto"
@@ -269,7 +273,7 @@ fn relative_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
         && let Some(phrase) = relative_phrase(unit, size == 0.0, negative)
     {
         out.push("literal", phrase, None);
-        return Ok(out);
+        return out;
     }
     let numbers = &formatter.numbers;
     let rounded = Rounded::new(Decimal::of(size), &Limits::DEFAULT, false);
@@ -292,7 +296,7 @@ fn relative_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
         (true, false) => " ago",
     };
     out.push("literal", &[" ", name, after].concat(), None);
-    Ok(out)
+    out
 }
 fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = relative_parts(vm, host, this, args)?;

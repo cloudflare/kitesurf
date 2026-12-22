@@ -28,7 +28,7 @@ use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 use decimal::Limits;
-use format::{Special, parse_math_value};
+use format::{ParsedValue, Special, parse_math_value};
 pub(super) use duration::install_duration_format;
 pub(super) use format::NumberFormatter;
 
@@ -387,6 +387,11 @@ fn number_format_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
 
 /// Formats a Number or BigInt as a new formatter would. It only becomes an object if the page
 /// could notice that, because `toLocaleString` runs in loops and the object is garbage at once.
+#[inline(never)]
+fn resolve_state(vm: &mut Vm, host: Host<'_>, locales: Value, options: Value) -> R<String> {
+    Ok(resolve(vm, host, locales, options)?.encode())
+}
+
 pub(super) fn to_locale_string(
     vm: &mut Vm,
     host: Host<'_>,
@@ -394,7 +399,7 @@ pub(super) fn to_locale_string(
     locales: Value,
     options: Value,
 ) -> R<Value> {
-    let state = resolve(vm, host, locales, options)?.encode();
+    let state = resolve_state(vm, host, locales, options)?;
     let proto = default_proto(vm, host, "NumberFormat")?;
     if formatter::has_builtin_format(vm, proto, format_getter) {
         let number = parse_math_value(vm, host, value)?;
@@ -519,21 +524,30 @@ fn range_parts(
     }
     let start = parse_math_value(vm, host, start_value)?;
     let end = parse_math_value(vm, host, end_value)?;
+    format_range_of(&formatter, &start, &end, method)
+}
+#[inline(never)]
+fn format_range_of(
+    formatter: &NumberFormatter,
+    start: &ParsedValue,
+    end: &ParsedValue,
+    method: &str,
+) -> R<TaggedParts> {
     if matches!(start.special, Some(Special::Nan)) || matches!(end.special, Some(Special::Nan)) {
         let message = format!("{method} cannot format NaN");
         return Err(err(ErrorKind::RangeError, &message));
     }
-    let start_parts = formatter.format(&start);
-    let end_parts = formatter.format(&end);
+    let start_parts = formatter.format(start);
+    let end_parts = formatter.format(end);
     Ok(if start_parts == end_parts {
         let mut out = TaggedParts::default();
         out.push("approximatelySign", "~", SHARED);
         out.copy(&start_parts, 0..start_parts.len(), SHARED);
         out
     } else if start.approx <= end.approx {
-        join_range(&formatter, &start_parts, &end_parts)
+        join_range(formatter, &start_parts, &end_parts)
     } else {
-        join_range(&formatter, &end_parts, &start_parts)
+        join_range(formatter, &end_parts, &start_parts)
     })
 }
 const SHARED: Option<&str> = Some("shared");

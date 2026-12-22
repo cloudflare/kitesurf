@@ -94,6 +94,9 @@ pub(super) fn array_from(
     })
 }
 
+/// Like the other functions of this file that are not inlined, this one takes space that a
+/// mapping function would find in use at every level when it calls `Array.from` itself.
+#[inline(never)]
 fn close_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -137,6 +140,7 @@ fn next_item(
     get_property(vm, host, step, Atom::VALUE).map(Some)
 }
 
+#[inline(never)]
 fn set_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, length: u64) -> R<()> {
     let length = Value::from_number(length as f64);
     if set_property(vm, host, target, Atom::LENGTH, length, true)? {
@@ -145,6 +149,7 @@ fn set_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, length: 
     Err(err(ErrorKind::TypeError, "cannot set array length"))
 }
 
+#[inline(never)]
 fn from_iterable(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -181,6 +186,7 @@ fn from_iterable(
     })
 }
 
+#[inline(never)]
 fn from_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -189,19 +195,7 @@ fn from_array_like(
     this_arg: Value,
     this: Value,
 ) -> R<Value> {
-    let len = length_of(vm, host, items)?;
-    if len > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "invalid array length"));
-    }
-    let target = if is_constructor(vm, this) {
-        construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
-    } else {
-        array_with_len(
-            vm,
-            u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?,
-        )?
-    };
-    vm.root_temp(target);
+    let (target, len) = create_target(vm, host, items, this)?;
     with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
         let mapper = (!mapfn.is_undefined()).then_some(mapper);
         for index in 0..len {
@@ -214,6 +208,30 @@ fn from_array_like(
     })?;
     set_length(vm, host, target, len)?;
     Ok(target)
+}
+
+/// Creates the object that receives the elements of an array-like, and roots it for the caller.
+/// The second part of the result is the length.
+#[inline(never)]
+fn create_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    this: Value,
+) -> R<(Value, u64)> {
+    let len = length_of(vm, host, items)?;
+    if len > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(err(ErrorKind::RangeError, "invalid array length"));
+    }
+    let target = if is_constructor(vm, this) {
+        construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
+    } else {
+        let len = u32::try_from(len);
+        let len = len.map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?;
+        array_with_len(vm, len)?
+    };
+    vm.root_temp(target);
+    Ok((target, len))
 }
 
 /// Stores what the function makes of `value`, or `value` itself without one. The result stays

@@ -9,7 +9,7 @@ use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHead
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use super::Vm;
+use super::{Vm, inherited_set::Inherited};
 use super::property::{
     MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
     canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
@@ -351,11 +351,12 @@ fn get_dict_property(
     }
     Ok(Some(GetStep::Value(entry.value)))
 }
-/// What one object says about a property. The search goes on with its prototype, and a getter is
-/// left to the caller.
+/// What one object says about a property. The search goes on with its prototype. Getters and the
+/// traps of a proxy are left to the caller.
 pub(super) enum GetStep {
     Value(Value),
     Getter(Value),
+    Proxy,
     Proto(Option<ObjectId>),
 }
 #[inline(never)]
@@ -397,6 +398,7 @@ pub(super) fn get_from(
         match get_on_object(vm, host, current, recv, atom)? {
             GetStep::Value(value) => return Ok(value),
             GetStep::Getter(getter) => return vm.call_value(getter, recv, &[], host),
+            GetStep::Proxy => return proxy::proxy_get(vm, host, current, atom, recv),
             GetStep::Proto(Some(proto)) => current = proto,
             GetStep::Proto(None) => return Ok(Value::UNDEFINED),
         }
@@ -417,8 +419,7 @@ fn get_on_object(
     }
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
-        let value = proxy::proxy_get(vm, host, id, atom, recv)?;
-        return Ok(GetStep::Value(value));
+        return Ok(GetStep::Proxy);
     }
     // Reading is the one thing that works without properties: scripts go through the characters
     // of a boxed string, but hardly ever list or change them.
@@ -471,6 +472,7 @@ fn get_on_object(
     }
     Ok(GetStep::Proto(header.proto))
 }
+#[inline(never)]
 pub(super) fn try_set_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -479,7 +481,7 @@ pub(super) fn try_set_own(
     atom: Atom,
     value: Value,
     strict: bool,
-) -> Result<bool, JsError> {
+) -> Result<Inherited, JsError> {
     let header = vm.heap.header(id);
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
@@ -487,40 +489,41 @@ pub(super) fn try_set_own(
         if !allowed && strict {
             return Err(type_error("proxy set trap returned false"));
         }
-        return Ok(true);
+        return Ok(Inherited::Handled);
     }
     if header.kind == ObjectKind::Arguments
         && let Some(index) = atom_index(vm, atom)
         && super::arguments::write_mapped(vm, id, index, value)
     {
-        return Ok(true);
+        return Ok(Inherited::Handled);
     }
     if header.shape == ShapeId::DICT {
         let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
-            return Ok(false);
+            return Ok(Inherited::Absent);
         };
         let Some(entry) = dict.get(atom).copied() else {
-            return Ok(false);
+            return Ok(Inherited::Absent);
         };
         if entry.flags.is_accessor() {
             let setter = entry.setter;
             if is_callable(vm, setter) {
-                vm.call_value(setter, recv, &[value], host)?;
-            } else if strict {
+                return Ok(Inherited::Setter(setter));
+            }
+            if strict {
                 return Err(type_error("property has no setter"));
             }
-            return Ok(true);
+            return Ok(Inherited::Handled);
         }
         if !entry.flags.is_writable() {
             if strict {
                 return Err(type_error("property is not writable"));
             }
-            return Ok(false);
+            return Ok(Inherited::Absent);
         }
         let mut updated = false;
         {
             let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
-                return Ok(false);
+                return Ok(Inherited::Absent);
             };
             if let Some(entry) = dict.get_mut(atom) {
                 entry.value = value;
@@ -530,24 +533,24 @@ pub(super) fn try_set_own(
         if updated {
             bump_proto_if_needed(vm, id);
         }
-        return Ok(true);
+        return Ok(Inherited::Handled);
     }
     let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
-        return Ok(false);
+        return Ok(Inherited::Absent);
     };
     if slot.flags.is_accessor() {
-        return Ok(false);
+        return Ok(Inherited::Absent);
     }
     if !slot.flags.is_writable() {
         return if strict {
             Err(type_error("property is not writable"))
         } else {
-            Ok(false)
+            Ok(Inherited::Absent)
         };
     }
     write_own_slot(vm, id, slot.offset, value)?;
     bump_proto_if_needed(vm, id);
-    Ok(true)
+    Ok(Inherited::Handled)
 }
 fn current_frame_strict(vm: &Vm) -> bool {
     vm.frames

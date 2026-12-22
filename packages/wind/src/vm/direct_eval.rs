@@ -262,12 +262,15 @@ fn declare_eval_functions(
 
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
 /// belong to the code itself, and only sloppy `var` and functions become globals.
-pub(crate) fn indirect_eval(
+/// Parses and compiles code for `indirect_eval`. That code can use `eval` as well, so none of the
+/// space for this may be in use when it runs.
+#[inline(never)]
+fn compile_indirect(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: &str,
     decode_surrogates: bool,
-) -> Result<Value, JsError> {
+) -> Result<ChunkId, JsError> {
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
@@ -284,6 +287,16 @@ pub(crate) fn indirect_eval(
     if !decode_surrogates {
         vm.attach_source(first, source);
     }
+    Ok(chunk)
+}
+
+pub(crate) fn indirect_eval(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+    decode_surrogates: bool,
+) -> Result<Value, JsError> {
+    let chunk = compile_indirect(vm, host, source, decode_surrogates)?;
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);

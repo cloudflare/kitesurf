@@ -243,6 +243,37 @@ const NESTED: &[(&str, &str)] = &[
         "bound getter",
         "return Object.defineProperty({}, 'x', { get: function (a) { return f(k - a) }.bind(null, 1) }).x",
     ),
+    (
+        "setter",
+        "let v; ({ set x(a) { v = f(k - a) } }).x = 1; return v",
+    ),
+    ("reduceRight", "return [1].reduceRight(() => f(k - 1), 0)"),
+    ("flatMap", "return [1].flatMap(() => f(k - 1))[0]"),
+    ("Array.from", "return Array.from([1], () => f(k - 1))[0]"),
+    (
+        "map of a typed array",
+        "return new Int8Array(1).map(() => f(k - 1))[0]",
+    ),
+    (
+        "filter of a typed array",
+        "let v; new Int8Array(1).filter(() => { v = f(k - 1) }); return v",
+    ),
+    ("replace", "return +'x'.replace('x', () => f(k - 1))"),
+    (
+        "toJSON",
+        "return +JSON.stringify({ toJSON() { return f(k - 1) } })",
+    ),
+    ("replacer", "return +JSON.stringify(0, () => f(k - 1))"),
+    ("reviver", "return JSON.parse('0', () => f(k - 1))"),
+    (
+        "Object.assign",
+        "return Object.assign({}, { get x() { return f(k - 1) } }).x",
+    ),
+    ("spread", "return { ...{ get x() { return f(k - 1) } } }.x"),
+    (
+        "Reflect.construct",
+        "return Reflect.construct(function () { this.v = f(k - 1) }, []).v",
+    ),
 ];
 
 thread_local! {
@@ -266,16 +297,22 @@ fn enter_level(
     Ok(Value::UNDEFINED)
 }
 
+/// A realm with the function `enter`, which each level of a test calls.
+fn realm_with_levels() -> Realm {
+    let mut realm = Realm::new_unshared().expect("realm");
+    let atom = realm.vm.intern("enter");
+    let enter = realm.vm.register_native(atom, enter_level);
+    realm.vm.declare_global(atom, enter, true);
+    DEEPEST.with(|deepest| deepest.set((0, 0)));
+    realm
+}
+
 fn nest_callbacks() {
     // The gc_zeal build collects for each object, and all levels are alive at that time.
     // This many are enough to find a value that has no root.
     let depth: u32 = if cfg!(feature = "gc_zeal") { 32 } else { 512 };
     for (name, body) in NESTED {
-        let mut realm = Realm::new_unshared().expect("realm");
-        let atom = realm.vm.intern("enter");
-        let enter = realm.vm.register_native(atom, enter_level);
-        realm.vm.declare_global(atom, enter, true);
-        DEEPEST.with(|deepest| deepest.set((0, 0)));
+        let mut realm = realm_with_levels();
         let source = format!(
             "(() => {{ const f = (k) => {{ enter(); if (k === 0) return 1; {body} }}; return f({depth}) }})()"
         );
@@ -298,4 +335,50 @@ fn callbacks_nest_as_deep_as_the_limit_says() {
         .spawn(nest_callbacks)
         .expect("spawn nested-callbacks thread");
     thread.join().expect("nested-callbacks thread panicked");
+}
+
+fn collect_everything(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    vm.collect_garbage(host);
+    Ok(Value::UNDEFINED)
+}
+
+fn collect_at_the_deepest_level() {
+    let zeal = cfg!(feature = "gc_zeal");
+    let (depth, garbage) = if zeal { (32, 100) } else { (512, 100_000) };
+    let mut realm = realm_with_levels();
+    let atom = realm.vm.intern("collect");
+    let collect = realm.vm.register_native(atom, collect_everything);
+    realm.vm.declare_global(atom, collect, true);
+    let before = realm.vm.heap.gc_count();
+    let source = format!(
+        "(() => {{ const f = (k) => {{ enter(); const own = {{ k }}; let sum = 0;
+            if (k > 0) {{ [1].forEach(() => {{ sum = f(k - 1) }}); return sum + own.k }}
+            collect();
+            for (let i = 0; i < {garbage}; i++) sum = {{ i }}.i;
+            collect();
+            return sum }};
+        return f({depth}) }})()"
+    );
+    let outcome = eval_string(&mut realm, &mut DefaultHost, &source);
+    let expected = garbage - 1 + depth * (depth + 1) / 2;
+    assert_eq!(outcome, expected.to_string());
+    assert_eq!(DEEPEST.with(Cell::get), (depth, depth));
+    // Two of them were asked for, and the garbage is too much to do without another one.
+    assert!(realm.vm.heap.gc_count() > before + 2);
+    check_state(&realm.vm, 0, 0, 0, "collection");
+}
+
+#[test]
+fn collections_run_on_top_of_the_deepest_level() {
+    let thread = std::thread::Builder::new()
+        .name("wind-nested-collection".to_owned())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(collect_at_the_deepest_level)
+        .expect("spawn nested-collection thread");
+    thread.join().expect("nested-collection thread panicked");
 }

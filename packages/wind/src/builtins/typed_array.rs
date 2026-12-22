@@ -192,6 +192,7 @@ enum CbMode {
     ReduceRight,
 }
 
+#[inline(never)]
 fn run_reduce(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -235,6 +236,7 @@ fn run_reduce(
     Ok(acc)
 }
 
+#[inline(never)]
 fn run_predicate(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -307,6 +309,17 @@ fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
     this_arg
 }
 
+/// What the callback methods check first. The description of a typed array is large, and none of
+/// them needs more of it than its kind and length.
+#[inline(never)]
+fn begin_callbacks(vm: &mut Vm, this: Value, callback: Value) -> R<(Kind, u32)> {
+    let parts = ta_checked(vm, this)?;
+    if !is_callable(vm, callback) {
+        return Err(te("callback is not callable"));
+    }
+    Ok((parts.kind, parts.view.length))
+}
+
 fn ta_callback(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -314,11 +327,8 @@ fn ta_callback(
     args: &[Value],
     mode: CbMode,
 ) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
     let callback = arg(args, 0);
-    if !is_callable(vm, callback) {
-        return Err(te("callback is not callable"));
-    }
+    let (kind, len) = begin_callbacks(vm, this, callback)?;
     let reduce = matches!(mode, CbMode::Reduce | CbMode::ReduceRight);
     let find_mode = matches!(
         mode,
@@ -331,59 +341,13 @@ fn ta_callback(
     } else {
         arg(args, 1)
     };
-    let len = parts.view.length;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
         vm.root_temp(this_arg);
         match mode {
-            CbMode::Map => {
-                let result = species_create(
-                    vm,
-                    host,
-                    this,
-                    parts.kind,
-                    &[Value::from_number(f64::from(len))],
-                    Some(len),
-                )?;
-                vm.root_temp(result);
-                for index in 0..len {
-                    let value = get_iter_value(vm, this, index)?;
-                    vm.root_temp(value);
-                    let key = Value::from_number(f64::from(index));
-                    let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
-                    vm.root_temp(mapped);
-                    set_result_element(vm, host, result, index, mapped)?;
-                }
-                Ok(result)
-            }
-            CbMode::Filter => {
-                let mut kept = Vec::new();
-                for index in 0..len {
-                    let value = get_iter_value(vm, this, index)?;
-                    vm.root_temp(value);
-                    let key = Value::from_number(f64::from(index));
-                    let selected = vm.call_value(callback, this_arg, &[value, key, this], host)?;
-                    if to_bool(vm, selected) {
-                        kept.push(value);
-                    }
-                }
-                let count =
-                    u32::try_from(kept.len()).map_err(|_| re("TypedArray length too large"))?;
-                let result = species_create(
-                    vm,
-                    host,
-                    this,
-                    parts.kind,
-                    &[Value::from_number(f64::from(count))],
-                    Some(count),
-                )?;
-                vm.root_temp(result);
-                for (index, &value) in kept.iter().enumerate() {
-                    set_result_element(vm, host, result, index as u32, value)?;
-                }
-                Ok(result)
-            }
+            CbMode::Map => run_map(vm, host, this, (kind, len), callback, this_arg),
+            CbMode::Filter => run_filter(vm, host, this, (kind, len), callback, this_arg),
             CbMode::Reduce | CbMode::ReduceRight => {
                 let reverse = matches!(mode, CbMode::ReduceRight);
                 run_reduce(vm, host, this, len, callback, args, reverse)
@@ -391,6 +355,71 @@ fn ta_callback(
             _ => run_predicate(vm, host, this, len, callback, this_arg, mode),
         }
     })
+}
+
+/// Like the other three loops, this is a function of its own. All in one would have the frame of
+/// the largest, and callbacks that nest repeat it.
+#[inline(never)]
+fn run_map(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    (kind, len): (Kind, u32),
+    callback: Value,
+    this_arg: Value,
+) -> R<Value> {
+    let size = [Value::from_number(f64::from(len))];
+    let result = species_create(vm, host, this, kind, &size, Some(len))?;
+    vm.root_temp(result);
+    for index in 0..len {
+        let value = get_iter_value(vm, this, index)?;
+        vm.root_temp(value);
+        let key = Value::from_number(f64::from(index));
+        let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
+        vm.root_temp(mapped);
+        set_result_element(vm, host, result, index, mapped)?;
+    }
+    Ok(result)
+}
+
+#[inline(never)]
+fn run_filter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    (kind, len): (Kind, u32),
+    callback: Value,
+    this_arg: Value,
+) -> R<Value> {
+    let mut kept = Vec::new();
+    for index in 0..len {
+        let value = get_iter_value(vm, this, index)?;
+        vm.root_temp(value);
+        let key = Value::from_number(f64::from(index));
+        let selected = vm.call_value(callback, this_arg, &[value, key, this], host)?;
+        if to_bool(vm, selected) {
+            kept.push(value);
+        }
+    }
+    create_filtered(vm, host, this, kind, &kept)
+}
+
+#[inline(never)]
+fn create_filtered(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    kind: Kind,
+    kept: &[Value],
+) -> R<Value> {
+    let count = u32::try_from(kept.len()).map_err(|_| re("TypedArray length too large"))?;
+    let size = [Value::from_number(f64::from(count))];
+    let result = species_create(vm, host, this, kind, &size, Some(count))?;
+    vm.root_temp(result);
+    for (index, &value) in kept.iter().enumerate() {
+        set_result_element(vm, host, result, index as u32, value)?;
+    }
+    Ok(result)
 }
 
 macro_rules! ta_callbacks {

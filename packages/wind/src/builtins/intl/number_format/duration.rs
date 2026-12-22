@@ -173,8 +173,15 @@ fn format_parsed_duration(
     input: Value,
 ) -> R<TaggedParts> {
     let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
-    let field = |index: usize| fields.get(index).map_or("", String::as_str);
     let values = duration_values(vm, host, input)?;
+    Ok(format_values(&fields, &values))
+}
+
+/// Kept apart from reading the duration, which runs the getters of the page.
+/// Nothing in here can do that.
+#[inline(never)]
+fn format_values(fields: &[String], values: &[f64]) -> TaggedParts {
+    let field = |index: usize| fields.get(index).map_or("", String::as_str);
     let any_negative = values.iter().any(|value| *value < 0.0);
     let (locale, numbering, style) = (field(0), field(1), field(2));
     let fractional_digits: Option<u32> = field(3).parse().ok();
@@ -200,7 +207,7 @@ fn format_parsed_duration(
                 7 => 6,
                 _ => 3,
             };
-            combined_text = Some(duration_fractional_text(&values, exponent));
+            combined_text = Some(duration_fractional_text(values, exponent));
             combined_zero = match index {
                 6 => values[7] == 0.0 && values[8] == 0.0 && values[9] == 0.0 && values[6] == 0.0,
                 7 => values[8] == 0.0 && values[9] == 0.0 && values[7] == 0.0,
@@ -283,7 +290,7 @@ fn format_parsed_duration(
             out.append(parts);
         }
     }
-    Ok(out)
+    out
 }
 
 fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

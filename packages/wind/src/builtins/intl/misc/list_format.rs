@@ -161,6 +161,7 @@ fn list_separators(
         }
     }
 }
+#[inline(never)]
 pub(in super::super) fn list_parts(list: &Parts, kind: &str, style: &str, locale: &str) -> Parts {
     let (middle, last) = list_separators(list.len(), kind, style, locale);
     let mut out = Parts::default();

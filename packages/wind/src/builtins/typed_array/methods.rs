@@ -20,6 +20,7 @@ use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
 use crate::builtins::to_num;
+use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -143,50 +144,59 @@ pub(super) fn collect_iterable_values(
             return Err(te("iterator is not an object"));
         }
         vm.root_temp(iterator);
-        let next_atom = crate::atom::Atom::NEXT;
-        let next = get_property(vm, host, iterator, next_atom)?;
+        let next = get_property(vm, host, iterator, crate::atom::Atom::NEXT)?;
         if !is_callable(vm, next) {
             return Err(te("iterator next is not a function"));
         }
         vm.root_temp(next);
-        let done_atom = crate::atom::Atom::DONE;
-        let value_atom = crate::atom::Atom::VALUE;
         let mut values = Vec::new();
-        let mut finished = false;
-        let result = (|| {
-            loop {
-                let step = vm.call_value(next, iterator, &[], host)?;
-                if !step.is_object() {
-                    return Err(te("iterator result is not an object"));
-                }
-                vm.root_temp(step);
-                let done = get_property(vm, host, step, done_atom)?;
-                if to_bool(vm, done) {
-                    finished = true;
-                    break;
-                }
-                let value = get_property(vm, host, step, value_atom)?;
-                vm.root_temp(value);
-                values.push(value);
-            }
-            Ok(values)
-        })();
-        match result {
-            Ok(values) => Ok(values),
-            Err(err) => {
-                if !finished {
-                    let thrown = vm.take_thrown_value(&err);
-                    close_iterator(vm, host, iterator);
-                    if let Some(value) = thrown {
-                        let returned = err.clone();
-                        vm.record_thrown_value(err, value);
-                        return Err(returned);
-                    }
-                }
-                Err(err)
+        loop {
+            match next_item(vm, host, iterator, next) {
+                Ok(Some(value)) => values.push(value),
+                Ok(None) => return Ok(values),
+                Err(error) => return Err(stop_iterating(vm, host, iterator, error)),
             }
         }
     })
+}
+
+/// The next value of an iterator, rooted for the caller, or `None` at its end.
+#[inline(never)]
+fn next_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> R<Option<Value>> {
+    let step = vm.call_value(next, iterator, &[], host)?;
+    if !step.is_object() {
+        return Err(te("iterator result is not an object"));
+    }
+    vm.root_temp(step);
+    let done = get_property(vm, host, step, crate::atom::Atom::DONE)?;
+    if to_bool(vm, done) {
+        return Ok(None);
+    }
+    let value = get_property(vm, host, step, crate::atom::Atom::VALUE)?;
+    vm.root_temp(value);
+    Ok(Some(value))
+}
+
+/// Closes an iterator after an error, which stays the one that is thrown.
+#[cold]
+#[inline(never)]
+fn stop_iterating(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    error: JsError,
+) -> JsError {
+    let thrown = vm.take_thrown_value(&error);
+    close_iterator(vm, host, iterator);
+    if let Some(value) = thrown {
+        vm.record_thrown_value(error.clone(), value);
+    }
+    error
 }
 
 fn is_constructor(vm: &Vm, value: Value) -> bool {

@@ -19,17 +19,20 @@ use super::property::{
 };
 use super::property_cold::{is_proxy_object, normalize_proxy};
 
+/// What the object itself or its prototypes make of an assignment. A setter is left to the
+/// caller, so that only one frame stays on the stack while it runs.
 pub(super) enum Inherited {
     Handled,
     Refused,
     Absent,
+    Setter(Value),
 }
 
+#[inline(never)]
 fn set_on_host_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     (id, proto): (ObjectId, ObjectId),
-    recv: Value,
     atom: Atom,
     value: Value,
     strict: bool,
@@ -45,8 +48,7 @@ fn set_on_host_proto(
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
         if desc.get.is_some() || desc.set.is_some() {
             if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) {
-                vm.call_value(setter, recv, &[value], host)?;
-                return Ok(Some(Inherited::Handled));
+                return Ok(Some(Inherited::Setter(setter)));
             }
             if !is_window_of_global {
                 return if strict {
@@ -78,6 +80,7 @@ fn set_on_host_proto(
     Ok(None)
 }
 
+#[inline(never)]
 pub(super) fn set_on_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -91,9 +94,7 @@ pub(super) fn set_on_proto(
     while let Some(proto) = current {
         let header = vm.heap.header(proto);
         if header.kind == ObjectKind::Host {
-            if let Some(handled) =
-                set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)?
-            {
+            if let Some(handled) = set_on_host_proto(vm, host, (id, proto), atom, value, strict)? {
                 return Ok(handled);
             }
             current = host.host_get_proto(vm, header.host_handle())?;
@@ -126,7 +127,7 @@ pub(super) fn set_on_proto(
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
                 && let Some(entry) = dict.get(atom).copied()
             {
-                return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
+                return found_on_proto(vm, entry, atom, recv, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
             if !slot.flags.is_writable() {
@@ -143,13 +144,11 @@ pub(super) fn set_on_proto(
     Ok(Inherited::Absent)
 }
 
-fn invoke_proto_setter(
+fn found_on_proto(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     entry: DictEntry,
     atom: Atom,
     recv: Value,
-    value: Value,
     strict: bool,
 ) -> Result<Inherited, JsError> {
     if entry.flags.is_accessor() {
@@ -157,8 +156,7 @@ fn invoke_proto_setter(
             return Ok(Inherited::Handled);
         }
         if is_callable(vm, entry.setter) {
-            vm.call_value(entry.setter, recv, &[value], host)?;
-            return Ok(Inherited::Handled);
+            return Ok(Inherited::Setter(entry.setter));
         }
         return if strict {
             Err(type_error("property has no setter"))

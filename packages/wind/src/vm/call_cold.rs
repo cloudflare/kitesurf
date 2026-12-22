@@ -11,8 +11,9 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::call::{
-    ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
-    is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
+    ERR_MAX_STACK, ERR_NATIVE_MISSING, ERR_NOT_CONSTRUCTOR, body_of, chunk_is_derived_ctor,
+    closure_flags, fast_prototype, instance, is_default_derived_ctor, is_host_callable,
+    pop_frame_cleanup, push_from_rust, refuse,
 };
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
@@ -433,7 +434,7 @@ pub(super) fn rooted_construct(
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
     let Some(guard) = super::NativeCallGuard::enter(vm) else {
-        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+        return refuse(ErrorKind::RangeError, ERR_MAX_STACK);
     };
     let vm = &mut *guard.vm;
     let base = vm.enter_roots();
@@ -449,6 +450,9 @@ pub(super) fn rooted_construct(
     vm.exit_roots(base);
     outcome
 }
+/// Runs a constructor. What prepares the call has returned by then, because this frame is there
+/// once for every level of a recursion through `Reflect.construct` or a subclass of an array.
+#[inline(always)]
 fn construct_with_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -457,34 +461,41 @@ fn construct_with_target(
     new_target: Value,
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
-    let Some(id) = callee.as_object() else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        ));
-    };
-    let header = vm.heap.header(id);
-    match header.kind {
-        ObjectKind::Closure => {
-            if !closure_is_constructor(vm, id) {
-                return Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "value is not a constructor",
-                ));
-            }
-            construct_closure(vm, host, id, args, new_target, existing)
+    let mut callee = callee;
+    loop {
+        let Some(id) = callee.as_object() else {
+            return fail(ERR_NOT_CONSTRUCTOR);
+        };
+        if vm.heap.kind_of(id) != ObjectKind::Closure {
+            return construct_foreign(vm, host, id, args, new_target);
         }
-        ObjectKind::NativeFn => construct_native(vm, host, callee, header, args, new_target),
+        match push_constructor(vm, host, id, args, new_target, existing)? {
+            Some(parent) => callee = parent,
+            None => return vm.run_to_completion(host),
+        }
+    }
+}
+#[inline(never)]
+fn construct_foreign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    args: &[Value],
+    new_target: Value,
+) -> Result<Value, JsError> {
+    let header = vm.heap.header(callee);
+    match header.kind {
+        ObjectKind::NativeFn => {
+            let callee = Value::from_object(callee);
+            construct_native(vm, host, callee, header, args, new_target)
+        }
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_construct(vm, header.host_handle(), new_target, args)
         }
         ObjectKind::Proxy => {
-            crate::builtins::proxy::proxy_construct(vm, host, id, args, new_target)
+            crate::builtins::proxy::proxy_construct(vm, host, callee, args, new_target)
         }
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        )),
+        _ => fail(ERR_NOT_CONSTRUCTOR),
     }
 }
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
@@ -614,24 +625,15 @@ fn construct_native(
 ) -> Result<Value, JsError> {
     let constructible = header.flags & FLAG_CTOR != 0 && header.flags & FLAG_NON_CONSTRUCTIBLE == 0;
     if !constructible {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        ));
+        return fail(ERR_NOT_CONSTRUCTOR);
     }
     let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-        return Err(JsError::new(
-            ErrorKind::InternalError,
-            "native function is missing",
-        ));
+        return refuse(ErrorKind::InternalError, ERR_NATIVE_MISSING);
     };
     let needs_context = new_target.to_bits() != callee.to_bits();
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "value is not a constructor",
-            ));
+            return fail(ERR_NOT_CONSTRUCTOR);
         };
         return with_roots(vm, |vm| {
             let context = new_target_context(vm, host, callee_id, header, new_target)?;
@@ -646,8 +648,7 @@ fn construct_native(
             Ok(result)
         });
     }
-    let result = (native.func)(vm, host, callee, args)?;
-    Ok(result)
+    (native.func)(vm, host, callee, args)
 }
 fn apply_new_target_prototype(
     vm: &mut Vm,
@@ -693,14 +694,20 @@ fn apply_new_target_prototype(
     vm.exit_roots(base);
     outcome
 }
-fn construct_closure(
+/// Pushes the frame of a constructor. A derived class without a constructor of its own needs
+/// none, and then the result is its parent, which is the one to call.
+#[inline(never)]
+fn push_constructor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: ObjectId,
     args: &[Value],
     new_target: Value,
     existing: Option<Value>,
-) -> Result<Value, JsError> {
+) -> Result<Option<Value>, JsError> {
+    if !closure_is_constructor(vm, callee) {
+        return fail(ERR_NOT_CONSTRUCTOR);
+    }
     let header = vm.heap.header(callee);
     let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
     let Some(chunk) = vm
@@ -718,8 +725,7 @@ fn construct_closure(
         let Some(parent_id) = vm.heap.header(callee).proto else {
             return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
         };
-        let parent = Value::from_object(parent_id);
-        return construct_with_target(vm, host, parent, args, new_target, existing);
+        return Ok(Some(Value::from_object(parent_id)));
     }
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
@@ -752,7 +758,7 @@ fn construct_closure(
         let index = exception::ensure_cold_frame(vm, vm.frames.len() - 1);
         vm.cold_frames[usize::from(index)].new_target = new_target;
     }
-    vm.run_to_completion(host)
+    Ok(None)
 }
 /// Pops the top frame after unwinding without delivering a value.
 pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {

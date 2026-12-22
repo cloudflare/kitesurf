@@ -101,11 +101,30 @@ pub(crate) fn after_ident_arrow_possible(bytes: &[u8], mut pos: usize) -> Option
     }
 }
 
+/// An arrow function up to its body.
+struct ArrowHead {
+    start: u32,
+    is_async: bool,
+    params: FormalParams,
+    saved: SavedContext,
+}
+
 impl Parser<'_> {
+    /// Not inlined, since other expressions need none of this space. The body is parsed from here,
+    /// so all that is only needed to read the parameters stays in `read_arrow_head`.
+    #[inline(never)]
     pub(crate) fn try_parse_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+        match self.read_arrow_head()? {
+            Some(head) => self.finish_arrow(head).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(never)]
+    fn read_arrow_head(&mut self) -> Result<Option<ArrowHead>, JsError> {
         if self.at_ident() {
-            if let Some(arrow) = self.try_single_ident_arrow()? {
-                return Ok(Some(arrow));
+            if let Some(head) = self.try_single_ident_arrow()? {
+                return Ok(Some(head));
             }
             let span = self.cur.span;
             if span.end - span.start == 5
@@ -122,7 +141,7 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn try_single_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+    fn try_single_ident_arrow(&mut self) -> Result<Option<ArrowHead>, JsError> {
         let arrow_ahead =
             match after_ident_arrow_possible(self.lexer.bytes, self.cur.span.end as usize) {
                 Some(ahead) => ahead,
@@ -146,11 +165,15 @@ impl Parser<'_> {
             simple: true,
             span,
         };
-        let expr = self.finish_arrow(start, false, params, saved)?;
-        Ok(Some(expr))
+        Ok(Some(ArrowHead {
+            start,
+            is_async: false,
+            params,
+            saved,
+        }))
     }
 
-    fn try_async_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+    fn try_async_arrow(&mut self) -> Result<Option<ArrowHead>, JsError> {
         let next = self.peek()?;
         if next.line_terminator_before {
             return Ok(None);
@@ -187,7 +210,7 @@ impl Parser<'_> {
         (high << 32) | u64::from(self.cur.span.start)
     }
 
-    fn try_async_paren_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+    fn try_async_paren_arrow(&mut self) -> Result<Option<ArrowHead>, JsError> {
         let key = self.arrow_attempt_key(true);
         if self.failed_arrows.contains(&key) {
             return Ok(None);
@@ -206,10 +229,15 @@ impl Parser<'_> {
             self.failed_arrows.insert(key);
             return Ok(None);
         }
-        Ok(Some(self.finish_arrow(start, true, params, saved)?))
+        Ok(Some(ArrowHead {
+            start,
+            is_async: true,
+            params,
+            saved,
+        }))
     }
 
-    fn try_async_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+    fn try_async_ident_arrow(&mut self) -> Result<Option<ArrowHead>, JsError> {
         let cp = self.checkpoint();
         let start = self.cur.span.start;
         self.bump()?;
@@ -230,10 +258,15 @@ impl Parser<'_> {
             simple: true,
             span,
         };
-        Ok(Some(self.finish_arrow(start, true, params, saved)?))
+        Ok(Some(ArrowHead {
+            start,
+            is_async: true,
+            params,
+            saved,
+        }))
     }
 
-    fn try_paren_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+    fn try_paren_arrow(&mut self) -> Result<Option<ArrowHead>, JsError> {
         if !paren_arrow_possible(self.lexer.bytes, self.cur.span.start as usize) {
             return Ok(None);
         }
@@ -254,7 +287,12 @@ impl Parser<'_> {
             self.failed_arrows.insert(key);
             return Ok(None);
         }
-        Ok(Some(self.finish_arrow(start, false, params, saved)?))
+        Ok(Some(ArrowHead {
+            start,
+            is_async: false,
+            params,
+            saved,
+        }))
     }
 
     fn enter_arrow_scope(&mut self, is_async: bool) -> SavedContext {
@@ -274,13 +312,13 @@ impl Parser<'_> {
         self.at_punct(Punct::Arrow) && !self.cur.line_terminator_before
     }
 
-    fn finish_arrow(
-        &mut self,
-        start: u32,
-        is_async: bool,
-        params: FormalParams,
-        saved: SavedContext,
-    ) -> Result<ExprId, JsError> {
+    fn finish_arrow(&mut self, head: ArrowHead) -> Result<ExprId, JsError> {
+        let ArrowHead {
+            start,
+            is_async,
+            params,
+            saved,
+        } = head;
         self.bump()?;
         self.enter_arrow_body_context(is_async);
         self.allow_in = saved.allow_in;

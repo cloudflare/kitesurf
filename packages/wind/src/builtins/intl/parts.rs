@@ -131,6 +131,7 @@ impl Parts {
 
     /// The text as a string of the page. Text that is all ASCII, which most is, can hand over
     /// its memory.
+    #[inline(never)]
     pub(super) fn into_value(self, vm: &mut Vm) -> Value {
         let strings = &mut vm.heap.strings;
         Value::from_string(if self.text.is_ascii() {
@@ -198,6 +199,7 @@ pub(super) fn constant(vm: &mut Vm, word: &str) -> Value {
     atom_key_value(vm, atom)
 }
 
+#[inline(never)]
 fn to_array(vm: &mut Vm, parts: &Parts, name: &str, tags: &[Option<&'static str>]) -> R<Value> {
     let kind_name = vm.atoms.intern("type");
     let tag_name = vm.atoms.intern(name);

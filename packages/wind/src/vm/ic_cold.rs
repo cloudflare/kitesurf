@@ -405,6 +405,7 @@ fn describe_addition(
     Some(make_entry(before, header.shape.0, aux))
 }
 
+#[inline(never)]
 fn populate_set_ic(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -413,7 +414,7 @@ fn populate_set_ic(
     before_shape: ShapeId,
     before_inline: u8,
     id: ObjectId,
-) -> InlineCache {
+) {
     let header = vm.heap.header(id);
     let atom = cache.atom;
     // A new property of the global object is also a new binding, which only the slow path makes.
@@ -423,7 +424,7 @@ fn populate_set_ic(
     {
         let next = add_pic_entry(vm, chunk, cache, entry);
         store_ic(vm, chunk, ic_index, next);
-        return next;
+        return;
     }
     if let Some((kind, slot, writable)) = describe_own_get(vm, id, header, atom) {
         let entry_aux = pack_kind(kind) | if writable { 1 << 8 } else { 0 };
@@ -435,19 +436,17 @@ fn populate_set_ic(
             next.slot_or_pic = slot;
             next.aux = entry_aux;
             store_ic(vm, chunk, ic_index, next);
-            return next;
+            return;
         }
         let entry = make_entry(header.shape, slot, entry_aux);
         let next = add_pic_entry(vm, chunk, cache, entry);
         store_ic(vm, chunk, ic_index, next);
-        return next;
+        return;
     }
     if let Some(entry) = describe_setter(vm, id, header, atom) {
         let next = add_pic_entry(vm, chunk, cache, entry);
         store_ic(vm, chunk, ic_index, next);
-        return next;
     }
-    cache
 }
 
 #[cold]
@@ -595,6 +594,7 @@ pub(crate) fn get_elem_slow(
     }
 }
 
+#[inline(never)]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -673,82 +673,113 @@ pub(crate) fn set_prop_ic(
     if defines && !defines_in_place(vm, target, cache.atom) {
         let key = property::atom_key_value(vm, cache.atom);
         let flags = PropertyFlags::DEFAULT.0;
-        return match super::reflect_api::define_member(vm, host, target, key, value, flags) {
-            Ok(()) => OpResult::Value(Value::TRUE),
-            Err(error) => exception::raise_error(vm, instr_pc, error),
-        };
+        let defined = super::reflect_api::define_member(vm, host, target, key, value, flags);
+        return exception::outcome_of(vm, instr_pc, defined.map(|()| Value::TRUE));
     }
-    if let Some(id) = target.as_object() {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            if cache.kind() == IcKind::Uninitialized {
-                let mut next = cache;
-                next.shape = header.shape;
-                next.slot_or_pic = 0;
-                next.aux = pack_kind(IcKind::HostDirect);
-                store_ic(vm, chunk, ic_index, next);
-            }
-            return match host.host_set_prop(vm, header.host_handle(), target, cache.atom, value) {
-                Ok(true) => OpResult::Value(Value::TRUE),
-                Ok(false) if strict => exception::raise_error(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "cannot set property on host object"),
-                ),
-                Ok(false) => OpResult::Value(Value::FALSE),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
-        }
-        if !defines
-            && let Some(setter) = cached_setter(vm, cache, target)
-            && property::is_callable(vm, setter)
-        {
-            return match vm.call_value(setter, target, &[value], host) {
-                Ok(_) => OpResult::Value(Value::TRUE),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
-        }
-        let hit = match cache.kind() {
-            IcKind::Polymorphic => load_pic(vm, chunk, cache.slot_or_pic).is_some_and(|table| {
-                try_pic_set(vm, &table, id, header, value, cache.atom, defines)
-            }),
-            _ => try_mono_set(vm, cache, id, header, value, defines),
-        };
-        if hit {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
-            return OpResult::Value(Value::TRUE);
-        }
-        let before_shape = header.shape;
-        let before_inline = header.inline_cap;
-        vm.heap.shapes.prepare_named(before_shape, cache.atom);
-        let write = if defines {
-            property::define_data_property(vm, host, id, cache.atom, value, PropertyFlags::DEFAULT)
-        } else {
-            property::set_property(vm, host, target, cache.atom, value, strict)
-        };
-        let result = match write {
-            Ok(result) => result,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
-        };
-        if result {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
-            let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
-            let _ = populate_set_ic(vm, chunk, ic_index, fresh, before_shape, before_inline, id);
-        }
-        return OpResult::Value(if result { Value::TRUE } else { Value::FALSE });
+    let Some(id) = target.as_object() else {
+        let written = property::set_property(vm, host, target, cache.atom, value, strict);
+        return written_outcome(vm, instr_pc, target, cache.atom, value, written);
+    };
+    if vm.heap.kind_of(id) == ObjectKind::Host {
+        return set_host_prop(vm, host, chunk, word, target, value, instr_pc);
     }
-    match property::set_property(vm, host, target, cache.atom, value, strict) {
+    if !defines
+        && let Some(setter) = cached_setter(vm, cache, target)
+        && property::is_callable(vm, setter)
+    {
+        let result = vm.call_value(setter, target, &[value], host);
+        return exception::outcome_of(vm, instr_pc, result.map(|_| Value::TRUE));
+    }
+    if set_cached(vm, chunk, cache, id, value, defines) {
+        return written_outcome(vm, instr_pc, target, cache.atom, value, Ok(true));
+    }
+    let before_shape = vm.heap.shape_of(id);
+    let before_inline = vm.heap.inline_cap(id);
+    vm.heap.shapes.prepare_named(before_shape, cache.atom);
+    let written = if defines {
+        property::define_data_property(vm, host, id, cache.atom, value, PropertyFlags::DEFAULT)
+    } else {
+        property::set_property(vm, host, target, cache.atom, value, strict)
+    };
+    let stored = matches!(written, Ok(true));
+    let outcome = written_outcome(vm, instr_pc, target, cache.atom, value, written);
+    if stored {
+        let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
+        populate_set_ic(vm, chunk, ic_index, fresh, before_shape, before_inline, id);
+    }
+    outcome
+}
+
+/// Ends an assignment. A property of the global object is also a binding, which has to follow.
+/// Kept apart like all that a site does before and after the setter runs.
+#[inline(never)]
+fn written_outcome(
+    vm: &mut Vm,
+    instr_pc: u32,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    written: Result<bool, JsError>,
+) -> OpResult {
+    match written {
         Ok(true) => {
             if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
+                super::cold_ops::sync_global_write(vm, atom, value);
             }
             OpResult::Value(Value::TRUE)
         }
         Ok(false) => OpResult::Value(Value::FALSE),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// Writes what the cache of this site knows. It copies a whole table for that, which must be gone
+/// from the stack before a setter runs.
+#[inline(never)]
+fn set_cached(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    cache: InlineCache,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
+    let header = vm.heap.header(id);
+    if cache.kind() != IcKind::Polymorphic {
+        return try_mono_set(vm, cache, id, header, value, defines);
+    }
+    load_pic(vm, chunk, cache.slot_or_pic)
+        .is_some_and(|table| try_pic_set(vm, &table, id, header, value, cache.atom, defines))
+}
+
+#[inline(never)]
+fn set_host_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    word: u32,
+    target: Value,
+    value: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let ic_index = usize::from(decode_c(word));
+    let (Some(cache), Some(id)) = (load_ic(vm, chunk, ic_index), target.as_object()) else {
+        return missing_cache(vm, instr_pc);
+    };
+    let header = vm.heap.header(id);
+    if cache.kind() == IcKind::Uninitialized {
+        let mut next = cache;
+        next.shape = header.shape;
+        next.slot_or_pic = 0;
+        next.aux = pack_kind(IcKind::HostDirect);
+        store_ic(vm, chunk, ic_index, next);
+    }
+    match host.host_set_prop(vm, header.host_handle(), target, cache.atom, value) {
+        Ok(false) if is_strict_frame(vm) => {
+            let error = property::type_error("cannot set property on host object");
+            exception::raise_error(vm, instr_pc, error)
+        }
+        Ok(written) => OpResult::Value(if written { Value::TRUE } else { Value::FALSE }),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }

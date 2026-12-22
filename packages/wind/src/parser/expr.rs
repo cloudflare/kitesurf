@@ -350,6 +350,53 @@ impl Parser<'_> {
     }
 
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
+        let prefixed = match self.cur.kind {
+            TokenKind::Punct(
+                Punct::Plus
+                | Punct::Minus
+                | Punct::Not
+                | Punct::Tilde
+                | Punct::PlusPlus
+                | Punct::MinusMinus,
+            )
+            | TokenKind::Keyword(Kw::Delete | Kw::Void | Kw::Typeof) => true,
+            _ => self.ctx.allow_await && self.at_contextual("await"),
+        };
+        if prefixed {
+            self.parse_prefixed_expression()
+        } else {
+            self.parse_postfix_expression()
+        }
+    }
+
+    fn parse_postfix_expression(&mut self) -> Result<ExprId, JsError> {
+        let mut expr = self.parse_lhs_expression()?;
+        if !self.cur.line_terminator_before
+            && (self.at_punct(Punct::PlusPlus) || self.at_punct(Punct::MinusMinus))
+        {
+            let op = if self.at_punct(Punct::PlusPlus) {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            self.check_simple_assign_target(expr, true)?;
+            let end_tok = self.bump()?;
+            let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
+            expr = self.arena.push_expr(
+                ExprKind::Update {
+                    op,
+                    prefix: false,
+                    arg: expr,
+                },
+                span,
+            );
+        }
+        Ok(expr)
+    }
+
+    /// The list of operators stays out of the usual way, which every nested expression repeats.
+    #[inline(never)]
+    fn parse_prefixed_expression(&mut self) -> Result<ExprId, JsError> {
         let mut ops: smallvec::SmallVec<[PrefixOp; 8]> = smallvec::SmallVec::new();
         loop {
             let start = self.cur.span.start;
@@ -401,27 +448,7 @@ impl Parser<'_> {
                 return Err(self.depth_limit_error(Span::new(start, start)));
             }
         }
-        let mut expr = self.parse_lhs_expression()?;
-        if !self.cur.line_terminator_before
-            && (self.at_punct(Punct::PlusPlus) || self.at_punct(Punct::MinusMinus))
-        {
-            let op = if self.at_punct(Punct::PlusPlus) {
-                UpdateOp::Increment
-            } else {
-                UpdateOp::Decrement
-            };
-            self.check_simple_assign_target(expr, true)?;
-            let end_tok = self.bump()?;
-            let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
-            expr = self.arena.push_expr(
-                ExprKind::Update {
-                    op,
-                    prefix: false,
-                    arg: expr,
-                },
-                span,
-            );
-        }
+        let mut expr = self.parse_postfix_expression()?;
         for op in ops.into_iter().rev() {
             let end = self.arena.expr(expr).span.end;
             expr = match op {

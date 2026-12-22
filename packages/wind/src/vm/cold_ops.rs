@@ -73,6 +73,8 @@ impl ExtArgs {
 fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
 }
+#[cold]
+#[inline(never)]
 pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => ExtOutcome::Caught,
@@ -245,8 +247,8 @@ pub(crate) fn exec_ext(
     outcome
 }
 
-/// Stays out of `exec_ext`, which would otherwise set up this large frame even for the few
-/// instructions that it handles itself.
+/// Stays out of `exec_ext`, which would otherwise set up this frame even for the few instructions
+/// that it handles itself. Many of these run code of the page, so errors and lists stay out too.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_ext(
@@ -259,105 +261,50 @@ fn run_ext(
     pc: &mut u32,
     base: usize,
 ) -> ExtOutcome {
+    let dest = base + usize::from(args.reg0());
     match op {
         ExtOp::Nop | ExtOp::Debugger => ExtOutcome::Continue,
         ExtOp::Pow => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
             let result = ops::pow_slow(vm, host, left, right, instr_pc);
-            apply_result(vm, result, base, args.reg0())
+            apply_result(vm, result, dest)
         }
         ExtOp::BitNot => {
             let value = read_reg(vm, base, args.b0());
-            let value = if value.is_object() {
-                match crate::builtins::convert::to_primitive(vm, host, value, false) {
-                    Ok(primitive) => primitive,
-                    Err(error) => return error_outcome(vm, instr_pc, error),
-                }
-            } else {
-                value
-            };
-            if let Some(id) = value.as_bigint() {
-                let result = vm.heap.bigint(id).map(bigint_ops::not);
-                let Some(result) = result else {
-                    return error_outcome(
-                        vm,
-                        instr_pc,
-                        JsError::new(ErrorKind::TypeError, "invalid BigInt operand"),
-                    );
-                };
-                let id = vm.heap.alloc_bigint(result);
-                set_dest(vm, base + usize::from(args.reg0()), Value::from_bigint(id));
-                return ExtOutcome::Continue;
-            }
-            match ops::to_int32_with_host(vm, host, value) {
-                Ok(int) => {
-                    set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(!int));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = bit_not(vm, host, value);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::Pos => {
             let value = read_reg(vm, base, args.b0());
-            match ops::to_number(vm, host, value) {
-                Ok(number) => {
-                    set_dest(
-                        vm,
-                        base + usize::from(args.reg0()),
-                        Value::from_number(number),
-                    );
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = ops::to_number(vm, host, value).map(Value::from_number);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::TypeOf => {
             let value = read_reg(vm, base, args.b0());
             let text = ops::typeof_value(vm, value);
-            set_dest(vm, base + usize::from(args.reg0()), text);
+            set_dest(vm, dest, text);
             ExtOutcome::Continue
         }
         ExtOp::TypeOfGlobal => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
             };
-            let atom = match chunk_atom(vm, chunk, args.atom16()) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let text = match direct_eval::lookup_global(vm, host, atom) {
-                Ok(GlobalLookup::Value(value)) => ops::typeof_value(vm, value),
-                Ok(GlobalLookup::Tdz) => {
-                    let error = direct_eval::tdz_error(vm, atom);
-                    return error_outcome(vm, instr_pc, error);
-                }
-                Ok(GlobalLookup::Missing) => {
-                    let id = vm.heap.strings.intern_latin1(b"undefined");
-                    Value::from_string(id)
-                }
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            set_dest(vm, base + usize::from(args.reg0()), text);
-            ExtOutcome::Continue
+            let result = typeof_global(vm, host, chunk, args.atom16());
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::Eq | ExtOp::NotEq => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
-            let equal = match ops::loose_eq(vm, host, left, right) {
-                Ok(equal) => equal,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let result = if op == ExtOp::Eq { equal } else { !equal };
-            set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-            ExtOutcome::Continue
+            let equal = ops::loose_eq(vm, host, left, right);
+            let result = equal.map(|equal| bool_value(equal == (op == ExtOp::Eq)));
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::StrictNotEq => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
             let equal = ops::strict_eq_value(vm, left, right);
-            set_dest(vm, base + usize::from(args.reg0()), bool_value(!equal));
+            set_dest(vm, dest, bool_value(!equal));
             ExtOutcome::Continue
         }
         ExtOp::Gt | ExtOp::Ge => {
@@ -368,168 +315,73 @@ fn run_ext(
             } else {
                 ops::ge_slow(vm, host, left, right, instr_pc)
             };
-            apply_result(vm, result, base, args.reg0())
+            apply_result(vm, result, dest)
         }
         ExtOp::In => {
             let key = read_reg(vm, base, args.b0());
             let target = read_reg(vm, base, args.b1());
-            if !target.is_object() {
-                let error = JsError::new(
-                    ErrorKind::TypeError,
-                    "right-hand side of 'in' is not an object",
-                );
-                return error_outcome(vm, instr_pc, error);
-            }
-            let result = vm.with_root(target, |vm| {
-                let atom = ops::value_to_atom(vm, host, key)?;
-                property_cold::has_property_full(vm, host, target, atom)
-            });
-            match result {
-                Ok(result) => {
-                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = has_key(vm, host, key, target);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::InstanceOf => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
-            match ops::instance_of(vm, host, left, right) {
-                Ok(result) => {
-                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = ops::instance_of(vm, host, left, right).map(bool_value);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::DeleteProp => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
             };
             let target = read_reg(vm, base, args.b0());
-            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            match property::delete_property(vm, host, target, atom) {
-                Ok(result) => {
-                    if result && is_global_object(vm, target) {
-                        clear_global_identifier(vm, atom);
-                    }
-                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = delete_named(vm, host, chunk, target, (payload >> 8) as u16);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::DeleteElem => {
             let target = read_reg(vm, base, args.b0());
             let key = read_reg(vm, base, args.b1());
-            if is_global_object(vm, target) {
-                let atom = match ops::value_to_atom(vm, host, key) {
-                    Ok(atom) => atom,
-                    Err(error) => return error_outcome(vm, instr_pc, error),
-                };
-                match property::delete_property(vm, host, target, atom) {
-                    Ok(result) => {
-                        if result {
-                            clear_global_identifier(vm, atom);
-                        }
-                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
-                }
-            } else {
-                match property::delete_index(vm, host, target, key) {
-                    Ok(result) => {
-                        set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
-                }
-            }
+            let result = delete_element(vm, host, target, key);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::SetGlobalIc => {
             let result = write_global(vm, host, args.reg0(), args.atom16(), instr_pc);
             from_op_result(result)
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
             };
-            let atom = match chunk_atom(vm, chunk, args.atom16()) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let checked = global_declarations::check_script(vm, host, chunk, instr_pc as usize);
-            let declared = checked.and_then(|()| {
-                if op == ExtOp::DeclareGlobalLex {
-                    direct_eval::declare_global_lexical(vm, atom);
-                    return Ok(());
-                }
-                direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
-            });
-            // A lexical declaration can take over a name that was a property until then.
-            vm.forget_place(atom);
-            match declared {
-                Ok(()) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = declare_global(vm, host, chunk, op, args, instr_pc);
+            finish(vm, instr_pc, result)
         }
         ExtOp::NewClosure => {
-            let frame_index = vm.frames.len().saturating_sub(1);
-            match upvalue::create_closure(vm, frame_index, usize::from(args.atom16())) {
-                Ok(object) => {
-                    with_env::capture_closure_env(vm, base, payload, object);
-                    set_dest(
-                        vm,
-                        base + usize::from(args.reg0()),
-                        Value::from_object(object),
-                    );
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = new_closure(vm, base, args.atom16(), payload);
+            store(vm, instr_pc, dest, result)
         }
-        ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
+        ExtOp::NewArrayWithSpread => {
             let count = (payload >> 8) as u8;
-            let value = if op == ExtOp::NewArrayWithSpread {
-                match iter::array_from_spread(vm, host, base, args.b0(), count) {
-                    Ok(array) => array,
-                    Err(error) => return error_outcome(vm, instr_pc, error),
-                }
-            } else {
-                iter::array_from_window(vm, base, args.b0(), count)
-            };
-            set_dest(vm, base + usize::from(args.reg0()), value);
+            let result = iter::array_from_spread(vm, host, base, args.b0(), count);
+            store(vm, instr_pc, dest, result)
+        }
+        ExtOp::NewArray => {
+            let value = iter::array_from_window(vm, base, args.b0(), (payload >> 8) as u8);
+            set_dest(vm, dest, value);
             ExtOutcome::Continue
         }
         ExtOp::NewRegExp => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
             };
-            match ops::new_regexp_object(vm, chunk, args.atom16(), args.atom_hi16()) {
-                Ok(id) => {
-                    set_dest(vm, base + usize::from(args.reg0()), Value::from_object(id));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let created = ops::new_regexp_object(vm, chunk, args.atom16(), args.atom_hi16());
+            store(vm, instr_pc, dest, created.map(Value::from_object))
         }
-        ExtOp::LoadConstWide => match super::wide_ops::load_const(vm, base, args.arg0, payload) {
-            Ok(()) => ExtOutcome::Continue,
-            Err(error) => error_outcome(vm, instr_pc, error),
-        },
+        ExtOp::LoadConstWide => {
+            let result = super::wide_ops::load_const(vm, base, args.arg0, payload);
+            finish(vm, instr_pc, result)
+        }
         ExtOp::NewRegExpRegs => {
-            match super::wide_ops::new_regexp_regs(vm, base, args.arg0, payload) {
-                Ok(()) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = super::wide_ops::new_regexp_regs(vm, base, args.arg0, payload);
+            finish(vm, instr_pc, result)
         }
         ExtOp::Throw => {
             let value = read_reg(vm, base, args.reg0());
@@ -537,53 +389,34 @@ fn run_ext(
             from_op_result(result)
         }
         ExtOp::CheckTdz => {
-            let value = read_reg(vm, base, args.reg0());
-            if value.is_empty() {
-                error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(
-                        ErrorKind::ReferenceError,
-                        "Cannot access before initialization",
-                    ),
-                )
-            } else {
-                ExtOutcome::Continue
+            if !read_reg(vm, base, args.reg0()).is_empty() {
+                return ExtOutcome::Continue;
             }
+            let message = "Cannot access before initialization";
+            refuse(vm, instr_pc, ErrorKind::ReferenceError, message)
         }
         ExtOp::CheckObject => {
             if read_reg(vm, base, args.reg0()).is_object() {
-                ExtOutcome::Continue
-            } else {
-                error_outcome(
-                    vm,
-                    instr_pc,
-                    JsError::new(ErrorKind::TypeError, "iterator result is not an object"),
-                )
+                return ExtOutcome::Continue;
             }
+            let message = "iterator result is not an object";
+            refuse(vm, instr_pc, ErrorKind::TypeError, message)
         }
         ExtOp::CloseUpvals => {
-            let frame = vm.frames.last().copied();
-            let Some(frame) = frame else {
+            let Some(reg_base) = vm.frames.last().map(|frame| frame.reg_base) else {
                 return ExtOutcome::Unhandled;
             };
-            upvalue::close_scope_upvalues(vm, frame.reg_base, args.reg0(), payload);
+            upvalue::close_scope_upvalues(vm, reg_base, args.reg0(), payload);
             ExtOutcome::Continue
         }
         ExtOp::GetIter | ExtOp::ForInStart => {
             let source = read_reg(vm, base, args.b0());
-            let created = if op == ExtOp::GetIter {
+            let result = if op == ExtOp::GetIter {
                 iter::get_iter(vm, host, source, instr_pc)
             } else {
                 iter::for_in_start(vm, host, source, instr_pc)
             };
-            match created {
-                Ok(token) => {
-                    write_reg(vm, base, args.reg0(), token);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::IterNext | ExtOp::ForInNext => {
             let site = iter::IterSite {
@@ -593,10 +426,8 @@ fn run_ext(
                 payload,
                 instr_pc,
             };
-            match iter::iter_next_register(vm, host, site, pc) {
-                Ok(()) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = iter::iter_next_register(vm, host, site, pc);
+            finish(vm, instr_pc, result)
         }
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
             iterator_op(vm, host, op, args, instr_pc, pc, base)
@@ -604,7 +435,7 @@ fn run_ext(
         ExtOp::IterClose => {
             let token = read_reg(vm, base, args.reg0());
             iter::iter_close(vm, token);
-            write_reg(vm, base, args.reg0(), Value::UNDEFINED);
+            set_dest(vm, dest, Value::UNDEFINED);
             ExtOutcome::Continue
         }
         ExtOp::DefineDataProp => define_data_prop(vm, host, base, args, instr_pc),
@@ -614,57 +445,42 @@ fn run_ext(
         ExtOp::SetProto => {
             let target = read_reg(vm, base, args.b0());
             let proto = read_reg(vm, base, args.b1());
-            let result = set_proto(vm, target, proto, instr_pc);
-            match result {
-                Ok(result) => {
-                    set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = set_proto(vm, target, proto).map(bool_value);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::CopyDataProps => {
-            let dest = read_reg(vm, base, args.reg0());
+            let target = read_reg(vm, base, args.reg0());
             let source = read_reg(vm, base, args.b0());
             let excluded = (args.b1() != 0).then(|| read_reg(vm, base, args.b1()));
-            match property::copy_data_properties(vm, host, dest, source, excluded) {
-                Ok(()) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = property::copy_data_properties(vm, host, target, source, excluded);
+            finish(vm, instr_pc, result)
         }
         ExtOp::CreateClass => {
-            let heritage = (payload >> 16) as u16;
-            match super::call::create_class(vm, host, base, args.reg0(), args.atom16(), heritage) {
-                Ok(()) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let (index, heritage) = (args.atom16(), (payload >> 16) as u16);
+            let result = super::call::create_class(vm, host, base, args.reg0(), index, heritage);
+            finish(vm, instr_pc, result)
         }
-        ExtOp::GetSuperProp | ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
-            let result = if op == ExtOp::GetSuperProp {
-                let Some(chunk) = top_chunk(vm) else {
-                    return ExtOutcome::Unhandled;
-                };
-                let recv = read_reg(vm, base, args.b0());
-                let atom = chunk_atom(vm, chunk, (payload >> 8) as u16);
-                atom.and_then(|key| super::reflect_api::super_named(vm, host, recv, key))
-            } else {
-                let target = read_reg(vm, base, args.b0());
-                let key = base + usize::from(args.b1());
-                let recv = read_reg(vm, base, args.b2());
-                let value = (op == ExtOp::SetSuperElem).then(|| read_reg(vm, base, args.reg0()));
-                super::reflect_api::super_element(vm, host, target, key, recv, value)
+        ExtOp::GetSuperProp => {
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
             };
-            match result {
-                Ok(_) if op == ExtOp::SetSuperElem => ExtOutcome::Continue,
-                Ok(value) => {
-                    write_reg(vm, base, args.reg0(), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
+            let recv = read_reg(vm, base, args.b0());
+            let result = super_named(vm, host, chunk, recv, (payload >> 8) as u16);
+            store(vm, instr_pc, dest, result)
+        }
+        ExtOp::GetSuperElem | ExtOp::SetSuperElem => {
+            let target = read_reg(vm, base, args.b0());
+            let key = base + usize::from(args.b1());
+            let recv = read_reg(vm, base, args.b2());
+            let value = (op == ExtOp::SetSuperElem).then(|| read_reg(vm, base, args.reg0()));
+            let result = super::reflect_api::super_element(vm, host, target, key, recv, value);
+            if value.is_some() && result.is_ok() {
+                return ExtOutcome::Continue;
             }
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::GetSuperBase => {
-            set_dest(vm, base + usize::from(args.reg0()), upvalue::super_base(vm));
+            set_dest(vm, dest, upvalue::super_base(vm));
             ExtOutcome::Continue
         }
         ExtOp::SetHomeObject => {
@@ -687,7 +503,7 @@ fn run_ext(
             {
                 return ExtOutcome::Pushed;
             }
-            let Some(frame) = vm.frames.last().copied() else {
+            let Some(closure) = vm.frames.last().map(|frame| frame.closure) else {
                 return ExtOutcome::Unhandled;
             };
             let values = if args.b2() == 1 {
@@ -696,13 +512,8 @@ fn run_ext(
             } else {
                 iter::collect_window_values(vm, base, args.b0(), args.b1())
             };
-            match super::super_construct::super_construct(vm, host, frame.closure, &values) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = super::super_construct::super_construct(vm, host, closure, &values);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::InitFields => super::super_construct::init_fields(vm, host, instr_pc),
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
@@ -722,14 +533,13 @@ fn run_ext(
         ExtOp::GetNewTarget => {
             let frame = vm.frames.last().copied();
             let value = frame.map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
-            set_dest(vm, base + usize::from(args.reg0()), value);
+            set_dest(vm, dest, value);
             ExtOutcome::Continue
         }
-        ExtOp::GetImportMeta => error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::InternalError, "import.meta is not supported yet"),
-        ),
+        ExtOp::GetImportMeta => {
+            let message = "import.meta is not supported yet";
+            refuse(vm, instr_pc, ErrorKind::InternalError, message)
+        }
         ExtOp::DynamicImport => {
             let spec = read_reg(vm, base, args.b0());
             let opts = if args.b1() > 1 {
@@ -737,61 +547,27 @@ fn run_ext(
             } else {
                 Value::UNDEFINED
             };
-            let referrer = vm.active_source_url().map(String::from);
-            match host.host_import_dynamic(vm, spec, referrer.as_deref(), opts) {
-                Ok(object) => {
-                    set_dest(
-                        vm,
-                        base + usize::from(args.reg0()),
-                        Value::from_object(object),
-                    );
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = import_dynamic(vm, host, spec, opts);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::CreateArguments => {
             let Some(frame) = vm.frames.last().copied() else {
                 return ExtOutcome::Unhandled;
             };
-            match super::arguments::create(vm, host, base, frame, args.payload) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = super::arguments::create(vm, host, base, frame, args.payload);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::RestParams => {
-            let Some(frame) = vm.frames.last().copied() else {
+            let Some(argc) = vm.frames.last().map(|frame| usize::from(frame.argc)) else {
                 return ExtOutcome::Unhandled;
             };
-            let argc = usize::from(frame.argc);
-            let value = if args.payload & (1 << 31) != 0 {
-                let leading = (args.payload & 0xFF) as usize;
-                let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
-                let values = arguments.as_object().map_or_else(Vec::new, |arguments_id| {
-                    (leading..argc)
-                        .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
-                        .collect()
-                });
-                iter::array_from_values(vm, &values)
-            } else {
-                let end = base + 1 + argc;
-                let start = base + 1 + args.payload as usize;
-                iter::array_from_registers(vm, start.min(end)..end)
-            };
-            set_dest(vm, base + usize::from(args.reg0()), value);
+            let value = rest_parameters(vm, base, argc, payload);
+            set_dest(vm, dest, value);
             ExtOutcome::Continue
         }
         ExtOp::JmpIfNullish | ExtOp::JmpIfNotNullish => {
-            let value = read_reg(vm, base, args.reg0());
-            let take = if op == ExtOp::JmpIfNullish {
-                value.is_nullish()
-            } else {
-                !value.is_nullish()
-            };
-            if take {
+            let nullish = read_reg(vm, base, args.reg0()).is_nullish();
+            if nullish == (op == ExtOp::JmpIfNullish) {
                 let delta = sign_extend_24(payload);
                 *pc = (i64::from(instr_pc) + 2 + delta) as u32;
             }
@@ -799,32 +575,17 @@ fn run_ext(
         }
         ExtOp::ToPropertyKey => {
             let value = read_reg(vm, base, args.b0());
-            match ops::to_property_key(vm, host, value) {
-                Ok(key) => {
-                    set_dest(vm, base + usize::from(args.reg0()), key);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = ops::to_property_key(vm, host, value);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::ToObject => {
             let value = read_reg(vm, base, args.b0());
-            match with_env::to_object(vm, host, value) {
-                Ok(object) => {
-                    set_dest(vm, base + usize::from(args.reg0()), object);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = with_env::to_object(vm, host, value);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::TemplateConcat => {
-            match iter::template_concat_window(vm, host, base, args.b0(), args.b1()) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = iter::template_concat_window(vm, host, base, args.b0(), args.b1());
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::GetTemplate => {
             let Some(chunk) = top_chunk(vm) else {
@@ -832,55 +593,241 @@ fn run_ext(
             };
             let first = ((payload & 0xFFFF) | (u32::from(args.arg0 >> 8) << 16)) as usize;
             let count = (payload >> 16) as usize;
-            let cached = vm
-                .chunks
-                .get(chunk)
-                .and_then(|e| e.as_resident())
-                .and_then(|b| b.consts.get(first))
-                .copied()
-                .unwrap_or(Value::UNDEFINED);
-            if cached.as_object().is_some() {
-                set_dest(vm, base + usize::from(args.reg0()), cached);
-                return ExtOutcome::Continue;
-            }
-            let roots = vm.enter_roots();
-            let built = template_object(vm, chunk, first, count);
-            vm.exit_roots(roots);
-            match built {
-                Ok(id) => {
-                    let value = Value::from_object(id);
-                    if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_resident_mut()) {
-                        body.consts[first] = value;
-                    }
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = cached_template(vm, chunk, first, count);
+            store(vm, instr_pc, dest, result)
         }
         ExtOp::GetWideLocal => {
-            let value = vm
-                .regs
-                .get(base + payload as usize)
-                .copied()
-                .unwrap_or(Value::UNDEFINED);
-            set_dest(vm, base + usize::from(args.reg0()), value);
+            let value = vm.regs.get(base + payload as usize).copied();
+            set_dest(vm, dest, value.unwrap_or_default());
             ExtOutcome::Continue
         }
         ExtOp::SetWideLocal => {
             let value = read_reg(vm, base, args.reg0());
-            if let Some(slot) = vm.regs.get_mut(base + payload as usize) {
-                *slot = value;
-            }
+            set_dest(vm, base + payload as usize, value);
             ExtOutcome::Continue
         }
     }
 }
 
-fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutcome {
+/// Stores the result of an instruction, or raises its error. The error stays where it is until
+/// then, because a second place for it would be on the stack for every nested callback.
+#[inline(always)]
+fn store(vm: &mut Vm, pc: u32, dest: usize, result: Result<Value, JsError>) -> ExtOutcome {
+    if let Ok(value) = result {
+        set_dest(vm, dest, value);
+        return ExtOutcome::Continue;
+    }
+    raise(vm, pc, result)
+}
+
+#[inline(always)]
+fn finish(vm: &mut Vm, pc: u32, result: Result<(), JsError>) -> ExtOutcome {
+    if result.is_ok() {
+        return ExtOutcome::Continue;
+    }
+    raise(vm, pc, result)
+}
+
+#[cold]
+#[inline(never)]
+fn raise<T>(vm: &mut Vm, pc: u32, result: Result<T, JsError>) -> ExtOutcome {
+    match result {
+        Ok(_) => ExtOutcome::Continue,
+        Err(error) => error_outcome(vm, pc, error),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse(vm: &mut Vm, pc: u32, kind: ErrorKind, message: &str) -> ExtOutcome {
+    error_outcome(vm, pc, JsError::new(kind, message))
+}
+
+#[inline(never)]
+fn bit_not(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
+    let value = if value.is_object() {
+        crate::builtins::convert::to_primitive(vm, host, value, false)?
+    } else {
+        value
+    };
+    let Some(id) = value.as_bigint() else {
+        return ops::to_int32_with_host(vm, host, value).map(|int| Value::from_i32(!int));
+    };
+    let Some(result) = vm.heap.bigint(id).map(bigint_ops::not) else {
+        return Err(property::type_error("invalid BigInt operand"));
+    };
+    Ok(Value::from_bigint(vm.heap.alloc_bigint(result)))
+}
+
+#[inline(never)]
+fn typeof_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    index: u16,
+) -> Result<Value, JsError> {
+    let atom = chunk_atom(vm, chunk, index)?;
+    match direct_eval::lookup_global(vm, host, atom)? {
+        GlobalLookup::Value(value) => Ok(ops::typeof_value(vm, value)),
+        GlobalLookup::Tdz => Err(direct_eval::tdz_error(vm, atom)),
+        GlobalLookup::Missing => {
+            let id = vm.heap.strings.intern_latin1(b"undefined");
+            Ok(Value::from_string(id))
+        }
+    }
+}
+
+#[inline(never)]
+fn has_key(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    key: Value,
+    target: Value,
+) -> Result<Value, JsError> {
+    if !target.is_object() {
+        let message = "right-hand side of 'in' is not an object";
+        return Err(property::type_error(message));
+    }
+    let found = vm.with_root(target, |vm| {
+        let atom = ops::value_to_atom(vm, host, key)?;
+        property_cold::has_property_full(vm, host, target, atom)
+    });
+    found.map(bool_value)
+}
+
+#[inline(never)]
+fn delete_named(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    target: Value,
+    index: u16,
+) -> Result<Value, JsError> {
+    let atom = chunk_atom(vm, chunk, index)?;
+    let deleted = property::delete_property(vm, host, target, atom)?;
+    if deleted && is_global_object(vm, target) {
+        clear_global_identifier(vm, atom);
+    }
+    Ok(bool_value(deleted))
+}
+
+#[inline(never)]
+fn delete_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+) -> Result<Value, JsError> {
+    if !is_global_object(vm, target) {
+        return property::delete_index(vm, host, target, key).map(bool_value);
+    }
+    let atom = ops::value_to_atom(vm, host, key)?;
+    let deleted = property::delete_property(vm, host, target, atom)?;
+    if deleted {
+        clear_global_identifier(vm, atom);
+    }
+    Ok(bool_value(deleted))
+}
+
+#[inline(never)]
+fn declare_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    op: ExtOp,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> Result<(), JsError> {
+    let atom = chunk_atom(vm, chunk, args.atom16())?;
+    let checked = global_declarations::check_script(vm, host, chunk, instr_pc as usize);
+    let declared = checked.and_then(|()| {
+        if op == ExtOp::DeclareGlobalLex {
+            direct_eval::declare_global_lexical(vm, atom);
+            return Ok(());
+        }
+        direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
+    });
+    // A lexical declaration can take over a name that was a property until then.
+    vm.forget_place(atom);
+    declared
+}
+
+fn new_closure(vm: &mut Vm, base: usize, index: u16, payload: u32) -> Result<Value, JsError> {
+    let frame_index = vm.frames.len().saturating_sub(1);
+    let object = upvalue::create_closure(vm, frame_index, usize::from(index))?;
+    with_env::capture_closure_env(vm, base, payload, object);
+    Ok(Value::from_object(object))
+}
+
+#[inline(never)]
+fn super_named(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    recv: Value,
+    index: u16,
+) -> Result<Value, JsError> {
+    let atom = chunk_atom(vm, chunk, index)?;
+    super::reflect_api::super_named(vm, host, recv, atom)
+}
+
+#[inline(never)]
+fn import_dynamic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    spec: Value,
+    opts: Value,
+) -> Result<Value, JsError> {
+    let referrer = vm.active_source_url().map(String::from);
+    let promise = host.host_import_dynamic(vm, spec, referrer.as_deref(), opts)?;
+    Ok(Value::from_object(promise))
+}
+
+#[inline(never)]
+fn rest_parameters(vm: &mut Vm, base: usize, argc: usize, payload: u32) -> Value {
+    if payload & (1 << 31) == 0 {
+        let end = base + 1 + argc;
+        let start = base + 1 + payload as usize;
+        return iter::array_from_registers(vm, start.min(end)..end);
+    }
+    let leading = (payload & 0xFF) as usize;
+    let arguments = read_reg(vm, base, (payload >> 8) as u8);
+    let values = arguments.as_object().map_or_else(Vec::new, |arguments_id| {
+        (leading..argc)
+            .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
+            .collect()
+    });
+    iter::array_from_values(vm, &values)
+}
+
+/// The object for a tagged template. Each place in the code has one, which takes the place of
+/// the first constant.
+#[inline(never)]
+fn cached_template(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    first: usize,
+    count: usize,
+) -> Result<Value, JsError> {
+    let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident());
+    let cached = body.and_then(|body| body.consts.get(first)).copied();
+    if let Some(cached) = cached.filter(|value| value.is_object()) {
+        return Ok(cached);
+    }
+    let roots = vm.enter_roots();
+    let built = template_object(vm, chunk, first, count);
+    vm.exit_roots(roots);
+    let value = Value::from_object(built?);
+    if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_resident_mut()) {
+        body.consts[first] = value;
+    }
+    Ok(value)
+}
+
+fn apply_result(vm: &mut Vm, result: OpResult, dest: usize) -> ExtOutcome {
     match result {
         OpResult::Value(value) => {
-            set_dest(vm, base + usize::from(dest), value);
+            set_dest(vm, dest, value);
             ExtOutcome::Continue
         }
         OpResult::Caught => ExtOutcome::Caught,
@@ -888,9 +835,8 @@ fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutc
     }
 }
 
-fn set_proto(vm: &mut Vm, target: Value, proto: Value, instr_pc: u32) -> Result<bool, JsError> {
+fn set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result<bool, JsError> {
     let Some(id) = target.as_object() else {
-        let _ = instr_pc;
         return Err(JsError::new(ErrorKind::TypeError, "not an object"));
     };
     if !proto.is_object() && !proto.is_null() {

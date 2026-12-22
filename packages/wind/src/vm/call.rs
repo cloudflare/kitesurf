@@ -23,11 +23,11 @@ use super::frame::{
     FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
 };
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
-use native::{Native, call_object, refuse};
+use native::{Native, call_object};
 use start::{find, push};
 const ERR_NOT_FUNCTION: &str = "value is not a function";
-const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
-const ERR_NATIVE_MISSING: &str = "native function is missing";
+pub(super) const ERR_NOT_CONSTRUCTOR: &str = "value is not a constructor";
+pub(super) const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
 const ERR_NO_END: &str = "instruction pointer out of bounds";
@@ -128,6 +128,7 @@ pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::apply_arguments;
 pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
+pub(super) use native::refuse;
 pub(crate) use start::{Place, closure_payload, push_frame, push_generator, restart_frame};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{

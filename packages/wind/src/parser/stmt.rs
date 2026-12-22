@@ -87,7 +87,9 @@ impl Parser<'_> {
         Ok((stmts, had_use_strict))
     }
 
-    /// Turns on strict mode and rejects earlier directives that strict code does not allow.
+    /// Turns on strict mode and rejects earlier directives that strict code does not allow. Reading
+    /// them again takes an arena, which no list of statements should have on the stack.
+    #[inline(never)]
     fn enter_strict(&mut self, directives: &[Span]) -> Result<(), JsError> {
         if self.strict {
             return Ok(());

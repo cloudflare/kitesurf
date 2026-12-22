@@ -12,6 +12,7 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod array_set_length;
 mod spread;
+use spread::Copied;
 mod store;
 pub(crate) use store::{add_property, change_attributes, store_in_shape};
 #[cfg(test)]
@@ -321,12 +322,14 @@ pub fn set_property(
         }
         return Ok(false);
     }
-    if try_set_own(vm, host, id, target, atom, value, strict)? {
-        return Ok(true);
+    let mut found = try_set_own(vm, host, id, target, atom, value, strict)?;
+    if let Inherited::Absent = found {
+        found = set_on_proto(vm, host, id, target, atom, value, strict)?;
     }
-    match set_on_proto(vm, host, id, target, atom, value, strict)? {
+    match found {
         Inherited::Handled => return Ok(true),
         Inherited::Refused => return Ok(false),
+        Inherited::Setter(setter) => return call_setter(vm, host, setter, target, value),
         Inherited::Absent => {}
     }
     if header.flags & FLAG_EXTENSIBLE == 0 || !header.is_extensible() {
@@ -340,6 +343,16 @@ pub fn set_property(
         return Err(type_error("cannot define property"));
     }
     Ok(created)
+}
+#[inline(always)]
+fn call_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    setter: Value,
+    recv: Value,
+    value: Value,
+) -> Result<bool, JsError> {
+    vm.call_value(setter, recv, &[value], host).map(|_| true)
 }
 /// Implements `[[HasProperty]]`.
 pub fn has_property(
@@ -759,12 +772,14 @@ fn set_ordinary_index(
         }
         return Ok(false);
     }
-    if try_set_own(vm, host, id, recv, atom, value, strict)? {
-        return Ok(true);
+    let mut found = try_set_own(vm, host, id, recv, atom, value, strict)?;
+    if let Inherited::Absent = found {
+        found = set_on_proto(vm, host, id, recv, atom, value, strict)?;
     }
-    match set_on_proto(vm, host, id, recv, atom, value, strict)? {
+    match found {
         Inherited::Handled => return Ok(true),
         Inherited::Refused => return Ok(false),
+        Inherited::Setter(setter) => return call_setter(vm, host, setter, recv, value),
         Inherited::Absent => {}
     }
     let header = vm.heap.header(id);
@@ -808,24 +823,13 @@ pub(crate) fn copy_data_properties(
     source: Value,
     excluded: Option<Value>,
 ) -> Result<(), JsError> {
-    use crate::builtins::reflect::{is_proxy, object_get_own_descriptor, object_own_keys};
+    use crate::builtins::reflect::{is_proxy, object_own_keys};
     let excluded = excluded.and_then(Value::as_object);
     let Some(dest_id) = dest.as_object() else {
         return Err(type_error("not an object"));
     };
-    let flags = PropertyFlags::DEFAULT;
     if let Some(text) = source.as_string() {
-        let len = vm.heap.strings.len(text);
-        vm.charge_work(u64::from(len) * 8)?;
-        for index in 0..len {
-            let atom = vm.atoms.intern(&index.to_string());
-            if spread::excludes(vm, excluded, atom) {
-                continue;
-            }
-            let value = Value::from_string(vm.heap.strings.slice(text, index, 1));
-            define_data_property(vm, host, dest_id, atom, value, flags)?;
-        }
-        return Ok(());
+        return spread::copy_text(vm, host, dest_id, text, excluded);
     }
     let Some(id) = source.as_object() else {
         return Ok(());
@@ -848,18 +852,12 @@ pub(crate) fn copy_data_properties(
             if spread::excludes(vm, excluded, atom) {
                 continue;
             }
-            let Some(desc) = object_get_own_descriptor(vm, host, source, atom)? else {
-                continue;
+            let value = match spread::describe(vm, host, source, atom, exotic)? {
+                Copied::Value(value) => value,
+                Copied::Read => get_property(vm, host, source, atom)?,
+                Copied::Nothing => continue,
             };
-            if desc.enumerable != Some(true) {
-                continue;
-            }
-            let value = if exotic || desc.is_accessor() {
-                get_property(vm, host, source, atom)?
-            } else {
-                desc.value.unwrap_or(Value::UNDEFINED)
-            };
-            define_data_property(vm, host, dest_id, atom, value, flags)?;
+            define_data_property(vm, host, dest_id, atom, value, PropertyFlags::DEFAULT)?;
         }
         Ok(())
     })

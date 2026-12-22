@@ -266,6 +266,7 @@ pub(crate) struct IterSite {
     pub instr_pc: u32,
 }
 
+#[inline(never)]
 pub(crate) fn iter_next_register(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

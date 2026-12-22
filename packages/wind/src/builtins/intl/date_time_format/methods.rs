@@ -32,8 +32,11 @@ pub(super) fn format_config_parts(
         return Ok(parts);
     }
     let time = date_for_format(vm, host, value)?;
-    let parts = local_components(config, time);
-    Ok(assemble_parts(config, parts, true))
+    Ok(format_time(config, time))
+}
+#[inline(never)]
+fn format_time(config: &Config, time: f64) -> Parts {
+    assemble_parts(config, local_components(config, time), true)
 }
 fn config_of(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Rc<Config>> {
     resolved(vm, host, this, BRAND_DATE_TIME_FORMAT, Config::decode)
@@ -46,6 +49,7 @@ fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
 
 /// Formats a date as a new formatter would. It only becomes an object if the page could notice
 /// that, because `toLocaleString` runs in loops and the object is garbage at once.
+#[inline(never)]
 pub(in crate::builtins::intl) fn to_locale_string(
     vm: &mut Vm,
     host: Host<'_>,
@@ -81,6 +85,7 @@ pub(super) fn format_to_parts(
 }
 /// Combines two dates, and tells for each part whether it belongs to one or to both. What both
 /// have in common is written once if the format has a pattern for that.
+#[inline(never)]
 fn range_sourced_parts(config: &Config, start: &Parts, end: &Parts) -> TaggedParts {
     const SHARED: Option<&str> = Some("shared");
     let mut out = TaggedParts::default();

@@ -3,12 +3,14 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::{
-    FLAG_EXTENSIBLE, HostHooks, JsError, ObjectId, ObjectKind, PropertyFlags, ShapeId, Vm,
+    FLAG_EXTENSIBLE, HostHooks, JsError, ObjectId, ObjectKind, PropertyFlags, ShapeId, Value, Vm,
     define_data_property, read_own_slot,
 };
+use crate::atom::Atom;
+use crate::value::StringId;
 use crate::vm::plain_object::own_properties;
 
-pub(super) fn excludes(vm: &Vm, set: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
+pub(super) fn excludes(vm: &Vm, set: Option<ObjectId>, atom: Atom) -> bool {
     set.is_some_and(|id| crate::builtins::object::own_entry(vm, id, atom).is_some())
 }
 
@@ -88,4 +90,53 @@ pub(super) fn copy_listed(
         }
     }
     Ok(true)
+}
+
+/// Copies each character of a text as a property with its index as the name.
+#[inline(never)]
+pub(super) fn copy_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    dest: ObjectId,
+    text: StringId,
+    excluded: Option<ObjectId>,
+) -> Result<(), JsError> {
+    let len = vm.heap.strings.len(text);
+    vm.charge_work(u64::from(len) * 8)?;
+    for index in 0..len {
+        let atom = vm.atoms.intern(&index.to_string());
+        if excludes(vm, excluded, atom) {
+            continue;
+        }
+        let value = Value::from_string(vm.heap.strings.slice(text, index, 1));
+        define_data_property(vm, host, dest, atom, value, PropertyFlags::DEFAULT)?;
+    }
+    Ok(())
+}
+
+pub(super) enum Copied {
+    Value(Value),
+    /// The value comes from a getter or a trap.
+    Read,
+    Nothing,
+}
+
+/// What a spread copies for one name. The descriptor stays in here, because the getter that the
+/// caller runs can spread the same object again.
+#[inline(never)]
+pub(super) fn describe(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    atom: Atom,
+    exotic: bool,
+) -> Result<Copied, JsError> {
+    let found = crate::builtins::reflect::object_get_own_descriptor(vm, host, source, atom)?;
+    let Some(desc) = found.filter(|desc| desc.enumerable == Some(true)) else {
+        return Ok(Copied::Nothing);
+    };
+    if exotic || desc.is_accessor() {
+        return Ok(Copied::Read);
+    }
+    Ok(Copied::Value(desc.value.unwrap_or(Value::UNDEFINED)))
 }

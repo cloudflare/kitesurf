@@ -10,7 +10,7 @@ use crate::compiler::emit::PendingHandler;
 use crate::compiler::scope::{BindingKind, NameList, pattern_names};
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{CatchClause, PatKind, StmtId};
+use crate::parser::ast::{CatchClause, PatId, PatKind, StmtId};
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(super) fn compile_try(
@@ -135,6 +135,17 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn bind_catch_pattern(&mut self, pat: PatId, reg: u8, span: Span) -> R {
+        let mut names = NameList::new();
+        pattern_names(self.arena, pat, &mut names);
+        for &(atom, _) in &names {
+            let (local, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, BindingKind::Catch, local, wide, 0, false, false)?;
+        }
+        self.bind_pattern_from_reg(pat, reg, span)
+    }
+
     pub(super) fn compile_catch_clause(
         &mut self,
         cl: &CatchClause,
@@ -154,13 +165,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             if let PatKind::Ident(atom) = node.kind {
                 self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
             } else {
-                let mut names = NameList::new();
-                pattern_names(self.arena, pat, &mut names);
-                for &(atom, _) in &names {
-                    let (local, wide) = self.alloc_local_slot(span)?;
-                    self.bind_local_slot(atom, BindingKind::Catch, local, wide, 0, false, false)?;
-                }
-                self.bind_pattern_from_reg(pat, reg, span)?;
+                self.bind_catch_pattern(pat, reg, span)?;
             }
         }
         self.clear_completion(ctx, span);

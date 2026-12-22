@@ -572,22 +572,35 @@ pub fn proxy_get(
         let trap_args = [data.target, key, receiver];
         let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
         vm.root_temp(result);
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, result, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                return Err(type_error("proxy get invariant violated"));
-            }
-        }
+        check_get(vm, host, data.target, atom, result)?;
         Ok(result)
     })
+}
+/// Whether the target allows the answer of the trap. Each of these checks is in a function of its
+/// own, since a trap can lead to the next one, and descriptors take a lot of the stack.
+#[inline(never)]
+fn check_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    result: Value,
+) -> R<()> {
+    if !allows_any_answer(vm, target, atom)
+        && let Some(target_desc) = object_get_own_descriptor(vm, host, target, atom)?
+        && !target_desc.configurable.unwrap_or(false)
+    {
+        let violated = if desc_is_accessor(&target_desc) {
+            target_desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
+        } else {
+            !target_desc.writable.unwrap_or(true)
+                && !same_value(vm, result, target_desc.value.unwrap_or(Value::UNDEFINED))
+        };
+        if violated {
+            return Err(type_error("proxy get invariant violated"));
+        }
+    }
+    Ok(())
 }
 /// Implements the `Proxy` `[[Set]]` internal method and its trap.
 pub fn proxy_set(
@@ -615,22 +628,32 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        if !allows_any_answer(vm, data.target, atom)
-            && let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)?
-            && !target_desc.configurable.unwrap_or(false)
-        {
-            let violated = if desc_is_accessor(&target_desc) {
-                target_desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
-            } else {
-                !target_desc.writable.unwrap_or(true)
-                    && !same_value(vm, value, target_desc.value.unwrap_or(Value::UNDEFINED))
-            };
-            if violated {
-                return Err(type_error("proxy set invariant violated"));
-            }
-        }
-        Ok(true)
+        check_set(vm, host, data.target, atom, value)
     })
+}
+#[inline(never)]
+fn check_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+) -> R<bool> {
+    if !allows_any_answer(vm, target, atom)
+        && let Some(target_desc) = object_get_own_descriptor(vm, host, target, atom)?
+        && !target_desc.configurable.unwrap_or(false)
+    {
+        let violated = if desc_is_accessor(&target_desc) {
+            target_desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
+        } else {
+            !target_desc.writable.unwrap_or(true)
+                && !same_value(vm, value, target_desc.value.unwrap_or(Value::UNDEFINED))
+        };
+        if violated {
+            return Err(type_error("proxy set invariant violated"));
+        }
+    }
+    Ok(true)
 }
 /// Implements the `Proxy` `[[HasProperty]]` internal method and its trap.
 pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
@@ -646,21 +669,31 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
         let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
         vm.root_temp(result);
         let present = to_bool(vm, result);
-        let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
-        if !present {
-            if let Some(target_desc) = target_desc
-                && (!target_desc.configurable.unwrap_or(false)
-                    || !object_is_extensible(vm, host, data.target)?)
-            {
-                return Err(type_error("proxy has invariant violated"));
-            }
-            return Ok(false);
-        }
-        if target_desc.is_none() && !object_is_extensible(vm, host, data.target)? {
+        check_has(vm, host, data.target, atom, present)
+    })
+}
+#[inline(never)]
+fn check_has(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    present: bool,
+) -> R<bool> {
+    let target_desc = object_get_own_descriptor(vm, host, target, atom)?;
+    if !present {
+        if let Some(target_desc) = target_desc
+            && (!target_desc.configurable.unwrap_or(false)
+                || !object_is_extensible(vm, host, target)?)
+        {
             return Err(type_error("proxy has invariant violated"));
         }
-        Ok(true)
-    })
+        return Ok(false);
+    }
+    if target_desc.is_none() && !object_is_extensible(vm, host, target)? {
+        return Err(type_error("proxy has invariant violated"));
+    }
+    Ok(true)
 }
 /// Implements the `Proxy` `[[Delete]]` internal method and its trap.
 pub fn proxy_delete_property(
@@ -683,16 +716,18 @@ pub fn proxy_delete_property(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)? else {
-            return Ok(true);
-        };
-        if !target_desc.configurable.unwrap_or(false)
-            || !object_is_extensible(vm, host, data.target)?
-        {
-            return Err(type_error("proxy deleteProperty invariant violated"));
-        }
-        Ok(true)
+        check_delete(vm, host, data.target, atom)
     })
+}
+#[inline(never)]
+fn check_delete(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: Atom) -> R<bool> {
+    let Some(target_desc) = object_get_own_descriptor(vm, host, target, atom)? else {
+        return Ok(true);
+    };
+    if !target_desc.configurable.unwrap_or(false) || !object_is_extensible(vm, host, target)? {
+        return Err(type_error("proxy deleteProperty invariant violated"));
+    }
+    Ok(true)
 }
 /// Implements the `Proxy` `[[GetPrototypeOf]]` internal method and its trap.
 pub fn proxy_get_prototype_of(
@@ -815,43 +850,53 @@ pub fn proxy_get_own_property_descriptor(
         vm.root_temp(key);
         let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
         vm.root_temp(result);
-        let trap_desc = if result.is_undefined() {
-            None
-        } else if result.is_object() {
-            Some(to_property_descriptor(vm, host, result)?)
-        } else {
-            return Err(type_error("gOPD trap must return an object or undefined"));
-        };
-        let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
-        let extensible = object_is_extensible(vm, host, data.target)?;
-        let Some(trap_desc) = trap_desc else {
-            let Some(target_desc) = target_desc else {
-                return Ok(None);
-            };
-            if !target_desc.configurable.unwrap_or(false) || !extensible {
-                return Err(type_error("proxy gOPD invariant violated"));
-            }
+        check_descriptor(vm, host, data.target, atom, result)
+    })
+}
+#[inline(never)]
+fn check_descriptor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    result: Value,
+) -> R<Option<PropDesc>> {
+    let trap_desc = if result.is_undefined() {
+        None
+    } else if result.is_object() {
+        Some(to_property_descriptor(vm, host, result)?)
+    } else {
+        return Err(type_error("gOPD trap must return an object or undefined"));
+    };
+    let target_desc = object_get_own_descriptor(vm, host, target, atom)?;
+    let extensible = object_is_extensible(vm, host, target)?;
+    let Some(trap_desc) = trap_desc else {
+        let Some(target_desc) = target_desc else {
             return Ok(None);
         };
-        let full = complete_descriptor(trap_desc);
-        if !is_compatible_descriptor(vm, extensible, &full, target_desc.as_ref()) {
+        if !target_desc.configurable.unwrap_or(false) || !extensible {
             return Err(type_error("proxy gOPD invariant violated"));
         }
-        let target_config = target_desc
-            .as_ref()
-            .map(|d| d.configurable.unwrap_or(false));
-        if !full.configurable.unwrap_or(false) && target_config != Some(false) {
-            return Err(type_error("proxy gOPD invariant violated"));
-        }
-        let drops_writable = !desc_is_accessor(&full) && full.writable == Some(false);
-        let target_writable = target_desc
-            .as_ref()
-            .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
-        if drops_writable && target_writable && full.configurable != Some(true) {
-            return Err(type_error("proxy gOPD invariant violated"));
-        }
-        Ok(Some(full))
-    })
+        return Ok(None);
+    };
+    let full = complete_descriptor(trap_desc);
+    if !is_compatible_descriptor(vm, extensible, &full, target_desc.as_ref()) {
+        return Err(type_error("proxy gOPD invariant violated"));
+    }
+    let target_config = target_desc
+        .as_ref()
+        .map(|d| d.configurable.unwrap_or(false));
+    if !full.configurable.unwrap_or(false) && target_config != Some(false) {
+        return Err(type_error("proxy gOPD invariant violated"));
+    }
+    let drops_writable = !desc_is_accessor(&full) && full.writable == Some(false);
+    let target_writable = target_desc
+        .as_ref()
+        .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
+    if drops_writable && target_writable && full.configurable != Some(true) {
+        return Err(type_error("proxy gOPD invariant violated"));
+    }
+    Ok(Some(full))
 }
 /// Implements the `Proxy` `[[DefineOwnProperty]]` internal method and its trap.
 pub fn proxy_define_own_property(
@@ -881,28 +926,37 @@ pub fn proxy_define_own_property(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
-        let extensible = object_is_extensible(vm, host, data.target)?;
-        let setting_config_false = desc.configurable == Some(false);
-        let Some(target_desc) = target_desc else {
-            if !extensible || setting_config_false {
-                return Err(type_error("proxy defineProperty invariant violated"));
-            }
-            return Ok(true);
-        };
-        if !is_compatible_descriptor(vm, extensible, desc, Some(&target_desc)) {
-            return Err(type_error("proxy defineProperty invariant violated"));
-        }
-        let drops_writable = !desc_is_accessor(&target_desc)
-            && target_desc.writable == Some(true)
-            && desc.writable == Some(false);
-        let target_configurable = target_desc.configurable.unwrap_or(false);
-        if (setting_config_false && target_configurable) || (!target_configurable && drops_writable)
-        {
-            return Err(type_error("proxy defineProperty invariant violated"));
-        }
-        Ok(true)
+        check_define(vm, host, data.target, atom, desc)
     })
+}
+#[inline(never)]
+fn check_define(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    atom: Atom,
+    desc: &PropDesc,
+) -> R<bool> {
+    let target_desc = object_get_own_descriptor(vm, host, target, atom)?;
+    let extensible = object_is_extensible(vm, host, target)?;
+    let setting_config_false = desc.configurable == Some(false);
+    let Some(target_desc) = target_desc else {
+        if !extensible || setting_config_false {
+            return Err(type_error("proxy defineProperty invariant violated"));
+        }
+        return Ok(true);
+    };
+    if !is_compatible_descriptor(vm, extensible, desc, Some(&target_desc)) {
+        return Err(type_error("proxy defineProperty invariant violated"));
+    }
+    let drops_writable = !desc_is_accessor(&target_desc)
+        && target_desc.writable == Some(true)
+        && desc.writable == Some(false);
+    let target_configurable = target_desc.configurable.unwrap_or(false);
+    if (setting_config_false && target_configurable) || (!target_configurable && drops_writable) {
+        return Err(type_error("proxy defineProperty invariant violated"));
+    }
+    Ok(true)
 }
 fn key_position(vm: &Vm, keys: &[Value], target: Value) -> Option<usize> {
     keys.iter().position(|&key| same_value(vm, key, target))

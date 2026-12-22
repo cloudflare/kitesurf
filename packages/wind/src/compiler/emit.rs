@@ -738,9 +738,11 @@ impl<'a> Compiler<'a> {
         f.scopes.len() - 1
     }
 
+    /// Drops the innermost scope where it is. `pop` would first move it to the stack, into frames
+    /// that nested statements and functions repeat.
     pub(crate) fn pop_scope_frame(&mut self) {
-        let f = self.ctx_mut();
-        f.scopes.pop();
+        let scopes = &mut self.ctx_mut().scopes;
+        scopes.truncate(scopes.len().saturating_sub(1));
     }
 
     /// Adds a binding to the current scope frame.

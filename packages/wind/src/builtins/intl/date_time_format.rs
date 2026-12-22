@@ -306,8 +306,13 @@ fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
         "DateTimeFormat",
         true,
     )?;
-    let config = build_config(vm, host, arg(args, 0), arg(args, 1))?;
-    finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
+    let state = resolve_state(vm, host, arg(args, 0), arg(args, 1))?;
+    finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &state)
+}
+
+#[inline(never)]
+fn resolve_state(vm: &mut Vm, host: Host<'_>, locales: Value, options: Value) -> R<String> {
+    Ok(build_config(vm, host, locales, options)?.encode())
 }
 
 fn build_config(

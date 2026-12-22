@@ -522,19 +522,20 @@ impl<'a> Compiler<'a> {
         Ok(idx)
     }
 
-    pub(crate) fn compile_function_chunk(
+    /// Starts a function and compiles all that comes before its body, but no functions declared in
+    /// it. The lists for that would otherwise stay on the stack for each function around another.
+    #[inline(never)]
+    fn enter_function(
         &mut self,
         fn_id: FnId,
         parent: usize,
         extra_flags: u16,
-    ) -> Result<ChunkId, JsError> {
-        let _guard = crate::nesting::guard()?;
+    ) -> Result<u16, JsError> {
         let arena = self.arena;
         let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
         let params_range = func.params;
         let body_range = func.body;
-        let expr_body = func.expr_body;
         let parent_strict = self.funcs[parent].strict;
         let strict = func.strict || parent_strict;
         let is_arrow = func.is_arrow;
@@ -553,7 +554,7 @@ impl<'a> Compiler<'a> {
         if self.pending_lazy_plan.is_some() {
             self.apply_pending_lazy_plan();
         }
-        if !body_stmts.is_empty() || !expr_body.is_none() {
+        if !body_stmts.is_empty() || !func.expr_body.is_none() {
             self.reserve_shared_ic_slots();
         }
         let mut flags = extra_flags;
@@ -833,18 +834,27 @@ impl<'a> Compiler<'a> {
         for &(_, reg, wide) in &undefined_vars {
             self.emit_undefined_local(reg, wide, span)?;
         }
-        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
-        if func_has_var {
-            for &stmt in body_stmts {
-                if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
-                    && let Some(atom) = arena.functions[func.0 as usize].name
-                {
-                    func_decls.push((atom, *func));
-                }
+        Ok(flags)
+    }
+
+    pub(crate) fn compile_function_chunk(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+    ) -> Result<ChunkId, JsError> {
+        let _guard = crate::nesting::guard()?;
+        let flags = self.enter_function(fn_id, parent, extra_flags)?;
+        let arena = self.arena;
+        let func = &arena.functions[fn_id.0 as usize];
+        let (span, expr_body) = (func.span, func.expr_body);
+        let body_stmts = arena.stmt_items(func.body);
+        for &stmt in body_stmts.iter().filter(|_| func.has_var) {
+            if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
+                && let Some(atom) = arena.functions[func.0 as usize].name
+            {
+                self.emit_hoisted_function(atom, *func, span)?;
             }
-        }
-        for (atom, func_id) in func_decls {
-            self.emit_hoisted_function(atom, func_id, span)?;
         }
         if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
             && !self.pending_instance_fields.is_empty()
@@ -852,8 +862,7 @@ impl<'a> Compiler<'a> {
             let fields = std::mem::take(&mut self.pending_instance_fields);
             self.emit_instance_fields(&fields, span)?;
         }
-        if checks_uninitialized_this
-            && flags & ChunkFlags::DERIVED_CTOR != 0
+        if flags & ChunkFlags::DERIVED_CTOR != 0
             && expr_body.is_none()
             && body_stmts
                 .first()
@@ -877,10 +886,10 @@ impl<'a> Compiler<'a> {
                 .last()
                 .is_some_and(|&stmt| stmt_terminates(arena, stmt))
             {
-                self.emit_implicit_return(is_generator, span)?;
+                self.emit_implicit_return(func.is_generator, span)?;
             }
         }
-        self.finalize_function(params_range)
+        self.finalize_function(func.params)
     }
 
     fn push_variable_object_scope(&mut self, reg: Option<u8>) {

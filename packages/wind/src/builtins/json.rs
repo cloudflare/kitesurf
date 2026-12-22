@@ -15,7 +15,7 @@ use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, Heap, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
@@ -190,6 +190,13 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
+    create_raw_json(vm, text_id)
+}
+
+/// Kept apart because of the parser that checks the text. Its frame is by far too large to be on
+/// the stack while the argument is made a string, which can run code of the page.
+#[inline(never)]
+fn create_raw_json(vm: &mut Vm, text_id: StringId) -> R<Value> {
     let text = vm.heap.strings.to_rust_string_lossy(text_id);
     validate_raw_json(&text)?;
     let text_value = Value::from_string(text_id);
@@ -244,6 +251,8 @@ fn source_for<'a>(
     }
 }
 
+/// Revives `holder[name]`, after everything in it. The reviver can parse something else, so the
+/// parts that run before and after it are in functions of their own.
 fn internalize(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -257,48 +266,78 @@ fn internalize(
     if value.is_object() {
         if is_array_value(vm, host, value)? {
             let length = length_of(vm, host, value)?;
-            let mut index = 0u64;
-            while index < length {
-                let key = sval(vm, &index.to_string());
-                vm.root_temp(key);
+            for index in 0..length {
+                let key = index_text(vm, index);
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                index += 1;
+                store_revived(vm, host, value, key, updated)?;
             }
         } else {
-            let raw_keys = own_enumerable_keys(vm, host, value)?;
-            let proxy = value.as_object().is_some_and(|id| {
-                let header = vm.heap.header(id);
-                header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
-            });
-            let mut indexed: Vec<(u32, Value)> = Vec::new();
-            let mut named: Vec<Value> = Vec::new();
-            for raw in raw_keys {
-                let key = key_string(vm, host, raw)?;
-                vm.root_temp(key);
-                match array_index(vm, key) {
-                    Some(index) if !proxy => indexed.push((index, key)),
-                    _ => named.push(key),
-                }
-            }
-            indexed.sort_by_key(|(index, _)| *index);
-            let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
-            for key in ordered {
+            for key in keys_to_revive(vm, host, value)? {
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
+                store_revived(vm, host, value, key, updated)?;
             }
         }
     }
+    let context = reviver_context(vm, holder, name, value, sources)?;
+    vm.call_value(reviver, holder, &[name, value, context], host)
+}
+
+/// The key of an array element, rooted for the caller.
+#[inline(never)]
+fn index_text(vm: &mut Vm, index: u64) -> Value {
+    let key = sval(vm, &index.to_string());
+    vm.root_temp(key);
+    key
+}
+
+#[inline(never)]
+fn store_revived(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    key: Value,
+    updated: Value,
+) -> R<()> {
+    vm.root_temp(updated);
+    if updated.is_undefined() {
+        return delete_json_property(vm, host, target, key);
+    }
+    create_json_property(vm, host, target, key, updated)
+}
+
+/// Lists the keys of an object and roots them, integers first.
+/// The traps of a proxy already decide about the order of its keys.
+#[inline(never)]
+fn keys_to_revive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Vec<Value>> {
+    let raw_keys = own_enumerable_keys(vm, host, value)?;
+    let proxy = value.as_object().is_some_and(|id| {
+        let header = vm.heap.header(id);
+        header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
+    });
+    let mut indexed: Vec<(u32, Value)> = Vec::new();
+    let mut named: Vec<Value> = Vec::new();
+    for raw in raw_keys {
+        let key = key_string(vm, host, raw)?;
+        vm.root_temp(key);
+        match array_index(vm, key) {
+            Some(index) if !proxy => indexed.push((index, key)),
+            _ => named.push(key),
+        }
+    }
+    indexed.sort_by_key(|(index, _)| *index);
+    let first = indexed.into_iter().map(|(_, key)| key);
+    Ok(first.chain(named).collect())
+}
+
+/// The third argument of a reviver, which has the source text of a primitive.
+#[inline(never)]
+fn reviver_context(
+    vm: &mut Vm,
+    holder: Value,
+    name: Value,
+    value: Value,
+    sources: &JsonSources,
+) -> R<Value> {
     let context_id = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -314,8 +353,7 @@ fn internalize(
         let atom = vm.atoms.intern("source");
         let _ = define_data(vm, context_id, atom, source_value, PropertyFlags::DEFAULT)?;
     }
-    let call_args = [name, value, context];
-    vm.call_value(reviver, holder, &call_args, host)
+    Ok(context)
 }
 
 fn parse_native(
@@ -326,49 +364,62 @@ fn parse_native(
 ) -> R<Value> {
     let text = to_text(vm, host, arg(args, 0))?;
     let reviver = arg(args, 1);
+    if !is_callable(vm, reviver) {
+        return parse_plain(vm, &text);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(reviver);
-        let object_proto = vm.intrinsics.object_proto;
-        let array_proto = vm.intrinsics.array_proto;
-        if !is_callable(vm, reviver) {
-            return json_parse_into_heap(
-                &text,
-                &mut vm.heap,
-                &mut vm.atoms,
-                object_proto,
-                array_proto,
-            );
-        }
-        let (parsed, mut sources) = json_parse_into_heap_with_sources(
-            &text,
-            &mut vm.heap,
-            &mut vm.atoms,
-            object_proto,
-            array_proto,
-        )?;
-        vm.root_temp(parsed);
-        for entry in &sources.entries {
-            vm.root_temp(entry.value);
-        }
-        let root = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class1,
-            ShapeId::EMPTY,
-            object_proto,
-        );
-        let holder = Value::from_object(root);
-        vm.root_temp(holder);
-        let empty = sval(vm, "");
-        vm.root_temp(empty);
-        let atom = vm.atoms.intern("");
-        let _ = define_data(vm, root, atom, parsed, PropertyFlags::DEFAULT)?;
-        sources.attach_root(root, String::new());
+        let (holder, empty, sources) = parse_with_sources(vm, &text)?;
         internalize(vm, host, holder, empty, reviver, &sources)
     })
 }
 
-fn quote_value_string(vm: &Vm, id: crate::value::StringId) -> R<String> {
+#[inline(never)]
+fn parse_plain(vm: &mut Vm, text: &str) -> R<Value> {
+    let (object_proto, array_proto) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
+    with_roots(vm, |vm| {
+        let (heap, atoms) = (&mut vm.heap, &mut vm.atoms);
+        json_parse_into_heap(text, heap, atoms, object_proto, array_proto)
+    })
+}
+
+/// Parses `text` for a reviver. The result is an object with the parsed value, the name of that
+/// property, and where in the text each primitive came from. All of it stays rooted.
+#[inline(never)]
+fn parse_with_sources(vm: &mut Vm, text: &str) -> R<(Value, Value, JsonSources)> {
+    let (object_proto, array_proto) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
+    let (heap, atoms) = (&mut vm.heap, &mut vm.atoms);
+    let (parsed, mut sources) =
+        json_parse_into_heap_with_sources(text, heap, atoms, object_proto, array_proto)?;
+    vm.root_temp(parsed);
+    for entry in &sources.entries {
+        vm.root_temp(entry.value);
+    }
+    let (root, empty) = wrap(vm, parsed)?;
+    sources.attach_root(root, String::new());
+    Ok((Value::from_object(root), empty, sources))
+}
+
+/// Creates the object whose only property has the empty name and holds the whole value. Both the
+/// object and the name are rooted for the caller.
+#[inline(never)]
+fn wrap(vm: &mut Vm, value: Value) -> R<(ObjectId, Value)> {
+    let root = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class1,
+        ShapeId::EMPTY,
+        vm.intrinsics.object_proto,
+    );
+    vm.root_temp(Value::from_object(root));
+    let empty = sval(vm, "");
+    vm.root_temp(empty);
+    let atom = vm.atoms.intern("");
+    let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
+    Ok((root, empty))
+}
+
+fn quote_value_string(vm: &Vm, id: StringId) -> R<String> {
     let value = Value::from_string(id);
     json_stringify_value(value, &vm.heap, &vm.atoms, None)?
         .ok_or_else(|| err(ErrorKind::TypeError, "cannot serialize string"))
@@ -504,42 +555,37 @@ fn serialize_primitive(vm: &mut Vm, value: Value) -> R<Option<String>> {
     Ok(None)
 }
 
-fn serialize_property(
+/// The value to write for `key`, after `toJSON` and the replacer had their say. Both can call
+/// `JSON.stringify` again, which repeats this frame and those of all that led here.
+#[inline(never)]
+fn transformed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    state: &mut StringifyState,
+    replacer: Option<Value>,
     key: Value,
     holder: Value,
-    depth: usize,
-) -> R<Option<String>> {
-    super::check_json_depth(depth)?;
+) -> R<Value> {
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
     if value.is_object() || value.is_bigint() {
-        let to_json_atom = Atom::TO_JSON;
-        let to_json = get_property(vm, host, value, to_json_atom)?;
+        let to_json = get_property(vm, host, value, Atom::TO_JSON)?;
         if is_callable(vm, to_json) {
-            let call_args = [key];
-            value = vm.call_value(to_json, value, &call_args, host)?;
+            value = vm.call_value(to_json, value, &[key], host)?;
             vm.root_temp(value);
         }
     }
-    if let Some(replacer) = state.replacer {
-        let call_args = [key, value];
-        value = vm.call_value(replacer, holder, &call_args, host)?;
+    if let Some(replacer) = replacer {
+        value = vm.call_value(replacer, holder, &[key, value], host)?;
         vm.root_temp(value);
     }
-    if value.is_object()
-        && let Some(id) = value.as_object()
-        && is_raw_json(vm, id)
-    {
-        let atom = vm.atoms.intern("rawJSON");
-        let raw = get_property(vm, host, value, atom)?;
-        return to_text(vm, host, raw).map(Some);
-    }
-    if value.is_object()
-        && let Some(id) = value.as_object()
-    {
+    Ok(value)
+}
+
+/// Takes a primitive out of its wrapper object. A BigInt cannot be written either way.
+#[inline(never)]
+fn unwrapped(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
+    let mut value = value;
+    if let Some(id) = value.as_object() {
         if let Some(big) = boxed_bigint(vm, id) {
             value = big;
         } else if super::number::boxed_number_value(vm, value).is_some() {
@@ -558,6 +604,30 @@ fn serialize_property(
             "Do not know how to serialize a BigInt",
         ));
     }
+    Ok(value)
+}
+
+#[inline(never)]
+fn raw_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Option<String>> {
+    let atom = vm.atoms.intern("rawJSON");
+    let raw = get_property(vm, host, value, atom)?;
+    to_text(vm, host, raw).map(Some)
+}
+
+fn serialize_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: &mut StringifyState,
+    key: Value,
+    holder: Value,
+    depth: usize,
+) -> R<Option<String>> {
+    super::check_json_depth(depth)?;
+    let value = transformed(vm, host, state.replacer, key, holder)?;
+    if value.as_object().is_some_and(|id| is_raw_json(vm, id)) {
+        return raw_text(vm, host, value);
+    }
+    let value = unwrapped(vm, host, value)?;
     let Some(id) = value.as_object() else {
         return serialize_primitive(vm, value);
     };
@@ -599,8 +669,7 @@ fn serialize_array(
             out.push(',');
         }
         state.newline(&mut out, depth + 1);
-        let key = sval(vm, &index.to_string());
-        vm.root_temp(key);
+        let key = index_text(vm, index);
         let item = serialize_property(vm, host, state, key, value, depth + 1)?;
         match item {
             Some(text) => out.push_str(&text),
@@ -621,29 +690,52 @@ fn serialize_object(
     depth: usize,
 ) -> R<String> {
     super::check_json_depth(depth)?;
-    let keys = if let Some(list) = state.property_list.clone() {
-        list
-    } else {
-        let raw = own_enumerable_keys(vm, host, value)?;
-        let mut keys = Vec::with_capacity(raw.len());
-        for key in raw {
-            keys.push(key_string(vm, host, key)?);
-        }
-        keys
-    };
     let mut members: Vec<String> = Vec::new();
-    for key in keys {
+    for key in keys_to_write(vm, host, state, value)? {
         vm.root_temp(key);
-        let Some(serialized) = serialize_property(vm, host, state, key, value, depth + 1)? else {
-            continue;
-        };
-        let mut member = quote_key(vm, host, key)?;
-        member.push_str(if state.gap.is_empty() { ":" } else { ": " });
-        member.push_str(&serialized);
-        members.push(member);
+        if let Some(text) = serialize_property(vm, host, state, key, value, depth + 1)? {
+            members.push(member(vm, host, state, key, &text)?);
+        }
     }
+    Ok(join_members(state, &members, depth))
+}
+
+#[inline(never)]
+fn keys_to_write(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: &StringifyState,
+    value: Value,
+) -> R<Vec<Value>> {
+    if let Some(list) = &state.property_list {
+        return Ok(list.clone());
+    }
+    let raw = own_enumerable_keys(vm, host, value)?;
+    let mut keys = Vec::with_capacity(raw.len());
+    for key in raw {
+        keys.push(key_string(vm, host, key)?);
+    }
+    Ok(keys)
+}
+
+#[inline(never)]
+fn member(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: &StringifyState,
+    key: Value,
+    text: &str,
+) -> R<String> {
+    let mut member = quote_key(vm, host, key)?;
+    member.push_str(if state.gap.is_empty() { ":" } else { ": " });
+    member.push_str(text);
+    Ok(member)
+}
+
+#[inline(never)]
+fn join_members(state: &StringifyState, members: &[String], depth: usize) -> String {
     if members.is_empty() {
-        return Ok("{}".to_owned());
+        return "{}".to_owned();
     }
     let mut out = String::from("{");
     for (index, member) in members.iter().enumerate() {
@@ -655,7 +747,7 @@ fn serialize_object(
     }
     state.newline(&mut out, depth);
     out.push('}');
-    Ok(out)
+    out
 }
 
 fn stringify_native(
@@ -664,61 +756,58 @@ fn stringify_native(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = arg(args, 0);
-    let replacer = arg(args, 1);
-    let space = arg(args, 2);
-    let gap = compute_gap(vm, host, space)?;
-    let replacer_callable = is_callable(vm, replacer);
+    let (value, replacer) = (arg(args, 0), arg(args, 1));
     with_roots(vm, |vm| {
         vm.root_temp(value);
-        if replacer_callable {
-            vm.root_temp(replacer);
+        vm.root_temp(replacer);
+        let mut state = read_options(vm, host, replacer, arg(args, 2))?;
+        if state.replacer.is_none()
+            && state.property_list.is_none()
+            && let Some(text) = stringify_plain(vm, value, &state.gap)?
+        {
+            return Ok(text);
         }
-        let (replacer_fn, property_list) = if replacer_callable {
-            (Some(replacer), None)
-        } else {
-            (None, build_property_list(vm, host, replacer)?)
-        };
-        let fast = replacer_fn.is_none()
-            && property_list.is_none()
-            && !scan::needs_full_serializer(vm, value)?;
-        if fast {
-            let space = if gap.is_empty() {
-                None
-            } else {
-                Some(gap.as_str())
-            };
-            let text = json_stringify_value(value, &vm.heap, &vm.atoms, space)?;
-            return Ok(match text {
-                Some(text) => sval(vm, &text),
-                None => Value::UNDEFINED,
-            });
-        }
-        let object_proto = vm.intrinsics.object_proto;
-        let root = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class1,
-            ShapeId::EMPTY,
-            object_proto,
-        );
-        let holder = Value::from_object(root);
-        vm.root_temp(holder);
-        let empty = sval(vm, "");
-        vm.root_temp(empty);
-        let atom = vm.atoms.intern("");
-        let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
-        let mut state = StringifyState {
-            gap,
-            replacer: replacer_fn,
-            property_list,
-            stack: Vec::new(),
-        };
+        let (holder, empty) = wrap(vm, value)?;
+        let holder = Value::from_object(holder);
         match serialize_property(vm, host, &mut state, empty, holder, 0)? {
             Some(text) => Ok(sval(vm, &text)),
             None => Ok(Value::UNDEFINED),
         }
     })
+}
+
+#[inline(never)]
+fn read_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    replacer: Value,
+    space: Value,
+) -> R<StringifyState> {
+    let gap = compute_gap(vm, host, space)?;
+    let function = is_callable(vm, replacer).then_some(replacer);
+    let property_list = match function {
+        Some(_) => None,
+        None => build_property_list(vm, host, replacer)?,
+    };
+    Ok(StringifyState {
+        gap,
+        replacer: function,
+        property_list,
+        stack: Vec::new(),
+    })
+}
+
+/// Writes a value that runs no code of the page, or returns `None` if it might. What finds that
+/// out keeps several tables, and what follows after `None` can nest.
+#[inline(never)]
+fn stringify_plain(vm: &mut Vm, value: Value, gap: &str) -> R<Option<Value>> {
+    if scan::needs_full_serializer(vm, value)? {
+        return Ok(None);
+    }
+    let space = Some(gap).filter(|gap| !gap.is_empty());
+    let text = json_stringify_value(value, &vm.heap, &vm.atoms, space)?;
+    let text = text.map_or(Value::UNDEFINED, |text| sval(vm, &text));
+    Ok(Some(text))
 }
 
 /// Installs the `JSON` namespace and its methods into the realm.

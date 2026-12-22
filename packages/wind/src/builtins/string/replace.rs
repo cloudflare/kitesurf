@@ -100,8 +100,8 @@ impl Job {
 
 /// Fails before anything is copied. A short template can ask for far more text than there is
 /// memory, as `$'` stands for everything behind a match.
-fn check_length(out: &TextBuilder, more: u64) -> R<()> {
-    if out.len() as u64 + more > u64::from(MAX_STRING_UNITS) {
+fn check_length(length: u64) -> R<()> {
+    if length > u64::from(MAX_STRING_UNITS) {
         return Err(err(ErrorKind::RangeError, "Invalid string length"));
     }
     Ok(())
@@ -126,6 +126,32 @@ fn call_replacer(
     })
 }
 
+/// Calls the function for each match, and roots the results for the caller. The text is put
+/// together later, since its buffer would be on the stack once for each nested `replace`.
+#[inline(never)]
+fn call_for_all(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    function: Value,
+    job: &Job,
+    starts: &[u32],
+) -> R<Vec<StringId>> {
+    let mut texts = Vec::with_capacity(starts.len());
+    let mut length = 0;
+    let mut copied = 0;
+    for &start in starts {
+        length += u64::from(start - copied);
+        check_length(length)?;
+        let id = call_replacer(vm, host, function, job, start)?;
+        vm.root_temp(Value::from_string(id));
+        length += u64::from(vm.heap.strings.len(id));
+        check_length(length)?;
+        texts.push(id);
+        copied = start + job.search_len;
+    }
+    Ok(texts)
+}
+
 /// The caller roots the strings and the replacement when that is a function.
 /// All matches are found first, as the function must not influence the search.
 pub(super) fn replace(
@@ -148,23 +174,35 @@ pub(super) fn replace(
     if starts.is_empty() {
         return Ok(input);
     }
+    let texts = match replacement {
+        Replacement::Function(function) => call_for_all(vm, host, *function, &job, &starts)?,
+        Replacement::Template(..) => Vec::new(),
+    };
+    write_replaced(vm, &job, &starts, replacement, &texts)
+}
+
+#[inline(never)]
+fn write_replaced(
+    vm: &mut Vm,
+    job: &Job,
+    starts: &[u32],
+    replacement: &Replacement,
+    texts: &[StringId],
+) -> R<StringId> {
     let mut out = TextBuilder::default();
     let mut copied = 0;
-    for start in starts {
+    for (index, &start) in starts.iter().enumerate() {
         let written = out.len();
-        check_length(&out, u64::from(start - copied))?;
-        out.push_range(&vm.heap.strings, input, copied, start - copied);
+        check_length(written as u64 + u64::from(start - copied))?;
+        out.push_range(&vm.heap.strings, job.input, copied, start - copied);
         match replacement {
-            Replacement::Function(function) => {
-                let id = call_replacer(vm, host, *function, &job, start)?;
-                check_length(&out, u64::from(vm.heap.strings.len(id)))?;
-                out.push_string(&vm.heap.strings, id);
-            }
+            Replacement::Function(_) => out.push_string(&vm.heap.strings, texts[index]),
             Replacement::Template(template, pieces) => {
                 let parts = pieces
                     .iter()
                     .map(|&piece| job.part(*template, piece, start));
-                check_length(&out, parts.clone().map(|(_, _, len)| u64::from(len)).sum())?;
+                let more: u64 = parts.clone().map(|(_, _, len)| u64::from(len)).sum();
+                check_length(out.len() as u64 + more)?;
                 for (id, from, len) in parts {
                     out.push_range(&vm.heap.strings, id, from, len);
                 }
@@ -174,8 +212,8 @@ pub(super) fn replace(
         vm.charge_work((out.len() - written) as u64)?;
     }
     let rest = job.input_len - copied;
-    check_length(&out, u64::from(rest))?;
-    out.push_range(&vm.heap.strings, input, copied, rest);
+    check_length(out.len() as u64 + u64::from(rest))?;
+    out.push_range(&vm.heap.strings, job.input, copied, rest);
     Ok(out.finish(&mut vm.heap.strings))
 }
 

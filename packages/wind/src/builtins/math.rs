@@ -370,6 +370,7 @@ fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value
     }
 }
 
+#[inline(never)]
 fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Vec<f64>> {
     if source.is_nullish() {
         return Err(err(

@@ -53,6 +53,7 @@ pub(super) fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u
 
 /// Whether the property is still there and enumerable. A host object describes its own
 /// properties, for which it needs the key as a value.
+#[inline(never)]
 fn is_enumerable(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<bool> {
     if is_host_object(vm, target) {
         let key = key_value(vm, key);
@@ -66,6 +67,7 @@ fn is_enumerable(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<
 
 /// Lists a plain object at once, unless a getter could change it in between.
 /// Its keys are strings that all objects share.
+#[inline(never)]
 fn collect_plain(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
     let Some(properties) = plain_object::enumerable_properties(vm, id) else {
         return Ok(None);

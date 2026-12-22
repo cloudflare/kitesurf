@@ -6,7 +6,7 @@
 
 use smallvec::SmallVec;
 
-use super::Ctx;
+use super::{BlockExit, Ctx};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals, has_annex_b_function};
@@ -168,23 +168,34 @@ impl Compiler<'_> {
             .iter()
             .map(|case| (case.test, case.consequent))
             .collect();
-        let mut flat: SmallVec<[StmtId; 16]> = SmallVec::new();
-        for &(_, consequent) in &case_items {
-            flat.extend(arena.stmt_items(consequent).iter().copied());
-        }
-        let mut decls = collect_block_lexicals(arena, &flat);
-        let eval_atom = self.atom_eval;
-        analyze_switch_lexicals(arena, &case_items, span.end, &mut decls, eval_atom);
-        let exit = if decls.is_empty() {
-            None
-        } else {
-            Some(self.enter_lexical_scope(&flat, &mut decls, span)?)
-        };
+        let exit = self.enter_switch(&case_items, span)?;
         let result = self.compile_switch_cases(disc, &case_items, span, ctx);
         if let Some(exit) = exit {
             self.leave_lexical_scope(exit, span);
         }
         result
+    }
+
+    /// Starts the scope that all cases share, if they declare something. Like for a block, its
+    /// tables must not stay on the stack.
+    #[inline(never)]
+    fn enter_switch(
+        &mut self,
+        case_items: &[(ExprId, Range)],
+        span: Span,
+    ) -> Result<Option<BlockExit>, JsError> {
+        let arena = self.arena;
+        let mut flat: SmallVec<[StmtId; 16]> = SmallVec::new();
+        for &(_, consequent) in case_items {
+            flat.extend(arena.stmt_items(consequent).iter().copied());
+        }
+        let mut decls = collect_block_lexicals(arena, &flat);
+        let eval_atom = self.atom_eval;
+        analyze_switch_lexicals(arena, case_items, span.end, &mut decls, eval_atom);
+        if decls.is_empty() {
+            return Ok(None);
+        }
+        self.enter_lexical_scope(&flat, &mut decls, span).map(Some)
     }
 
     fn compile_switch_cases(

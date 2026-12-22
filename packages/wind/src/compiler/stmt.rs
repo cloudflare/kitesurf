@@ -36,7 +36,7 @@ mod stmt_try;
 #[path = "stmt_labels.rs"]
 mod stmt_labels;
 
-use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
+use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingEnter, UsingScope};
 
 type R = Result<(), JsError>;
 type LoopResets = smallvec::SmallVec<[(u8, Option<u16>); 4]>;
@@ -247,24 +247,38 @@ impl<'a> Compiler<'a> {
         self.pop_scope_frame();
     }
 
-    fn compile_block_with(
+    /// Starts the scope of a block that declares something. The tables for that must be gone from
+    /// the stack before its statements are compiled, because blocks nest.
+    #[inline(never)]
+    fn enter_block(
         &mut self,
-        body: Range,
+        stmts: &[StmtId],
         span: Span,
         ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let stmts = arena.stmt_items(body);
-        let using_entries = collect_using_stmt_entries(arena, stmts);
-        let mut decls = collect_block_lexicals(arena, stmts);
+    ) -> Result<Option<(BlockExit, Option<UsingEnter>)>, JsError> {
+        let using_entries = collect_using_stmt_entries(self.arena, stmts);
+        let mut decls = collect_block_lexicals(self.arena, stmts);
         if decls.is_empty() && using_entries.is_empty() {
-            return self.compile_statements_with(stmts, ctx);
+            return Ok(None);
         }
         let exit = self.enter_lexical_scope(stmts, &mut decls, span)?;
         let using_enter = if using_entries.is_empty() {
             None
         } else {
             Some(self.enter_using_scope(ctx, &using_entries, span)?)
+        };
+        Ok(Some((exit, using_enter)))
+    }
+
+    fn compile_block_with(
+        &mut self,
+        body: Range,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        let stmts = self.arena.stmt_items(body);
+        let Some((exit, using_enter)) = self.enter_block(stmts, span, ctx)? else {
+            return self.compile_statements_with(stmts, ctx);
         };
         let result = self.compile_statements_with(stmts, ctx);
         let result = match using_enter {
@@ -392,6 +406,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn emit_uninitialized_let(&mut self, pat: PatId) -> Result<(), JsError> {
         let mut names = NameList::new();
         pattern_names(self.arena, pat, &mut names);
@@ -575,28 +590,10 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let lexical = match init {
-            ForInit::Var(
-                kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
-                decls,
-            ) => Some((*kind, *decls)),
-            _ => None,
-        };
-        let mut scope_exit = None;
-        let mut per_iteration = None;
-        if let Some((kind, decls)) = lexical {
-            let start = self.ctx().locals_next as u8;
-            let scope_idx = self.push_scope_frame(start);
-            let resets = self.declare_loop_lexicals(kind, decls, span)?;
-            for &(reg, wide) in resets.iter() {
-                self.emit_reset_local(reg, wide, span)?;
-            }
-            per_iteration = Some((scope_idx, start));
-            scope_exit = Some(BlockExit {
-                scope_idx,
-                start_reg: start,
-            });
-        }
+        let scope_exit = self.enter_for_scope(init, span)?;
+        let per_iteration = scope_exit
+            .as_ref()
+            .map(|exit| (exit.scope_idx, exit.start_reg));
         let using_entries = match init {
             ForInit::Var(kind, decls) if kind.is_using() => {
                 collect_using_range_entries(self.arena, *kind, *decls)
@@ -618,6 +615,31 @@ impl<'a> Compiler<'a> {
             self.leave_lexical_scope(exit, span);
         }
         result
+    }
+
+    #[inline(never)]
+    fn enter_for_scope(
+        &mut self,
+        init: &ForInit,
+        span: Span,
+    ) -> Result<Option<BlockExit>, JsError> {
+        let ForInit::Var(
+            kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
+            decls,
+        ) = init
+        else {
+            return Ok(None);
+        };
+        let start_reg = self.ctx().locals_next as u8;
+        let scope_idx = self.push_scope_frame(start_reg);
+        let resets = self.declare_loop_lexicals(*kind, *decls, span)?;
+        for &(reg, wide) in resets.iter() {
+            self.emit_reset_local(reg, wide, span)?;
+        }
+        Ok(Some(BlockExit {
+            scope_idx,
+            start_reg,
+        }))
     }
 
     fn declare_loop_lexicals(
@@ -743,21 +765,7 @@ impl<'a> Compiler<'a> {
         if let &ForHead::Var(VarKind::Var, decls) = left {
             self.compile_var_decl(VarKind::Var, decls, span, ctx)?;
         }
-        let needs_tdz_scope = match left {
-            ForHead::Var(
-                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
-                decls,
-            ) => {
-                let mut names = NameList::new();
-                for decl in self.arena.declarators(*decls) {
-                    pattern_names(self.arena, decl.pat, &mut names);
-                }
-                let atoms: Vec<Atom> = names.iter().map(|&(atom, _)| atom).collect();
-                expr_references_any(self.arena, right, &atoms, self.atom_eval)
-            }
-            _ => false,
-        };
-        let obj = if needs_tdz_scope {
+        let obj = if self.names_own_variable(left, right) {
             Some(self.alloc_hidden_local(span)?)
         } else {
             None
@@ -788,6 +796,25 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    /// True if the object of a `for (let x in object)` mentions `x`, which is not initialized yet.
+    #[inline(never)]
+    fn names_own_variable(&self, left: &ForHead, right: ExprId) -> bool {
+        let ForHead::Var(
+            VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+            decls,
+        ) = left
+        else {
+            return false;
+        };
+        let mut names = NameList::new();
+        for decl in self.arena.declarators(*decls) {
+            pattern_names(self.arena, decl.pat, &mut names);
+        }
+        let atoms: Vec<Atom> = names.iter().map(|&(atom, _)| atom).collect();
+        expr_references_any(self.arena, right, &atoms, self.atom_eval)
+    }
+
+    #[inline(never)]
     fn enter_for_head_scope(
         &mut self,
         left: &ForHead,

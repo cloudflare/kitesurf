@@ -178,21 +178,33 @@ fn function_ctor(
             vm.root_temp(value);
         }
         let (params, body) = function_ctor_parts(vm, host, args)?;
-        // Parameters can close the list or start a comment that ends in the body.
-        if params.contains(['/', '\\', '`', '(', ')', '{', '}']) {
-            validate_function_source(vm, &format!("(function ({params}\n) {{\n}})"))?;
-        }
-        // Without a name in the source, since the code must not see a binding for it.
-        let source = format!("(function ({params}\n) {{\n{body}\n}})");
-        validate_function_source(vm, &source)?;
-        let result = evaluate_script_source(vm, host, &source)?;
-        vm.root_temp(result);
-        let length = target_length(vm, host, result)? as u32;
-        let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
-        set_function_source(vm, host, result, &display_source);
-        set_function_meta(vm, result, "anonymous", length);
-        Ok(result)
+        create_function(vm, host, &params, &body)
     })
+}
+
+/// Kept apart from the constructor, which makes strings of its arguments first and so can run
+/// code of the page. The parser and the compiler take much of the stack.
+#[inline(never)]
+fn create_function(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    params: &str,
+    body: &str,
+) -> R<Value> {
+    // Parameters can close the list or start a comment that ends in the body.
+    if params.contains(['/', '\\', '`', '(', ')', '{', '}']) {
+        validate_function_source(vm, &format!("(function ({params}\n) {{\n}})"))?;
+    }
+    // Without a name in the source, since the code must not see a binding for it.
+    let source = format!("(function ({params}\n) {{\n{body}\n}})");
+    validate_function_source(vm, &source)?;
+    let result = evaluate_script_source(vm, host, &source)?;
+    vm.root_temp(result);
+    let length = target_length(vm, host, result)? as u32;
+    let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
+    set_function_source(vm, host, result, &display_source);
+    set_function_meta(vm, result, "anonymous", length);
+    Ok(result)
 }
 
 fn coerce_this_argument(

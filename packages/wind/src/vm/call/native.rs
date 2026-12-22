@@ -375,7 +375,7 @@ fn call_foreign(
 /// Creates an error right where the caller has to return it.
 #[cold]
 #[inline(never)]
-pub(super) fn refuse(kind: ErrorKind, message: &str) -> Result<Value, JsError> {
+pub(in crate::vm) fn refuse(kind: ErrorKind, message: &str) -> Result<Value, JsError> {
     Err(JsError::new(kind, message))
 }
 

@@ -115,6 +115,7 @@ pub(in super::super) fn maximize_id(mut loc: super::super::LocaleId) -> super::s
     }
     loc
 }
+#[inline(never)]
 pub(in super::super) fn minimize_id(loc: super::super::LocaleId) -> super::super::LocaleId {
     let max = maximize_id(loc.clone());
     let Some(script) = max.script.clone() else {

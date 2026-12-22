@@ -7,7 +7,8 @@
 use smallvec::SmallVec;
 
 use super::ast::{
-    ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, StmtId, StmtKind,
+    ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, Range, StmtId,
+    StmtKind,
 };
 use super::lexer::{Kw, Punct, TokenKind};
 use super::stmt::{MethodOptions, ParamArity};
@@ -65,10 +66,9 @@ impl Parser<'_> {
         };
         let derived = !heritage.is_none();
         self.expect_punct(Punct::LBrace)?;
-        let elems = self.parse_class_elements(derived)?;
+        let range = self.parse_class_elements(derived)?;
         let end = self.expect_punct(Punct::RBrace)?.end;
         self.strict = saved_strict;
-        let range = self.arena.append_class_elems(elems);
         let span = Span::new(start, end);
         let id = self.arena.push_class(ClassAst {
             name: name.map(|(atom, _)| atom),
@@ -92,10 +92,10 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn parse_class_elements(
-        &mut self,
-        derived: bool,
-    ) -> Result<SmallVec<[ClassElementAst; 4]>, JsError> {
+    /// Not inlined, because a class in the `extends` of another one needs none of this space.
+    /// Such classes nest deeper than those in methods.
+    #[inline(never)]
+    fn parse_class_elements(&mut self, derived: bool) -> Result<Range, JsError> {
         let mut elems: SmallVec<[ClassElementAst; 4]> = SmallVec::new();
         let mut state = ClassElementState {
             derived,
@@ -112,7 +112,7 @@ impl Parser<'_> {
         if self.at_eof() {
             return Err(JsError::syntax("Unexpected end of input", self.cur.span));
         }
-        Ok(elems)
+        Ok(self.arena.append_class_elems(elems))
     }
 
     fn parse_class_element(

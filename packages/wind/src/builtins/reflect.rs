@@ -253,24 +253,39 @@ pub(crate) fn object_get(
             if is_proxy(vm, obj) {
                 return proxy::proxy_get(vm, host, obj, atom, receiver);
             }
-            if vm.heap.header(obj).kind == ObjectKind::Host {
+            if vm.heap.kind_of(obj) == ObjectKind::Host {
                 let h = vm.heap.header(obj).host_handle();
                 return host.host_get_prop(vm, h, receiver, atom);
             }
-            if let Some(desc) = ordinary_own_descriptor(vm, host, obj, atom)? {
-                if !desc_is_accessor(&desc) {
-                    return Ok(desc.value.unwrap_or(Value::UNDEFINED));
-                }
-                let getter = desc.get.unwrap_or(Value::UNDEFINED);
-                if !is_callable_value(vm, getter) {
-                    return Ok(Value::UNDEFINED);
-                }
-                return call_function(vm, host, getter, receiver, &[]);
+            match own_value(vm, host, obj, atom)? {
+                Some((value, false)) => return Ok(value),
+                Some((getter, true)) => return call_function(vm, host, getter, receiver, &[]),
+                None => current = vm.heap.proto_of(obj),
             }
-            current = vm.heap.header(obj).proto;
         }
         Ok(Value::UNDEFINED)
     })
+}
+/// The value of an own property, or its getter if the second part says so. The descriptor stays
+/// in here, because it takes more of the stack than all else that a getter has below it.
+#[inline(never)]
+fn own_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+) -> R<Option<(Value, bool)>> {
+    let Some(desc) = ordinary_own_descriptor(vm, host, id, atom)? else {
+        return Ok(None);
+    };
+    if !desc_is_accessor(&desc) {
+        return Ok(Some((desc.value.unwrap_or(Value::UNDEFINED), false)));
+    }
+    let getter = desc.get.filter(|&getter| is_callable_value(vm, getter));
+    Ok(Some(match getter {
+        Some(getter) => (getter, true),
+        None => (Value::UNDEFINED, false),
+    }))
 }
 pub(crate) fn object_has(
     vm: &mut Vm,
