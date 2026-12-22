@@ -1607,7 +1607,7 @@ mod tests {
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 59, "clean list items are reused");
+        assert_eq!(engine.last_cache_hits(), 60, "clean boxes are reused");
         let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
         assert_eq!(measured, 1, "only the edited item measures its marker");
         assert_items_match_fresh(&doc, &engine, &["i0", "i29", "i30", "i31", "i59"]);

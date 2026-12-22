@@ -2386,7 +2386,7 @@ fn shape_text(
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let source_offset = s.source_offset(text.start);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2510,12 +2510,12 @@ fn shape_text(
         }
         let word_advance = total_advance - hanging;
         let split_overflow = match style.overflow_wrap {
-            OverflowWrap::Anywhere => available.is_none_or(|avail| word_advance > avail),
+            OverflowWrap::Anywhere => available.map_or(advance_only, |avail| word_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
-            size_use.widest_word = size_use.widest_word.max(total_advance);
+            size_use.widest_word = size_use.widest_word.max(word_advance);
             size_use.split |= split_overflow;
             if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
                 let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
