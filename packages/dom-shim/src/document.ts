@@ -143,6 +143,7 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  nodeHandle,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -2484,7 +2485,7 @@ class DetachedDocument implements Idl.Document {
     }
     // Wasm-backed descendants reach _hostId through their parent chain.
     const otherId = (other as { _id?: unknown })._id;
-    if (typeof otherId !== "number") return false;
+    if (typeof otherId !== "number" || nodeHandle(other) !== dom) return false;
     try {
       if (otherId === this._hostId) return true;
       let cur = otherId;

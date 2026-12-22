@@ -115,11 +115,11 @@ beforeEach(() => {
   installDetachedWrapperHooks(dom);
 });
 
-// Replaces what the host shows with a tree moved out of a parsed document. Reading the body makes
-// a wrapper that keeps that document, which must not keep the tree that left it.
+// Replaces what the host shows with a tree moved out of a parsed XML document, whose nodes keep
+// parser wrappers in the page. Reading the body makes a wrapper that keeps that document.
 function swap(): ParsedElement {
   for (const id of dom.childIds(HOST)) dom.removeNode(id);
-  const section = new DOMParser().parseFromString("", "text/html").body?.firstChild;
+  const section = new DOMParser().parseFromString("", "text/xml").body?.firstChild;
   if (!section) throw new Error("the parsed document has no tree");
   adoptIntoDom(dom, section);
   dom.appendChildNode(HOST, section._id);

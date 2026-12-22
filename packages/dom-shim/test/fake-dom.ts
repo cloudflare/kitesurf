@@ -1,0 +1,137 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import { COMMENT_NODE, DOCUMENT_NODE, ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../src/constants.js";
+
+interface FakeNode {
+  nodeType: number;
+  nodeName: string;
+  localName: string;
+  nodeValue: string;
+  attributes: string[];
+  parent: number;
+  children: number[];
+}
+
+// Every document starts with #document, <html> and <body>; the ids of the nodes in the markup
+// follow in tree order.
+export const BODY_ID = 2;
+export const FIRST_ID = 3;
+
+// A wasm DOM of well-formed tags and text. Like the core, each document counts its ids from zero
+// and never reuses one, so nodes of two documents have equal ids.
+export class FakeDom {
+  nodes: FakeNode[] = [];
+  freed = false;
+  constructor(html = "") {
+    this.add(DOCUMENT_NODE, "#document");
+    this.appendChildNode(0, this.createElement("html"));
+    this.appendChildNode(1, this.createElement("body"));
+    let parent = BODY_ID;
+    for (const [, close, name, text] of html.matchAll(/<(\/?)([a-z-]+)>|([^<]+)/g)) {
+      if (close) {
+        parent = this.parentId(parent);
+        continue;
+      }
+      const id = name ? this.createElement(name) : this.createTextNode(text);
+      this.appendChildNode(parent, id);
+      if (name) parent = id;
+    }
+  }
+  private add(nodeType: number, nodeName: string, localName = "", nodeValue = ""): number {
+    const node = { nodeType, nodeName, localName, nodeValue, attributes: [], parent: -1 };
+    return this.nodes.push({ ...node, children: [] }) - 1;
+  }
+  private detach(id: number): void {
+    const node = this.nodes[id];
+    if (node.parent < 0) return;
+    const parent = this.nodes[node.parent];
+    parent.children = parent.children.filter((child) => child !== id);
+    node.parent = -1;
+  }
+  free(): void {
+    this.freed = true;
+  }
+  documentNodeId(): number {
+    return 0;
+  }
+  startupScan(): { namedIds: string; shadowTemplates: number[] } {
+    return { namedIds: "", shadowTemplates: [] };
+  }
+  nodeInfo(id: number): (Omit<FakeNode, "parent" | "children"> & { namespaceURI: string }) | null {
+    const node = this.nodes[id];
+    if (!node) return null;
+    const { nodeType, nodeName, localName, nodeValue, attributes } = node;
+    const namespaceURI = nodeType === ELEMENT_NODE ? HTML_NS : "";
+    return { nodeType, nodeName, localName, nodeValue, attributes, namespaceURI };
+  }
+  nodeIdentity(id: number): ReturnType<FakeDom["nodeInfo"]> {
+    return this.nodeInfo(id);
+  }
+  attributeList(id: number): { attributes: string[]; attributeNamespaces: string[] } {
+    return { attributes: this.nodes[id]?.attributes ?? [], attributeNamespaces: [] };
+  }
+  setAttribute(id: number, name: string, value: string): boolean {
+    return this.nodes[id].attributes.push(name, value) > 0;
+  }
+  textContent(id: number): string {
+    const node = this.nodes[id];
+    return node.nodeValue + node.children.map((child) => this.textContent(child)).join("");
+  }
+  parentId(id: number): number {
+    return this.nodes[id]?.parent ?? -1;
+  }
+  childIds(id: number): number[] {
+    return this.nodes[id]?.children.slice() ?? [];
+  }
+  childCount(id: number): number {
+    return this.childIds(id).length;
+  }
+  childIdAt(id: number, index: number): number {
+    return this.childIds(id)[index] ?? -1;
+  }
+  descendantsOf(id: number): number[] {
+    return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
+  }
+  insertedResourceDescendants(): number[] {
+    return [];
+  }
+  querySelectorAll(name: string): number[] {
+    return this.descendantsOf(0).filter((id) => this.nodes[id].localName === name);
+  }
+  querySelector(name: string): number {
+    return this.querySelectorAll(name)[0] ?? -1;
+  }
+  createElement(name: string): number {
+    return this.add(ELEMENT_NODE, name.toUpperCase(), name);
+  }
+  createTextNode(text: string): number {
+    return this.add(TEXT_NODE, "#text", "", text);
+  }
+  createComment(text: string): number {
+    return this.add(COMMENT_NODE, "#comment", "", text);
+  }
+  appendChildNode(parent: number, child: number): boolean {
+    return this.insertBeforeNode(parent, child, 0);
+  }
+  insertBeforeNode(parent: number, child: number, reference: number): boolean {
+    if (!this.nodes[parent] || !this.nodes[child]) return false;
+    this.detach(child);
+    const { children } = this.nodes[parent];
+    children.splice(reference === 0 ? children.length : children.indexOf(reference), 0, child);
+    this.nodes[child].parent = parent;
+    return true;
+  }
+  replaceChildNode(child: number, old: number): boolean {
+    if (child === old) return true;
+    this.insertBeforeNode(this.parentId(old), child, old);
+    this.detach(old);
+    return true;
+  }
+  removeNode(id: number): boolean {
+    if (!this.nodes[id]) return false;
+    this.detach(id);
+    return true;
+  }
+}

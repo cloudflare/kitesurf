@@ -41,6 +41,68 @@ test("appending a DOMParser node moves its subtree out of the parsed document", 
   });
 });
 
+test("a parsed node placed beside page nodes is an ordinary page node", async ({ page }) => {
+  await setContent(page, '<div id="dest"><i>a</i><b id="anchor">b</b></div>');
+
+  const result = await page.evaluate(() => {
+    const markup = "<p>stays</p><button>go</button><svg><rect></rect></svg>";
+    const parsed = new DOMParser().parseFromString(markup, "text/html");
+    const dest = document.getElementById("dest")!;
+    const anchor = document.getElementById("anchor")!;
+    const button = parsed.querySelector("button")!;
+    const label = button.firstChild!;
+    Reflect.set(button, "note", "kept");
+    anchor.before(button);
+    let clicks = 0;
+    button.addEventListener("click", () => clicks++);
+    button.click();
+    anchor.replaceWith(parsed.querySelector("svg")!);
+    const svg = dest.lastElementChild!;
+    return {
+      html: dest.innerHTML,
+      left: parsed.body.innerHTML,
+      clicks,
+      note: Reflect.get(button, "note"),
+      same: dest.querySelector("button") === button && button.firstChild === label,
+      typed: button instanceof HTMLButtonElement,
+      owner: button.ownerDocument === document && label.ownerDocument === document,
+      namespaces: [svg.namespaceURI, svg.firstElementChild!.namespaceURI],
+    };
+  });
+
+  expect(result).toEqual({
+    html: "<i>a</i><button>go</button><svg><rect></rect></svg>",
+    left: "<p>stays</p>",
+    clicks: 1,
+    note: "kept",
+    same: true,
+    typed: true,
+    owner: true,
+    namespaces: ["http://www.w3.org/2000/svg", "http://www.w3.org/2000/svg"],
+  });
+});
+
+test("a parsed custom element upgrades in place when insertBefore connects it", async ({ page }) => {
+  await setContent(page, '<div id="dest"><i></i></div>');
+
+  const result = await page.evaluate(() => {
+    let connected = 0;
+    class ParsedWidget extends HTMLElement {
+      connectedCallback() {
+        connected++;
+      }
+    }
+    customElements.define("parsed-widget", ParsedWidget);
+    const parsed = new DOMParser().parseFromString("<parsed-widget></parsed-widget>", "text/html");
+    const widget = parsed.querySelector("parsed-widget")!;
+    const dest = document.getElementById("dest")!;
+    dest.insertBefore(widget, dest.firstChild);
+    return [dest.firstChild === widget, widget instanceof ParsedWidget, connected];
+  });
+
+  expect(result).toEqual([true, true, 1]);
+});
+
 test("a rejected appendChild leaves the parsed document unchanged", async ({ page }) => {
   await setContent(page, '<div id="host"></div>');
 

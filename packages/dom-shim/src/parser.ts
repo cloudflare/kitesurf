@@ -5,7 +5,7 @@
 // Builds parser-owned DOMParser documents and their limited wrapper and mutation surface.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
-import { dom, liveDocument, pageUrl, opts } from "./state.js";
+import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
 import {
   adoptedWrappers,
   liveAdoptedWrapper,
@@ -48,6 +48,8 @@ import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
   assertCanHaveChildren,
+  copyNodeAcross,
+  nodeHandle,
   parsedAttrs,
   type AdoptableNode,
   type NodeBase,
@@ -249,6 +251,52 @@ function runParsedQuery<T>(selectorArg: unknown, none: T, query: (selector: stri
       "SyntaxError",
     );
   }
+}
+
+// Moves `child` out of its tree into `handle` and returns its id there. A page wrapper's class only
+// works on the page, so it keeps the removed original and the parsed document gets a copy.
+function moveIntoParsed(
+  handle: DomHandle,
+  child: AdoptableNode,
+  ownerDoc: ParsedOwnerDocumentValue,
+): number {
+  if (typeof child._id !== "number" || child._id < 0) {
+    throw notSupported("appendChild: unsupported child shape");
+  }
+  const isParserWrapper = parsedHandle(child) !== undefined;
+  if (nodeHandle(child) === dom) {
+    // SAFETY: a page node's wrapper is a NodeBase, or a parser wrapper that adoption moved there;
+    // removeChild reads only the members the two share.
+    const node = child as NodeBase;
+    const parent = isParserWrapper ? nodeFor(dom.parentId(node._id)) : node.parentNode;
+    parent?.removeChild(node);
+  }
+  if (!isParserWrapper) {
+    const copied = copyNodeAcross(dom, child._id, handle);
+    if (copied) return copied[0][1];
+  } else {
+    adoptIntoDom(handle, child, ownerDoc);
+    if (parsedHandle(child) === handle) return child._id;
+  }
+  throw notSupported("appendChild: this node cannot move between documents");
+}
+
+// Appends `child`, or the children of a fragment, to a node of a parsed document. An id is read
+// only once the node is in that document's handle.
+function appendToParsed(
+  parent: { _id: number; ownerDocument: ParsedOwnerDocumentValue },
+  child: AdoptableNode,
+): void {
+  const handle = requireParsedHandle(parent);
+  if (Reflect.get(child, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
+    const kids: unknown = Reflect.get(child, "childNodes");
+    for (const kid of Array.from(Object(kids) as ArrayLike<AdoptableNode>)) {
+      appendToParsed(parent, kid);
+    }
+    return;
+  }
+  handle.appendChildNode(parent._id, moveIntoParsed(handle, child, parent.ownerDocument));
+  if (parsedHandle(child)) child.ownerDocument = parent.ownerDocument;
 }
 
 class ParsedElement {
@@ -589,25 +637,8 @@ class ParsedElement {
       throw notSupported("appendChild on DOMParser result (read-only)");
     }
     assertCanHaveChildren(this, "appendChild");
-    const candidate = child;
-    if (!candidate) throw notSupported("appendChild: null/undefined child");
-    const handle = requireParsedHandle(this);
-    const candidateDom = parsedHandle(candidate);
-    if (candidateDom && candidateDom !== handle) {
-      adoptIntoDom(handle, candidate, this.ownerDocument);
-    }
-    if (typeof candidate._id !== "number" || candidate._id < 0) {
-      throw notSupported("appendChild: unsupported child shape");
-    }
-    try {
-      handle.appendChildNode(this._id, candidate._id);
-    } catch {}
-    try {
-      candidate.parentNode = this;
-    } catch {}
-    try {
-      candidate.ownerDocument = this.ownerDocument;
-    } catch {}
+    if (!child) throw notSupported("appendChild: null/undefined child");
+    appendToParsed(this, child);
     return child;
   }
   // Page-owned wrappers may carry dynamic handle metadata.
@@ -618,6 +649,9 @@ class ParsedElement {
     const childId: unknown = child ? Reflect.get(Object(child), "_id") : undefined;
     if (typeof childId !== "number") {
       throw notSupported("removeChild: invalid child");
+    }
+    if (nodeHandle(child) !== requireParsedHandle(this)) {
+      throw new DOMException("removeChild: child is not a child of parent", "NotFoundError");
     }
     try {
       requireParsedHandle(this).removeNode(childId);
@@ -771,25 +805,8 @@ class ParsedFragment {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("appendChild on read-only fragment");
     }
-    const candidate = child;
-    if (!candidate) throw notSupported("appendChild: null/undefined child");
-    const handle = requireParsedHandle(this);
-    const candidateDom = parsedHandle(candidate);
-    if (candidateDom && candidateDom !== handle) {
-      adoptIntoDom(handle, candidate, this.ownerDocument);
-    }
-    if (typeof candidate._id !== "number" || candidate._id < 0) {
-      throw notSupported("appendChild: unsupported child shape");
-    }
-    try {
-      handle.appendChildNode(this._id, candidate._id);
-    } catch {}
-    try {
-      candidate.parentNode = this;
-    } catch {}
-    try {
-      candidate.ownerDocument = this.ownerDocument;
-    } catch {}
+    if (!child) throw notSupported("appendChild: null/undefined child");
+    appendToParsed(this, child);
     return child;
   }
   removeChild<T extends Idl.Node>(child: T): T {
