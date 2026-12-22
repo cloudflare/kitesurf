@@ -534,9 +534,9 @@ mod tests {
         let proto = "class Proto extends Error { get name() { return 'Getter' } } \
                      function make() { return new Proto('m') } saved = make()";
         assert_saved(proto, "Getter: m", &["make", "<main>"]);
-        let legacy = "function Old(m) { Error.call(this, m) } \
+        let legacy = "function Old(m) { saved = Error.call(this, m) } \
                       Old.prototype = Object.create(Error.prototype); \
-                      function make() { return new Old('m') } saved = make()";
+                      function make() { return new Old('m') } make()";
         assert_saved(legacy, "Error: m", &["Old", "make", "<main>"]);
         let reflect = "function make() { return Reflect.construct(Error, ['m'], RangeError) } \
                        saved = make()";
