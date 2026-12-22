@@ -1,0 +1,177 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! How much room a new instance gets. Its first properties fit in the object itself, and later
+//! ones need a second allocation, so the right size saves memory without costing speed.
+
+use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+
+/// Instances get the largest size until this many of them have shown what they need. The
+/// prototype keeps the record, because every instance leads to it, whoever constructs it.
+const SAMPLES: u32 = 8;
+const SAMPLE: u32 = 1 << 8;
+const NEED_SHIFT: u32 = 16;
+/// Tells a record apart from the tags that boxed values and other special objects keep in the
+/// same header word. Those are never replaced.
+const RECORD: u32 = 0xA5 << 24;
+
+/// The record of a prototype, or `None` for one that cannot have any. Object.prototype stays
+/// out, as its instances have nothing in common.
+fn record(vm: &Vm, proto: ObjectId) -> Option<(ObjHeader, u32)> {
+    let header = vm.heap.header(proto);
+    let word = header.aux_u32;
+    let usable = word == 0 || word & (0xFF << 24) == RECORD;
+    let plain = header.kind == ObjectKind::Ordinary && Some(proto) != vm.intrinsics.object_proto;
+    (plain && usable).then_some((header, word))
+}
+
+fn samples(word: u32) -> u32 {
+    (word >> 8) & 0xFF
+}
+
+fn keep_need(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, count: u32) {
+    let need = (header.aux_u32 >> NEED_SHIFT) & 0xFF;
+    let need = need.max(count.min(0xFF));
+    header.aux_u32 = (header.aux_u32 & !(0xFF << NEED_SHIFT)) | (need << NEED_SHIFT) | RECORD;
+    vm.heap.set_header(proto, &header);
+}
+
+pub(crate) fn class_for(vm: &Vm, proto: Option<ObjectId>) -> SlabClass {
+    match proto.and_then(|proto| record(vm, proto)) {
+        Some((_, word)) if samples(word) >= SAMPLES => {
+            let need = (word >> NEED_SHIFT) & 0xFF;
+            SlabClass::for_prop_count(need.max(1) as u16)
+        }
+        _ => SlabClass::Class3,
+    }
+}
+
+/// Called when a constructor returns, with the object it has initialized.
+#[inline]
+pub(crate) fn learn(vm: &mut Vm, instance: Value) {
+    let proto = instance.as_object().and_then(|id| vm.heap.proto_of(id));
+    if let Some(proto) = proto
+        && let Some((header, word)) = record(vm, proto)
+        && samples(word) < SAMPLES
+    {
+        sample(vm, proto, header, instance);
+    }
+}
+
+#[cold]
+fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) {
+    let Some(id) = instance.as_object() else {
+        return;
+    };
+    let count = match vm.heap.shape_of(id) {
+        ShapeId::EMPTY => 0,
+        shape => match vm.heap.shapes.shape(shape) {
+            Some(data) if shape.is_dynamic() => u32::from(data.prop_count()),
+            _ => u32::from(SlabClass::Class3.inline_slots()),
+        },
+    };
+    header.aux_u32 += SAMPLE;
+    keep_need(vm, proto, header, count);
+}
+
+/// Called when an object needs a second allocation for its properties. Properties added after
+/// the constructor returned only show up here, and later instances should have room for them.
+#[cold]
+pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) {
+    let instance = vm.heap.header(id);
+    if instance.kind == ObjectKind::Ordinary
+        && let Some(proto) = instance.proto
+        && let Some((header, _)) = record(vm, proto)
+    {
+        keep_need(vm, proto, header, u32::from(count));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+
+    fn room(engine: &mut Engine, source: &str) -> u8 {
+        let source = format!("globalThis.probe = {source}; 0");
+        engine.eval_script(&source).expect(&source);
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern("probe");
+        let object = vm.global_binding(atom).expect("probe").value;
+        vm.heap
+            .header(object.as_object().expect("object"))
+            .inline_cap
+    }
+
+    #[test]
+    fn instances_get_the_room_that_earlier_ones_needed() {
+        for (constructor, extra, expected) in [
+            ("function () {}", "", 2),
+            ("function () { this.a = 1; this.b = 2 }", "", 2),
+            ("function () { this.a = this.b = this.c = 1 }", "", 4),
+            (
+                "class { constructor() { this.x = this.y = this.z = 1 } }",
+                "",
+                4,
+            ),
+            (
+                "class extends P { constructor() { super(); this.c = 1 } }",
+                "",
+                4,
+            ),
+            (
+                "class extends P { constructor() { super(); this.c = this.d = this.e = 1 } }",
+                "",
+                8,
+            ),
+            (
+                "function () { for (let i = 0; i < 20; i++) this['p' + i] = i }",
+                "",
+                8,
+            ),
+            ("function () { this.a = 1 }", "o.b = o.c = o.d = 1", 4),
+            (
+                "Object.assign(function () { this.a = 1 }, { prototype: { x: 1 } })",
+                "o.b = o.c = o.d = 1",
+                4,
+            ),
+        ] {
+            let mut engine = Engine::new().expect("engine");
+            let setup = format!(
+                "var P = function () {{ this.a = this.b = 1 }}; var F = {constructor};
+                 var make = () => {{ const o = new F; {extra}; return o }}; 0"
+            );
+            engine.eval_script(&setup).expect("setup");
+            assert_eq!(room(&mut engine, "make()"), 8, "{constructor}");
+            engine
+                .eval_script("for (let i = 0; i < 20; i++) make(); 0")
+                .expect("warm up");
+            assert_eq!(room(&mut engine, "make()"), expected, "{constructor}");
+        }
+    }
+
+    #[test]
+    fn small_objects_can_still_grow() {
+        let source = "(() => {
+            class P { constructor(x) { this.x = x } }
+            const read = (o) => o.x + (o.y ?? 0) + (o.z ?? 0) + (o.w ?? 0);
+            let sum = 0;
+            for (let i = 0; i < 60; i++) {
+                const p = new P(i);
+                if (i % 3) p.y = 1;
+                if (i % 5 === 0) for (const k of ['z', 'w', 'v', 'u', 't', 's', 'r', 'q']) p[k] = 2;
+                sum += read(p);
+                if (Object.keys(p).length !== 1 + (i % 3 ? 1 : 0) + (i % 5 ? 0 : 8)) return 'keys ' + i;
+            }
+            class D extends P {}
+            const d = Array.from({ length: 12 }, (_, i) => new D(i));
+            return sum + ',' + d.map((o) => o.x).join('');
+        })()";
+        assert_eq!(
+            crate::eval_fresh(source).expect("result"),
+            "1858,01234567891011"
+        );
+    }
+}
