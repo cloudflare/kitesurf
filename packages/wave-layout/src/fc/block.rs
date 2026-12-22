@@ -11,13 +11,13 @@ use crate::context::{
 };
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentInit, FragmentMark};
+use crate::fragment::{Fragment, FragmentInit, FragmentMark, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
 use wave_dom::{Document, NodeId};
@@ -309,7 +309,50 @@ mod inner {
 
     /// Lay out a block box in `space` and return its allocated fragment id.
     pub fn layout_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace) -> FragmentId {
+        let is_balanced = ctx.column_trial.is_none() && ctx.boxes.get(box_id).is_some_and(|node| {
+            let style = ctx.boxes.style_by_id(node.style_id);
+            style.is_multicol() && style.column_fill() == ColumnFill::Balance
+        });
+        if is_balanced {
+            return layout_balanced_columns(ctx, box_id, space, parent_exclusions);
+        }
         layout_block_inner(ctx, box_id, space, parent_exclusions, None).0
+    }
+
+    /// How often the content of balanced columns is laid out again for the height they got.
+    const MAX_COLUMN_TRIALS: usize = 4;
+
+    /// Lay out a balanced multi-column box. Columns inside it are as high as its own, which are
+    /// only known once the content is balanced, so the content is laid out until they agree.
+    /// The first layout has no limit and balances the columns inside, whatever their fill.
+    #[inline(never)]
+    fn layout_balanced_columns(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
+        let mark = ctx.fragments.mark();
+        let oof_mark = ctx.oof_candidates.len();
+        ctx.column_trial = Some((box_id, f32::INFINITY));
+        let mut fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
+        ctx.column_trial = None;
+        let mut tried = f32::INFINITY;
+        for _ in 0..MAX_COLUMN_TRIALS {
+            let height = around_columns(ctx, fragment);
+            if height <= 0.0 || (height - tried).abs() < 1.0 / 32.0 {
+                break;
+            }
+            tried = height;
+            ctx.fragments.rollback(mark);
+            ctx.oof_candidates.truncate(oof_mark);
+            ctx.column_trial = Some((box_id, height));
+            fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
+            ctx.column_trial = None;
+        }
+        fragment
+    }
+
+    fn around_columns(ctx: &LayoutCtx<'_>, fragment: FragmentId) -> f32 {
+        match ctx.fragments.get(fragment).map(|fragment| fragment.payload()) {
+            Some(FragmentPayload::Columns(index)) => ctx.fragments.column_info(index).map_or(0.0, |info| info.around_columns),
+            _ => 0.0,
+        }
     }
 
     fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace, forced_inline: Option<f32>) -> (FragmentId, IntrinsicSizes) {
@@ -538,12 +581,16 @@ mod inner {
         // direction, which puts the inline-start padding on the wrong side when they differ.
         let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
         let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
+        let column_block = match ctx.column_trial {
+            Some((id, height)) if id == box_id => Some(height).filter(|height| height.is_finite()),
+            _ => explicit_content,
+        };
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline).or(space.span_inline.filter(|_| !establishes && !style.is_fixed_cb())),
             definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
-            multicol_block: multicol_spec.and(explicit_content),
+            multicol_block: multicol_spec.and(column_block),
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
@@ -592,8 +639,9 @@ mod inner {
         let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
             let mut combined = collapsed_top;
             combined.combine(pending);
+            let before_end = combined;
             append_end_margin(&mut combined, ctx.doc, node_id, parent_margin_bottom);
-            ctx.fragments.set_collapsed_margin(fragment_id, combined);
+            ctx.fragments.set_collapsed_margin(fragment_id, combined, before_end);
             (0.0, combined.sum(), combined.sum())
         } else {
             let top = collapsed_top.sum();
@@ -628,6 +676,8 @@ mod inner {
             let block = block.max(0.0);
             (block, space.fragmentainer_offset.rem_euclid(block.max(1.0)))
         });
+        let is_measured = ctx.column_trial.is_some_and(|(id, height)| id != box_id && height.is_infinite());
+        let fill = if is_measured { ColumnFill::Balance } else { style.column_fill() };
         let multicol_height = multicol_spec.map(|spec| {
             let (height, _) = crate::fc::multicol::layout_columns(
                 boxes,
@@ -636,6 +686,7 @@ mod inner {
                 &mut ctx.oof_candidates[oof_mark..],
                 content_block_origin,
                 style,
+                fill,
                 spec,
                 explicit_content,
                 min_h,
@@ -997,9 +1048,11 @@ mod inner {
             if clear_start || clear_end {
                 start_block = self.exclusions.clearance_offset(clear_start, clear_end, self.bfc_block_offset + start_block) - self.bfc_block_offset;
             }
-            start_block = start_block.max(self.exclusions.max_float_block_start() - self.bfc_block_offset);
+            if !self.exclusions.is_empty() {
+                start_block = start_block.max(self.exclusions.max_float_block_start() - self.bfc_block_offset);
+            }
             let (band_y_bfc, local_start, local_end) = self.local_float_band(start_block, outer_inline, outer_block, (0.0, 0.0));
-            let band_y = (band_y_bfc - self.bfc_block_offset - top_shift).max(0.0);
+            let band_y = band_y_bfc - self.bfc_block_offset - top_shift;
             let at_inline_end = (style.float == FloatSide::Right) == (self.dir == Direction::Ltr);
             let side = if at_inline_end { FloatBandSide::Right } else { FloatBandSide::Left };
             let inline_pos = match side { FloatBandSide::Left => local_start, FloatBandSide::Right => (local_end - outer_inline).max(local_start) };
@@ -1260,18 +1313,21 @@ mod inner {
                 self.ctx.fragments.set_margin(fragment, margin);
             }
             let mut combined_pending = base_pending;
+            let mut placing = base_pending;
             let child_strut = self.ctx.fragments.collapsed_margin(fragment);
             let used_strut = !child_strut.is_empty();
             if used_strut {
                 combined_pending.combine(child_strut);
+                placing.combine(self.ctx.fragments.collapsed_margin_before_end(fragment));
             } else {
                 append_start_margin(&mut combined_pending, self.ctx.doc, child_node, margin_logical.block_start.unwrap_or(0.0));
+                placing = combined_pending;
             }
             let clears_open = self.exclusions.clears_open_float_before(clear_start, clear_end, *floats_before);
             let pre_clear_top = if clears_open {
                 self.strut_before_child().sum() - self.open_strut.sum()
             } else {
-                self.cursor + combined_pending.sum()
+                self.cursor + placing.sum()
             };
             let mut border_top = pre_clear_top;
             if clear_start || clear_end {

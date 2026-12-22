@@ -15,6 +15,7 @@ mod body_overflow_propagation;
 mod box_decorations;
 mod broken_images;
 mod clipped_scroll_width;
+mod collapsed_through_margins;
 mod content_visibility;
 mod control_sizes;
 mod counter_reversed_and_overflow;

@@ -7,9 +7,11 @@
 use rustc_hash::FxHashMap;
 
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::fragment::{ColumnInfo, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem};
+use crate::fragment::{
+    ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
+};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, BreakValue, OverflowMode};
+use crate::style_extract::{BoxStyle, BreakValue, OverflowMode, PositionKind};
 use crate::FragmentId;
 
 use super::{EPS, MAX_COLUMNS};
@@ -26,6 +28,10 @@ pub(super) struct Breaks {
     pub(super) end: f32,
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) overflow: Overflow,
+    /// Block margins between boxes. The rest of a margin does not continue in the next column.
+    margins: Vec<(f32, f32)>,
+    /// Whether a multi-column box is among the content.
+    pub(super) holds_columns: bool,
 }
 
 /// The lines of a box, which prefers to keep some of them together on both sides of a cut.
@@ -160,6 +166,44 @@ impl Breaks {
             .get(next)
             .is_some_and(|&forced| forced <= y + EPS)
     }
+
+    /// Where the next column starts after a cut at `cut`: behind the margin it falls into.
+    pub(super) fn after_margin(&self, cut: f32) -> f32 {
+        let next = self
+            .margins
+            .partition_point(|&(start, _)| start <= cut + EPS);
+        match next.checked_sub(1).map(|index| self.margins[index].1) {
+            Some(end) if end > cut + EPS && !self.is_forced(cut) => end,
+            _ => cut,
+        }
+    }
+
+    fn note_margin(&mut self, start: Option<f32>, end: f32) {
+        if let Some(start) = start.filter(|&start| end > start + EPS) {
+            self.margins.push((start, end));
+        }
+    }
+}
+
+/// How a box takes part in the margins between its siblings.
+#[derive(PartialEq)]
+enum FlowPlace {
+    InFlow,
+    /// In the flow, but drawn away from its place in it.
+    Moved,
+    OutOfFlow,
+}
+
+fn flow_place(boxes: &BoxTree, fragment: &Fragment) -> FlowPlace {
+    let position = boxes
+        .get(fragment.box_id)
+        .map(|node| boxes.style_by_id(node.style_id).position);
+    match position {
+        _ if fragment.is_float() => FlowPlace::OutOfFlow,
+        Some(PositionKind::Static) => FlowPlace::InFlow,
+        Some(PositionKind::Relative | PositionKind::Sticky) => FlowPlace::Moved,
+        _ => FlowPlace::OutOfFlow,
+    }
 }
 
 fn is_forced(value: BreakValue) -> bool {
@@ -191,6 +235,7 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.avoid_before.sort_by(f32::total_cmp);
     breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
     breaks.min_first.sort_by(|a, b| a.0.total_cmp(&b.0));
+    breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
 }
 
 /// Collect break opportunities in block flow coordinates relative to `origin_flow`.
@@ -202,12 +247,21 @@ pub(super) fn collect_breaks(
     origin_flow: f32,
     breaks: &mut Breaks,
 ) {
+    let mut previous = None;
     for &child in children {
         let Some(fragment) = tree.get(child) else {
             continue;
         };
         let top = axis.flow(fragment.border_rect) - origin_flow;
         visit_breaks(boxes, tree, child, top, axis, breaks);
+        match flow_place(boxes, fragment) {
+            FlowPlace::InFlow => {
+                breaks.note_margin(previous, top);
+                previous = Some(top + axis.extent(fragment.border_rect));
+            }
+            FlowPlace::Moved => previous = None,
+            FlowPlace::OutOfFlow => {}
+        }
     }
 }
 
@@ -224,6 +278,7 @@ fn visit_breaks(
     };
     let height = axis.extent(fragment.border_rect);
     let bottom = top + height;
+    breaks.holds_columns |= matches!(fragment.payload(), FragmentPayload::Columns(_));
     breaks.end = breaks.end.max(bottom);
     if height > EPS {
         breaks.cuts.push(top);
@@ -234,10 +289,10 @@ fn visit_breaks(
     let style = node.map(|n| boxes.style_by_id(n.style_id));
     let mode = style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
     let dir = style.map_or(Direction::Ltr, |s| s.direction);
+    let border = fragment.border(tree).to_logical(mode, dir);
+    let padding = fragment.padding(tree).to_logical(mode, dir);
+    let block_start_bp = border.block_start + padding.block_start;
     if height > EPS {
-        let border = fragment.border(tree).to_logical(mode, dir);
-        let padding = fragment.padding(tree).to_logical(mode, dir);
-        let block_start_bp = border.block_start + padding.block_start;
         if block_start_bp > EPS {
             breaks.min_first.push((top, top + block_start_bp));
         }
@@ -250,9 +305,13 @@ fn visit_breaks(
         let margin = fragment.margin(tree).to_logical(mode, dir);
         let margin_bottom = bottom + margin.block_end;
         breaks.end = breaks.end.max(margin_bottom);
-        if height > EPS {
-            let float_top = top - margin.block_start;
-            breaks.monolithic.push((float_top, float_top + height));
+        let uncut = node
+            .zip(style)
+            .is_some_and(|(node, style)| is_monolithic(node.kind, style));
+        if uncut && height > EPS {
+            breaks
+                .monolithic
+                .push((top - margin.block_start, margin_bottom));
         }
     }
     if let Some(style) = style {
@@ -291,6 +350,8 @@ fn visit_breaks(
             lines_end = line_bottom;
         }
     }
+    let holds_blocks = tops.is_empty()
+        && node.is_some_and(|n| matches!(n.kind, BoxKind::Block | BoxKind::AnonymousBlock));
     if let Some(style) = style.filter(|_| tops.len() > 1) {
         let orphans = usize::from(style.orphans.max(1)).min(tops.len());
         let widows = usize::from(style.widows.max(1));
@@ -305,15 +366,41 @@ fn visit_breaks(
     }
     let clips = fragment.clips_overflow();
     let mut deepest = bottom;
+    let mut previous = holds_blocks.then_some(top + block_start_bp);
+    let mut is_first = true;
     for child in tree.children(id) {
         let Some(child_fragment) = tree.get(child) else {
             continue;
         };
-        let offset = axis.child_offset(height, child_fragment.border_rect);
-        let child_bottom = visit_breaks(boxes, tree, child, top + offset, axis, breaks);
+        let child_top = top + axis.child_offset(height, child_fragment.border_rect);
+        let child_bottom = visit_breaks(boxes, tree, child, child_top, axis, breaks);
         if !clips {
             deepest = deepest.max(child_bottom);
         }
+        let place = flow_place(boxes, child_fragment);
+        if place == FlowPlace::Moved {
+            (previous, is_first) = (None, false);
+        }
+        if holds_blocks && place == FlowPlace::InFlow {
+            // A box is not cut before its first child when it can move to the next column.
+            if is_first && child_top > top + block_start_bp + EPS {
+                breaks.avoid.push((top, child_top));
+            }
+            is_first = false;
+            breaks.note_margin(previous, child_top);
+            previous = Some(child_top + axis.extent(child_fragment.border_rect));
+        }
+    }
+    let is_auto = style.is_some_and(|style| {
+        let (size, min) = if axis.vertical {
+            (style.width, style.min_width)
+        } else {
+            (style.height, style.min_height)
+        };
+        size.is_auto() && min.is_auto()
+    });
+    if is_auto && tree.children(id).next().is_some() {
+        breaks.note_margin(previous, bottom - border.block_end - padding.block_end);
     }
     if deepest > bottom + EPS {
         breaks.overflow.0.insert(id, deepest);
@@ -504,7 +591,7 @@ pub(super) fn fill_strict(
             }
             candidate
         };
-        cut = cut.max(start + EPS).min(breaks.end);
+        cut = breaks.after_margin(cut.max(start + EPS).min(breaks.end));
         start = cut;
         count += 1;
     }
@@ -530,9 +617,6 @@ fn slice_edges(
 
 fn shift_item_block(item: &mut LineItem, delta: f32, axis: BlockAxis) {
     if axis.vertical {
-        if axis.reversed {
-            return;
-        }
         match item {
             LineItem::TextRun { x, .. } => *x += delta,
             LineItem::AtomicBox { x, .. } => *x += delta,
@@ -562,9 +646,7 @@ fn push_lines(
         let (item_start, item_len) = tree.push_line_items(&items);
         let mut copied = *line;
         if axis.vertical {
-            if !axis.reversed {
-                copied.rect.x += delta;
-            }
+            copied.rect.x += delta;
         } else {
             copied.rect.y += delta;
         }
@@ -874,7 +956,7 @@ pub(super) fn split_fragment(
         let height = if axis.vertical { s.width } else { s.height };
         !height.is_auto() && !height.has_percentage()
     });
-    let filled = (cut.end - frag_flow).max(cut_local);
+    let filled = (cut.end - frag_flow).max(0.0);
     let (top_extent, bottom_extent) = match (goes_on, has_height) {
         (false, _) => (old_extent, 0.0),
         (true, true) => (filled.min(old_extent), (old_extent - filled).max(0.0)),
@@ -909,13 +991,27 @@ pub(super) fn split_fragment(
     if let Some(&deepest) = overflow.0.get(&frag_id) {
         overflow.0.insert(bottom_id, deepest);
     }
+    // Positions count from the left edge. With lines from right to left, that edge moves in the
+    // first piece and stays where it was in the second one.
+    let (top_shift, bottom_shift) = if axis.vertical && axis.reversed {
+        (top_extent - old_extent, 0.0)
+    } else {
+        (0.0, -cut_local)
+    };
+    if top_shift != 0.0 {
+        for &child in &top_children {
+            if let Some(child) = tree.get_mut(child) {
+                child.border_rect.x += top_shift;
+            }
+        }
+    }
     let mut top_payload = match evicted {
         Some(line_count) => FragmentPayload::EvictedInline { line_count },
-        None => push_lines(tree, &top_lines, 0.0, axis),
+        None => push_lines(tree, &top_lines, top_shift, axis),
     };
     let mut bottom_payload = match evicted {
         Some(line_count) => FragmentPayload::EvictedInline { line_count },
-        None => push_lines(tree, &bottom_lines, -cut_local, axis),
+        None => push_lines(tree, &bottom_lines, bottom_shift, axis),
     };
     if let FragmentPayload::Columns(index) = fragment.payload() {
         if top_lines.is_empty() && bottom_lines.is_empty() {
@@ -955,11 +1051,6 @@ pub(super) fn split_fragment(
                     node_id: Some(node),
                     ..
                 } => tree.register_inline_node_extra(*node, bottom_id),
-                LineItem::AtomicBox { fragment_id, .. } => {
-                    if let Some(node) = tree.get(*fragment_id).and_then(|f| f.node_id) {
-                        tree.register_inline_node_extra(node, bottom_id);
-                    }
-                }
                 _ => {}
             }
         }

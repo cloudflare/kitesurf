@@ -197,7 +197,8 @@ impl<'a> Lifter<'a> {
         let end = (flow + extent + grown).max(start);
         self.close(tree, current, start, end - start, &group);
         out.push(Piece::Flow(current, start));
-        grown
+        // Content after the box starts behind its last spanning box, however short the box is.
+        end - flow - extent
     }
 
     /// Give a piece its block size and the children that stay in it.

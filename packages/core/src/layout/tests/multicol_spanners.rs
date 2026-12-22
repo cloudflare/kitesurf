@@ -37,6 +37,94 @@ fn assert_spanned(columns: &str, wrapper: &str, content: &str, height: f32, want
 }
 
 #[test]
+fn content_follows_a_spanning_box_that_overflows_its_parent() {
+    let dom = page(
+        "<div style='columns:4;column-gap:0;width:400px' id=c><u style='height:0'><b></b>\
+         <b style='break-before:column;height:10px'></b>\
+         <b style='break-before:column;height:10px'></b><s style='height:10px'></s></u>\
+         <u id=t style='height:320px'></u></div>",
+    );
+    assert_eq!(client_rects(&dom, "#c")[0][3], 100.0);
+    let columns = [0.0, 100.0, 200.0, 300.0].map(|x| [x, 20.0, 100.0, 80.0]);
+    assert_eq!(client_rects(&dom, "#t"), columns);
+}
+
+/// Client rects of all boxes in three 50px columns, 60px high.
+fn assert_columns(style: &str, content: &str, want: &[Rect]) {
+    let html = format!(
+        "<div style='columns:3;column-gap:0;width:150px;height:60px;{style}'>{content}</div>"
+    );
+    assert_eq!(client_rects(&page(&html), "b,u"), want, "{html}");
+}
+
+#[test]
+fn a_margin_ends_with_its_column() {
+    let auto = "column-fill:auto";
+    let first = [0.0, 0.0, 50.0, 40.0];
+    let next = [50.0, 0.0, 50.0, 20.0];
+    for margin in [40, 90, 190] {
+        let content = format!("<b style='height:40px;margin-bottom:{margin}px'></b><b></b>");
+        assert_columns(auto, &content, &[first, next]);
+    }
+    let whole = [0.0, 0.0, 50.0, 60.0];
+    let long = "<b style='height:40px;margin-bottom:40px'></b>";
+    assert_columns(
+        auto,
+        &format!("<u>{long}<b></b></u>"),
+        &[whole, next, first, next],
+    );
+    let border = format!("<u style='border-bottom:1px solid'>{long}</u>");
+    assert_columns(auto, &border, &[whole, [50.0, 0.0, 50.0, 1.0], first]);
+    let padding = "<b style='height:40px'></b><u style='padding-top:10px'>\
+                   <b style='margin-top:50px'></b></u>";
+    let last = [100.0, 0.0, 50.0, 20.0];
+    let column = [50.0, 0.0, 50.0, 60.0];
+    assert_columns(auto, padding, &[first, column, last, last]);
+    // After a forced break the margin is kept.
+    let forced = "<b style='height:40px;margin-bottom:10px;break-after:column'></b>\
+                  <b style='margin-top:30px'></b>";
+    assert_columns(auto, forced, &[first, [50.0, 30.0, 50.0, 20.0]]);
+}
+
+#[test]
+fn a_float_keeps_its_margins_in_a_column() {
+    let float = "float:left;width:10px;height:20px;contain:size";
+    let dom = page(&format!(
+        "<div id=m><u class=f style='{float};margin:40px 0'></u></div>\
+         <div id=m style='width:50px'><u style='margin-bottom:-30px'></u>\
+         <u class=f style='{float};margin:40px 0 70px'></u></div>"
+    ));
+    let rects = client_rects(&dom, "#m, .f");
+    assert_eq!(rects[0][3], 100.0);
+    assert_eq!(rects[1], [0.0, 40.0, 10.0, 20.0]);
+    assert_eq!(rects[2][3], 100.0);
+    assert_eq!(rects[3], [0.0, 110.0, 10.0, 20.0]);
+    // The same in an ordinary block: a negative margin before it moves the float up.
+    let dom = page(&format!(
+        "<div style='overflow:hidden' id=c><u style='margin-bottom:-30px'></u>\
+         <u class=f style='{float};margin:40px 0 70px'></u></div>"
+    ));
+    let rects = client_rects(&dom, "#c, .f");
+    assert_eq!((rects[0][3], rects[1][1]), (100.0, 10.0));
+}
+
+#[test]
+fn lines_from_right_to_left_stay_in_their_columns() {
+    let dom = page(
+        "<div style='position:absolute;left:100px;top:50px;columns:2;column-gap:10px;\
+         inline-size:100px;line-height:20px;writing-mode:vertical-rl'><p style='margin:0'>\
+         <i class=i></i><br><i class=i></i><br><i class=i></i><br><i class=i></i></p></div>\
+         <style>.i{display:inline-block;width:20px;height:10px}</style>",
+    );
+    let rects = client_rects(&dom, ".i");
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0;
+    let want = [[120.0, 50.0], [100.0, 50.0], [120.0, 105.0], [100.0, 105.0]];
+    for (rect, want) in rects.iter().zip(want) {
+        assert!(near([rect[0], rect[1]], want), "{rects:?}");
+    }
+}
+
+#[test]
 fn a_spanning_box_cuts_the_boxes_around_it() {
     let half = [[0.0, 0.0, 100.0, 10.0], [100.0, 0.0, 100.0, 10.0]];
     let rest = [[0.0, 40.0, 100.0, 10.0], [100.0, 40.0, 100.0, 10.0]];

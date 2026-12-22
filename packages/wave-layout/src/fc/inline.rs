@@ -319,6 +319,7 @@ impl Edge {
 }
 #[derive(Clone, Copy)]
 pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId>, pub(super) symbol_marker: bool }
+fn is_out_of_flow(item: &Item) -> bool { matches!(item, Item::Oof(..) | Item::OofBlock(..)) }
 #[derive(Clone, Copy)]
 pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Ruby(BoxId, Option<NodeId>, BaselineShift, u32), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), Float(BoxId, f32, f32), Break(StyleId), FirstLineBreak(StyleId) }
 #[derive(Clone, Copy)]
@@ -3266,6 +3267,8 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
     // Floats that did not fit on their line, as a range of `items` that also covers other items.
     let mut waiting: Option<(usize, usize)> = None;
     let (mut index, mut block, mut count) = (0usize, 0.0f32, 0usize);
+    // The last run of out-of-flow boxes, so that a long run is only searched once.
+    let mut out_of_flow = 0..0usize;
     while index < items.len() {
         if let Some((from, to)) = waiting.take() {
             place_floats(&items[from..to], floats, frame, exclusions, block);
@@ -3323,9 +3326,13 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             // measured when nothing comes after it.
             let hangs = tail > 0.0 && matches!(item, Item::Edge(edge) if !edge.start);
             let trailing_break = if hangs || item.keeps_trailing(width) { tail } else { item.trailing() };
+            if is_out_of_flow(item) && !out_of_flow.contains(&index) {
+                out_of_flow = index..items[index..].iter().position(|item| !is_out_of_flow(item)).map_or(items.len(), |run| index + run);
+            }
             // Spaces and a forced break stay on the line of the box before them, even when that
-            // overflows.
-            let ends_line = item.is_forced_break() || (after_box && (width > 0.0 || item.mandatory()) && width <= trailing_break);
+            // overflows. So does an out-of-flow box with only a forced break or the end behind it.
+            let ends_line = item.is_forced_break() || (after_box && (width > 0.0 || item.mandatory()) && width <= trailing_break)
+                || (is_out_of_flow(item) && items.get(out_of_flow.end).is_none_or(Item::is_forced_break));
             let over = !ends_line
                 && !(hangs && after_end_edges(items, parts_pool, index).0 < items.len())
                 && used + width - trailing_break > band_width - first_indent + FIT_SLACK;
