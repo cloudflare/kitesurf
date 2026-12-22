@@ -33,9 +33,10 @@ use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_INDEX, HIDDEN_ITER_PROTO, HIDDEN_TARGET, Host, MAP_ENTRIES, MAP_KEYS,
-    MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, current_iterator_symbol,
-    define_method, get_dict_value, global_proto, hidden_slot_atom, is_callable_value, iter_result,
-    require_new, set_dict_entry, this_payload, update_dict_value, weak_map_store,
+    MAP_VALUES, METHOD_FLAGS, SET_ENTRIES, SET_VALUES, create_dict_proto, ctor_proto,
+    current_iterator_symbol, define_method, get_dict_value, global_proto, hidden_slot_atom,
+    is_callable_value, iter_result, require_new, set_dict_entry, this_payload, update_dict_value,
+    weak_map_store,
 };
 
 type MapEntry = (Value, Value);
@@ -66,7 +67,7 @@ fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
 
 fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Map")?;
-    let proto = global_proto(vm, host, "Map")?;
+    let proto = ctor_proto(vm, host, this, "Map")?;
     let base = vm.enter_roots();
     let map = alloc_map_instance(vm, proto);
     vm.root_temp(map);
@@ -110,7 +111,7 @@ fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
 
 fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "Set")?;
-    let proto = global_proto(vm, host, "Set")?;
+    let proto = ctor_proto(vm, host, this, "Set")?;
     let base = vm.enter_roots();
     let set = alloc_set_instance(vm, proto, SetData::default());
     vm.root_temp(set);

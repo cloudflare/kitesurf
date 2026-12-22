@@ -21,9 +21,6 @@ use super::frame::{
 use super::Vm;
 use super::property::{Entry, MISSING, find_private, own_private};
 use super::{OpResult, ReturnOutcome, exception, property, property_cold, upvalue};
-const TAG_ARRAY_BUFFER: u64 = 0x201;
-const TAG_SHARED_ARRAY_BUFFER: u64 = 0x202;
-const TAG_DATA_VIEW: u64 = 0x203;
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
@@ -533,18 +530,6 @@ fn construct_with_target(
         )),
     }
 }
-// `typed_array::view::to_index` caps at u32::MAX, but array buffer lengths
-// up to MAX_SAFE_INTEGER are valid until allocation, after prototype lookup.
-fn large_buffer_length_checks_prototype_first(header: ObjHeader, args: &[Value]) -> bool {
-    if !matches!(header.payload, TAG_ARRAY_BUFFER | TAG_SHARED_ARRAY_BUFFER) {
-        return false;
-    }
-    let Some(number) = args.first().copied().and_then(Value::as_f64) else {
-        return false;
-    };
-    let truncated = number.trunc();
-    truncated > f64::from(u32::MAX) && truncated <= 9_007_199_254_740_991.0
-}
 /// Resolves `new_target.prototype`, falling back to its constructor's prototype.
 fn new_target_prototype_getter(
     vm: &mut Vm,
@@ -651,15 +636,10 @@ fn construct_native(
             "native function is missing",
         ));
     };
-    let is_object_ctor = core::ptr::fn_addr_eq(
-        native.func,
-        crate::builtins::object::object_ctor as crate::vm::NativeFnPtr,
-    );
-    let needs_context = new_target.to_bits() != callee.to_bits()
-        && (matches!(
-            header.payload,
-            TAG_ARRAY_BUFFER | TAG_SHARED_ARRAY_BUFFER | TAG_DATA_VIEW
-        ) || is_object_ctor);
+    // TypedArray constructors keep the old path until their argument-dependent
+    // prototype lookup order is fixed.
+    let needs_context =
+        new_target.to_bits() != callee.to_bits() && !matches!(header.payload, 0x100..=0x10B);
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
             return Err(JsError::new(
@@ -668,10 +648,6 @@ fn construct_native(
             ));
         };
         return with_roots(vm, |vm| {
-            if large_buffer_length_checks_prototype_first(header, args) {
-                let proto = property::get_property(vm, host, new_target, vm.atom_prototype)?;
-                let _ = proto;
-            }
             let context = new_target_context(vm, host, callee_id, header, new_target)?;
             vm.root_temp(context);
             let result = (native.func)(vm, host, context, args)?;
@@ -685,9 +661,6 @@ fn construct_native(
         });
     }
     let result = (native.func)(vm, host, callee, args)?;
-    if new_target.to_bits() != callee.to_bits() {
-        apply_new_target_prototype(vm, host, result, new_target)?;
-    }
     Ok(result)
 }
 fn apply_new_target_prototype(

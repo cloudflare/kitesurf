@@ -164,6 +164,14 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
         .ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
 
+pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -> R<ObjectId> {
+    let proto_atom = vm.atoms.intern("prototype");
+    if let Some(id) = get_property(vm, host, this, proto_atom)?.as_object() {
+        return Ok(id);
+    }
+    global_proto(vm, host, name)
+}
+
 pub(super) fn current_iterator_symbol(vm: &mut Vm, host: Host<'_>) -> SymbolId {
     let symbol_atom = vm.atoms.intern("Symbol");
     let Some(binding) = vm.global_binding(symbol_atom) else {
@@ -341,7 +349,7 @@ fn alloc_weak_set(vm: &mut Vm, proto: ObjectId) -> Value {
 
 fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "WeakMap")?;
-    let proto = global_proto(vm, host, "WeakMap")?;
+    let proto = ctor_proto(vm, host, this, "WeakMap")?;
     let base = vm.enter_roots();
     let map = alloc_weak_map(vm, proto);
     vm.root_temp(map);
@@ -452,7 +460,7 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
 
 fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "WeakSet")?;
-    let proto = global_proto(vm, host, "WeakSet")?;
+    let proto = ctor_proto(vm, host, this, "WeakSet")?;
     let base = vm.enter_roots();
     let set = alloc_weak_set(vm, proto);
     vm.root_temp(set);
@@ -543,7 +551,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     if !can_be_held_weakly(vm, target) {
         return Err(err(ErrorKind::TypeError, "Invalid target for WeakRef"));
     }
-    let proto = global_proto(vm, host, "WeakRef")?;
+    let proto = ctor_proto(vm, host, this, "WeakRef")?;
     vm.keep_for_job(target);
     let raw = vm.heap.weak_refs.alloc_raw(WeakRefData {
         target: Some(target),
@@ -583,7 +591,7 @@ fn finalization_registry_ctor(
             "FinalizationRegistry cleanup not callable",
         ));
     }
-    let proto = global_proto(vm, host, "FinalizationRegistry")?;
+    let proto = ctor_proto(vm, host, this, "FinalizationRegistry")?;
     let base = vm.enter_roots();
     vm.root_temp(callback);
     let payload_raw = vm
@@ -766,4 +774,84 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
             ("cleanupSome", super::finalization::cleanup_some),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn constructors_read_new_target_prototype_before_arguments() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "class M extends Map { set(k,v){ return super.set(k,v*2) } }; var m=new M([[1,2]]); [m.get(1), m instanceof M, Object.getPrototypeOf(m)===M.prototype].join()",
+                "4,true,true",
+            ),
+            (
+                "class S extends Set { add(v){ return super.add(v*2) } }; var s=new S([1]); s.has(2)",
+                "true",
+            ),
+            (
+                "class W extends WeakMap { set(k,v){ return super.set(k,v*2) } }; var k={}; var m=new W([[k,2]]); m.get(k)",
+                "4",
+            ),
+            (
+                "class W extends WeakSet { add(v){ return super.add(v) } }; var o={}; var s=new W([o]); s.has(o)",
+                "true",
+            ),
+            (
+                "class M extends Map { set(){ throw 'setter throws' } }; var closed=false; var it={ [Symbol.iterator](){ return { next(){ return {value:['k','v'],done:false}; }, return(){ closed=true; return {}; } }; } }; var out='none'; try { new M(it); } catch(e) { out=String(e); } [out, closed].join()",
+                "setter throws,true",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); var proto=Object.create(Map.prototype); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return proto;}}); var it={ get [Symbol.iterator](){ log.push('iter'); return function(){ return { next: function(){ return {done:true}; } }; }; } }; Reflect.construct(Map,[it],nt); log.join()",
+                "proto,iter",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return 5;}}); var m=Reflect.construct(Map,[],nt); Object.getPrototypeOf(m)===Map.prototype",
+                "true",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(WeakRef,[{}],nt))===Array.prototype",
+                "true",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(FinalizationRegistry,[function(){}],nt))===Array.prototype",
+                "true",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(DisposableStack,[],nt))===Array.prototype",
+                "true",
+            ),
+            (
+                "var nt=(function(){}).bind(null); var calls=0; Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); var out; try{Reflect.construct(DisposableStack,[],nt); out='no';}catch(e){out=e.message;} [out,calls].join()",
+                "boom,1",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Error.prototype;}}); Reflect.construct(Error,[{toString:function(){log.push('msg'); return 'm';}},{get cause(){log.push('cause'); return 1;}}],nt); log.join()",
+                "proto,msg,cause",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return SuppressedError.prototype;}}); Reflect.construct(SuppressedError,[{},{},{toString:function(){log.push('msg'); return 'm';}},{get cause(){log.push('cause'); return 1;}}],nt); log.join()",
+                "proto,msg",
+            ),
+            (
+                "var order=0; function ao(n){ if(order!==n) throw new Error('order '+order+' expected '+n); order++; } var proxy=new Proxy(Error,{get:function(t,k){ if(k==='prototype'){ ao(0); return Error.prototype;} return t[k]; }}); new proxy({toString:function(){ao(1); return 'Argument';}}); order",
+                "2",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return AggregateError.prototype;}}); Reflect.construct(AggregateError,[[],[],{get cause(){log.push('cause'); return 1;}}],nt); log.join()",
+                "proto,cause",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return ArrayBuffer.prototype;}}); var opts={get maxByteLength(){log.push('max'); return undefined;}}; try{Reflect.construct(ArrayBuffer,[4294967297,opts],nt)}catch(e){log.push(e.name)}; log.join()",
+                "max,proto,RangeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }
