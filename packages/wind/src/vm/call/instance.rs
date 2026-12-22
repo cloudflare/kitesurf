@@ -179,12 +179,19 @@ mod tests {
     /// captured in the old place.
     #[test]
     fn constructors_find_captured_variables_while_the_heap_grows() {
+        // The gc_zeal build collects before every allocation, so many objects take minutes there.
+        let count = if cfg!(feature = "gc_zeal") {
+            300
+        } else {
+            100_000
+        };
         let source = "(() => {
             const make = (k) => function C() { this.a = k };
             const C = make(7), keep = [];
-            for (let i = 0; i < 100000; i++) keep.push(new C());
+            for (let i = 0; i < COUNT; i++) keep.push(new C());
             return keep.every((object) => object.a === 7);
-        })()";
-        assert_eq!(crate::eval_fresh(source).expect("run"), "true");
+        })()"
+            .replace("COUNT", &count.to_string());
+        assert_eq!(crate::eval_fresh(&source).expect("run"), "true");
     }
 }
