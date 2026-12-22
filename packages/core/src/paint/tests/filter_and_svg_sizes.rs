@@ -183,3 +183,13 @@ fn svg_image_synthesizes_viewbox_and_honors_preserve_aspect() {
         assert_eq!(got, Some(want), "{attrs}");
     }
 }
+
+#[test]
+fn an_svg_data_url_that_starts_with_a_comment_paints() {
+    let html = r##"<!DOCTYPE html><style>html,body{margin:0}
+      div{width:40px;height:40px;background-image:url("data:image/svg+xml,%3C!-- size --%3E%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='100%25' height='100%25' fill='%23008000'/%3E%3C/svg%3E")}
+    </style><div></div>"##;
+    let pixels = render(html, 80, 80);
+    assert_color(&pixels, 80, 20, 20, [0, 128, 0], "inside the box");
+    assert_color(&pixels, 80, 60, 20, [255, 255, 255], "beside the box");
+}
