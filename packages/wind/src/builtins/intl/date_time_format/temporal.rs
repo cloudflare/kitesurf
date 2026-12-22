@@ -5,21 +5,23 @@
 //! Temporal object formatting and `toLocaleString` overrides.
 
 use super::format::{
-    assemble_parts, calendar_month_name, local_components, localize, month_number_text,
+    assemble_parts, calendar_month_name, local_components, push_day, push_full_year,
+    push_month_number, push_short_year,
 };
 #[cfg(feature = "temporal")]
-use super::methods::{format_config_parts, join_parts};
+use super::methods::format_config_parts;
 #[cfg(feature = "temporal")]
 use super::build_config;
 use super::{Config, DateParts};
 use crate::builtins::date_math;
+use crate::builtins::intl::parts::Parts;
 #[cfg(feature = "temporal")]
 use crate::builtins::intl::{Host, get_global_value};
 #[cfg(feature = "temporal")]
 use crate::builtins::temporal;
 use crate::builtins::{R, err, to_num};
 #[cfg(feature = "temporal")]
-use crate::builtins::{arg, sval, with_roots};
+use crate::builtins::{arg, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -42,6 +44,7 @@ impl TemporalKind {
 }
 #[cfg(feature = "temporal")]
 pub(super) fn temporal_kind(vm: &Vm, value: Value) -> Option<TemporalKind> {
+    temporal::value_tag(vm, value)?;
     if temporal::instance_state(vm, value, temporal::TAG_INSTANT).is_some() {
         return Some(TemporalKind::Instant);
     }
@@ -361,64 +364,43 @@ fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
     }
     Ok(c)
 }
-fn temporal_date_style_parts(
-    config: &Config,
-    kind: TemporalKind,
-    parts: DateParts,
-) -> Vec<(String, String)> {
-    let localize_text = |text: &str| localize(text, &config.numbering_system);
-    let push = |out: &mut Vec<(String, String)>, kind: &str, text: String| {
-        out.push((kind.to_owned(), text));
-    };
-    let mut out = Vec::new();
-    let display_year = parts.cal_era_year;
+fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DateParts) -> Parts {
+    let mut out = Parts::default();
     let month_long = calendar_month_name(config, &parts, "long");
     let month_short = calendar_month_name(config, &parts, "short");
     match kind {
         TemporalKind::YearMonth => match config.date_style.as_str() {
             "full" | "long" => {
-                push(&mut out, "month", month_long);
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "year", localize_text(&display_year.to_string()));
+                out.push("month", &month_long);
+                out.push("literal", " ");
+                push_full_year(&mut out, config, &parts);
             }
             "medium" => {
-                push(&mut out, "month", month_short);
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "year", localize_text(&display_year.to_string()));
+                out.push("month", &month_short);
+                out.push("literal", " ");
+                push_full_year(&mut out, config, &parts);
             }
             _ => {
-                push(
-                    &mut out,
-                    "month",
-                    localize_text(&month_number_text(config, &parts)),
-                );
-                push(&mut out, "literal", "/".to_owned());
-                push(
-                    &mut out,
-                    "year",
-                    localize_text(&format!("{:02}", display_year.rem_euclid(100))),
-                );
+                push_month_number(&mut out, config, &parts);
+                out.push("literal", "/");
+                push_short_year(&mut out, config, &parts);
             }
         },
         TemporalKind::MonthDay => match config.date_style.as_str() {
             "full" | "long" => {
-                push(&mut out, "month", month_long);
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+                out.push("month", &month_long);
+                out.push("literal", " ");
+                push_day(&mut out, config, &parts);
             }
             "medium" => {
-                push(&mut out, "month", month_short);
-                push(&mut out, "literal", " ".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+                out.push("month", &month_short);
+                out.push("literal", " ");
+                push_day(&mut out, config, &parts);
             }
             _ => {
-                push(
-                    &mut out,
-                    "month",
-                    localize_text(&month_number_text(config, &parts)),
-                );
-                push(&mut out, "literal", "/".to_owned());
-                push(&mut out, "day", localize_text(&parts.cal_day.to_string()));
+                push_month_number(&mut out, config, &parts);
+                out.push("literal", "/");
+                push_day(&mut out, config, &parts);
             }
         },
         _ => {}
@@ -467,7 +449,7 @@ pub(super) fn format_temporal_value(
     config: &Config,
     value: Value,
     kind: TemporalKind,
-) -> R<(Vec<(String, String)>, f64)> {
+) -> R<(Parts, f64)> {
     if matches!(kind, TemporalKind::Zoned) {
         return Err(err(
             ErrorKind::TypeError,
@@ -608,10 +590,10 @@ fn temporal_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
             zdt.millisecond(),
         );
         let out = assemble_parts(&prepared, parts, true);
-        return Ok(sval(vm, &join_parts(&out)));
+        return Ok(out.into_value(vm));
     }
     let parts = format_config_parts(vm, host, &config, this)?;
-    Ok(sval(vm, &join_parts(&parts)))
+    Ok(parts.into_value(vm))
 }
 #[cfg(feature = "temporal")]
 fn duration_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

@@ -8,6 +8,8 @@ mod format;
 mod methods;
 mod temporal;
 
+use self::format::{date_digits, zone_offset_minutes};
+pub(super) use self::methods::to_locale_string;
 use self::methods::{
     format_getter, format_range, format_range_to_parts, format_to_parts, resolved_options,
     supported_locales_of,
@@ -16,8 +18,9 @@ use super::{
     BRAND_DATE_TIME_FORMAT, CALENDARS, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method,
     canonicalize_locale_list, canonicalize_tag, canonicalize_uvalue, finish_instance,
     get_option_bool, get_option_enum, get_option_number, get_option_string, install_constructor,
-    join_fields, object_proto, options_object, receiver_for_call, sorted_list, split_fields,
+    join_fields, object_proto, options_object, receiver_for_call, split_fields, tables,
 };
+use super::parts::Digits;
 use crate::builtins::date_math;
 use crate::builtins::{R, arg, err, to_num};
 use crate::error::ErrorKind;
@@ -50,6 +53,10 @@ struct Config {
     default_date: bool,
     hour12_opt: String,
     hour_cycle_opt: String,
+    /// These two follow from the names above and are not part of the state.
+    /// Every date needs them, and finding them means to compare those names with long lists.
+    digits: Digits,
+    offset_minutes: i64,
 }
 
 impl Config {
@@ -107,6 +114,8 @@ impl Config {
             default_date: get(20) == "true",
             hour12_opt: get(21),
             hour_cycle_opt: get(22),
+            digits: date_digits(&get(2)),
+            offset_minutes: zone_offset_minutes(&get(3)),
         }
     }
 }
@@ -247,7 +256,7 @@ fn supported_calendar(raw: &str) -> Option<String> {
     let canonical = canonicalize_uvalue("ca", raw);
     let resolved = match canonical.as_str() {
         "islamic" | "islamic-rgsa" => "islamic-civil",
-        other if sorted_list(CALENDARS).contains(&other) => other,
+        other if tables::lists(CALENDARS, other) => other,
         _ => return None,
     };
     Some(resolved.to_owned())
@@ -267,13 +276,13 @@ fn calendar_name(locale_ca: Option<String>, option: Option<String>) -> (String, 
 }
 fn numbering_system_name(locale_nu: Option<String>, option: Option<String>) -> (String, bool) {
     if let Some(option) = option
-        && sorted_list(NUMBERING_SYSTEMS).contains(&option.as_str())
+        && tables::lists(NUMBERING_SYSTEMS, &option)
     {
         let keep = locale_nu.as_deref() == Some(option.as_str());
         return (option, keep);
     }
     if let Some(ext) = locale_nu
-        && sorted_list(NUMBERING_SYSTEMS).contains(&ext.as_str())
+        && tables::lists(NUMBERING_SYSTEMS, &ext)
     {
         return (ext, true);
     }
@@ -510,6 +519,8 @@ fn build_config(
         .unwrap_or_default();
     let hour_cycle_opt = hour_cycle_option.clone().unwrap_or_default();
     Ok(Config {
+        digits: date_digits(&numbering_system),
+        offset_minutes: zone_offset_minutes(&time_zone),
         locale: resolved_locale.to_string(),
         calendar,
         numbering_system,

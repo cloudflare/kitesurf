@@ -2,23 +2,25 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `Intl.NumberFormat` value parsing and part formatting.
+//! What `Intl.NumberFormat` prepares for its options, and how it formats a number with that.
+//! The other formatters write their numbers in the same way.
 
-use super::canonicalize_tag;
-use super::decimal::{Decimal, decimal_to_f64, format_number_parts, parse_decimal_text, zero_decimal};
-use super::{Config, digit_map, localize_digits};
-use crate::builtins::number_ops::number_to_string;
+use core::cell::OnceCell;
+use std::rc::Rc;
+
+use super::super::misc::{PluralOptions, Rules};
+use super::super::parts::{Digits, Parts, digits_of};
+use super::super::{LocaleId, formatter, parsed_locale};
+use super::decimal::{Decimal, Limits, Rounded, decimal_to_f64, parse_decimal_text};
+use super::{Config, DIGITS};
 use crate::builtins::{R, to_num, to_text};
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
 
-fn percent_needs_nbsp(locale: &str) -> bool {
-    let Some(parsed) = canonicalize_tag(locale) else {
-        return false;
-    };
-    let region = parsed.region.as_deref().unwrap_or("");
-    match parsed.language.as_str() {
+fn percent_needs_nbsp(locale: &LocaleId) -> bool {
+    let region = locale.region.as_deref().unwrap_or("");
+    match locale.language.as_str() {
         "de" => !matches!(region, "CH" | "LI"),
         "fr" => region != "CH",
         "es" => matches!(region, "" | "ES" | "IC" | "EA" | "GQ" | "CA"),
@@ -29,17 +31,92 @@ fn percent_needs_nbsp(locale: &str) -> bool {
     }
 }
 
-#[derive(Clone, Debug)]
+/// How a locale separates digits.
+/// Indian groups have two digits, except for the last one.
+struct Separators {
+    decimal: &'static str,
+    group: &'static str,
+    indian: bool,
+}
+
+impl Separators {
+    fn of(locale: &LocaleId) -> Self {
+        let region = locale.region.as_deref().unwrap_or("");
+        let (decimal, group) = match locale.language.as_str() {
+            "pt" if region == "PT" => (",", "\u{a0}"),
+            "pl" => (",", "\u{a0}"),
+            "de" | "fr" | "es" | "it" | "pt" | "nl" | "cs" | "sk" | "hu" | "ro" | "id" | "vi"
+            | "tr" | "da" | "fi" | "no" | "nb" | "nn" | "sv" | "is" | "hr" | "sr" | "sl" => {
+                (",", ".")
+            }
+            "ar" | "fa" | "ur" | "ps" => ("\u{66b}", "\u{66c}"),
+            _ => (".", ","),
+        };
+        Self {
+            decimal,
+            group,
+            indian: locale.language == "en" && region == "IN",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Special {
     Nan,
     Inf,
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct ParsedValue {
     negative: bool,
     pub(super) special: Option<Special>,
     dec: Decimal,
     pub(super) approx: f64,
+}
+
+impl ParsedValue {
+    pub(super) fn of(number: f64) -> Self {
+        let special = if number.is_nan() {
+            Some(Special::Nan)
+        } else {
+            number.is_infinite().then_some(Special::Inf)
+        };
+        Self {
+            negative: number.is_sign_negative() && !number.is_nan(),
+            special,
+            dec: match special {
+                Some(_) => Decimal::zero(),
+                None => Decimal::of(number.abs()),
+            },
+            approx: number,
+        }
+    }
+
+    fn of_decimal(negative: bool, dec: Decimal) -> Self {
+        Self {
+            negative,
+            special: None,
+            approx: decimal_to_f64(&dec) * if negative { -1.0 } else { 1.0 },
+            dec,
+        }
+    }
+
+    /// Reads text in decimal notation, which can have more digits than a Number keeps.
+    /// Everything else, such as hexadecimal numbers, has to be converted to a Number.
+    pub(super) fn of_text(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text == "NaN" {
+            return Some(Self::of(f64::NAN));
+        }
+        let (negative, body) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.strip_prefix('+').unwrap_or(text)),
+        };
+        if body == "Infinity" {
+            let infinity = f64::INFINITY;
+            return Some(Self::of(if negative { -infinity } else { infinity }));
+        }
+        parse_decimal_text(body).map(|dec| Self::of_decimal(negative, dec))
+    }
 }
 
 pub(super) fn parse_math_value(
@@ -48,445 +125,401 @@ pub(super) fn parse_math_value(
     value: Value,
 ) -> R<ParsedValue> {
     if let Some(id) = value.as_bigint() {
-        let text = vm
-            .heap
-            .bigint(id)
-            .map(|big| big.to_string())
-            .unwrap_or_else(|| "0".to_owned());
+        let text = vm.heap.bigint(id).map(|big| big.to_string());
+        let text = text.as_deref().unwrap_or("0");
         let negative = text.starts_with('-');
-        let body = text.strip_prefix('-').unwrap_or(&text);
-        let dec = parse_decimal_text(body).unwrap_or_else(zero_decimal);
-        let approx = decimal_to_f64(&dec) * if negative { -1.0 } else { 1.0 };
-        return Ok(ParsedValue {
-            negative,
-            special: None,
-            dec,
-            approx,
-        });
+        let dec = parse_decimal_text(text).unwrap_or_else(Decimal::zero);
+        return Ok(ParsedValue::of_decimal(negative, dec));
     }
-    if value.is_string() {
-        let text = to_text(vm, host, value)?;
-        let trimmed = text.trim();
-        if trimmed == "NaN" {
-            return Ok(ParsedValue {
-                negative: false,
-                special: Some(Special::Nan),
-                dec: zero_decimal(),
-                approx: f64::NAN,
-            });
-        }
-        let (negative, body) = if let Some(rest) = trimmed.strip_prefix('-') {
-            (true, rest)
-        } else if let Some(rest) = trimmed.strip_prefix('+') {
-            (false, rest)
-        } else {
-            (false, trimmed)
-        };
-        if body == "Infinity" {
-            let approx = if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-            return Ok(ParsedValue {
-                negative,
-                special: Some(Special::Inf),
-                dec: zero_decimal(),
-                approx,
-            });
-        }
-        if let Some(dec) = parse_decimal_text(body) {
-            let approx = decimal_to_f64(&dec) * if negative { -1.0 } else { 1.0 };
-            return Ok(ParsedValue {
-                negative,
-                special: None,
-                dec,
-                approx,
-            });
-        }
+    if value.is_string()
+        && let Some(parsed) = ParsedValue::of_text(&to_text(vm, host, value)?)
+    {
+        return Ok(parsed);
     }
-    let number = to_num(vm, host, value)?;
-    let negative = number.is_sign_negative() && !number.is_nan();
-    let special = if number.is_nan() {
-        Some(Special::Nan)
-    } else if number.is_infinite() {
-        Some(Special::Inf)
-    } else {
-        None
-    };
-    let dec = if special.is_some() {
-        zero_decimal()
-    } else {
-        parse_decimal_text(&number_to_string(number.abs(), 10)).unwrap_or_else(zero_decimal)
-    };
-    Ok(ParsedValue {
-        negative,
-        special,
-        dec,
-        approx: number,
-    })
+    to_num(vm, host, value).map(ParsedValue::of)
 }
 
-pub(super) fn format_parts(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    config: &Config,
-    value: Value,
-) -> R<(Vec<(String, String)>, f64)> {
-    let parsed = parse_math_value(vm, host, value)?;
-    Ok((format_parsed_parts(config, &parsed), parsed.approx))
+/// A power of a thousand, or of another number, that compact notation writes as a word.
+/// The gap is what separates the word from the number, and can be empty.
+struct Scale {
+    exponent: i32,
+    gap: &'static str,
+    word: &'static str,
 }
 
-pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<(String, String)> {
-    let mut parts: Vec<(String, String)> = Vec::new();
-    let mut before_sign: Vec<(String, String)> = Vec::new();
-    let is_nan = matches!(parsed.special, Some(Special::Nan));
-    let is_inf = matches!(parsed.special, Some(Special::Inf));
-    if is_nan || is_inf {
-        let sign_kind = if is_nan {
-            if config.sign_display == "always" {
-                Some("plusSign")
-            } else {
-                None
-            }
-        } else if config.sign_display == "never" {
-            None
-        } else if parsed.negative {
-            Some("minusSign")
-        } else if matches!(config.sign_display.as_str(), "always" | "exceptZero") {
-            Some("plusSign")
-        } else {
-            None
-        };
-        if let Some(kind) = sign_kind {
-            parts.push((
-                kind.to_owned(),
-                if kind == "minusSign" { "-" } else { "+" }.to_owned(),
-            ));
-        }
-        let map = digit_map(&config.numbering_system);
-        let parsed_locale = canonicalize_tag(&config.locale);
-        let traditional_chinese = parsed_locale.as_ref().is_some_and(|locale| {
-            locale.language == "zh" && locale.region.as_deref() == Some("TW")
-        });
-        let (kind, text) = if is_nan {
-            (
-                "nan",
-                if traditional_chinese {
-                    "非數值".to_owned()
-                } else {
-                    "NaN".to_owned()
-                },
-            )
-        } else {
-            ("infinity", localize_digits("∞", &map))
-        };
-        parts.push((kind.to_owned(), text));
-        if config.style == "percent" {
-            if percent_needs_nbsp(&config.locale) {
-                parts.push(("literal".to_owned(), "\u{a0}".to_owned()));
-            }
-            parts.push(("percentSign".to_owned(), "%".to_owned()));
-        }
-        return parts;
+/// A formatter with everything that depends on its options alone. Without this, each number
+/// would need a dozen lookups by the text of the locale.
+pub(in crate::builtins::intl) struct NumberFormatter {
+    pub(super) config: Config,
+    pub(super) locale: Rc<LocaleId>,
+    digits: Digits,
+    separators: Separators,
+    percent_space: bool,
+    /// The longest integer that is not split into groups.
+    /// Without grouping, no integer is longer.
+    ungrouped: usize,
+    /// The unit of compound names that start with it, as in Japanese.
+    /// It comes before the sign.
+    lead: Parts,
+    before: Parts,
+    after: Parts,
+    /// The unit for numbers in the plural category "one", and for all other numbers.
+    /// Most languages use one short form for both.
+    units: [Parts; 2],
+    rules: OnceCell<Rules>,
+}
+
+impl NumberFormatter {
+    pub(super) fn read(state: &str) -> Self {
+        Self::new(Config::decode(state))
     }
-    let negative = parsed.negative;
-    let original_approx = parsed.approx.abs();
-    let mut working_dec = parsed.dec.clone();
-    let mut working_approx = original_approx;
-    let mut prefix: Vec<(String, String)> = Vec::new();
-    let mut suffix: Vec<(String, String)> = Vec::new();
-    let mut notation_parts: Vec<(String, String)> = Vec::new();
-    let mut number_config = config.clone();
-    if config.style == "percent" {
-        working_dec.point += 2;
-        working_approx *= 100.0;
-        if percent_needs_nbsp(&config.locale) {
-            suffix.push(("literal".to_owned(), "\u{a0}".to_owned()));
+
+    fn new(config: Config) -> Self {
+        let locale = parsed_locale(&config.locale);
+        let polish = config.locale.split('-').next() == Some("pl");
+        let mut formatter = Self {
+            digits: digits_of(DIGITS, &config.numbering_system),
+            separators: Separators::of(&locale),
+            percent_space: percent_needs_nbsp(&locale),
+            ungrouped: match config.use_grouping {
+                "false" => usize::MAX,
+                "always" => 3,
+                "min2" => 4,
+                _ if polish => 4,
+                _ => 3,
+            },
+            lead: Parts::default(),
+            before: Parts::default(),
+            after: Parts::default(),
+            units: Default::default(),
+            rules: OnceCell::new(),
+            config,
+            locale,
+        };
+        match formatter.config.style {
+            "currency" => formatter.prepare_currency(),
+            "unit" => formatter.prepare_unit(),
+            _ => {}
         }
-        suffix.push(("percentSign".to_owned(), "%".to_owned()));
+        formatter
     }
-    if config.notation == "compact" && working_approx >= 1000.0 {
-        let parsed_locale = canonicalize_tag(&config.locale);
-        let language = parsed_locale
-            .as_ref()
-            .map(|locale| locale.language.as_str())
-            .unwrap_or("en");
-        let region = parsed_locale
-            .as_ref()
-            .and_then(|locale| locale.region.clone())
-            .unwrap_or_default();
-        let indian = language == "en" && region == "IN";
-        let mut scaled = false;
-        if language == "de" {
-            if config.compact_display == "long" {
-                let exponent = ((working_approx.log10() / 3.0).floor() as i32 * 3).clamp(3, 12);
-                let scaled_value = original_approx / 10f64.powi(exponent);
-                working_approx /= 10f64.powi(exponent);
-                working_dec.point -= exponent;
-                let category = super::super::misc::plural_operands::select_default(
-                    &config.locale,
-                    "cardinal",
-                    scaled_value,
-                );
-                let singular = category == "one";
-                let long = match exponent {
+
+    /// A formatter for plain numbers without a sign and with up to three fraction digits.
+    /// `Intl.RelativeTimeFormat` writes its sign as a word.
+    pub(in crate::builtins::intl) fn unsigned(locale: &str, numbering_system: &str) -> Self {
+        Self::new(Config {
+            sign_display: "never",
+            ..Config::plain(locale, numbering_system)
+        })
+    }
+
+    fn region(&self) -> &str {
+        self.locale.region.as_deref().unwrap_or("")
+    }
+
+    pub(in crate::builtins::intl) fn rules(&self) -> &Rules {
+        self.rules
+            .get_or_init(|| Rules::new(&self.locale.language, self.region(), false))
+    }
+
+    fn prepare_currency(&mut self) {
+        let config = &self.config;
+        let (symbol, is_code) = currency_display_text(config, &self.locale.language);
+        let western_prefix = matches!(self.locale.language.as_str(), "en" | "zh" | "ja" | "ko");
+        if is_code || (western_prefix && symbol != config.currency) {
+            self.before.push("currency", symbol);
+            if is_code && !symbol.is_empty() {
+                self.before.push("literal", " ");
+            }
+        } else {
+            if !western_prefix {
+                self.after.push("literal", "\u{a0}");
+            }
+            self.after.push("currency", symbol);
+        }
+    }
+
+    fn prepare_unit(&mut self) {
+        let config = &self.config;
+        let long = config.unit_display == "long";
+        if config.unit == "kilometer-per-hour"
+            && let Some((lead, parts)) = localized_speed(&self.locale, long)
+        {
+            for unit in &mut self.units {
+                for &text in parts {
+                    let kind = if text == " " { "literal" } else { "unit" };
+                    unit.push(kind, text);
+                }
+            }
+            if !lead.is_empty() {
+                self.lead.push("unit", lead);
+                self.lead.push("literal", " ");
+            }
+            return;
+        }
+        for (unit, one) in self.units.iter_mut().zip([true, false]) {
+            let (text, space) = unit_display_text(config, one);
+            if space {
+                unit.push("literal", " ");
+            }
+            unit.push("unit", &text);
+        }
+    }
+
+    fn unit_for(&self, number: f64) -> &Parts {
+        let [one, other] = &self.units;
+        if one != other && self.plural_category(number) == "one" {
+            one
+        } else {
+            other
+        }
+    }
+
+    fn plural_category(&self, number: f64) -> &'static str {
+        let (config, limits) = (&self.config, self.config.limits);
+        let compact_auto = config.notation == "compact"
+            && limits.min_sig == 0
+            && limits.max_sig == 0
+            && limits.min_frac == 0
+            && limits.max_frac == 3
+            && limits.priority == "auto"
+            && limits.increment == 1;
+        let options = PluralOptions {
+            notation: config.notation,
+            limits,
+            compact_auto,
+        };
+        options.select(self.rules(), &self.locale, number)
+    }
+
+    /// Finds the word for a large number in compact notation. `size` is the number to write, and
+    /// `original` the one before it became a percentage.
+    fn compact_scale(&self, size: f64, original: f64) -> Option<Scale> {
+        let long = self.config.compact_display == "long";
+        let thousands = |least: i32| ((size.log10() / 3.0).floor() as i32 * 3).clamp(least, 12);
+        let scale = |exponent, gap, word| {
+            Some(Scale {
+                exponent,
+                gap,
+                word,
+            })
+        };
+        match self.locale.language.as_str() {
+            "de" if long => {
+                let exponent = thousands(3);
+                let number = original / 10f64.powi(exponent);
+                let options = PluralOptions::DEFAULT;
+                let one = options.select(self.rules(), &self.locale, number) == "one";
+                let word = match exponent {
                     3 => "Tausend",
-                    6 if singular => "Million",
+                    6 if one => "Million",
                     6 => "Millionen",
-                    9 if singular => "Milliarde",
+                    9 if one => "Milliarde",
                     9 => "Milliarden",
-                    _ if singular => "Billion",
+                    _ if one => "Billion",
                     _ => "Billionen",
                 };
-                suffix.push(("literal".to_owned(), " ".to_owned()));
-                suffix.push(("compact".to_owned(), long.to_owned()));
-                scaled = true;
-            } else if working_approx >= 1_000_000.0 {
-                let exponent = ((working_approx.log10() / 3.0).floor() as i32 * 3).clamp(6, 12);
-                working_approx /= 10f64.powi(exponent);
-                working_dec.point -= exponent;
-                let short = match exponent {
-                    6 => "Mio.",
-                    9 => "Mrd.",
-                    _ => "Bio.",
+                scale(exponent, " ", word)
+            }
+            "de" if size >= 1e6 => match thousands(6) {
+                6 => scale(6, "\u{a0}", "Mio."),
+                9 => scale(9, "\u{a0}", "Mrd."),
+                exponent => scale(exponent, "\u{a0}", "Bio."),
+            },
+            "de" => None,
+            "ko" if size >= 1e12 => scale(12, "", "조"),
+            "ko" if size >= 1e8 => scale(8, "", "억"),
+            "ko" if size >= 1e4 => scale(4, "", "만"),
+            "ko" => scale(3, "", "천"),
+            "ja" | "zh" if size >= 1e8 => scale(8, "", "億"),
+            "ja" | "zh" if size >= 1e4 && self.region() == "TW" => scale(4, "", "萬"),
+            "ja" | "zh" if size >= 1e4 => scale(4, "", "万"),
+            "ja" | "zh" => None,
+            "en" if self.region() == "IN" && size >= 1e5 => scale(5, "", "L"),
+            _ => {
+                let exponent = thousands(3);
+                let (short, word) = match exponent {
+                    3 => ("K", "thousand"),
+                    6 => ("M", "million"),
+                    9 => ("B", "billion"),
+                    _ => ("T", "trillion"),
                 };
-                suffix.push(("literal".to_owned(), "\u{a0}".to_owned()));
-                suffix.push(("compact".to_owned(), short.to_owned()));
-                scaled = true;
-            }
-        } else if language == "ja" || language == "ko" || language == "zh" {
-            let candidate = if language == "ko" {
-                if working_approx >= 1e12 {
-                    Some((12, "조"))
-                } else if working_approx >= 1e8 {
-                    Some((8, "억"))
-                } else if working_approx >= 1e4 {
-                    Some((4, "만"))
+                if long {
+                    scale(exponent, " ", word)
                 } else {
-                    Some((3, "천"))
+                    scale(exponent, "", short)
                 }
-            } else if working_approx >= 1e8 {
-                Some((8, "億"))
-            } else if working_approx >= 1e4 {
-                Some((4, if region == "TW" { "萬" } else { "万" }))
-            } else {
-                None
-            };
-            if let Some((exponent, marker)) = candidate {
-                working_approx /= 10f64.powi(exponent);
-                working_dec.point -= exponent;
-                suffix.push(("compact".to_owned(), marker.to_owned()));
-                scaled = true;
-            }
-        } else if indian && working_approx >= 100_000.0 {
-            working_approx /= 100_000.0;
-            working_dec.point -= 5;
-            suffix.push(("compact".to_owned(), "L".to_owned()));
-            scaled = true;
-        }
-        if !scaled
-            && (language == "en"
-                || (language != "de" && language != "ja" && language != "ko" && language != "zh"))
-        {
-            let exponent = ((working_approx.log10() / 3.0).floor() as i32 * 3).clamp(3, 12);
-            working_approx /= 10f64.powi(exponent);
-            working_dec.point -= exponent;
-            let short = match exponent {
-                3 => "K",
-                6 => "M",
-                9 => "B",
-                _ => "T",
-            };
-            let long = match exponent {
-                3 => "thousand",
-                6 => "million",
-                9 => "billion",
-                _ => "trillion",
-            };
-            if config.compact_display == "long" {
-                suffix.push(("literal".to_owned(), " ".to_owned()));
-                suffix.push(("compact".to_owned(), long.to_owned()));
-            } else {
-                suffix.push(("compact".to_owned(), short.to_owned()));
             }
         }
-        let max_frac = compact_max_frac(working_approx);
-        number_config.min_frac = 0;
-        number_config.max_frac = max_frac;
-        number_config.min_sig = 0;
-        number_config.max_sig = 0;
-    } else if config.notation == "scientific" || config.notation == "engineering" {
-        let exponent = if working_approx == 0.0 {
-            0
-        } else if config.notation == "engineering" {
-            (working_approx.log10() / 3.0).floor() as i32 * 3
-        } else {
-            working_approx.log10().floor() as i32
+    }
+
+    fn exponent_of(&self, size: f64) -> i32 {
+        match self.config.notation {
+            _ if size == 0.0 => 0,
+            "engineering" => (size.log10() / 3.0).floor() as i32 * 3,
+            _ => size.log10().floor() as i32,
+        }
+    }
+
+    fn sign_of(&self, negative: bool, is_zero: bool) -> Option<&'static str> {
+        let (minus, plus) = (Some("minusSign"), Some("plusSign"));
+        match self.config.sign_display {
+            "never" => None,
+            "always" if negative => minus,
+            "always" => plus,
+            "exceptZero" | "negative" if is_zero => None,
+            "exceptZero" if !negative => plus,
+            _ if negative => minus,
+            _ => None,
+        }
+    }
+
+    fn push_percent(&self, out: &mut Parts) {
+        if self.config.style == "percent" {
+            if self.percent_space {
+                out.push("literal", "\u{a0}");
+            }
+            out.push("percentSign", "%");
+        }
+    }
+
+    fn format_special(&self, special: Special, negative: bool) -> Parts {
+        let mut out = Parts::default();
+        let sign = match (special, self.config.sign_display) {
+            (Special::Nan, "always") => Some("plusSign"),
+            (Special::Nan, _) => None,
+            (Special::Inf, _) => self.sign_of(negative, false),
         };
-        working_approx = if working_approx == 0.0 {
-            0.0
+        push_sign(&mut out, sign);
+        match special {
+            Special::Nan if self.locale.language == "zh" && self.region() == "TW" => {
+                out.push("nan", "非數值");
+            }
+            Special::Nan => out.push("nan", "NaN"),
+            Special::Inf => out.push("infinity", "∞"),
+        }
+        self.push_percent(&mut out);
+        out
+    }
+
+    pub(super) fn format(&self, value: &ParsedValue) -> Parts {
+        if let Some(special) = value.special {
+            return self.format_special(special, value.negative);
+        }
+        let config = &self.config;
+        let mut limits = config.limits;
+        let mut number = value.dec.clone();
+        let mut size = value.approx.abs();
+        if config.style == "percent" {
+            number.point += 2;
+            size *= 100.0;
+        }
+        let (mut scale, mut exponent) = (None, None);
+        match config.notation {
+            "compact" => {
+                if size >= 1000.0 {
+                    scale = self.compact_scale(size, value.approx.abs());
+                }
+                if let Some(scale) = &scale {
+                    number.point -= scale.exponent;
+                    size /= 10f64.powi(scale.exponent);
+                }
+                limits = limits.with_fraction(compact_max_frac(size));
+            }
+            "scientific" | "engineering" => {
+                let power = self.exponent_of(size);
+                number.point -= power;
+                exponent = Some(power);
+                if limits.min_sig == 0 && limits.max_sig == 0 {
+                    limits = limits.with_fraction(3);
+                }
+            }
+            _ => {}
+        }
+        let rounded = Rounded::new(number, &limits, value.negative);
+        let sign = self.sign_of(value.negative, rounded.is_zero);
+        let accounting = config.currency_sign == "accounting"
+            && sign == Some("minusSign")
+            && matches!(self.locale.language.as_str(), "en" | "zh" | "ja" | "ko");
+        let mut out = Parts::roomy();
+        out.append(&self.lead);
+        if accounting {
+            out.push("literal", "(");
         } else {
-            working_approx / 10f64.powi(exponent)
-        };
-        working_dec.point -= exponent;
-        if number_config.min_sig == 0 && number_config.max_sig == 0 {
-            number_config.min_frac = 0;
-            number_config.max_frac = 3;
+            push_sign(&mut out, sign);
         }
-        notation_parts.push(("exponentSeparator".to_owned(), "E".to_owned()));
-        if exponent < 0 {
-            notation_parts.push(("exponentMinusSign".to_owned(), "-".to_owned()));
+        out.append(&self.before);
+        self.push_digits(&rounded, &mut out);
+        if let Some(exponent) = exponent {
+            out.push("exponentSeparator", "E");
+            if exponent < 0 {
+                out.push("exponentMinusSign", "-");
+            }
+            out.push_number("exponentInteger", i64::from(exponent.abs()), 1, &None);
         }
-        notation_parts.push(("exponentInteger".to_owned(), exponent.abs().to_string()));
+        out.append(&self.after);
+        self.push_percent(&mut out);
+        if let Some(scale) = scale {
+            if !scale.gap.is_empty() {
+                out.push("literal", scale.gap);
+            }
+            out.push("compact", scale.word);
+        }
+        if accounting {
+            out.push("literal", ")");
+        }
+        if config.style == "unit" {
+            out.append(self.unit_for(value.approx.abs()));
+        }
+        out
     }
-    if config.notation == "compact" && working_approx < 1000.0 {
-        let max_frac = compact_max_frac(working_approx);
-        number_config.min_frac = 0;
-        number_config.max_frac = max_frac;
-        number_config.min_sig = 0;
-        number_config.max_sig = 0;
-    }
-    let (number_parts, rounded_zero) = format_number_parts(&number_config, &working_dec, negative);
-    let location = canonicalize_tag(&config.locale);
-    let language = location
-        .as_ref()
-        .map(|locale| locale.language.as_str())
-        .unwrap_or("en");
-    let accounting_locale = matches!(language, "en" | "zh" | "ja" | "ko");
-    let sign_kind: Option<&str> = match config.sign_display.as_str() {
-        "never" => None,
-        "always" => Some(if negative { "minusSign" } else { "plusSign" }),
-        "exceptZero" => {
-            if rounded_zero {
-                None
-            } else if negative {
-                Some("minusSign")
-            } else {
-                Some("plusSign")
-            }
+
+    /// Writes the digits of a number in their groups.
+    /// Only the first group can be shorter than the others.
+    pub(in crate::builtins::intl) fn push_digits(&self, number: &Rounded, out: &mut Parts) {
+        let separators = &self.separators;
+        let size = if separators.indian { 2 } else { 3 };
+        let mut rest = &number.integer[..];
+        let grouped = rest.len() > self.ungrouped;
+        while grouped && rest.len() > 3 {
+            let (group, after) = rest.split_at((rest.len() - 4) % size + 1);
+            out.push_ascii("integer", group, &self.digits);
+            out.push("group", separators.group);
+            rest = after;
         }
-        "negative" => {
-            if negative && !rounded_zero {
-                Some("minusSign")
-            } else {
-                None
-            }
-        }
-        _ => {
-            if negative {
-                Some("minusSign")
-            } else {
-                None
-            }
-        }
-    };
-    let accounting =
-        config.currency_sign == "accounting" && accounting_locale && sign_kind == Some("minusSign");
-    if accounting {
-        prefix.push(("literal".to_owned(), "(".to_owned()));
-        suffix.push(("literal".to_owned(), ")".to_owned()));
-    }
-    if config.style == "currency" {
-        let (symbol, is_code) = currency_display_text(config);
-        let western_prefix = matches!(language, "en" | "zh" | "ja" | "ko");
-        if is_code || (western_prefix && symbol != config.currency) {
-            prefix.push(("currency".to_owned(), symbol.clone()));
-            if is_code && !symbol.is_empty() {
-                prefix.push(("literal".to_owned(), " ".to_owned()));
-            }
-        } else {
-            suffix.insert(0, ("currency".to_owned(), symbol));
-            if !western_prefix {
-                suffix.insert(0, ("literal".to_owned(), "\u{a0}".to_owned()));
-            }
+        out.push_ascii("integer", rest, &self.digits);
+        if !number.fraction.is_empty() {
+            out.push("decimal", separators.decimal);
+            out.push_ascii("fraction", &number.fraction, &self.digits);
         }
     }
-    if config.style == "unit" {
-        if let Some((before, unit_suffix)) = localized_unit(config) {
-            before_sign = before;
-            suffix.extend(unit_suffix);
-        } else {
-            let category = plural_category(config, original_approx);
-            let (unit_text, space) = unit_display_text(config, category == "one");
-            if space {
-                suffix.push(("literal".to_owned(), " ".to_owned()));
-            }
-            suffix.push(("unit".to_owned(), unit_text));
-        }
-    }
-    parts.extend(before_sign);
-    if let Some(kind) = sign_kind
-        && !accounting
-    {
-        parts.push((
-            kind.to_owned(),
-            if kind == "minusSign" { "-" } else { "+" }.to_owned(),
-        ));
-    }
-    parts.extend(prefix);
-    parts.extend(number_parts);
-    parts.extend(notation_parts);
-    parts.extend(suffix);
-    parts
 }
-type UnitParts = (Vec<(String, String)>, Vec<(String, String)>);
-fn localized_unit(config: &Config) -> Option<UnitParts> {
-    if config.unit != "kilometer-per-hour" {
-        return None;
+
+fn push_sign(out: &mut Parts, sign: Option<&'static str>) {
+    match sign {
+        Some("minusSign") => out.push("minusSign", "-"),
+        Some(sign) => out.push(sign, "+"),
+        None => {}
     }
-    let parsed = canonicalize_tag(&config.locale);
-    let language = parsed
-        .as_ref()
-        .map(|locale| locale.language.as_str())
-        .unwrap_or("en");
-    let region = parsed
-        .as_ref()
-        .and_then(|locale| locale.region.clone())
-        .unwrap_or_default();
-    let literal = |text: &str| ("literal".to_owned(), text.to_owned());
-    let unit = |text: &str| ("unit".to_owned(), text.to_owned());
-    match language {
-        "de" => Some((
-            Vec::new(),
-            vec![
-                literal(" "),
-                unit(if config.unit_display == "long" {
-                    "Kilometer pro Stunde"
-                } else {
-                    "km/h"
-                }),
-            ],
-        )),
-        "ja" => {
-            if config.unit_display == "long" {
-                Some((
-                    vec![unit("時速"), literal(" ")],
-                    vec![literal(" "), unit("キロメートル")],
-                ))
-            } else {
-                Some((Vec::new(), vec![literal(" "), unit("km/h")]))
-            }
-        }
-        "zh" if region == "TW" => {
-            if config.unit_display == "long" {
-                Some((
-                    vec![unit("每小時"), literal(" ")],
-                    vec![literal(" "), unit("公里")],
-                ))
-            } else {
-                Some((Vec::new(), vec![literal(" "), unit("公里/小時")]))
-            }
-        }
-        "ko" => {
-            if config.unit_display == "long" {
-                Some((vec![unit("시속"), literal(" ")], vec![unit("킬로미터")]))
-            } else {
-                Some((Vec::new(), vec![unit("km/h")]))
-            }
-        }
-        _ => None,
-    }
+}
+
+/// Kilometers per hour in the languages that do not use the English form. Returns the text before
+/// the number, which can be empty, and the parts after it.
+fn localized_speed(
+    locale: &LocaleId,
+    long: bool,
+) -> Option<(&'static str, &'static [&'static str])> {
+    let taiwan = locale.region.as_deref() == Some("TW");
+    Some(match (locale.language.as_str(), long) {
+        ("de", true) => ("", &[" ", "Kilometer pro Stunde"]),
+        ("de" | "ja", false) => ("", &[" ", "km/h"]),
+        ("ja", true) => ("時速", &[" ", "キロメートル"]),
+        ("zh", true) if taiwan => ("每小時", &[" ", "公里"]),
+        ("zh", false) if taiwan => ("", &[" ", "公里/小時"]),
+        ("ko", true) => ("시속", &["킬로미터"]),
+        ("ko", false) => ("", &["km/h"]),
+        _ => return None,
+    })
 }
 fn compact_max_frac(value: f64) -> u32 {
     if value <= 0.0 {
@@ -494,66 +527,35 @@ fn compact_max_frac(value: f64) -> u32 {
     }
     (1 - value.log10().floor() as i32).clamp(0, 100) as u32
 }
-fn currency_display_text(config: &Config) -> (String, bool) {
-    if config.currency_display == "code" {
-        return (config.currency.clone(), true);
-    }
-    if config.currency_display == "name" {
-        let name = match config.currency.as_str() {
-            "USD" => "US dollars",
-            "EUR" => "euros",
-            "GBP" => "British pounds",
-            "JPY" => "Japanese yen",
-            "CNY" => "Chinese yuan",
-            "INR" => "Indian rupees",
-            "KRW" => "South Korean won",
-            _ => return (config.currency.clone(), true),
-        };
-        return (name.to_owned(), false);
-    }
-    let locale = canonicalize_tag(&config.locale);
-    let language = locale
-        .as_ref()
-        .map(|value| value.language.as_str())
-        .unwrap_or("en");
-    let symbol = match config.currency.as_str() {
-        "USD" if matches!(language, "ko" | "zh") => "US$",
-        "USD" => "$",
-        "EUR" => "€",
-        "GBP" => "£",
-        "JPY" => "¥",
-        "CNY" => "CN¥",
-        "INR" => "₹",
-        "KRW" => "₩",
-        "AUD" => "A$",
-        "CAD" => "CA$",
-        "CHF" => "CHF",
-        "XTS" => "XTS",
-        _ => return (config.currency.clone(), true),
+/// The text for the currency of a formatter, and whether that is its code.
+/// Unknown currencies always use the code.
+fn currency_display_text<'a>(config: &'a Config, language: &str) -> (&'a str, bool) {
+    let code = config.currency.as_str();
+    let text = match (config.currency_display, code) {
+        ("code", _) => return (code, true),
+        ("name", "USD") => "US dollars",
+        ("name", "EUR") => "euros",
+        ("name", "GBP") => "British pounds",
+        ("name", "JPY") => "Japanese yen",
+        ("name", "CNY") => "Chinese yuan",
+        ("name", "INR") => "Indian rupees",
+        ("name", "KRW") => "South Korean won",
+        ("name", _) => return (code, true),
+        (_, "USD") if matches!(language, "ko" | "zh") => "US$",
+        (_, "USD") => "$",
+        (_, "EUR") => "€",
+        (_, "GBP") => "£",
+        (_, "JPY") => "¥",
+        (_, "CNY") => "CN¥",
+        (_, "INR") => "₹",
+        (_, "KRW") => "₩",
+        (_, "AUD") => "A$",
+        (_, "CAD") => "CA$",
+        (_, "CHF") => "CHF",
+        (_, "XTS") => "XTS",
+        _ => return (code, true),
     };
-    (symbol.to_owned(), false)
-}
-fn plural_category(config: &Config, value: f64) -> &'static str {
-    let compact_auto = config.notation == "compact"
-        && config.min_sig == 0
-        && config.max_sig == 0
-        && config.min_frac == 0
-        && config.max_frac == 3
-        && config.rounding_priority == "auto"
-        && config.rounding_increment == 1;
-    let options = super::super::misc::plural_operands::OperandOptions {
-        notation: &config.notation,
-        min_frac: config.min_frac,
-        max_frac: config.max_frac,
-        min_sig: config.min_sig,
-        max_sig: config.max_sig,
-        rounding_increment: config.rounding_increment,
-        rounding_mode: &config.rounding_mode,
-        rounding_priority: &config.rounding_priority,
-        trailing_zero: &config.trailing_zero,
-        compact_auto,
-    };
-    super::super::misc::plural_operands::select(&config.locale, "cardinal", value, &options)
+    (text, false)
 }
 
 fn unit_display_text(config: &Config, one: bool) -> (String, bool) {
@@ -650,12 +652,12 @@ fn unit_display_text(config: &Config, one: bool) -> (String, bool) {
     };
     let unit = config.unit.as_str();
     let text = if let Some((left, right)) = unit.split_once("-per-") {
-        match config.unit_display.as_str() {
+        match config.unit_display {
             "long" => format!("{} per {}", plural(left), right),
             _ => format!("{}/{}", short_compound(left), short_compound(right)),
         }
     } else {
-        match config.unit_display.as_str() {
+        match config.unit_display {
             "long" => plural(unit),
             _ => short_standalone(unit),
         }
@@ -665,53 +667,38 @@ fn unit_display_text(config: &Config, one: bool) -> (String, bool) {
 
 // DurationFormat access to NumberFormat parts.
 
-pub(in crate::builtins::intl) struct UnitFormatSpec<'a> {
-    pub locale: &'a str,
-    pub numbering_system: &'a str,
-    pub unit: Option<&'a str>,
-    pub unit_display: &'a str,
-    pub min_int: u32,
-    pub min_frac: u32,
-    pub max_frac: u32,
-    pub use_grouping: bool,
-    pub rounding_mode: &'a str,
-    pub sign_display: &'a str,
+pub(super) struct UnitFormatSpec<'a> {
+    pub(super) locale: &'a str,
+    pub(super) numbering_system: &'a str,
+    pub(super) unit: Option<&'a str>,
+    pub(super) unit_display: &'static str,
+    pub(super) min_int: u32,
+    pub(super) min_frac: u32,
+    pub(super) max_frac: u32,
+    pub(super) use_grouping: bool,
+    pub(super) rounding_mode: &'static str,
+    pub(super) sign_display: &'static str,
 }
 
-pub(in crate::builtins::intl) fn format_parts_for(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    spec: &UnitFormatSpec<'_>,
-    value: Value,
-) -> R<Vec<(String, String)>> {
+pub(super) fn format_parts_for(spec: &UnitFormatSpec<'_>, value: &ParsedValue) -> Parts {
     let config = Config {
-        locale: spec.locale.to_owned(),
-        numbering_system: spec.numbering_system.to_owned(),
         style: if spec.unit.is_some() {
             "unit"
         } else {
             "decimal"
-        }
-        .to_owned(),
-        currency: String::new(),
-        currency_display: "symbol".to_owned(),
-        currency_sign: "standard".to_owned(),
+        },
         unit: spec.unit.unwrap_or("").to_owned(),
-        unit_display: spec.unit_display.to_owned(),
-        min_int: spec.min_int,
-        min_frac: spec.min_frac,
-        max_frac: spec.max_frac,
-        min_sig: 0,
-        max_sig: 0,
-        use_grouping: if spec.use_grouping { "auto" } else { "false" }.to_owned(),
-        notation: "standard".to_owned(),
-        compact_display: "short".to_owned(),
-        sign_display: spec.sign_display.to_owned(),
-        rounding_increment: 1,
-        rounding_mode: spec.rounding_mode.to_owned(),
-        rounding_priority: "auto".to_owned(),
-        trailing_zero: "auto".to_owned(),
+        unit_display: spec.unit_display,
+        use_grouping: if spec.use_grouping { "auto" } else { "false" },
+        sign_display: spec.sign_display,
+        limits: Limits {
+            min_int: spec.min_int,
+            min_frac: spec.min_frac,
+            max_frac: spec.max_frac,
+            mode: spec.rounding_mode,
+            ..Limits::DEFAULT
+        },
+        ..Config::plain(spec.locale, spec.numbering_system)
     };
-    let (parts, _) = format_parts(vm, host, &config, value)?;
-    Ok(parts)
+    formatter::recall_state(&config.encode(), NumberFormatter::read).format(value)
 }

@@ -102,7 +102,7 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
     vm.exit_roots(base);
 }
 
-pub(super) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
+pub(crate) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return false;
     };
