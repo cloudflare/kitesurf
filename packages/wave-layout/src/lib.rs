@@ -264,11 +264,8 @@ impl LayoutEngine {
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
         let dirty = DirtyNodes::of(doc);
-        let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
-            || doc.damage().contains(Damage::COUNTERS)
-            || dirty.have_form_control()
-            || dirty.may_move_first_letter()
-            || metadata_changed;
+        let needs_other_boxes =
+            dirty.have_form_control() || dirty.may_move_first_letter() || metadata_changed;
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
@@ -276,12 +273,20 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
-        let mut needs_boxes =
-            structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
-        if !needs_boxes {
+        let mut needs_boxes = needs_other_boxes
+            || viewport_changed
+            || style_epoch_changed
+            || self.boxes.root().is_none();
+        // New children ask for new boxes too, but it is known where those go. All other damage of
+        // that kind can be anywhere.
+        let changes = doc.child_changes().filter(|_| !needs_boxes);
+        needs_boxes |=
+            doc.damage().contains(Damage::CONSTRUCT_BOX) || doc.damage().contains(Damage::COUNTERS);
+        if !needs_boxes || changes.is_some() {
             self.boxes.rename_texts(doc.replaced_texts());
             let can_stay = incremental && has_same_inputs && !font_generation_changed;
-            if can_stay && self.lay_out_texts(doc, text, &dirty) {
+            let changes = changes.unwrap_or(&[]);
+            if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
                 return &self.fragments;
             }
         }
@@ -1447,7 +1452,7 @@ mod tests {
         assert!(doc.set_text(text_node, &long));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 99, "cache hits");
+        assert_eq!(engine.last_cache_misses(), 0, "clean siblings stay");
         let mut fresh_text = TextContext::new();
         let mut fresh = LayoutEngine::new();
         let _ = fresh.layout_document(&doc, &mut fresh_text);
@@ -2224,7 +2229,7 @@ mod tests {
         assert!(doc.set_text(text_node, &"word ".repeat(40)));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 99, "clean list items are reused");
+        assert_eq!(engine.last_cache_misses(), 0, "clean list items stay");
         let mut fresh_text = TextContext::new();
         let mut fresh = LayoutEngine::new();
         let _ = fresh.layout_document(&doc, &mut fresh_text);

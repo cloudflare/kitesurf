@@ -365,6 +365,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     if !is_row {
         assign_column_offsets(items, &lines[..], style.justify_content, column_block, main_gap, main_reverse, style.writing_mode, style.direction);
     }
+    // The only line of a row with a height is as high as the row. How high a stretched item would
+    // like to be changes nothing then, and a trial layout for that would do all of it twice.
+    let has_one_line = is_row && style.flex_wrap == FlexWrap::NoWrap;
+    let row_height = content_block_explicit.filter(|_| has_one_line);
     let mut exclusions = ExclusionSpace::new();
     let row_advance = is_row && !cross_reverse && row_line_advance_safe(style.align_content, content_block_explicit, max_block_content, style.writing_mode, style.direction);
     let mut line_cursor = 0.0f32;
@@ -392,7 +396,10 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 let mut cs = item_child_space(ctx, &cfg, item.box_id, item.target, 0.0, false);
                 cs.abs_block_y = base_abs;
                 apply_cross_percentages(ctx, &cfg, item, &mut cs);
-                if stretchable {
+                if let Some(height) = row_height.filter(|_| stretchable) {
+                    deferred_stretch = true;
+                    (height - item.cross_pb - margin_sum(item.cross_margin)).max(0.0)
+                } else if stretchable {
                     deferred_stretch = true;
                     let cross_border = probe_border_height(ctx, item.box_id, &cs);
                     (cross_border - item.cross_pb).max(0.0)

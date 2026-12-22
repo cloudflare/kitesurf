@@ -14,7 +14,7 @@ use crate::box_tree::BoxTree;
 use crate::context::ConstraintSpace;
 use crate::geometry::IntrinsicSizes;
 use crate::BoxId;
-use requests::Requests;
+use requests::{Marks, Requests};
 pub(crate) use requests::{Question, Request};
 
 /// Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
@@ -26,6 +26,8 @@ pub(crate) struct MeasureCache {
     intrinsic: FxHashMap<(BoxId, u64), Stamped<IntrinsicSizes>>,
     probed: FxHashMap<(BoxId, u64), Stamped<Probed>>,
     requests: Requests,
+    open_trials: Marks, // Boxes that were as high as their content in a trial layout.
+    probed_boxes: Marks,
     /// Entry count after the last prune, to prune again only once it has doubled.
     kept: usize,
     #[cfg(test)]
@@ -73,6 +75,7 @@ impl MeasureCache {
     pub(crate) fn get_probed(&mut self, box_id: BoxId, hash: u64) -> Option<Probed> {
         let from = valid_from_at(&self.valid_from, box_id);
         let pass = self.pass;
+        self.probed_boxes.set(box_id, pass);
         let entry = self.probed.get_mut(&(box_id, hash))?;
         if entry.measured < from {
             return None;
@@ -116,6 +119,24 @@ impl MeasureCache {
         self.requests.has_lost(box_id, from)
     }
 
+    /// Tell that a trial layout read a height that follows from what is in the box. If that
+    /// changes, whatever the trial was for can change too.
+    pub(crate) fn note_open_trial(&mut self, box_id: BoxId) {
+        self.open_trials.set(box_id, self.pass);
+    }
+
+    pub(crate) fn has_open_trial(&self, box_id: BoxId) -> bool {
+        let from = valid_from_at(&self.valid_from, box_id);
+        self.open_trials.is_set(box_id, from)
+    }
+
+    /// Whether a container read a trial layout of the box itself, and not only of one around it.
+    /// The result is in the cache for as long as the box is clean.
+    pub(crate) fn was_probed(&self, box_id: BoxId) -> bool {
+        let from = valid_from_at(&self.valid_from, box_id);
+        self.probed_boxes.is_set(box_id, from)
+    }
+
     pub(crate) fn requests_of(&self, box_id: BoxId) -> Vec<Request> {
         let from = valid_from_at(&self.valid_from, box_id);
         self.requests.of(box_id, from)
@@ -126,6 +147,12 @@ impl MeasureCache {
         // What was not known about it before that still is not.
         if self.has_lost_requests(box_id) {
             self.requests.lose(box_id, self.pass + 1);
+        }
+        if self.has_open_trial(box_id) {
+            self.open_trials.set(box_id, self.pass + 1);
+        }
+        if self.was_probed(box_id) {
+            self.probed_boxes.set(box_id, self.pass + 1);
         }
         let index = box_id.index() as usize;
         if self.valid_from.len() <= index {
@@ -142,6 +169,8 @@ impl MeasureCache {
         };
         let from = |box_id: BoxId| valid_from_at(&valid_from, box_id);
         self.requests.keep_boxes(&new_id, from);
+        self.open_trials.keep_boxes(&new_id, from);
+        self.probed_boxes.keep_boxes(&new_id, from);
         self.intrinsic = std::mem::take(&mut self.intrinsic)
             .into_iter()
             .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))

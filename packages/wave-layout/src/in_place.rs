@@ -5,7 +5,11 @@
 //! Edits of text that change nothing that a container read of its box: its layout on the page, its
 //! trial layouts and its intrinsic sizes. A pass would do the same as before for all other boxes.
 
+mod blocks;
+mod child_lists;
+
 use rustc_hash::FxHashMap;
+use wave_dom::child_changes::ChildChange;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
@@ -13,11 +17,13 @@ use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::ConstraintSpace;
 use crate::dirty_nodes::DirtyNodes;
 use crate::fc::measure_cache::Question;
-use crate::fragment::{Fragment, Look};
+use crate::fragment::{Fragment, FragmentMark, Look};
 use crate::geometry::{PhysicalRect, WritingMode};
 use crate::round_grid;
 use crate::style_extract::{AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
+use blocks::NewContent;
+use child_lists::Edits;
 
 /// A script that changes more texts than this mostly changes the size of one of them, and then the
 /// layouts of all the others were for nothing.
@@ -34,30 +40,40 @@ struct PlacedText {
 }
 
 impl LayoutEngine {
-    /// Lay out the dirty texts and nothing else. Returns false if the page needs a pass, which then
-    /// also lays out the texts that are done by now, as they are still dirty.
-    pub(crate) fn lay_out_texts(
+    /// Lay out the dirty texts and the changed lists of children, and nothing else. Returns false
+    /// if the page needs a pass, which then does all of it again, as everything is still dirty.
+    pub(crate) fn lay_out_in_place(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
         dirty: &DirtyNodes<'_>,
+        changes: &[ChildChange],
     ) -> bool {
         let is_plain_page = self.round_grid.is_none()
             && !self.boxes.uses_anchors()
             && !self.boxes.has_ruby()
             && !self.boxes.has_split_inlines()
             && !doc.has_unstyled_change();
-        let count = dirty.nodes().len();
-        if !is_plain_page || !dirty.are_only_texts() || !(1..=MAX_TEXTS).contains(&count) {
+        if !is_plain_page {
+            return false;
+        }
+        let Some(mut edits) = Edits::of(doc, dirty, changes) else {
+            return false;
+        };
+        let has_texts = !edits.texts.is_empty();
+        if edits.texts.len() > MAX_TEXTS || !(has_texts || edits.has_changes()) {
             return false;
         }
         // Every edit leaves the lines of the old text behind, and without a pass nothing else drops
         // them.
         self.evict_far_text();
-        let Some(texts) = self.find_texts(doc, dirty) else {
-            return false;
+        let is_done = self.lay_out_children(text, &mut edits) && {
+            let texts = self.find_texts(doc, &edits.texts);
+            texts.is_some_and(|texts| {
+                let mut texts = texts.into_iter();
+                texts.all(|id| self.lay_out_text(doc, text, id))
+            })
         };
-        let is_done = texts.into_iter().all(|id| self.lay_out_text(doc, text, id));
         self.cache.prepared.end_pass();
         if !is_done {
             return false;
@@ -70,11 +86,11 @@ impl LayoutEngine {
 
     /// The fragments with the dirty texts, or `None` if one is not in a single fragment. A text
     /// that took the place of another one is where that was, which no lookup may find any more.
-    fn find_texts(&mut self, doc: &Document, dirty: &DirtyNodes<'_>) -> Option<Vec<FragmentId>> {
+    fn find_texts(&mut self, doc: &Document, texts: &[NodeId]) -> Option<Vec<FragmentId>> {
         let replaced = doc.replaced_texts().map(|(old, new)| (new, old));
         let replaced: FxHashMap<NodeId, NodeId> = replaced.collect();
         let mut found = Vec::new();
-        for node in dirty.nodes() {
+        for node in texts {
             let node = replaced.get(node).unwrap_or(node);
             let mut fragments = self.fragments.inline_fragments_for_node(*node);
             let (Some(id), None) = (fragments.next(), fragments.next()) else {
@@ -103,21 +119,68 @@ impl LayoutEngine {
         self.cache.prepared.forget(box_id);
         let before = self.fragments.mark();
         let (new, is_complete) = self.lay_out_alone(doc, text, box_id, &old.space);
-        let is_same = is_complete
-            && self.looks_the_same(&old, new)
+        let is_same = is_complete && self.looks_the_same(&old, new);
+        if is_complete && !is_same {
+            return self.resize_text(doc, text, &old, new, &before);
+        }
+        let is_same = is_same
             && self.passes_the_same_trials(doc, text, box_id)
             && self.has_the_same_sizes(doc, text, box_id);
         if !is_same {
             self.fragments.rollback(before);
             return false;
         }
-        for box_id in self.fragments.boxes_in(id) {
-            self.cache.forget_layout(box_id);
-        }
+        self.forget_layouts_in(id);
         self.fragments.swap_text(id, new, &before);
         self.forget_replaced_layouts(id);
         self.round_content(&old);
         true
+    }
+
+    fn forget_layouts_in(&mut self, id: FragmentId) {
+        for box_id in self.fragments.boxes_in(id) {
+            self.cache.forget_layout(box_id);
+        }
+    }
+
+    /// Put in a text that gives its box another size, and lay out the blocks around it. The caller
+    /// of a text in anything but a block would have to place the text itself.
+    fn resize_text(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        old: &PlacedText,
+        new: FragmentId,
+        before: &FragmentMark,
+    ) -> bool {
+        let box_id = old.fragment.box_id;
+        let parent = self.boxes.get(box_id).and_then(|node| node.parent);
+        let has_flow = |id: FragmentId| self.fragments.flow(id).is_some();
+        let block = parent.filter(|_| old.fragment.parent.is_some_and(has_flow));
+        let size = self.fragments.get(new).map(Fragment::border_size);
+        let (Some(block), Some(size), false) = (block, size, old.fragment.has_moved_content())
+        else {
+            self.fragments.rollback(*before);
+            return false;
+        };
+        let rect = PhysicalRect {
+            width: size.width,
+            height: size.height,
+            ..old.rect
+        };
+        self.forget_layouts_in(old.id);
+        self.fragments.resize_text(old.id, new, rect, before);
+        self.cache.resize_layout(box_id, size.width, size.height);
+        self.forget_replaced_layouts(old.id);
+        let origin = self.origin_around(old.id);
+        let (tree, backup) = (&mut self.fragments, &mut self.round_backup);
+        round_grid::round_moved(tree, &self.boxes, backup, old.id, rect, origin);
+        let content = NewContent {
+            resized: Some(box_id),
+            is_at_end: self.boxes.get(block).and_then(|node| node.last_child) == Some(box_id),
+            ..NewContent::default()
+        };
+        self.lay_out_block(doc, text, block, content)
     }
 
     /// The text of a fragment, if it is still where the last layout put it. It has lines afterwards

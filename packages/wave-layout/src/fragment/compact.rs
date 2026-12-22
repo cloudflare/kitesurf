@@ -81,6 +81,13 @@ impl FragmentTree {
         old: &Self,
         copy_of: impl Fn(FragmentId) -> Option<FragmentId>,
     ) {
+        for (&id, flow) in &old.flows {
+            #[cfg(test)]
+            crate::fragment_visits::visit();
+            if let Some(copy) = copy_of(id) {
+                self.flows.insert(copy, flow.clone());
+            }
+        }
         for (&id, layout) in &old.evicted_layouts {
             #[cfg(test)]
             crate::fragment_visits::visit();
@@ -152,6 +159,7 @@ impl FragmentTree {
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);
         self.checked_columns.remove(&id);
+        self.flows.remove(&id);
         self.fragments.free(id.index());
     }
 

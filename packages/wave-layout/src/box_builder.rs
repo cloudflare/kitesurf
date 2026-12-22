@@ -37,6 +37,7 @@ use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
 use style::values::specified::box_::DisplayInside;
 
+mod children;
 mod first_letter;
 mod inline_split;
 mod ordinals;
@@ -53,6 +54,8 @@ const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and
 const MAX_BOX_DEPTH: usize = 256;
 const PRESCAN_BUDGET: usize = 100_000;
 
+pub(crate) use children::{build_children, NewChildren};
+
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
 pub fn build_box_tree(doc: &Document) -> BoxTree {
     build_box_tree_with_fonts(doc, None)
@@ -68,28 +71,7 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         display: DisplayMode::Block,
         ..BoxStyle::default()
     });
-    let counter_styles = AuthorCounterStyles::new(doc);
-    let mut builder = Builder {
-        doc,
-        fonts,
-        tree,
-        counter_styles,
-        display_override_cache: FxHashMap::default(),
-        alt_text_style_cache: FxHashMap::default(),
-        alt_icon_style_cache: FxHashMap::default(),
-        anonymous_style_cache: FxHashMap::default(),
-        default_display_cache: FxHashMap::default(),
-        depth: 0,
-        child_stack: Vec::new(),
-        counters: CounterResolver::new(),
-        ordinals: ordinals::ListOrdinals::default(),
-        current_ordinal: 0,
-        quote_depth: 0,
-        prescan_budget: PRESCAN_BUDGET,
-        first_letter: first_letter::FirstLetterState::new(doc),
-        inline_split: inline_split::InlineSplitState::default(),
-        has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
-    };
+    let mut builder = Builder::new(doc, fonts, tree);
     let root_kind = BoxKind::AnonymousBlock;
     let mark = builder.child_stack.len();
     builder.build_children(doc.root(), root_style, root_kind);
@@ -149,6 +131,8 @@ struct Builder<'a> {
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
     has_first_line: bool,
+    has_loose_items: bool,
+    has_loose_numbers: bool,
 }
 
 struct ElementCounterState {
@@ -156,6 +140,34 @@ struct ElementCounterState {
     is_list_item: bool,
     is_contents: bool,
     ordinal: Option<i32>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(doc: &'a Document, fonts: Option<&'a FontRegistry>, tree: BoxTree) -> Self {
+        Self {
+            doc,
+            fonts,
+            tree,
+            counter_styles: AuthorCounterStyles::new(doc),
+            display_override_cache: FxHashMap::default(),
+            alt_text_style_cache: FxHashMap::default(),
+            alt_icon_style_cache: FxHashMap::default(),
+            anonymous_style_cache: FxHashMap::default(),
+            default_display_cache: FxHashMap::default(),
+            depth: 0,
+            child_stack: Vec::new(),
+            counters: CounterResolver::new(),
+            ordinals: ordinals::ListOrdinals::default(),
+            current_ordinal: 0,
+            quote_depth: 0,
+            prescan_budget: PRESCAN_BUDGET,
+            first_letter: first_letter::FirstLetterState::new(doc),
+            inline_split: inline_split::InlineSplitState::default(),
+            has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
+            has_loose_items: false,
+            has_loose_numbers: false,
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -215,6 +227,7 @@ impl Builder<'_> {
             NodeKind::Element => {
                 let mut state = self.element_counter_ops(node);
                 if state.is_list_item {
+                    self.has_loose_items |= self.ordinals.are_loose();
                     let step = list_item_step(&state.ops);
                     let fixed = list_item_fixed(self.doc, node, &state.ops);
                     state.ordinal = Some(self.ordinals.next_item(
@@ -1245,8 +1258,19 @@ impl Builder<'_> {
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
         let multicol = self.tree.style_by_id(style).is_multicol();
+        self.wrap_runs(children, style, multicol)
+    }
+
+    /// Wrap the text between blocks. `has_block` tells of one that is not among the `children`, so
+    /// that a lone text gets a box of its own too.
+    fn wrap_runs(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+        mut has_block: bool,
+    ) -> Vec<BoxId> {
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        let (mut read, mut has_block) = (0usize, multicol);
+        let mut read = 0usize;
         while read < children.len() {
             let child = children[read];
             if self.box_is_oof(child) {
@@ -1357,6 +1381,8 @@ impl Builder<'_> {
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let ops = self.pseudo_counter_ops(node, pseudo);
         let ordinal = if is_list_item {
+            self.note_number();
+            self.has_loose_items |= self.ordinals.are_loose();
             let step = list_item_step(&ops);
             let fixed = list_item_set(&ops);
             self.ordinals.next_item(Some(node), step, fixed)
@@ -1452,6 +1478,12 @@ impl Builder<'_> {
 
     fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
         let mut out = String::new();
+        if pieces
+            .iter()
+            .any(|piece| !matches!(piece, ContentPiece::String(_)))
+        {
+            self.tree.note_counter_read();
+        }
         for piece in pieces {
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
@@ -1532,9 +1564,13 @@ impl Builder<'_> {
                 symbol_list_style(&marker_style),
             ),
         };
+        let is_number = content.is_none() && image.is_none() && symbol.is_none();
         let ordinal = self.current_ordinal;
         let styles = &mut self.counter_styles;
         let text = content.or_else(|| format_marker(&marker_style, ordinal, styles));
+        if is_number && text.as_ref().is_some_and(|text| !text.is_empty()) {
+            self.note_number();
+        }
         if let Some(marker) = self.alloc_marker_box(
             node,
             style,
@@ -1546,6 +1582,11 @@ impl Builder<'_> {
         ) {
             self.child_stack.push(marker);
         }
+    }
+
+    fn note_number(&mut self) {
+        self.tree.note_number();
+        self.has_loose_numbers |= self.ordinals.are_loose();
     }
 
     /// Allocate the marker box of a list item from its resolved content. `marker_pseudo` is the

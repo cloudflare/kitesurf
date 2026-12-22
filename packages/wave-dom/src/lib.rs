@@ -8,6 +8,7 @@
 
 mod attr_references;
 pub mod arena;
+pub mod child_changes;
 mod child_lists;
 pub mod counters;
 mod css_compat;
@@ -39,6 +40,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 
 use arena::ChunkedArena;
+use child_changes::ChildPlace;
 use cssparser::Parser as CssParser;
 pub use element::{
     AttrEntry, CaretHint, FormControlState, ImageResourceState, NamespaceId, ReplacedData,
@@ -414,6 +416,7 @@ pub(crate) struct RareDocumentData {
     pub terminal_ua: bool,
     pub preserve_damage: bool,
     pub emptied: Option<Emptied>,
+    pub child_changes: child_changes::ChildChanges,
     pub replaced_texts: FxHashMap<NodeId, NodeId>,
     pub has_size_container: bool,
     pub size_container_nodes: Vec<NodeId>,
@@ -483,6 +486,7 @@ impl Default for RareDocumentData {
             terminal_ua: false,
             preserve_damage: false,
             emptied: None,
+            child_changes: child_changes::ChildChanges::default(),
             replaced_texts: FxHashMap::default(),
             has_size_container: false,
             size_container_nodes: Vec::new(),
@@ -2223,6 +2227,19 @@ impl Document {
         }
     }
 
+    /// An element that is not on the page has no boxes to damage. It gets all of them once it is
+    /// put in, whatever its attributes are by then.
+    fn mark_attr_damage(&mut self, node: NodeId, damage: Damage, changes_boxes: bool) {
+        if !self.is_in_document(node) {
+            self.damage.insert(Damage::TEXT);
+            return;
+        }
+        if changes_boxes {
+            self.mark_preserve_damage();
+        }
+        self.damage.insert(damage);
+    }
+
     /// Whether an `<input>` is as wide as the label that its attributes give it.
     fn is_button_input(&self, node: NodeId) -> bool {
         self.attr(node, &local_name!("type")).is_some_and(|kind| {
@@ -2718,12 +2735,10 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content || self.attr_changes_boxes(node, &local, ns) {
-            self.mark_preserve_damage();
-        }
+        let changes_boxes = affects_generated_content || self.attr_changes_boxes(node, &local, ns);
+        let damage = attr_damage(affects_slots, affects_generated_content);
+        self.mark_attr_damage(node, damage, changes_boxes);
         self.note_layout_attr_change(&local, ns);
-        self.damage
-            .insert(attr_damage(affects_slots, affects_generated_content));
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
@@ -2828,12 +2843,10 @@ impl Document {
         if is_base_href {
             self.maybe_refresh_base_after_href_change(node);
         }
-        if affects_generated_content || self.attr_changes_boxes(node, local, ns) {
-            self.mark_preserve_damage();
-        }
+        let changes_boxes = affects_generated_content || self.attr_changes_boxes(node, local, ns);
+        let damage = attr_damage(affects_slots, affects_generated_content);
+        self.mark_attr_damage(node, damage, changes_boxes);
         self.note_layout_attr_change(local, ns);
-        self.damage
-            .insert(attr_damage(affects_slots, affects_generated_content));
         if ns == NamespaceId::None
             && (local == &local_name!("media") || local == &local_name!("type"))
             && is_style_element(self, node)
@@ -5311,6 +5324,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
+        let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
@@ -5351,7 +5365,9 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, true);
-        self.mark_preserve_damage();
+        if let Some(old) = old_parent {
+            self.note_child_change(old, old_place);
+        }
         self.mark_append_damage(parent, child, old_parent.is_none());
         self.sync_url_target_after_move(child);
         true
@@ -5372,14 +5388,26 @@ impl Document {
         self.rare_doc.as_deref()?.emptied
     }
 
+    pub(crate) fn has_emptied_element(&self) -> bool {
+        self.emptied().is_some()
+    }
+
     /// `textContent` takes the only text out of an element to put another in, and then all boxes
     /// stay. Until that text is there, `damage` adds what taking out the first one does to them.
-    fn mark_removal_damage(&mut self, emptied: Option<Emptied>) {
+    fn mark_removal_damage(
+        &mut self,
+        parent: Option<NodeId>,
+        place: Option<ChildPlace>,
+        emptied: Option<Emptied>,
+    ) {
         if emptied.is_none() || self.emptied().is_some() {
-            self.damage.insert(Damage::ALL);
+            if let Some(parent) = parent {
+                self.note_child_change(parent, place);
+            }
             return;
         }
         self.rare_doc_mut().emptied = emptied;
+        self.mark_preserve_damage();
         self.damage.insert(Damage::TEXT);
     }
 
@@ -5387,10 +5415,11 @@ impl Document {
         let is_only_text = was_detached && self.only_text(parent) == Some(child);
         let emptied = self.emptied().filter(|emptied| emptied.parent == parent);
         let Some(emptied) = emptied.filter(|_| is_only_text) else {
-            self.damage.insert(Damage::ALL);
+            self.note_new_child(parent, child);
             return;
         };
         self.rare_doc_mut().emptied = None;
+        self.mark_preserve_damage();
         self.damage.insert(Damage::TEXT);
         if self.damage.contains(Damage::CONSTRUCT_BOX) {
             return;
@@ -5491,6 +5520,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(child).and_then(|links| links.parent);
+        let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
@@ -5531,8 +5561,10 @@ impl Document {
             self.update_control_after_child_remove(old, child);
         }
         self.maybe_refresh_base_after_insert(child, false);
-        self.mark_preserve_damage();
-        self.damage.insert(Damage::ALL);
+        if let Some(old) = old_parent {
+            self.note_child_change(old, old_place);
+        }
+        self.note_new_child(parent, child);
         self.sync_url_target_after_move(child);
         true
     }
@@ -5597,7 +5629,7 @@ impl Document {
         }
         self.flush_pending_inline_style(node);
         let old_parent = self.links(node).and_then(|links| links.parent);
-        let emptied = self.emptied_by_removal(node);
+        let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.drop_style_snapshots_in_subtree(node);
@@ -5621,8 +5653,7 @@ impl Document {
             self.update_control_after_child_remove(parent, node);
         }
         self.maybe_refresh_base_after_removal(node);
-        self.mark_preserve_damage();
-        self.mark_removal_damage(emptied);
+        self.mark_removal_damage(old_parent, place, emptied);
         self.sync_url_target_after_move(node);
     }
 
@@ -5650,7 +5681,7 @@ impl Document {
             return false;
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
-        let emptied = self.emptied_by_removal(node);
+        let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
         self.subtract_connected_styles(node);
@@ -5684,8 +5715,7 @@ impl Document {
                 self.update_style_element(parent);
             }
         }
-        self.mark_preserve_damage();
-        self.mark_removal_damage(emptied);
+        self.mark_removal_damage(old_parent, place, emptied);
         self.sync_url_target_if_dirty();
         true
     }
@@ -5696,7 +5726,7 @@ impl Document {
         if self.emptied().is_some() {
             return Damage::ALL;
         }
-        self.damage
+        self.damage_with_child_changes()
     }
 
     /// Record additional damage flags.
@@ -5716,6 +5746,7 @@ impl Document {
         let taken = self.damage();
         if let Some(rare) = self.rare_doc.as_deref_mut() {
             rare.emptied = None;
+            rare.child_changes = child_changes::ChildChanges::default();
         }
         self.damage.clear();
         taken
@@ -6643,8 +6674,12 @@ impl Document {
         parse::parse_fragment_into(self, target, html, context_local, context_ns, scripting);
         self.mark_node_dirty(target, true, true);
         self.mark_style_change_at(target);
-        self.mark_preserve_damage();
-        self.damage.insert(Damage::ALL);
+        if self.is_in_document(target) {
+            self.mark_preserve_damage();
+            self.damage.insert(Damage::ALL);
+        } else {
+            self.damage.insert(Damage::TEXT);
+        }
         true
     }
 

@@ -9,6 +9,7 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
+use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
 use crate::fc::{LayoutCtx, LayoutMark};
 use crate::fragment::{FragmentInit, FragmentPayload};
@@ -20,6 +21,8 @@ use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind, TextAlign,
 };
+use std::rc::Rc;
+
 use wave_dom::{Document, NodeId};
 
 use crate::{BoxId, FragmentId};
@@ -535,7 +538,8 @@ mod inner {
             block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
         }, mode, cb_dir);
         let stacking = ctx.creates_stacking_context(box_id);
-        let fragment_id = ctx.fragments.alloc_fragment(
+        let (known_fragment, flow_start) = ctx.take_flow_start(box_id).unzip();
+        let fragment_id = known_fragment.unwrap_or_else(|| ctx.fragments.alloc_fragment(
             FragmentInit::new(
                 box_id,
                 node_id,
@@ -549,7 +553,10 @@ mod inner {
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
             .clips_overflow(clips_overflow_ctx(ctx, box_id, style)),
-        );
+        ));
+        if known_fragment.is_some() {
+            ctx.fragments.clear_collapsed_margin(fragment_id);
+        }
         let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
         let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
         let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
@@ -629,7 +636,7 @@ mod inner {
             prev_border_bottom: None, prev_gap: 0.0,
         };
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], padding[0]));
-        walker.walk(box_id);
+        let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
@@ -773,7 +780,9 @@ mod inner {
         // Only now is the size known that these positions are converted with.
         resolve_static_positions(&mut ctx.oof_candidates[oof_mark..], align_shift, border_phys, mode, style.direction);
         let border_local = PhysicalRect { x: 0.0, y: 0.0, width: border_phys.width, height: border_phys.height };
-        let ink_overflow = union_rect(border_local, ink);
+        // A scroll container shows nothing outside of its box, wherever its content ends. What gets
+        // out of it belongs to a containing block further up.
+        let ink_overflow = if is_scroll_container(ctx, box_id, style) { border_local } else { union_rect(border_local, ink) };
         let scroll_width = max_x.max(border_phys.width) - min_x.min(0.0);
         let scroll_height = max_y.max(border_phys.height) - min_y.min(0.0);
         let scroll_overflow = PhysicalSize { width: scroll_width, height: scroll_height };
@@ -790,6 +799,11 @@ mod inner {
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         if style.position == PositionKind::Sticky {
             record_sticky(ctx, box_id, fragment_id, style, PhysicalSize { width: content_inline, height: content_block });
+        }
+        let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
+            && exclusions.is_empty() && ctx.oof_candidates.len() == oof_mark;
+        if is_resumable {
+            ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
         ctx.last_block_is_solid = has_solid_child;
         (fragment_id, intrinsic)
@@ -880,13 +894,47 @@ mod inner {
     }
 
     impl Walker<'_, '_> {
-        fn walk(&mut self, box_id: BoxId) {
+        fn walk(&mut self, box_id: BoxId, start: Option<FlowStart>) -> FlowEnds {
             let boxes = self.ctx.boxes;
+            let mut ends = FlowEnds::default();
             let mut next = boxes.get(box_id).and_then(|node| node.first_child);
+            let mut count = 0;
+            if let Some(start) = start {
+                self.go_on_from(&start.state);
+                (next, count) = (start.next, FEW_CHILDREN);
+                ends.end = Some(start.state);
+            }
             while let Some(child) = next {
                 next = boxes.get(child).and_then(|node| node.next_sibling);
+                count += 1;
+                if next.is_none() && count > FEW_CHILDREN { ends.before_last = Some(self.state()); }
                 self.visit(child);
+                if next.is_none() && count > FEW_CHILDREN { ends.end = Some(self.state()); }
             }
+            ends
+        }
+
+        #[inline(never)]
+        fn state(&self) -> Rc<FlowState> {
+            Rc::new(FlowState {
+                cursor: self.cursor, pending: self.pending,
+                collapse_top_open: self.collapse_top_open, collapsed_top: self.collapsed_top, open_strut: self.open_strut,
+                bfc_block_offset: self.bfc_block_offset,
+                first_baseline: self.first_baseline, last_baseline: self.last_baseline, baseline_in_children: self.baseline_in_children,
+                ink: self.ink, max: (self.max_x, self.max_y), min: (self.min_x, self.min_y),
+                has_solid_child: self.has_solid_child,
+            })
+        }
+
+        #[inline(never)]
+        fn go_on_from(&mut self, state: &FlowState) {
+            (self.cursor, self.pending) = (state.cursor, state.pending);
+            (self.collapse_top_open, self.collapsed_top, self.open_strut) = (state.collapse_top_open, state.collapsed_top, state.open_strut);
+            self.bfc_block_offset = state.bfc_block_offset;
+            (self.first_baseline, self.last_baseline, self.baseline_in_children) = (state.first_baseline, state.last_baseline, state.baseline_in_children);
+            self.ink = state.ink;
+            ((self.max_x, self.max_y), (self.min_x, self.min_y)) = (state.max, state.min);
+            self.has_solid_child = state.has_solid_child;
         }
 
         fn visit(&mut self, child: BoxId) {
@@ -1682,6 +1730,14 @@ mod inner {
         } else {
             clips_overflow(style)
         }
+    }
+
+    // The overflow of the root and of the body can belong to the viewport. That scrolls over all of
+    // it, so nothing is cut at their boxes.
+    fn is_scroll_container(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle) -> bool {
+        let scrolls = overflow_establishes_bfc(style.overflow_x) && overflow_establishes_bfc(style.overflow_y);
+        let node = ctx.boxes.get(box_id).and_then(|node| node.node_id);
+        scrolls && !is_root_element_box(ctx, box_id, node) && !body_overflow_propagates(ctx, box_id)
     }
 
     fn is_root_element_box(ctx: &LayoutCtx<'_>, box_id: BoxId, node_id: Option<wave_dom::NodeId>) -> bool {

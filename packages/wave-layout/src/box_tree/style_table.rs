@@ -129,6 +129,32 @@ impl StyleTable {
         self.unheld = (0..self.entries.len() as u32).map(StyleId).collect();
     }
 
+    /// Take in the boxes that were added to a tree, with these styles. Of the ones from `start` on,
+    /// those that none of them has were only steps on the way to another style.
+    pub(super) fn settle_new(&mut self, start: usize, used: &[StyleId]) {
+        if self.counts_boxes {
+            for &id in used {
+                self.hold(id);
+            }
+            self.free_unheld();
+            return;
+        }
+        // Nobody knows yet which of the older styles are in use, and their slots are all taken. So
+        // the new ones are at the end.
+        let ends = used.iter().map(|id| id.0 as usize + 1);
+        let end = ends.max().unwrap_or(0).max(start);
+        for (index, entry) in (0u32..).zip(&self.entries).skip(end) {
+            let Some(entry) = entry else {
+                continue;
+            };
+            if self.by_hash.get(&entry.hash) == Some(&StyleId(index)) {
+                self.by_hash.remove(&entry.hash);
+            }
+            self.with_anchors -= usize::from(entry.style.anchor_rare().is_some());
+        }
+        self.entries.truncate(end);
+    }
+
     pub(super) fn hold(&mut self, id: StyleId) {
         if let Some(entry) = self.entry_mut(id) {
             entry.holders += 1;

@@ -501,17 +501,19 @@ impl WaveDoc {
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
         self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
+        let changes = self.dom.hold_child_changes();
         let prior = if detached {
             self.dom.take_damage()
         } else {
             Damage::NONE
         };
         let ok = self.dom.set_text(node, text);
+        if ok && detached {
+            let _ = self.dom.take_damage();
+            self.dom.mark_damage(prior);
+        }
+        self.dom.put_back_child_changes(changes);
         if ok {
-            if detached {
-                let _ = self.dom.take_damage();
-                self.dom.mark_damage(prior);
-            }
             self.note_non_latin_text_if_needed(node, text);
         }
         ok
@@ -521,17 +523,19 @@ impl WaveDoc {
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
         self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
+        let changes = self.dom.hold_child_changes();
         let prior = if detached {
             self.dom.take_damage()
         } else {
             Damage::NONE
         };
         let ok = self.dom.append_text_in_place(node, extra);
+        if ok && detached {
+            let _ = self.dom.take_damage();
+            self.dom.mark_damage(prior);
+        }
+        self.dom.put_back_child_changes(changes);
         if ok {
-            if detached {
-                let _ = self.dom.take_damage();
-                self.dom.mark_damage(prior);
-            }
             self.note_non_latin_text_if_needed(node, extra);
         }
         ok

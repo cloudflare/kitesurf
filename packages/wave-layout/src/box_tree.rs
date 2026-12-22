@@ -19,6 +19,7 @@ use kept_boxes::KeptBoxes;
 use style_table::StyleTable;
 
 pub(crate) mod kept_boxes;
+mod splice;
 mod style_table;
 
 /// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
@@ -302,6 +303,9 @@ pub struct BoxTree {
     /// Boxes with a natural size that follows the state of their control. Every layout compares
     /// it, and most pages have few of them.
     form_controls: Vec<BoxId>,
+    reads_counters: bool,
+    has_numbers: bool,
+    dropped: usize,
     root: Option<BoxId>,
 }
 
@@ -326,6 +330,9 @@ impl BoxTree {
         self.split_nodes.clear();
         self.has_ruby = false;
         self.form_controls.clear();
+        self.reads_counters = false;
+        self.has_numbers = false;
+        self.dropped = 0;
         self.root = None;
     }
 

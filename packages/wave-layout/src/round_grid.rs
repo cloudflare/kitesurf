@@ -363,6 +363,52 @@ pub(crate) fn round_tree(
     }
 }
 
+/// Snap one fragment, and return the origins for what is in it. That stays as it is unless the
+/// fragment moved.
+pub(crate) fn round_box(
+    tree: &mut FragmentTree,
+    boxes: &BoxTree,
+    backup: &mut RoundBackup,
+    id: FragmentId,
+    rect: PhysicalRect,
+    parent: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    round_fragment(
+        tree,
+        boxes,
+        LAYOUT_UNIT,
+        backup,
+        id,
+        Some(rect),
+        parent,
+        false,
+    )
+}
+
+/// Snap a subtree that is new, or that moved to `rect`. What was snapped before starts from the
+/// place that layout gave it, as doing it twice would add up the errors.
+pub(crate) fn round_moved(
+    tree: &mut FragmentTree,
+    boxes: &BoxTree,
+    backup: &mut RoundBackup,
+    root: FragmentId,
+    rect: PhysicalRect,
+    parent: (f32, f32, f32, f32),
+) {
+    let mut stack = vec![(root, rect, parent)];
+    while let Some((id, rect, parent)) = stack.pop() {
+        let Some(origins) = round_box(tree, boxes, backup, id, rect, parent) else {
+            continue;
+        };
+        let children = tree.children(id).filter_map(|child| {
+            let own = tree.get(child)?.border_rect;
+            let rect = backup.unrounded_rect(child).unwrap_or(own);
+            Some((child, rect, origins))
+        });
+        stack.extend(children);
+    }
+}
+
 /// Snap a reshaped subtree using the parent's cumulative unrounded and rounded origins.
 pub(crate) fn round_subtree(
     tree: &mut FragmentTree,

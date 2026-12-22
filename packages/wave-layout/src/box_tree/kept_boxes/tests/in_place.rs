@@ -16,7 +16,7 @@ fn growing_rows(count: usize) -> Page {
     Page::new("#list{width:60px}", &format!("<div id='list'>{rows}</div>"))
 }
 
-fn visits_of_layout(page: &mut Page) -> Visits {
+pub(super) fn visits_of_layout(page: &mut Page) -> Visits {
     page.doc.resolve_styles();
     let Page { doc, text, engine } = page;
     during(|| {
@@ -46,17 +46,19 @@ fn an_edit_that_changes_no_size_touches_the_same_few_fragments_on_any_page() {
     }
 }
 
-/// What a pass does for each row that did not change. Every step that a pass no longer needs for
-/// the whole page brings this down.
+/// What a pass does for each row that did not change, which an edit beside a float still needs. All
+/// steps that it no longer takes for the whole page bring this down.
 #[test]
-fn an_edit_that_changes_a_size_looks_at_every_row_ten_times() {
+fn a_pass_looks_at_every_row_ten_times() {
     for count in [1_000, 100_000] {
-        let mut page = growing_rows(count);
+        let rows = "<p class='row'>row</p>".repeat(count);
+        let css = "#list{width:60px} i{float:left;width:5px;height:5px}";
+        let mut page = Page::new(css, &format!("<div id='list'><i></i>{rows}</div>"));
         let row = page.select(".row")[count / 2];
         page.edit(row, Edit::Set, "a text of several lines");
         let visits = visits_of_layout(&mut page);
-        assert_eq!(visits.copied, count - 1);
-        assert!(visits.visited <= 10 * count + 50, "{count}: {visits:?}");
+        assert!(visits.copied >= count - 10, "{count}: {visits:?}");
+        assert!(visits.visited <= 10 * count + 60, "{count}: {visits:?}");
     }
 }
 

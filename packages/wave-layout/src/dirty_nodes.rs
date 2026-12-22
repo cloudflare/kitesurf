@@ -62,7 +62,7 @@ impl<'a> DirtyNodes<'a> {
             })
     }
 
-    fn is_text(&self, node: NodeId) -> bool {
+    pub(crate) fn is_text(&self, node: NodeId) -> bool {
         self.doc.text(node).is_some()
     }
 }

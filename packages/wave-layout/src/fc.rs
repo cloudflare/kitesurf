@@ -6,6 +6,7 @@
 
 pub(crate) mod anchor;
 pub mod block;
+pub(crate) mod block_flow;
 pub mod fieldset;
 pub mod flex;
 pub mod fragmentation;
@@ -73,6 +74,7 @@ pub struct LayoutCtx<'a> {
     /// Whether this is for a box that is on the page already. Nothing around the box reads what
     /// comes out, so there is nothing to note.
     pub(crate) is_rerun: bool,
+    pub(crate) in_place: Option<Box<block_flow::InPlace>>,
     pub cache_enabled: bool,
     pub invalidate_descendant_cache: bool,
     pub cache_hits: u32,
@@ -115,6 +117,7 @@ impl<'a> LayoutCtx<'a> {
             prev_fragments: None,
             suppress_cache: false,
             is_rerun: false,
+            in_place: None,
             cache_enabled: true,
             invalidate_descendant_cache: false,
             cache_hits: 0,
@@ -330,6 +333,10 @@ impl<'a> LayoutCtx<'a> {
         let exclusions_before = exclusions.len();
         let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
         let cache_hash = self.cache_hash(box_id, style_id, space);
+        if let Some(kept) = self.kept_child(box_id, cache_hash, space) {
+            return kept;
+        }
+        self.note_trial(box_id, style_id, space);
         let style_changed = self.cache_enabled && self.box_style_changed(node_id);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
         let clean = clear_of_floats
@@ -417,7 +424,7 @@ impl<'a> LayoutCtx<'a> {
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
-            let mut flags = self.subtree_flags(frag_id);
+            let mut flags = self.flags_of_layout(box_id, frag_id);
             if added_uncontained_floats {
                 flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
             }

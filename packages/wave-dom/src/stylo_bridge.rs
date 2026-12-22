@@ -99,6 +99,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static FIRST_STYLED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
     static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
@@ -1770,8 +1771,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             .iter()
             .zip(&new_generated)
             .any(|(old, new)| pseudo_style_needs_rebuild(*old, *new));
-        let construct_changed = !had_style
-            || old_display != new_display
+        let construct_changed = old_display != new_display
             || old_position != new_position
             || old_float != new_float
             || counters_changed
@@ -1800,7 +1800,9 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
             RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
             RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
         }
-        if construct_changed {
+        if !had_style {
+            FIRST_STYLED.set(true);
+        } else if construct_changed {
             RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
         }
         if counters_changed {
@@ -2054,6 +2056,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
     RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
     RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
+    FIRST_STYLED.set(false);
     RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
     RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
     BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
@@ -2061,6 +2064,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     RESTYLED_ITEMS.with(|items| items.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
+    let child_changes = doc.hold_child_changes();
+    let has_child_changes = !child_changes.is_empty();
     let prior_damage = doc.take_damage();
     let preserve_damage = doc.take_preserve_damage();
     let full_restyle = doc.full_restyle_needed;
@@ -2237,10 +2242,15 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let any_layout = RESTYLE_LAYOUT_CHANGED.with(|flag| flag.replace(false));
     // Overflow-only restyles keep layout dirty so wave-layout syncs the fragment style;
     // clearing here would drop that sync before layout runs.
-    if should_traverse && !preserve_damage && !any_layout && !had_restyled {
+    let is_unchanged = !any_layout && !had_restyled && !has_child_changes;
+    if should_traverse && !preserve_damage && is_unchanged {
         doc.clear_all_layout_dirty();
     }
-    let any_construct = RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false));
+    // The layout finds the new elements in the lists of children that changed, and looks whether
+    // there are any others.
+    let has_unknown_elements = FIRST_STYLED.replace(false) && !has_child_changes;
+    let any_construct =
+        RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false)) || has_unknown_elements;
     let any_counters = RESTYLE_COUNTERS_CHANGED.with(|flag| flag.replace(false));
     let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
     let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
@@ -2318,6 +2328,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         doc.mark_layout_dirty(node);
     }
     doc.damage.insert(remaining);
+    doc.settle_child_changes(child_changes, any_construct || any_counters);
 }
 
 /// Return the resolved computed style for `node`.

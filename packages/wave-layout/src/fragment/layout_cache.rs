@@ -195,6 +195,33 @@ impl LayoutCache {
         (entry.prev_frag_id == Some(id)).then_some(entry)
     }
 
+    /// The flags of the layout that a box got since the last pass, if it got one that the next pass
+    /// can use.
+    pub(crate) fn new_flags(&self, box_id: BoxId) -> Option<u32> {
+        self.current.get(box_id).map(|entry| entry.flags)
+    }
+
+    /// Take over the layouts that were made without a pass. All others stay as they are, because
+    /// their fragments are still in the tree.
+    pub(crate) fn keep_new_layouts(&mut self) {
+        for box_id in std::mem::take(&mut self.laid_out) {
+            let entry = self.current.take(box_id);
+            self.keep_layout(box_id, entry);
+        }
+        self.trial_copies.clear();
+    }
+
+    pub(crate) fn resize_layout(&mut self, box_id: BoxId, width: f32, height: f32) {
+        if let Some(entry) = self.last.take(box_id) {
+            let entry = LayoutCacheEntry {
+                width,
+                height,
+                ..entry
+            };
+            self.last.put(box_id, entry);
+        }
+    }
+
     /// Drop the layout of a box, but keep what was measured of it.
     /// Its fragment is gone, and its content is the same.
     pub(crate) fn forget_layout(&mut self, box_id: BoxId) {

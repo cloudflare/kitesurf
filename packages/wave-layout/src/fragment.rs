@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod cold_data_tests;
+mod block_flows;
 mod compact;
 mod layout_cache;
 mod look;
@@ -20,6 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, OofCandidate, SharedSpaces};
+use crate::fc::block_flow::BlockFlow;
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
@@ -253,7 +255,7 @@ impl Fragment {
     }
 
     #[inline]
-    fn border_local(&self) -> PhysicalRect {
+    pub(crate) fn border_local(&self) -> PhysicalRect {
         PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -263,7 +265,7 @@ impl Fragment {
     }
 
     #[inline]
-    fn border_size(&self) -> PhysicalSize {
+    pub(crate) fn border_size(&self) -> PhysicalSize {
         PhysicalSize {
             width: self.border_rect.width,
             height: self.border_rect.height,
@@ -847,6 +849,7 @@ pub struct FragmentTree {
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
     evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
+    flows: FxHashMap<FragmentId, BlockFlow>,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -1069,6 +1072,10 @@ impl FragmentTree {
             return;
         }
         self.collapsed_margins.insert(id, (strut, before_end));
+    }
+
+    pub(crate) fn clear_collapsed_margin(&mut self, id: FragmentId) {
+        self.collapsed_margins.remove(&id);
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
@@ -1518,6 +1525,7 @@ impl FragmentTree {
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
                 self.evicted_layouts.remove(&id);
+                self.flows.remove(&id);
                 self.pending_oofs.remove(&id);
                 self.left_floats.remove(&id);
                 self.field_texts.remove(&id);
@@ -2109,6 +2117,7 @@ impl FragmentTree {
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(&id);
+            self.flows.remove(&id);
             self.field_texts.remove(&id);
             self.replaced.insert(id, None);
         }
@@ -2160,6 +2169,11 @@ impl FragmentTree {
         let Some(last_child) = self.get(parent).map(|fragment| fragment.last_child) else {
             return;
         };
+        // A block that is laid out in place comes to the child that it already ends with. Linking
+        // it to itself would make the list endless.
+        if last_child == Some(child) {
+            return;
+        }
         let Some(fragment) = self.get_mut(child) else {
             return;
         };

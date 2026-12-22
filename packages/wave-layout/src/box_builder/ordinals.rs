@@ -45,6 +45,12 @@ impl ListOrdinals {
         }
     }
 
+    /// Whether an item here is in no list that is being built. If only a part of the page is built,
+    /// it can be in one around that.
+    pub(super) fn are_loose(&self) -> bool {
+        self.lists.is_empty()
+    }
+
     /// Count one item and return its number.
     pub(super) fn next_item(
         &mut self,

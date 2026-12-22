@@ -7,6 +7,7 @@
 
 use super::text_edits::{Edit, Random, EDITS, VALUES};
 use super::*;
+use crate::fragment_visits;
 use crate::geometry::PhysicalPoint;
 use crate::query::absolute_layout_rect;
 use wave_dom::Viewport;
@@ -139,15 +140,18 @@ fn only_boxes_with_a_known_effect_on_others_are_reused() {
         let mut page = Page::new(&css, case.body);
         let element = page.only("#x");
         page.edit(element, Edit::Set, "a text that needs three lines");
-        page.layout();
+        let visits = fragment_visits::during(|| page.layout());
         let (hits, misses) = page.reused();
+        // Without a pass nothing is reused either, as all other boxes stay where they are and keep
+        // their fragments.
+        let stays = visits.copied == 0;
         assert_eq!(
             misses == 0,
             case.is_reused,
             "{}: {misses} misses",
             case.name
         );
-        assert!(hits > 0 || !case.is_reused, "{}", case.name);
+        assert!(hits > 0 || stays || !case.is_reused, "{}", case.name);
         page.assert_fresh(case.name);
         page.edit(element, Edit::Set, "one");
         page.layout();

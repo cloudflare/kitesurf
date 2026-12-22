@@ -131,12 +131,12 @@ fn a_change_lays_out_the_same_boxes_on_a_huge_page() {
         page.edit(element, Edit::Set, "another");
         let (builds, edited) = page.work_of_layout();
         assert_eq!(builds, 0, "an edit among {count} rows");
-        assert_eq!(page.reused(), (count, 0), "an edit among {count} rows");
+        assert_eq!(page.reused().1, 0, "an edit among {count} rows");
 
         let row = page.create("p", "row", "new");
         assert!(page.doc.insert_before(element, row));
-        let (_, inserted) = page.work_of_layout();
-        assert_eq!(page.reused(), (count + 1, 0), "a new row among {count}");
+        let (builds, inserted) = page.work_of_layout();
+        assert_eq!(builds, 0, "a new row among {count}");
         let boxes = page.engine.boxes().len();
         assert!(page.engine.cache.len() <= boxes, "one layout for each box");
         [edited, inserted]
@@ -482,8 +482,11 @@ fn check_random_edits(name: &str, page: &mut Page) {
 fn a_copy_of_text_in_columns_does_not_look_at_the_text_of_other_columns() {
     let [small, large] = [20, 200].map(|count| {
         let section = "<section><p>some words that need several lines in a column</p></section>";
-        let css = "section{columns:2;width:120px} #x{width:60px}";
-        let body = format!("<p id='x'>one</p>{}", section.repeat(count));
+        // A block with a float in it needs a pass if anything in it moves, and only a pass copies
+        // the text in the columns.
+        let css = "section{columns:2;width:120px} #x{width:60px}\
+            i{float:left;width:5px;height:5px}";
+        let body = format!("<i></i><p id='x'>one</p>{}", section.repeat(count));
         let mut page = Page::new(css, &body);
         let element = page.only("#x");
         page.edit(element, Edit::Set, "a text of several lines");

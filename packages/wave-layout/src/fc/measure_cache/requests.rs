@@ -50,12 +50,45 @@ impl Request {
     }
 }
 
+/// By box index: the last pass in which something was the case, or zero.
+/// It counts for as long as the box is clean, like the answers in the measure cache.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Marks(Vec<u32>);
+
+impl Marks {
+    pub(super) fn set(&mut self, id: BoxId, pass: u32) {
+        let index = id.index() as usize;
+        if self.0.len() <= index {
+            self.0.resize(index + 1, 0);
+        }
+        self.0[index] = pass.max(1);
+    }
+
+    pub(super) fn is_set(&self, id: BoxId, valid_from: u32) -> bool {
+        let pass = self.0.get(id.index() as usize).copied().unwrap_or(0);
+        pass != 0 && pass >= valid_from
+    }
+
+    pub(super) fn keep_boxes(
+        &mut self,
+        new_id: impl Fn(BoxId) -> Option<BoxId>,
+        valid_from: impl Fn(BoxId) -> u32,
+    ) {
+        for (index, pass) in (0u32..).zip(std::mem::take(&mut self.0)) {
+            let id = BoxId::from_index(index).filter(|&id| pass != 0 && pass >= valid_from(id));
+            if let Some(new) = id.and_then(&new_id) {
+                self.set(new, pass);
+            }
+        }
+    }
+}
+
 /// Questions count from the pass that asked them, like the answers in the measure cache. They hold
 /// until something in the box is dirty, because then all boxes around it ask again.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Requests {
     by_box: FxHashMap<BoxId, SmallVec<[Request; 1]>>,
-    lost: Vec<u32>, // By box index: the last pass with a question that is not here, or zero.
+    lost: Marks, // Boxes with a question that is not here.
     spaces: SharedSpaces,
 }
 
@@ -92,16 +125,11 @@ impl Requests {
     }
 
     pub(super) fn lose(&mut self, id: BoxId, pass: u32) {
-        let index = id.index() as usize;
-        if self.lost.len() <= index {
-            self.lost.resize(index + 1, 0);
-        }
-        self.lost[index] = pass.max(1);
+        self.lost.set(id, pass);
     }
 
     pub(super) fn has_lost(&self, id: BoxId, valid_from: u32) -> bool {
-        let lost = self.lost.get(id.index() as usize).copied().unwrap_or(0);
-        lost != 0 && lost >= valid_from
+        self.lost.is_set(id, valid_from)
     }
 
     pub(super) fn of(&self, id: BoxId, valid_from: u32) -> Vec<Request> {
@@ -134,11 +162,6 @@ impl Requests {
             let new = new_id(id).filter(|_| !asked.is_empty());
             self.by_box.extend(new.map(|new| (new, asked)));
         }
-        for (index, pass) in (0u32..).zip(std::mem::take(&mut self.lost)) {
-            let id = BoxId::from_index(index).filter(|&id| pass != 0 && pass >= valid_from(id));
-            if let Some(new) = id.and_then(&new_id) {
-                self.lose(new, pass);
-            }
-        }
+        self.lost.keep_boxes(&new_id, &valid_from);
     }
 }
