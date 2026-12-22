@@ -368,29 +368,12 @@ impl ElementsKind {
             Self::Sparse(_) => false,
         }
     }
-
-    /// Calls `visit` for every GC-managed value stored in this elements kind.
-    pub(crate) fn for_each_value(&self, visit: &mut dyn FnMut(Value)) {
-        match self {
-            Self::PackedValues(values) => {
-                for &value in values {
-                    visit(value);
-                }
-            }
-            Self::Sparse(map) => {
-                for &value in map.values() {
-                    visit(value);
-                }
-            }
-            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) => {}
-        }
-    }
 }
 
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
-    slots: Arena<ElementsKind>,
+    pub(super) slots: Arena<ElementsKind>,
 }
 
 impl ElementsArena {
@@ -424,6 +407,29 @@ impl ElementsArena {
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
         self.slots.get_raw_mut_same_bytes(id.raw())
+    }
+
+    /// Overwrites an element that exists if `value` fits the representation. Numeric arrays hold
+    /// nothing for the collector, so loops over them must not pay for telling it.
+    #[inline(always)]
+    pub(crate) fn overwrite(&mut self, id: ElementsId, index: u32, value: Value) -> Option<()> {
+        let position = index as usize;
+        match self.slots.slot_mut(id.raw())? {
+            ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+            ElementsKind::PackedValues(data) => {
+                let slot = data.get_mut(position)?;
+                if slot.is_empty() {
+                    return None;
+                }
+                *slot = value;
+                if value.is_gc_managed() {
+                    self.slots.note_write(id.raw());
+                }
+            }
+            ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+        }
+        Some(())
     }
 
     /// Frees the elements buffer at `id`.

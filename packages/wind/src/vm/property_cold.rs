@@ -654,9 +654,12 @@ fn delete_own_key(
                 dict.remove(atom);
             }
         } else {
-            let mut next = header;
-            next.shape = new_shape;
-            vm.heap.set_header(id, &next);
+            // The collector does not look at values that the shape has no name for, and the next
+            // property to be added would bring the ones behind it back after they were freed.
+            if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+                write_own_slot(vm, id, slot.offset, Value::UNDEFINED)?;
+            }
+            vm.heap.set_shape(id, new_shape);
         }
     }
     bump_proto_if_needed(vm, id);

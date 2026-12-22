@@ -127,7 +127,7 @@ fn all_four_classes_allocate_fixed_stride_cells() {
 }
 
 #[test]
-fn freed_cells_are_reused_and_non_zeal_slots_are_not_live() {
+fn freed_cells_are_reused_and_not_live() {
     let mut heap = Heap::new();
     let id = {
         let mut scope = RootScope::new(&mut heap);
@@ -140,34 +140,23 @@ fn freed_cells_are_reused_and_non_zeal_slots_are_not_live() {
     };
     let live_before = heap.live_bytes();
     assert!(heap.is_live(id));
-    assert!(heap.release_object(id, false));
+    let mut hooks = crate::host::NoopHostHooks;
+    let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert_eq!(stats.objects_freed, 1);
     assert!(!heap.is_live(id));
     assert_eq!(heap.kind_of(id), ObjectKind::Free);
     assert_eq!(heap.live_bytes(), live_before - 64);
     assert_eq!(heap.inline_cap(id), 4);
-    assert!(!heap.release_object(id, false));
+    if cfg!(feature = "gc_zeal") {
+        assert_eq!(heap.get_inline(id, 0), Some(Value::DEAD_POISON));
+    }
+    let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert_eq!(stats.objects_freed, 0);
     let mut scope = RootScope::new(&mut heap);
     let raw = scope
         .heap_mut()
         .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
     assert_eq!(raw, id);
-}
-
-#[test]
-fn gc_zeal_free_poisons_inline_slots() {
-    let mut heap = Heap::new();
-    let id = {
-        let mut scope = RootScope::new(&mut heap);
-        let raw = scope
-            .heap_mut()
-            .alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
-        let id = scope.root_obj(raw);
-        assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(5)));
-        id
-    };
-    assert!(heap.release_object(id, true));
-    assert_eq!(heap.get_inline(id, 0), Some(Value::DEAD_POISON));
-    assert_eq!(heap.kind_of(id), ObjectKind::Free);
 }
 
 #[test]
@@ -429,19 +418,133 @@ fn element_buffers_count_toward_live_bytes_and_collect() {
 }
 
 #[test]
-fn a_sweep_frees_what_is_not_kept_and_reuses_the_slots() {
+fn a_sweep_frees_what_was_not_reached_and_reuses_the_slots() {
     let mut arena: Arena<Vec<Value>> = Arena::new();
     let slots: Vec<u32> = (0..4)
         .map(|count| arena.alloc_raw(vec![Value::TRUE; count]))
         .collect();
     arena.free_raw(slots[1]);
+    arena.begin_collection(true, |_, _| {});
+    assert_eq!(arena.settle(slots[2]).map(Vec::len), Some(2));
+    assert_eq!(arena.settle(slots[2]), None);
+    assert_eq!(arena.settle(slots[1]), None);
     let mut freed = Vec::new();
-    let count = arena.sweep(|raw| raw == slots[2], |values| freed.push(values.len()));
-    assert_eq!((count, freed), (2, vec![0, 3]));
+    let count = arena.sweep(true, |values| freed.push(values.len()));
+    assert_eq!((count, freed), (2, vec![3, 0]));
     assert_eq!(arena.live_len(), 1);
     assert_eq!(arena.get_raw(slots[2]).map(Vec::len), Some(2));
     assert!(arena.accounting_exact());
-    assert_eq!(arena.alloc_raw(Vec::new()), slots[3]);
+    assert_eq!(arena.alloc_raw(Vec::new()), slots[0]);
+}
+
+#[test]
+fn a_young_sweep_only_looks_at_slots_that_were_handed_out() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..6).map(|_| arena.alloc_raw(Vec::new())).collect();
+    arena.begin_collection(true, |_, _| {});
+    for &slot in &slots[..3] {
+        arena.settle(slot);
+    }
+    assert_eq!(arena.sweep(true, drop), 3);
+    assert_eq!(arena.candidates(false).count(), 0);
+    let young: Vec<u32> = (0..5).map(|_| arena.alloc_raw(vec![Value::TRUE])).collect();
+    assert_eq!(young, [slots[3], slots[4], slots[5], 7, 8]);
+    let mut candidates: Vec<u32> = arena.candidates(false).collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, young);
+    arena.begin_collection(false, |_, _| panic!("nothing was written to"));
+    assert_eq!(arena.settle(slots[0]), None);
+    assert!(arena.settle(young[1]).is_some() && arena.settle(young[4]).is_some());
+    assert_eq!(arena.sweep(false, drop), 3);
+    assert_eq!(arena.live_len(), 5);
+    assert!(arena.accounting_exact());
+    let reused: Vec<u32> = (0..4).map(|_| arena.alloc_raw(Vec::new())).collect();
+    assert_eq!(reused, [7, slots[3], slots[5], 9]);
+}
+
+#[test]
+fn an_arena_reports_each_old_slot_that_was_written_to_once() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..5).map(|_| arena.alloc_raw(vec![Value::NULL])).collect();
+    let revisited = |arena: &mut Arena<Vec<Value>>| {
+        let mut raws = Vec::new();
+        arena.begin_collection(false, |raw, _| raws.push(raw));
+        raws
+    };
+    arena.get_raw_mut(slots[0]).expect("young slot").clear();
+    assert!(revisited(&mut arena).is_empty());
+    for &slot in &slots {
+        arena.settle(slot);
+    }
+    let object = Value::from_object(ObjectId::from_raw(1024).expect("id"));
+    arena.get_raw_mut(slots[1]).expect("slot").push(Value::TRUE);
+    arena.get_raw_mut(slots[1]).expect("slot").push(Value::TRUE);
+    arena.get_raw_mut_same_bytes(slots[2]).expect("slot")[0] = Value::TRUE;
+    arena
+        .get_raw_mut_storing(slots[3], Value::TRUE)
+        .expect("slot")[0] = Value::TRUE;
+    arena.get_raw_mut_storing(slots[4], object).expect("slot")[0] = object;
+    assert_eq!(revisited(&mut arena), [slots[1], slots[2], slots[4]]);
+    assert!(revisited(&mut arena).is_empty());
+    arena.get_raw_mut(slots[1]).expect("slot").clear();
+    arena.free_raw(slots[1]);
+    assert!(revisited(&mut arena).is_empty());
+    arena.revise(slots[2], Vec::clear);
+    assert!(revisited(&mut arena).is_empty());
+}
+
+#[test]
+fn a_copied_arena_counts_its_own_buffers_and_knows_what_is_old() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let mut roomy = Vec::with_capacity(64);
+    roomy.push(Value::NULL);
+    let old = arena.alloc_raw(roomy);
+    let written = arena.alloc_raw(vec![Value::NULL]);
+    arena.begin_collection(true, |_, _| {});
+    arena.settle(old);
+    arena.settle(written);
+    arena.sweep(true, drop);
+    arena.get_raw_mut(written).expect("slot")[0] = Value::TRUE;
+    let young = arena.alloc_raw(Vec::new());
+    let mut copy = arena.clone();
+    assert!(arena.accounting_exact() && copy.accounting_exact());
+    assert!(copy.buffer_bytes() < arena.buffer_bytes());
+    let mut revisited = Vec::new();
+    copy.begin_collection(false, |raw, _| revisited.push(raw));
+    assert_eq!(revisited, [written]);
+    assert_eq!(copy.settle(old), None);
+    assert_eq!(copy.sweep(false, drop), 1);
+    assert!(copy.get_raw(young).is_none() && copy.get_raw(old).is_some());
+    copy.free_raw(old);
+    copy.free_raw(written);
+    assert_eq!((copy.buffer_bytes(), copy.live_len()), (0, 0));
+}
+
+#[test]
+fn numbers_in_an_old_array_do_not_concern_the_collector() {
+    let mut arena = ElementsArena::new();
+    let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
+    let floats = arena.alloc(ElementsKind::PackedF64(vec![0.5]));
+    let mixed = arena.alloc(ElementsKind::PackedValues(vec![Value::NULL, Value::EMPTY]));
+    let sparse = arena.alloc(ElementsKind::Sparse(SparseElements::with_len(4)));
+    let all = [ints, floats, mixed, sparse];
+    arena.slots.begin_collection(true, |_, _| {});
+    for id in all {
+        arena.slots.settle(id.raw());
+    }
+    let one = Value::from_i32(1);
+    let text = Value::from_string(StringId(200));
+    assert_eq!(arena.overwrite(ints, 1, one), Some(()));
+    assert_eq!(arena.overwrite(ints, 1, text), None);
+    assert_eq!(arena.overwrite(ints, 2, one), None);
+    assert_eq!(arena.overwrite(floats, 0, one), Some(()));
+    assert_eq!(arena.overwrite(mixed, 0, one), Some(()));
+    assert_eq!(arena.overwrite(mixed, 1, one), None);
+    assert_eq!(arena.overwrite(sparse, 0, one), None);
+    assert!(all.iter().all(|id| arena.slots.is_clean(id.raw())));
+    assert_eq!(arena.overwrite(mixed, 0, text), Some(()));
+    assert!(!arena.slots.is_clean(mixed.raw()));
+    assert_eq!(arena.get_elem(floats, 0), Some(Value::from_f64(1.0)));
 }
 
 #[test]
