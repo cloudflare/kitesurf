@@ -129,8 +129,9 @@ fn trampoline_apply(
         };
         let args_wind = convert_args(vm, host, shared, args);
         let out = vm.call_value(fn_value, this_wind, &args_wind, host);
-        let _ = wind::builtins::promise::drain_microtasks(vm, host, 4096);
-        match out {
+        // Convert before draining so the V8 proxy roots the result; a raw Wind value
+        // is unrooted while microtasks allocate and collect.
+        let converted = match out {
             Ok(v) => {
                 shared.borrow_mut().clear_v8_errors();
                 Ok(wind_to_v8_in(vm, host, shared, v, 0))
@@ -139,7 +140,9 @@ fn trampoline_apply(
                 let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
                 Err(super::runtime::error_to_js(&rt))
             }
-        }
+        };
+        let _ = wind::builtins::promise::drain_microtasks(vm, host, 4096);
+        converted
     })
 }
 
