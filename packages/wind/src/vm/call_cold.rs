@@ -19,9 +19,8 @@ use super::frame::{
     FRAME_IS_SUPER, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
-use super::property::{Entry, MISSING, find_private, own_private};
 use super::property_errors;
-use super::{OpResult, ReturnOutcome, exception, property, property_cold, upvalue};
+use super::{OpResult, ReturnOutcome, exception, property, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
@@ -30,9 +29,6 @@ pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
 pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
-type Host<'a> = &'a mut dyn HostHooks<Vm>;
-type R<T> = Result<T, JsError>;
-type PF = PropertyFlags;
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -56,69 +52,6 @@ pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
 }
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
-}
-pub(crate) enum PrivateFault {
-    NoBrand,
-    NoGetter,
-    NoSetter,
-    NotWritable,
-}
-pub(crate) enum PrivateFailure {
-    MissingSuper,
-    Fault(PrivateFault),
-    Thrown(JsError),
-}
-pub(super) fn private_owner(
-    vm: &Vm,
-    target: Value,
-    atom: Atom,
-) -> Result<(ObjectId, Entry), PrivateFailure> {
-    if target.is_empty() {
-        return Err(PrivateFailure::MissingSuper);
-    }
-    let id = target
-        .as_object()
-        .ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
-    let owner = find_private(vm, id, atom).ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
-    Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
-}
-pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
-    super::private_ops::get_private_member(vm, host, recv, atom)
-}
-pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
-    super::private_ops::set_private_member(vm, host, t, a, v)
-}
-pub(crate) fn has_private(vm: &Vm, value: Value, atom: Atom) -> R<bool> {
-    super::private_ops::has_private_member(vm, value, atom)
-}
-pub(crate) fn def_private(vm: &mut Vm, id: ObjectId, a: Atom, v: Value, f: PF) -> R<bool> {
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, f, v, Value::UNDEFINED);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
-}
-pub(crate) fn def_accessor(vm: &mut Vm, id: ObjectId, a: Atom, g: Value, s: Value) -> R<bool> {
-    let pick = |new: Value, old: Value| if new.is_undefined() { old } else { new };
-    if let Some((flags, old_get, old_set)) = own_private(vm, id, a) {
-        if !flags.is_accessor() {
-            return fail("Cannot redefine private member as an accessor");
-        }
-        let twice = |new: Value, old: Value| !new.is_undefined() && !old.is_undefined();
-        if twice(g, old_get) || twice(s, old_set) {
-            return fail("Cannot initialize private member twice on the same object");
-        }
-        let (g, s) = (pick(g, old_get), pick(s, old_set));
-        property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-        return Ok(true);
-    }
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
 }
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);

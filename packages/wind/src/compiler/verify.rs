@@ -7,9 +7,9 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, IcKind, Opcode, PRIM_NULLISH,
-    PrimKind, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
-    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
+    Opcode, PRIM_NULLISH, PrimKind, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH,
+    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
@@ -321,6 +321,10 @@ fn verify_ext(
         }
         ExtOp::CreatePrivateKey => {
             check_reg(arg0 as u8, max)?;
+        }
+        ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
+            check_reg2(arg0 as u8, b0, max)?;
+            check_index(u32::from(b1), body.ics.len(), "ic")?;
         }
         ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => {
             check_reg3(arg0 as u8, b0, b1, max)?;
@@ -717,6 +721,9 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
             check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
+        }
+        if let Some(place) = ic.private_place() {
+            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
         }
         if index >= 256 {
             return Err(invalid("inline cache table exceeds 8-bit index limit"));

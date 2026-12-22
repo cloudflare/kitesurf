@@ -416,8 +416,13 @@ impl ShapeTable {
 
     /// Lets `transition` add a name from the source to a shape that is past the usual limit.
     pub(crate) fn prepare_named(&mut self, parent: ShapeId, atom: Atom) {
+        self.prepare_with(parent, atom, PropertyFlags::DEFAULT);
+    }
+
+    /// The same for a name that gets other attributes.
+    /// Those of private members are not the usual ones.
+    pub(crate) fn prepare_with(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) {
         let count = self.shape(parent).map_or(0, |shape| shape.prop_count);
-        let flags = PropertyFlags::DEFAULT;
         if (MAX_SHAPE_PROPS..MAX_NAMED_SHAPE_PROPS).contains(&count)
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
@@ -462,7 +467,9 @@ impl ShapeTable {
         });
         self.record_transition(parent, atom, flags, id);
         self.symbols.extend(collectable_symbol(atom));
-        if flags.invalidates_prototype_ic() {
+        // Nothing inherits a private member, so no cached read depends on one.
+        // Classes would otherwise empty all caches when their first instance appears.
+        if flags.invalidates_prototype_ic() && !crate::vm::is_private_atom(atom) {
             self.bump_all_proto_epochs();
         }
         id

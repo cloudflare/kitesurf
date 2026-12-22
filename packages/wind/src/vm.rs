@@ -41,6 +41,8 @@ pub(crate) mod lazy;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
+mod private_errors;
+mod private_members;
 mod private_ops;
 pub(crate) mod property;
 pub(crate) mod property_cold;
@@ -313,7 +315,7 @@ pub struct Vm {
     pub(crate) proto_cache: ic::ProtoCache,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
-    pub(crate) next_private_key: u32,
+    pub(crate) private_names: private_ops::PrivateNames,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
     /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
@@ -382,7 +384,7 @@ impl Vm {
             proto_cache: ic::ProtoCache::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
-            next_private_key: 1,
+            private_names: private_ops::PrivateNames::default(),
             proposals: false,
             can_block: true,
         }
