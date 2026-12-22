@@ -2206,6 +2206,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             }
         }
     }
+    // Stylo keeps unreferenced rule nodes, and their declarations, until asked to free them. The
+    // traversal dropped its caches above and every other holder has a counted reference.
+    doc.stylist.rule_tree().maybe_gc();
     doc.clear_style_dirty();
     doc.full_restyle_needed = false;
     let mut remaining = prior_damage;
@@ -2816,8 +2819,11 @@ mod tests {
     use crate::element::{NamespaceId, ShadowRootMode};
     use crate::{Damage, Document, NodeId, NodeKind, Viewport};
     use markup5ever::LocalName;
+    use servo_arc::Arc as ServoArc;
     use style::color::AbsoluteColor;
+    use style::properties::PropertyDeclarationBlock;
     use style::selector_parser::PseudoElement;
+    use style::shared_lock::Locked;
     use style::values::computed::length_percentage::Unpacked;
     use style::values::computed::{BoxSizing, DirectionProperty, Display, Size, TextAlign};
     use stylo_dom::ElementState;
@@ -4933,6 +4939,150 @@ mod tests {
             "memoized dir auto took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Rule nodes that may outlive their last use: the 300 that Stylo lets collect before it frees
+    /// them, and room for the ones a single resolve adds.
+    const DEAD_RULE_NODE_BOUND: usize = 400;
+    const RESTYLES: u32 = 2_000;
+
+    fn numbered_color(i: u32) -> (String, AbsoluteColor) {
+        let (red, green) = ((i % 256) as u8, (i / 256) as u8);
+        (
+            format!("color: rgb({red}, {green}, 7)"),
+            AbsoluteColor::srgb_legacy(red, green, 7, 1.0),
+        )
+    }
+
+    fn color_of(doc: &Document, node: NodeId) -> AbsoluteColor {
+        *computed_style(doc, node).expect("style").get_color()
+    }
+
+    fn write_style(doc: &mut Document, node: NodeId, css: &str) {
+        doc.set_attr(node, LocalName::from("style"), NamespaceId::None, None, css);
+    }
+
+    /// The declaration blocks that were last in the cascade of an element, one per restyle. Only
+    /// rule nodes share them once the element has moved on, so a shared block counts a node.
+    #[derive(Default)]
+    struct LastBlocks(Vec<ServoArc<Locked<PropertyDeclarationBlock>>>);
+
+    impl LastBlocks {
+        fn note(&mut self, doc: &Document, node: NodeId) {
+            let style = computed_style(doc, node).expect("style");
+            let rules = style.rules.as_ref().expect("rule node");
+            let block = rules.style_source().expect("declarations").get().clone();
+            let last = self.0.last();
+            if last.is_none_or(|last| !ServoArc::ptr_eq(last, &block)) {
+                self.0.push(block);
+            }
+        }
+
+        fn assert_mostly_freed(&self) {
+            assert!(self.0.len() as u32 >= RESTYLES / 2, "{}", self.0.len());
+            let held = self.0.iter().filter(|block| !block.is_unique()).count();
+            assert!(held <= DEAD_RULE_NODE_BOUND, "{held} rule nodes are held");
+        }
+    }
+
+    #[test]
+    fn style_writes_keep_a_bounded_number_of_rule_nodes() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>p { color: red } .same { color: blue }</style>\
+             <body><p id=t>a</p><p id=still class=same>b</p></body>",
+        );
+        let target = doc.get_element_by_id("t").expect("t");
+        let still = doc.get_element_by_id("still").expect("still");
+        let mut blocks = LastBlocks::default();
+        for i in 0..RESTYLES {
+            let (css, expected) = numbered_color(i);
+            write_style(&mut doc, target, &css);
+            doc.resolve_styles();
+            assert_eq!(color_of(&doc, target), expected, "write {i}");
+            blocks.note(&doc, target);
+        }
+        blocks.assert_mostly_freed();
+        assert_eq!(
+            color_of(&doc, still),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+        doc.remove_attr(target, &LocalName::from("style"), NamespaceId::None);
+        doc.resolve_styles();
+        assert_eq!(
+            color_of(&doc, target),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+    }
+
+    #[test]
+    fn stylesheet_reparses_keep_a_bounded_number_of_rule_nodes() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style id=s>#t { color: red }</style><body><p id=t>a</p></body>",
+        );
+        let target = doc.get_element_by_id("t").expect("t");
+        let sheet = doc.get_element_by_id("s").expect("s");
+        let text = doc.last_child(sheet).expect("stylesheet text");
+        let mut blocks = LastBlocks::default();
+        for i in 0..RESTYLES {
+            let (css, expected) = numbered_color(i);
+            assert!(doc.set_text(text, &format!("#t {{ {css} }}")));
+            doc.resolve_styles();
+            assert_eq!(color_of(&doc, target), expected, "reparse {i}");
+            blocks.note(&doc, target);
+        }
+        blocks.assert_mostly_freed();
+    }
+
+    #[test]
+    fn animation_ticks_keep_a_bounded_number_of_rule_nodes() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>@keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
+             #t { animation: fade 100s linear }</style><body><p id=t>a</p></body>",
+        );
+        let target = doc.get_element_by_id("t").expect("t");
+        let mut blocks = LastBlocks::default();
+        doc.resolve_styles_at(0.0);
+        for i in 1..=RESTYLES {
+            let now = f64::from(i) / 100.0;
+            doc.resolve_styles_at(now);
+            let opacity = computed_style(&doc, target)
+                .expect("style")
+                .get_effects()
+                .opacity;
+            assert!((f64::from(opacity) - now / 100.0).abs() < 1e-3, "tick {i}");
+            blocks.note(&doc, target);
+        }
+        blocks.assert_mostly_freed();
+    }
+
+    #[test]
+    fn freeing_rule_nodes_leaves_other_documents_and_kept_styles_intact() {
+        let html = "<!doctype html><style>p { color: red }</style><body><p id=t>a</p></body>";
+        let mut first = Document::from_html(html);
+        let mut second = Document::from_html(html);
+        let in_first = first.get_element_by_id("t").expect("t");
+        let in_second = second.get_element_by_id("t").expect("t");
+        let mut kept = Vec::new();
+        for i in 0..RESTYLES {
+            let (css, expected) = numbered_color(i);
+            write_style(&mut first, in_first, &css);
+            write_style(&mut second, in_second, &css);
+            first.resolve_styles();
+            second.resolve_styles();
+            if i % 100 == 0 {
+                kept.push((computed_style(&first, in_first).expect("style"), expected));
+            }
+        }
+        drop(first);
+        for (style, expected) in &kept {
+            assert_eq!(style.get_color(), expected);
+            assert!(style.rules().style_source().is_some());
+        }
+        drop(kept);
+        let (css, expected) = numbered_color(RESTYLES);
+        write_style(&mut second, in_second, &css);
+        second.resolve_styles();
+        assert_eq!(color_of(&second, in_second), expected);
     }
 
     #[test]
