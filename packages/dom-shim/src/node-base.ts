@@ -641,7 +641,14 @@ export function cloneWrapper(node: NodeBase, deep: boolean): NodeBase {
   return clone as NodeBase;
 }
 
-export function parsedAttrs(handle: DomHandle, id: number): Array<{ name: string; value: string }> {
+interface ParsedAttr {
+  name: string;
+  value: string;
+  localName: string;
+  namespaceURI: string | null;
+}
+
+export function parsedAttrs(handle: DomHandle, id: number): ParsedAttr[] {
   let info;
   try {
     info = handle.nodeInfo(id);
@@ -649,12 +656,14 @@ export function parsedAttrs(handle: DomHandle, id: number): Array<{ name: string
     return [];
   }
   if (!info || !Array.isArray(info.attributes)) return [];
-  const out: Array<{ name: string; value: string }> = [];
+  const out: ParsedAttr[] = [];
   for (let i = 0; i < info.attributes.length - 1; i += 2) {
     const name = info.attributes[i];
     const value = info.attributes[i + 1];
     if (typeof name === "string" && typeof value === "string") {
-      out.push({ name, value });
+      const named = info.attributeNamespaces?.find((entry) => entry.qualifiedName === name);
+      const { localName = name, namespaceURI = null } = named ?? {};
+      out.push({ name, value, localName, namespaceURI });
     }
   }
   return out;
@@ -2516,19 +2525,45 @@ Object.defineProperty(NodeBase.prototype, "baseURI", {
   },
 });
 
-// The members isEqualNode compares, by node type, read off any Node.
-type EqualityNode = Idl.Node & {
-  name?: string;
-  publicId?: string;
-  systemId?: string;
-  namespaceURI?: string | null;
-  prefix?: string | null;
-  localName?: string | null;
-  attributes?: ArrayLike<{ namespaceURI: string | null; localName: string; value: string }>;
-  value?: string;
-  target?: string;
-  data?: string;
-};
+// The members isEqualNode compares, by node type, read off any Node or parser wrapper.
+interface EqualityNode {
+  readonly nodeType: number;
+  readonly childNodes: EqualityNodes;
+  readonly name?: string;
+  readonly publicId?: string;
+  readonly systemId?: string;
+  readonly namespaceURI?: string | null;
+  readonly prefix?: string | null;
+  readonly localName?: string | null;
+  readonly attributes?: ArrayLike<{
+    readonly namespaceURI: string | null;
+    readonly localName: string;
+    readonly value: string;
+  }>;
+  readonly value?: string;
+  readonly target?: string;
+  readonly data?: string;
+  readonly doctype?: EqualityNode | null;
+}
+type EqualityNodes = ArrayLike<EqualityNode | null>;
+function equalChildren(a: EqualityNodes, b: EqualityNodes): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!isEqualNode(a[i], b[i])) return false;
+  }
+  return true;
+}
+// A parsed document has its doctype beside its child list and other documents have it there, so
+// it is compared by itself.
+function equalDocuments(a: EqualityNode, b: EqualityNode): boolean {
+  const [aType, bType] = [a.doctype ?? null, b.doctype ?? null];
+  if (aType !== bType && !isEqualNode(aType, bType)) return false;
+  const isContent = (node: EqualityNode | null) => node?.nodeType !== DOCTYPE_NODE;
+  return equalChildren(
+    Array.from(a.childNodes).filter(isContent),
+    Array.from(b.childNodes).filter(isContent),
+  );
+}
 function isEqualNode(
   a: EqualityNode | null | undefined,
   b: EqualityNode | null | undefined,
@@ -2582,14 +2617,10 @@ function isEqualNode(
       if ((a.data || "") !== (b.data || "")) return false;
       return true;
     }
+    case DOCUMENT_NODE:
+      return equalDocuments(a, b);
   }
-  const ac = a.childNodes;
-  const bc = b.childNodes;
-  if (ac.length !== bc.length) return false;
-  for (let i = 0; i < ac.length; i++) {
-    if (!isEqualNode(ac[i], bc[i])) return false;
-  }
-  return true;
+  return equalChildren(a.childNodes, b.childNodes);
 }
 
 const disconnectedRootOrder = new WeakMap<object, number>();
