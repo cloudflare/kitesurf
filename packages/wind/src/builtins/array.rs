@@ -44,10 +44,17 @@ use generic::{
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
 const SYMBOL_ITERATOR: SymbolId = WELL_KNOWN_ITERATOR;
-const ITER_PROTO_SLOT: SymbolId = SymbolId(28);
-const ITER_TARGET_SLOT: SymbolId = SymbolId(29);
-const ITER_INDEX_SLOT: SymbolId = SymbolId(30);
-const ITER_KIND_SLOT: SymbolId = SymbolId(31);
+pub(super) const ITER_PROTO_SLOT: &str = "\0ksArrayIterProto";
+pub(super) const ITER_TARGET_SLOT: &str = "\0ksArrayIterTarget";
+pub(super) const ITER_INDEX_SLOT: &str = "\0ksArrayIterIndex";
+pub(super) const ITER_KIND_SLOT: &str = "\0ksArrayIterKind";
+
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+
+pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
+    let raw = vm.atoms.intern(name);
+    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
 const CALLBACK_ERROR: &str = "callback is not a function";
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;

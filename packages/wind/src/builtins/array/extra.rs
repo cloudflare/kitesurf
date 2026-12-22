@@ -109,14 +109,13 @@ pub(super) fn install_extra(
         self_fn,
         PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
     );
-    let proto_slot = Atom::from_symbol(ITER_PROTO_SLOT);
-    let _ = set_property(
+    let proto_slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    let _ = crate::builtins::object::define_data(
         vm,
-        host,
-        proto_value,
+        array_proto,
         proto_slot,
         iterator_proto_value,
-        false,
+        PropertyFlags::NONE,
     );
 }
 
@@ -756,7 +755,6 @@ fn array_concat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
     use crate::{DefaultHost, eval_fresh};
 
     fn eval(source: &str) -> String {
@@ -844,51 +842,6 @@ mod tests {
         assert_eq!(eval("new Array(3).length"), "3");
     }
     #[test]
-    fn change_by_copy_methods_do_not_mutate() {
-        assert_eq!(
-            eval(
-                "(function(){var a=[1,,3]; var r=a.toReversed(); var s=[3,1,2].toSorted(function(x,y){return x-y}); var p=a.toSpliced(1,1,9); var w=a.with(1,8); return [a.length,a.hasOwnProperty(1),r.hasOwnProperty(0),r.hasOwnProperty(1),r.join(','),s.join(','),p.join(','),w.hasOwnProperty(1),w.join(',')].join('|')})()"
-            ),
-            "3|false|true|true|3,,1|1,2,3|1,9,3|true|1,8,3"
-        );
-        assert_eq!(eval("[10,2,1].toSorted().join(',')"), "1,10,2");
-    }
-    #[test]
-    fn iterators_join_and_formatting() {
-        assert_eq!(
-            eval(
-                "(function(){var a=[10,20]; var it=a.values(); return [it.next().value,it.next().value,it.next().done].join(':')})()"
-            ),
-            "10:20:true"
-        );
-        assert_eq!(
-            eval(
-                "(function(){var it=[10,20].keys(); return [it.next().value,it.next().value].join(':')})()"
-            ),
-            "0:1"
-        );
-        assert_eq!(
-            eval(
-                "(function(){var r=[10].entries().next(); return [r.value[0],r.value[1],r.done].join(':')})()"
-            ),
-            "0:10:false"
-        );
-        assert_eq!(
-            eval(
-                "(function(){var it=Array.prototype.values.call('ab'); return it.next().value+it.next().value+it.next().done})()"
-            ),
-            "abtrue"
-        );
-        assert_eq!(eval("[[1,2],[3]].join('|')"), "1,2|3");
-        assert_eq!(
-            eval("(function(){var a=[1]; a.push(a); return a.join('-')})()"),
-            "1-"
-        );
-        assert_eq!(eval("[1,null,undefined,false].join('-')"), "1---false");
-        assert_eq!(eval("[1,,3].toLocaleString()"), "1,,3");
-        assert_eq!(eval("[1,2].toString()"), "1,2");
-    }
-    #[test]
     fn symbol_iterator_aliases_values() {
         let snapshot = crate::RealmSnapshot::shared().expect("snapshot");
         let mut realm = snapshot.instantiate();
@@ -901,44 +854,6 @@ mod tests {
         let values = get_property(vm, &mut host, proto, values_atom).expect("values method");
         assert!(iter.is_object());
         assert_eq!(iter.to_bits(), values.to_bits());
-    }
-    #[test]
-    fn callbacks_flat_and_errors() {
-        assert_eq!(
-            eval("[[1],[2],[3]].reduceRight(function(a,b){return a.concat(b)},[]).join(',')"),
-            "3,2,1"
-        );
-        assert_eq!(eval("[1,[2,[3]]].flat(Infinity).join(',')"), "1,2,3");
-        assert_eq!(
-            eval(
-                "(function(){var a=[1].flatMap(function(x){return [x,[x]]}); return a.length+':'+Array.isArray(a[1])})()"
-            ),
-            "2:true"
-        );
-        assert_eq!(
-            eval(
-                "(function(){var a=[{k:1,v:'a'},{k:1,v:'b'},{k:0,v:'c'}]; a.sort(function(x,y){return x.k-y.k}); return a.map(function(o){return o.v}).join('')})()"
-            ),
-            "cab"
-        );
-        for source in [
-            "[].reduce(function(a,b){return a+b})",
-            "[1,2].sort(null)",
-            "[].map(1)",
-            "[1].flatMap(3)",
-            "Array.from({length:1}, 5)",
-        ] {
-            let error = eval_fresh(source).expect_err(source);
-            assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
-        }
-        for source in [
-            "new Array(-1)",
-            "new Array(4294967296)",
-            "[1,2,3].with(3,0)",
-        ] {
-            let error = eval_fresh(source).expect_err(source);
-            assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
-        }
     }
     const LOOPS: &str = crate::vm::FUEL_EXHAUSTED_MESSAGE;
     fn eval_with_fuel(source: &str, fuel: u64) -> (String, u64) {
@@ -1000,5 +915,41 @@ mod tests {
         let caught = "var m; try { [].includes.call({ length: 2 ** 40 }, 1) } \
                       catch (e) { m = e.message } m";
         assert_eq!(eval_with_fuel(caught, 1_000).0, LOOPS);
+    }
+    #[test]
+    fn iterator_slots_are_not_page_visible() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "Object.getOwnPropertySymbols(Array.prototype).map(String).sort().join(',')",
+                "Symbol(Symbol.iterator),Symbol(Symbol.unscopables)",
+            ),
+            (
+                "Object.getOwnPropertySymbols([].values()).length+'|'+Object.getOwnPropertyNames([].values()).length",
+                "0|0",
+            ),
+            (
+                "Object.getOwnPropertySymbols([1,2].keys()).length+'|'+Object.getOwnPropertyNames([1,2].entries()).length",
+                "0|0",
+            ),
+            (
+                "(function(){var it=[1,2,3].values(),out=[],s;while(!(s=it.next()).done)out.push(s.value);return out.join(',')+'||'+it.next().done})()",
+                "1,2,3||true",
+            ),
+            (
+                "(function(){var a=[10,20],out=[];for(var p of a.entries())out.push(p[0]+':'+p[1]);return [...a.keys()].join(',')+'|'+out.join(',')+'||'+[7,8].values().map(function(x){return x*2}).toArray().join(',')})()",
+                "0,1|0:10,1:20||14,16",
+            ),
+            (
+                "(function(){var it=[1,2].values();var o=Object.create(it);try{o.next();return 'none'}catch(e){return e.name}})()",
+                "TypeError",
+            ),
+            (
+                "(function(){it=[1,2,3].values();var a=Object.getPrototypeOf(it);return [a[Symbol.toStringTag],Object.prototype.toString.call(it),typeof a.next].join('|')})()",
+                "Array Iterator|[object Array Iterator]|function",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
     }
 }

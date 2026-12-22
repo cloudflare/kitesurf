@@ -2,7 +2,97 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::error::ErrorKind;
 use crate::eval_fresh;
+
+fn eval(source: &str) -> String {
+    eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}"))
+}
+
+#[test]
+fn change_by_copy_methods_do_not_mutate() {
+    assert_eq!(
+        eval(
+            "(function(){var a=[1,,3]; var r=a.toReversed(); var s=[3,1,2].toSorted(function(x,y){return x-y}); var p=a.toSpliced(1,1,9); var w=a.with(1,8); return [a.length,a.hasOwnProperty(1),r.hasOwnProperty(0),r.hasOwnProperty(1),r.join(','),s.join(','),p.join(','),w.hasOwnProperty(1),w.join(',')].join('|')})()"
+        ),
+        "3|false|true|true|3,,1|1,2,3|1,9,3|true|1,8,3"
+    );
+    assert_eq!(eval("[10,2,1].toSorted().join(',')"), "1,10,2");
+}
+#[test]
+fn iterators_join_and_formatting() {
+    assert_eq!(
+        eval(
+            "(function(){var a=[10,20]; var it=a.values(); return [it.next().value,it.next().value,it.next().done].join(':')})()"
+        ),
+        "10:20:true"
+    );
+    assert_eq!(
+        eval(
+            "(function(){var it=[10,20].keys(); return [it.next().value,it.next().value].join(':')})()"
+        ),
+        "0:1"
+    );
+    assert_eq!(
+        eval(
+            "(function(){var r=[10].entries().next(); return [r.value[0],r.value[1],r.done].join(':')})()"
+        ),
+        "0:10:false"
+    );
+    assert_eq!(
+        eval(
+            "(function(){var it=Array.prototype.values.call('ab'); return it.next().value+it.next().value+it.next().done})()"
+        ),
+        "abtrue"
+    );
+    assert_eq!(eval("[[1,2],[3]].join('|')"), "1,2|3");
+    assert_eq!(
+        eval("(function(){var a=[1]; a.push(a); return a.join('-')})()"),
+        "1-"
+    );
+    assert_eq!(eval("[1,null,undefined,false].join('-')"), "1---false");
+    assert_eq!(eval("[1,,3].toLocaleString()"), "1,,3");
+    assert_eq!(eval("[1,2].toString()"), "1,2");
+}
+
+#[test]
+fn callbacks_flat_and_errors() {
+    assert_eq!(
+        eval("[[1],[2],[3]].reduceRight(function(a,b){return a.concat(b)},[]).join(',')"),
+        "3,2,1"
+    );
+    assert_eq!(eval("[1,[2,[3]]].flat(Infinity).join(',')"), "1,2,3");
+    assert_eq!(
+        eval(
+            "(function(){var a=[1].flatMap(function(x){return [x,[x]]}); return a.length+':'+Array.isArray(a[1])})()"
+        ),
+        "2:true"
+    );
+    assert_eq!(
+        eval(
+            "(function(){var a=[{k:1,v:'a'},{k:1,v:'b'},{k:0,v:'c'}]; a.sort(function(x,y){return x.k-y.k}); return a.map(function(o){return o.v}).join('')})()"
+        ),
+        "cab"
+    );
+    for source in [
+        "[].reduce(function(a,b){return a+b})",
+        "[1,2].sort(null)",
+        "[].map(1)",
+        "[1].flatMap(3)",
+        "Array.from({length:1}, 5)",
+    ] {
+        let error = eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
+    }
+    for source in [
+        "new Array(-1)",
+        "new Array(4294967296)",
+        "[1,2,3].with(3,0)",
+    ] {
+        let error = eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
+    }
+}
 
 #[test]
 fn map_constructs_species_before_applying_materialize_cap() {

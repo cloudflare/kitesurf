@@ -893,7 +893,7 @@ fn make_array_iterator(
         let Some(array_proto) = vm.intrinsics.array_proto else {
             return Err(err(ErrorKind::InternalError, "missing Array.prototype"));
         };
-        let proto_atom = Atom::from_symbol(ITER_PROTO_SLOT);
+        let proto_atom = hidden_iter_atom(vm, ITER_PROTO_SLOT);
         let proto_value = get_property(vm, host, Value::from_object(array_proto), proto_atom)?;
         let id = fresh_object(
             vm,
@@ -904,12 +904,12 @@ fn make_array_iterator(
         );
         let iterator = Value::from_object(id);
         vm.root_temp(iterator);
-        let target_slot = Atom::from_symbol(ITER_TARGET_SLOT);
-        let index_slot = Atom::from_symbol(ITER_INDEX_SLOT);
-        let kind_slot = Atom::from_symbol(ITER_KIND_SLOT);
-        set_property(vm, host, iterator, target_slot, this, false)?;
-        set_property(vm, host, iterator, index_slot, Value::from_i32(0), false)?;
-        set_property(vm, host, iterator, kind_slot, Value::from_i32(kind), false)?;
+        let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
+        let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
+        let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
+        crate::builtins::object::define_data(vm, id, target_slot, this, PropertyFlags::WRITABLE)?;
+        crate::builtins::object::define_data(vm, id, index_slot, Value::from_i32(0), PropertyFlags::WRITABLE)?;
+        crate::builtins::object::define_data(vm, id, kind_slot, Value::from_i32(kind), PropertyFlags::WRITABLE)?;
         Ok(iterator)
     })
 }
@@ -958,7 +958,7 @@ pub(super) fn iter_next(
 ) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let kind_slot = Atom::from_symbol(ITER_KIND_SLOT);
+        let kind_slot = hidden_iter_atom(vm, ITER_KIND_SLOT);
         let kind_value = get_property(vm, host, this, kind_slot)?;
         let Some(kind) = kind_value.as_i32() else {
             return Err(err(
@@ -966,7 +966,7 @@ pub(super) fn iter_next(
                 "Array Iterator next called on incompatible receiver",
             ));
         };
-        let target_slot = Atom::from_symbol(ITER_TARGET_SLOT);
+        let target_slot = hidden_iter_atom(vm, ITER_TARGET_SLOT);
         let target = get_property(vm, host, this, target_slot)?;
         if target.is_undefined() {
             return make_iterator_result(vm, host, Value::UNDEFINED, true);
@@ -974,7 +974,7 @@ pub(super) fn iter_next(
         vm.root_temp(target);
         crate::builtins::typed_array::view::check_iteration_bounds(vm, target)?;
         let len = length_of(vm, host, target)?;
-        let index_slot = Atom::from_symbol(ITER_INDEX_SLOT);
+        let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
         let index_value = get_property(vm, host, this, index_slot)?;
         let index = to_length(vm, index_value)?;
         if index >= len {
