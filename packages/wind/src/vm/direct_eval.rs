@@ -310,16 +310,16 @@ pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
-/// Keeps a binding only for a value that the global itself holds. A value that went to a setter or
-/// to the page's window can change there without a write that Wind sees.
+/// Keeps a binding for a written global, except when the value went to the page's window. It can
+/// change there without a write that Wind sees.
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
-    let holds_value = vm
+    let on_window = vm
         .global_object
-        .is_none_or(|global| property::has_own_data(vm, global, atom));
-    if holds_value {
-        vm.declare_global(atom, value, true);
-    } else {
+        .is_some_and(|global| property::is_window_backed(vm, global, atom));
+    if on_window {
         clear_global_identifier(vm, atom);
+    } else {
+        vm.declare_global(atom, value, true);
     }
 }
 #[rustfmt::skip]

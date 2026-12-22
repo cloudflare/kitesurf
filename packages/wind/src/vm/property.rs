@@ -128,8 +128,11 @@ pub(crate) fn typed_numeric_index_valid(vm: &Vm, id: ObjectId, index: f64) -> bo
             },
         )
 }
-pub(super) fn has_own_data(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
-    own_private(vm, id, atom).is_some_and(|(flags, ..)| !flags.is_accessor())
+/// Whether `global` inherits from a page's window and does not hold `atom` itself.
+pub(super) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
+    let proto = vm.heap.header(global).proto;
+    proto.is_some_and(|proto| vm.heap.header(proto).kind == ObjectKind::Host)
+        && own_private(vm, global, atom).is_none()
 }
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
