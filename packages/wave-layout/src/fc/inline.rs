@@ -4121,6 +4121,11 @@ fn push_span_up(spans: &mut [ActiveSpan], index: usize, span: &ActiveSpan, range
 
 fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, line_ascent: f32, line_descent: f32, container: PhysicalSize, style: &BoxStyle, truncated_end: Option<f32>) {
     let mode = style.writing_mode;
+    // A span that continues from the previous line starts this one with its own box alone.
+    for span in &mut s.active_spans {
+        (span.top, span.bottom) = span_own_range(span, block, line_ascent, line_descent, mode);
+        span.union_ok = true;
+    }
     for index in 0..plan.end.saturating_sub(plan.start) {
         let (x0, x1) = s.item_extents[index];
         if x0 > x1 {

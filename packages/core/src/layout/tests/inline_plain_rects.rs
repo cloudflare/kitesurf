@@ -241,3 +241,28 @@ fn an_inside_symbol_marker_adds_no_line_height() {
         "circle inside {circle}, none {none}"
     );
 }
+
+#[test]
+fn a_wrapped_plain_inline_has_a_rect_on_every_line() {
+    let dom = crate::DomHandle::new(
+        "<!DOCTYPE html><style>body{margin:0}p{margin:0;width:60px;font:10px/20px Ahem}</style>\
+         <p>XX <a id=a>XX <b id=b style=\"font-size:16px\">XX XX</b> XX XX</a></p>",
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    for selector in ["#a", "#b"] {
+        let id = crate::test_support::query_selector_id(&dom, selector);
+        let rects = dom.test_client_rects(id);
+        let tops: Vec<f32> = rects.iter().map(|rect| rect.1).collect();
+        assert!(tops.len() >= 2, "{selector}: {rects:?}");
+        assert!(
+            tops.windows(2).all(|pair| pair[1] > pair[0]),
+            "{selector}: {rects:?}"
+        );
+        assert!(
+            rects.iter().all(|rect| rect.3 < 30.0),
+            "{selector}: {rects:?}"
+        );
+    }
+}
