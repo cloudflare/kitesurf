@@ -473,7 +473,7 @@ impl Item {
     }
     #[inline]
     fn break_after(&self, wrap: bool) -> bool {
-        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(atom) => atom.break_after, Self::Pending(..) | Self::Oof(..) | Self::OofBlock(..) => wrap, Self::PendingFloat(..) | Self::Float(_) => false }
+        match self { Self::Text(text) => text.break_after, Self::Edge(edge) => edge.break_after, Self::Atomic(atom) => atom.break_after, Self::Pending(..) => wrap, Self::Oof(..) | Self::OofBlock(..) | Self::PendingFloat(..) | Self::Float(_) => false }
     }
     #[inline]
     fn mandatory(&self) -> bool { matches!(self, Self::Text(TextAtom { mandatory: true, .. })) }
@@ -2131,27 +2131,16 @@ fn ruby_raw_text(offset: u32) -> RawText {
         symbol_marker: false,
     }
 }
-fn next_raw_text_after(raw: &[Raw], ri: usize) -> Option<RawText> {
-    for item in raw.get(ri + 1..).unwrap_or(&[]) {
-        match *item {
-            Raw::Edge(_, _) | Raw::Bidi { .. } | Raw::Float(..) => continue,
-            Raw::Text(next) => return Some(next),
-            Raw::Ruby(_, _, _, offset) => return Some(ruby_raw_text(offset)),
-            _ => return None,
-        }
-    }
-    None
+/// Edges, bidi controls and out-of-flow boxes neither allow nor prevent a break around them.
+fn takes_part_in_breaking(item: &Raw) -> bool {
+    !matches!(item, Raw::Edge(..) | Raw::Bidi { .. } | Raw::Float(..) | Raw::Oof(..) | Raw::OofBlock(..))
 }
-fn prev_raw_text_before(raw: &[Raw], ri: usize) -> Option<RawText> {
-    for item in raw.get(..ri).unwrap_or(&[]).iter().rev() {
-        match *item {
-            Raw::Edge(_, _) | Raw::Bidi { .. } | Raw::Float(..) => continue,
-            Raw::Text(prev) => return Some(prev),
-            Raw::Ruby(_, _, _, offset) => return Some(ruby_raw_text(offset)),
-            _ => return None,
-        }
+fn breaking_text(item: Option<&Raw>) -> Option<RawText> {
+    match *item? {
+        Raw::Text(text) => Some(text),
+        Raw::Ruby(_, _, _, offset) => Some(ruby_raw_text(offset)),
+        _ => None,
     }
-    None
 }
 /// The next text item if this one may shape across to it: CSS Text allows that over box edges
 /// with no margin, border or padding. White space on either side rules it out before any scan.
@@ -2307,7 +2296,10 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
     let end = start.saturating_add(text.len as usize).min(collapsed_buf.len());
     let source = &collapsed_buf[start..end];
     if source.is_empty() { return false; }
-    let Some(next) = next_raw_text_after(raw, ri) else {
+    // A line may break before a box on it whatever character comes first, even a no-break space.
+    let after = raw[ri + 1..].iter().find(|item| takes_part_in_breaking(item));
+    if matches!(after, Some(Raw::Atomic(..))) { return true; }
+    let Some(next) = breaking_text(after) else {
         return source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
     };
     let next_start = next.start as usize;
@@ -2320,7 +2312,7 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
     let mut tail_chars = source.chars().rev();
     let last_ch = tail_chars.next();
     let prev_ch = tail_chars.next().or_else(|| {
-        let prev = prev_raw_text_before(raw, ri)?;
+        let prev = breaking_text(raw[..ri].iter().rev().find(|item| takes_part_in_breaking(item)))?;
         let ps = prev.start as usize;
         let pe = ps.saturating_add(prev.len as usize).min(collapsed_buf.len());
         collapsed_buf[ps..pe].chars().next_back()
@@ -3288,7 +3280,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
         let (start, mut used, mut tail) = (index, 0.0f32, 0.0f32);
         let (mut first_content, mut reached) = (index, index);
         let (mut shown, mut wrapped, mut forced) = (false, false, false);
-        let mut prev_break_after = false;
+        let (mut prev_break_after, mut after_box) = (false, false);
         let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
         // The first start edge after a break moves to the next line with the content it opens.
         let mut open_edge: Option<(usize, f32, f32)> = None;
@@ -3331,7 +3323,10 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             // measured when nothing comes after it.
             let hangs = tail > 0.0 && matches!(item, Item::Edge(edge) if !edge.start);
             let trailing_break = if hangs || item.keeps_trailing(width) { tail } else { item.trailing() };
-            let over = !item.is_forced_break()
+            // Spaces and a forced break stay on the line of the box before them, even when that
+            // overflows.
+            let ends_line = item.is_forced_break() || (after_box && (width > 0.0 || item.mandatory()) && width <= trailing_break);
+            let over = !ends_line
                 && !(hangs && after_end_edges(items, parts_pool, index).0 < items.len())
                 && used + width - trailing_break > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
@@ -3367,7 +3362,12 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
                 // After the last space only end edges may follow, and none of them starts a line.
                 let last = after_end_edges(items, parts_pool, index + 1).0;
                 let closes = tail > 0.0 && last > index + 1 && last == items.len();
-                prev_break_after = item.break_after(wrap) && !closes;
+                // An out-of-flow box leaves the break before it where it is.
+                if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
+                    prev_break_after = item.break_after(wrap) && !closes;
+                    let blank = item.trailing() > 0.0 && item.trailing() >= width;
+                    after_box = matches!(item, Item::Atomic(_)) || (after_box && blank);
+                }
                 if prev_break_after && !item.mandatory() {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
                 }

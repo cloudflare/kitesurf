@@ -203,3 +203,53 @@ fn an_empty_first_line_does_not_stretch_the_bounds() {
         [0.0, 0.0, 0.0, 10.0]
     );
 }
+
+/// A forced break does not move to a line of its own behind a box that is wider than the line.
+#[test]
+fn a_forced_break_stays_behind_an_overflowing_box() {
+    const BOX: &str =
+        "<i style='display:inline-block;width:50px;height:10px;vertical-align:top'></i>";
+    let cases = [
+        (format!("{BOX}<br>{BOX}<br>"), 20.0),
+        (format!("{BOX} <br>{BOX}"), 20.0),
+        (format!("{BOX}<span><br></span>X"), 30.0),
+        (format!("X {BOX}<br>X"), 30.0),
+        (format!("XX{BOX}<br>X"), 30.0),
+        ("XXXXX<br>X".to_string(), 20.0),
+    ];
+    let (contents, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    let heights = contents.iter().map(|content: &String| {
+        let html = format!("<div id=n style='width:25px'>{content}</div>");
+        line_rects(&html, "#n")[0][3]
+    });
+    assert_eq!(heights.collect::<Vec<_>>(), expected);
+}
+
+/// A line may break before a box whatever character comes first. A box out of the flow neither
+/// adds a break nor takes one away.
+#[test]
+fn a_line_breaks_between_text_and_a_box() {
+    const BOX: &str =
+        "<i style='display:inline-block;width:20px;height:10px;vertical-align:top'></i>";
+    const OUT: &str = "<i style='position:absolute'></i>";
+    let cases = [
+        (format!("XX{BOX}"), 20.0),
+        (format!("XX{BOX}X"), 30.0),
+        (format!("X&nbsp;{BOX}"), 20.0),
+        (format!("X&#x2060;{BOX}"), 20.0),
+        (format!("X({BOX}"), 20.0),
+        (format!("XX<span>{BOX}</span>"), 20.0),
+        (format!("<span>XX</span>{BOX}"), 20.0),
+        (format!("<b style='word-break:keep-all'>XX{BOX}</b>"), 20.0),
+        (format!("X{OUT}{BOX}"), 20.0),
+        (format!("XX{OUT}XX"), 10.0),
+        (format!("XX {OUT}XX"), 20.0),
+        (format!("XX{OUT} XX"), 20.0),
+    ];
+    let (contents, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+    let heights = contents.iter().map(|content: &String| {
+        let html = format!("<div id=n style='width:25px'>{content}</div>");
+        line_rects(&html, "#n")[0][3]
+    });
+    assert_eq!(heights.collect::<Vec<_>>(), expected);
+}
