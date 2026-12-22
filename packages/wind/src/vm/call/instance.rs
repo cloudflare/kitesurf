@@ -132,7 +132,11 @@ mod tests {
                 8,
             ),
             ("function () { this.a = 1 }", "o.b = o.c = o.d = 1", 4),
-            ("Object.assign(function () { this.a = 1 }, { prototype: { x: 1 } })", "o.b = o.c = o.d = 1", 4),
+            (
+                "Object.assign(function () { this.a = 1 }, { prototype: { x: 1 } })",
+                "o.b = o.c = o.d = 1",
+                4,
+            ),
         ] {
             let mut engine = Engine::new().expect("engine");
             let setup = format!(

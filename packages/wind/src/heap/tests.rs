@@ -427,3 +427,41 @@ fn element_buffers_count_toward_live_bytes_and_collect() {
     let empty = crate::gc::collect(&mut heap, &[], &mut hooks);
     assert_eq!(empty.live_bytes, 0);
 }
+
+#[test]
+fn a_sweep_frees_what_is_not_kept_and_reuses_the_slots() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..4)
+        .map(|count| arena.alloc_raw(vec![Value::TRUE; count]))
+        .collect();
+    arena.free_raw(slots[1]);
+    let mut freed = Vec::new();
+    let count = arena.sweep(|raw| raw == slots[2], |values| freed.push(values.len()));
+    assert_eq!((count, freed), (2, vec![0, 3]));
+    assert_eq!(arena.live_len(), 1);
+    assert_eq!(arena.get_raw(slots[2]).map(Vec::len), Some(2));
+    assert!(arena.accounting_exact());
+    assert_eq!(arena.alloc_raw(Vec::new()), slots[3]);
+}
+
+#[test]
+fn closures_reuse_the_lists_of_dead_ones() {
+    let mut heap = Heap::new();
+    let mut hooks = crate::host::NoopHostHooks;
+    let cell = heap.alloc_upvalue(UpvalueCell::default());
+    let mut upvalues = heap.spare_lists.take(1);
+    upvalues.push(cell);
+    let list = upvalues.as_ptr();
+    let closure = heap.alloc_closure(ClosureData {
+        upvalues,
+        ..ClosureData::default()
+    });
+    crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert!(heap.closures.get_raw(closure).is_none());
+    let large = heap.spare_lists.take(9);
+    assert!(large.capacity() >= 9);
+    let reused = heap.spare_lists.take(3);
+    assert!(reused.is_empty());
+    assert_eq!(reused.as_ptr(), list);
+    assert!(heap.accounting_exact());
+}
