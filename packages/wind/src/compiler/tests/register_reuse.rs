@@ -737,6 +737,61 @@ fn spilled_parameters_bind_wide_slots() {
     let _ = chunks.fast_regs(id);
 }
 
+#[test]
+fn row54_large_tagged_template_spills_to_holder() {
+    let locals: String = (0..20)
+        .map(|index| format!("let v{index}={index};"))
+        .collect();
+    let parts: String = (0..260)
+        .map(|index| format!("q{index}${{{index}}}"))
+        .collect();
+    let source = format!(
+        "(function(){{{locals} function tag(s,...v){{return s.length+':'+s.raw.length+':'+v.length+':'+v[0]+':'+v[259]+':'+Object.isFrozen(s);}} return tag`{parts}`; }})()"
+    );
+    assert_eq!(eval(&source), "261:261:260:0:259:false");
+}
+
+#[test]
+fn row55_small_tagged_template_unchanged() {
+    let source = "(function(){ function tag(s,...v){return s.length+':'+v.length+':'+Object.isFrozen(s);} return tag`a${1}b${2}c`; })()";
+    assert_eq!(eval(source), "3:2:false");
+}
+
+#[test]
+fn large_tagged_template_uses_holder_call_spread() {
+    let locals: String = (0..20)
+        .map(|index| format!("let v{index}={index};"))
+        .collect();
+    let parts: String = (0..260)
+        .map(|index| format!("q{index}${{{index}}}"))
+        .collect();
+    let source = format!("function f(tag){{{locals} return tag`{parts}`;}}");
+    let (chunks, atoms, _root) = compile_source(&source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    let mut holder_calls = 0;
+    let mut plain_calls = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Call {
+            plain_calls += 1;
+        }
+        if decode_op(word) == Opcode::Ext {
+            if decode_a(word) == ExtOp::CallSpread as u8 {
+                let payload = body.code[pc + 1];
+                if (payload >> 16) & 0xFF == 1 {
+                    holder_calls += 1;
+                }
+            }
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
+    assert_eq!(holder_calls, 1);
+    assert_eq!(plain_calls, 0);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;

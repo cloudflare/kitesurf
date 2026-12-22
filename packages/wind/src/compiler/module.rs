@@ -861,11 +861,53 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         let argc = 1 + exprs.len();
+        if !self.temps_fit(2 + argc as u16) {
+            return self.emit_large_tagged_template(dst, tag, &quasi_ids, &exprs, span);
+        }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc as u16, span)?;
         let result = self.emit_tagged_inner(base, dst, tag, &quasi_ids, &exprs, span);
         self.free_temps(mark);
         result
+    }
+
+    fn emit_large_tagged_template(
+        &mut self,
+        dst: u8,
+        tag: ExprId,
+        quasi_ids: &[(StrId, StrId)],
+        exprs: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let base = self.alloc_temps(2, span)?;
+        self.emit_callee(tag, base, span)?;
+        let tpl = self.alloc_temp(span)?;
+        self.emit_template_object(tpl, quasi_ids, span)?;
+        let holder_mark = self.temp_mark();
+        let holder = self.alloc_temp(span)?;
+        let start = self.ctx().locals_next + self.ctx().temp_live;
+        self.emit_ext(ExtOp::NewArray, u16::from(holder), u32::from(start), span);
+        let index = self.alloc_temp(span)?;
+        self.emit_number(index, 0.0, span)?;
+        self.emit_abc(Opcode::SetElem, holder, index, tpl, span);
+        self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
+        for &expr in exprs {
+            let elem_mark = self.temp_mark();
+            let value = self.alloc_temp(span)?;
+            self.compile_expr_to(expr, value)?;
+            self.emit_abc(Opcode::SetElem, holder, index, value, span);
+            self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
+            self.free_temps(elem_mark);
+        }
+        self.free_temps(holder_mark);
+        let payload = u32::from(holder) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if base != dst {
+            self.emit_mov(dst, base, span);
+        }
+        self.free_temps(mark);
+        Ok(())
     }
 
     fn emit_string_array(
