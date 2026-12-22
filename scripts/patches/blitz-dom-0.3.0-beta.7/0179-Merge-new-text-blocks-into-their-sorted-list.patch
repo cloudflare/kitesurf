@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 20:30:05 +0000
+Subject: [PATCH] Merge new text blocks into their sorted list
+
+restore_clobbered_inline_breaks and evict_offscreen_inline_layouts append a few ids to a long sorted list and then sorted all of it with sort_unstable. The stable sort finds the part that is already in order and only merges the new ids into it. NodeId has a total order and duplicates compare equal, so the result is the same.
+---
+ src/layout/evict.rs | 4 ++--
+ src/resolve.rs      | 3 ++-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/layout/evict.rs b/src/layout/evict.rs
+index f1dae27..cd0c86c 100644
+--- a/src/layout/evict.rs
++++ b/src/layout/evict.rs
+@@ -479,7 +479,7 @@ impl BaseDocument {
+             }
+         };
+
+-        visit.sort_unstable();
++        visit.sort();
+         visit.dedup();
+         let mut spared = false;
+         let mut far = Vec::new();
+@@ -527,7 +527,7 @@ impl BaseDocument {
+     /// holds shaped text stays resident, and the next scan visits all of them.
+     fn keep_every_resident_root(&mut self, rebuilt: &mut Vec<NodeId>) {
+         self.inline_resident.append(rebuilt);
+-        self.inline_resident.sort_unstable();
++        self.inline_resident.sort();
+         self.inline_resident.dedup();
+         self.inline_resident.retain(|&id| {
+             self.nodes.get(id).is_some_and(|node| {
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 52418a2..f92fcf5 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -1399,7 +1399,8 @@ impl BaseDocument {
+         if new_roots || cfg!(debug_assertions) {
+             let mut roots = std::mem::take(&mut self.inline_roots);
+             if new_roots {
+-                roots.sort_unstable();
++                // Stable sort finds the sorted prefix and merges the new ids into it.
++                roots.sort();
+                 roots.dedup();
+             }
+             debug_assert!(
