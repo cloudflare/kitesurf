@@ -103,11 +103,12 @@ type LinkedText = { state: "clean"; text: string } | { state: "denied" } | { sta
 
 let page: SheetDom;
 let linked: LinkedText = { state: "pending" };
-let stores = { made: 0, open: 0, bases: [] as string[] };
+let stores = { made: 0, open: 0, bases: [] as string[], broken: false };
 
 // A parsed declaration block. Its canonical text has ": " and a final semicolon, which the author
 // texts below lack, so a test can tell the two apart. A value with a "[" counts as invalid.
 function openStore(_context: string, cssText: string, baseUrl: string): RuleStyleDeclarationStore {
+  if (stores.broken) throw new Error("the engine cannot parse");
   stores.made++;
   stores.open++;
   stores.bases.push(baseUrl);
@@ -166,7 +167,7 @@ function openLink(css: string): { sheet: CSSStyleSheetCtor; link: LinkDom } {
 // The sheet of the first node in the markup, a style element or a link. The page is built for
 // each test, so no rule or store of an earlier one is left.
 function openPage(): CSSStyleSheetCtor {
-  stores = { made: 0, open: 0, bases: [] };
+  stores = { made: 0, open: 0, bases: [], broken: false };
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
   const handle = page as unknown as Parameters<typeof buildDocument>[0];
   buildDocument(handle, {
@@ -715,4 +716,79 @@ it("an edit keeps the state that a script gave to a sheet with a title", () => {
   sheet.disabled = false;
   sheet.insertRule(".c{top:0}", 0);
   expect(link.disabled).toEqual([true, true, false, false]);
+});
+
+it("a page that holds the style of every rule holds no parsed block", async () => {
+  const rules = openSheet(numbered(2000)).cssRules;
+  const styles = rules.map(styleOf);
+  expect(stores.made).toBe(0);
+  expect(styles.map((style) => style.getPropertyValue("color"))).toEqual(rules.map(() => "red"));
+  expect(stores.made).toBe(2000);
+  expect(stores.open).toBeLessThanOrEqual(32);
+  await Promise.resolve();
+  expect(stores.open).toBe(0);
+
+  expect(rules.map(styleOf).every((style, index) => style === styles[index])).toBe(true);
+  expect(read(styles[7], "color")).toBe("red");
+  expect(styles[7].parentRule).toBe(rules[7]);
+  expect(stores.made).toBe(2001);
+});
+
+it("many reads of one rule parse it once", () => {
+  const [rule, other] = openSheet(".a{color:red;top:0}.b{color:red}").cssRules;
+  for (let i = 0; i < 100; i++) {
+    expect(styleOf(rule).length).toBe(2);
+    expect(Array.from(styleOf(rule))).toEqual(["color", "top"]);
+    expect(read(styleOf(other), "color")).toBe("red");
+  }
+  expect(stores.made).toBe(2);
+});
+
+it("what a page puts on the style of a rule or keeps for it stays", async () => {
+  const [rule] = openSheet(".a{color:red}").cssRules;
+  const seen = new WeakMap<object, string>([[styleOf(rule), "known"]]);
+  Reflect.set(styleOf(rule), "mark", 1);
+  expect(read(styleOf(rule), "color")).toBe("red");
+  await Promise.resolve();
+  expect(read(styleOf(rule), "mark")).toBe(1);
+  expect(Reflect.ownKeys(styleOf(rule))).toEqual(["mark"]);
+  expect(seen.get(styleOf(rule))).toBe("known");
+  expect(styleText()).toBe(".a{color:red}");
+});
+
+it("a block that the page changed stays, and an unchanged write changes nothing", async () => {
+  const [rule, other] = openSheet(".a{color:red}.b{top:0}").cssRules;
+  styleOf(rule).setProperty("color", "lime");
+  expect(styleOf(other).removeProperty("color")).toBe("");
+  await Promise.resolve();
+  expect(stores.open).toBe(1);
+  expect(styleOf(rule).getPropertyValue("color")).toBe("lime");
+  expect(rule.cssText).toBe(".a { color: lime; }");
+  expect(styleText()).toBe(".a { color: lime; }\n.b { top:0 }");
+  Reflect.deleteProperty(styleOf(rule), "color");
+  expect(rule.cssText).toBe(".a { }");
+  expect(styleText()).toBe(".a { }\n.b { top:0 }");
+});
+
+it("an iteration goes on while the page reads many other rules", () => {
+  const [first, ...others] = openSheet(`.a{color:red;top:0;left:0}${numbered(100)}`).cssRules;
+  const names: string[] = [];
+  for (const name of styleOf(first)) {
+    names.push(name);
+    for (const other of others) expect(styleOf(other).length).toBe(1);
+  }
+  expect(names).toEqual(["color", "top", "left"]);
+});
+
+it("a rule that the engine cannot parse still has the declarations of its text", () => {
+  const [rule] = openSheet(".a{color:red;margin-top:1px}").cssRules;
+  stores.broken = true;
+  const style = styleOf(rule);
+  expect(Array.from(style)).toEqual(["color", "margin-top"]);
+  expect([read(style, "marginTop"), style.item(5), "color" in style]).toEqual(["1px", "", true]);
+  style.setProperty("color", "");
+  style.setProperty("left", "2px");
+  expect(style.removeProperty("margin-top")).toBe("1px");
+  expect(rule.cssText).toBe(".a { left: 2px; }");
+  expect(styleText()).toBe(".a { left: 2px; }");
 });
