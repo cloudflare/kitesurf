@@ -68,21 +68,9 @@ fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
     }
     vm.heap.get_inline(id, 0)
 }
-/// Allocates a `String` exotic wrapper with own length and code-unit indices.
+/// Allocates a `String` exotic wrapper with an own length. Its characters become properties when
+/// something looks at one or lists the keys, which is rare.
 pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: StringId) -> R<Value> {
-    let value = make_lazy_string_wrapper(vm, proto, id)?;
-    if let Some(object) = value.as_object() {
-        define_characters(vm, object);
-    }
-    Ok(value)
-}
-/// Like `make_string_wrapper`, but its characters become properties when one is looked up. A
-/// method of a page that is called on text rarely looks at them.
-pub(crate) fn make_lazy_string_wrapper(
-    vm: &mut Vm,
-    proto: Option<ObjectId>,
-    id: StringId,
-) -> R<Value> {
     with_roots(vm, |vm| {
         let value = boxed_wrapper(vm, proto, BOX_TAG_STRING, Value::from_string(id))?;
         vm.root_temp(value);
@@ -97,7 +85,7 @@ pub(crate) fn make_lazy_string_wrapper(
         Ok(value)
     })
 }
-/// Creates the properties that `make_lazy_string_wrapper` left out.
+/// Creates the properties that `make_string_wrapper` left out.
 pub(crate) fn define_characters(vm: &mut Vm, object: ObjectId) {
     let mut header = vm.heap.header(object);
     header.flags &= !super::object::LAZY_TEXT_FLAG;
@@ -245,13 +233,6 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     crate::builtins::object::add_method(vm, proto_value, "valueOf", boolean_value_of, 0);
     mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, FALSE);
     Ok(())
-}
-/// Converts the primitive `this` of a non-strict function into its wrapper object.
-pub(crate) fn box_this(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<Value> {
-    match this.as_string() {
-        Some(id) => make_lazy_string_wrapper(vm, vm.intrinsics.string_proto, id),
-        None => box_primitive(vm, host, this),
-    }
 }
 /// Converts one primitive value into its boxed wrapper object.
 pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
