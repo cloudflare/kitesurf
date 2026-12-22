@@ -578,6 +578,7 @@ fn build_contribution_item(
             None
         }
     });
+    let measure_block = axes.parent_map_r.is_some_and(|m| m.root == Axis::Columns);
     let c = contribution(
         ctx,
         child_id,
@@ -587,6 +588,7 @@ fn build_contribution_item(
         frame.dir,
         frame.align_items,
         block_basis,
+        measure_block,
     );
     let mut contribution = Contribution::default();
     let mut root_x = frame.root_col_range.map_or(0, |(start, _)| start);

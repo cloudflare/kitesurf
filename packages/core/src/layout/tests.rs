@@ -99,6 +99,7 @@ mod stylo_properties;
 mod inline_floats;
 mod split_inline;
 mod subgrid_items;
+mod subgrid_orthogonal;
 mod svg_descendant_rect;
 mod svg_natural_size;
 mod svg_serialize;

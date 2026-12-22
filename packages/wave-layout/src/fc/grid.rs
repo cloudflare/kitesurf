@@ -1013,6 +1013,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             dir,
             style.align_items,
             basis,
+            false,
         );
         updated.min_b = updated.min_b.max(old_min);
         updated.max_b = updated.max_b.max(old_max);
@@ -1531,6 +1532,7 @@ fn collect(
                 dir,
                 parent_style.align_items,
                 block_basis,
+                false,
             )
         };
         let item = Item {
@@ -1625,6 +1627,7 @@ fn contribution(
     dir: Direction,
     align_items: AlignValue,
     block_basis: Option<f32>,
+    measure_block: bool,
 ) -> Contribution {
     let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
     let replaced = ctx
@@ -1817,6 +1820,12 @@ fn contribution(
             intrinsic_b_min.max(0.0),
             intrinsic_b_max.max(intrinsic_b_min).max(0.0),
         ),
+        None if measure_block => {
+            let inline = intrinsic.max_content;
+            let block = probe_orthogonal_block(ctx, id, s, &measure_space, inline);
+            let content_block = (block - pb.block_start - pb.block_end).max(0.0);
+            (content_block, content_block)
+        }
         None => ratio.map_or((0.0, 0.0), |r| {
             (
                 block_from_inline(minc, r, mode),
@@ -3715,8 +3724,17 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
-    let subgridded_cols = sub_c.is_some();
-    let subgridded_rows = sub_r.is_some();
+    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
+    let subgridded_cols = if orthogonal {
+        sub_r.is_some()
+    } else {
+        sub_c.is_some()
+    };
+    let subgridded_rows = if orthogonal {
+        sub_c.is_some()
+    } else {
+        sub_r.is_some()
+    };
     let mut m = logical_margins(s.margin, basis, mode, dir);
     // A subgrid is always stretched in a subgridded axis, so its auto margins are zero there.
     if subgridded_cols {
@@ -3762,7 +3780,6 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         _ => effective_safe(s.justify_self, ji, replaced, s.justify_self_safe(), ji_safe),
     };
     let (aa, aa_safe) = effective_safe(s.align_self, al, replaced, s.align_self_safe(), al_safe);
-    let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
     let (ja, ja_safe) = if orthogonal {
         match ja {
             AlignValue::Baseline => (AlignValue::SelfStart, ja_safe),
