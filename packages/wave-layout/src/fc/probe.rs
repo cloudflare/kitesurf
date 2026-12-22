@@ -35,11 +35,11 @@ impl Probed {
         } else {
             self.first_baseline.or(self.last_baseline)
         }?;
-        if !mode.is_vertical() {
-            return Some(value);
-        }
         if self.mode.is_vertical() != mode.is_vertical() {
             return None;
+        }
+        if !mode.is_vertical() {
+            return Some(value);
         }
         if self.mode.starts_right() == mode.starts_right() {
             Some(value)
