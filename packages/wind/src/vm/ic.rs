@@ -14,6 +14,8 @@ use super::property;
 
 mod proto_cache;
 #[cfg(test)]
+mod addition_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use proto_cache::{ProtoCache, answered_by_kind, creates_on_first_use, describe, lookup};
@@ -32,7 +34,14 @@ pub(crate) struct RawView {
 
 /// Applies a cached inline PIC property write without re-entering the IC.
 #[inline(never)]
-pub(crate) fn fast_pic_set(view: RawView, cache: InlineCache, id: ObjectId, value: Value) -> bool {
+pub(crate) fn fast_pic_set(
+    vm: &mut Vm,
+    view: RawView,
+    cache: InlineCache,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
     let base = view_cell_base(id);
     let table_index = cache.slot_or_pic;
     // SAFETY: base..base+3 are inside cells; verify_chunk bounds the PIC index
@@ -79,6 +88,9 @@ pub(crate) fn fast_pic_set(view: RawView, cache: InlineCache, id: ObjectId, valu
                 if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
                     continue;
                 }
+                if !defines && !may_add(vm, id, cache.atom) {
+                    return false;
+                }
                 let word_index = base + 4 + offset;
                 let next_shape = u64::from(entry.slot_or_target);
                 // SAFETY: the shape matched and inline_cap bounds the slot.
@@ -101,25 +113,37 @@ fn view_cell_base(id: ObjectId) -> u32 {
 }
 
 #[inline(always)]
-fn fast_transition_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value) -> bool {
+fn fast_transition_set(
+    vm: &mut Vm,
+    pin: &Pin,
+    cache: InlineCache,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
     let offset = cache.aux >> 8;
     let base = view_cell_base(id);
     let word_index = base + 4 + offset;
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; the shape check and inline_cap bound the slot inside the cell.
-    unsafe {
+    let (word0, word3) = unsafe {
         let word0 = *pin.cells.add(base as usize);
         if (word0 as u32) != cache.shape.0 {
             return false;
         }
         let word3 = *pin.cells.add((base + 3) as usize);
-        let flags = word3 & u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
-        if flags != u64::from(FLAG_EXTENSIBLE) {
-            return false;
-        }
-        if offset >= ((word3 >> 24) & 0xFF) as u32 {
-            return false;
-        }
+        (word0, word3)
+    };
+    let flags = word3 & u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
+        return false;
+    }
+    if !defines && !may_add(vm, id, cache.atom) {
+        return false;
+    }
+    // SAFETY: the shape and inline capacity were checked above and may_add
+    // never reallocates or moves the cell.
+    unsafe {
         let next_shape = u64::from(cache.slot_or_pic);
         *pin.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
         *pin.cells.add(word_index as usize) = value.to_bits();
@@ -127,8 +151,23 @@ fn fast_transition_set(pin: &Pin, cache: InlineCache, id: ObjectId, value: Value
     true
 }
 
+#[inline]
+pub(super) fn may_add(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom) -> bool {
+    match vm.heap.proto_of(id) {
+        Some(proto) => proto_cache::inherited_allows_addition(vm, proto, atom),
+        None => true,
+    }
+}
+
 #[inline(always)]
-pub(super) fn fast_set_prop(pin: &Pin, cache: InlineCache, target: Value, value: Value) -> bool {
+pub(super) fn fast_set_prop(
+    vm: &mut Vm,
+    pin: &Pin,
+    cache: InlineCache,
+    target: Value,
+    value: Value,
+    defines: bool,
+) -> bool {
     let Some(id) = target.as_object() else {
         return false;
     };
@@ -136,9 +175,9 @@ pub(super) fn fast_set_prop(pin: &Pin, cache: InlineCache, target: Value, value:
     if kind == IcKind::OwnInline as u32 {
         fast_own_inline_set(pin, cache, id, value)
     } else if kind == IcKind::TransitionInline as u32 {
-        fast_transition_set(pin, cache, id, value)
+        fast_transition_set(vm, pin, cache, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
-        fast_pic_set(pin.raw(), cache, id, value)
+        fast_pic_set(vm, pin.raw(), cache, id, value, defines)
     } else {
         false
     }

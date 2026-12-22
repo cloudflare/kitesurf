@@ -30,6 +30,25 @@ struct Entry {
     value: Value,
 }
 
+#[derive(Clone, Copy)]
+struct Addition {
+    start: u32,
+    atom: u32,
+    epoch: u32,
+}
+
+impl Addition {
+    const EMPTY: Self = Self {
+        start: 0,
+        atom: 0,
+        epoch: 0,
+    };
+
+    fn is_for(&self, start: ObjectId, atom: Atom) -> bool {
+        self.start == start.raw() && self.atom == atom.0
+    }
+}
+
 impl Entry {
     const EMPTY: Self = Self {
         start: 0,
@@ -49,18 +68,90 @@ impl Entry {
 #[derive(Clone)]
 pub(crate) struct ProtoCache {
     entries: Box<[Entry; ENTRIES]>,
+    additions: Box<[Addition; ENTRIES]>,
 }
 
 impl ProtoCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: Box::new([Entry::EMPTY; ENTRIES]),
+            additions: Box::new([Addition::EMPTY; ENTRIES]),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.fill(Entry::EMPTY);
+        self.additions.fill(Addition::EMPTY);
     }
+}
+
+/// Whether assigning `atom` to an object that lacks it, and inherits from `start`, creates an
+/// own property. A setter, a read-only value or a proxy on the chain decides otherwise.
+#[inline]
+pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom) -> bool {
+    let index = index_of(start, atom);
+    let entry = &vm.proto_cache.additions[index];
+    if entry.is_for(start, atom) && entry.epoch == vm.heap.shapes.global_proto_epoch() as u32 {
+        return true;
+    }
+    check_addition(vm, start, atom, index)
+}
+
+#[inline]
+fn index_of(start: ObjectId, atom: Atom) -> usize {
+    let mixed = (start.raw() ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+    (mixed >> (u32::BITS - INDEX_BITS)) as usize
+}
+
+#[inline(never)]
+fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> bool {
+    if private_raw_atom(atom).is_some() {
+        return false;
+    }
+    let is_length = match vm.atoms.resolve(atom) {
+        Some(name) => {
+            if matches!(name, "NaN" | "Infinity")
+                || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
+            {
+                return false;
+            }
+            name == "length"
+        }
+        None => false,
+    };
+    let mut owner = None;
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if computes_properties(header) || vm.global_object == Some(id) {
+            return false;
+        }
+        if creates_on_first_use(vm, header, atom) {
+            return false;
+        }
+        if is_length && header.kind != ObjectKind::Ordinary {
+            return false;
+        }
+        if atom == vm.atom_prototype && header.kind == ObjectKind::Closure {
+            return false;
+        }
+        if let Some((flags, _, _)) = own_private(vm, id, atom) {
+            if flags.is_accessor() || !flags.is_writable() {
+                return false;
+            }
+            owner = Some(id);
+            break;
+        }
+        current = header.proto;
+    }
+    watch(vm, start, owner);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.proto_cache.additions[index] = Addition {
+        start: start.raw(),
+        atom: atom.0,
+        epoch,
+    };
+    true
 }
 
 fn epoch(vm: &Vm, start: u32, above: bool) -> u32 {
@@ -75,8 +166,7 @@ fn epoch(vm: &Vm, start: u32, above: bool) -> u32 {
 /// table only covers the chain from `start` upwards.
 #[inline(never)]
 pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Value> {
-    let mixed = (start.raw() ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
-    let index = (mixed >> (u32::BITS - INDEX_BITS)) as usize;
+    let index = index_of(start, atom);
     for way in [index, index ^ 1] {
         let entry = &vm.proto_cache.entries[way];
         if entry.is_for(start, atom) && entry.epoch == epoch(vm, entry.start, entry.above) {
@@ -89,7 +179,7 @@ pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Valu
 #[inline(never)]
 fn fill(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> Option<Value> {
     let (owner, value) = resolve(vm, start, atom)?;
-    watch(vm, start, owner);
+    watch(vm, start, Some(owner));
     let above = owner != start;
     let entry = Entry {
         start: start.raw(),
@@ -129,7 +219,7 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(ObjectId, Value)> {
 
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
 /// stored value safe. An unmarked object anywhere on the chain could change unnoticed.
-fn watch(vm: &mut Vm, start: ObjectId, owner: ObjectId) {
+fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
     let mut current = Some(start);
     while let Some(id) = current {
         let mut header = vm.heap.header(id);
@@ -137,7 +227,11 @@ fn watch(vm: &mut Vm, start: ObjectId, owner: ObjectId) {
             header.flags |= FLAG_IS_PROTO;
             vm.heap.set_header(id, &header);
         }
-        current = header.proto.filter(|_| id != owner);
+        current = if Some(id) == owner {
+            None
+        } else {
+            header.proto
+        };
     }
 }
 

@@ -622,7 +622,7 @@ impl Vm {
                     let target = pin.reg(reg_base + usize::from(a));
                     let value = pin.reg(reg_base + usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if fast_set_prop(&pin, cache, target, value) {
+                    if fast_set_prop(self, &pin, cache, target, value, op == Opcode::DefinePropIc) {
                         continue;
                     }
                     let result =

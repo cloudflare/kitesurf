@@ -853,6 +853,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     if seal || freeze { h.flags |= FLAG_SEALED; }
     if freeze { h.flags |= FLAG_FROZEN; }
     vm.heap.set_header(id, &h);
+    if seal || freeze { bump_proto(vm, id); }
     Ok(target)
 }
 fn object_prevent_extensions(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { set_integrity(vm, host, arg(args, 0), false, false) }

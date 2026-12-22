@@ -11,7 +11,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, describe, is_length_atom, lookup};
+use super::ic::{answered_by_kind, describe, is_length_atom, lookup, may_add};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -234,6 +234,7 @@ fn try_mono_set(
     id: ObjectId,
     header: ObjHeader,
     value: Value,
+    defines: bool,
 ) -> bool {
     if cache.shape != header.shape {
         return false;
@@ -262,6 +263,9 @@ fn try_mono_set(
             if offset >= u16::from(header.inline_cap) {
                 return false;
             }
+            if !defines && !may_add(vm, id, cache.atom) {
+                return false;
+            }
             let mut next_header = header;
             next_header.shape = next_shape;
             vm.heap.set_header(id, &next_header);
@@ -281,6 +285,8 @@ fn try_pic_set(
     id: ObjectId,
     header: ObjHeader,
     value: Value,
+    atom: crate::atom::Atom,
+    defines: bool,
 ) -> bool {
     for index in 0..usize::from(table.len) {
         let entry = table.entries[index];
@@ -304,6 +310,9 @@ fn try_pic_set(
                     || offset >= u16::from(header.inline_cap)
                 {
                     continue;
+                }
+                if !defines && !may_add(vm, id, atom) {
+                    return false;
                 }
                 let mut next_header = header;
                 next_header.shape = next_shape;
@@ -590,10 +599,12 @@ pub(crate) fn set_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
+        let defines = decode_op(word) == Opcode::DefinePropIc;
         let hit = match cache.kind() {
-            IcKind::Polymorphic => load_pic(vm, chunk, cache.slot_or_pic)
-                .is_some_and(|table| try_pic_set(vm, &table, id, header, value)),
-            _ => try_mono_set(vm, cache, id, header, value),
+            IcKind::Polymorphic => load_pic(vm, chunk, cache.slot_or_pic).is_some_and(|table| {
+                try_pic_set(vm, &table, id, header, value, cache.atom, defines)
+            }),
+            _ => try_mono_set(vm, cache, id, header, value, defines),
         };
         if hit {
             if super::cold_ops::is_global_object(vm, target) {
@@ -603,7 +614,7 @@ pub(crate) fn set_prop_ic(
         }
         let before_shape = header.shape;
         let before_inline = header.inline_cap;
-        let write = if decode_op(word) == Opcode::DefinePropIc {
+        let write = if defines {
             property::define_data_property(vm, host, id, cache.atom, value, PropertyFlags::DEFAULT)
         } else {
             property::set_property(vm, host, target, cache.atom, value, strict)
