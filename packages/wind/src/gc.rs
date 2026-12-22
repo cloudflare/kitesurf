@@ -186,9 +186,27 @@ pub struct GcStats {
     pub live_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Young,
+    Full,
+    /// An embedder that asks for a collection wants memory back, and does so when the page is
+    /// idle. The program itself most likely needs the same room again.
+    FullAndTrim,
+}
+
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
-    run(heap, extra_roots, host, true)
+    run(heap, extra_roots, host, Kind::FullAndTrim)
+}
+
+/// Runs a full collection because the heap has grown, and not because somebody asked for it.
+pub(crate) fn collect_due<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+) -> GcStats {
+    run(heap, extra_roots, host, Kind::Full)
 }
 
 /// Frees only what was created since the last collection, and keeps everything older. That is
@@ -198,7 +216,7 @@ pub(crate) fn collect_young<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
 ) -> GcStats {
-    let stats = run(heap, extra_roots, host, false);
+    let stats = run(heap, extra_roots, host, Kind::Young);
     #[cfg(test)]
     check::nothing_reachable_was_freed(heap, extra_roots);
     stats
@@ -211,10 +229,10 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
     let host = &mut crate::host::NoopHostHooks;
     let count = heap.alloc_count();
     if count.is_multiple_of(2) {
-        run::<()>(heap, &[], host, true);
+        run::<()>(heap, &[], host, Kind::FullAndTrim);
         return;
     }
-    run::<()>(heap, &[], host, false);
+    run::<()>(heap, &[], host, Kind::Young);
     // Reading the whole heap again each time would make the tests take twice as long. The check
     // of the writes runs every time, and finds a mistake before anything is freed.
     #[cfg(test)]
@@ -227,8 +245,9 @@ fn run<V>(
     heap: &mut Heap,
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
-    full: bool,
+    kind: Kind,
 ) -> GcStats {
+    let full = kind != Kind::Young;
     #[cfg(test)]
     if !full {
         check::every_write_was_noted(heap);
@@ -240,6 +259,9 @@ fn run<V>(
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
     let stats = sweep::sweep(heap, &work, host);
+    if full {
+        heap.trim(kind == Kind::FullAndTrim);
+    }
     heap.finish_collection(full, bytes_before, young_died);
     stats
 }
