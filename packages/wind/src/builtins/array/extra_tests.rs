@@ -20,6 +20,36 @@ fn change_by_copy_methods_do_not_mutate() {
     assert_eq!(eval("[10,2,1].toSorted().join(',')"), "1,10,2");
 }
 #[test]
+fn string_objects_reject_array_mutation() {
+    let methods = [
+        "reverse()",
+        "fill(1)",
+        "copyWithin(0,1)",
+        "sort()",
+        "push(1)",
+        "unshift(1)",
+        "shift()",
+        "pop()",
+        "splice(0,1)",
+    ];
+    for target in ["'abc'", "new String('abc')"] {
+        for method in methods {
+            let source = format!(
+                "(function(){{try{{Array.prototype.{method}.call({target});return 'ok'}}catch(e){{return e.name}}}})()"
+            );
+            assert_eq!(eval(&source), "TypeError", "{source}");
+        }
+    }
+    assert_eq!(
+        eval(
+            "(function(){var o={0:'a',1:'b',length:2}; Array.prototype.reverse.call(o); return o[0]+o[1]})()"
+        ),
+        "ba"
+    );
+    assert_eq!(eval("[1,2,3].reverse().join(',')"), "3,2,1");
+}
+
+#[test]
 fn iterators_join_and_formatting() {
     assert_eq!(
         eval(

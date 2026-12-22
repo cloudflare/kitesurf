@@ -186,9 +186,11 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     if value.is_object() {
         return Ok(value);
     }
+    if let Some(string_id) = value.as_string() {
+        let proto = wrapper_proto(vm, host, value)?;
+        return crate::builtins::number::make_string_wrapper(vm, proto, string_id);
+    }
     let proto = wrapper_proto(vm, host, value)?;
-    let source_string = value.as_string();
-    let length = source_string.map(|id| vm.heap.strings.len(id));
     let id = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -196,38 +198,7 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
         ShapeId::EMPTY,
         proto,
     );
-    let object = Value::from_object(id);
-    if let Some(string_id) = source_string {
-        let units = vm.heap.strings.code_units(string_id);
-        let mut chars: Vec<Value> = Vec::with_capacity(units.len());
-        for unit in units {
-            let char_id = if unit <= 0xFF {
-                vm.heap.strings.intern_latin1(&[unit as u8])
-            } else {
-                vm.heap.strings.intern_utf16(&[unit])
-            };
-            chars.push(Value::from_string(char_id));
-        }
-        let kind = if chars.is_empty() {
-            ElementsKind::Empty
-        } else {
-            ElementsKind::PackedValues(chars)
-        };
-        let elements = vm.heap.alloc_elements(kind);
-        let mut header = vm.heap.header(id);
-        header.elements = Some(elements);
-        vm.heap.set_header(id, &header);
-        let length_atom = vm.atoms.intern("length");
-        let len = length.unwrap_or(0);
-        let _ = define_data(
-            vm,
-            id,
-            length_atom,
-            Value::from_i32(len as i32),
-            PropertyFlags::NONE,
-        );
-    }
-    Ok(object)
+    Ok(Value::from_object(id))
 }
 
 fn is_proxy_header(header: ObjHeader) -> bool {
