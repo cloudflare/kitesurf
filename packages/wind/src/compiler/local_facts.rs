@@ -203,7 +203,13 @@ impl Compiler<'_> {
     /// Moves the variables that run most often to the front. The first ones get the registers
     /// that every instruction can name, and the others need a copy for each use.
     pub(crate) fn order_by_use(&self, id: FnId, variables: &mut [(Atom, BindingKind)]) {
-        let uses = visit_function(self.arena, id, self.atom_eval, Uses::default());
+        // Only these names count, because the function can contain a whole library.
+        // A weight for each name in there would take longer than compiling it.
+        let start = Uses {
+            weights: variables.iter().map(|&(atom, _)| (atom, 0)).collect(),
+            depth: 0,
+        };
+        let uses = visit_function(self.arena, id, self.atom_eval, start);
         let count = |atom: &Atom| uses.weights.get(atom).copied().unwrap_or(0);
         variables.sort_by_key(|(atom, _)| Reverse(count(atom)));
     }
@@ -213,7 +219,6 @@ impl Compiler<'_> {
     }
 }
 
-#[derive(Default)]
 struct Uses {
     weights: FxHashMap<Atom, u64>,
     depth: u32,
@@ -221,7 +226,9 @@ struct Uses {
 
 impl Visit for Uses {
     fn identifier(&mut self, atom: Atom, _: u32) {
-        *self.weights.entry(atom).or_default() += 1 << (3 * self.depth.min(8));
+        if let Some(weight) = self.weights.get_mut(&atom) {
+            *weight += 1 << (3 * self.depth.min(8));
+        }
     }
 
     fn enter_loop(&mut self) {
