@@ -17,6 +17,10 @@ const TEXT_ID = FIRST_ID + 1;
 // it is built and not before, so `built` lists the rules that something looked into.
 class SheetDom extends FakeDom {
   built: string[] = [];
+  // Every text that crossed to the engine, and the names of the attributes that were written.
+  // The base constructor makes nodes before these exist, hence the optional call below.
+  texts: string[] = [];
+  attributeWrites: string[] = [];
   epoch = 0;
   styleTextEpoch(): number {
     return this.epoch;
@@ -25,12 +29,19 @@ class SheetDom extends FakeDom {
     this.built.push(selector);
     return selector.replace(/\s+/g, " ");
   }
+  override createTextNode(text: string): number {
+    this.texts?.push(text);
+    return super.createTextNode(text);
+  }
   setNodeText(id: number, text: string): void {
+    this.texts.push(text);
     this.nodes[id].nodeValue = text;
     this.epoch++;
   }
   appendNodeText(id: number, text: string): boolean {
-    this.setNodeText(id, this.nodes[id].nodeValue + text);
+    this.texts.push(text);
+    this.nodes[id].nodeValue += text;
+    this.epoch++;
     return true;
   }
   dropNode(id: number): boolean {
@@ -39,10 +50,19 @@ class SheetDom extends FakeDom {
   // The shim binds these two once, to the first document of the process. Later documents would
   // write to that one, so both go to the page of the running test.
   override setAttribute(id: number, name: string, value: string): boolean {
-    return page.nodes[id].attributes.push(name, value) > 0;
+    page.attributeWrites.push(name);
+    const { attributes } = page.nodes[id];
+    const at = attributes.indexOf(name);
+    if (at < 0) attributes.push(name, value);
+    else attributes[at + 1] = value;
+    return true;
   }
-  removeAttribute(): boolean {
-    return false;
+  override removeAttribute(id: number, name: string): boolean {
+    page.attributeWrites.push(name);
+    const { attributes } = page.nodes[id];
+    const at = attributes.indexOf(name);
+    if (at >= 0) attributes.splice(at, 2);
+    return at >= 0;
   }
 }
 
@@ -402,6 +422,74 @@ it("a base URL parses only the rules that hide a URL", () => {
   expect(imageSet).toMatch(/^\.b \{ background: /);
   expect(escaped).toMatch(/^\.c \{ background: /);
   expect(stores).toMatchObject({ made: 2, open: 0, bases: [baseURL, baseURL] });
+});
+
+it("a tail insert into an adopted sheet sends only the new rule", () => {
+  openSheet("");
+  const sheet = new CSSStyleSheetCtor({ media: "print" });
+  const mirror = adopt(sheet);
+  const count = 1000;
+  for (let i = 0; i < count; i++) sheet.insertRule(`.c${i}{color:red}`, i);
+  const lines = Array.from({ length: count }, (_, i) => `.c${i} { color:red }`);
+  expect(page.texts).toEqual([lines[0], ...lines.slice(1).map((line) => "\n" + line)]);
+  expect(mirror()).toBe(lines.join("\n"));
+  expect(page.attributeWrites.filter((name) => name === "media")).toHaveLength(1);
+
+  sheet.media.mediaText = "screen";
+  sheet.media.mediaText = "";
+  expect(page.attributeWrites.filter((name) => name === "media")).toHaveLength(3);
+});
+
+it("a sheet that nobody adopted does not join its rules", () => {
+  openSheet("");
+  const sheet = new CSSStyleSheetCtor();
+  const join = vi.spyOn(Array.prototype, "join");
+  for (let i = 0; i < 50; i++) sheet.insertRule(`.c${i}{color:red}`, i);
+  sheet.deleteRule(3);
+  const joins = join.mock.calls.filter(([separator]) => separator === "\n").length;
+  join.mockRestore();
+  expect(joins).toBe(0);
+  expect(page.texts).toEqual([]);
+  expect(adopt(sheet)().split("\n")).toHaveLength(49);
+});
+
+it("tail inserts mix with every other edit", () => {
+  openSheet("");
+  const sheet = new CSSStyleSheetCtor({ baseURL: "https://cdn.test/css/" });
+  const mirror = adopt(sheet);
+  sheet.insertRule(".a{top:0}", 0);
+  sheet.insertRule(".b{background:url(b.png)}", 1);
+  const b = '.b { background:url("https://cdn.test/css/b.png") }';
+  expect(mirror()).toBe(`.a { top:0 }\n${b}`);
+  sheet.insertRule(".first{top:0}", 0);
+  sheet.insertRule(".last{top:0}", 3);
+  expect(mirror()).toBe(`.first { top:0 }\n.a { top:0 }\n${b}\n.last { top:0 }`);
+  sheet.deleteRule(3);
+  sheet.deleteRule(1);
+  sheet.insertRule(".end{top:0}", 2);
+  expect(mirror()).toBe(`.first { top:0 }\n${b}\n.end { top:0 }`);
+
+  sheet.disabled = true;
+  sheet.insertRule(".hidden{top:0}", 3);
+  expect(mirror()).toBe("");
+  sheet.disabled = false;
+  expect(mirror()).toBe(`.first { top:0 }\n${b}\n.end { top:0 }\n.hidden { top:0 }`);
+});
+
+it("a mirror that the page holds or changed gets the whole text", () => {
+  openSheet("");
+  const sheet = new CSSStyleSheetCtor();
+  const mirror = adopt(sheet);
+  sheet.insertRule(".a{top:0}", 0);
+  const mirrorId = page.querySelectorAll("style")[1];
+  const held = nodeFor(page.childIds(mirrorId)[0]);
+  sheet.insertRule(".b{top:0}", 1);
+  expect(page.texts.at(-1)).toBe(".a { top:0 }\n.b { top:0 }");
+  expect(held?.textContent).toBe(".a { top:0 }");
+
+  page.appendChildNode(mirrorId, page.createTextNode("i{}"));
+  sheet.insertRule(".c{top:0}", 2);
+  expect(mirror()).toBe(".a { top:0 }\n.b { top:0 }\n.c { top:0 }");
 });
 
 it("a constructed sheet keeps its rules but no parsed block", () => {

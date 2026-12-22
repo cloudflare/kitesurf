@@ -485,12 +485,11 @@ impl WaveDoc {
     fn subtree_has_active_style_sheet(&self, root: NodeId) -> bool {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let active = self.dom.element(id).is_some_and(|el| {
-                el.ns.is_html()
-                    && &*el.local_name == "style"
-                    && el.flags & wave_dom::element::EL_HAS_STYLESHEET != 0
-            });
-            if active {
+            let is_style = self
+                .dom
+                .element(id)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+            if is_style && self.dom.owns_stylesheet(id) {
                 return true;
             }
             stack.extend(self.child_nodes(id));
