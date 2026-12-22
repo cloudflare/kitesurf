@@ -757,7 +757,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 let h = style_of(boxes, gid).and_then(|s| s.height.resolve(block)).filter(|v| v.is_finite());
                 if let Some(h) = h {
                     let spanned = heights[i..end].iter().sum::<f32>() + sy * (end - i).saturating_sub(1) as f32;
-                    if h > spanned + 1e-4 { distribute_row_extra(&mut heights[i..end], h - spanned); }
+                    if h > spanned + 1e-4 { distribute_row_extra(&mut heights[i..end], &definite[i..end], h - spanned); }
                     for slot in &mut definite[i..end] { *slot = true; }
                 }
             }
@@ -1262,15 +1262,25 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         }
     }
     for cell in laid.iter().filter(|c| c.cell.row_span == 1) {
-        if cell.cell.row < rows.len() { rows[cell.cell.row] = rows[cell.cell.row].max(cell.natural); }
+        if cell.cell.row >= rows.len() { continue; }
+        rows[cell.cell.row] = rows[cell.cell.row].max(cell.natural);
+        let Some(cs) = style_of(boxes, cell.cell.box_id) else { continue };
+        let block_style = if vertical { cs.width } else { cs.height };
+        let Some(h) = block_style.resolve(block_basis).filter(|v| v.is_finite()) else { continue };
+        let inset = if vertical {
+            cell.padding[1] + cell.padding[3] + cell.border[1] + cell.border[3]
+        } else {
+            cell.padding[0] + cell.padding[2] + cell.border[0] + cell.border[2]
+        };
+        rows[cell.cell.row] = rows[cell.cell.row].max(box_border_size(cs, h.max(0.0), inset));
+        row_definite[cell.cell.row] = true;
     }
     for cell in laid.iter().filter(|c| c.cell.row_span > 1) {
         let (row, end) = (cell.cell.row, (cell.cell.row + cell.cell.row_span).min(rows.len()));
         if row >= end { continue; }
         let spanned = rows[row..end].iter().sum::<f32>() + sy * (end - row - 1) as f32;
         if cell.natural <= spanned { continue; }
-        let share = (cell.natural - spanned) / (end - row) as f32;
-        for slot in &mut rows[row..end] { *slot += share; }
+        distribute_row_extra(&mut rows[row..end], &row_definite[row..end], cell.natural - spanned);
     }
     run.apply_group_heights(&st, &mut rows, &mut row_definite, sy, block_basis);
     for i in 0..st.rows.len() {
@@ -1286,7 +1296,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     };
     let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h));
     if target_grid_border > base_grid_border + 1e-4 && !rows.is_empty() {
-        distribute_row_extra(&mut rows, target_grid_border - base_grid_border);
+        distribute_row_extra(&mut rows, &row_definite, target_grid_border - base_grid_border);
         for slot in &mut row_definite { *slot = true; }
     }
     for i in 0..st.rows.len() {
@@ -1342,7 +1352,19 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         run.ctx, boxes, &st, grid_frag, &widths, &col_x, &rows, grid_top, top_total, sy,
         phys_table_size, table_mode, table_dir,
     );
-    let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, &cell_rects, top_total, sy);
+    let inline_end = col_x.iter().zip(&widths).map(|(x, w)| x + w).fold(grid_x, f32::max);
+    let block: Vec<_> = row_y_positions.iter().zip(&rows).map(|(&y, &h)| (y, y + h)).collect();
+    let (row_rects, group_rects) = part_rects(boxes, &st, &PartTracks {
+        inline: (grid_x, inline_end),
+        block: &block,
+        offsets: &offsets,
+        basis: (specified_px(style.width), specified_px(style.height)),
+        relative_dir: style.direction,
+        table: phys_table_size,
+        mode: table_mode,
+        dir: table_dir,
+    });
+    let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, row_rects, group_rects, top_total);
     let mut table_baseline: Option<f32> = None;
     // Every positioned row and group puts its boxes in this one table fragment, so ordering
     // them per row would scan all the other rows once for each.
@@ -1724,15 +1746,35 @@ fn spanned_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
     sizes[start..end].iter().sum::<f32>() + gap * (end - start - 1) as f32
 }
 #[rustfmt::skip]
-fn distribute_row_extra(rows: &mut [f32], extra: f32) {
+fn distribute_row_extra(rows: &mut [f32], definite: &[bool], extra: f32) {
     if rows.is_empty() || extra <= 1e-4 { return; }
-    let sum: f32 = rows.iter().sum();
+    let any_auto = rows.iter().enumerate().any(|(i, _)| !definite.get(i).copied().unwrap_or(false));
+    let eligible = |i: usize| !any_auto || !definite.get(i).copied().unwrap_or(false);
+    let sum: f32 = rows.iter().enumerate().filter(|(i, _)| eligible(*i)).map(|(_, h)| *h).sum();
     if sum > 0.0 {
-        for h in rows.iter_mut() { *h += extra * (*h / sum); }
+        for (i, h) in rows.iter_mut().enumerate() {
+            if eligible(i) { *h += extra * (*h / sum); }
+        }
     } else {
-        let share = extra / rows.len() as f32;
-        for h in rows.iter_mut() { *h += share; }
+        let count = rows.iter().enumerate().filter(|(i, _)| eligible(*i)).count();
+        if count == 0 { return; }
+        let share = extra / count as f32;
+        for (i, h) in rows.iter_mut().enumerate() {
+            if eligible(i) { *h += share; }
+        }
     }
+}
+/// What the boxes of rows and sections are worked out from: the inline extent of the columns, the
+/// block extent of each row, and each row's relative offset with its section's.
+struct PartTracks<'a> {
+    inline: (f32, f32),
+    block: &'a [(f32, f32)],
+    offsets: &'a [(f32, f32)],
+    basis: (Option<f32>, Option<f32>),
+    relative_dir: Direction,
+    table: PhysicalSize,
+    mode: WritingMode,
+    dir: Direction,
 }
 struct PartFrags {
     row_frags: Vec<Option<FragmentId>>,
@@ -1742,28 +1784,36 @@ struct PartFrags {
     group_rects: Vec<PhysicalRect>,
 }
 #[rustfmt::skip]
-fn part_rect(st: &Structure, rects: &[PhysicalRect], start: usize, end: usize, sy: f32) -> PhysicalRect {
-    let mut bounds: Option<PhysicalRect> = None;
-    let mut spanned = false;
-    for (idx, cell) in st.cells.iter().enumerate() {
-        if cell.row < start || cell.row >= end { continue; }
-        let r = rects[idx];
-        bounds = Some(bounds.map_or(r, |b| union_rect(b, r)));
-        if cell.row_span > 1 { spanned = true; }
+/// Boxes of a table's rows and sections. They come from the tracks: a row spans every column and
+/// has its full height whichever cells it holds.
+fn part_rects(boxes: &BoxTree, st: &Structure, tracks: &PartTracks<'_>) -> (Vec<PhysicalRect>, Vec<PhysicalRect>) {
+    let n = st.rows.len();
+    let (inline, block) = (tracks.inline, tracks.block);
+    let to_physical = |y: f32, bottom: f32, (dx, dy): (f32, f32)| {
+        LogicalRect {
+            origin: crate::geometry::LogicalPoint { inline: inline.0 + dx, block: y + dy },
+            size: LogicalSize { inline: (inline.1 - inline.0).max(0.0), block: (bottom - y).max(0.0) },
+        }
+        .to_physical(tracks.table, tracks.mode, tracks.dir)
+    };
+    let (mut rows, mut groups) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut start = 0;
+    while start < n {
+        let gid = st.rows[start].1;
+        let end = (start + 1..n).find(|&r| st.rows[r].1 != gid).unwrap_or(n);
+        let top = block[start].0;
+        let bottom = block[end - 1].1;
+        let offset = gid
+            .and_then(|id| style_of(boxes, id))
+            .map_or((0.0, 0.0), |s| relative_offset_dir(s, tracks.basis.0, tracks.basis.1, tracks.relative_dir));
+        let group = if gid.is_some() { to_physical(top, bottom, offset) } else { rect(0.0, 0.0, 0.0, 0.0) };
+        for r in start..end {
+            rows.push(to_physical(block[r].0, block[r].1, tracks.offsets[r]));
+            groups.push(group);
+        }
+        start = end;
     }
-    let Some(mut b) = bounds else { return rect(0.0, 0.0, 0.0, 0.0); };
-    if !spanned { return b; }
-    let next = st.cells.iter().map(|c| c.row).filter(|r| *r >= end).min();
-    let Some(next) = next else { return b; };
-    let mut next_top = f32::INFINITY;
-    for (idx, cell) in st.cells.iter().enumerate() {
-        if cell.row == next { next_top = next_top.min(rects[idx].y); }
-    }
-    if next_top.is_finite() {
-        let bottom = (b.y + b.height).min(next_top - sy).max(b.y);
-        b.height = (bottom - b.y).max(0.0);
-    }
-    b
+    (rows, groups)
 }
 #[rustfmt::skip]
 fn allocate_column_fragments(
@@ -1819,21 +1869,20 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
     ctx.fragments.append_child(grid_frag, frag);
 }
 #[rustfmt::skip]
-fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, cell_rects: &[PhysicalRect], top_total: f32, sy: f32) -> PartFrags {
+fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, row_rects: Vec<PhysicalRect>, group_rects: Vec<PhysicalRect>, top_total: f32) -> PartFrags {
     let n = st.rows.len();
-    let mut out = PartFrags { row_frags: vec![None; n], row_origins: vec![(0.0, top_total); n], row_rects: vec![rect(0.0, 0.0, 0.0, 0.0); n], group_for_row: vec![None; n], group_rects: vec![rect(0.0, 0.0, 0.0, 0.0); n] };
+    let mut out = PartFrags { row_frags: vec![None; n], row_origins: vec![(0.0, top_total); n], row_rects, group_for_row: vec![None; n], group_rects };
     let mut i = 0;
     while i < n {
         let gid = st.rows[i].1;
         let mut end = i + 1;
         while end < n && st.rows[end].1 == gid { end += 1; }
-        let group_rect = if gid.is_some() { part_rect(st, cell_rects, i, end, sy) } else { rect(0.0, 0.0, 0.0, 0.0) };
-        let group_has_area = group_rect.width > 0.0 || group_rect.height > 0.0;
-        let group_origin = if group_has_area { (group_rect.x, group_rect.y) } else { (0.0, top_total) };
+        let group_rect = out.group_rects[i];
+        let group_origin = (group_rect.x, group_rect.y);
         let group_frag = gid.and_then(|id| {
             let node = boxes.get(id)?;
             let style = style_of(boxes, id)?;
-            let local = if group_has_area { rect(group_rect.x, group_rect.y - top_total, group_rect.width, group_rect.height) } else { rect(0.0, 0.0, 0.0, 0.0) };
+            let local = rect(group_rect.x, group_rect.y - top_total, group_rect.width, group_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(id, node.node_id, local).z_index(style.z_index).stacking_context(style.creates_stacking_context(false)).positioned(style.position != PositionKind::Static));
             ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
             ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
@@ -1842,20 +1891,15 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             Some(frag)
         });
         for r in i..end {
-            let row_rect = part_rect(st, cell_rects, r, r + 1, sy);
-            out.row_rects[r] = row_rect;
-            out.group_rects[r] = group_rect;
+            let row_rect = out.row_rects[r];
             out.group_for_row[r] = group_frag;
-            let parent_origin = group_frag.map_or((0.0, top_total), |_| group_origin);
-            let row_has_area = row_rect.width > 0.0 || row_rect.height > 0.0;
-            let row_origin = if row_has_area { (row_rect.x, row_rect.y) } else { parent_origin };
-            out.row_origins[r] = row_origin;
+            out.row_origins[r] = (row_rect.x, row_rect.y);
             let Some(rid) = st.rows[r].0 else { continue };
             let Some(node) = boxes.get(rid) else { continue };
             let row_style = style_of(boxes, rid);
             let (z, sc, transform, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, [0.5, 0.5], false, false, false), |s| (s.z_index, s.creates_stacking_context(false), s.transform(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden, s.pointer_events_none));
             let (parent, parent_origin) = match group_frag { Some(g) => (g, group_origin), None => (grid_frag, (0.0, top_total)) };
-            let local = if row_has_area { rect(row_rect.x - parent_origin.0, row_rect.y - parent_origin.1, row_rect.width, row_rect.height) } else { rect(0.0, 0.0, 0.0, 0.0) };
+            let local = rect(row_rect.x - parent_origin.0, row_rect.y - parent_origin.1, row_rect.width, row_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(rid, node.node_id, local).z_index(z).stacking_context(sc).positioned(positioned));
             ctx.fragments.set_transform(frag, transform, origin_pct);
             ctx.fragments.set_visibility_hidden(frag, vis);

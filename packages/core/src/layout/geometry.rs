@@ -295,42 +295,6 @@ pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
     query::node_y_ranges(doc.layout.fragments())
 }
 
-fn is_table_row_or_group(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node).is_some_and(|styles| {
-        matches!(
-            (*styles.get_display()).inside(),
-            DisplayInside::TableRow
-                | DisplayInside::TableRowGroup
-                | DisplayInside::TableHeaderGroup
-                | DisplayInside::TableFooterGroup
-        )
-    })
-}
-
-fn table_part_cell_rects(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
-    let tree = doc.layout.fragments();
-    let mut rects = Vec::new();
-    let mut stack: Vec<NodeId> = doc.children(node).to_vec();
-    while let Some(id) = stack.pop() {
-        let Some(styles) = doc.primary_styles(id) else {
-            continue;
-        };
-        let inside = (*styles.get_display()).inside();
-        if inside == DisplayInside::TableCell {
-            if composed_transform_for_node(doc, id).is_some() {
-                if let Some(rect) = query::bounding_client_rect(tree, id, scroll) {
-                    rects.push(rect);
-                }
-            }
-            continue;
-        }
-        if doc.element(id).is_some() {
-            stack.extend(doc.children(id).iter().copied());
-        }
-    }
-    rects
-}
-
 fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
     PhysicalRect {
         x,
@@ -555,12 +519,6 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
         }
     }
     let base = query::bounding_client_rect(tree, node, scroll);
-    if is_table_row_or_group(&doc.dom, node) {
-        let cells = table_part_cell_rects(doc, node, scroll);
-        if let Some(union) = union_physical(base.into_iter().chain(cells)) {
-            return rect_from_viewport(union, page);
-        }
-    }
     if let Some(rect) = base {
         return rect_from_viewport(rect, page);
     }
@@ -1405,11 +1363,6 @@ pub(crate) struct OffsetMetrics {
     pub(crate) left: f64,
     pub(crate) width: f64,
     pub(crate) height: f64,
-}
-
-#[cfg(test)]
-pub(crate) fn take_table_part_rects() -> usize {
-    0
 }
 
 #[wasm_bindgen]

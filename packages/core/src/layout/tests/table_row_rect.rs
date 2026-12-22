@@ -40,8 +40,7 @@ fn rows_and_sections_span_from_the_first_cell_to_the_last() {
     assert_eq!(rect(&dom, "#body"), (6.0, 30.0, 124.0, 30.0));
 }
 
-// The tall cell's 60px make two 30px rows. The first row ends where the second starts, as in
-// Chrome; the second is its one cell, which Blitz does not stretch to the row.
+// The tall cell's 60px make two 30px rows, and each cell fills its row.
 #[test]
 fn a_row_spanning_cell_widens_its_row_but_does_not_deepen_it() {
     let dom = laid_out(
@@ -55,8 +54,8 @@ fn a_row_spanning_cell_widens_its_row_but_does_not_deepen_it() {
     );
     assert_eq!(rect(&dom, "#tall"), (0.0, 0.0, 40.0, 60.0));
     assert_eq!(rect(&dom, "#r1"), (0.0, 0.0, 80.0, 30.0));
-    assert_eq!(rect(&dom, "#r2"), (40.0, 30.0, 40.0, 20.0));
-    assert_eq!(rect(&dom, "#r2"), rect(&dom, "#c2"));
+    assert_eq!(rect(&dom, "#r2"), (0.0, 30.0, 80.0, 30.0));
+    assert_eq!(rect(&dom, "#c2"), (40.0, 30.0, 40.0, 30.0));
     assert_eq!(rect(&dom, "#body"), (0.0, 0.0, 80.0, 60.0));
 }
 
@@ -101,7 +100,7 @@ fn a_span_out_of_a_row_group_does_not_carry_the_group_over_the_next() {
 }
 
 #[test]
-fn footers_empty_rows_and_moved_cells_report_their_cells() {
+fn footers_empty_rows_and_rows_with_moved_cells_span_the_columns() {
     let dom = laid_out(
         r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0; width: 40px; height: 20px }</style>
 <table style="border-spacing:0">
@@ -112,37 +111,17 @@ fn footers_empty_rows_and_moved_cells_report_their_cells() {
     );
     // The footer is laid out after the body whatever its place in the markup, so its row
     // starts below the body's 20px row and not at the table's top.
-    assert_eq!(rect(&dom, "#foot"), (0.0, 20.0, 40.0, 20.0));
+    assert_eq!(rect(&dom, "#foot"), (0.0, 20.0, 80.0, 20.0));
     assert_eq!(rect(&dom, "#fr"), rect(&dom, "#foot"));
-    // The client rect follows a cell its transform moved, as a click does; the observer box
-    // is the layout size, which a transform leaves alone.
+    // A transform moves its cell and leaves the row where it is.
     assert_eq!(rect(&dom, "#moved"), (140.0, 0.0, 40.0, 20.0));
-    assert_eq!(rect(&dom, "#r1"), (0.0, 0.0, 180.0, 20.0));
+    assert_eq!(rect(&dom, "#r1"), (0.0, 0.0, 80.0, 20.0));
     let row = query_selector_id(&dom, "#r1");
     assert_eq!(
         dom.resize_observer_boxes(row, true),
         vec![80.0, 20.0, 80.0, 20.0]
     );
-    let (_, _, w, h) = rect(&dom, "#empty");
-    assert_eq!((w, h), (0.0, 0.0));
-}
-
-// An observed target's ancestors are asked for their box only when they clip: a row's box is
-// worked out from every cell of its section, once per target per pass.
-#[test]
-fn an_observed_target_in_a_cell_does_not_measure_its_row() {
-    let dom = laid_out(
-        r#"<!DOCTYPE html><body style="margin:0">
-<table><tr><td><i id="target" style="display:block;width:10px;height:10px"></i></td><td></td></tr>
-<tr><td></td><td></td></tr></table>"#,
-    );
-    let target = query_selector_id(&dom, "#target");
-    crate::layout::geometry::take_table_part_rects();
-    let geometry = dom
-        .intersection_geometry(target, -1, vec![0.0; 8], vec![0.0; 8], 0.0, 0.0, true)
-        .unwrap_or_else(|_| panic!("intersection geometry failed"));
-    assert!(geometry.contains(r#""isIntersecting":true"#), "{geometry}");
-    assert_eq!(crate::layout::geometry::take_table_part_rects(), 0);
+    assert_eq!(rect(&dom, "#empty"), (0.0, 20.0, 80.0, 0.0));
 }
 
 #[test]
