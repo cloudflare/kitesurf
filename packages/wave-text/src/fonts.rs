@@ -1737,20 +1737,31 @@ mod tests {
         assert_eq!(registry.generation(), before.wrapping_add(1));
     }
 
-    fn real_font_bytes(name: &str) -> Option<Vec<u8>> {
+    /// A face that covers no bold weight, even if its font has a weight axis.
+    fn regular_face(family: &str) -> FontFaceDescriptors {
+        FontFaceDescriptors {
+            family: Some(family.into()),
+            weight_min: Some(400.0),
+            weight_max: Some(400.0),
+            ..FontFaceDescriptors::default()
+        }
+    }
+
+    /// Cargo runs tests in the package and Bazel in the workspace root.
+    fn real_font_bytes(name: &str) -> Vec<u8> {
         let candidates = [
             format!("packages/engine/public/fonts/{name}"),
-            format!("../../engine/public/fonts/{name}"),
+            format!("../engine/public/fonts/{name}"),
         ];
-        candidates.iter().find_map(|path| std::fs::read(path).ok())
+        candidates
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+            .unwrap_or_else(|| panic!("test font {name} is missing"))
     }
 
     #[test]
     fn registered_metrics_match_direct_skrifa_scaling() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf").or_else(|| real_font_bytes("NotoSans.ttf"))
-        else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let ids = registry
             .register_font_bytes(bytes, Some("Test"), Vec::new())
@@ -1822,9 +1833,7 @@ mod tests {
 
     #[test]
     fn explicit_font_face_defaults_omitted_descriptors() {
-        let Some(italic_bytes) = real_font_bytes("Arimo-Italic.ttf") else {
-            return;
-        };
+        let italic_bytes = real_font_bytes("Arimo-Italic.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_bytes(italic_bytes.clone(), Some("Explicit"), Vec::new())
@@ -1832,11 +1841,9 @@ mod tests {
         let face = &registry.fonts[0];
         assert_eq!(face.style, Normal);
         assert_eq!((face.stretch_min, face.stretch_max), (100.0, 100.0));
-        assert_eq!((face.weight_min, face.weight_max), (400.0, 400.0));
+        assert_eq!((face.weight_min, face.weight_max), (400.0, 700.0));
 
-        let Some(variable_bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let variable_bytes = real_font_bytes("InterVariable.ttf");
         registry
             .register_font_bytes(variable_bytes, Some("Variable"), Vec::new())
             .expect("variable face registers");
@@ -1857,15 +1864,13 @@ mod tests {
         );
         assert_eq!(
             (system_face.weight_min, system_face.weight_max),
-            (400.0, 400.0)
+            (400.0, 700.0)
         );
     }
 
     #[test]
     fn best_in_family_last_registered_wins_on_equal_scores() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let first = registry
             .register_font_bytes(bytes.clone(), Some("Tie"), Vec::new())
@@ -1882,9 +1887,7 @@ mod tests {
 
     #[test]
     fn descriptor_weight_and_style_overrides_win_over_font_attributes() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let regular = registry
             .register_font_with_descriptors(
@@ -1921,9 +1924,7 @@ mod tests {
 
     #[test]
     fn best_in_family_ranks_descriptors_before_unicode_coverage() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let face_a = registry
             .register_font_with_descriptors(
@@ -1990,9 +1991,7 @@ mod tests {
 
     #[test]
     fn font_stretch_matches_requested_width() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let condensed = registry
             .register_font_with_descriptors(
@@ -2033,9 +2032,7 @@ mod tests {
 
     #[test]
     fn fallback_skips_non_covering_font_zero_and_returns_none_when_uncovered() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut single = FontRegistry::new();
         let only = single
             .register_font_bytes(bytes.clone(), Some("Only"), Vec::new())
@@ -2054,9 +2051,7 @@ mod tests {
             ),
             None
         );
-        let Some(cjk_bytes) = real_font_bytes("NotoSansCJKjp-Regular.otf") else {
-            return;
-        };
+        let cjk_bytes = real_font_bytes("NotoSansCJKjp-Regular.woff2");
         let mut registry = FontRegistry::new();
         registry
             .register_font_bytes(bytes, Some("Latin"), Vec::new())
@@ -2132,9 +2127,7 @@ mod tests {
 
     #[test]
     fn real_woff2_font_still_registers() {
-        let Some(bytes) = real_font_bytes("inter-latin-variable.woff2") else {
-            return;
-        };
+        let bytes = real_font_bytes("inter-latin-variable.woff2");
         let mut registry = FontRegistry::new();
         let ids = registry
             .register_font_bytes(bytes, Some("Inter"), Vec::new())
@@ -2145,9 +2138,7 @@ mod tests {
 
     #[test]
     fn registry_rejects_registration_past_total_font_byte_budget() {
-        let Some(bytes) = real_font_bytes("NotoSans.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("NotoSans.ttf");
         let per_font = bytes.len();
         let capacity = MAX_TOTAL_FONT_BYTES / per_font;
         assert!(capacity > 0 && capacity < 512);
@@ -2214,9 +2205,7 @@ mod tests {
 
     #[test]
     fn ttc_faces_share_blob_byte_budget_and_unicode_ranges() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let ttc = build_two_face_ttc(&bytes);
         let mut registry = FontRegistry::new();
         let ids = registry
@@ -2245,9 +2234,7 @@ mod tests {
 
     #[test]
     fn synthetic_bold_threshold_matches_600_boundary() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_with_descriptors(
@@ -2308,9 +2295,7 @@ mod tests {
 
     #[test]
     fn resolved_weight_clamps_to_face_weight_range() {
-        let Some(bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("InterVariable.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_with_descriptors(
@@ -2393,9 +2378,7 @@ mod tests {
 
     #[test]
     fn resolve_ordered_detailed_respects_interleaved_css_order() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let first = registry
             .register_font_bytes(bytes.clone(), Some("First"), Vec::new())
@@ -2425,12 +2408,10 @@ mod tests {
 
     #[test]
     fn single_font_fast_path_checks_ascii_mask_and_synthesis() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let id = registry
-            .register_font_bytes(bytes, Some("Only"), Vec::new())
+            .register_font_with_descriptors(bytes, regular_face("Only"))
             .expect("font registers")[0];
         let resolved = registry
             .resolve_detailed(
@@ -2458,12 +2439,10 @@ mod tests {
 
     #[test]
     fn resolve_detailed_reports_synthetic_bold_and_oblique() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         registry
-            .register_font_bytes(bytes.clone(), Some("Only"), Vec::new())
+            .register_font_with_descriptors(bytes.clone(), regular_face("Only"))
             .expect("font registers");
         let plain = registry
             .resolve_detailed(
@@ -2762,9 +2741,7 @@ mod tests {
 
     #[test]
     fn glyph_metrics_report_ink_bounds_and_advances() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let id = registry
             .register_font_bytes(bytes.clone(), Some("Metrics"), Vec::new())
@@ -2797,9 +2774,7 @@ mod tests {
         assert!(registry
             .glyph_ink_bounds(unknown, glyph_id, 16.0, &[])
             .is_none());
-        let Some(var_bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let var_bytes = real_font_bytes("InterVariable.ttf");
         let var_id = registry
             .register_font_bytes(var_bytes.clone(), Some("VarMetrics"), Vec::new())
             .expect("variable font registers")[0];
@@ -2819,9 +2794,7 @@ mod tests {
 
     #[test]
     fn family_aliases_resolve_case_insensitively() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let primary = registry
             .register_font_bytes(bytes.clone(), Some("Primary"), Vec::new())
@@ -2865,9 +2838,7 @@ mod tests {
 
     #[test]
     fn appended_fallback_family_precedes_registered_scan() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let range = |ch: u8| {
             vec![UnicodeRange {
@@ -2961,12 +2932,8 @@ mod tests {
 
     #[test]
     fn script_fallbacks_cover_requested_character() {
-        let Some(latin) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
-        let Some(cjk) = real_font_bytes("NotoSansCJKjp-Regular.otf") else {
-            return;
-        };
+        let latin = real_font_bytes("Arimo.ttf");
+        let cjk = real_font_bytes("NotoSansCJKjp-Regular.woff2");
         let mut registry = FontRegistry::new();
         let primary = registry
             .register_font_with_descriptors(
@@ -3032,12 +2999,8 @@ mod tests {
 
     #[test]
     fn replace_font_bytes_keeps_id_and_descriptors() {
-        let Some(arimo) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
-        let Some(inter) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let arimo = real_font_bytes("Arimo.ttf");
+        let inter = real_font_bytes("InterVariable.ttf");
         let mut registry = FontRegistry::new();
         let id = registry
             .register_font_with_descriptors(
@@ -3104,9 +3067,7 @@ mod tests {
 
     #[test]
     fn unregister_font_frees_slot_and_keeps_remaining_fonts() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let first = registry
             .register_font_bytes(bytes.clone(), Some("First"), Vec::new())
@@ -3169,12 +3130,8 @@ mod tests {
 
     #[test]
     fn families_summary_lists_faces_and_weights() {
-        let Some(bytes) = real_font_bytes("Arimo.ttf") else {
-            return;
-        };
-        let Some(var_bytes) = real_font_bytes("InterVariable.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("NotoSansHebrew.ttf");
+        let var_bytes = real_font_bytes("InterVariable.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_with_descriptors(
@@ -3217,9 +3174,7 @@ mod tests {
 
     #[test]
     fn mono_advance_per_em_uses_generic_monospace() {
-        let Some(bytes) = real_font_bytes("NotoSansMono.ttf") else {
-            return;
-        };
+        let bytes = real_font_bytes("NotoSansMono.ttf");
         let mut registry = FontRegistry::new();
         registry
             .register_font_bytes(bytes.clone(), Some("Mono"), Vec::new())

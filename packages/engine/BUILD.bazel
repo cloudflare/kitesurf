@@ -50,7 +50,10 @@ copy_to_bin(
 filegroup(
     name = "fonts",
     srcs = glob(["public/fonts/**"]),
-    visibility = ["//packages/core:__pkg__"],
+    visibility = [
+        "//packages/core:__pkg__",
+        "//packages/wave-text:__pkg__",
+    ],
 )
 
 exports_files(
