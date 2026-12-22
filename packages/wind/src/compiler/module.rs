@@ -621,7 +621,7 @@ impl<'a> Compiler<'a> {
             .filter(|id| !matches!(self.arena.props[id.0 as usize], PropAst::Spread { .. }))
             .count();
         let class = if key_count == 0 {
-            0u16
+            2u16
         } else if key_count <= 2 {
             1
         } else if key_count <= 4 {

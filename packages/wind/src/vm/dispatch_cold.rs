@@ -805,6 +805,7 @@ pub(super) fn fast_return(
         if !value.is_object() {
             value = instance;
         }
+        super::call::instance::learn(vm, instance);
     }
     let caller: CallFrame = vm.frames[frames_len - 2];
     let Some(caller_body) = Pin::pinned_chunk(vm, caller.chunk) else {

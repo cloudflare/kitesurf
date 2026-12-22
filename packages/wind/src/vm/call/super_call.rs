@@ -5,7 +5,7 @@
 //! Runs parent constructors in the current interpreter loop. A nested loop for each `super()`
 //! costs more than most constructors do, and it uses up the native stack.
 
-use crate::heap::{FLAG_DYNAMIC_CTOR, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{FLAG_DYNAMIC_CTOR, ObjHeader, ObjectKind};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
@@ -132,7 +132,8 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
         header.shape = ShapeId::EMPTY;
         header.proto = Some(proto);
-        Value::from_object(vm.rooted_alloc_object(SlabClass::Class3, header))
+        let class = super::instance::class_for(vm, Some(proto));
+        Value::from_object(vm.rooted_alloc_object(class, header))
     };
     let base = caller_top(vm, caller);
     let end = base + max_regs.max(start.argc + 1);
