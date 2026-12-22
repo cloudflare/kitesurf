@@ -122,6 +122,7 @@ js_library(
 js_library(
     name = "wasm_build_helpers",
     srcs = [
+        "bridge-glue.mjs",
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
         "wasm-opt.mjs",

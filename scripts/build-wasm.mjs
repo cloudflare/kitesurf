@@ -17,6 +17,7 @@ import {
 import { copyFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
@@ -507,6 +508,7 @@ console.log("[build-wasm] post-pass: capture Reflect intrinsics in imports");
       "// REFLECT-INTRINSICS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
         "// Captured before page JS runs, so a page cannot replace what the bridge calls.\n" +
         captures.join("") +
+        BRIDGE_GLUE +
         out,
     );
     console.log("[build-wasm]   rewrote Reflect intrinsics in wasm-bindgen imports");

@@ -15,6 +15,8 @@ mod realm;
 mod convert;
 #[path = "wind_v8_host/classes.rs"]
 mod classes;
+#[path = "wind_v8_host/glue.rs"]
+mod glue;
 #[path = "wind_v8_host/proxy_traps.rs"]
 mod proxy_traps;
 #[path = "wind_v8_host/backend.rs"]
