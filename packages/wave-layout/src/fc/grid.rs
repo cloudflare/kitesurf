@@ -1329,6 +1329,17 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         let child_style = ctx.boxes.style_by_id(child.style_id);
         let child_mode = child_style.writing_mode;
         let child_dir = child_style.direction;
+        let mut margin_extra_i = [0.0, 0.0];
+        let mut margin_extra_b = [0.0, 0.0];
+        if let Some(gaps) = local_gaps.as_ref() {
+            let l0 = item.x.saturating_sub(co);
+            let l1 = l0.saturating_add(item.col.span);
+            margin_extra_i = [gap_extra_at(&gaps.cols, l0), gap_extra_at(&gaps.cols, l1)];
+            let l0 = item.y.saturating_sub(ro);
+            let l1 = l0.saturating_add(item.row.span);
+            margin_extra_b = [gap_extra_at(&gaps.rows, l0), gap_extra_at(&gaps.rows, l1)];
+        }
+        let same_frame = child_mode == mode && child_dir == dir;
         let sub_c = (child_style.grid_template_columns == GridTrackList::Subgrid).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Columns);
             let slice = match axis {
@@ -1341,7 +1352,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     subgrid_slice(&rows, item.y, item.row.span, g)
                 }
             };
-            reverse_subgrid(slice, reversed)
+            let extra = match axis {
+                Axis::Columns => margin_extra_i,
+                Axis::Rows => margin_extra_b,
+            };
+            // The items of a subgrid in the same direction leave the room at its end themselves.
+            let extra = [extra[0], if same_frame { 0.0 } else { extra[1] }];
+            reverse_subgrid(without_edge_gaps(slice, extra), reversed)
         });
         let sub_r = (child_style.grid_template_rows == GridTrackList::Subgrid).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Rows);
@@ -1355,19 +1372,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     subgrid_slice(&rows, item.y, item.row.span, g)
                 }
             };
-            reverse_subgrid(slice, reversed)
+            let extra = match axis {
+                Axis::Columns => margin_extra_i,
+                Axis::Rows => margin_extra_b,
+            };
+            // The items of a subgrid in the same direction leave the room at its end themselves.
+            let extra = [extra[0], if same_frame { 0.0 } else { extra[1] }];
+            reverse_subgrid(without_edge_gaps(slice, extra), reversed)
         });
-        let mut margin_extra_i = [0.0, 0.0];
-        let mut margin_extra_b = [0.0, 0.0];
-        if let Some(gaps) = local_gaps.as_ref() {
-            let l0 = item.x.saturating_sub(co);
-            let l1 = l0.saturating_add(item.col.span);
-            margin_extra_i = [gap_extra_at(&gaps.cols, l0), gap_extra_at(&gaps.cols, l1)];
-            let l0 = item.y.saturating_sub(ro);
-            let l1 = l0.saturating_add(item.row.span);
-            margin_extra_b = [gap_extra_at(&gaps.rows, l0), gap_extra_at(&gaps.rows, l1)];
-        }
-        let same_frame = child_mode == mode && child_dir == dir;
         let child_gaps = if same_frame && (sub_c.is_some() || sub_r.is_some()) {
             let (cp, cb, _) = edges(child_style, Some(ai));
             let cpb = logical(add(cp, cb), child_mode, child_dir);
@@ -4091,7 +4103,12 @@ fn measure_auto_row_heights(
         }
         if aligned {
             let last = align_b == AlignValue::LastBaseline;
-            let base = if last { last_baseline } else { baseline }.unwrap_or(height);
+            let fallback = if style.uses_central_baseline() {
+                height * 0.5
+            } else {
+                height
+            };
+            let base = if last { last_baseline } else { baseline }.unwrap_or(fallback);
             let from_margin = m.block_start.unwrap_or(0.0) + base;
             let own_outer = outer - item.frame_b;
             let descent = (own_outer - from_margin).max(0.0);
@@ -4151,7 +4168,11 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         margin_extra_i,
         margin_extra_b,
     } = input;
-    let (ai, ab) = (area.size.inline, area.size.block);
+    // Percentages count from the area without the room a subgrid's own gaps take or give.
+    let (ai, ab) = (
+        area.size.inline - margin_extra_i[0] - margin_extra_i[1],
+        area.size.block - margin_extra_b[0] - margin_extra_b[1],
+    );
     let (si, sb) = (area.origin.inline, area.origin.block);
     let natural_b = i.contribution.natural_b.unwrap_or(i.contribution.max_b);
     let basis = Some(ai);
@@ -4191,8 +4212,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let own_b = [m.block_start.unwrap_or(0.0), m.block_end.unwrap_or(0.0)];
     let im = [own_i[0] + margin_extra_i[0], own_i[1] + margin_extra_i[1]];
     let bm = [own_b[0] + margin_extra_b[0], own_b[1] + margin_extra_b[1]];
-    let ia = (ai - ii - im[0] - im[1]).max(0.0);
-    let ba = (ab - ib - bm[0] - bm[1]).max(0.0);
+    let ia = (area.size.inline - ii - im[0] - im[1]).max(0.0);
+    let ba = (area.size.block - ib - bm[0] - bm[1]).max(0.0);
     let replaced = alignment_replaced(ctx, i.id);
     let meta = ctx.boxes.meta(i.id);
     let ratio =
@@ -4410,9 +4431,17 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
                 .unwrap_or(f32::INFINITY),
         );
     }
-    let (mi0, fi) = auto_margins(m.inline_start, m.inline_end, ai - ii - im[0] - im[1] - wi);
+    let (mi0, fi) = auto_margins(
+        m.inline_start,
+        m.inline_end,
+        area.size.inline - ii - im[0] - im[1] - wi,
+    );
     let mi = [mi0[0] + margin_extra_i[0], mi0[1] + margin_extra_i[1]];
-    let (mb0, fb) = auto_margins(m.block_start, m.block_end, ab - ib - bm[0] - bm[1] - hb);
+    let (mb0, fb) = auto_margins(
+        m.block_start,
+        m.block_end,
+        area.size.block - ib - bm[0] - bm[1] - hb,
+    );
     let mb = [mb0[0] + margin_extra_b[0], mb0[1] + margin_extra_b[1]];
     let x = si
         + mi[0]
@@ -4537,7 +4566,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     }
     let block = hb + ib;
     let fallback = if central_baseline {
-        (block + bm[1] - bm[0]) * 0.5
+        block * 0.5
     } else if mode.is_vertical() {
         if mode.block_start_is_over() {
             block + bm[1]
@@ -4574,7 +4603,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let (laid_inline, laid_block, laid_x) = match grid_size {
         Some(size) => {
             let content = (size.inline - ii).max(0.0);
-            let free = ai - ii - im[0] - im[1] - content;
+            let free = area.size.inline - ii - im[0] - im[1] - content;
             let x = si
                 + mi[0]
                 + if ic == 0 && !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
@@ -4600,10 +4629,10 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         id: frag,
         row: i.y,
         last_row: i.y + i.row.span.max(1) - 1,
-        area_end: sb + ab,
+        area_end: sb + area.size.block,
         col: i.x,
         last_col: i.x + i.col.span.max(1) - 1,
-        area_inline_end: si + ai,
+        area_inline_end: si + area.size.inline,
         mode: s.writing_mode,
         direction: s.direction,
         inline: laid_inline,
@@ -5578,6 +5607,16 @@ fn gap_extra_at(list: &[(i32, usize, f32)], line: usize) -> f32 {
         .filter(|&&(start, count, _)| start < line && line < start + count as i32)
         .map(|&(_, _, delta)| delta)
         .sum()
+}
+/// The tracks of a subgrid that starts or ends at a line where it leaves room for a gap.
+fn without_edge_gaps(mut slice: SubgridTracks, extra: [f32; 2]) -> SubgridTracks {
+    if let Some(first) = slice.track_sizes.first_mut() {
+        *first -= extra[0];
+    }
+    if let Some(last) = slice.track_sizes.last_mut() {
+        *last -= extra[1];
+    }
+    slice
 }
 fn reverse_subgrid(slice: SubgridTracks, reversed: bool) -> SubgridTracks {
     if reversed {

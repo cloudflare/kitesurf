@@ -61,6 +61,8 @@ pub struct ColumnInfo {
     pub width: f32,
     pub gap: f32,
     pub content_height: f32,
+    /// Height of the columns when other multi-column boxes are cut between them, else zero.
+    pub around_columns: f32,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum LineItem {
@@ -648,7 +650,6 @@ impl FragmentInit {
     }
 
     #[inline]
-    #[inline]
     pub fn z_index(mut self, value: Option<i32>) -> Self {
         self.z_index = value;
         self
@@ -787,8 +788,9 @@ pub struct FragmentTree {
     transforms: FxHashMap<FragmentId, FragmentTransform>,
     perspectives: FxHashMap<FragmentId, FragmentPerspective>,
     has_perspective: bool,
-    /// Positive and negative parts of a self-collapsing block's margin strut.
-    collapsed_margins: FxHashMap<FragmentId, crate::context::MarginStrut>,
+    /// The margins of boxes that collapse through, with and without the box's own end margin.
+    collapsed_margins:
+        FxHashMap<FragmentId, (crate::context::MarginStrut, crate::context::MarginStrut)>,
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
     subgrid_baselines:
         FxHashMap<FragmentId, Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
@@ -979,16 +981,30 @@ impl FragmentTree {
         }
     }
 
-    pub fn set_collapsed_margin(&mut self, id: FragmentId, strut: crate::context::MarginStrut) {
+    pub fn set_collapsed_margin(
+        &mut self,
+        id: FragmentId,
+        strut: crate::context::MarginStrut,
+        before_end: crate::context::MarginStrut,
+    ) {
         if strut.is_empty() {
             self.collapsed_margins.remove(&id);
             return;
         }
-        self.collapsed_margins.insert(id, strut);
+        self.collapsed_margins.insert(id, (strut, before_end));
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
-        self.collapsed_margins.get(&id).copied().unwrap_or_default()
+        self.collapsed_margins
+            .get(&id)
+            .map_or_else(Default::default, |margins| margins.0)
+    }
+
+    /// The collapsed margin that places the box itself: its own end margin only moves what follows.
+    pub fn collapsed_margin_before_end(&self, id: FragmentId) -> crate::context::MarginStrut {
+        self.collapsed_margins
+            .get(&id)
+            .map_or_else(Default::default, |margins| margins.1)
     }
 
     pub(crate) fn set_subgrid_baselines(
@@ -2131,6 +2147,18 @@ impl FragmentTree {
     pub fn column_info(&self, idx: u32) -> Option<&ColumnInfo> {
         self.column_infos.get(idx as usize)
     }
+    /// Move `next`, the newest fragment of its node, behind `id`, which it continues.
+    pub(crate) fn order_continuation(&mut self, id: FragmentId, next: FragmentId) {
+        let node = self.get(next).and_then(|fragment| fragment.node_id);
+        let list = node.and_then(|node| self.node_extra_fragments.get_mut(&node));
+        let Some(list) = list.filter(|list| list.last() == Some(&next)) else {
+            return;
+        };
+        if let Some(at) = list.iter().rposition(|&fragment| fragment == id) {
+            list[at + 1..].rotate_right(1);
+        }
+    }
+
     pub fn fragments_for_node(&self, node: NodeId) -> &[FragmentId] {
         if !self.node_extra_fragments.is_empty() {
             if let Some(list) = self.node_extra_fragments.get(&node) {

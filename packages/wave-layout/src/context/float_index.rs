@@ -2,11 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Float exclusions of one block formatting context, indexed by where they end.
-//!
-//! Layout asks for the space beside floats once per line and block, mostly below the floats that
-//! came first. Running maxima find where the live floats start, and bounds over short runs skip
-//! the finished ones that follow a tall float.
+//! Float exclusions of one block formatting context, indexed by where they end. Layout asks for
+//! the space beside floats once per line and block, mostly below the floats that came first.
+//! Running maxima find where the live floats start, and bounds over short runs skip the finished
+//! ones that follow a tall float.
 
 use super::{FloatBandSide, FloatExclusion};
 

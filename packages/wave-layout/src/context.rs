@@ -385,6 +385,8 @@ pub struct ConstraintSpace {
     pub quirks_mode: bool,
     pub fragmentainer_block_size: Option<f32>,
     pub fragmentainer_offset: f32,
+    /// Content width of the multi-column box whose columns a `column-span: all` box spans.
+    pub span_inline: Option<f32>,
     /// Margins adjoining this box's top edge, its own included. `fragmentainer_offset` counts
     /// their sum, so a block whose first child collapses through can correct it.
     pub top_strut: MarginStrut,
@@ -437,6 +439,7 @@ impl ConstraintSpace {
             quirks_mode,
             fragmentainer_block_size: None,
             fragmentainer_offset: 0.0,
+            span_inline: None,
             top_strut: MarginStrut::default(),
             abs_block_y: 0.0,
             bfc_inline_offset: 0.0,
@@ -482,6 +485,7 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.pct_block);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
+        hasher.write_option_f32(self.span_inline);
         hasher.write_byte(self.writing_mode as u8);
         hasher.write_byte(self.direction as u8);
         hasher.write_bool(self.is_new_bfc);

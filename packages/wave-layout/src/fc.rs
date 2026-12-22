@@ -68,6 +68,10 @@ pub struct LayoutCtx<'a> {
     flex_scratch_pool: Vec<flex::FlexScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
+    /// A multi-column box laid out again, and the column height its content is laid out for.
+    pub(crate) column_trial: Option<(BoxId, f32)>,
+    /// Whether that layout balanced columns that ask to be filled one after the other.
+    pub(crate) ignored_column_fill: bool,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -99,6 +103,8 @@ impl<'a> LayoutCtx<'a> {
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
             anchors: std::cell::OnceCell::new(),
+            column_trial: None,
+            ignored_column_fill: false,
         }
     }
 
@@ -731,6 +737,22 @@ impl<'a> LayoutCtx<'a> {
             };
         }
         MarkerStrut { ascent, size }
+    }
+
+    /// Height of the line that `marker` makes when the item has no other: as high over the
+    /// baseline as the taller of marker and item, and as far under it as the item.
+    pub(crate) fn marker_line_size(&self, marker: BoxId) -> f32 {
+        let strut = self.marker_strut(marker);
+        let parent = self.boxes.get(marker).and_then(|node| node.parent);
+        match parent.and_then(|item| self.boxes.style(item)) {
+            Some(item)
+                if !item.writing_mode.is_vertical() && self.marker_image(marker).is_none() =>
+            {
+                let (over, under, _) = inline::style_metrics(&self.text.fonts, item);
+                over.max(strut.ascent) + under
+            }
+            _ => strut.size,
+        }
     }
 
     /// Find the line an outside marker of `id` aligns with. Replaced blocks have no line, and

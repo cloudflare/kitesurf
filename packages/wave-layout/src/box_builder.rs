@@ -564,7 +564,7 @@ impl Builder<'_> {
             }
         }
         let display = self.tree.style_by_id(style).display;
-        if display == DisplayMode::None {
+        if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
         }
         if self.tree.style_by_id(style).content_image()
@@ -1763,6 +1763,14 @@ pub(crate) fn listbox_rows(doc: &Document, node: NodeId, el: &ElementData) -> Op
         if multiple { 4 } else { 1 },
     );
     (multiple || size > 1).then_some(size)
+}
+
+/// An `<embed>` that names no content has no box, though its `display` computes as usual.
+pub(crate) fn is_unused_embed(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    el.local_name == local_name!("embed")
+        && el.ns.is_html()
+        && doc.attr(node, &local_name!("src")).is_none()
+        && doc.attr(node, &local_name!("type")).is_none()
 }
 
 fn box_kind_for_element(

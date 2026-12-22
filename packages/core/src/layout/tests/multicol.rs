@@ -1253,7 +1253,7 @@ fn column_breaks_stay_outside_block_start_border_and_padding() {
 }
 
 #[test]
-fn float_margins_are_unbreakable_content() {
+fn float_margins_count_in_columns() {
     let wide = "<!DOCTYPE html><style>body{margin:0}</style>\
         <div id=case style='columns:2;width:100px;column-gap:0'>\
         <div id=float style='float:left;width:100%;height:20px;margin:40px 0'></div></div>";
@@ -1262,10 +1262,10 @@ fn float_margins_are_unbreakable_content() {
         (0.0, 0.0, 100.0, 50.0),
         "wide float container",
     );
-    assert_rect(
-        doc_rects(wide, &["#float"])[0],
-        (0.0, 0.0, 50.0, 20.0),
-        "wide float",
+    assert_rects(
+        &doc_client_rects(wide, "#float"),
+        &[(0.0, 40.0, 50.0, 10.0), (50.0, 0.0, 50.0, 10.0)],
+        &["start of the float", "rest of the float"],
     );
 
     let narrow = "<!DOCTYPE html><style>body{margin:0}</style>\
