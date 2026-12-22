@@ -300,9 +300,9 @@ pub(super) fn decode_pattern(units: &[u16], flags: RegExpFlags) -> Result<Vec<u3
     } else {
         decode_non_unicode(units)
     };
-    Ok(if icase {
-        rewrite_icase_brackets(decoded)
-    } else {
-        decoded
+    Ok(match (icase, unicode) {
+        (true, true) => rewrite_icase_brackets(decoded),
+        (true, false) => super::legacy_case::spell_out_classes(&decoded),
+        (false, _) => decoded,
     })
 }

@@ -11,12 +11,18 @@ use std::rc::Rc;
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{Heap, RegExpData};
-use crate::string::StringKind;
 use crate::parser::RegExpFlags;
 use crate::shape::{DictObject, PropertyFlags};
+use crate::string::TextView;
 use crate::value::{StringId, Value};
+use crate::vm::Vm;
 
 mod decode;
+mod legacy_case;
+mod one_position;
+#[cfg(test)]
+pub(crate) use one_position::WORTH_COMPILING;
+use one_position::{OnePosition, Outline, without_added_group};
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
@@ -72,22 +78,76 @@ impl RegExpMatch {
     }
 }
 
-/// A match, the steps it took, and whether the steps ran out before it was decided.
-type Budgeted = (Option<RegExpMatch>, u64, bool);
+/// What a search may still spend and what it has spent. A global loop shares one of these, so it
+/// reads and charges the fuel of the VM once, however many matches it finds.
+#[derive(Debug)]
+pub(crate) struct Steps {
+    left: u64,
+    used: u64,
+    exhausted: bool,
+}
 
-fn latin1_text(bytes: &[u8]) -> String {
-    bytes.iter().map(|&byte| char::from(byte)).collect()
+impl Steps {
+    pub(crate) fn new(left: u64) -> Self {
+        Self {
+            left,
+            used: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn of(vm: &Vm) -> Self {
+        Self::new(vm.regex_work_budget())
+    }
+
+    /// Runs one search, which gets its budget and returns what it found, the steps it took and
+    /// whether they ran out.
+    pub(crate) fn run<T>(
+        &mut self,
+        search: impl FnOnce(u64) -> (Option<T>, u64, bool),
+    ) -> Option<T> {
+        let (found, used, exhausted) = search(self.left);
+        self.left = self.left.saturating_sub(used);
+        self.used = self.used.saturating_add(used);
+        self.exhausted |= exhausted;
+        found
+    }
+
+    /// A search that ran out of steps has decided nothing. It ends the script like an endless
+    /// loop, because reporting it as a failed match would be a wrong answer.
+    pub(crate) fn charge(&self, vm: &mut Vm) -> Result<(), JsError> {
+        if vm.fuel == u64::MAX {
+            return Ok(());
+        }
+        if self.exhausted {
+            return Err(vm.exhaust_fuel());
+        }
+        vm.charge_regex_work(self.used)
+    }
 }
 
 /// A validated, compiled pattern with metadata for JS match results.
 #[derive(Debug)]
 pub struct CompiledRegExp {
-    regex: regress::Regex,
+    pub(super) regex: regress::Regex,
     flags: RegExpFlags,
     named_groups: Rc<[(Box<str>, u32)]>,
+    needs_units: bool,
+    anchored: bool,
+    pub(super) one_position: Option<OnePosition>,
 }
 
 impl CompiledRegExp {
+    pub(crate) fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<Self, JsError> {
+        compile_regexp(pattern, validate_regexp_flags(flags)?)
+    }
+
+    /// Whether subjects have to be read as UTF-16 even when they are ASCII. regress fails a loop
+    /// over a lone surrogate on UTF-8 text, also where zero repetitions would match.
+    pub(crate) fn needs_units(&self) -> bool {
+        self.needs_units
+    }
+
     /// Returns the flags this pattern was compiled with.
     #[inline]
     pub fn flags(&self) -> RegExpFlags {
@@ -112,52 +172,66 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
-    /// Matches against a Rust UTF-8 string; offsets are UTF-16 code units.
-    pub fn exec_str(&self, text: &str, start: u32) -> Option<RegExpMatch> {
-        self.exec_text(text, start, text.is_ascii(), u64::MAX)?.0
+    pub(crate) fn exec_view(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
+        let left = text.len().checked_sub(start as usize)?;
+        let once = self.one_position.as_ref();
+        let once = once.filter(|_| left >= one_position::WORTH_COMPILING);
+        let once = once.and_then(OnePosition::program);
+        self.exec_with(once, text, start as usize, steps)
     }
 
-    fn exec_text(&self, text: &str, start: u32, ascii: bool, budget: u64) -> Option<Budgeted> {
-        let at = utf16_index_to_byte(text, start, ascii)?;
-        let (raw, used, exhausted) = self.regex.find_from_with_budget(text, at, budget);
-        let matched = raw
-            .filter(|raw| !self.is_sticky() || raw.range.start == at)
-            .map(|raw| self.build_from_raw(&raw, |range| byte_range_to_utf16(text, range, ascii)));
-        Some((matched, used, exhausted))
-    }
-
-    fn exec_units(&self, units: &[u16], start: u32, budget: u64) -> Option<Budgeted> {
-        let at = usize::try_from(start).ok()?;
-        if at > units.len() {
+    /// Matches with `once`, the program for one position, if the caller has decided to use it.
+    /// `start` must be in the text.
+    pub(crate) fn exec_with(
+        &self,
+        once: Option<&regress::Regex>,
+        text: TextView<'_>,
+        mut start: usize,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
+        if self.unicode_input() {
+            start = text.character_start(start);
+        }
+        if self.anchored && start > 0 {
             return None;
         }
-        let (raw, used, exhausted) = if self.unicode_input() {
-            self.regex.find_from_utf16_with_budget(units, at, budget)
-        } else {
-            self.regex.find_from_ucs2_with_budget(units, at, budget)
+        let raw = match once {
+            Some(program) => without_added_group(self.find(program, text, start, steps)?)?,
+            None => self.find(&self.regex, text, start, steps)?,
         };
-        let matched = raw
-            .filter(|raw| !self.is_sticky() || raw.range.start == at)
-            .map(|raw| self.build_from_raw(&raw, |range| range.start as u32..range.end as u32));
-        Some((matched, used, exhausted))
+        if self.is_sticky() && raw.range.start != start {
+            return None;
+        }
+        Some(self.build_from_raw(raw))
     }
 
-    /// Matches a heap string without copying flat Latin-1 or UTF-16 input.
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        self.exec_heap_fuel(heap, input, start, u64::MAX).0
-    }
-
-    /// Matches a heap string within `budget` backtracking steps. Returns the match, the steps
-    /// taken and whether they ran out.
-    pub fn exec_heap_fuel(
+    fn find(
         &self,
-        heap: &mut Heap,
-        input: StringId,
-        start: u32,
-        budget: u64,
-    ) -> Budgeted {
-        self.exec_stored(heap, input, start, budget)
-            .unwrap_or((None, 0, false))
+        program: &regress::Regex,
+        text: TextView<'_>,
+        start: usize,
+        steps: &mut Steps,
+    ) -> Option<regress::Match> {
+        let found = steps.run(|budget| match text {
+            TextView::Ascii(text) => program.find_from_with_budget(text, start, budget),
+            TextView::Wide(units) if self.unicode_input() => {
+                program.find_from_utf16_with_budget(units, start, budget)
+            }
+            TextView::Wide(units) => program.find_from_ucs2_with_budget(units, start, budget),
+        });
+        // regress goes from position to position, so where it stopped says how many it tried. The
+        // exception is a pattern that starts with an open loop such as `a+`, which skips some.
+        #[cfg(test)]
+        POSITIONS_TRIED.with(|count| {
+            let last = found.as_ref().map_or(text.len(), |found| found.range.start);
+            count.set(count.get() + last - start + 1);
+        });
+        found
     }
 
     fn exec_stored(
@@ -165,50 +239,30 @@ impl CompiledRegExp {
         heap: &mut Heap,
         input: StringId,
         start: u32,
-        budget: u64,
-    ) -> Option<Budgeted> {
-        if let Some(data) = heap.strings.get(input) {
-            match &data.kind {
-                StringKind::Ascii(text) => return self.exec_text(text, start, true, budget),
-                StringKind::Latin1(bytes) if !data.ascii => {
-                    return self.exec_text(&latin1_text(bytes), start, false, budget);
-                }
-                _ => {}
-            }
-        }
-        let (root, offset, view_len) = heap.strings.resolve_flat(input);
-        if start > view_len {
-            return None;
-        }
-        let range = offset as usize..offset as usize + view_len as usize;
-        let ascii = heap.strings.is_ascii(root);
-        match heap.strings.get(root).map(|data| &data.kind) {
-            Some(StringKind::Ascii(text)) => self.exec_text(text.get(range)?, start, true, budget),
-            Some(StringKind::Latin1(bytes)) if ascii => {
-                let text = core::str::from_utf8(bytes.get(range)?).ok()?;
-                self.exec_text(text, start, true, budget)
-            }
-            Some(StringKind::Latin1(bytes)) => {
-                self.exec_text(&latin1_text(bytes.get(range)?), start, false, budget)
-            }
-            Some(StringKind::Utf16(units)) => self.exec_units(units.get(range)?, start, budget),
-            _ => self.exec_units(&heap.strings.code_units(input), start, budget),
-        }
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
+        heap.strings.with_view(input, self.needs_units, |text| {
+            self.exec_view(text, start, steps)
+        })
     }
 
-    /// Matches a heap string while charging the VM's native fuel budget.
+    /// Matches a heap string from `start` without a limit, for callers that have no VM. Offsets
+    /// are UTF-16 code units, whichever way the heap stores the text.
+    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
+        self.exec_stored(heap, input, start, &mut Steps::new(u64::MAX))
+    }
+
+    /// Matches a heap string while charging the VM's native fuel budget. Scripts must always
+    /// come this way, because a page can write a pattern that never finishes.
     pub fn exec_heap_vm(
         &self,
-        vm: &mut crate::vm::Vm,
+        vm: &mut Vm,
         input: StringId,
         start: u32,
     ) -> Result<Option<RegExpMatch>, JsError> {
-        let budget = vm.regex_work_budget();
-        let (matched, used, exhausted) = {
-            let heap = &mut vm.heap;
-            self.exec_heap_fuel(heap, input, start, budget)
-        };
-        charge_fuel(vm, used, exhausted)?;
+        let mut steps = Steps::of(vm);
+        let matched = self.exec_stored(&mut vm.heap, input, start, &mut steps);
+        steps.charge(vm)?;
         Ok(matched)
     }
 
@@ -216,17 +270,13 @@ impl CompiledRegExp {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
-    fn build_from_raw<F>(&self, raw: &regress::Match, map: F) -> RegExpMatch
-    where
-        F: Fn(&Range<usize>) -> Range<u32>,
-    {
-        let range = map(&raw.range);
-        let captures = raw
-            .captures
-            .iter()
-            .map(|capture| capture.as_ref().map(&map))
-            .collect();
-        self.build_match(range, captures)
+    fn build_from_raw(&self, raw: regress::Match) -> RegExpMatch {
+        let index = |range: Range<usize>| range.start as u32..range.end as u32;
+        let captures = raw.captures.into_iter();
+        self.build_match(
+            index(raw.range),
+            captures.map(|capture| capture.map(index)).collect(),
+        )
     }
 
     fn build_match(&self, range: Range<u32>, captures: Vec<Option<Range<u32>>>) -> RegExpMatch {
@@ -245,20 +295,6 @@ impl CompiledRegExp {
             indices,
         }
     }
-}
-
-pub(crate) fn charge_fuel(
-    vm: &mut crate::vm::Vm,
-    used: u64,
-    exhausted: bool,
-) -> Result<(), JsError> {
-    if vm.fuel == u64::MAX {
-        return Ok(());
-    }
-    if exhausted {
-        return Err(vm.exhaust_fuel());
-    }
-    vm.charge_regex_work(used)
 }
 
 #[derive(Debug)]
@@ -374,7 +410,21 @@ pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
-    parse_regexp_flags_units(&heap.strings.code_units(flags))
+    let mut bits = 0u16;
+    for index in 0..heap.strings.len(flags) {
+        let unit = heap.strings.code_unit_at(flags, index);
+        add_flag(&mut bits, unit.ok_or_else(invalid_flags)?)?;
+    }
+    validate_regexp_flags(RegExpFlags(bits))
+}
+
+/// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
+/// so it is only looked up by its text once.
+pub(crate) fn last_index_atom(vm: &mut Vm) -> Atom {
+    let lookups = &mut vm.heap.regexp_lookups;
+    *lookups
+        .last_index
+        .get_or_insert_with(|| vm.atoms.intern("lastIndex"))
 }
 
 /// Builds the own-property dictionary for a new `RegExp` instance.
@@ -391,18 +441,15 @@ pub(crate) fn new_regexp_dict(atom: Atom) -> DictObject {
 
 /// Allocates the data payload and `lastIndex` dictionary of a literal `RegExp`.
 pub(crate) fn alloc_regexp_literal(
-    vm: &mut crate::vm::Vm,
+    vm: &mut Vm,
     source: StringId,
     flags: StringId,
 ) -> Result<(u32, u64), JsError> {
     let bits = parse_regexp_flags_from_heap(&vm.heap, flags)?;
-    let atom = vm.atoms.intern("lastIndex");
+    let atom = last_index_atom(vm);
     let aux = vm.heap.alloc_dict(new_regexp_dict(atom)).raw();
-    let index = vm.heap.regexps.alloc_raw(RegExpData {
-        source,
-        flags,
-        flags_bits: u32::from(bits.0),
-    });
+    let data = RegExpData::new(source, flags, bits.0);
+    let index = vm.heap.regexps.alloc_raw(data);
     Ok((aux, u64::from(index)))
 }
 
@@ -605,6 +652,18 @@ fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
 thread_local! {
     static FULL_REGEX_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALIDATE_REGEXP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POSITIONS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The text positions at which regress tried a pattern on this thread, and the patterns it
+/// compiled, since the last call.
+#[cfg(test)]
+pub(crate) fn take_regress_work() -> (usize, usize) {
+    let positions = POSITIONS_TRIED.with(|count| count.replace(0));
+    (
+        positions,
+        FULL_REGEX_COMPILES.with(|count| count.replace(0)),
+    )
 }
 
 /// Validates a pattern and flags without optimizing or emitting the regex.
@@ -651,10 +710,19 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     let named = scan_named_groups(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0);
+    let needs_units = codepoints
+        .iter()
+        .any(|point| (0xD800..=0xDFFF).contains(point));
+    let outline = Outline::of(&codepoints, flags);
+    let once = outline.anchored || flags.0 & RegExpFlags::STICKY != 0;
+    let one_position = once.then(|| OnePosition::new(codepoints, &outline, regress_flags));
     Ok(CompiledRegExp {
         regex,
         flags,
         named_groups: named.into(),
+        needs_units,
+        anchored: outline.anchored,
+        one_position: one_position.flatten(),
     })
 }
 
@@ -874,50 +942,12 @@ fn push_literal_code_point(cp: u32, out: &mut Vec<u16>) {
     out.push(LOW_SURROGATE_START + ((adjusted & 0x3FF) as u16));
 }
 
-fn is_high_surrogate(unit: u16) -> bool {
+pub(crate) fn is_high_surrogate(unit: u16) -> bool {
     (HIGH_SURROGATE_START..=HIGH_SURROGATE_END).contains(&unit)
 }
 
-fn is_low_surrogate(unit: u16) -> bool {
+pub(crate) fn is_low_surrogate(unit: u16) -> bool {
     (LOW_SURROGATE_START..=LOW_SURROGATE_END).contains(&unit)
-}
-
-fn utf16_index_to_byte(text: &str, index: u32, ascii: bool) -> Option<usize> {
-    if ascii {
-        let byte = index as usize;
-        return (byte <= text.len()).then_some(byte);
-    }
-    let mut units = 0u32;
-    for (byte, ch) in text.char_indices() {
-        if units == index {
-            return Some(byte);
-        }
-        if units > index {
-            return None;
-        }
-        units = units.saturating_add(ch.len_utf16() as u32);
-    }
-    (units == index).then_some(text.len())
-}
-
-fn byte_to_utf16(text: &str, byte: usize, ascii: bool) -> u32 {
-    if ascii {
-        return byte as u32;
-    }
-    let mut units = 0u32;
-    for (index, ch) in text.char_indices() {
-        if index >= byte {
-            break;
-        }
-        units += ch.len_utf16() as u32;
-    }
-    units
-}
-
-fn byte_range_to_utf16(text: &str, range: &Range<usize>, ascii: bool) -> Range<u32> {
-    let start = byte_to_utf16(text, range.start, ascii);
-    let end = byte_to_utf16(text, range.end, ascii);
-    start..end
 }
 
 #[cfg(test)]

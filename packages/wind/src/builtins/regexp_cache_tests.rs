@@ -238,10 +238,6 @@ fn utf16_and_str_paths_handle_non_bmp_and_lone_surrogates() {
     assert!(heap.strings.is_utf16(greek));
     let matched = exec_at(&mut cache, &mut heap, "β", 0, greek, 0);
     assert_eq!(match_range(matched), 1..2);
-
-    let compiled = cache.compile(&units("b"), flags(0)).expect("compile");
-    assert_eq!(compiled.exec_str("a😀b", 0).expect("match").range, 3..4);
-    assert!(compiled.exec_str("a😀b", 2).is_none());
 }
 
 #[test]

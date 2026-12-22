@@ -9,11 +9,13 @@ use crate::heap::Arena;
 use crate::value::StringId;
 
 mod text;
+mod view;
+pub(crate) use view::TextView;
 
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
-pub(crate) fn push_units(out: &mut Vec<u16>, units: &[u16]) -> Result<(), JsError> {
+pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), JsError> {
     if out
         .len()
         .checked_add(units.len())
@@ -114,6 +116,7 @@ enum Piece {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     live_bytes: usize,
+    view: view::ViewCache,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -653,7 +656,10 @@ impl StringArena {
                 }
             };
             if !current.is_gc_managed() {
-                out.extend(static_units(current));
+                // Text built by appending has a piece for every character, so a vector for each
+                // piece would be an allocation per character.
+                let bytes = Self::static_latin1(current).unwrap_or(&[]);
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
                 continue;
             }
             let Some(data) = self.get(current) else {
@@ -686,7 +692,7 @@ impl StringArena {
     fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {
         if !parent.is_gc_managed() {
             let units = static_units(parent);
-            extend_slice(out, &units, start, len);
+            out.extend_from_slice(clip(&units, start, len));
             return;
         }
         match self.get(parent).map(|data| &data.kind) {
@@ -699,14 +705,12 @@ impl StringArena {
                 out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
             }
             Some(StringKind::Latin1(bytes)) => {
-                let begin = (start as usize).min(bytes.len());
-                let end = begin.saturating_add(len as usize).min(bytes.len());
-                out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
+                out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
             }
-            Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
+            Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
             _ => {
                 let units = self.code_units(parent);
-                extend_slice(out, &units, start, len);
+                out.extend_from_slice(clip(&units, start, len));
             }
         }
     }
@@ -787,6 +791,7 @@ impl StringArena {
                 .map_or(0, |data| payload_bytes(&data.kind));
             self.live_bytes = self.live_bytes.saturating_sub(bytes);
             self.dynamic.free_raw_with_bytes(raw, bytes);
+            self.view.forget(id);
         }
     }
 }
@@ -802,10 +807,10 @@ fn payload_bytes(kind: &StringKind) -> usize {
     }
 }
 
-fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
+fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
     let begin = (start as usize).min(units.len());
     let end = begin.saturating_add(len as usize).min(units.len());
-    out.extend_from_slice(&units[begin..end]);
+    &units[begin..end]
 }
 
 fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
