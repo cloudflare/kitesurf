@@ -242,7 +242,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
                     ));
                 }
                 if let Some(word) = f.code.get_mut(fixup.pc + 1) {
-                    *word = (delta as i32 as u32) & 0x00FF_FFFF;
+                    *word = (*word & 0xFF00_0000) | ((delta as i32 as u32) & 0x00FF_FFFF);
                 }
             }
         }

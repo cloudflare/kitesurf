@@ -7,11 +7,12 @@
 
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::Opcode;
+use crate::compiler::bytecode::{CompareTest, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PrimKind};
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
+use crate::value::Value;
 
 impl Compiler<'_> {
     /// Jumps to `label` when `expr` is falsy, and continues with the next instruction otherwise.
@@ -58,31 +59,120 @@ impl Compiler<'_> {
                 return Ok(());
             }
             ExprKind::Binary { op, left, right } => {
-                let (op, when) = match op {
-                    BinaryOp::StrictNeq => (BinaryOp::StrictEq, !when),
-                    _ => (op, when),
+                let (test, when) = match op {
+                    BinaryOp::StrictEq => (CompareTest::StrictEq, when),
+                    BinaryOp::StrictNeq => (CompareTest::StrictEq, !when),
+                    BinaryOp::Eq => (CompareTest::LooseEq, when),
+                    BinaryOp::Neq => (CompareTest::LooseEq, !when),
+                    BinaryOp::Lt => (CompareTest::Lt, when),
+                    BinaryOp::Le => (CompareTest::Le, when),
+                    BinaryOp::Gt => (CompareTest::Gt, when),
+                    BinaryOp::Ge => (CompareTest::Ge, when),
+                    _ => return self.emit_truth_jump(id, label, when, span),
                 };
-                if let Some(fused) = fused_jump_op(op, false) {
-                    if !when {
-                        return self.emit_fused_jump(fused, (left, right), label, node.span, span);
+                if matches!(test, CompareTest::StrictEq | CompareTest::LooseEq) {
+                    for (value, constant) in [(left, right), (right, left)] {
+                        if let Some(prim) = self.tested_prim(test, constant)? {
+                            return self.emit_prim_jump(value, prim, label, when, span);
+                        }
                     }
-                    // Only a false comparison jumps, so a true one falls through to a jump.
-                    let skip = self.new_label();
-                    self.emit_fused_jump(fused, (left, right), skip, node.span, span)?;
-                    self.emit_jmp_label(label, span);
-                    self.bind_label(skip);
-                    return Ok(());
                 }
+                let fused = fused_jump_op(op, false).filter(|_| !when);
+                if let Some(fused) = fused {
+                    return self.emit_fused_jump(fused, (left, right), label, node.span, span);
+                }
+                return self.emit_test_jump(test, (left, right), label, when, node.span);
             }
             _ => {}
         }
+        self.emit_truth_jump(id, label, when, span)
+    }
+
+    fn emit_truth_jump(
+        &mut self,
+        expr: ExprId,
+        label: usize,
+        when: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let condition = self.operand_reg(id)?.0;
+        let condition = self.operand_reg(expr)?.0;
         if when {
             self.emit_jmp_if_true_label(condition, label, span);
         } else {
             self.emit_jmp_if_false_label(condition, label, span);
         }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Returns the constant that an equality test can name in its instruction. A loose test
+    /// converts booleans, so only `null` and `undefined` qualify there, and match each other.
+    fn tested_prim(&mut self, test: CompareTest, expr: ExprId) -> Result<Option<u16>, JsError> {
+        let value = match self.arena.expr(unwrap_paren(self.arena, expr)).kind {
+            ExprKind::Identifier(atom) if self.is_global_undefined(atom)? => Value::UNDEFINED,
+            _ => match self.const_expr_value(expr) {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+        };
+        Ok(match test {
+            CompareTest::LooseEq => value.is_nullish().then_some(PRIM_NULLISH),
+            _ if value.is_undefined() => Some(PrimKind::Undefined as u16),
+            _ if value.is_null() => Some(PrimKind::Null as u16),
+            _ => value.as_bool().map(|value| match value {
+                true => PrimKind::True as u16,
+                false => PrimKind::False as u16,
+            }),
+        })
+    }
+
+    fn emit_prim_jump(
+        &mut self,
+        value: ExprId,
+        prim: u16,
+        label: usize,
+        when: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let reg = self.operand_reg(value)?.0;
+        let pc = self.ctx().code.len();
+        self.emit_abx(Opcode::CmpPrimJmp, reg, prim, span);
+        self.emit(if when { JUMP_WHEN_TRUE } else { 0 }, span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Compares two operands and jumps to `label` when the result is `when`.
+    fn emit_test_jump(
+        &mut self,
+        test: CompareTest,
+        (left, right): (ExprId, ExprId),
+        label: usize,
+        when: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let constant = self.const_u16_operand(right);
+        let lreg = self.prepare_binary_left(left, right, span)?;
+        let pc = match constant {
+            Some(imm) => {
+                let pc = self.ctx().code.len();
+                self.emit_abx(Opcode::CmpImmJmp, lreg, imm, span);
+                pc
+            }
+            None => {
+                let rreg = self.operand_reg(right)?.0;
+                let pc = self.ctx().code.len();
+                self.emit_abc(Opcode::CmpJmp, lreg, rreg, 0, span);
+                pc
+            }
+        };
+        let when = if when { JUMP_WHEN_TRUE } else { 0 };
+        self.emit(when | ((test as u32) << 24), span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
         self.free_temps(mark);
         Ok(())
     }
