@@ -145,6 +145,7 @@ const FLAG_SKIPS_CONTENTS: u32 = 1 << 16;
 const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
 const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const FLAG_BASELINE_IN_CHILDREN: u32 = 1 << 19;
+const FLAG_CONTENT_MOVED: u32 = 1 << 20;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -306,6 +307,13 @@ impl Fragment {
     #[inline]
     pub fn set_float(&mut self, value: bool) {
         self.set_flag(FLAG_FLOAT, value);
+    }
+
+    /// Whether another box moved the content after the layout of this one, as a table does to align
+    /// its cells. The table does that again in the next pass, so the content of a copy moves twice.
+    #[inline]
+    pub fn has_moved_content(&self) -> bool {
+        self.flags & FLAG_CONTENT_MOVED != 0
     }
 
     #[inline]
@@ -530,6 +538,14 @@ impl Fragment {
     }
 }
 
+/// What belongs to text without lines: the boxes of its inline elements, which have it as parent
+/// but are not in its list of children, and every node that shows up in it.
+#[derive(Debug, Default)]
+struct EvictedText {
+    pieces: SmallVec<[FragmentId; 2]>,
+    nodes: SmallVec<[NodeId; 4]>,
+}
+
 /// Builder for [`Fragment`] allocation with cold fields stored in [`FragmentTree::rare`].
 #[derive(Clone, Copy, Debug)]
 pub struct FragmentInit {
@@ -728,6 +744,7 @@ pub struct FragmentTree {
     ruby_annotations: FxHashMap<FragmentId, (f32, f32)>,
     inline_bottom_gaps: FxHashMap<FragmentId, f32>,
     alloc_order: Vec<FragmentId>,
+    evicted_text: FxHashMap<FragmentId, EvictedText>,
 }
 
 impl FragmentTree {
@@ -1261,6 +1278,75 @@ impl FragmentTree {
         Some((root, mapping))
     }
 
+    /// Find what a copy of evicted text needs. Only the tree of the last pass is copied from, so
+    /// one call per pass is enough and no layout has to keep the index up to date.
+    pub(crate) fn index_evicted_text(&mut self) {
+        let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
+        let evicted = |id: FragmentId| {
+            let payload = self.get(id)?.payload();
+            matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
+        };
+        for &id in &self.alloc_order {
+            let Some(fragment) = self.get(id) else {
+                continue;
+            };
+            let Some(text) = fragment.parent.and_then(evicted) else {
+                continue;
+            };
+            let last_child = self.get(text).and_then(|text| text.last_child);
+            if fragment.next_sibling.is_none() && last_child != Some(id) {
+                index.entry(text).or_default().pieces.push(id);
+            }
+        }
+        let nodes = self.inline_node_fragment.iter();
+        let nodes = nodes.map(|(&node, &id)| (node, id));
+        let parts = self.split_parts.iter();
+        let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
+        for (node, id) in nodes.chain(parts) {
+            if let Some(text) = evicted(id) {
+                index.entry(text).or_default().nodes.push(node);
+            }
+        }
+        self.evicted_text = index;
+    }
+
+    fn copy_evicted_text(&mut self, src: &FragmentTree, src_id: FragmentId, new_id: FragmentId) {
+        let Some(text) = src.evicted_text.get(&src_id) else {
+            return;
+        };
+        for piece in text.pieces.iter().filter_map(|&id| src.get(id)) {
+            self.push_fragment(Fragment {
+                parent: Some(new_id),
+                ..*piece
+            });
+        }
+        for &node in &text.nodes {
+            self.register_inline_node(node, new_id);
+            if src.split_parts(node).contains(&src_id) {
+                self.register_split_part(node, new_id);
+            }
+        }
+    }
+
+    /// Give the fragments the ids that their boxes have in a new box tree. A box without one keeps
+    /// the old id, which nothing reads: no cached layout is left of it or of a box around it.
+    pub(crate) fn renumber_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        for index in 0..self.fragments.len() as u32 {
+            if let Some(fragment) = self.fragments.get_mut(index) {
+                fragment.box_id = new_id(fragment.box_id).unwrap_or(fragment.box_id);
+            }
+        }
+        for item in &mut self.line_items {
+            match item {
+                LineItem::TextRun { generated_by, .. }
+                | LineItem::InlineBoxDecoration { generated_by, .. } => {
+                    *generated_by = generated_by.map(|id| new_id(id).unwrap_or(id));
+                }
+                LineItem::AtomicBox { .. } => {}
+            }
+        }
+    }
+
     fn copy_inline_extra_mappings(
         &mut self,
         src: &FragmentTree,
@@ -1345,6 +1431,7 @@ impl FragmentTree {
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::EvictedInline { line_count });
                 }
+                self.copy_evicted_text(src, src_id, new_id);
             }
             FragmentPayload::Sticky(index) => {
                 let Some(mut constraint) = src.sticky(index).copied() else {
@@ -1505,9 +1592,10 @@ impl FragmentTree {
                 crate::geometry::WritingMode::VerticalLr
                 | crate::geometry::WritingMode::SidewaysLr => (delta, 0.0),
             };
-        let Some(fragment) = self.get(frag_id) else {
+        let Some(fragment) = self.get_mut(frag_id) else {
             return;
         };
+        fragment.set_flag(FLAG_CONTENT_MOVED, true);
         if let FragmentPayload::LineRange { start, len } = fragment.payload() {
             let start = start as usize;
             let end = start.saturating_add(len as usize).min(self.lines.len());
@@ -1966,6 +2054,7 @@ pub struct LayoutCache {
     rare_free: Vec<u32>,
     index: FxHashMap<(BoxId, u64), u32>,
     by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
+    pass: u32,
 }
 impl LayoutCache {
     pub fn new() -> Self {
@@ -1983,7 +2072,31 @@ impl LayoutCache {
             .and_then(|slot| self.rare.get((slot.get() - 1) as usize));
         Some((entry, rare))
     }
+    /// Start a layout pass, which only has the fragments of the pass before it. An older entry has
+    /// a fragment id that belongs to nothing or to another box by now.
+    pub(crate) fn begin_pass(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
+    }
+    pub(crate) fn is_from_last_pass(&self, entry: &LayoutCacheEntry) -> bool {
+        entry.pass == self.pass.wrapping_sub(1)
+    }
+    /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
+    /// which would add up: a flex item gets another width each time that its list grows.
+    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        self.by_box.clear();
+        for ((box_id, hash), entry_index) in std::mem::take(&mut self.index) {
+            let entry = self.entries.get(entry_index);
+            let is_usable = entry.is_some_and(|entry| self.is_from_last_pass(entry));
+            let Some(box_id) = new_id(box_id).filter(|_| is_usable) else {
+                self.free_entry(entry_index);
+                continue;
+            };
+            self.index.insert((box_id, hash), entry_index);
+            self.by_box.entry(box_id).or_default().push(hash);
+        }
+    }
     pub fn insert(&mut self, box_id: BoxId, mut entry: LayoutCacheEntry, rare: Option<CachedRare>) {
+        entry.pass = self.pass;
         let hash = entry.constraint_hash;
         let key = (box_id, hash);
         if let Some(&entry_index) = self.index.get(&key) {
@@ -2011,13 +2124,15 @@ impl LayoutCache {
         let Some(hashes) = self.by_box.get(&box_id).cloned() else {
             return;
         };
+        let last_pass = self.pass.wrapping_sub(1);
         for hash in hashes {
             let Some(&entry_index) = self.index.get(&(box_id, hash)) else {
                 continue;
             };
             if let Some(entry) = self.entries.get_mut(entry_index) {
-                if entry.prev_frag_id == Some(old) {
+                if entry.prev_frag_id == Some(old) && entry.pass == last_pass {
                     entry.prev_frag_id = Some(new);
+                    entry.pass = self.pass;
                 }
             }
         }
@@ -2078,9 +2193,11 @@ impl LayoutCache {
         }
     }
     fn remove_entry(&mut self, box_id: BoxId, hash: u64) {
-        let Some(entry_index) = self.index.remove(&(box_id, hash)) else {
-            return;
-        };
+        if let Some(entry_index) = self.index.remove(&(box_id, hash)) {
+            self.free_entry(entry_index);
+        }
+    }
+    fn free_entry(&mut self, entry_index: u32) {
         let entry = self.entries.get_mut(entry_index);
         if let Some(slot) = entry.and_then(|entry| entry.rare_idx.take()) {
             self.release_rare(slot);
@@ -2301,6 +2418,44 @@ mod tests {
             assert!(cache.lookup(box_id(1), hash).is_none());
         }
         assert_eq!((cache.entries.len(), cache.rare.len()), (1, 1));
+    }
+    #[test]
+    fn layout_cache_forgets_fragments_of_older_passes() {
+        let mut cache = LayoutCache::new();
+        let fragment = |index| FragmentId::from_index(index).expect("fragment id");
+        let old = |hash| LayoutCacheEntry {
+            prev_frag_id: Some(fragment(3)),
+            ..entry(hash, 0.0)
+        };
+        let is_usable = |cache: &LayoutCache, id, hash| {
+            let entry = cache.lookup(box_id(id), hash).map(|(entry, _)| *entry);
+            entry.is_some_and(|entry| cache.is_from_last_pass(&entry))
+        };
+        cache.insert(box_id(1), old(7), None);
+        cache.begin_pass();
+        assert!(is_usable(&cache, 1, 7));
+        cache.insert(box_id(1), old(8), None);
+        cache.begin_pass();
+        assert!(!is_usable(&cache, 1, 7));
+        assert!(is_usable(&cache, 1, 8));
+
+        cache.remap_fragment(box_id(1), fragment(3), fragment(4));
+        let named = |hash| cache.lookup(box_id(1), hash).map(|(e, _)| e.prev_frag_id);
+        assert_eq!(
+            named(7),
+            Some(Some(fragment(3))),
+            "fragment 3 of an older tree"
+        );
+        assert_eq!(named(8), Some(Some(fragment(4))));
+        cache.begin_pass();
+        cache.insert(box_id(2), old(8), None);
+        cache.begin_pass();
+        cache.insert(box_id(3), old(8), None);
+        cache.keep_boxes(|id| (id != box_id(3)).then(|| box_id(id.index() + 1)));
+        assert_eq!(cache.len(), 1);
+        assert!(is_usable(&cache, 3, 8));
+        cache.invalidate_box(box_id(3));
+        assert!(cache.is_empty());
     }
     #[test]
     fn layout_cache_capacity_stays_bounded() {

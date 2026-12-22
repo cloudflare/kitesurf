@@ -1249,7 +1249,6 @@ impl Builder<'_> {
             read = end;
             let run = &children[start..end];
             if self.is_empty_run(run) {
-                self.tree.note_detached(run);
                 continue;
             }
             let wrapper = self.alloc_anonymous(BoxKind::AnonymousBlock, style);
@@ -2704,24 +2703,18 @@ fn is_anonymous_table_box(kind: BoxKind) -> bool {
     )
 }
 
-/// Give layout-dirty boxes their new styles and return the boxes whose style changed. A change
-/// that needs other boxes builds the tree again instead, and then no box is returned.
-pub fn sync_dirty_styles(
-    tree: &mut BoxTree,
-    doc: &Document,
-    fonts: Option<&FontRegistry>,
-) -> Vec<BoxId> {
+/// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
+/// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
+pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
-        *tree = build_box_tree_with_fonts(doc, fonts);
-        return Vec::new();
+        return None;
     }
     let Some(root) = tree.root() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut updates: Vec<(BoxId, StyleId)> = Vec::new();
     let mut stack = vec![(root, false, false)];
-    let mut rebuild = false;
     while let Some((id, ancestor_dirty, dirty_subtree)) = stack.pop() {
         let Some(node) = tree.get(id) else {
             continue;
@@ -2742,15 +2735,13 @@ pub fn sync_dirty_styles(
             child_subtree |= dirty || dirty_desc;
             let restyled = dirty || ancestor_dirty;
             if restyled && tree.text_slice(node).is_some() {
-                rebuild = true;
-                break;
+                return None;
             }
             if restyled
                 && (style_is_list_item(tree, style_id)
                     || (kind != BoxKind::Text && element_is_list_item(doc, nid)))
             {
-                rebuild = true;
-                break;
+                return None;
             }
             if restyled && kind == BoxKind::Text {
                 let base_id = flat_parent(doc, nid)
@@ -2766,8 +2757,7 @@ pub fn sync_dirty_styles(
                 }
             }
         } else if ancestor_dirty || (dirty_subtree && is_anonymous_table_box(kind)) {
-            rebuild = true;
-            break;
+            return None;
         }
         if descend {
             stack.extend(
@@ -2777,11 +2767,7 @@ pub fn sync_dirty_styles(
             );
         }
     }
-    if rebuild {
-        *tree = build_box_tree_with_fonts(doc, fonts);
-        return Vec::new();
-    }
-    tree.restyle_boxes(updates)
+    Some(tree.restyle_boxes(updates))
 }
 
 fn parse_table_span(doc: &Document, node: NodeId, name: &str) -> u16 {
@@ -3291,7 +3277,12 @@ mod tests {
         doc.resolve_styles();
         doc.mark_node_dirty(text_node, true, true);
         let before = tree.style_count();
-        sync_dirty_styles(&mut tree, &doc, None);
+        let refresh = |tree: &mut BoxTree| {
+            if sync_dirty_styles(tree, &doc).is_none() {
+                *tree = build_box_tree(&doc);
+            }
+        };
+        refresh(&mut tree);
         let mut stack = vec![tree.root().expect("root")];
         let mut text_box = None;
         while let Some(id) = stack.pop() {
@@ -3310,7 +3301,7 @@ mod tests {
             "text style should come from DOM parent"
         );
         let after_first = tree.style_count();
-        sync_dirty_styles(&mut tree, &doc, None);
+        refresh(&mut tree);
         assert_eq!(tree.style_count(), after_first, "no duplicate styles");
         assert!(after_first <= before + 3);
     }

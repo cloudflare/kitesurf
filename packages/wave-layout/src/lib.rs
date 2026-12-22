@@ -33,6 +33,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
@@ -101,7 +102,7 @@ pub struct LayoutCacheEntry {
     pub min_content: f32,
     pub max_content: f32,
     pub flags: u32,
-    pub style_id: u32,
+    pub pass: u32, // The layout pass that has `prev_frag_id` in its fragment tree.
     pub prev_frag_id: Option<FragmentId>,
     pub rare_idx: Option<NonZeroU32>,
 }
@@ -229,6 +230,7 @@ impl LayoutEngine {
         let page_scroll = self.capture_scroll_offsets();
         let mut prev_fragments = std::mem::take(&mut self.fragments);
         self.round_backup.restore(&mut prev_fragments);
+        self.cache.begin_pass();
         let mut reuse_allowed = self.has_laid_out
             && !viewport_changed
             && !style_epoch_changed
@@ -236,30 +238,34 @@ impl LayoutEngine {
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }
-        if structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none() {
-            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
-            if reuse_allowed && (!self.boxes.same_structure(&new_boxes) || metadata_changed) {
-                reuse_allowed = false;
-            }
-            if reuse_allowed {
-                self.forget_layouts_around_changed_text(&new_boxes);
-            }
-            self.boxes = new_boxes;
-            if !reuse_allowed {
-                self.cache.clear();
-            }
-        } else if reuse_allowed {
-            // The old layouts of a restyled box name a style whose slot can go to another one, and
-            // piling up they would make the cache evict boxes that did not change.
-            for id in sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts)) {
+        let mut needs_boxes =
+            structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
+        if !needs_boxes && reuse_allowed {
+            let restyled = sync_dirty_styles(&mut self.boxes, doc);
+            needs_boxes = restyled.is_none();
+            // No key finds the old layouts of a restyled box any more, and piling up they would
+            // make the cache evict boxes that did not change.
+            for id in restyled.into_iter().flatten() {
                 self.cache.invalidate_box(id);
             }
+        }
+        if needs_boxes {
+            let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
+            reuse_allowed &= !metadata_changed;
+            if reuse_allowed {
+                self.keep_layouts(&new_boxes, &mut prev_fragments);
+            } else {
+                self.cache.clear();
+            }
+            self.boxes = new_boxes;
         }
         if self.boxes.uses_anchors() {
             reuse_allowed = false;
             self.cache.clear();
         }
-        if !reuse_allowed {
+        if reuse_allowed {
+            prev_fragments.index_evicted_text();
+        } else {
             prev_fragments.clear();
         }
         self.last_style_epoch = style_epoch;
@@ -319,11 +325,21 @@ impl LayoutEngine {
         &self.fragments
     }
 
+    /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has
+    /// to start over, because its line names change when an item before it moves it.
+    fn keep_layouts(&mut self, new_boxes: &BoxTree, fragments: &mut FragmentTree) {
+        let kept = KeptBoxes::between(&self.boxes, new_boxes);
+        fragments.renumber_boxes(|id| kept.new_id(id));
+        self.cache
+            .keep_boxes(|id| kept.new_id(id).filter(|&id| !new_boxes.is_subgrid(id)));
+        self.forget_layouts_around_changed_text(new_boxes, &kept);
+    }
+
     /// A counter or quote can change generated text far from the restyled element, where every
     /// node is clean. Drop the cached layouts that contain such text, or it keeps its old value.
-    fn forget_layouts_around_changed_text(&mut self, new_boxes: &BoxTree) {
+    fn forget_layouts_around_changed_text(&mut self, new_boxes: &BoxTree, kept: &KeptBoxes) {
         let mut visited = FxHashSet::default();
-        for text in self.boxes.changed_generated_text(new_boxes) {
+        for text in self.boxes.changed_generated_text(new_boxes, kept) {
             let mut current = Some(text);
             while let Some(id) = current.filter(|&id| visited.insert(id)) {
                 self.cache.invalidate_box(id);

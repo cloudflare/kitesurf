@@ -13,10 +13,12 @@ use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType};
+use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, ListStyleType};
 use crate::BoxId;
+use kept_boxes::KeptBoxes;
 use style_table::StyleTable;
 
+pub(crate) mod kept_boxes;
 mod style_table;
 
 /// Index into [`BoxTree`]'s deduplicated [`BoxStyle`] table.
@@ -295,8 +297,6 @@ pub struct BoxTree {
     split_blocks: FxHashMap<BoxId, NodeId>,
     /// The first such block of each element.
     split_nodes: FxHashMap<NodeId, BoxId>,
-    /// Boxes left out of the tree because they show nothing.
-    detached: usize,
     /// Whether the tree holds a ruby box, which alone can reach outside its line.
     has_ruby: bool,
     root: Option<BoxId>,
@@ -321,7 +321,6 @@ impl BoxTree {
         self.synthetic_non_ascii.clear();
         self.split_blocks.clear();
         self.split_nodes.clear();
-        self.detached = 0;
         self.has_ruby = false;
         self.root = None;
     }
@@ -744,66 +743,25 @@ impl BoxTree {
         self.len() == 0
     }
 
-    /// Whether `other` has the same box kinds, node ids, sibling links and marker images, whose
-    /// size no DOM dirty bit tracks. Compare text with `changed_generated_text` afterwards.
-    pub fn same_structure(&self, other: &BoxTree) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        let Some(root) = self.root() else {
-            return other.root().is_none();
-        };
-        if other.root() != Some(root) {
-            return false;
-        }
-        let mut stack = vec![root];
-        let mut visited = 0usize;
-        while let Some(id) = stack.pop() {
-            visited += 1;
-            if visited > self.len() {
-                return false;
-            }
-            let (Some(a), Some(b)) = (self.get(id), other.get(id)) else {
-                return false;
-            };
-            if a.kind != b.kind || a.node_id != b.node_id || a.next_sibling != b.next_sibling {
-                return false;
-            }
-            if a.is_outside_marker() != b.is_outside_marker() {
-                return false;
-            }
-            if a.is_marker_image() && self.meta_of(a) != other.meta_of(b) {
-                return false;
-            }
-            let mut a_child = a.first_child;
-            let mut b_child = b.first_child;
-            while let Some(c) = a_child {
-                if b_child != Some(c) {
-                    return false;
-                }
-                stack.push(c);
-                a_child = self.get(c).and_then(|node| node.next_sibling);
-                b_child = b_child
-                    .and_then(|c| other.get(c))
-                    .and_then(|node| node.next_sibling);
-            }
-            if b_child.is_some() {
-                return false;
-            }
-        }
-        visited + self.detached == self.len() && self.detached == other.detached
-    }
-
-    /// The boxes whose generated text differs in `other`, which must have the `same_structure`.
-    /// That comparison skips text, because rebuilding every layout for one number costs too much.
-    pub fn changed_generated_text<'a>(
+    /// The new ids of kept boxes whose generated text changed, which is not compared for `kept`. No
+    /// dirty bit marks it, because a counter or a quote can change text far from its element.
+    pub(crate) fn changed_generated_text<'a>(
         &'a self,
-        other: &'a BoxTree,
+        new: &'a BoxTree,
+        kept: &'a KeptBoxes,
     ) -> impl Iterator<Item = BoxId> + 'a {
         let text = |tree: &'a BoxTree, id| tree.synthetic_text_of(tree.get(id)?);
-        (0..self.len() as u32)
-            .filter_map(BoxId::from_index)
-            .filter(move |&id| text(self, id) != text(other, id))
+        let changed = move |&(old, id): &(BoxId, BoxId)| text(self, old) != text(new, id);
+        kept.iter().filter(changed).map(|(_, id)| id)
+    }
+
+    /// Whether the box takes line names from the grid around it. They depend on its position there
+    /// and no cache key holds them.
+    pub(crate) fn is_subgrid(&self, id: BoxId) -> bool {
+        self.style(id).is_some_and(|style| {
+            style.grid_template_columns == GridTrackList::Subgrid
+                || style.grid_template_rows == GridTrackList::Subgrid
+        })
     }
 
     /// Record that `id` holds block children of the inline element `node`.
@@ -836,15 +794,6 @@ impl BoxTree {
     /// The box that holds every piece of the split inline element `node`.
     pub fn split_container(&self, node: NodeId) -> Option<BoxId> {
         self.get(*self.split_nodes.get(&node)?)?.parent
-    }
-
-    /// Count the boxes of a line that is left out of the tree.
-    pub fn note_detached(&mut self, boxes: &[BoxId]) {
-        let mut stack = boxes.to_vec();
-        while let Some(id) = stack.pop() {
-            self.detached += 1;
-            stack.extend(self.children(id));
-        }
     }
 
     /// Iterate direct children of `parent` without allocating.
