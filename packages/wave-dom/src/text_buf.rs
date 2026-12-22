@@ -480,7 +480,7 @@ impl StringInterner {
     }
 }
 
-fn hash_str(value: &str) -> u64 {
+pub(crate) fn hash_str(value: &str) -> u64 {
     let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish()

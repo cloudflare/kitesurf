@@ -14,6 +14,7 @@ pub mod counters;
 mod css_compat;
 pub mod element;
 pub mod flat_tree;
+mod fragment_index;
 mod inline_style;
 pub mod parse;
 mod linked_rules;
@@ -54,6 +55,7 @@ use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
 use child_lists::{ChildChange, Neighbors};
+use fragment_index::FragmentIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use selector_features::SelectorFeatures;
@@ -531,8 +533,8 @@ pub(crate) struct RareDocumentData {
     /// The elements whose style attribute was set since the last style resolution, which parses it.
     /// Any other element with the attribute has its declarations.
     pub unparsed_styles: FxHashSet<NodeId>,
-    pub id_index: FxHashMap<String, Vec<NodeId>>,
-    pub anchor_name_index: FxHashMap<String, Vec<NodeId>>,
+    pub id_index: FragmentIndex,
+    pub anchor_name_index: FragmentIndex,
     pub url_fragment_names: Vec<String>,
     pub url_target_node_id: Option<NodeId>,
     pub url_target_dirty: bool,
@@ -604,8 +606,8 @@ impl Default for RareDocumentData {
             replaced_styles: Vec::new(),
             keeps_replaced_styles: false,
             unparsed_styles: FxHashSet::default(),
-            id_index: FxHashMap::default(),
-            anchor_name_index: FxHashMap::default(),
+            id_index: FragmentIndex::default(),
+            anchor_name_index: FragmentIndex::default(),
             url_fragment_names: Vec::new(),
             url_target_node_id: None,
             url_target_dirty: false,
@@ -625,7 +627,14 @@ impl Default for RareDocumentData {
 }
 
 impl RareDocumentData {
-    fn fragment_index_mut(&mut self, key: FragmentKey) -> &mut FxHashMap<String, Vec<NodeId>> {
+    fn fragment_index(&self, key: FragmentKey) -> &FragmentIndex {
+        match key {
+            FragmentKey::Id => &self.id_index,
+            FragmentKey::AnchorName => &self.anchor_name_index,
+        }
+    }
+
+    fn fragment_index_mut(&mut self, key: FragmentKey) -> &mut FragmentIndex {
         match key {
             FragmentKey::Id => &mut self.id_index,
             FragmentKey::AnchorName => &mut self.anchor_name_index,
@@ -1106,12 +1115,8 @@ impl Document {
     fn fragment_target_node(&self) -> Option<NodeId> {
         let rare = self.rare_doc.as_deref()?;
         rare.url_fragment_names.iter().find_map(|name| {
-            self.get_element_by_id(name).or_else(|| {
-                let anchors = rare.anchor_name_index.get(name)?;
-                self.first_connected(anchors, |node| {
-                    self.attr(node, &local_name!("name")) == Some(name.as_str())
-                })
-            })
+            self.get_element_by_id(name)
+                .or_else(|| self.first_connected_fragment(FragmentKey::AnchorName, name))
         })
     }
 
@@ -1131,12 +1136,17 @@ impl Document {
         if self.element(root).is_none() {
             return false;
         }
-        rare.url_fragment_names
-            .iter()
-            .flat_map(|name| [rare.id_index.get(name), rare.anchor_name_index.get(name)])
-            .flatten()
-            .flatten()
-            .any(|&node| self.is_ancestor_or_self(root, node))
+        rare.url_fragment_names.iter().any(|name| {
+            [FragmentKey::Id, FragmentKey::AnchorName]
+                .into_iter()
+                .any(|key| {
+                    let mut found = false;
+                    self.for_each_fragment_node(key, name, |node| {
+                        found |= self.is_ancestor_or_self(root, node);
+                    });
+                    found
+                })
+        })
     }
 
     /// Recompute the document base URL from the first connected non-inert `<base href>`.
@@ -3918,15 +3928,10 @@ impl Document {
         if name.is_empty() {
             return;
         }
-        let rare = self.rare_doc_mut();
-        rare.note_fragment_name_change(name);
-        let entries = rare
-            .fragment_index_mut(key)
-            .entry(name.to_owned())
-            .or_default();
-        if !entries.contains(&node) {
-            entries.push(node);
-        }
+        self.rare_doc_mut().note_fragment_name_change(name);
+        self.edit_fragment_index(key, |index, doc| {
+            index.insert(name, node, &|entry| doc.fragment_name(key, entry));
+        });
     }
 
     fn index_remove_name(&mut self, key: FragmentKey, node: NodeId, name: &str) {
@@ -3937,16 +3942,58 @@ impl Document {
             return;
         };
         rare.note_fragment_name_change(name);
-        let index = rare.fragment_index_mut(key);
-        let empty = if let Some(entries) = index.get_mut(name) {
-            entries.retain(|&entry| entry != node);
-            entries.is_empty()
-        } else {
-            false
+        self.edit_fragment_index(key, |index, doc| {
+            index.remove(name, node, &|entry| doc.fragment_name(key, entry));
+        });
+    }
+
+    /// Run `edit` on the index for `key`, taken out so it can read the document's attributes.
+    fn edit_fragment_index(
+        &mut self,
+        key: FragmentKey,
+        edit: impl FnOnce(&mut FragmentIndex, &Document),
+    ) {
+        let Some(rare) = self.rare_doc.as_mut() else {
+            return;
         };
-        if empty {
-            index.remove(name);
+        let mut index = std::mem::take(rare.fragment_index_mut(key));
+        edit(&mut index, self);
+        if let Some(rare) = self.rare_doc.as_mut() {
+            *rare.fragment_index_mut(key) = index;
         }
+    }
+
+    /// The value the index for `key` compares a node by: its `id`, or an anchor's `name`.
+    fn fragment_name(&self, key: FragmentKey, node: NodeId) -> Option<&str> {
+        match key {
+            FragmentKey::Id => self
+                .element(node)
+                .and_then(|el| el.id_str(&self.attr_pool, &self.strings)),
+            FragmentKey::AnchorName => self.attr(node, &local_name!("name")),
+        }
+    }
+
+    /// Call `visit` for every node that carries `name` in the index for `key`.
+    fn for_each_fragment_node(&self, key: FragmentKey, name: &str, visit: impl FnMut(NodeId)) {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return;
+        };
+        rare.fragment_index(key)
+            .for_each(name, &|node| self.fragment_name(key, node), visit);
+    }
+
+    /// The first connected node in tree order that carries `name` in the index for `key`.
+    fn first_connected_fragment(&self, key: FragmentKey, name: &str) -> Option<NodeId> {
+        let mut best: Option<NodeId> = None;
+        self.for_each_fragment_node(key, name, |node| {
+            if !self.is_connected_to_root(node) {
+                return;
+            }
+            if best.is_none_or(|current| self.node_precedes(node, current)) {
+                best = Some(node);
+            }
+        });
+        best
     }
 
     /// Return the first connected element with the given `id` in tree order.
@@ -3954,34 +4001,7 @@ impl Document {
         if id.is_empty() {
             return None;
         }
-        let entries = self.rare_doc.as_deref()?.id_index.get(id)?;
-        self.first_connected_id(id, entries)
-    }
-
-    fn first_connected_id(&self, id: &str, entries: &[NodeId]) -> Option<NodeId> {
-        self.first_connected(entries, |node| {
-            self.element(node)
-                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
-                == Some(id)
-        })
-    }
-
-    fn first_connected(
-        &self,
-        entries: &[NodeId],
-        matches: impl Fn(NodeId) -> bool,
-    ) -> Option<NodeId> {
-        let mut best: Option<NodeId> = None;
-        for &node in entries {
-            if !self.is_connected_to_root(node) || !matches(node) {
-                continue;
-            }
-            let better = best.is_none_or(|current| self.node_precedes(node, current));
-            if better {
-                best = Some(node);
-            }
-        }
-        best
+        self.first_connected_fragment(FragmentKey::Id, id)
     }
 
     // Quirks matching folds case and scripted queries can enter template contents.
@@ -3996,10 +4016,13 @@ impl Document {
         if self.scripting() && !rare.template_owners.is_empty() {
             return None;
         }
-        let Some(entries) = rare.id_index.get(id) else {
-            return Some(None);
-        };
-        (entries.len() == 1).then(|| self.first_connected_id(id, entries))
+        let index = rare.fragment_index(FragmentKey::Id);
+        let name_of = |node: NodeId| self.fragment_name(FragmentKey::Id, node);
+        match index.count(id, &name_of) {
+            0 => Some(None),
+            1 => Some(self.first_connected_fragment(FragmentKey::Id, id)),
+            _ => None,
+        }
     }
 
     fn is_html_element(&self, node: NodeId) -> bool {
