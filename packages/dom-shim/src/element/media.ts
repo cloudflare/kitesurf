@@ -1017,7 +1017,7 @@ function mediaTextTrackList(mediaEl: Element): TextTrackList {
 class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLMediaElement");
+    checkInternalConstruct(token, "HTMLMediaElement", new.target);
   }
   get textTracks(): TextTrackList {
     return mediaTextTrackList(this);
@@ -1194,7 +1194,7 @@ interface HTMLAudioElement extends MediaMembers {}
 class HTMLAudioElement extends HTMLElement implements Idl.HTMLAudioElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLAudioElement");
+    checkInternalConstruct(token, "HTMLAudioElement", new.target);
   }
 }
 
@@ -1204,7 +1204,7 @@ interface HTMLVideoElement
 class HTMLVideoElement extends HTMLElement implements Idl.HTMLVideoElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLVideoElement");
+    checkInternalConstruct(token, "HTMLVideoElement", new.target);
   }
 }
 

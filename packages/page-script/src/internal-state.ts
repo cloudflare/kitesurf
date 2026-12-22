@@ -261,7 +261,7 @@ export interface KitesurfInternals {
   demandDeferredFonts?: () => boolean;
   // Custom-element registry hooks; page-script owns the registry.
   notifyConnected?: (root: object) => void;
-  upgradeCustomElement?: (element: object, tagName: string) => void;
+  upgradeCustomElement?: (element: object, tagName: string, mayHaveIs: boolean) => void;
   upgradeParsedCustomElements?: (nodeIds: readonly number[]) => void;
   // Present once a class with the callback is defined, so a page without one never looks for
   // elements in what it removes. The elements are the upgraded ones, in tree order.
@@ -270,6 +270,9 @@ export interface KitesurfInternals {
   // Whether the element is an instance of the class that its own name was defined with.
   // attachInternals serves no other element.
   isAutonomousElement?: (element: object) => boolean;
+  // Present once a class that extends a built-in element is defined, so that only then the walks
+  // look at `is` attributes. It tells whether the class is one of those.
+  isCustomizedBuiltin?: (elementClass: object) => boolean;
   customElementDisables?: (element: object, feature: string) => boolean;
   // Present once a form-associated class is defined, so a form without such a control never asks
   // about its descendants.
@@ -286,7 +289,8 @@ export interface KitesurfInternals {
 
   // Installed by dom-shim for page-script. createElementNoUpgrade mints a wrapper with no
   // custom-element upgrade, for page-script's HTMLElement constructor.
-  createElementNoUpgrade?: (tag: string) => unknown;
+  createElementNoUpgrade?: (tag: string, is?: string) => unknown;
+  isValueOf?: (element: object) => string | null;
   inScriptlessDocument?: (node: { _id: number }) => boolean;
   // Runs an element's callbacks, in order, when the running DOM operation is done, or at once
   // when none runs. They must not throw.

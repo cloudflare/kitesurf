@@ -675,6 +675,10 @@ fn push_stream_children(
     }
 }
 
+fn is_attribute(doc: &Document, node: NodeId) -> Option<&str> {
+    doc.attr(node, &LocalName::from("is"))
+}
+
 /// Writes `node` whole, or only the start tag of an element that can have content. Returns
 /// that element: its content and end tag are left to the caller.
 fn write_node_open<'a, S: HtmlSink>(
@@ -695,6 +699,14 @@ fn write_node_open<'a, S: HtmlSink>(
             let data = doc.element(node)?;
             out.push('<');
             out.push_str(&data.local_name);
+            // Markup has no other place for the value, so it reads as an attribute there.
+            // An attribute that the page set itself wins.
+            let is_value = data.is_value();
+            if let Some(is) = is_value.filter(|_| is_attribute(doc, node).is_none()) {
+                out.push_str(" is=\"");
+                write_escaped::<true, _>(is, out);
+                out.push('"');
+            }
             // Checkedness lives outside the attributes, so a snapshot writes it as one and
             // drops the attribute it replaces; outerHTML never reflects it, as in a browser.
             let live_checked = match cx.form {
@@ -2340,14 +2352,29 @@ impl DomHandle {
         out
     }
 
-    /// HTML elements under `root_id` named `local_name` (any hyphenated name when empty), in the
-    /// shadow-including tree order that custom element upgrades follow; templates hold none.
+    /// The custom element name that a built-in element was created with, by a script or by the `is`
+    /// attribute of its markup.
+    #[wasm_bindgen(js_name = "isValue")]
+    pub fn is_value(&self, node_id: u32) -> Option<String> {
+        let node_id = self.resolve_node_id(node_id)?;
+        let doc = self.doc.try_borrow().ok()?;
+        let created_with = doc.element(node_id)?.is_value();
+        let is_value = created_with
+            .or_else(|| is_attribute(&doc, node_id))
+            .map(str::to_owned);
+        drop(doc);
+        is_value
+    }
+
+    /// HTML elements under `root_id` in the order that custom element upgrades follow, by name (any
+    /// hyphenated one if empty) and `is` value (`*` adds all with one); templates hold none.
     #[wasm_bindgen(js_name = "customElementCandidates")]
     pub fn custom_element_candidates(
         &self,
         root_id: u32,
         include_root: bool,
         local_name: &str,
+        is: &str,
     ) -> Vec<u32> {
         let Some(root) = self.resolve_node_id(root_id) else {
             return Vec::new();
@@ -2365,10 +2392,12 @@ impl DomHandle {
             }
             if let Some(data) = doc.element(id).filter(|d| d.ns.is_html()) {
                 let local = &*data.local_name;
-                let matches = if local_name.is_empty() {
-                    local.contains('-')
-                } else {
-                    local == local_name
+                let is_value = || data.is_value().or_else(|| is_attribute(&doc, id));
+                let matches = match (local_name.is_empty(), is.is_empty()) {
+                    (true, true) => local.contains('-'),
+                    (true, false) => local.contains('-') || is_value().is_some(),
+                    (false, true) => local == local_name,
+                    (false, false) => local == local_name && is_value() == Some(is),
                 };
                 if matches && (include_root || id != root) {
                     out.push(handles.external_for(id));

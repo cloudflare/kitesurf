@@ -207,7 +207,7 @@ type Caption = InstanceType<typeof HTMLTableCaptionElement>;
 class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableElement");
+    checkInternalConstruct(token, "HTMLTableElement", new.target);
   }
   get caption(): Caption | null {
     return firstHtmlChild(this, "caption") as Caption | null;
@@ -329,7 +329,7 @@ deferReactions(HTMLTableElement.prototype, ["caption", "tHead", "tFoot"]);
 class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectionElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableSectionElement");
+    checkInternalConstruct(token, "HTMLTableSectionElement", new.target);
   }
   get rows(): Idl.HTMLCollection {
     return sameCollection(rowsCollections, this, () => sectionRows(this));
@@ -348,7 +348,7 @@ class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectio
 class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableRowElement");
+    checkInternalConstruct(token, "HTMLTableRowElement", new.target);
   }
   // The row's index in its table's rows, when the parent is the table or one
   // of its sections. https://html.spec.whatwg.org/#dom-tr-rowindex
@@ -390,7 +390,7 @@ class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement
 class HTMLTableCellElement extends HTMLElement implements Idl.HTMLTableCellElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLTableCellElement");
+    checkInternalConstruct(token, "HTMLTableCellElement", new.target);
   }
   get cellIndex(): number {
     // Only cells directly owned by an HTML tr have a cell index.

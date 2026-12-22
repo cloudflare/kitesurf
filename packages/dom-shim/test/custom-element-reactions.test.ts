@@ -409,7 +409,7 @@ it("looks for elements in what leaves only when a class has the callback", () =>
   registry.define("x-1", loggedClass());
   walk.mockClear();
   b.remove();
-  expect(walk.mock.calls).toEqual([[B, true, ""]]);
+  expect(walk.mock.calls).toEqual([[B, true, "", ""]]);
   expect(liveWrapper(RAW)).toBeUndefined();
 });
 

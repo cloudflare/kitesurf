@@ -431,6 +431,18 @@ impl DomHandle {
         Ok(applied)
     }
 
+    /// Sets the custom element name that a script creates a built-in element with, which is no
+    /// attribute of the element.
+    #[wasm_bindgen(js_name = "setIsValue")]
+    pub fn set_is_value(&self, node_id: u32, value: &str) -> bool {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        self.doc
+            .try_borrow_mut()
+            .is_ok_and(|mut doc| doc.set_is_value(node_id, value))
+    }
+
     #[wasm_bindgen(js_name = "setAttribute")]
     pub fn set_attribute(&self, node_id: u32, name: &str, value: &str) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {

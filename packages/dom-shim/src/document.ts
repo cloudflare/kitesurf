@@ -35,7 +35,6 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   opts,
-  customElementIsValue,
 } from "./state.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
@@ -151,6 +150,9 @@ import { ksInternals } from "./internals.js";
 import {
   deferReactions,
   runAsOwnOperation,
+  setIsValue,
+  upgradeCopied,
+  upgradeCreated,
   withCustomElementReactions,
 } from "./custom-element-reactions.js";
 
@@ -175,14 +177,6 @@ function rootViewport(): { w: number; h: number } {
     w: DEFAULT_VIEWPORT_WIDTH_CSS_PX,
     h: DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   };
-}
-
-function upgradeIfCustomElement(node: unknown, tag: string): void {
-  const hook: unknown = ksInternals.upgradeCustomElement;
-  if (typeof hook !== "function") return;
-  try {
-    runAsOwnOperation(() => hook(node, tag));
-  } catch {}
 }
 
 // adoptNode and importNode must reject a shadow root but accept a plain
@@ -741,6 +735,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       try {
         copyImportedAttributes(el, clone);
       } catch {}
+      upgradeCopied(el, clone);
       if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
@@ -1102,15 +1097,10 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // The fast path answers from the wasm node name, not this qname; keep it
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);
+    const is = typeof options === "object" && options !== null ? options.is : undefined;
+    if (is !== undefined) setIsValue(id, String(is));
     const node = mintedNode(id, ELEMENT_NODE);
-    if (typeof options === "object" && options !== null && typeof options.is === "string") {
-      customElementIsValue.set(node, options.is);
-    }
-    // A defined custom element is constructed synchronously, so its
-    // constructor has run when createElement returns. github's behaviors.js
-    // reads `createElement("turbo-frame").delegate`, set in the constructor.
-    // No connectedCallback: the element is detached.
-    upgradeIfCustomElement(node, localName);
+    upgradeCreated(node, localName, is !== undefined);
     return node;
   }
 
@@ -1183,7 +1173,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // fast path must never answer for this node (fastpath.ts).
     fastpathMarkSpecial(id);
     const node = mintedNode(id, ELEMENT_NODE);
-    if (isHtmlNs) upgradeIfCustomElement(node, localForWasm);
+    if (isHtmlNs) upgradeCreated(node, localForWasm);
     return node;
   }
   createTextNode(data: string): TextNode {
@@ -3297,9 +3287,10 @@ ksInternals.reportException = reportException;
 // For page-script's HTMLElement constructor: a wrapper with no upgrade.
 // `new CustomElementCtor()` already runs the user constructor, and a
 // second run throws when V8 re-initializes private fields.
-ksInternals.createElementNoUpgrade = (tag: string) => {
+ksInternals.createElementNoUpgrade = (tag, is) => {
   try {
     const id = dom.createElement(String(tag).toLowerCase());
+    if (is !== undefined) setIsValue(id, is);
     return nodeFor(id);
   } catch {
     return null;

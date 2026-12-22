@@ -82,7 +82,7 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   declare __ks2dCtx?: ReturnType<typeof makeCanvas2DContext>;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
-    checkInternalConstruct(token, "HTMLCanvasElement");
+    checkInternalConstruct(token, "HTMLCanvasElement", new.target);
   }
   getContext(contextType?: string, _attributes?: unknown): Idl.RenderingContext | null {
     const kind = String(contextType ?? "").toLowerCase();
