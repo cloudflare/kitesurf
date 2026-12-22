@@ -187,9 +187,6 @@ impl<'a> Compiler<'a> {
 
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_ref(), span);
-        if kind == IterKind::Sync {
-            self.bind_label(try_start);
-        }
         let iter_mark = self.temp_mark();
         let result = self.alloc_temp(span)?;
         if kind == IterKind::Await {
@@ -225,8 +222,9 @@ impl<'a> Compiler<'a> {
             self.bind_label(await_val);
             self.emit_ext(ExtOp::Await, val as u16, val as u32, span);
             self.bind_label(val_ready);
-            self.bind_label(try_start);
         }
+        // An error from the iterator itself must not call its return method.
+        self.bind_label(try_start);
 
         for &(reg, wide) in resets {
             self.emit_reset_local(reg, wide, span)?;
@@ -794,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn for_of_closes_iterator_on_throwing_next() {
+    fn for_of_leaves_an_iterator_open_when_next_throws() {
         let result = run(r#"
             var closes = 0;
             var iterable = {};
@@ -808,7 +806,7 @@ mod tests {
             try { for (var x of iterable) {} } catch (error) { message = error.message; }
             closes + ":" + message;
             "#);
-        assert_eq!(result, "1:next");
+        assert_eq!(result, "0:next");
     }
 
     #[test]

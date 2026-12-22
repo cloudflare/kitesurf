@@ -46,3 +46,28 @@ fn arguments_cannot_replace_the_method_being_called() {
         ),
     ]);
 }
+
+#[test]
+fn a_failing_iterator_is_not_closed() {
+    let step = |body: &str| {
+        format!(
+            "var r='';var it={{[Symbol.iterator](){{return {{{body},return(){{r+='return ';return {{}}}}}}}}}};\
+             function g(){{for(var x of it){{if(x===2)throw new Error('body')}}}} try{{g()}}catch(e){{r+=e.message}} r"
+        )
+    };
+    check(&[
+        (step("next(){throw new Error('next')}").as_str(), "next"),
+        (
+            step("next(){return {get done(){throw new Error('done')}}}").as_str(),
+            "done",
+        ),
+        (
+            step("next(){return {done:false,get value(){throw new Error('value')}}}").as_str(),
+            "value",
+        ),
+        (
+            step("next(){return {done:false,value:2}}").as_str(),
+            "return body",
+        ),
+    ]);
+}

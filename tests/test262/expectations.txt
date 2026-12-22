@@ -245,8 +245,6 @@ F test/language/statements/class/static-method-gen-non-configurable-err.js
 F test/language/statements/class/static-method-non-configurable-err.js
 F test/language/statements/do-while/tco-body.js
 F test/language/statements/for-in/head-lhs-cover.js
-F test/language/statements/for-of/iterator-next-error.js
-F test/language/statements/for-of/iterator-next-result-value-attr-error.js
 F test/language/statements/for/tco-const-body.js
 F test/language/statements/for/tco-let-body.js
 F test/language/statements/for/tco-lhs-body.js
