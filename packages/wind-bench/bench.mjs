@@ -8,7 +8,15 @@
 // loads real pages in the engine; v8 then means the same scripts in V8 instead of Wind.
 
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { outputComparison } from "../../scripts/hotpath/compare.mjs";
@@ -52,6 +60,8 @@ if (values["save-baseline"] && values.pages) {
   for (const folder of ["dist", "public"]) {
     const from = join(root, "bazel-bin/packages/engine", folder);
     cpSync(from, join(saved, folder), { recursive: true, dereference: true });
+    // Bazel's folders are read-only, and the next save could not delete a copy of one.
+    chmodSync(join(saved, folder), 0o755);
   }
   console.log("Saved this engine as the baseline");
   process.exit(0);
