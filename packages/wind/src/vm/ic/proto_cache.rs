@@ -471,7 +471,7 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
 
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
 /// stored value safe. An unmarked object anywhere on the chain could change unnoticed.
-fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
+pub(crate) fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
     let mut current = Some(start);
     while let Some(id) = current {
         let mut header = vm.heap.header(id);

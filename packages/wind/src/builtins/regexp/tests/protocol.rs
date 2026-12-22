@@ -192,10 +192,195 @@ fn ordinary_regexps_take_the_short_path() {
         ("(function(){var r=/a/g;r.exec=r.exec;return r})()", false),
         ("Object.freeze(/a/g)", false),
         ("new (class extends RegExp{})('a')", false),
+        (
+            "(function(){var r=/a/g;Object.defineProperty(r,'lastIndex',{value:1});return r})()",
+            true,
+        ),
         ("RegExp.prototype.exec=function(){};/a/g", false),
     ] {
         let value = eval(&mut realm, source);
         assert_eq!(plain::is_plain(&mut realm.vm, value), expected, "{source}");
+    }
+}
+
+/// A string calls these methods itself while they are built in, so it has to notice when a page
+/// has put something else in their place.
+#[test]
+fn replaced_methods_for_strings_are_honored() {
+    for (source, expected) in [
+        (
+            "var a=['aa'.replace(/a/g,'b')],o=RegExp.prototype[Symbol.replace];\
+             RegExp.prototype[Symbol.replace]=function(s,r){return 'own '+s+r};\
+             a.push('aa'.replace(/a/g,'b'),/a/.test('a'));RegExp.prototype[Symbol.replace]=o;\
+             a.push('aa'.replace(/a/,'b'));a.join()",
+            "bb,own aab,true,ba",
+        ),
+        (
+            "var seen=0,o=RegExp.prototype[Symbol.replace];\
+             Object.defineProperty(RegExp.prototype,Symbol.replace,{get:function(){seen++;\
+             return o}});\
+             ['aa'.replace(/a/g,'b'),'aa'.replaceAll(/a/g,'c'),seen].join()",
+            "bb,cc,2",
+        ),
+        (
+            "var seen=0,o=RegExp.prototype[Symbol.match];\
+             Object.defineProperty(RegExp.prototype,Symbol.match,{get:function(){seen++;\
+             return o}});\
+             ['aa'.replaceAll(/a/g,'b'),seen].join()",
+            "bb,1",
+        ),
+        (
+            "var r=/a/g;r[Symbol.replace]=function(){return 'mine'};\
+             ['aa'.replace(r,'b'),'aa'.replaceAll(r,'b')].join()",
+            "mine,mine",
+        ),
+        (
+            "var m;try{'aa'.replaceAll(/a/,'b')}catch(e){m=e.name}\
+             [m,'aa'.replaceAll(/a/g,'b'),'aab'.replaceAll(/a/gy,'b'),'ba'.replaceAll(/a/gy,\
+             'c')].join()",
+            "TypeError,bb,bbb,ba",
+        ),
+        (
+            "delete RegExp.prototype[Symbol.replace];'/a/g'.replace(/a/g,'b')",
+            "b",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn replacers_get_every_match_and_may_do_anything() {
+    for (source, expected) in [
+        (
+            "var r=/(\\w)(\\d)?/g,log=[];'a1b'.replace(r,function(){\
+             log.push([].slice.call(arguments).map(String).join(':'));r.compile('z');\
+             r.lastIndex=9});log.join()",
+            "a1:a:1:0:a1b,b:b:undefined:2:a1b",
+        ),
+        (
+            "'abcdefg'.replace(/./g,function(m,i){return [1,1.5,null,undefined,true,\
+             {toString:function(){return 'o'}},'\\u03c0'][i]})",
+            "11.5nullundefinedtrueo\u{3c0}",
+        ),
+        (
+            "var n=0,e;try{'aaa'.replace(/a/g,function(){if(++n==2)throw 'stop';\
+             return ''})}catch(x){e=x}\
+             [n,e,'aaa'.replace(/a/g,function(){return n++})].join()",
+            "2,stop,234",
+        ),
+        (
+            "'a-b'.replace(/\\w/g,function(m){return '<'+'xyz'.replace(/y/,function(){\
+             return m+m})+'>'})",
+            "<xaaz>-<xbbz>",
+        ),
+        (
+            "'k=v'.replace(/(?<l>\\w)=(?<r>\\w)/,function(){var g=arguments[arguments.length-1];\
+             return arguments.length+g.r+g.l+Object.getPrototypeOf(g)})",
+            "6vknull",
+        ),
+        (
+            "[String,Math.max,function(m){return this===globalThis?m+m:''},\
+             function(){'use strict';return String(this)},function(m){return m},async function(){},\
+             function(a){return a+this.t}.bind({t:1})].map(function(f){return 'x'.replace(/x/,\
+             f)}).join()",
+            "x,NaN,xx,undefined,x,[object Promise],x1",
+        ),
+    ] {
+        check(source, expected);
+    }
+}
+
+#[test]
+fn string_objects_are_replaced_in_like_their_text() {
+    check(
+        "[new String('a-b-c').replace(/-/g,'+'),'aa'.replace(/a/g,new String('b')),\
+         Object('x-y').replaceAll(/-/g,function(m,i,s){return typeof s+i}),\
+         'x'.replace(new String('x'),'y')].join()",
+        "a+b+c,bb,xstring1y,y",
+    );
+}
+
+/// The property is a slot of the object now, so every way to write it has to tell the collector
+/// about an old RegExp that gets a young value.
+#[test]
+fn a_young_value_in_last_index_survives_a_young_collection() {
+    for write in [
+        "r.lastIndex=young()",
+        "r['last'+'Index']=young()",
+        "Reflect.set(r,'lastIndex',young())",
+        "Object.defineProperty(r,'lastIndex',{value:young()})",
+    ] {
+        let mut realm = Realm::new().expect("realm");
+        eval(
+            &mut realm,
+            "var r=/a/g;function young(){return {valueOf:function(){return 1}}}",
+        );
+        realm.vm.collect_garbage(&mut crate::DefaultHost);
+        eval(&mut realm, write);
+        realm.vm.collect_young(&mut crate::DefaultHost);
+        eval(
+            &mut realm,
+            "var filler=[];for(var i=0;i<50;i++)filler.push({i:i})",
+        );
+        let found = eval(&mut realm, "r.exec('aaa').index*10+r.lastIndex");
+        assert_eq!(found.as_i32(), Some(12), "{write}");
+    }
+}
+
+#[test]
+fn long_and_wide_replacements_are_put_together_correctly() {
+    check(
+        "var latin='\\u00e9,'.repeat(100),ascii='ab,'.repeat(100),wide='\\u03c0,'.repeat(100);\
+         [latin.replace(/,/g,'')==='\\u00e9'.repeat(100),ascii.replace(/,/g,'')==='ab'.repeat(100),\
+         ascii.replace(/b,/g,'\\u03c0')==='a\\u03c0'.repeat(100),wide.replace(/\\u03c0/g,'')===',\
+         '.repeat(100),\
+         ascii.replace(/$/,'!').length,ascii.replace(/^/,'\\u00e9').charCodeAt(0),\
+         ascii.replace(/a/g,'$$$&')==='$ab,'.repeat(100),\
+         ascii.replace(/a(b)/g,'$1'+'$'+'1')==='bb,'.repeat(100)].join()",
+        "true,true,true,true,301,233,true,true",
+    );
+}
+
+/// The property has a slot like any other now, and a dictionary only after a definition.
+/// Neither may show in what a script sees.
+#[test]
+fn last_index_is_an_ordinary_property() {
+    for (source, expected) in [
+        (
+            "var r=/a/g,d=Object.getOwnPropertyDescriptor(r,'lastIndex');\
+             [d.value,d.writable,d.enumerable,d.configurable,Object.keys(r).length,\
+             delete r.lastIndex,\
+             Object.getOwnPropertyNames(r),Reflect.ownKeys(r).length].join()",
+            "0,true,false,false,0,false,lastIndex,1",
+        ),
+        (
+            "function use(r){var n=0;r.lastIndex=1;while(r.exec('aaa'))n+=r.lastIndex;return n}\
+             var s=/a/g,d=/a/g;s.extra=1;Object.defineProperty(d,'lastIndex',{value:2});\
+             class R extends RegExp{x=1}[use(/a/g),use(/a/g),use(s),use(d),use(new RegExp('a',\
+             'g')),\
+             use(new R('a','g')),s.extra].join()",
+            "5,5,5,5,5,5,1",
+        ),
+        (
+            "var r=Object.freeze(/a/g),e=[];try{r.exec('a')}catch(x){e.push(x.name)}\
+             (function(){'use strict';try{r.lastIndex=1}catch(x){e.push(x.name)}})();\
+             e.push(r.lastIndex,Object.isFrozen(r));e.join()",
+            "TypeError,TypeError,0,true",
+        ),
+        (
+            "var r=/a/g,s=/a/;Object.defineProperty(r,'lastIndex',{value:3,writable:false});\
+             s.lastIndex={valueOf:function(){return 0}};[r.lastIndex,s.test('a'),\
+             typeof s.lastIndex].join()",
+            "3,true,object",
+        ),
+        (
+            "var p=/a/g,c=Object.create(p),read=function(){return c.lastIndex},a=[read(),read()];\
+             p.lastIndex=1;a.push(read(),p.test('aa'),read(),p.lastIndex);a.join()",
+            "0,0,1,true,2,2",
+        ),
+    ] {
+        check(source, expected);
     }
 }
 

@@ -11,6 +11,7 @@ mod collator;
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
+use crate::builtins::regexp::replace_text;
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
@@ -368,6 +369,10 @@ fn do_replace(
         vm.root_temp(search);
         vm.root_temp(replace_value);
         if search.is_object() {
+            let texts = [receiver, replace_value];
+            if let Some(result) = replace_text(vm, &mut *host, search, texts, all) {
+                return result;
+            }
             if all && is_regexp(vm, &mut *host, search)? {
                 let flags = fget(vm, &mut *host, search, "flags")?;
                 if flags.is_nullish() {
