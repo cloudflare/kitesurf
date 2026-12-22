@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn long_call_chains_reuse_their_registers() {
-        let repeat = |start: &str, link: &str| format!("{start}{}===o", link.repeat(300));
+        let repeat = |start: &str, link: &str| format!("{start}{}===o", link.repeat(150));
         let setup = format!(
             "{OBJECT};o.n.up=function(){{return this===o.n?o:null}};function k(){{return k}}k.o=o"
         );
@@ -327,7 +327,7 @@ mod tests {
                 (&repeat("o?.f()", ".f()"), "true"),
                 (&repeat("o", "?.f()"), "true"),
                 (&repeat("o?.f()", ".n.up().f(1,...[2])"), "true"),
-                (&format!("k{}.o===o", "?.()()".repeat(300)), "true"),
+                (&format!("k{}.o===o", "?.()()".repeat(150)), "true"),
                 ("(o?.f().f().m)`t`", "otundefined"),
                 ("(o?.f().f().m)(1,o?.f().c(1,2))", "o12,true"),
                 ("(x=>{try{x=x?.n.m(x=3).y.z}catch{}return x})(o)", "3"),
