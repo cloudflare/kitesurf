@@ -8,6 +8,7 @@
 use core::ops::{Deref, DerefMut};
 
 use super::bits::BitSet;
+use super::trim::MIN_TRIM_BYTES;
 use crate::value::Value;
 
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
@@ -115,7 +116,8 @@ pub struct Arena<T: BufferBytes> {
     // to nothing young. While a collection runs, these are the slots that it has seen.
     clean: BitSet,
     written: Vec<u32>,
-    live: usize,
+    // The buffers of all live values and the slots they are in. A promise owns no buffer and its
+    // slot is twice as large as its cell, so without the slots a heap would look half empty.
     bytes: usize,
     notice_at: usize, // what `bytes` has to reach for `has_grown`
 }
@@ -131,11 +133,10 @@ impl<T: BufferBytes + Clone> Clone for Arena<T> {
             swept_len: self.swept_len,
             clean: self.clean.clone(),
             written: self.written.clone(),
-            live: self.live,
             bytes: 0,
             notice_at: 0,
         };
-        copy.bytes = copy.recompute_bytes();
+        copy.bytes = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
         copy
     }
 }
@@ -147,6 +148,8 @@ impl<T: BufferBytes> Default for Arena<T> {
 }
 
 impl<T: BufferBytes> Arena<T> {
+    const SLOT_BYTES: usize = size_of::<Option<T>>();
+
     /// Creates an arena with reserved slot zero.
     pub fn new() -> Self {
         Self {
@@ -156,7 +159,6 @@ impl<T: BufferBytes> Arena<T> {
             swept_len: 1,
             clean: BitSet::default(),
             written: Vec::new(),
-            live: 0,
             bytes: 0,
             notice_at: 0,
         }
@@ -172,8 +174,7 @@ impl<T: BufferBytes> Arena<T> {
     /// Allocates a slot when the caller already knows the value's buffer bytes.
     #[inline(always)]
     pub fn alloc_raw_with_bytes(&mut self, value: T, bytes: usize) -> u32 {
-        self.bytes += bytes;
-        self.live += 1;
+        self.bytes += bytes + Self::SLOT_BYTES;
         if let Some(last) = self.unused.checked_sub(1)
             && let Some(&raw) = self.free.get(last)
             && let Some(slot) = self.slots.get_mut(raw as usize)
@@ -261,8 +262,8 @@ impl<T: BufferBytes> Arena<T> {
     #[inline(always)]
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
         let value = self.slots.get_mut(raw as usize)?.take()?;
-        self.bytes = self.bytes.saturating_sub(value.buffer_bytes());
-        self.live = self.live.saturating_sub(1);
+        let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
+        self.bytes = self.bytes.saturating_sub(bytes);
         self.clean.remove(raw);
         self.free.truncate(self.unused);
         self.free.push(raw);
@@ -328,7 +329,7 @@ impl<T: BufferBytes> Arena<T> {
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
     /// returns how many there were.
     pub(crate) fn sweep(&mut self, full: bool, mut freed: impl FnMut(T)) -> usize {
-        let before = self.live;
+        let before = self.live_len();
         let recent = self.free.split_off(self.unused);
         if full {
             self.free.clear();
@@ -337,15 +338,13 @@ impl<T: BufferBytes> Arena<T> {
             slots,
             free,
             clean,
-            live,
             bytes,
             ..
         } = self;
         let len = slots.len();
         let mut release = |raw: u32| {
             if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
-                *bytes = bytes.saturating_sub(value.buffer_bytes());
-                *live = live.saturating_sub(1);
+                *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
                 freed(value);
             }
             free.push(raw);
@@ -366,7 +365,37 @@ impl<T: BufferBytes> Arena<T> {
         }
         self.unused = self.free.len();
         self.swept_len = len;
-        before - self.live
+        before - self.live_len()
+    }
+
+    /// Gives back the slots behind the last live one when hardly any are in use. This also puts
+    /// the free ones in order, so that the next values fill the gaps at the front.
+    pub(super) fn trim(&mut self) {
+        let capacity = self.slots.capacity();
+        let is_small = capacity * Self::SLOT_BYTES < MIN_TRIM_BYTES;
+        if is_small || (self.live_len() + 1) * 4 > capacity {
+            return;
+        }
+        let last = self.slots.iter().rposition(Option::is_some);
+        let len = last.unwrap_or(0) + 1;
+        self.slots.truncate(len);
+        self.slots.shrink_to_fit();
+        self.clean.truncate(len);
+        self.free = (1..len as u32)
+            .rev()
+            .filter(|&raw| self.get_raw(raw).is_none())
+            .collect();
+        self.unused = self.free.len();
+        self.swept_len = len;
+    }
+
+    /// The memory of the arena itself, whether anything is in it or not.
+    /// The buffers of its values are not part of it.
+    #[cfg(test)]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.slots.capacity() * Self::SLOT_BYTES
+            + (self.free.capacity() + self.written.capacity()) * size_of::<u32>()
+            + self.clean.capacity_bytes()
     }
 
     /// Returns the number of allocated slot entries including slot zero.
@@ -378,19 +407,25 @@ impl<T: BufferBytes> Arena<T> {
     /// Returns the number of live slots.
     #[inline]
     pub fn live_len(&self) -> usize {
-        self.live
+        self.slots.len() - 1 - self.unused
     }
 
     /// Returns `true` when no slots are live.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.live == 0
+        self.live_len() == 0
+    }
+
+    /// Returns what the live values take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Returns the tracked buffer bytes of every live slot.
-    #[inline(always)]
     pub fn buffer_bytes(&self) -> usize {
-        self.bytes
+        let slots = self.live_len() * Self::SLOT_BYTES;
+        self.bytes.saturating_sub(slots)
     }
 
     /// Whether the buffers have gained a lot since this was last true. Garbage needs new slots, so
@@ -421,7 +456,7 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Returns `true` when the tracked total equals the sum over live slots.
     pub fn accounting_exact(&self) -> bool {
-        self.recompute_bytes() == self.bytes
+        self.recompute_bytes() == self.buffer_bytes()
     }
 
     /// Iterates live slots with their raw indices.

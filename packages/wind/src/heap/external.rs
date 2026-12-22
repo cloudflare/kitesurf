@@ -7,10 +7,14 @@
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
+use super::trim::trim_map;
 use crate::host::HostHandle;
 use crate::value::ObjectId;
 
 const ENTRY_BYTES: usize = 32;
+/// An embedder has a handle for every wrapper, the way back from it, and an entry in the map from
+/// its own objects. By its cell alone, three times as many dead wrappers would pile up.
+const WRAPPER_BYTES: usize = 64;
 
 /// Host handle, cached byte length, and view ids for an external ArrayBuffer.
 #[derive(Clone, Debug)]
@@ -34,12 +38,33 @@ pub(crate) struct ExternalBinary {
     buffers: FxHashMap<u32, ExternalBuffer>,
     views: FxHashMap<u32, ExternalView>,
     bytes: usize,
+    wrappers: usize,
 }
 
 impl ExternalBinary {
     #[inline(always)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// This is not part of `bytes`, because a heap with many wrappers should also have more room
+    /// for new ones before the next full collection.
+    #[inline(always)]
+    pub(crate) fn wrapper_bytes(&self) -> usize {
+        self.wrappers * WRAPPER_BYTES
+    }
+
+    pub(crate) fn add_wrapper(&mut self) {
+        self.wrappers += 1;
+    }
+
+    pub(crate) fn remove_wrapper(&mut self) {
+        self.wrappers = self.wrappers.saturating_sub(1);
+    }
+
+    pub(super) fn trim(&mut self) {
+        trim_map(&mut self.buffers);
+        trim_map(&mut self.views);
     }
 
     pub(crate) fn buffer(&self, slot: u32) -> Option<&ExternalBuffer> {

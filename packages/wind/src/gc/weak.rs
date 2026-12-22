@@ -6,7 +6,7 @@
 //! collection does not see is old on both sides, so it cannot have to go.
 
 use super::mark::{Work, drain, waiting_key};
-use crate::heap::{Edges, Heap, payload_index};
+use crate::heap::{Edges, Heap, payload_index, trim_map};
 use crate::value::{ObjectId, Value};
 
 #[cfg(test)]
@@ -59,6 +59,7 @@ pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
             continue;
         };
         data.entries.retain(|&key, _| heap.is_settled(key));
+        trim_map(&mut data.entries);
         heap.weak_maps.revise(raw, |slot| *slot = data);
     }
     for &raw in &work.weak_sets {
