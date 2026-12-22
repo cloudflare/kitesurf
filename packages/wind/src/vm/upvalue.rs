@@ -5,6 +5,7 @@
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
 use crate::atom::Atom;
+use crate::builtins::function::BOUND_CELLS;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, UpvalueDesc, WIDE_SLOT_BASE, decode_a, decode_bx,
@@ -423,23 +424,19 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     }
     header.flags |= CLOSURE_META_FLAG;
     vm.heap.set_header(id, &header);
-    let (length, own_name) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-        .and_then(|chunk| resident_body(vm, chunk).ok())
-        .map_or((0, Atom::INVALID), |body| {
-            (body.length, body.property_name())
-        });
+    let initial = InitialMeta::of(vm, header);
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     let flags = PropertyFlags::CONFIGURABLE;
-    let length = Value::from_i32(i32::from(length));
+    let length = Value::from_i32(initial.length);
     define_closure_meta(vm, id, Atom::LENGTH, length, flags);
     let name = name.unwrap_or_else(|| {
-        let text = vm.atoms.resolve(own_name).unwrap_or("");
-        Value::from_string(vm.heap.strings.intern_name(text))
+        let text = vm.atoms.resolve(initial.name).unwrap_or("");
+        let name = vm.heap.strings.intern_name(text);
+        if initial.bound {
+            return crate::builtins::function::bound_name(vm, name);
+        }
+        Value::from_string(name)
     });
     vm.root_temp(name);
     define_closure_meta(vm, id, Atom::NAME, name, flags);
@@ -448,6 +445,55 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     }
     vm.exit_roots(base);
     true
+}
+
+/// What `length` and `name` start with. A bound function without them was made while its target
+/// had none either, so they follow from the code of the target, which nothing can change.
+struct InitialMeta {
+    length: i32,
+    name: Atom,
+    bound: bool,
+}
+
+impl InitialMeta {
+    fn of(vm: &Vm, header: ObjHeader) -> Self {
+        let mut found = Self {
+            length: 0,
+            name: Atom::INVALID,
+            bound: false,
+        };
+        let Some((cells, mut body)) = closure_code(vm, header) else {
+            return found;
+        };
+        let mut given = 0;
+        if body.flags.has(ChunkFlags::BOUND) {
+            found.bound = true;
+            given = cells.len().saturating_sub(BOUND_CELLS) as i32;
+            let target = cells.first().map(|&cell| read_cell(vm, cell));
+            let target = target.and_then(Value::as_object);
+            let Some((_, code)) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
+                return found;
+            };
+            body = code;
+        }
+        found.length = (i32::from(body.length) - given).max(0);
+        found.name = body.property_name();
+        found
+    }
+}
+
+fn closure_code(vm: &Vm, header: ObjHeader) -> Option<(&[UpvalId], &ChunkBody)> {
+    let data = vm.heap.closures.get_raw(header.payload as u32)?;
+    Some((&data.upvalues, resident_body(vm, data.chunk?).ok()?))
+}
+
+/// The `length` of a function that has no properties yet. Libraries read it to find out how many
+/// arguments a function takes, and need no `name` and no `prototype` for that.
+pub(super) fn unasked_length(vm: &Vm, header: ObjHeader) -> Option<Value> {
+    let unasked = header.kind == ObjectKind::Closure
+        && header.flags & CLOSURE_META_FLAG == 0
+        && header.shape == ShapeId::EMPTY;
+    unasked.then(|| Value::from_i32(InitialMeta::of(vm, header).length))
 }
 
 fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) {
