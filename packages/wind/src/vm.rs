@@ -52,6 +52,8 @@ mod instance_of;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
+mod loop_tests;
+#[cfg(test)]
 mod stack_limit_tests;
 #[cfg(test)]
 mod tests;

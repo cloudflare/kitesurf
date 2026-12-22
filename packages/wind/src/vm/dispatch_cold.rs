@@ -751,6 +751,26 @@ pub(super) fn mod_op(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc:
     }
     ops::mod_slow(vm, host, left, right, pc)
 }
+/// How many rounds of a loop pass between two looks at the size of the heap. More would let a loop
+/// that builds large strings go too far beyond the threshold.
+pub(super) const BACK_EDGES_PER_CHECK: u32 = 8;
+
+/// The jumps back since the interpreter was entered, and the one at which it checks next.
+#[derive(Clone, Copy)]
+pub(super) struct BackEdges {
+    pub(super) count: u32,
+    pub(super) next_check: u32,
+}
+
+impl BackEdges {
+    /// The first one checks. A built-in can call a function with a short loop many times, and
+    /// each of these calls enters the interpreter anew.
+    pub(super) const START: Self = Self {
+        count: 0,
+        next_check: 1,
+    };
+}
+
 /// Outcome of a slow backward-jump fuel or tier-up check.
 pub(super) enum BackwardOutcome {
     Continue,
@@ -765,8 +785,7 @@ pub(super) fn backward_slow(
     host: &mut dyn HostHooks<Vm>,
     instr_pc: u32,
     target: u32,
-    pc: &mut u32,
-    back_edges: &mut u32,
+    back_edges: u32,
     threshold: u32,
 ) -> BackwardOutcome {
     if vm.fuel != u64::MAX {
@@ -781,8 +800,7 @@ pub(super) fn backward_slow(
     if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
         let _ = vm.collect_due(host);
     }
-    *back_edges = (*back_edges).wrapping_add(1);
-    if *back_edges >= threshold {
+    if back_edges >= threshold {
         vm.tier_up.lengthen();
         vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
         if let Some(frame) = vm.frames.last_mut() {
@@ -790,6 +808,5 @@ pub(super) fn backward_slow(
         }
         return BackwardOutcome::Yield;
     }
-    *pc = target;
     BackwardOutcome::Continue
 }
