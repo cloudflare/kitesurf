@@ -2,7 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { COMMENT_NODE, DOCUMENT_NODE, ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../src/constants.js";
+import {
+  COMMENT_NODE,
+  DOCUMENT_FRAGMENT_NODE,
+  DOCUMENT_NODE,
+  ELEMENT_NODE,
+  HTML_NS,
+  TEXT_NODE,
+} from "../src/constants.js";
 
 interface FakeNode {
   nodeType: number;
@@ -24,14 +31,18 @@ export const FIRST_ID = 3;
 export class FakeDom {
   static live = 0;
   nodes: FakeNode[] = [];
+  shadowRoots = new Map<number, number>();
   freed = false;
   constructor(html = "") {
     FakeDom.live++;
     this.add(DOCUMENT_NODE, "#document");
     this.appendChildNode(0, this.createElement("html"));
     this.appendChildNode(1, this.createElement("body"));
-    let parent = BODY_ID;
-    for (const [, close, name, text] of html.matchAll(/<(\/?)([a-z-]+)>|([^<]+)/g)) {
+    this.parse(html, BODY_ID);
+  }
+  private parse(html: string, root: number): void {
+    let parent = root;
+    for (const [, close, name, text] of html.matchAll(/<(\/?)([a-z][a-z0-9-]*)>|([^<]+)/g)) {
       if (close) {
         parent = this.parentId(parent);
         continue;
@@ -78,6 +89,9 @@ export class FakeDom {
   setAttribute(id: number, name: string, value: string): boolean {
     return this.nodes[id].attributes.push(name, value) > 0;
   }
+  removeAttribute(): boolean {
+    return false;
+  }
   textContent(id: number): string {
     const node = this.nodes[id];
     return node.nodeValue + node.children.map((child) => this.textContent(child)).join("");
@@ -97,11 +111,38 @@ export class FakeDom {
   descendantsOf(id: number): number[] {
     return this.childIds(id).flatMap((child) => [child, ...this.descendantsOf(child)]);
   }
+  private withShadowTrees(id: number): number[] {
+    const below = this.childIds(id);
+    const shadow = this.shadowRoots.get(id);
+    if (shadow !== undefined) below.unshift(shadow);
+    return [id, ...below.flatMap((child) => this.withShadowTrees(child))];
+  }
   customElementCandidates(root: number, includeRoot: boolean, name: string): number[] {
-    return [root, ...this.descendantsOf(root)].filter((id) => {
+    return this.withShadowTrees(root).filter((id) => {
       const { localName } = this.nodes[id];
       return (includeRoot || id !== root) && (name ? localName === name : localName.includes("-"));
     });
+  }
+  attachShadow(host: number): number {
+    const root = this.add(DOCUMENT_FRAGMENT_NODE, "#document-fragment");
+    this.nodes[root].parent = host;
+    this.shadowRoots.set(host, root);
+    return root;
+  }
+  shadowRootId(host: number): number {
+    return this.shadowRoots.get(host) ?? -1;
+  }
+  shadowHostId(root: number): number {
+    const host = this.parentId(root);
+    return this.shadowRoots.get(host) === root ? host : -1;
+  }
+  applyOps(json: string): number {
+    const ops: Array<{ node: number; html: string }> = JSON.parse(json);
+    for (const { node, html } of ops) {
+      for (const child of this.childIds(node)) this.detach(child);
+      this.parse(html, node);
+    }
+    return ops.length;
   }
   insertedResourceDescendants(): number[] {
     return [];
@@ -142,5 +183,8 @@ export class FakeDom {
     if (!this.nodes[id]) return false;
     this.detach(id);
     return true;
+  }
+  dropNode(id: number): boolean {
+    return this.removeNode(id);
   }
 }
