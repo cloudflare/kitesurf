@@ -328,7 +328,7 @@ function splitMissing(missing: Uint8Array): {
 
 const RESOURCE_HASH_BYTES = MISSING_RESOURCE_ENTRY_BYTES - MISSING_RESOURCE_KIND_BYTES;
 
-function formatHashes(hashes: Uint8Array): string {
+function hashKeys(hashes: Uint8Array): string[] {
   const view = new DataView(hashes.buffer, hashes.byteOffset, hashes.byteLength);
   const out: string[] = [];
   for (
@@ -338,7 +338,7 @@ function formatHashes(hashes: Uint8Array): string {
   ) {
     out.push(view.getBigUint64(offset, MISSING_RESOURCE_HEADER_LITTLE_ENDIAN).toString());
   }
-  return out.join(",");
+  return out;
 }
 
 function concatMissing(lists: Uint8Array[]): Uint8Array {
@@ -377,16 +377,6 @@ function makePhaseTimer(phases: string[]): Timed {
       phases.push(`${label}=${Date.now() - started}ms`);
     }
   };
-}
-
-function storeFetchedImage(key: string, bytes: Uint8Array | null | undefined): void {
-  if (bytes && bytes.length > 0) {
-    rasterizer.putImageBytes(key, bytes);
-    return;
-  }
-  try {
-    rasterizer.abandonImage(key);
-  } catch {}
 }
 
 async function fetchFontAsset(
@@ -448,9 +438,15 @@ async function resolveResources(
     const missing = missingOf();
     const { imageHashes, fontDataHashes, count } = splitMissing(missing);
     if (count === 0) return null;
+    const images = hashKeys(imageHashes);
     if (round === MAX_RESOURCE_PULL_ROUNDS) {
+      // The engine can be without the bytes of an image for a while. This frame goes without it,
+      // and the next one asks again.
+      const pending = new Set(pendingImageKeys());
+      const onlyWaits = images.every((key) => pending.has(key));
+      if (fontDataHashes.length === 0 && onlyWaits) return null;
       console.warn(
-        `[ks-rvr] unresolvable after ${MAX_RESOURCE_PULL_ROUNDS} rounds: images=[${formatHashes(imageHashes)}] fonts=[${formatHashes(fontDataHashes)}]`,
+        `[ks-rvr] unresolvable after ${MAX_RESOURCE_PULL_ROUNDS} rounds: images=[${images.join(",")}] fonts=[${hashKeys(fontDataHashes).join(",")}]`,
       );
       return {
         error: `unresolvable missing resources after ${MAX_RESOURCE_PULL_ROUNDS} rounds`,
@@ -478,7 +474,10 @@ async function resolveResources(
     }
     rasterizer.putResources(batch);
     if (fetchImage) {
-      const keys = pendingImageKeys();
+      // Images that an earlier frame went without can still be pending.
+      // Those that this one does not show are not worth a fetch.
+      const shown = new Set(images);
+      const keys = pendingImageKeys().filter((key) => shown.has(key));
       const pulls = keys.map((key) =>
         Promise.resolve()
           .then(() => timed(`image(${key})`, fetchImage(key)))
@@ -491,7 +490,9 @@ async function resolveResources(
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i] ?? "";
         const bytes = await pulls[i];
-        storeFetchedImage(key, bytes);
+        // Without bytes the image stays pending, so that a later frame asks again.
+        // Only bytes that do not decode make it broken.
+        if (bytes && bytes.length > 0) rasterizer.putImageBytes(key, bytes);
       }
     }
     const fontPaths = pendingFontAssetPaths();

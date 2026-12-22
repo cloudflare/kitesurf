@@ -115,6 +115,7 @@ import {
   fontsInflightCount,
   resolveFontUrlData,
   fontUrlForKey,
+  refetchImage,
   getStylesheetDeliverySeq,
   inflightStartedAt,
   externalSheetRulesForNode,
@@ -5250,6 +5251,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       getFontUrlData(args: QueryDomArgs<"getFontUrlData">) {
         return host.queryDom("getFontUrlData", args || {});
       }
+      refetchImage(args: QueryDomArgs<"refetchImage">) {
+        return host.queryDom("refetchImage", args || {});
+      }
       recordPdfScenes(args: QueryDomArgs<"recordPdfScenes">) {
         return host.queryDom("recordPdfScenes", args || {});
       }
@@ -6491,6 +6495,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomRecordScene(state, queryArgs);
       case "getFontUrlData":
         return queryDomGetFontUrlData(queryArgs);
+      case "refetchImage":
+        return {
+          key: await refetchImage(String(queryArgs.key || "")),
+        } satisfies QueryDomResult<"refetchImage">;
       case "getPaintResources":
         return queryDomGetPaintResources(state, queryArgs);
       case "recordPdfScenes":

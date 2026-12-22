@@ -390,6 +390,12 @@ export class PageRenderPortHandle extends RpcTarget implements RenderPort {
       .then(asDataReply);
   }
 
+  refetchImage(args: QueryDomArgs<"refetchImage">): Promise<QueryDomResult<"refetchImage">> {
+    return this.calls
+      .forward(() => liveChild(this.child, "PageScript render port").refetchImage(args))
+      .then(asDataReply);
+  }
+
   recordPdfScenes(
     args: QueryDomArgs<"recordPdfScenes">,
   ): Promise<QueryDomResult<"recordPdfScenes">> {

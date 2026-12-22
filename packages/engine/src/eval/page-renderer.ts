@@ -10,7 +10,7 @@ import { PAGE_RENDERER_SOURCE } from "@kitesurf/page-renderer";
 import { traceSpan } from "../tracing.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { attributionTails, type AttributionTailExports } from "./attribution-tail.ts";
-import { getFontBytes, getImageBytes } from "./resource-store.ts";
+import { getFontBytes, getImageBytes, restoreImage } from "./resource-store.ts";
 import { isIsolateGoneError } from "./limit-registry.ts";
 import type { PageIsolateHostExport, RendererIsolateCallable } from "./page-isolate-host.ts";
 import type { Tracer } from "../tracing.ts";
@@ -33,6 +33,9 @@ const PAGE_RENDERER_SUBREQUEST_CAP = 100;
 const PAGE_RENDERER_CPU_TIME_MS_CAP = 300_000;
 
 const RENDER_CALL_TIMEOUT_MS = 15_000;
+// How long a frame waits for an image that has to be fetched again. It can ask twice, and a slow
+// server must not run it into the timeout above.
+const IMAGE_REFETCH_WAIT_MS = 3_000;
 const PDF_CALL_TIMEOUT_MS = 30_000;
 const PORT_MINT_TIMEOUT_MS = 5_000;
 const RENDERER_KILL_GRACE_MS = 1_000;
@@ -276,14 +279,22 @@ export class PageRendererManager {
     return this.env.HOST_TRACER?.getSpanContext()?.spanId ?? null;
   }
 
-  private fetchStoredImage(key: string): Uint8Array {
-    let parsed: bigint;
+  // A full store drops its oldest images, and a page that scrolls back needs them again. Bytes
+  // that arrive after the wait are stored all the same, for the next frame.
+  private async fetchStoredImage(key: string, port: RenderPortStub): Promise<Uint8Array> {
     try {
-      parsed = BigInt(key);
+      const parsed = BigInt(key);
+      const stored = getImageBytes(parsed, this.connectionId);
+      if (stored) return stored;
+      const restore = async (): Promise<Uint8Array | null> => {
+        const { key: fresh } = await port.refetchImage({ key });
+        return fresh ? restoreImage(BigInt(fresh), parsed, this.connectionId) : null;
+      };
+      const restored = await withTimeout(restore(), IMAGE_REFETCH_WAIT_MS, "refetchImage");
+      return restored ?? new Uint8Array(0);
     } catch {
       return new Uint8Array(0);
     }
-    return getImageBytes(parsed, this.connectionId) ?? new Uint8Array(0);
   }
 
   private fetchStoredFont(key: string): Uint8Array {
@@ -468,7 +479,7 @@ export class PageRendererManager {
           ...(traceParentId ? { tp: traceParentId } : {}),
         },
         (path: string) => this.fetchFontAsset(path),
-        async (key: string) => this.fetchStoredImage(key),
+        (key: string) => this.fetchStoredImage(key, port),
         async (key: string) => this.fetchStoredFont(key),
       ),
       RENDER_CALL_TIMEOUT_MS,
@@ -580,7 +591,7 @@ export class PageRendererManager {
           ...(traceParentId ? { tp: traceParentId } : {}),
         },
         (path: string) => this.fetchFontAsset(path),
-        async (key: string) => this.fetchStoredImage(key),
+        (key: string) => this.fetchStoredImage(key, port),
         async (key: string) => this.fetchStoredFont(key),
       ),
       PDF_CALL_TIMEOUT_MS,

@@ -53,6 +53,13 @@ const fontKeyUrls = new Map<string, string>();
 const NODE_ATTRIBUTE_PAIR_WIDTH = 2;
 const NODE_ATTRIBUTE_VALUE_OFFSET = 1;
 
+const imageKeyUrls = new Map<string, string>();
+const imageRefetches = new Map<string, Promise<string | null>>();
+const imageRetryAt = new Map<string, number>();
+// Every frame that shows an image without bytes asks for them, so a server that fails must not be
+// asked each time.
+const IMAGE_RETRY_MS = 10_000;
+
 export function fontUrlForKey(key: string): string {
   return fontKeyUrls.get(key) ?? "";
 }
@@ -105,6 +112,28 @@ export async function resolveFontUrlData(url: string): Promise<Uint8Array | null
   }
   const fetchResult = await doRealFetch(url, "Font");
   return fetchResult.ok ? fetchResult.bytes : null;
+}
+
+async function refetchImageUrl(url: string): Promise<string | null> {
+  try {
+    const result = await doRealFetch(url, "Image");
+    const key = result.ok ? result.opaqueImage?.key : undefined;
+    if (key) return key;
+    mapSet(imageRetryAt, url, Date.now() + IMAGE_RETRY_MS);
+    return null;
+  } finally {
+    mapDelete(imageRefetches, url);
+  }
+}
+
+// Fetches the image that had `key` again, and gives the new key of its bytes.
+// Whoever asks for the same URL meanwhile gets the same answer.
+export async function refetchImage(key: string): Promise<string | null> {
+  const url = mapGet(imageKeyUrls, key);
+  if (!url || Date.now() < (mapGet(imageRetryAt, url) ?? 0)) return null;
+  const running = mapGet(imageRefetches, url) ?? refetchImageUrl(url);
+  mapSet(imageRefetches, url, running);
+  return await running;
 }
 
 export const stylesheetCors = new Map<string, "clean" | "opaque">();
@@ -940,6 +969,7 @@ export async function fetchResource(
     if (kind === "Font" && result.fontKey) {
       fontKeyUrls.set(result.fontKey, url);
     }
+    if (result.opaqueImage) mapSet(imageKeyUrls, result.opaqueImage.key, url);
 
     if (kind === "Stylesheet") {
       stylesheetCors.set(url, result.cors);

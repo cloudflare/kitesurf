@@ -142,6 +142,21 @@ function evictOverBudget(kind: ResourceKind, connectionId: string, keepId: strin
   }
 }
 
+// Moves an image that was fetched again to the key it had, which scenes still name.
+// Its bytes are null if they are gone already, or are not of this connection.
+export function restoreImage(from: bigint, to: bigint, connectionId: string): Uint8Array | null {
+  const [fromId, toId] = [from.toString(), to.toString()];
+  const entry = stores.image.get(fromId);
+  if (entry?.connectionId === connectionId && !stores.image.has(toId)) {
+    stores.image.delete(fromId);
+    stores.image.set(toId, entry);
+    const ids = owners.image.get(connectionId)?.ids;
+    ids?.delete(fromId);
+    ids?.add(toId);
+  }
+  return getImageBytes(to, connectionId);
+}
+
 export function getImageBytes(key: bigint, connectionId: string): Uint8Array | null {
   return get(key, "image", connectionId);
 }

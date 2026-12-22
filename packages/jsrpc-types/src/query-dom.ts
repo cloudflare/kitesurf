@@ -495,6 +495,12 @@ export interface QueryDomMethods {
     args: { url?: string; key?: string };
     result: { bytes?: Uint8Array | null; error?: string };
   };
+  // Fetch an image again whose bytes the engine dropped. The page never gets those of another
+  // origin, so the reply only has the key under which the engine has them now.
+  refetchImage: {
+    args: { key: string };
+    result: { key: string | null };
+  };
   recordPdfScenes: {
     args: {
       width: number;
