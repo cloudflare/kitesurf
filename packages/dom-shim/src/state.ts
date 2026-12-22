@@ -54,6 +54,7 @@ export interface RuleStyleDeclarationStore {
   length(): number;
   item(index: number): string;
   setCssText(cssText: string): void;
+  free(): void;
 }
 
 export type DomOperation =
