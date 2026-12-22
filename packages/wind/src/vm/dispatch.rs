@@ -576,15 +576,30 @@ impl Vm {
                         apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
                     }
                 }
-                Opcode::GetGlobalIc => {
+                Opcode::GetGlobalSlot => {
                     let a = decode_a(word);
-                    let bx = decode_bx(word);
-                    if let Some(value) = self.cached_global(chunk_id, bx) {
+                    let value = self.global_at(decode_bx(word));
+                    if !value.is_empty() {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
-                    let result = super::ic::get_global_ic(self, host, chunk_id, bx, ipc);
+                    let result = cold_ops::read_global(self, host, word, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::GetGlobalIc => {
+                    let a = decode_a(word);
+                    let result = cold_ops::read_global(self, host, word, ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::SetGlobalSlot => {
+                    let a = decode_a(word);
+                    let value = pin.reg(reg_base + usize::from(a));
+                    pc = ipc + 2;
+                    if !self.set_global_at(decode_bx(word), value) {
+                        let name = pin.second_word(ipc) as u16;
+                        let result = cold_ops::write_global(self, host, a, name, ipc);
+                        apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
+                    }
                 }
                 Opcode::GetUpval => {
                     let a = decode_a(word);

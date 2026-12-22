@@ -24,7 +24,7 @@ pub(crate) use proto_cache::{
     Found, ProtoCache, answered_by_kind, describe, find, inherits_no_index, lookup,
 };
 pub(crate) use super::ic_cold::{
-    get_elem_slow, get_global_ic, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic,
+    get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic,
 };
 
 /// Raw pinned pointers used by the out-of-line cache-hit fast path.

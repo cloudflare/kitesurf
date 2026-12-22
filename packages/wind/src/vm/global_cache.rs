@@ -2,67 +2,428 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Remembers where global bindings live, so a repeated read costs neither a hash lookup nor
-//! a walk over the call stack.
+//! The table of global bindings. An instruction that has resolved its name keeps the slot of
+//! the binding, so a slot answers for one name only and never moves.
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::Atom;
-use crate::value::{ChunkId, Value};
+use crate::compiler::bytecode::{ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abx};
+use crate::compiler::instruction_words;
+use crate::heap::{FLAG_IS_PROTO, ObjectKind};
+use crate::value::{ShapeId, Value};
 
 use super::Vm;
 
-const CACHED_NAMES: usize = 256;
+/// The binding stands alone: lexical and module variables have no property on the global
+/// object that would have to follow a write.
+const BARE: u16 = u16::MAX;
+const UNKNOWN: u16 = BARE - 1;
 
-/// A slot is only a guess, checked against the atom stored there on every read. Bindings can
-/// therefore move or disappear without telling this cache.
-#[derive(Clone)]
+const _: () = assert!(core::mem::size_of::<GlobalBinding>() == 16);
+
+/// One global environment binding. Every global access of a program goes through one, so it
+/// stays small enough for four of them to share a cache line.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalBinding {
+    /// `EMPTY` unless the binding can be read. The fast paths check nothing else, so whatever
+    /// removes, shadows or uninitializes a binding has to empty its slot.
+    pub value: Value,
+    pub atom: Atom,
+    // Where the property is in the dictionary of the global object. This is only a guess, which
+    // every write checks, because properties move without telling the binding.
+    place: u16,
+    pub defined: bool,
+    held: bool,
+}
+
+impl GlobalBinding {
+    pub fn new(atom: Atom, value: Value, defined: bool) -> Self {
+        Self {
+            value: if defined { value } else { Value::EMPTY },
+            atom,
+            place: UNKNOWN,
+            defined,
+            held: false,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct GlobalCache {
-    slots: Box<[u32; CACHED_NAMES]>,
     // Eval can add scopes between a function and the globals. Until one exists, no frame has
     // to be searched, which matters most when recursion is deep.
     pub(super) eval_scopes: bool,
-}
-
-impl Default for GlobalCache {
-    fn default() -> Self {
-        Self {
-            slots: Box::new([u32::MAX; CACHED_NAMES]),
-            eval_scopes: false,
-        }
-    }
+    // Names that such a scope or a live module export can hide. What they mean depends on who
+    // asks, so no instruction may keep a slot for them.
+    shadowed: FxHashSet<Atom>,
+    // Emptied slots that instructions still hold, by name. The next binding of the name has to
+    // take its old slot, or deleting and declaring it in a loop would grow the table.
+    vacated: FxHashMap<Atom, u32>,
+    free: Vec<u32>,
+    by_name: bool,
 }
 
 impl Vm {
-    /// Returns a global whose place is remembered, or `None` when the full lookup has to run.
-    /// A binding still in its temporal dead zone is not defined, so it takes the full lookup.
+    /// Creates or updates a global binding.
+    pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
+        if self.is_hidden_global_atom(atom) {
+            self.hidden_globals.insert(atom, value);
+            return;
+        }
+        let fresh = GlobalBinding::new(atom, value, defined);
+        if let Some(&slot) = self.global_index.get(&atom) {
+            let binding = &mut self.globals[slot as usize];
+            binding.value = fresh.value;
+            binding.defined = defined;
+            return;
+        }
+        let cache = &mut self.global_cache;
+        let slot = if let Some(slot) = cache.vacated.remove(&atom) {
+            self.globals[slot as usize] = GlobalBinding {
+                held: true,
+                ..fresh
+            };
+            slot
+        } else if let Some(slot) = cache.free.pop() {
+            self.globals[slot as usize] = fresh;
+            slot
+        } else {
+            self.globals.push(fresh);
+            self.globals.len() as u32 - 1
+        };
+        self.global_index.insert(atom, slot);
+    }
+
+    /// Removes the binding of `atom`. Other bindings stay where they are, because the code
+    /// that has resolved their names would read the wrong ones.
+    pub fn remove_binding(&mut self, atom: Atom) {
+        let Some(slot) = self.global_index.remove(&atom) else {
+            return;
+        };
+        let binding = &mut self.globals[slot as usize];
+        let held = binding.held;
+        *binding = GlobalBinding {
+            held,
+            ..GlobalBinding::new(atom, Value::EMPTY, false)
+        };
+        let cache = &mut self.global_cache;
+        if held {
+            cache.vacated.insert(atom, slot);
+        } else if !cache.by_name {
+            cache.free.push(slot);
+        }
+    }
+
+    /// Removes a temporary bootstrap global binding.
+    pub(crate) fn remove_global(&mut self, atom: Atom) {
+        self.hidden_globals.remove(&atom);
+        self.remove_binding(atom);
+    }
+
+    /// Reads the binding in `slot`, or `EMPTY` when the name has to be looked up: it may be
+    /// uninitialized, deleted, shadowed, or a getter by now.
     #[inline(always)]
-    pub(super) fn cached_global(&self, chunk: ChunkId, atom_index: u16) -> Option<Value> {
-        let body = self.chunks.get(chunk)?.as_resident()?;
-        let atom = *body.atoms.get(usize::from(atom_index))?;
-        if self.global_cache.eval_scopes {
+    pub(super) fn global_at(&self, slot: u16) -> Value {
+        self.globals
+            .get(usize::from(slot))
+            .map_or(Value::EMPTY, |binding| binding.value)
+    }
+
+    /// Writes the binding in `slot` and its property, or returns false when the assignment has
+    /// to go the general way, which also initializes a binding.
+    #[inline(always)]
+    pub(super) fn set_global_at(&mut self, slot: u16, value: Value) -> bool {
+        let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
+            return false;
+        };
+        if binding.value.is_empty() {
+            return false;
+        }
+        if binding.place != BARE {
+            return self.set_global_property_at(slot, value);
+        }
+        binding.value = value;
+        true
+    }
+
+    #[inline(never)]
+    fn set_global_property_at(&mut self, slot: u16, value: Value) -> bool {
+        let Some(global) = self.global_object else {
+            return false;
+        };
+        let header = self.heap.header(global);
+        // Objects that inherit from the global object may have cached its properties, and only
+        // the general way tells them about a write.
+        let plain = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
+        if !plain || header.shape != ShapeId::DICT {
+            return false;
+        }
+        let dict = self.heap.dicts.get_raw_mut_same_bytes(header.aux);
+        let binding = self.globals.get_mut(usize::from(slot));
+        let (Some(mut dict), Some(binding)) = (dict, binding) else {
+            return false;
+        };
+        let place = usize::from(binding.place);
+        if !dict.overwrite_at(place, binding.atom, value) {
+            return false;
+        }
+        binding.value = value;
+        true
+    }
+
+    /// Looks up where writes to the binding in `slot` go, and returns whether that is known.
+    /// `bare` tells that they go to the binding alone.
+    pub(super) fn locate_global(&mut self, slot: u16, bare: bool) -> bool {
+        let Some(atom) = self.globals.get(usize::from(slot)).map(|b| b.atom) else {
+            return false;
+        };
+        let place = if bare {
+            Some(BARE)
+        } else {
+            self.global_property_place(atom)
+        };
+        self.globals[usize::from(slot)].place = place.unwrap_or(UNKNOWN);
+        place.is_some()
+    }
+
+    fn global_property_place(&self, atom: Atom) -> Option<u16> {
+        let header = self.heap.header(self.global_object?);
+        if header.shape != ShapeId::DICT {
             return None;
         }
-        let slot = self.global_cache.slots[atom.0 as usize % CACHED_NAMES];
-        let binding = self.globals.get(slot as usize)?;
-        (binding.atom == atom && binding.defined).then_some(binding.value)
+        let place = self.heap.dicts.get_raw(header.aux)?.position(atom)?;
+        u16::try_from(place).ok().filter(|&place| place < UNKNOWN)
     }
 
-    pub(super) fn remember_global(&mut self, atom: Atom) {
+    /// Forgets where writes to `atom` go. A lexical declaration can take over a name that was
+    /// a property until then.
+    pub(super) fn forget_place(&mut self, atom: Atom) {
         if let Some(&slot) = self.global_index.get(&atom) {
-            self.global_cache.slots[atom.0 as usize % CACHED_NAMES] = slot;
+            self.globals[slot as usize].place = UNKNOWN;
         }
     }
 
-    /// Drops every remembered slot. A name that becomes a live module export must be read
-    /// through its namespace, even if a binding with that name was read before.
-    pub(crate) fn forget_globals(&mut self) {
-        self.global_cache.slots.fill(u32::MAX);
+    /// Returns the slot that an instruction can keep for `atom`. A binding that is missing or
+    /// uninitialized has none yet.
+    pub(super) fn slot_to_hold(&self, atom: Atom) -> Option<u16> {
+        let cache = &self.global_cache;
+        if cache.by_name || cache.shadowed.contains(&atom) {
+            return None;
+        }
+        let slot = u16::try_from(*self.global_index.get(&atom)?).ok()?;
+        (!self.global_at(slot).is_empty()).then_some(slot)
+    }
+
+    /// Lets the running instruction at `pc` keep `slot` instead of a name.
+    pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) {
+        let chunk = self.frames.last().map(|frame| frame.chunk);
+        let body = chunk
+            .and_then(|chunk| self.chunks.get_mut(chunk))
+            .and_then(|entry| entry.as_resident_mut());
+        let word = body.and_then(|body| body.code.get_mut(pc as usize));
+        let (Some(word), Some(binding)) = (word, self.globals.get_mut(usize::from(slot))) else {
+            return;
+        };
+        *word = encode_abx(op, reg, slot);
+        binding.held = true;
+    }
+
+    /// Makes every access to `atom` look the name up, now that something other than its
+    /// binding can answer. The binding itself moves to a slot that no instruction holds.
+    pub(crate) fn shadow_global(&mut self, atom: Atom) {
+        if !self.global_cache.shadowed.insert(atom) {
+            return;
+        }
+        let Some(&slot) = self.global_index.get(&atom) else {
+            return;
+        };
+        let GlobalBinding {
+            value,
+            defined,
+            held: true,
+            ..
+        } = self.globals[slot as usize]
+        else {
+            return;
+        };
+        self.remove_binding(atom);
+        self.global_cache.vacated.remove(&atom);
+        self.declare_global(atom, value, defined);
+    }
+
+    /// For an embedder that exchanges `globals` for those of another realm. The same code then
+    /// runs with both tables, so it has to name its globals from now on.
+    pub fn resolve_globals_by_name(&mut self) {
+        if core::mem::replace(&mut self.global_cache.by_name, true) {
+            return;
+        }
+        self.global_cache.free.clear();
+        self.global_cache.vacated.clear();
+        for body in self.chunks.resident_mut() {
+            name_globals(body, &self.globals);
+        }
+        for binding in &mut self.globals {
+            binding.held = false;
+        }
+    }
+}
+
+fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
+    let mut pc = 0;
+    while let Some(word) = body.code.get_mut(pc) {
+        let (op, reg) = (decode_op(*word), decode_a(*word));
+        pc += instruction_words(*word);
+        if op == Opcode::SetGlobalSlot {
+            // Resolving the name left the second word alone, so that this can be undone and the
+            // general way can find the name.
+            *word = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
+        } else if op == Opcode::GetGlobalSlot {
+            let name = globals.get(usize::from(decode_bx(*word))).map(|b| b.atom);
+            let index = body.atoms.iter().position(|&atom| Some(atom) == name);
+            let index = index.and_then(|index| u16::try_from(index).ok());
+            *word = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::Engine;
+    use crate::counters::{Event, total};
+
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    fn run(engine: &mut Engine, source: &str) -> String {
+        engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    /// Runs a script that reads one global itself, and returns how many accesses had to look
+    /// their name up.
+    fn misses(engine: &mut Engine, source: &str, expected: &str) -> u32 {
+        let before = total(Event::GlobalMiss);
+        assert_eq!(run(engine, source), expected, "{source}");
+        total(Event::GlobalMiss) - before
+    }
+
+    const COUNT_UP: &str = "var a = 1; let b = 2; c = 3; \
+        function up() { for (let i = 0; i < 50; i++) { a = a + 1; b = b + 1; c += 1 } \
+            return a + b + c } up()";
+
+    #[test]
+    fn a_resolved_access_needs_no_lookup() {
+        let mut engine = Engine::new().expect("engine");
+        assert_eq!(run(&mut engine, COUNT_UP), "156");
+        assert_eq!(misses(&mut engine, "up()", "306"), 1);
+        let properties = "[globalThis.a, typeof globalThis.b, globalThis.c].join()";
+        assert_eq!(run(&mut engine, properties), "101,undefined,103");
+    }
+
+    #[test]
+    fn an_eval_scope_costs_only_the_names_it_declares() {
+        let mut engine = Engine::new().expect("engine");
+        run(&mut engine, COUNT_UP);
+        assert_eq!(run(&mut engine, "(0, eval)('let other = 1; other')"), "1");
+        assert_eq!(misses(&mut engine, "up()", "306"), 1);
+        let shadow = "(0, eval)('let a = 5; for (let i = 0; i < 3; i++) a += i; a')";
+        assert_eq!(run(&mut engine, shadow), "8");
+        assert_eq!(
+            run(&mut engine, "[a, up(), globalThis.a].join()"),
+            "101,456,151"
+        );
+    }
+
+    #[test]
+    fn a_resolved_write_respects_what_became_of_the_property() {
+        for (source, expected) in [
+            (
+                "var n = 1; const set = (v) => { n = v }; set(2); set(3); \
+                 Object.defineProperty(globalThis, 'n', { writable: false }); set(4); \
+                 const strict = (v) => { 'use strict'; n = v }; let error; \
+                 try { strict(5) } catch (e) { error = e.name } [n, globalThis.n, error].join()",
+                "3,3,TypeError",
+            ),
+            (
+                "var n = 1; const set = (v) => { n = v }; set(2); set(3); \
+                 Object.freeze(globalThis); set(4); [n, globalThis.n].join()",
+                "3,3",
+            ),
+            (
+                "globalThis.s = 1; const set = (v) => { s = v }; set(2); set(3); const log = []; \
+                 Object.defineProperty(globalThis, 's', \
+                    { get: () => 'got', set: (v) => { log.push(v) } }); \
+                 set(4); set(5); [log.join('+'), s].join()",
+                "4+5,got",
+            ),
+            (
+                "for (let i = 0; i < 200; i++) globalThis['p' + i] = i; globalThis.moved = 1; \
+                 const set = (v) => { moved = v }; set(2); set(3); \
+                 for (let i = 0; i < 200; i++) delete globalThis['p' + i]; \
+                 set(4); [moved, globalThis.moved].join()",
+                "4,4",
+            ),
+            (
+                "var n = 1; const set = (v) => { n = v }; set(2); set(3); \
+                 const heir = Object.create(globalThis); const read = () => heir.n; \
+                 read(); read(); set(4); [read(), n].join()",
+                "4,4",
+            ),
+            (
+                "const set = (v) => { 'use strict'; u = v }; const log = []; \
+                 const attempt = (v) => { try { set(v); log.push(globalThis.u) } \
+                    catch (e) { log.push(e.name) } }; \
+                 attempt(1); globalThis.u = 1; attempt(2); attempt(3); \
+                 delete globalThis.u; attempt(4); log.join()",
+                "ReferenceError,2,3,ReferenceError",
+            ),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_lexical_declaration_takes_a_name_from_the_global_object() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "globalThis.y = 1; function set(v) { y = v } function get() { return y } \
+            set(2); set(3); get()";
+        assert_eq!(run(&mut engine, setup), "3");
+        let takeover = "let y = 10; set(11); [get(), y, globalThis.y].join()";
+        assert_eq!(run(&mut engine, takeover), "11,11,3");
+        assert_eq!(misses(&mut engine, "set(12)", "undefined"), 1);
+        assert_eq!(run(&mut engine, "[get(), globalThis.y].join()"), "12,3");
+    }
+
+    #[test]
+    fn deleted_names_do_not_grow_the_table() {
+        let mut engine = Engine::new().expect("engine");
+        run(&mut engine, "function use() { return x } 0");
+        let cycle = "for (let i = 0; i < 9; i++) { globalThis.x = i; use(); delete globalThis.x; \
+            globalThis['u' + i] = i; delete globalThis['u' + i] } typeof x";
+        assert_eq!(run(&mut engine, cycle), "undefined");
+        let size = engine.realm().vm.globals.len();
+        assert_eq!(run(&mut engine, cycle), "undefined");
+        assert_eq!(engine.realm().vm.globals.len(), size);
+    }
+
+    #[test]
+    fn code_can_go_back_to_names_when_the_table_is_exchanged() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "var a = 1; let b = 2; \
+            function set(v) { a = v; b = v + 1; return a + b } set(1); set(2)";
+        assert_eq!(run(&mut engine, setup), "5");
+        let vm = &mut engine.realm_mut().vm;
+        vm.resolve_globals_by_name();
+        vm.globals.reverse();
+        let last = vm.globals.len() as u32 - 1;
+        for slot in vm.global_index.values_mut() {
+            *slot = last - *slot;
+        }
+        assert_eq!(run(&mut engine, "[set(3), a, b, set(4)].join()"), "7,3,4,9");
+        assert_eq!(run(&mut engine, "[a, b, globalThis.a].join()"), "4,5,4");
     }
 
     #[test]
