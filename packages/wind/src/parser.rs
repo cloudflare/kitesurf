@@ -21,6 +21,8 @@ pub use import_scripts::import_scripts_literals;
 
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
+use crate::string::StringArena;
+use crate::value::StringId;
 use lazy_state::LazyRefs;
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
@@ -48,8 +50,17 @@ fn has_lone_surrogate(units: &[u16]) -> bool {
     false
 }
 
+/// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
+/// Going through UTF-16 for all strings would take as long as reading the tokens.
+pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
+    match strings.latin1_to_utf8(id) {
+        Some(text) => (text, false),
+        None => parser_source(&strings.code_units(id)),
+    }
+}
+
 /// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
-pub(crate) fn parser_source(units: &[u16]) -> (String, bool) {
+fn parser_source(units: &[u16]) -> (String, bool) {
     if !has_lone_surrogate(units) {
         return (String::from_utf16_lossy(units), false);
     }
