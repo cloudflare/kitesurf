@@ -258,17 +258,33 @@ struct PairKey {
 
 #[derive(Clone, Copy, Debug)]
 struct WordShapeEntry {
+    variation_key: u64,
     word_start: u32,
     glyph_start: u32,
     font_id: u32,
     font_generation: u32,
     advance: f32,
-    word_len: u16,
-    glyph_len: u16,
-    flags: u8,
-    variation_key: u64,
+    /// Word length in bits 0..8, glyph length in bits 8..24, flags in bits 24..32.
+    packed: u32,
 }
-const _: () = assert!(size_of::<WordShapeEntry>() <= 40);
+const _: () = assert!(size_of::<WordShapeEntry>() <= 32);
+
+impl WordShapeEntry {
+    #[inline]
+    fn word_len(self) -> usize {
+        (self.packed & 0xff) as usize
+    }
+
+    #[inline]
+    fn glyph_len(self) -> usize {
+        ((self.packed >> 8) & 0xffff) as usize
+    }
+
+    #[inline]
+    fn flags(self) -> u8 {
+        (self.packed >> 24) as u8
+    }
+}
 
 #[inline]
 fn has_font_data(params: &ShapeRunParams<'_>) -> bool {
@@ -312,15 +328,16 @@ impl WordShapeCache {
     }
 
     #[inline]
-    fn word_str(&self, entry: WordShapeEntry) -> &str {
-        let s = entry.word_start as usize;
-        &self.word_buf[s..s + entry.word_len as usize]
+    fn word_matches(&self, entry: WordShapeEntry, text: &str) -> bool {
+        let start = entry.word_start as usize;
+        let end = start + entry.word_len();
+        self.word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
     }
 
     #[inline]
     fn glyph_slice(&self, entry: WordShapeEntry) -> &[ShapedGlyph] {
         let s = entry.glyph_start as usize;
-        &self.glyph_buf[s..s + entry.glyph_len as usize]
+        &self.glyph_buf[s..s + entry.glyph_len()]
     }
 
     #[inline]
@@ -333,9 +350,9 @@ impl WordShapeCache {
         let entry = *self.entries.get(&key)?;
         if entry.font_id != params.font_id
             || entry.font_generation != params.font_generation
-            || entry.flags != word_shape_flags(params)
+            || entry.flags() != word_shape_flags(params)
             || entry.variation_key != variation
-            || self.word_str(entry) != params.text
+            || !self.word_matches(entry, params.text)
         {
             return None;
         }
@@ -351,8 +368,7 @@ impl WordShapeCache {
         variation: u64,
     ) {
         let word = params.text;
-        let (Ok(word_len), Ok(glyph_len)) =
-            (u16::try_from(word.len()), u16::try_from(glyphs.len()))
+        let (Ok(word_len), Ok(glyph_len)) = (u8::try_from(word.len()), u16::try_from(glyphs.len()))
         else {
             return;
         };
@@ -374,16 +390,16 @@ impl WordShapeCache {
             local.cluster = local.cluster.saturating_sub(params.source_offset);
             self.glyph_buf.push(local);
         }
+        let flags = word_shape_flags(params);
+        let packed = u32::from(word_len) | (u32::from(glyph_len) << 8) | (u32::from(flags) << 24);
         let entry = WordShapeEntry {
+            variation_key: variation,
             word_start,
             glyph_start,
             font_id: params.font_id,
             font_generation: params.font_generation,
             advance,
-            word_len,
-            glyph_len,
-            flags: word_shape_flags(params),
-            variation_key: variation,
+            packed,
         };
         if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
             occupied.insert(entry);
@@ -410,17 +426,33 @@ impl WordShapeCache {
 
 #[derive(Clone, Copy, Debug)]
 struct WordAdvanceEntry {
+    variation_key: u64,
     word_start: u32,
     font_id: u32,
     font_generation: u32,
     unit_advance: f32,
     unit_trailing: f32,
-    word_len: u16,
-    trim_len: u16,
-    flags: u8,
-    variation_key: u64,
+    /// Word length in bits 0..8, flags in bits 8..16, trim length in bits 16..32.
+    packed: u32,
 }
-const _: () = assert!(size_of::<WordAdvanceEntry>() <= 40);
+const _: () = assert!(size_of::<WordAdvanceEntry>() <= 32);
+
+impl WordAdvanceEntry {
+    #[inline]
+    fn word_len(self) -> usize {
+        (self.packed & 0xff) as usize
+    }
+
+    #[inline]
+    fn flags(self) -> u8 {
+        ((self.packed >> 8) & 0xff) as u8
+    }
+
+    #[inline]
+    fn trim_len(self) -> usize {
+        (self.packed >> 16) as usize
+    }
+}
 
 #[derive(Debug)]
 struct WordAdvanceCache {
@@ -441,9 +473,10 @@ impl WordAdvanceCache {
     }
 
     #[inline]
-    fn word_str(&self, entry: WordAdvanceEntry) -> &str {
-        let s = entry.word_start as usize;
-        &self.word_buf[s..s + entry.word_len as usize]
+    fn word_matches(&self, entry: WordAdvanceEntry, text: &str) -> bool {
+        let start = entry.word_start as usize;
+        let end = start + entry.word_len();
+        self.word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
     }
 
     #[inline]
@@ -457,16 +490,16 @@ impl WordAdvanceCache {
         let entry = *self.entries.get(&key)?;
         if entry.font_id != params.font_id
             || entry.font_generation != params.font_generation
-            || entry.flags != word_shape_flags(params)
+            || entry.flags() != word_shape_flags(params)
             || entry.variation_key != variation
-            || self.word_str(entry) != params.text
+            || !self.word_matches(entry, params.text)
         {
             return None;
         }
         if trim_local_offset >= params.text.len() {
             return Some((entry.unit_advance, 0.0));
         }
-        if trim_local_offset == entry.trim_len as usize {
+        if trim_local_offset == entry.trim_len() {
             return Some((entry.unit_advance, entry.unit_trailing));
         }
         None
@@ -482,7 +515,7 @@ impl WordAdvanceCache {
         variation: u64,
     ) {
         let word = params.text;
-        let Ok(word_len) = u16::try_from(word.len()) else {
+        let Ok(word_len) = u8::try_from(word.len()) else {
             return;
         };
         let trim_len = u16::try_from(trim_local_offset).unwrap_or(u16::MAX);
@@ -493,16 +526,16 @@ impl WordAdvanceCache {
         }
         let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
         self.word_buf.push_str(word);
+        let flags = word_shape_flags(params);
+        let packed = u32::from(word_len) | (u32::from(flags) << 8) | (u32::from(trim_len) << 16);
         let entry = WordAdvanceEntry {
+            variation_key: variation,
             word_start,
             font_id: params.font_id,
             font_generation: params.font_generation,
             unit_advance,
             unit_trailing,
-            word_len,
-            trim_len,
-            flags: word_shape_flags(params),
-            variation_key: variation,
+            packed,
         };
         self.entries.insert(key, entry);
     }
