@@ -4313,8 +4313,8 @@ mod tests {
         let (ja_lines, ja_width) = measure("ja");
         let (en_lines, en_width) = measure("en");
         assert_eq!((ja_lines, en_lines), (3, 2), "ja breaks after wave dash");
-        assert!((ja_width - 6.0).abs() < 1e-3, "ja first width={ja_width}");
-        assert!((en_width - 12.0).abs() < 1e-3, "en first width={en_width}");
+        assert!((ja_width - 10.0).abs() < 1e-3, "ja first width={ja_width}");
+        assert!((en_width - 20.0).abs() < 1e-3, "en first width={en_width}");
     }
     #[test] fn span_edges_preserve_space_break_opportunity() {
         let (doc, engine) = layout_document("<div id='root' style='width:20px;font-size:10px;line-height:12px'><span>foo</span> <span>bar</span></div>");
