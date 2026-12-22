@@ -3016,7 +3016,8 @@ mod tests {
         );
         let image = rect_of(&doc, &engine, "image");
         let submit = rect_of(&doc, &engine, "submit");
-        close(image.width, submit.width);
+        // A 16px icon stands before the label.
+        close(image.width, submit.width + 16.0);
         close(image.height, submit.height);
         let empty = rect_of(&doc, &engine, "empty");
         close(empty.width, 0.0);
