@@ -854,10 +854,12 @@ impl<'a> Compiler<'a> {
             }
             MemberProp::Expr(key_expr) => {
                 let mark = self.temp_mark();
-                let obj = self.alloc_temp(span)?;
-                self.compile_expr_to(object, obj)?;
-                let key = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, key)?;
+                let obj = self.binary_left_operand(object, key_expr, dst, span)?;
+                let key = if obj == dst {
+                    self.operand_reg(key_expr)?.0
+                } else {
+                    self.operand_reg_or_scratch(key_expr, dst)?
+                };
                 self.emit_abc(Opcode::GetElem, dst, obj, key, span);
                 self.free_temps(mark);
                 Ok(())
@@ -967,12 +969,11 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
-        let cond = self.alloc_temp(span)?;
         if flipped {
-            self.compile_expr_to(id, cond)?;
+            let cond = self.operand_reg(id)?.0;
             self.emit_jmp_if_true_label(cond, label, span);
         } else {
-            self.compile_expr_to(expr, cond)?;
+            let cond = self.operand_reg(expr)?.0;
             self.emit_jmp_if_false_label(cond, label, span);
         }
         self.free_temps(mark);
