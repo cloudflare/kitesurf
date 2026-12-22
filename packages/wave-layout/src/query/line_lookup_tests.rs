@@ -153,6 +153,26 @@ fn every_node_in_a_line_is_found_without_searching_the_tree() {
 }
 
 #[test]
+fn an_inline_block_has_one_rect_after_its_layout_is_copied() {
+    let mut page = Page::new("<p>text <b>block</b></p><p class='edit'>text</p>", false);
+    let block = page.select("b")[0];
+    let rects = |page: &Page| client_rects(page.engine.fragments(), block, page.engine.scroll());
+    let before = rects(&page);
+    assert_eq!(before.len(), 1);
+    let edited = page.select(".edit")[0];
+    let Page { doc, text, engine } = &mut page;
+    let style = LocalName::from("style");
+    assert!(doc.set_attr(edited, style, NamespaceId::None, None, "width:90px"));
+    doc.resolve_styles();
+    let _ = engine.layout_document_incremental(doc, text);
+    assert!(
+        engine.last_cache_hits() > 0,
+        "the first paragraph is copied"
+    );
+    assert_eq!(rects(&page), before);
+}
+
+#[test]
 fn reshaped_text_is_found_without_searching_the_tree() {
     let body = format!("<div style='height:5000px'></div>{MIXED}");
     let mut page = Page::new(&body, true);

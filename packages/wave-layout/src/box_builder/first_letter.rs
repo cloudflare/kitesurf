@@ -290,7 +290,7 @@ impl Builder<'_> {
 
 fn text_slice(text: &str, range: Range<usize>, white_space: WhiteSpaceMode) -> TextSlice {
     let mut before = String::new();
-    collapse_whitespace_into(&text[..range.start], white_space, true, &mut before, None);
+    collapse_whitespace_into(&text[..range.start], white_space, false, &mut before, None);
     let offset = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     TextSlice {
         start: offset(range.start),
@@ -562,8 +562,8 @@ mod tests {
         }
 
         fn range(&self, text: NodeId, start: usize, end: usize) -> Vec<PhysicalRect> {
-            let (tree, scroll) = (self.engine.fragments(), self.engine.scroll());
-            query::text_range_rects(tree, text, start, end, scroll)
+            self.engine
+                .text_rects(&self.doc, &self.text, text, start..end)
         }
 
         fn hit(&self, x: f32, y: f32) -> Option<NodeId> {

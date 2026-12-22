@@ -153,6 +153,13 @@ export interface BuildDocumentOpts {
   ) => RuleStyleDeclarationStore;
   canonicalizePageSelectors?: (prelude: string) => string | undefined;
   getRectByAuthId?: (id: number) => AuthRectSnapshot | null;
+  getClientRectsByAuthId?: (id: number) => number[] | null;
+  getRangeRects?: (
+    startId: number,
+    startOffset: number,
+    endId: number,
+    endOffset: number,
+  ) => number[] | null;
   getScrollInfoByAuthId?: (id: number) => AuthScrollInfoSnapshot | null;
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
@@ -216,6 +223,8 @@ export let setCurrentUrl:
   | ((url: string, kind: UrlChangeKind, historyDelta?: number) => void)
   | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
+export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
+export let getRangeRects: BuildDocumentOpts["getRangeRects"];
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;
 export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot | null) | null =
   null;
@@ -663,6 +672,8 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getDocumentUrl = o && typeof o.getDocumentUrl === "function" ? o.getDocumentUrl : getCurrentUrl;
   setCurrentUrl = o && typeof o.setCurrentUrl === "function" ? o.setCurrentUrl : null;
   getRectByAuthId = o && typeof o.getRectByAuthId === "function" ? o.getRectByAuthId : null;
+  getClientRectsByAuthId = o?.getClientRectsByAuthId;
+  getRangeRects = o?.getRangeRects;
   getScrollInfoByAuthId =
     o && typeof o.getScrollInfoByAuthId === "function" ? o.getScrollInfoByAuthId : null;
   getOffsetMetricsByAuthId =

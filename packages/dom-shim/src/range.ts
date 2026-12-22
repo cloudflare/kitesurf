@@ -19,6 +19,7 @@ import {
   isElementNode,
   nodeFor,
   activeElement,
+  getRangeRects,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -37,7 +38,7 @@ import {
   selectionState,
   visibleInputValue,
 } from "./registries.js";
-import { makeDomRect, makeDomRectList } from "./element/rect.js";
+import { boundingRectOf, domRectListOf } from "./element/rect.js";
 import { cloneWrapper, type NodeBase } from "./node-base.js";
 import {
   ATTRIBUTE_NODE,
@@ -503,6 +504,20 @@ function rangeBounds(range: object): RangeBounds {
   return bounds;
 }
 
+// The page's layout numbers only the nodes of the page. A parsed document has ids of its own,
+// which would name other nodes there.
+function layoutId(node: BoundaryNode): number | null {
+  const id = "_id" in node && !hasParsedHandle(node) ? node._id : undefined;
+  return typeof id === "number" && id >= 0 ? id : null;
+}
+
+function rangeRects(range: object): number[] {
+  const { startContainer, startOffset, endContainer, endOffset } = rangeBounds(range);
+  const [start, end] = [layoutId(startContainer), layoutId(endContainer)];
+  if (start === null || end === null) return [];
+  return getRangeRects?.(start, startOffset, end, endOffset) ?? [];
+}
+
 const ABSTRACT_RANGE_TOKEN = Symbol("kitesurfAbstractRange");
 
 class AbstractRangeImpl implements Idl.AbstractRange {
@@ -710,30 +725,10 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
   }
   detach() {}
   getClientRects() {
-    const rect = this._approxRangeRect();
-    return makeDomRectList(rect ? [rect] : []);
+    return domRectListOf(rangeRects(this));
   }
   getBoundingClientRect() {
-    const rect = this._approxRangeRect();
-    return rect || makeDomRect(0, 0, 0, 0);
-  }
-  _approxRangeRect(): Idl.DOMRect | null {
-    let node: BoundaryNode | null = rangeBounds(this).startContainer;
-    if (node && node.nodeType === TEXT_NODE) {
-      node = node.parentNode;
-    }
-    if (
-      !node ||
-      !("getBoundingClientRect" in node) ||
-      typeof node.getBoundingClientRect !== "function"
-    ) {
-      return null;
-    }
-    try {
-      return node.getBoundingClientRect();
-    } catch {
-      return null;
-    }
+    return boundingRectOf(rangeRects(this));
   }
 
   compareBoundaryPoints(how: number, other: Idl.Range) {

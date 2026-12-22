@@ -12,7 +12,10 @@ use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
+mod text_rects;
+
 pub use crate::query_ext::*;
+pub(crate) use text_rects::RunText;
 
 #[derive(Clone, Debug, Default)]
 pub struct ScrollState {
@@ -685,13 +688,8 @@ fn collect_line_item_rect(
                 rects.push(r);
             }
         }
-        LineItem::AtomicBox { fragment_id, .. }
-            if tree.get(*fragment_id).and_then(|f| f.node_id) == Some(node) =>
-        {
-            if let Some(r) = absolute_border_rect(tree, *fragment_id, scroll) {
-                rects.push(r);
-            }
-        }
+        // The box of an atomic inline is a fragment of its own, so its rect is there already. A
+        // copied layout also finds the line by its node, and would give the box a second time.
         _ => {}
     }
 }
