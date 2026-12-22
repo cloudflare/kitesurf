@@ -225,3 +225,13 @@ fn rects_move_with_a_scroller_and_not_with_the_page() {
     let [x, y, width, height] = before[0];
     assert_rects(&read(), &[[x, y - 20.0, width, height]], "in the scroller");
 }
+
+#[test]
+fn a_range_in_svg_text_has_the_rect_of_the_text() {
+    let page = Page::new(
+        "<svg id=x width=200 height=50 style='display:block'><text x=5 y=20>abc</text></svg>",
+    );
+    let text = page.element("text");
+    assert!(text.len() == 1 && text[0][2] > 0.0, "{text:?}");
+    assert_rects(&page.range((&[0, 0], 0), (&[0, 0], 3)), &text, "its text");
+}
