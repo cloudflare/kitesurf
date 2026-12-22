@@ -40,7 +40,7 @@ impl SinglePass<'_> {
         self.expect_p(P::RParen)?;
         self.expect_p(P::LBrace)?;
         let end = self.new_label();
-        self.ctx_mut().break_stack.push((None, end, usize::MAX));
+        self.push_break_target(end, usize::MAX);
         let mut switch = Switch {
             subject,
             span,
@@ -62,7 +62,7 @@ impl SinglePass<'_> {
             }
             switch.falls_through = self.parse_clause_body()?;
         }
-        self.ctx_mut().break_stack.pop();
+        self.pop_break_target();
         self.finish_switch(&switch, end);
         Ok(())
     }
