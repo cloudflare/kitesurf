@@ -14,6 +14,9 @@ use crate::parser::ast::*;
 /// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
 const OWNED_IC_SLOT_LIMIT: usize = 192;
 
+/// Temp registers kept free above an array literal window for nested elements.
+const ARRAY_WINDOW_HEADROOM: usize = 32;
+
 impl<'a> Compiler<'a> {
     pub(crate) fn args_have_spread(&self, args: Range) -> bool {
         self.arena
@@ -156,7 +159,7 @@ impl<'a> Compiler<'a> {
             return self.emit_spread_array_chunked(dst, items, span);
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        if used + items.len() <= usize::from(MAX_LOCAL_REG) {
+        if used + items.len() + ARRAY_WINDOW_HEADROOM <= usize::from(MAX_LOCAL_REG) {
             return self.emit_array_literal(dst, elems, span);
         }
         self.emit_array_chunked(dst, items, span)

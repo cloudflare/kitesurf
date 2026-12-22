@@ -328,6 +328,70 @@ fn destructuring_declarators_reuse_iterator_registers() {
     }
 }
 
+#[test]
+fn row38_deep_nested_array_literal() {
+    let mut source = String::from("(function(){");
+    for index in 0..100 {
+        source.push_str(&format!("let v{index}={index};"));
+    }
+    source.push_str("var a=[");
+    let values: String = (0..179)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    source.push_str(&values);
+    source.push(',');
+    for _ in 0..60 {
+        source.push('[');
+    }
+    source.push('7');
+    for _ in 0..60 {
+        source.push(']');
+    }
+    source.push_str("];var n=0,x=a[179];while(Array.isArray(x)){x=x[0];n++;}return a.length+':'+x+':'+n+':'+v99;})()");
+    assert_eq!(eval(&source), "180:7:60:99");
+}
+
+#[test]
+fn row39_small_array_literal() {
+    let source = "var a=[1,2,3]; a.length+':'+a[0]+':'+a[2]";
+    assert_eq!(eval(source), "3:1:3");
+}
+
+#[test]
+fn small_array_literal_uses_window_new_array() {
+    let source = "var a=[1,2,3];";
+    let (chunks, atoms, id) = compile_source(source).expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("resident");
+    let mut new_arrays = 0;
+    let mut set_elem = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        let op = decode_op(word);
+        if op == Opcode::SetElem {
+            set_elem += 1;
+        }
+        if op == Opcode::Ext {
+            if decode_a(word) == ExtOp::NewArray as u8 {
+                let payload = body.code[pc + 1];
+                if (payload >> 8) != 0 {
+                    new_arrays += 1;
+                }
+            }
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
+    let _ = atoms;
+    assert_eq!(new_arrays, 1);
+    assert_eq!(set_elem, 0);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;
