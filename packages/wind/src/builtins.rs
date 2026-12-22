@@ -253,7 +253,7 @@ fn elements_from_values(values: &[Value]) -> ElementsKind {
     ElementsKind::PackedValues(values.to_vec())
 }
 
-fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
+pub(crate) fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }

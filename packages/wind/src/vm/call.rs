@@ -8,6 +8,7 @@ mod enter;
 mod forward;
 mod leave;
 mod native;
+mod rounds;
 mod start;
 pub(crate) mod instance;
 mod super_call;
@@ -129,6 +130,7 @@ pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::apply_arguments;
 pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
+pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };

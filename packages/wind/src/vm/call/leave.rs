@@ -10,14 +10,15 @@ use crate::value::{ChunkId, Value};
 use super::super::dispatch_cold::Pin;
 use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
+    FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
 };
 use super::super::{Vm, exception, upvalue};
 use super::{chunk_is_derived_ctor, instance};
 
-/// Frames that return to Rust, and those of traps. The answer of a trap still has to be checked,
-/// which can create objects, and only the slow path expects that.
-const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_TRAP;
+/// Frames that return to Rust, where the loop ends, and those whose value a built-in or the check
+/// after a trap needs first. Both of these can create objects, which only the slow path expects.
+const LEAVES_LOOP: u16 =
+    FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_TRAP | FRAME_IS_ROUND;
 
 /// Returns `value` to a caller in the same loop. `false` leaves everything as it was, and
 /// `return_value` takes over.

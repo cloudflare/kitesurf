@@ -620,7 +620,18 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
     if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
     }
-    if any_shape || header.shape == ShapeId::DICT {
+    // An object with an accessor of its own is a dictionary. Its entry is all there is to know, and
+    // the general search takes longer than most getters. A function can hide its `prototype`.
+    if header.shape == ShapeId::DICT && atom != vm.atom_prototype {
+        let dict = vm.heap.dicts.get_raw(header.aux);
+        if let Some(entry) = dict.and_then(|dict| dict.get(atom)) {
+            let calls = entry.flags.is_accessor() && !entry.value.is_empty();
+            return calls.then_some(Accessor {
+                getter: entry.value,
+                setter: entry.setter,
+            });
+        }
+    } else if any_shape || header.shape == ShapeId::DICT {
         match own_property_again(vm, id, header, atom) {
             Own::Found(Found::Accessor(accessor)) => return Some(accessor),
             Own::Found(Found::Data(_)) | Own::Other => return None,
