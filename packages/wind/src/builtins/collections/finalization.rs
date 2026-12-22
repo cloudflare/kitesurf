@@ -104,9 +104,13 @@ mod tests {
         let _ = engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
     }
 
+    fn engine() -> Engine {
+        Engine::with_options(crate::realm::RealmOptions { proposals: true }).expect("engine")
+    }
+
     #[test]
     fn cleanup_runs_at_the_job_boundary_with_rooted_holdings() {
-        let mut engine = Engine::new().expect("engine");
+        let mut engine = engine();
         let setup = "var log = []; \
             var registry = new FinalizationRegistry(function (held) { log.push(held.name); }); \
             (function () { \
@@ -120,7 +124,7 @@ mod tests {
 
     #[test]
     fn unregister_drops_collected_cells_before_their_job() {
-        let mut engine = Engine::new().expect("engine");
+        let mut engine = engine();
         let setup = "var log = []; var token = {}; \
             var registry = new FinalizationRegistry(function (held) { log.push(held); }); \
             (function () { registry.register({}, 'x', token); registry.register({}, 'y'); })();";
@@ -133,7 +137,7 @@ mod tests {
 
     #[test]
     fn cleanup_some_delivers_collected_cells_reentrantly() {
-        let mut engine = Engine::new().expect("engine");
+        let mut engine = engine();
         let setup = "var log = []; \
             var registry = new FinalizationRegistry(function (held) { log.push('job' + held); }); \
             (function () { \
@@ -162,13 +166,15 @@ mod tests {
             try { proto.cleanupSome.call({}); } catch (e) { errors.push(e instanceof TypeError); } \
             [errors.join(), proto.cleanupSome.name, proto.cleanupSome.length, \
                 Object.getOwnPropertyNames(registry).length].join('|')";
-        let result = crate::eval_fresh(source).expect("script");
+        let result =
+            crate::eval_fresh_with_options(source, crate::realm::RealmOptions { proposals: true })
+                .expect("script");
         assert_eq!(result, "true,true,true,true|cleanupSome|0|0");
     }
 
     #[test]
     fn cleanup_some_rethrows_and_keeps_the_remaining_cells() {
-        let mut engine = Engine::new().expect("engine");
+        let mut engine = engine();
         let setup = "var registry = new FinalizationRegistry(function () {}); \
             (function () { registry.register({}, 1); registry.register({}, 2); })();";
         collect_after(&mut engine, setup);
@@ -181,7 +187,7 @@ mod tests {
 
     #[test]
     fn throwing_cleanup_job_returns_its_error_and_keeps_later_jobs_queued() {
-        let mut engine = Engine::new().expect("engine");
+        let mut engine = engine();
         let bad = "var log = []; \
             var bad = new FinalizationRegistry(function (held) { \
                 log.push('bad' + held); \

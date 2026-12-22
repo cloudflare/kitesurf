@@ -8,7 +8,6 @@ use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ProxyData, SlabClass};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId};
-use crate::parser::parse_script;
 use crate::value::{ShapeId, Value};
 use crate::vm::{Vm, get_property};
 use crate::host::HostHooks;
@@ -240,7 +239,8 @@ fn js_quote(text: &str) -> String {
 
 fn install_script(vm: &mut Vm, source: &str) -> Res<Value> {
     let chunk = {
-        let program = parse_script(source, &mut vm.atoms, true)?;
+        let program =
+            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, true, vm.proposals)?;
         let heap = &mut vm.heap;
         let atoms = &mut vm.atoms;
         crate::compiler::compile_script(&program, heap, atoms, &mut vm.chunks, true)?

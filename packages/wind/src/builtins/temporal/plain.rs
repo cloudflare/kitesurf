@@ -89,19 +89,21 @@ fn add_proto_metadata(vm: &mut Vm, proto: ObjectId, name: &str) {
         tag_value,
         crate::shape::PropertyFlags::CONFIGURABLE,
     );
-    let primitive_atom =
-        crate::atom::Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
-    let native = vm.register_native(primitive_atom, to_primitive);
-    crate::builtins::object::set_function_meta(vm, native, "[Symbol.toPrimitive]", 1);
-    super::mark_non_ctor(vm, native);
-    vm.root_temp(native);
-    let _ = crate::builtins::object::define_data(
-        vm,
-        proto,
-        primitive_atom,
-        native,
-        super::METHOD_FLAGS,
-    );
+    if vm.proposals {
+        let primitive_atom =
+            crate::atom::Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
+        let native = vm.register_native(primitive_atom, to_primitive);
+        crate::builtins::object::set_function_meta(vm, native, "[Symbol.toPrimitive]", 1);
+        super::mark_non_ctor(vm, native);
+        vm.root_temp(native);
+        let _ = crate::builtins::object::define_data(
+            vm,
+            proto,
+            primitive_atom,
+            native,
+            super::METHOD_FLAGS,
+        );
+    }
     vm.exit_roots(base);
 }
 

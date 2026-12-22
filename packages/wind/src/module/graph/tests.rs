@@ -3,10 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use crate::parser::parse_module;
+use crate::parser::parse_module_with_proposals;
 type Src = (&'static str, Option<&'static str>, &'static str);
 fn info(src: &str, atoms: &mut AtomTable) -> ModuleStaticInfo {
-    let p = parse_module(src, atoms).expect("parse");
+    let p = parse_module_with_proposals(src, atoms, true).expect("parse");
     extract_module_info(&p, atoms).expect("extract")
 }
 fn src_of(s: &[Src], url: &str, mt: Option<&str>) -> &'static str {

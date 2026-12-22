@@ -27,7 +27,7 @@ use crate::builtins::number_ops::number_to_string;
 use crate::realm::RealmSnapshot;
 use crate::vm::Vm;
 
-pub use crate::realm::{Intrinsics, Realm, RealmSnapshot as Snapshot};
+pub use crate::realm::{Intrinsics, Realm, RealmOptions, RealmSnapshot as Snapshot};
 
 /// Upper bound on microtasks drained after one standalone script evaluation.
 const MAX_MICROTASK_STEPS: usize = 4096;
@@ -82,7 +82,12 @@ pub struct Engine {
 impl Engine {
     /// Creates an engine from the shared prebuilt realm snapshot.
     pub fn new() -> Result<Self, JsError> {
-        let snapshot = RealmSnapshot::shared()?;
+        Self::with_options(crate::realm::RealmOptions::default())
+    }
+
+    /// Creates an engine with the given realm options.
+    pub fn with_options(options: crate::realm::RealmOptions) -> Result<Self, JsError> {
+        let snapshot = RealmSnapshot::shared_with(options)?;
         Ok(Self::from_snapshot(snapshot))
     }
 
@@ -140,7 +145,15 @@ impl Engine {
 
 /// Evaluates `src` in a fresh realm cloned from the shared snapshot.
 pub fn eval_fresh(src: &str) -> Result<String, JsError> {
-    let snapshot = RealmSnapshot::shared()?;
+    eval_fresh_with_options(src, crate::realm::RealmOptions::default())
+}
+
+/// Evaluates `src` in a fresh realm with the given options.
+pub fn eval_fresh_with_options(
+    src: &str,
+    options: crate::realm::RealmOptions,
+) -> Result<String, JsError> {
+    let snapshot = RealmSnapshot::shared_with(options)?;
     let mut engine = Engine::from_snapshot(snapshot);
     engine.eval_script(src)
 }

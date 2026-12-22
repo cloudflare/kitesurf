@@ -658,11 +658,12 @@ mod tests {
     use crate::error::ErrorKind;
 
     fn eval(source: &str) -> String {
-        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+        crate::eval_fresh_with_options(source, crate::RealmOptions { proposals: true })
+            .unwrap_or_else(|error| panic!("{source}: {error}"))
     }
 
     fn failure(source: &str) -> ErrorKind {
-        match crate::eval_fresh(source) {
+        match crate::eval_fresh_with_options(source, crate::RealmOptions { proposals: true }) {
             Ok(value) => panic!("{source}: expected error, got {value}"),
             Err(error) => error.kind,
         }

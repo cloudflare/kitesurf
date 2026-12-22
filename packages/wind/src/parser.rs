@@ -223,11 +223,26 @@ pub(crate) struct Parser<'a> {
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: FxHashSet<u64>,
     pub(crate) decode_surrogates: bool,
+    pub(crate) proposals: bool,
 }
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
     parse_script_inner(source, atoms, strict, EvalRules::default()).map_err(PError::into_inner)
+}
+
+/// Parses a script, enabling or disabling proposal syntax.
+pub fn parse_script_with_proposals(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    proposals: bool,
+) -> Result<Program, JsError> {
+    let rules = EvalRules {
+        proposals,
+        ..EvalRules::default()
+    };
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
 /// Parses a script whose parser input may carry lone-surrogate placeholders.
@@ -236,9 +251,11 @@ pub(crate) fn parse_script_with_placeholders(
     atoms: &mut AtomTable,
     strict: bool,
     decode_surrogates: bool,
+    proposals: bool,
 ) -> Result<Program, JsError> {
     let rules = EvalRules {
         decode_surrogates,
+        proposals,
         ..EvalRules::default()
     };
     parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
@@ -252,6 +269,7 @@ pub(crate) struct EvalRules {
     pub(crate) class_init: bool,
     pub(crate) privates: Vec<Atom>,
     pub(crate) decode_surrogates: bool,
+    pub(crate) proposals: bool,
 }
 
 pub(crate) fn parse_direct_eval(
@@ -275,16 +293,27 @@ fn parse_script_inner(
     parser.ctx.class_init = rules.class_init;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
+    parser.proposals = rules.proposals;
     parser.parse_script_program()
 }
 
 /// Parses an ES module (always strict).
 pub fn parse_module(source: &str, atoms: &mut AtomTable) -> Result<Program, JsError> {
-    parse_module_inner(source, atoms).map_err(PError::into_inner)
+    parse_module_inner(source, atoms, false).map_err(PError::into_inner)
 }
 
-fn parse_module_inner(source: &str, atoms: &mut AtomTable) -> PResult<Program> {
+/// Parses an ES module, enabling or disabling proposal syntax.
+pub fn parse_module_with_proposals(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+) -> Result<Program, JsError> {
+    parse_module_inner(source, atoms, proposals).map_err(PError::into_inner)
+}
+
+fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> PResult<Program> {
     let mut parser = Parser::new(source, atoms, true, true)?;
+    parser.proposals = proposals;
     parser.parse_module_program()
 }
 
@@ -386,6 +415,7 @@ impl<'a> Parser<'a> {
             eval_privates: Vec::new(),
             failed_arrows: FxHashSet::default(),
             decode_surrogates: false,
+            proposals: false,
         })
     }
 

@@ -24,7 +24,8 @@ impl HostHooks<Vm> for NumberHost {
 }
 
 fn eval_with_host_object(source: &str) -> String {
-    let mut realm = Realm::new().expect("realm");
+    let mut realm =
+        Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
     let object = realm.vm.alloc_host_object(HostHandle::new(41), false);
     let atom = realm.vm.intern("hostObj");
     realm.vm.declare_global(atom, object, true);

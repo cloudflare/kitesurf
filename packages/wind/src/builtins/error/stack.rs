@@ -6,52 +6,321 @@
 
 use smallvec::SmallVec;
 
-use crate::builtins::{R, sval, to_text};
-use crate::heap::{FLAG_EXOTIC, StackTraceData, payload_index};
-use crate::host::HostHooks;
+use crate::builtins::object::{define_accessor, get_global, own_entry};
+use crate::builtins::{R, arg, err, sval, to_text};
+use crate::error::ErrorKind;
+use crate::heap::{
+    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackTraceData, payload_index,
+};
+use crate::host::{HostHooks, PropDesc};
+use crate::realm::Intrinsics;
 use crate::value::{ChunkId, ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
 const MAX_STACK_FRAMES: usize = 64;
+const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
+
+enum StackLimit {
+    Disabled,
+    Frames(usize),
+}
+
+fn stack_limit(vm: &mut Vm) -> StackLimit {
+    let Some(error) = get_global(vm, "Error") else {
+        return StackLimit::Disabled;
+    };
+    let Some(id) = error.as_object() else {
+        return StackLimit::Disabled;
+    };
+    let atom = vm.atoms.intern("stackTraceLimit");
+    let Some(entry) = own_entry(vm, id, atom) else {
+        return StackLimit::Disabled;
+    };
+    if entry.flags.is_accessor() || !entry.value.is_number() {
+        return StackLimit::Disabled;
+    }
+    let limit = entry.value.as_f64().unwrap_or(f64::NAN);
+    if limit.is_nan() || limit <= 0.0 {
+        return StackLimit::Frames(0);
+    }
+    if limit.is_infinite() || limit >= MAX_STACK_FRAMES as f64 {
+        return StackLimit::Frames(MAX_STACK_FRAMES);
+    }
+    StackLimit::Frames(limit.trunc() as usize)
+}
+
+fn page_frames(vm: &Vm) -> SmallVec<[ChunkId; 8]> {
+    let innermost = vm.frames.iter().rev().map(|frame| frame.chunk);
+    innermost.filter(|&chunk| !vm.chunks.is_builtin(chunk)).collect()
+}
+
+fn limited_frames(vm: &Vm, limit: usize) -> SmallVec<[ChunkId; 8]> {
+    page_frames(vm).into_iter().take(limit).collect()
+}
+
+fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> SmallVec<[ChunkId; 8]> {
+    let frames = page_frames(vm);
+    if constructor_opt.is_undefined() {
+        return frames.into_iter().take(limit).collect();
+    }
+    let chunk = constructor_opt
+        .as_object()
+        .and_then(|id| closure_chunk(vm, id));
+    let Some(chunk) = chunk else {
+        return SmallVec::new();
+    };
+    let Some(index) = frames.iter().position(|&item| item == chunk) else {
+        return SmallVec::new();
+    };
+    frames[index + 1..].iter().copied().take(limit).collect()
+}
+
+fn closure_chunk(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+}
+
+fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_EXOTIC != 0 {
+        vm.heap.stack_traces.free_raw(payload_index(&header));
+        let mut next = header;
+        next.payload = 0;
+        next.flags &= !FLAG_EXOTIC;
+        vm.heap.set_header(id, &next);
+    }
+    if header.flags & FLAG_TRACE != 0
+        && let Some(slot) = vm.heap.stack_trace_objects.remove(&id)
+    {
+        vm.heap.stack_traces.free_raw(slot);
+        let mut next = vm.heap.header(id);
+        next.flags &= !FLAG_TRACE;
+        vm.heap.set_header(id, &next);
+    }
+}
+
+fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<SmallVec<[ChunkId; 8]>>) {
+    free_existing_trace(vm, id);
+    let Some(frames) = frames else {
+        return;
+    };
+    let slot = vm.heap.stack_traces.alloc_raw(StackTraceData::Frames(frames));
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
+        let mut next = header;
+        next.payload = u64::from(slot);
+        next.flags |= FLAG_EXOTIC;
+        vm.heap.set_header(id, &next);
+    } else {
+        vm.heap.stack_trace_objects.insert(id, slot);
+        let mut next = header;
+        next.flags |= FLAG_TRACE;
+        vm.heap.set_header(id, &next);
+    }
+}
+
+fn stack_accessors(vm: &Vm) -> Option<(Value, Value)> {
+    let get = vm.intrinsics.error_stack_getter?;
+    let set = vm.intrinsics.error_stack_setter?;
+    Some((Value::from_object(get), Value::from_object(set)))
+}
+
+fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
+    let Some((get, set)) = stack_accessors(vm) else {
+        return;
+    };
+    let atom = vm.atoms.intern("stack");
+    let _ = define_accessor(vm, id, atom, get, set, false, true);
+}
 
 /// Marks `id` as an error and keeps the running frames on it. Chunk ids are never reused and
 /// their names and URLs outlive eviction, so an error nobody inspects costs no text.
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
-    let trace = StackTraceData::Frames(running_frames(vm));
-    if let Some(slot) = trace_slot(vm, id) {
-        vm.heap.stack_traces.free_raw(slot);
-    }
     let mut header = vm.heap.header(id);
-    header.payload = u64::from(vm.heap.stack_traces.alloc_raw(trace));
-    header.flags |= FLAG_EXOTIC;
+    header.flags |= FLAG_ERROR;
     vm.heap.set_header(id, &header);
+    let frames = match stack_limit(vm) {
+        StackLimit::Disabled => None,
+        StackLimit::Frames(limit) => Some(limited_frames(vm, limit)),
+    };
+    store_trace(vm, id, frames);
+    install_error_accessor(vm, id);
 }
 
-fn running_frames(vm: &Vm) -> SmallVec<[ChunkId; 8]> {
-    let innermost = vm.frames.iter().rev().map(|frame| frame.chunk);
-    let page = innermost.filter(|&chunk| !vm.chunks.is_builtin(chunk));
-    page.take(MAX_STACK_FRAMES).collect()
+fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_EXOTIC != 0 {
+        let slot = payload_index(&header);
+        if let Some(trace) = vm.heap.stack_traces.get_raw_mut(slot) {
+            *trace = StackTraceData::Override(value);
+            return;
+        }
+    }
+    if header.flags & FLAG_TRACE != 0
+        && let Some(&slot) = vm.heap.stack_trace_objects.get(&id)
+        && let Some(trace) = vm.heap.stack_traces.get_raw_mut(slot)
+    {
+        *trace = StackTraceData::Override(value);
+        return;
+    }
+    let slot = vm.heap.stack_traces.alloc_raw(StackTraceData::Override(value));
+    if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
+        let mut next = header;
+        next.payload = u64::from(slot);
+        next.flags |= FLAG_EXOTIC;
+        vm.heap.set_header(id, &next);
+    } else {
+        vm.heap.stack_trace_objects.insert(id, slot);
+        let mut next = header;
+        next.flags |= FLAG_TRACE;
+        vm.heap.set_header(id, &next);
+    }
+}
+
+pub(crate) fn stack_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let Some(id) = this.as_object() else {
+        return Err(err(ErrorKind::TypeError, "get stack requires an object"));
+    };
+    read(vm, host, id)
+}
+
+pub(crate) fn stack_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let Some(id) = this.as_object() else {
+        return Err(err(ErrorKind::TypeError, "set stack requires an object"));
+    };
+    let value = arg(args, 0);
+    let stack_atom = vm.atoms.intern("stack");
+    let stack_value = sval(vm, "stack");
+    vm.root_temp(stack_value);
+    let desc = crate::vm::get_own_property_desc(vm, host, this, stack_value)?;
+    if let Some(own) = desc {
+        if own.get.is_some() || own.set.is_some() {
+            if !own.set.is_some_and(|setter| crate::builtins::object::is_callable(vm, setter)) {
+                return Err(err(ErrorKind::TypeError, "stack has no setter"));
+            }
+            if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
+                store_override(vm, id, value);
+                return Ok(Value::UNDEFINED);
+            }
+            if let Some(setter) = own.set {
+                vm.call_value(setter, this, &[value], host)?;
+            }
+            return Ok(Value::UNDEFINED);
+        }
+        if !crate::builtins::reflect::object_set(vm, host, this, stack_atom, value, this)? {
+            return Err(err(ErrorKind::TypeError, "cannot set stack"));
+        }
+    } else {
+        let prop = PropDesc::data(value, true, true, true);
+        if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
+            return Err(err(ErrorKind::TypeError, "cannot define stack"));
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn capture_stack_trace(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let Some(id) = arg(args, 0).as_object() else {
+        return Err(err(ErrorKind::TypeError, "invalid_argument"));
+    };
+    let Some((get, set)) = stack_accessors(vm) else {
+        return Err(err(ErrorKind::InternalError, "stack accessors missing"));
+    };
+    let atom = vm.atoms.intern("stack");
+    let desc = PropDesc::accessor(get, set, false, true);
+    let target = Value::from_object(id);
+    vm.root_temp(target);
+    if !crate::builtins::reflect::object_define_own(vm, host, target, atom, &desc)? {
+        return Err(err(
+            ErrorKind::TypeError,
+            "Cannot define property stack, object is not extensible",
+        ));
+    }
+    let constructor_opt = arg(args, 1);
+    let frames = match stack_limit(vm) {
+        StackLimit::Disabled => None,
+        StackLimit::Frames(limit) => Some(constructor_frames(vm, constructor_opt, limit)),
+    };
+    store_trace(vm, id, frames);
+    Ok(Value::UNDEFINED)
+}
+
+/// Installs the shared stack accessors, `Error.captureStackTrace`, and `Error.stackTraceLimit`.
+pub(crate) fn install_handlers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    error_ctor: Value,
+    intrinsics: &mut Intrinsics,
+) {
+    let stack_atom = vm.atoms.intern("stack");
+    let getter = vm.register_native(stack_atom, stack_getter);
+    crate::builtins::object::set_function_meta(vm, getter, "", 0);
+    let setter = vm.register_native(stack_atom, stack_setter);
+    crate::builtins::object::set_function_meta(vm, setter, "", 1);
+    vm.root_temp(getter);
+    vm.root_temp(setter);
+    intrinsics.error_stack_getter = getter.as_object();
+    intrinsics.error_stack_setter = setter.as_object();
+    let Some(ctor_id) = error_ctor.as_object() else {
+        return;
+    };
+    let capture_atom = vm.atoms.intern("captureStackTrace");
+    let capture_fn = vm.register_native(capture_atom, capture_stack_trace);
+    crate::builtins::object::set_function_meta(vm, capture_fn, "captureStackTrace", 2);
+    let mutable = crate::shape::PropertyFlags::WRITABLE
+        .union(crate::shape::PropertyFlags::CONFIGURABLE);
+    let _ = crate::builtins::object::define_data(
+        vm,
+        ctor_id,
+        capture_atom,
+        capture_fn,
+        mutable,
+    );
+    let _ = host;
+}
+
+pub(crate) const fn default_stack_trace_limit() -> i32 {
+    DEFAULT_STACK_TRACE_LIMIT as i32
 }
 
 /// Returns the stack text of error `id`, fixing it on the first read. The header is read then
 /// and not at construction, so a name assigned by a subclass constructor still leads it.
 pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Value> {
-    if let Some(&StackTraceData::Text(text)) = trace_of(vm, id) {
-        return Ok(Value::from_string(text));
+    match trace_of(vm, id) {
+        None => return Ok(Value::UNDEFINED),
+        Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
+        Some(&StackTraceData::Override(value)) => return Ok(value),
+        Some(StackTraceData::Frames(_)) => {}
     }
     let error = Value::from_object(id);
     let name = header_part(vm, host, error, "name", "Error")?;
     let message = header_part(vm, host, error, "message", "")?;
-    let running;
     let frames = match trace_of(vm, id) {
         Some(StackTraceData::Frames(frames)) => frames,
-        // A name getter may have read the stack itself; that read already fixed the
-        // text and dropped the frames, so rendering again would lose them.
         Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
-        None => {
-            running = running_frames(vm);
-            &running
-        }
+        Some(&StackTraceData::Override(value)) => return Ok(value),
+        None => return Ok(Value::UNDEFINED),
     };
     let with_frames = name != "SuppressedError";
     let mut text = name;
@@ -74,6 +343,9 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
 
 fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     let header = vm.heap.header(id);
+    if header.flags & FLAG_TRACE != 0 {
+        return vm.heap.stack_trace_objects.get(&id).copied();
+    }
     (header.flags & FLAG_EXOTIC != 0).then(|| payload_index(&header))
 }
 
@@ -107,9 +379,6 @@ fn append_frames(vm: &Vm, frames: &[ChunkId], text: &mut String) {
             text.push_str(url);
             text.push_str(":1:1)");
         }
-    }
-    if frames.is_empty() {
-        text.push_str("\n    at <main>");
     }
 }
 
@@ -378,12 +647,54 @@ mod tests {
     }
 
     #[test]
+    fn stack_is_an_own_lazy_accessor_limited_by_stack_trace_limit() {
+        let shape = "var e = new Error('x'); var d = Object.getOwnPropertyDescriptor(e, 'stack'); \
+                     [Object.getOwnPropertyNames(e).join(','), typeof d.get, d.get.name, d.get.length, \
+                      d.set.name, d.set.length, d.writable, d.enumerable, d.configurable, \
+                      Object.hasOwn(Error.prototype, 'stack'), \
+                      Object.hasOwn(Error.prototype, Symbol.toStringTag), \
+                      Object.prototype.toString.call(e), \
+                      Object.prototype.toString.call(Error.prototype), \
+                      String(Error.stackTraceLimit), Error.captureStackTrace.name, \
+                      Error.captureStackTrace.length].join('|')";
+        assert_eq!(
+            crate::eval_fresh(shape).expect("shape"),
+            "stack,message|function||0||1||false|true|false|false|[object Error]|[object Object]|10|captureStackTrace|2"
+        );
+        let limited = "Error.stackTraceLimit = 3; \
+                       function deep(n) { return n ? deep(n - 1) : new Error('d') } \
+                       [deep(30).stack.split('\\n').length - 1, \
+                        (Error.stackTraceLimit = 0, new Error('z').stack), \
+                        (Error.stackTraceLimit = undefined, typeof new Error('z').stack), \
+                        (Error.stackTraceLimit = 10, 'ok')].join('|')";
+        assert_eq!(
+            crate::eval_fresh(limited).expect("limit"),
+            "3|Error: z|undefined|ok"
+        );
+        let replaced = "var e = new Error('x'); e.stack = 42; e.stack";
+        assert_eq!(crate::eval_fresh(replaced).expect("override"), "42");
+        let captured = "var o = {}; Error.captureStackTrace(o); \
+                        [Object.getOwnPropertyNames(o).join(','), typeof o.stack, \
+                         Object.prototype.toString.call(o), Error.isError(o)].join('|')";
+        assert_eq!(
+            crate::eval_fresh(captured).expect("capture"),
+            "stack|string|[object Object]|false"
+        );
+        let frozen = "try { Error.captureStackTrace(Object.freeze({})); 'none' } \
+                      catch (e) { e.name }";
+        assert_eq!(crate::eval_fresh(frozen).expect("frozen"), "TypeError");
+        let invalid = "try { Error.captureStackTrace(5); 'none' } catch (e) { e.name }";
+        assert_eq!(crate::eval_fresh(invalid).expect("invalid"), "TypeError");
+    }
+
+    #[test]
     fn deep_stacks_keep_the_innermost_frames() {
-        let recurse = "function leaf() { return new Error('m') } \
+        let recurse = "Error.stackTraceLimit = Infinity; \
+                       function leaf() { return new Error('m') } \
                        function down(n) { return n ? down(n - 1) : leaf() } saved = down(300)";
         let count = "saved.stack.split('\\n').length - 1 + saved.stack.slice(8, 32)";
         assert_eq!(after(recurse, count), "64\n    at leaf\n    at down");
-        let overflow = "function forever() { forever() } \
+        let overflow = "Error.stackTraceLimit = Infinity; function forever() { forever() } \
                         try { forever() } catch (e) { saved = e }";
         let read = "saved.name + '|' + (saved.stack.split('\\n    at forever').length - 1)";
         assert_eq!(after(overflow, read), "RangeError|64");

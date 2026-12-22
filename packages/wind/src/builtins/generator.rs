@@ -171,6 +171,10 @@ fn native_mark_non_constructible(
         header.flags =
             (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
         vm.heap.set_header(id, &header);
+        let prototype_atom = vm.atoms.intern("prototype");
+        if crate::builtins::object::own_entry(vm, id, prototype_atom).is_some() {
+            crate::vm::property_cold::forget_own_property(vm, id, prototype_atom);
+        }
     }
     Ok(Value::UNDEFINED)
 }
@@ -203,13 +207,20 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let source_fn = vm.register_native(source_atom, native_set_function_source);
     vm.declare_global(source_atom, source_fn, true);
     let mut prelude = String::with_capacity(
-        prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
+        prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len() + 32,
     );
+    prelude.push_str(if vm.proposals {
+        "var __ks_proposals = true;\n"
+    } else {
+        "var __ks_proposals = false;\n"
+    });
     prelude.push_str(prelude::ITERATOR_PRELUDE_CORE);
     prelude.push_str(sequencing::ITERATOR_PRELUDE_SEQUENCING);
     let result = vm
         .eval_source(&prelude, &mut host)
         .expect("iterator prelude compiles");
+    let proposals_atom = vm.atoms.intern("__ks_proposals");
+    vm.remove_global(proposals_atom);
     vm.remove_global(is_proxy_atom);
     vm.remove_global(mark_atom);
     vm.remove_global(slot_get_atom);
@@ -238,7 +249,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         mark_dynamic_ctor(vm, ctor);
     }
     let async_from_sync_proto = prelude_entry(vm, &mut host, result, 4, "async from sync proto");
-    let async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
+    let _async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
     let wrap_async_gen = prelude_entry(vm, &mut host, result, 6, "async wrap helper");
     let try_call = prelude_entry(vm, &mut host, result, 7, "try call helper");
     let try_get = prelude_entry(vm, &mut host, result, 8, "try get helper");
@@ -247,8 +258,6 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let async_from_sync_create = prelude_entry(vm, &mut host, result, 11, "async from sync create");
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
-    let async_ctor_atom = vm.atoms.intern("AsyncGeneratorFunction");
-    vm.declare_global(async_ctor_atom, async_gen_ctor, true);
     let hidden = [
         (GENERATOR_PROTO_GLOBAL, generator_proto),
         ("__ks_async_gen_proto", async_gen_proto),
@@ -293,7 +302,8 @@ mod tests {
     use crate::vm::ops;
 
     fn make_realm() -> Realm {
-        let mut realm = Realm::new().expect("realm");
+        let mut realm =
+            Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
         vm.installing_builtins = true;
         install_iterator_builtins(&mut vm);

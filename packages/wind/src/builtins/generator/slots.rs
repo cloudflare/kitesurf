@@ -15,19 +15,25 @@ use crate::vm::Vm;
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 /// Hidden slot kind marking an iterator result produced by async `yield*`.
 pub(crate) const DELEGATE_YIELD_KIND: i32 = 4;
-const KIND_NAMES: [&str; 5] = [
+const KIND_NAMES: [&str; 6] = [
     "\0ksIterHelperSlot",
     "\0ksIterWrapSlot",
     "\0ksAsyncGenSlot",
     "\0ksAsyncFromSyncSlot",
     "\0ksDelegateYieldSlot",
+    "\0ksGeneratorIntrinsics",
 ];
+
+/// Returns a private hidden-slot atom for `name`, invisible to property reflection.
+pub(crate) fn hidden_slot_atom(vm: &mut Vm, name: &str) -> Atom {
+    let raw = vm.atoms.intern(name);
+    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
 
 /// Returns the hidden own-slot atom for `kind`, or `None` when the kind is unknown.
 pub(crate) fn slot_atom(vm: &mut Vm, kind: i32) -> Option<Atom> {
     let name = *KIND_NAMES.get(usize::try_from(kind).ok()?)?;
-    let raw = vm.atoms.intern(name);
-    Some(Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT)))
+    Some(hidden_slot_atom(vm, name))
 }
 
 fn receiver_object(vm: &Vm, value: Value) -> Option<ObjectId> {

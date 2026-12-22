@@ -346,6 +346,12 @@ impl Parser<'_> {
         let deferred = self.at_contextual("defer")
             && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star));
         if deferred {
+            if !self.proposals {
+                return Err(JsError::syntax(
+                    "Import phase syntax is not supported",
+                    self.cur.span,
+                ));
+            }
             self.bump()?;
             self.expect_punct(Punct::Star)?;
             self.expect_contextual("as")?;

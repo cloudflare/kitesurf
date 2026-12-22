@@ -13,7 +13,7 @@ use crate::error::{ErrorKind, JsError, Span};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo, extract_module_info};
 use crate::module::namespace::mangle_atom;
 use crate::parser::ast::{ExportDecl, ImportSpecifier, ModuleItem, Program, StmtKind, VarKind};
-use crate::parser::parse_module;
+use crate::parser::parse_module_with_proposals;
 use crate::value::{ChunkId, Value};
 use crate::vm::{Vm, decode_extop};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -92,7 +92,7 @@ pub(crate) fn compile_source(
     vm: &mut Vm,
     source: &str,
 ) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
-    let program = parse_module(source, &mut vm.atoms)?;
+    let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let info = extract_module_info(&program, &mut vm.atoms)?;
     let immutable = collect_immutable(&program);
     let (link, body) =

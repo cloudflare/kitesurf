@@ -70,7 +70,7 @@ impl ModuleSourceLoader for Loader {
 }
 
 pub(super) fn realm() -> Realm {
-    Realm::new().expect("realm")
+    Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm")
 }
 
 pub(super) struct QueuedImport {

@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 use wind::builtins::promise::drain_microtasks;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
-use wind::realm::Realm;
+use wind::realm::{Realm, RealmOptions};
 use wind::value::{ShapeId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
 use wind::SlabClass;
@@ -344,7 +344,7 @@ fn run_agent_thread(shared: Arc<AgentShared>, receiver: Receiver<BroadcastMsg>, 
     IN_AGENT_THREAD.with(|flag| flag.set(true));
     AGENT_LEFT.with(|flag| flag.set(false));
     let mut host = RealmHost;
-    let Ok(mut realm) = Realm::new() else {
+    let Ok(mut realm) = Realm::with_options(RealmOptions { proposals: true }) else {
         return;
     };
     if install_agent(&mut realm.vm, &mut host).is_err() {

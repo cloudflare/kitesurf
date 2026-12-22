@@ -268,6 +268,8 @@ pub struct Vm {
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
     pub(crate) next_private_key: u32,
+    /// Whether proposal builtins and syntax are available in this realm.
+    pub proposals: bool,
 }
 
 impl Default for Vm {
@@ -322,6 +324,7 @@ impl Vm {
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
             next_private_key: 1,
+            proposals: false,
         }
     }
 
@@ -704,7 +707,12 @@ impl Vm {
             ) {
             result?
         } else {
-            let program = crate::parser::parse_script(source, &mut self.atoms, false)?;
+            let program = crate::parser::parse_script_with_proposals(
+                source,
+                &mut self.atoms,
+                false,
+                self.proposals,
+            )?;
             crate::compiler::compile_script(
                 &program,
                 &mut self.heap,

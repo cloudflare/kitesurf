@@ -52,6 +52,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     let id = vm.rooted_alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(id);
     vm.root_temp(value);
+    crate::builtins::error::stack::capture(vm, id);
     let label = error_label(error.kind);
     let name_atom = vm.atoms.intern("name");
     let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
@@ -64,7 +65,6 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         vm.root_temp(message);
         let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
     }
-    crate::builtins::error::stack::capture(vm, id);
     vm.exit_roots(base);
     value
 }

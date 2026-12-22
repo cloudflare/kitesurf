@@ -77,12 +77,21 @@ pub struct Intrinsics {
     pub int32_array_proto: Option<ObjectId>,
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
+    pub error_stack_getter: Option<ObjectId>,
+    pub error_stack_setter: Option<ObjectId>,
     pub host_classes: HostClassIds,
 }
 
 struct BootstrapHost;
 
 impl HostHooks<Vm> for BootstrapHost {}
+
+/// Options that control a realm's installed surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RealmOptions {
+    /// Installs proposal builtins and parser syntax that pages do not have.
+    pub proposals: bool,
+}
 
 /// One live JavaScript realm: a VM with bootstrap intrinsics installed.
 pub struct Realm {
@@ -95,12 +104,23 @@ pub struct Realm {
 impl Realm {
     /// Builds a fresh realm from the shared snapshot.
     pub fn new() -> Result<Self, JsError> {
-        Ok(RealmSnapshot::shared()?.instantiate())
+        Self::with_options(RealmOptions::default())
+    }
+
+    /// Builds a fresh realm with the given options from a shared snapshot.
+    pub fn with_options(options: RealmOptions) -> Result<Self, JsError> {
+        Ok(RealmSnapshot::shared_with(options)?.instantiate())
     }
 
     /// Builds a fresh realm directly without caching a static snapshot copy.
     pub fn new_unshared() -> Result<Self, JsError> {
+        Self::new_unshared_with_options(RealmOptions::default())
+    }
+
+    /// Builds a fresh realm directly with the given options.
+    pub fn new_unshared_with_options(options: RealmOptions) -> Result<Self, JsError> {
         let mut vm = Vm::new();
+        vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
@@ -125,11 +145,18 @@ pub struct RealmSnapshot {
 }
 
 static SHARED_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
+static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
 
 impl RealmSnapshot {
     /// Builds a realm snapshot with the bootstrap builtins installed.
     pub fn build() -> Result<Self, JsError> {
+        Self::build_with(RealmOptions::default())
+    }
+
+    /// Builds a realm snapshot with the given options.
+    pub fn build_with(options: RealmOptions) -> Result<Self, JsError> {
         let mut vm = Vm::new();
+        vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
@@ -139,7 +166,17 @@ impl RealmSnapshot {
 
     /// Returns the process-wide lazily built snapshot.
     pub fn shared() -> Result<&'static Self, JsError> {
-        match SHARED_SNAPSHOT.get_or_init(Self::build) {
+        Self::shared_with(RealmOptions::default())
+    }
+
+    /// Returns the cached snapshot for `options`.
+    pub fn shared_with(options: RealmOptions) -> Result<&'static Self, JsError> {
+        let cell = if options.proposals {
+            &SHARED_PROPOSALS_SNAPSHOT
+        } else {
+            &SHARED_SNAPSHOT
+        };
+        match cell.get_or_init(|| Self::build_with(options)) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => Err(error.clone()),
         }
@@ -166,6 +203,62 @@ fn shrink_snapshot(vm: &mut Vm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposals_option_controls_proposal_builtins_and_syntax() {
+        let probe = "['ArrayBuffer.prototype.sliceToImmutable', \
+                      'FinalizationRegistry.prototype.cleanupSome', \
+                      'Iterator.prototype.chunks', 'Iterator.prototype.windows', \
+                      'Promise.allKeyed', 'Promise.allSettledKeyed', \
+                      'Temporal.Duration.prototype[Symbol.toPrimitive]'] \
+                      .map(function (path) { return typeof eval(path) }).join(',')";
+        assert_eq!(
+            crate::eval_fresh(probe).expect("default realm"),
+            "undefined,undefined,undefined,undefined,undefined,undefined,undefined"
+        );
+        assert_eq!(
+            crate::eval_fresh_with_options(probe, RealmOptions { proposals: true })
+                .expect("proposals realm"),
+            "function,function,function,function,function,function,function"
+        );
+        let error = crate::Realm::new()
+            .expect("realm")
+            .eval_value("import.defer('./x')", &mut crate::DefaultHost)
+            .expect_err("default realm rejects phase import");
+        assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
+        let error = crate::Realm::new()
+            .expect("realm")
+            .eval_value("import.source('./x')", &mut crate::DefaultHost)
+            .expect_err("default realm rejects phase import");
+        assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
+        let mut realm =
+            Realm::with_options(RealmOptions { proposals: true }).expect("proposals realm");
+        let error = realm
+            .eval_value("import.defer('./x')", &mut crate::DefaultHost)
+            .expect_err("proposals realm parses phase import");
+        assert_ne!(error.kind, crate::error::ErrorKind::SyntaxError);
+    }
+
+    #[test]
+    fn page_surface_hides_engine_internals() {
+        let probe = "[Object.getOwnPropertyNames(globalThis).filter(function (n) { \
+                      return n.indexOf('__ks') === 0 || n.charCodeAt(0) === 0; }).length, \
+                      typeof AsyncGeneratorFunction, typeof GeneratorFunction, \
+                      typeof AsyncFunction, typeof __ks_slot_get, \
+                      Object.hasOwn(Function.prototype, '__ks_generator_intrinsics__'), \
+                      Object.getOwnPropertyNames(RegExp).filter(function (n) { \
+                        return n.charCodeAt(0) === 0; }).length, \
+                      Object.getOwnPropertyNames(/a/).filter(function (n) { \
+                        return n.charCodeAt(0) === 0; }).length].join('|')";
+        assert_eq!(
+            crate::eval_fresh(probe).expect("surface"),
+            "0|undefined|undefined|undefined|undefined|false|0|0"
+        );
+        let promises =
+            "[Object.hasOwn(Promise.all, 'prototype'), Object.hasOwn(Object.getPrototypeOf, 'prototype'), \
+              Object.hasOwn(Object.getOwnPropertyDescriptor(Iterator.prototype, 'constructor').get, 'prototype')].join('|')";
+        assert_eq!(crate::eval_fresh(promises).expect("methods"), "false|false|false");
+    }
 
     #[test]
     fn snapshot_instances_are_independent() {

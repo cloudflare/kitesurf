@@ -13,11 +13,13 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
 use super::object::{KeyKind, own_entry, own_keys};
-use super::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, global_fn, to_bool, with_roots};
+use super::{
+    FALSE, FLAG_NON_CONSTRUCTIBLE, R, TRUE, arg, err, global_fn, to_bool, with_roots,
+};
 
 const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
-const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
+const PROMISE_PRELUDE: &str = r#"(function(hostThen, proposals) {
   var __windQueueMicrotask = queueMicrotask;
   function isObject(v) { return v !== null && (typeof v === "object" || typeof v === "function"); }
   function isCallable(v) { return typeof v === "function"; }
@@ -415,8 +417,10 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
       return cap.promise;
     };
   }
-  defMethod(Promise, "allKeyed", keyedCombinator(false), 1);
-  defMethod(Promise, "allSettledKeyed", keyedCombinator(true), 1);
+  if (proposals) {
+    defMethod(Promise, "allKeyed", keyedCombinator(false), 1);
+    defMethod(Promise, "allSettledKeyed", keyedCombinator(true), 1);
+  }
   Object.defineProperty(Promise, Symbol.species, {get: initFn(function() { "use strict"; if (new.target !== undefined) { throw new TypeError("not a constructor"); } return this; }, "get [Symbol.species]", 0), enumerable: false, configurable: true});
   Object.defineProperty(Promise.prototype, "constructor", {value: Promise, writable: true, enumerable: false, configurable: true});
   Object.defineProperty(Promise.prototype, Symbol.toStringTag, {value: "Promise", writable: false, enumerable: false, configurable: true});
@@ -572,6 +576,7 @@ fn host_promise_then(
 }
 
 fn mark_promise_methods(vm: &mut Vm, promise: ObjectId, proto: ObjectId) {
+    let prototype_atom = vm.atoms.intern("prototype");
     for id in [promise, proto] {
         for key in own_keys(vm, id) {
             let KeyKind::Atom(atom) = key else { continue };
@@ -591,6 +596,9 @@ fn mark_promise_methods(vm: &mut Vm, promise: ObjectId, proto: ObjectId) {
                 let mut header = vm.heap.header(fid);
                 header.flags |= FLAG_NON_CONSTRUCTIBLE;
                 vm.heap.set_header(fid, &header);
+                if own_entry(vm, fid, prototype_atom).is_some() {
+                    crate::vm::property_cold::forget_own_property(vm, fid, prototype_atom);
+                }
             }
         }
     }
@@ -643,8 +651,9 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     vm.root_temp(factory);
     let then_atom = vm.atoms.intern("then");
     let host_then = vm.register_native(then_atom, host_promise_then);
+    let proposals = if vm.proposals { TRUE } else { FALSE };
     let result = vm
-        .call_value(factory, Value::UNDEFINED, &[host_then], &mut host)
+        .call_value(factory, Value::UNDEFINED, &[host_then, proposals], &mut host)
         .expect("promise prelude runs");
     vm.root_temp(result);
     let promise_key = vm.atoms.intern("promise");
@@ -660,7 +669,7 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     let init = get_property(vm, &mut host, result, init_key).expect("promise initializer");
     vm.root_temp(init);
     let ctor_key = vm.atoms.intern(JS_CTOR_KEY);
-    vm.declare_global(ctor_key, init, true);
+    vm.declare_hidden(ctor_key, init);
     let await_key = vm.atoms.intern("awaitReaction");
     let await_reaction = get_property(vm, &mut host, result, await_key).expect("await reaction");
     vm.root_temp(await_reaction);
@@ -719,7 +728,8 @@ mod tests {
     }
 
     pub(super) fn make_realm() -> Realm {
-        let mut realm = Realm::new().expect("realm");
+        let mut realm =
+            Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
         let mut vm = std::mem::take(&mut realm.vm);
         vm.installing_builtins = true;
         crate::builtins::generator::install_iterator_builtins(&mut vm);

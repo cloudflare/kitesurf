@@ -604,7 +604,7 @@ fn sweep_cell<V>(
         return;
     };
     let header = heap.header(id);
-    free_owned_resources(heap, &header);
+    free_owned_resources(heap, id, &header);
     if header.kind == ObjectKind::Host {
         host.on_host_object_swept(header.host_handle());
     }
@@ -613,7 +613,7 @@ fn sweep_cell<V>(
     }
 }
 
-fn free_owned_resources(heap: &mut Heap, header: &ObjHeader) {
+fn free_owned_resources(heap: &mut Heap, id: ObjectId, header: &ObjHeader) {
     if let Some(elements) = header.elements {
         heap.elements.free(elements);
     }
@@ -621,6 +621,11 @@ fn free_owned_resources(heap: &mut Heap, header: &ObjHeader) {
         heap.dicts.free_raw(dict.raw());
     } else if let Some(overflow) = heap.overflow_of(header) {
         heap.overflows.free_raw(overflow.raw());
+    }
+    if header.flags & crate::heap::FLAG_TRACE != 0
+        && let Some(slot) = heap.stack_trace_objects.remove(&id)
+    {
+        heap.stack_traces.free_raw(slot);
     }
     let index = payload_index(header);
     match header.kind {

@@ -193,7 +193,7 @@ fn eval_direct(
     let this = vm
         .global_object
         .map_or(Value::UNDEFINED, Value::from_object);
-    let program = wind::parser::parse_module(source, &mut vm.atoms)?;
+    let program = wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
     let chunk =
         wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
     if let Some(name) = url {

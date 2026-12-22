@@ -771,9 +771,16 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
         &[
             ("register", finalization_register),
             ("unregister", finalization_unregister),
-            ("cleanupSome", super::finalization::cleanup_some),
         ],
     );
+    if vm.proposals {
+        install_proto_methods(
+            vm,
+            fin_proto,
+            fin_ctor_value,
+            &[("cleanupSome", super::finalization::cleanup_some)],
+        );
+    }
 }
 
 #[cfg(test)]

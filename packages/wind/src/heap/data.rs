@@ -196,4 +196,6 @@ pub enum StackTraceData {
     Frames(SmallVec<[ChunkId; 8]>),
     /// Text rendered by the first read.
     Text(StringId),
+    /// Value assigned through the stack setter.
+    Override(Value),
 }

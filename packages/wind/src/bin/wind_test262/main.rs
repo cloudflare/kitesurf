@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use wind::error::{ErrorKind, JsError};
 use wind::eval_fresh;
 use wind::module::runtime::take_thrown_value;
-use wind::realm::Realm;
+use wind::realm::{Realm, RealmOptions};
 use wind::vm::{Vm, get_property};
 
 use realms::{RealmHost, install_host, normalize_path, value_text};
@@ -300,7 +300,7 @@ fn run_script_variant(
     use_agent: bool,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::new() {
+    let mut realm = match Realm::with_options(RealmOptions { proposals: true }) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };
@@ -374,7 +374,7 @@ fn run_module_variant(
     meta: &Meta,
 ) -> char {
     let mut host = RealmHost;
-    let mut realm = match Realm::new() {
+    let mut realm = match Realm::with_options(RealmOptions { proposals: true }) {
         Ok(realm) => realm,
         Err(_) => return 'F',
     };

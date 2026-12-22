@@ -24,7 +24,7 @@ use crate::module::namespace::{
 use crate::module::rewrite::{
     ImmutableBinding, SourceChunks, compile_source, predeclare_source, rewrite_chunks,
 };
-use crate::parser::parse_script;
+use crate::parser::parse_script_with_proposals;
 use crate::realm::{Intrinsics, Realm};
 use crate::value::Value;
 use crate::vm::{Vm, get_property, set_property};
@@ -199,7 +199,7 @@ fn ensure_helpers(vm: &mut Vm) -> Res<()> {
         return Ok(());
     }
     let source = "(function(){throw new TypeError('Assignment to constant variable');})";
-    let program = parse_script(source, &mut vm.atoms, true)?;
+    let program = parse_script_with_proposals(source, &mut vm.atoms, true, vm.proposals)?;
     let chunk = {
         let heap = &mut vm.heap;
         let atoms = &mut vm.atoms;

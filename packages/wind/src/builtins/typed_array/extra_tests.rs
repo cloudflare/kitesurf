@@ -5,12 +5,25 @@
 use crate::error::ErrorKind;
 
 fn check(src: &str, expected: &str) {
-    let got = crate::eval_fresh(src).unwrap_or_else(|error| panic!("{error}"));
+    let got = crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(got, expected);
 }
 
 fn failure(src: &str) -> ErrorKind {
-    crate::eval_fresh(src).expect_err("expected error").kind
+    crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+        .expect_err("expected error")
+        .kind
+}
+
+#[test]
+fn shared_array_buffer_has_species_getter() {
+    check(
+        "var d = Object.getOwnPropertyDescriptor(SharedArrayBuffer, Symbol.species); \
+         [typeof d.get, d.get.name, d.get.length, d.enumerable, d.configurable, \
+          SharedArrayBuffer[Symbol.species] === SharedArrayBuffer].join('|')",
+        "function|get [Symbol.species]|0|false|true|true",
+    );
 }
 
 #[test]

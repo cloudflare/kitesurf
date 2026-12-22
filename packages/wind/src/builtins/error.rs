@@ -8,15 +8,15 @@ pub(crate) mod stack;
 
 use crate::atom::Atom;
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_EXOTIC, ObjectKind, SlabClass};
-use crate::host::{HostHooks, PropDesc};
+use crate::heap::{FLAG_ERROR, FLAG_EXOTIC, ObjectKind, SlabClass};
+use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_own_property_desc, get_property};
+use crate::vm::{NativeFnPtr, Vm, get_property};
 
 use super::object::{
-    add_accessor, add_method, define_data, get_global, is_callable, own_entry, set_function_meta,
+    add_method, define_data, get_global, is_callable, own_entry, set_function_meta,
 };
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, ctor, err, fresh_object, make_array_owned, sval, to_str,
@@ -46,10 +46,15 @@ fn raw_error_mark(vm: &mut Vm, id: ObjectId) -> bool {
     if header.kind != ObjectKind::Ordinary {
         return false;
     }
-    if header.flags & FLAG_EXOTIC != 0 {
+    if header.flags & FLAG_ERROR != 0 {
         return true;
     }
     hidden_data_own(vm, id, "error") && hidden_data_own(vm, id, "suppressed")
+}
+
+/// Returns whether `id` is an ECMAScript error object for `Error.isError` and `toString`.
+pub(crate) fn is_error_object(vm: &mut Vm, id: ObjectId) -> bool {
+    has_error_data(vm, id)
 }
 
 fn has_error_data(vm: &mut Vm, id: ObjectId) -> bool {
@@ -158,65 +163,7 @@ fn make_error(
     Ok((id, value))
 }
 
-fn stack_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let Some(id) = this.as_object() else {
-        return Err(err(ErrorKind::TypeError, "get stack requires an object"));
-    };
-    if !has_error_data(vm, id) {
-        return Ok(Value::UNDEFINED);
-    }
-    stack::read(vm, host, id)
-}
 
-fn stack_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let Some(id) = this.as_object() else {
-        return Err(err(ErrorKind::TypeError, "set stack requires an object"));
-    };
-    let value = arg(args, 0);
-    if !value.is_string() {
-        return Err(err(ErrorKind::TypeError, "set stack requires a string"));
-    }
-    if vm.intrinsics.error_proto == Some(id) {
-        return Err(err(ErrorKind::TypeError, "cannot set stack on Error.prototype"));
-    }
-    let stack_atom = atom(vm, "stack");
-    let stack_value = sval(vm, "stack");
-    vm.root_temp(stack_value);
-    let desc = get_own_property_desc(vm, host, this, stack_value)?;
-    if let Some(own) = desc {
-        if (own.get.is_some() || own.set.is_some())
-            && !own.set.is_some_and(|setter| is_callable(vm, setter))
-        {
-            return Err(err(ErrorKind::TypeError, "stack has no setter"));
-        }
-        if !crate::builtins::reflect::object_set(vm, host, this, stack_atom, value, this)? {
-            return Err(err(ErrorKind::TypeError, "cannot set stack"));
-        }
-    } else {
-        let prop = PropDesc::data(value, true, true, true);
-        if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
-            return Err(err(ErrorKind::TypeError, "cannot define stack"));
-        }
-    }
-    Ok(Value::UNDEFINED)
-}
-
-fn error_tag_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let marked = this.as_object().is_some_and(|id| has_error_data(vm, id));
-    Ok(if marked { sval(vm, "Error") } else { Value::UNDEFINED })
-}
-
-fn error_tag_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let Some(_id) = this.as_object() else {
-        return Err(err(ErrorKind::TypeError, "set toStringTag requires an object"));
-    };
-    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let prop = PropDesc::data(arg(args, 0), true, true, true);
-    if !crate::builtins::reflect::object_define_own(vm, host, this, tag_atom, &prop)? {
-        return Err(err(ErrorKind::TypeError, "cannot define toStringTag"));
-    }
-    Ok(Value::UNDEFINED)
-}
 
 fn build(
     vm: &mut Vm,
@@ -363,11 +310,11 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
 }
 
 fn setup_proto(vm: &mut Vm, host: Host<'_>, proto: ObjectId, ctor_value: Value, label: &str) {
+    let ctor_atom = atom(vm, "constructor");
+    let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
     let name_atom = atom(vm, "name");
     let name_value = sval(vm, label);
     let _ = define_data(vm, proto, name_atom, name_value, HIDDEN);
-    let ctor_atom = atom(vm, "constructor");
-    let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
     let _ = host;
 }
 
@@ -391,11 +338,11 @@ fn install_ctor(
 
 /// Installs the `Error` family, `AggregateError`, `SuppressedError`, and `isError`.
 pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
-    let intrinsics = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
-    let _ = with_roots(vm, |vm| -> R<()> {
+    let current = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
+    let outcome = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
-        let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
-        let error_proto = match intrinsics.error_proto.or(vm.intrinsics.error_proto) {
+        let object_proto = current.object_proto.or(vm.intrinsics.object_proto);
+        let error_proto = match current.error_proto.or(vm.intrinsics.error_proto) {
             Some(proto) => proto,
             None => super::alloc_proto(vm, object_proto),
         };
@@ -406,54 +353,55 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let error_proto_value = Value::from_object(error_proto);
         let _ = define_data(vm, error_proto, message_atom, empty, HIDDEN);
         add_method(vm, error_proto_value, "toString", proto_to_string, 0);
-        add_accessor(vm, error_proto_value, "stack", Some(stack_getter), Some(stack_setter));
-        let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-        let tag_getter = vm.register_native(tag_atom, error_tag_getter);
-        set_function_meta(vm, tag_getter, "get [Symbol.toStringTag]", 0);
-        let tag_setter = vm.register_native(tag_atom, error_tag_setter);
-        set_function_meta(vm, tag_setter, "set [Symbol.toStringTag]", 1);
-        let tag_desc = PropDesc::accessor(tag_getter, tag_setter, false, true);
-        let _ = crate::builtins::reflect::object_define_own(vm, &mut host, error_proto_value, tag_atom, &tag_desc);
+        stack::install_handlers(vm, &mut host, error_ctor, intrinsics);
         if let Some(ctor_id) = error_ctor.as_object() {
             let is_error_atom = atom(vm, "isError");
             let native = vm.register_native(is_error_atom, error_is_error);
             set_function_meta(vm, native, "isError", 1);
             let _ = define_data(vm, ctor_id, is_error_atom, native, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE));
+            let limit_atom = atom(vm, "stackTraceLimit");
+            let limit = Value::from_i32(stack::default_stack_trace_limit());
+            let flags = PropertyFlags::WRITABLE
+                .union(PropertyFlags::ENUMERABLE)
+                .union(PropertyFlags::CONFIGURABLE);
+            let _ = define_data(vm, ctor_id, limit_atom, limit, flags);
         }
         let sense: &[(&str, NativeFnPtr, Option<ObjectId>)] = &[
-            ("TypeError", type_error_ctor, intrinsics.type_error_proto.or(vm.intrinsics.type_error_proto)),
-            ("RangeError", range_error_ctor, intrinsics.range_error_proto.or(vm.intrinsics.range_error_proto)),
-            ("ReferenceError", reference_error_ctor, intrinsics.reference_error_proto.or(vm.intrinsics.reference_error_proto)),
-            ("SyntaxError", syntax_error_ctor, intrinsics.syntax_error_proto.or(vm.intrinsics.syntax_error_proto)),
-            ("EvalError", eval_error_ctor, intrinsics.eval_error_proto.or(vm.intrinsics.eval_error_proto)),
-            ("URIError", uri_error_ctor, intrinsics.uri_error_proto.or(vm.intrinsics.uri_error_proto)),
+            ("TypeError", type_error_ctor, current.type_error_proto.or(vm.intrinsics.type_error_proto)),
+            ("RangeError", range_error_ctor, current.range_error_proto.or(vm.intrinsics.range_error_proto)),
+            ("ReferenceError", reference_error_ctor, current.reference_error_proto.or(vm.intrinsics.reference_error_proto)),
+            ("SyntaxError", syntax_error_ctor, current.syntax_error_proto.or(vm.intrinsics.syntax_error_proto)),
+            ("EvalError", eval_error_ctor, current.eval_error_proto.or(vm.intrinsics.eval_error_proto)),
+            ("URIError", uri_error_ctor, current.uri_error_proto.or(vm.intrinsics.uri_error_proto)),
         ];
         let error_ctor_id = error_ctor.as_object();
         for &(label, func, proto) in sense {
             let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
-            let _ = define_data(vm, proto, message_atom, empty, HIDDEN);
             let ctor_value = install_ctor(vm, &mut host, label, func, proto, 1);
+            let _ = define_data(vm, proto, message_atom, empty, HIDDEN);
             if let Some(error_id) = error_ctor_id {
                 let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, ctor_value, Some(error_id));
             }
         }
         let aggregate_proto = super::alloc_proto(vm, Some(error_proto));
-        let _ = define_data(vm, aggregate_proto, message_atom, empty, HIDDEN);
         let aggregate = install_ctor(vm, &mut host, "AggregateError", aggregate_error_ctor, aggregate_proto, 2);
+        let _ = define_data(vm, aggregate_proto, message_atom, empty, HIDDEN);
         if let Some(error_id) = error_ctor_id {
             let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, aggregate, Some(error_id));
         }
         let suppressed_proto = super::alloc_proto(vm, Some(error_proto));
-        let _ = define_data(vm, suppressed_proto, message_atom, empty, HIDDEN);
         let suppressed = install_ctor(vm, &mut host, "SuppressedError", suppressed_error_ctor, suppressed_proto, 3);
+        let _ = define_data(vm, suppressed_proto, message_atom, empty, HIDDEN);
         if let Some(error_id) = error_ctor_id {
             let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, suppressed, Some(error_id));
         }
         Ok(())
     });
+    let _ = outcome;
 }
 }
 pub use imp::install_error_builtins;
+pub(crate) use imp::is_error_object;
 
 #[cfg(test)]
 #[rustfmt::skip]

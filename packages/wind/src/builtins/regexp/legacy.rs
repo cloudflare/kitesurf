@@ -29,12 +29,12 @@ fn dict_value(vm: &Vm, id: Oid, atom: Atom) -> Option<V> {
 }
 
 pub(super) fn hidden_get(vm: &mut Vm, id: Oid, key: &str) -> Option<V> {
-    let atom = vm.atoms.intern(key);
+    let atom = crate::builtins::generator::slots::hidden_slot_atom(vm, key);
     dict_value(vm, id, atom)
 }
 
 pub(super) fn hidden_put(vm: &mut Vm, id: Oid, key: &str, value: V) {
-    let atom = vm.atoms.intern(key);
+    let atom = crate::builtins::generator::slots::hidden_slot_atom(vm, key);
     dict_put_atom(vm, id, atom, PFlags::NONE, value);
 }
 

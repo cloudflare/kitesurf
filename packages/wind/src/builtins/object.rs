@@ -108,6 +108,9 @@ pub(crate) fn builtin_tag(vm: &mut Vm, value: Value) -> String {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     if let Some(id) = value.as_object() {
         let target = unwrap_target(vm, id); let h = vm.heap.header(target); let arguments = h.kind == ObjectKind::Ordinary && is_arguments_object(vm, target);
+        if h.kind == ObjectKind::Ordinary && crate::builtins::error::is_error_object(vm, target) {
+            return "Error".to_owned();
+        }
         let tag = match h.kind {
             ObjectKind::Arguments => "Arguments",
             ObjectKind::Array => "Array", ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn | ObjectKind::Proxy | ObjectKind::Host => function_tag(vm, id),
@@ -966,7 +969,7 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }}
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
-    Desc, KeyKind, add_accessor, add_method, define_data, define_mapped_index, define_own,
+    Desc, KeyKind, add_accessor, add_method, define_accessor, define_data, define_mapped_index, define_own,
     get_global, install_stdlib_tags, is_callable, key_kind, key_value, own_entry, own_keys,
     parse_index_string, property_key_atom, set_function_meta, str_idx,
     typed_array_prevent_extensions_blocked,

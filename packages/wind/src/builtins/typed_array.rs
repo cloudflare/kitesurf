@@ -478,11 +478,15 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     define_getter(vm, ab_proto, "maxByteLength", ab_max_byte_length);
     define_getter(vm, ab_proto, "resizable", ab_resizable);
     define_getter(vm, ab_proto, "detached", ab_detached);
-    define_getter(vm, ab_proto, "immutable", ab_immutable);
+    if vm.proposals {
+        define_getter(vm, ab_proto, "immutable", ab_immutable);
+    }
     view::install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
     method(vm, &mut host, ab_value, "resize", ab_resize);
     method(vm, &mut host, ab_value, "transfer", ab_transfer);
-    view::install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
+    if vm.proposals {
+        view::install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
+    }
     method(
         vm,
         &mut host,
@@ -490,13 +494,15 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         "transferToFixedLength",
         ab_to_fixed,
     );
-    method(
-        vm,
-        &mut host,
-        ab_value,
-        "transferToImmutable",
-        ab_transfer_immutable,
-    );
+    if vm.proposals {
+        method(
+            vm,
+            &mut host,
+            ab_value,
+            "transferToImmutable",
+            ab_transfer_immutable,
+        );
+    }
     let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
     tag_ctor(vm, ab_ctor_value, TAG_AB);
     set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
@@ -528,6 +534,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let atom = vm.atoms.intern("prototype");
         let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
     }
+    install_species_getter(vm, &mut host, sab_ctor_value, ab_species_getter);
 
     let ta_proto = dict_proto(vm, object_proto);
     let ta_value = Value::from_object(ta_proto);
@@ -656,12 +663,18 @@ mod tests {
     use crate::error::ErrorKind;
 
     fn check(src: &str, expected: &str) {
-        let got = crate::eval_fresh(src).unwrap_or_else(|error| panic!("{error}"));
+        let got = crate::eval_fresh_with_options(
+            src,
+            crate::RealmOptions { proposals: true },
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(got, expected);
     }
 
     fn failure(src: &str) -> ErrorKind {
-        crate::eval_fresh(src).expect_err("expected error").kind
+        crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+            .expect_err("expected error")
+            .kind
     }
 
     #[test]

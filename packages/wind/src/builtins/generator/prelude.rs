@@ -31,20 +31,25 @@ var __ks_async_func_proto;
   var globalEval = eval;
   var slotGet = __ks_slot_get;
   var slotSet = __ks_slot_set;
-  var intrinsicsKey = "__ks_generator_intrinsics__";
+  var intrinsicsKind = 5;
   function objectTag(v) { return originalToString.call(v); }
   function meta(fn, name, length) {
     originalDefineProperty(fn, "name", {value: name, writable: false, enumerable: false, configurable: true});
     originalDefineProperty(fn, "length", {value: length, writable: false, enumerable: false, configurable: true});
     return fn;
   }
-  function method(obj, name, fn, length) {
+  function nonCtor(fn, name, length) {
     meta(fn, name, length);
+    __ks_mark_non_constructible(fn);
+    return fn;
+  }
+  function method(obj, name, fn, length) {
+    nonCtor(fn, name, length);
     originalDefineProperty(obj, name, {value: fn, writable: true, enumerable: false, configurable: true});
     return fn;
   }
   function symbolMethod(obj, sym, fn, name, length) {
-    meta(fn, name, length);
+    nonCtor(fn, name, length);
     originalDefineProperty(obj, sym, {value: fn, writable: true, enumerable: false, configurable: true});
     return fn;
   }
@@ -68,13 +73,13 @@ var __ks_async_func_proto;
     };
   }
   originalDefineProperty(proto, "constructor", {
-    get: meta(function() { return Iterator; }, "get constructor", 0),
-    set: meta(weirdSetter(proto, "constructor"), "set constructor", 1),
+    get: nonCtor(function() { return Iterator; }, "get constructor", 0),
+    set: nonCtor(weirdSetter(proto, "constructor"), "set constructor", 1),
     enumerable: false, configurable: true
   });
   originalDefineProperty(proto, Symbol.toStringTag, {
-    get: meta(function() { return "Iterator"; }, "get [Symbol.toStringTag]", 0),
-    set: meta(weirdSetter(proto, Symbol.toStringTag), "set [Symbol.toStringTag]", 1),
+    get: nonCtor(function() { return "Iterator"; }, "get [Symbol.toStringTag]", 0),
+    set: nonCtor(weirdSetter(proto, Symbol.toStringTag), "set [Symbol.toStringTag]", 1),
     enumerable: false, configurable: true
   });
   symbolMethod(proto, Symbol.iterator, function() { return this; }, "[Symbol.iterator]", 0);
@@ -431,58 +436,60 @@ var __ks_async_func_proto;
     }
     return value;
   }
-  method(proto, "chunks", function(chunkSize) {
-    requireObject(this);
-    var size = readSizeArgument(chunkSize, this, "chunkSize");
-    var record = getIteratorDirect(this);
-    var buffer = [];
-    return makeHelper(function() {
-      while (true) {
-        var r = stepRecord(record);
-        if (r.done) {
-          if (buffer.length > 0) {
-            var last = buffer; buffer = [];
-            return {value: last, done: false};
+  if (__ks_proposals) {
+    method(proto, "chunks", function(chunkSize) {
+      requireObject(this);
+      var size = readSizeArgument(chunkSize, this, "chunkSize");
+      var record = getIteratorDirect(this);
+      var buffer = [];
+      return makeHelper(function() {
+        while (true) {
+          var r = stepRecord(record);
+          if (r.done) {
+            if (buffer.length > 0) {
+              var last = buffer; buffer = [];
+              return {value: last, done: false};
+            }
+            return {value: undefined, done: true};
           }
-          return {value: undefined, done: true};
-        }
-        buffer.push(r.value);
-        if (buffer.length === size) {
-          var out = buffer; buffer = [];
-          return {value: out, done: false};
-        }
-      }
-    }, function() { closeRecord(record); });
-  }, 1);
-  method(proto, "windows", function(windowSize, undersized) {
-    requireObject(this);
-    var size = readSizeArgument(windowSize, this, "windowSize");
-    if (undersized === undefined) { undersized = "only-full"; }
-    else if (undersized !== "only-full" && undersized !== "allow-partial") {
-      closeValidation(this);
-      throw new TypeError("undersized must be 'only-full' or 'allow-partial'");
-    }
-    var allowPartial = undersized === "allow-partial";
-    var record = getIteratorDirect(this);
-    var buffer = [];
-    return makeHelper(function() {
-      while (true) {
-        var r = stepRecord(record);
-        if (r.done) {
-          if (allowPartial && buffer.length > 0 && buffer.length < size) {
-            var partial = buffer; buffer = [];
-            return {value: partial, done: false};
+          buffer.push(r.value);
+          if (buffer.length === size) {
+            var out = buffer; buffer = [];
+            return {value: out, done: false};
           }
-          return {value: undefined, done: true};
         }
-        if (buffer.length === size) { buffer.shift(); }
-        buffer.push(r.value);
-        if (buffer.length === size) {
-          return {value: buffer.slice(), done: false};
-        }
+      }, function() { closeRecord(record); });
+    }, 1);
+    method(proto, "windows", function(windowSize, undersized) {
+      requireObject(this);
+      var size = readSizeArgument(windowSize, this, "windowSize");
+      if (undersized === undefined) { undersized = "only-full"; }
+      else if (undersized !== "only-full" && undersized !== "allow-partial") {
+        closeValidation(this);
+        throw new TypeError("undersized must be 'only-full' or 'allow-partial'");
       }
-    }, function() { closeRecord(record); });
-  }, 1);
+      var allowPartial = undersized === "allow-partial";
+      var record = getIteratorDirect(this);
+      var buffer = [];
+      return makeHelper(function() {
+        while (true) {
+          var r = stepRecord(record);
+          if (r.done) {
+            if (allowPartial && buffer.length > 0 && buffer.length < size) {
+              var partial = buffer; buffer = [];
+              return {value: partial, done: false};
+            }
+            return {value: undefined, done: true};
+          }
+          if (buffer.length === size) { buffer.shift(); }
+          buffer.push(r.value);
+          if (buffer.length === size) {
+            return {value: buffer.slice(), done: false};
+          }
+        }
+      }, function() { closeRecord(record); });
+    }, 1);
+  }
   var generatorProto = Object.create(proto);
   function unpack(pair) { if (!pair[0]) { throw pair[1]; } return pair[1]; }
   method(generatorProto, "next", function(value) { return unpack(__ksGeneratorNext(this, value)); }, 1);
@@ -833,11 +840,11 @@ var __ks_async_func_proto;
     asyncGenFuncProto: asyncGenFuncProto,
     asyncFuncProto: asyncFuncProto
   };
-  originalDefineProperty(Function.prototype, intrinsicsKey, {value: currentRecord, writable: false, enumerable: false, configurable: true});
+  slotSet(Function.prototype, intrinsicsKind, currentRecord);
   function realmRecordFor(value) {
     var proto = originalGetPrototypeOf(value);
     while (proto !== null && proto !== undefined) {
-      var rec = proto[intrinsicsKey];
+      var rec = slotGet(proto, intrinsicsKind);
       if (rec !== undefined) { return rec; }
       proto = originalGetPrototypeOf(proto);
     }
@@ -942,9 +949,11 @@ var __ks_async_func_proto;
         var kind = generatorKindTag(value);
         if (kind !== 0) {
           var actual = originalGetPrototypeOfRef(value);
-          if (actual !== null && actual !== undefined && actual[intrinsicsKey] !== undefined) {
-            var rec = actual[intrinsicsKey];
-            return kind === 2 ? rec.asyncGenFuncProto : kind === 3 ? rec.asyncFuncProto : rec.generatorFuncProto;
+          if (actual !== null && actual !== undefined) {
+            var rec = slotGet(actual, intrinsicsKind);
+            if (rec !== undefined) {
+              return kind === 2 ? rec.asyncGenFuncProto : kind === 3 ? rec.asyncFuncProto : rec.generatorFuncProto;
+            }
           }
           return actual;
         }
@@ -961,8 +970,7 @@ var __ks_async_func_proto;
       }
       return originalGetPrototypeOfRef(value);
     };
-    meta(patchedGetPrototypeOf, "getPrototypeOf", 1);
-    __ks_mark_non_constructible(patchedGetPrototypeOf);
+    nonCtor(patchedGetPrototypeOf, "getPrototypeOf", 1);
     originalDefineProperty(Object, "getPrototypeOf", {value: patchedGetPrototypeOf, writable: true, enumerable: false, configurable: true});
   } catch (e) {}
 "#;

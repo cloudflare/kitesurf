@@ -344,7 +344,8 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
     fn compile_direct(&mut self, source: &str, is_module: bool) -> Result<ChunkId, JsError> {
         let vm = &mut self.realm.vm;
         if is_module {
-            let program = wind::parser::parse_module(source, &mut vm.atoms)?;
+            let program =
+                wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
             return wind::compiler::compile_module(
                 &program,
                 &mut vm.heap,
@@ -360,7 +361,8 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
         ) {
             return result;
         }
-        let program = wind::parser::parse_script(source, &mut vm.atoms, false)?;
+        let program =
+            wind::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
         wind::compiler::compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)
     }
 

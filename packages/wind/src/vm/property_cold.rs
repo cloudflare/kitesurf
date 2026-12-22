@@ -114,6 +114,23 @@ pub(crate) fn define_hidden_slot(
     bump_proto_if_needed(vm, id);
     Ok(())
 }
+/// Drops an own property regardless of configurability, for builtin installation repairs.
+pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool {
+    if vm.heap.header(id).shape != ShapeId::DICT {
+        let _ = convert_to_dict(vm, id);
+    }
+    let raw = vm.heap.header(id).aux;
+    let removed = vm
+        .heap
+        .dicts
+        .get_raw_mut(raw)
+        .and_then(|dict| dict.remove(atom))
+        .is_some();
+    if removed {
+        bump_proto_if_needed(vm, id);
+    }
+    removed
+}
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {

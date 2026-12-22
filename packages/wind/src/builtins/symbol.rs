@@ -89,7 +89,7 @@ fn registry_object(vm: &mut Vm) -> Option<ObjectId> {
         ShapeId::EMPTY,
         None,
     );
-    vm.declare_global(atom, Value::from_object(id), true);
+    vm.declare_hidden(atom, Value::from_object(id));
     Some(id)
 }
 

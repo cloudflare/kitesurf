@@ -277,7 +277,7 @@ pub(super) fn install_iterator_natives(
     vm.root_temp(iterator);
     vm.root_temp(proto);
     let outcome = (|| -> Result<(), JsError> {
-        let proto_methods: [(&str, NativeFnPtr, i32); 15] = [
+        let mut proto_methods: Vec<(&str, NativeFnPtr, i32)> = vec![
             ("map", map, 1),
             ("filter", filter, 1),
             ("take", take, 1),
@@ -291,9 +291,11 @@ pub(super) fn install_iterator_natives(
             ("find", find, 1),
             ("includes", includes, 1),
             ("join", join, 1),
-            ("chunks", chunks, 1),
-            ("windows", windows, 1),
         ];
+        if vm.proposals {
+            proto_methods.push(("chunks", chunks, 1));
+            proto_methods.push(("windows", windows, 1));
+        }
         let static_methods: [(&str, NativeFnPtr, i32); 4] = [
             ("from", from, 1),
             ("concat", concat, 0),
@@ -433,7 +435,7 @@ pub(super) fn install_iterator_natives(
             async_generator_function_ctor,
             async_gen_func_proto,
             1,
-            true,
+            false,
         )?;
         vm.root_temp(async_gen_func_ctor);
         let async_gen_func_proto_id = async_gen_func_proto.as_object().ok_or_else(|| {

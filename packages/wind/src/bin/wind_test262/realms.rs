@@ -14,11 +14,11 @@ use wind::builtins::proxy::proxy_get_prototype_of;
 use wind::compiler::compile_script;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::{
-    ClosureData, FLAG_CALLABLE, FLAG_CTOR, FLAG_EXOTIC, FLAG_EXTENSIBLE, ObjHeader, ObjectKind,
+    ClosureData, FLAG_CALLABLE, FLAG_CTOR, FLAG_ERROR, FLAG_EXTENSIBLE, ObjHeader, ObjectKind,
 };
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::module::runtime::{ModuleSource, ModuleSourceLoader};
-use wind::parser::parse_script;
+use wind::parser::parse_script_with_proposals;
 use wind::realm::{Intrinsics, Realm};
 use wind::value::{ObjectId, Value};
 use wind::vm::{
@@ -303,7 +303,7 @@ fn make_realm_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: ErrorKind, 
     };
     let value = vm.alloc_plain_object(SlabClass::Class2, ShapeId::EMPTY); let Some(id) = value.as_object() else { return Value::UNDEFINED; };
     vm.native_objects.push(value);
-    if let Some(proto) = proto { let mut h = vm.heap.header(id); h.proto = Some(proto); h.flags |= FLAG_EXOTIC; vm.heap.set_header(id, &h); }
+    if let Some(proto) = proto { let mut h = vm.heap.header(id); h.proto = Some(proto); h.flags |= FLAG_ERROR; vm.heap.set_header(id, &h); }
     let name_atom = vm.atoms.intern("name"); let name_value = js_string(vm, kind_name(kind)); let _ = set_property(vm, host, value, name_atom, name_value, false);
     if !message.is_empty() { let message_atom = vm.atoms.intern("message"); let message_value = js_string(vm, message); let _ = set_property(vm, host, value, message_atom, message_value, false); }
     value
@@ -462,7 +462,7 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
     if let Err(error) = install_fresh_builtins(vm, host) { install_realm(vm, saved); return Err(error); }
     let mut state = take_vm_realm(vm);
     let registry_atom = vm.atoms.intern("\0ks_symbol_registry");
-    if let Some(binding) = saved.binding(registry_atom) { state.declare(registry_atom, binding.value); }
+    if let Some(binding) = saved.binding(registry_atom) { state.hidden_globals.insert(registry_atom, binding.value); }
     root_realm(vm, &state);
     let id = REALMS.with(|c| { let mut t = c.borrow_mut(); let id = t.realms.len(); t.realms.push(state); id });
     install_realm(vm, saved);
@@ -588,7 +588,7 @@ fn report_native(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args:
 }
 #[rustfmt::skip]
 pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str) -> Result<Value, JsError> {
-    let program = parse_script(source, &mut vm.atoms, false)?;
+    let program = parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
     let chunk = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
     let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues: Vec::new(), home: None });
     let mut header = ObjHeader::new(wind::ObjectKind::Closure); header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;

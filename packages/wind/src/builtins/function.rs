@@ -86,7 +86,8 @@ fn is_function_expression(
 }
 
 fn validate_function_source(vm: &mut Vm, source: &str) -> R<()> {
-    let program = crate::parser::parse_script(source, &mut vm.atoms, false)?;
+    let program =
+        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
     let invalid = || {
         err(
             ErrorKind::SyntaxError,

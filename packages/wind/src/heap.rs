@@ -22,6 +22,7 @@ pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
 
 use num_bigint::BigInt;
+use rustc_hash::FxHashMap;
 
 use crate::gc::RootStack;
 use crate::host::{HostHandle, HostHooks};
@@ -136,6 +137,10 @@ pub const FLAG_CTOR: u16 = 1 << 5;
 pub const FLAG_EXOTIC: u16 = 1 << 6;
 /// Header flag: object can appear on a prototype chain.
 pub const FLAG_IS_PROTO: u16 = 1 << 7;
+/// Header flag: object carries one of the hidden stack-trace slots.
+pub const FLAG_TRACE: u16 = 1 << 9;
+/// Header flag: object is an ECMAScript Error instance.
+pub const FLAG_ERROR: u16 = 1 << 10;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 
@@ -315,6 +320,7 @@ pub struct Heap {
     pub(crate) generators: Arena<GeneratorData>,
     pub(crate) arguments: Arena<ArgumentsData>,
     pub(crate) stack_traces: Arena<StackTraceData>,
+    pub(crate) stack_trace_objects: FxHashMap<ObjectId, u32>,
     pub(crate) roots: RootStack,
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
@@ -363,6 +369,7 @@ impl Heap {
             generators: Arena::new(),
             arguments: Arena::new(),
             stack_traces: Arena::new(),
+            stack_trace_objects: FxHashMap::default(),
             roots: RootStack::new(),
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),
@@ -796,7 +803,7 @@ impl Heap {
             }
         }
         self.visit_container_values(&header, visit);
-        self.visit_kind_values(&header, visit);
+        self.visit_kind_values(id, &header, visit);
     }
 
     fn visit_container_values(&self, header: &ObjHeader, visit: &mut dyn FnMut(Value)) {
@@ -823,7 +830,17 @@ impl Heap {
         }
     }
 
-    fn visit_kind_values(&self, header: &ObjHeader, visit: &mut dyn FnMut(Value)) {
+    fn visit_kind_values(&self, id: ObjectId, header: &ObjHeader, visit: &mut dyn FnMut(Value)) {
+        if header.flags & FLAG_TRACE != 0
+            && let Some(&slot) = self.stack_trace_objects.get(&id)
+            && let Some(trace) = self.stack_traces.get_raw(slot)
+        {
+            match trace {
+                StackTraceData::Text(text) => visit(Value::from_string(*text)),
+                StackTraceData::Override(value) => visit(*value),
+                StackTraceData::Frames(_) => {}
+            }
+        }
         let index = header.payload as u32;
         match header.kind {
             ObjectKind::Closure => self.visit_closure_values(index, visit),
@@ -881,8 +898,12 @@ impl Heap {
                 }
             }
             ObjectKind::Ordinary if header.flags & FLAG_EXOTIC != 0 => {
-                if let Some(&StackTraceData::Text(text)) = self.stack_traces.get_raw(index) {
-                    visit(Value::from_string(text));
+                if let Some(trace) = self.stack_traces.get_raw(index) {
+                    match trace {
+                        StackTraceData::Text(text) => visit(Value::from_string(*text)),
+                        StackTraceData::Override(value) => visit(*value),
+                        StackTraceData::Frames(_) => {}
+                    }
                 }
             }
             _ => {}

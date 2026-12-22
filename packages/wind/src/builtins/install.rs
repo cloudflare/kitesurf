@@ -62,6 +62,7 @@ fn evaluate_script_source_with_placeholders(
             &mut vm.atoms,
             false,
             decode_surrogates,
+            vm.proposals,
         )?;
         crate::compiler::compile_script(
             &program,

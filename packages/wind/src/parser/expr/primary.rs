@@ -353,6 +353,12 @@ impl Parser<'_> {
                 return self.parse_import_meta(import_span);
             }
             if self.at_contextual("defer") || self.at_contextual("source") {
+                if !self.proposals {
+                    return Err(JsError::syntax(
+                        "Import phase syntax is not supported",
+                        self.cur.span,
+                    ));
+                }
                 // AST ImportCall has no phase field; defer/source lower to ImportCall.
                 self.bump()?;
             } else {
@@ -432,11 +438,13 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use crate::atom::AtomTable;
-    use crate::parser::{parse_module, parse_script};
+    use crate::parser::{
+        parse_module, parse_module_with_proposals, parse_script, parse_script_with_proposals,
+    };
 
     fn script_ok(source: &str) {
         let mut atoms = AtomTable::new();
-        if let Err(error) = parse_script(source, &mut atoms, false) {
+        if let Err(error) = parse_script_with_proposals(source, &mut atoms, false, true) {
             panic!("expected parse success for {source:?}, got {error:?}");
         }
     }
@@ -450,8 +458,15 @@ mod tests {
 
     fn module_ok(source: &str) {
         let mut atoms = AtomTable::new();
-        if let Err(error) = parse_module(source, &mut atoms) {
+        if let Err(error) = parse_module_with_proposals(source, &mut atoms, true) {
             panic!("expected module parse success for {source:?}, got {error:?}");
+        }
+    }
+
+    fn module_err(source: &str) {
+        let mut atoms = AtomTable::new();
+        if parse_module(source, &mut atoms).is_ok() {
+            panic!("expected module parse error for {source:?}");
         }
     }
 
@@ -474,6 +489,15 @@ mod tests {
     }
 
     #[test]
+    fn import_phases_are_rejected_without_proposals() {
+        for source in ["import.defer('./m.js')", "import.source('./m.js')"] {
+            script_err(source);
+            module_err(source);
+        }
+        module_err("import defer * as ns from './m.js';");
+    }
+
+    #[test]
     fn dynamic_import_allows_in_inside_for_initializers() {
         for source in [
             "for (p = import('a', 'x' in opts || undefined); false;) {}",
@@ -493,6 +517,7 @@ mod tests {
             "import('./m.js')",
             "import.defer('./m.js', options)",
             "import.source('./m.js')",
+            "import defer * as ns from './m.js';",
         ] {
             module_ok(source);
         }

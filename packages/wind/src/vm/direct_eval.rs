@@ -448,6 +448,7 @@ pub(super) fn direct_eval(
             class_init,
             privates,
             decode_surrogates,
+            proposals: vm.proposals,
         };
         let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
         if !program.strict && eval_scope.script {
