@@ -567,6 +567,84 @@ fn duplicate_simple_parameters_are_allowed_in_sloppy_functions() {
 }
 
 #[test]
+fn stacked_labels_apply_to_the_loop_they_precede() {
+    for (source, expected) in [
+        (
+            "var n = 0; a: b: for (var i = 0; i < 3; i++) { \
+             for (;;) { n++; continue a; } } n",
+            "3",
+        ),
+        (
+            "var n = 0; a: b: for (var i = 0; i < 3; i++) { \
+             for (;;) { n++; continue b; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: while (i < 3) { i++; \
+             for (;;) { n++; continue a; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: while (i < 3) { i++; \
+             for (;;) { n++; continue b; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: do { i++; \
+             for (;;) { n++; continue a; } } while (i < 3); n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: do { i++; \
+             for (;;) { n++; continue b; } } while (i < 3); n",
+            "3",
+        ),
+        (
+            "var n = 0; a: b: for (var k in { x: 1, y: 1, z: 1 }) { \
+             for (;;) { n++; continue a; } } n",
+            "3",
+        ),
+        (
+            "var n = 0; a: b: for (var x of [1, 2, 3]) { \
+             for (;;) { n++; continue b; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: c: while (i < 3) { i++; \
+             for (;;) { n++; continue a; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: c: while (i < 3) { i++; \
+             for (;;) { n++; continue b; } } n",
+            "3",
+        ),
+        (
+            "var n = 0, i = 0; a: b: c: while (i < 3) { i++; \
+             for (;;) { n++; continue c; } } n",
+            "3",
+        ),
+        ("var x = 0; a: b: while (1) { x = 3; break a; } x", "3"),
+        ("var x = 0; a: b: while (1) { x = 3; break b; } x", "3"),
+        ("var x = 0; a: { b: while (1) { x = 2; break a; } } x", "2"),
+    ] {
+        assert_bails(source);
+        assert!(run_ast(source).is_ok(), "{source}");
+        assert_eq!(
+            crate::eval_fresh(source).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+    let source = "a: { while (0) { continue a; } }";
+    assert_bails(source);
+    let error = run_ast(source).unwrap_err();
+    assert!(error.starts_with("SyntaxError:"), "{source}: {error}");
+    let error = crate::eval_fresh(source).expect_err(source);
+    assert_eq!(error.kind, crate::ErrorKind::SyntaxError, "{source}");
+}
+
+#[test]
 fn single_pass_bails_cleanly_on_unsupported_or_complex_syntax() {
     for source in [
         "with ({ a: 1 }) { a; }",

@@ -93,6 +93,17 @@ fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
     }
 }
 
+fn is_iteration_stmt(kind: &StmtKind) -> bool {
+    matches!(
+        kind,
+        StmtKind::While { .. }
+            | StmtKind::DoWhile { .. }
+            | StmtKind::For { .. }
+            | StmtKind::ForIn { .. }
+            | StmtKind::ForOf { .. }
+    )
+}
+
 impl<'a> Compiler<'a> {
     pub(super) fn push_yield_cleanup(&mut self, cleanup: YieldCleanup) {
         let flags = self.ctx().flags;
@@ -291,18 +302,16 @@ impl<'a> Compiler<'a> {
                 consequent,
                 alternate,
             } => self.compile_if(*test, *consequent, *alternate, span, ctx),
-            StmtKind::While { test, body } => self.compile_while(*test, *body, None, span, ctx),
-            StmtKind::DoWhile { body, test } => {
-                self.compile_do_while(*body, *test, None, span, ctx)
-            }
+            StmtKind::While { test, body } => self.compile_while(*test, *body, &[], span, ctx),
+            StmtKind::DoWhile { body, test } => self.compile_do_while(*body, *test, &[], span, ctx),
             StmtKind::For {
                 init,
                 test,
                 update,
                 body,
-            } => self.compile_for_stmt(init, *test, *update, *body, None, span, ctx),
+            } => self.compile_for_stmt(init, *test, *update, *body, &[], span, ctx),
             StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, None, span, ctx)
+                self.compile_for_in(left, *right, *body, &[], span, ctx)
             }
             StmtKind::ForOf {
                 left,
@@ -311,9 +320,9 @@ impl<'a> Compiler<'a> {
                 is_await,
             } => {
                 if *is_await {
-                    self.compile_for_await(left, *right, *body, None, span, ctx)
+                    self.compile_for_await(left, *right, *body, &[], span, ctx)
                 } else {
-                    self.compile_for_of(left, *right, *body, None, span, ctx)
+                    self.compile_for_of(left, *right, *body, &[], span, ctx)
                 }
             }
             StmtKind::Switch {
@@ -472,7 +481,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         test: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
@@ -480,9 +489,9 @@ impl<'a> Compiler<'a> {
         let end = self.new_label();
         self.bind_label(start);
         self.emit_branch_false(test, end, span)?;
-        self.push_break_target(label, end, start);
+        self.push_loop_targets(labels, end, start);
         let result = self.compile_stmt_with(body, ctx);
-        self.pop_break_target();
+        self.pop_loop_targets(labels);
         result?;
         self.emit_jmp_label(start, span);
         self.bind_label(end);
@@ -493,7 +502,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         body: StmtId,
         test: ExprId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
@@ -501,9 +510,9 @@ impl<'a> Compiler<'a> {
         let cont = self.new_label();
         let end = self.new_label();
         self.bind_label(start);
-        self.push_break_target(label, end, cont);
+        self.push_loop_targets(labels, end, cont);
         let result = self.compile_stmt_with(body, ctx);
-        self.pop_break_target();
+        self.pop_loop_targets(labels);
         result?;
         self.bind_label(cont);
         self.emit_branch_false(test, end, span)?;
@@ -519,7 +528,7 @@ impl<'a> Compiler<'a> {
         test: ExprId,
         update: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
@@ -557,7 +566,7 @@ impl<'a> Compiler<'a> {
             Some(self.enter_using_scope(ctx, &using_entries, span)?)
         };
         let result =
-            self.compile_for_rest(init, test, update, body, label, span, ctx, per_iteration);
+            self.compile_for_rest(init, test, update, body, labels, span, ctx, per_iteration);
         let result = match using_enter {
             Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
             _ => result,
@@ -626,7 +635,7 @@ impl<'a> Compiler<'a> {
         test: ExprId,
         update: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
         per_iteration: Option<(usize, u8)>,
@@ -643,9 +652,9 @@ impl<'a> Compiler<'a> {
         if !test.is_none() {
             self.emit_branch_false(test, end, span)?;
         }
-        self.push_break_target(label, end, update_label);
+        self.push_loop_targets(labels, end, update_label);
         let result = self.compile_stmt_with(body, ctx);
-        self.pop_break_target();
+        self.pop_loop_targets(labels);
         result?;
         self.bind_label(update_label);
         if let Some((scope_idx, start_reg)) = per_iteration {
@@ -664,7 +673,7 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         right: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
@@ -672,7 +681,7 @@ impl<'a> Compiler<'a> {
             Some((exit, resets)) => (Some(exit), resets),
             None => (None, smallvec::SmallVec::new()),
         };
-        let result = self.compile_for_in_body(left, right, body, label, span, ctx, &resets);
+        let result = self.compile_for_in_body(left, right, body, labels, span, ctx, &resets);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -709,7 +718,7 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         right: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
         resets: &LoopResets,
@@ -737,9 +746,9 @@ impl<'a> Compiler<'a> {
         }
         let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
-            self.push_break_target(label, done, loop_label);
+            self.push_loop_targets(labels, done, loop_label);
             let body_result = self.compile_stmt_with(body, ctx);
-            self.pop_break_target();
+            self.pop_loop_targets(labels);
             if let Err(err) = body_result {
                 self.free_temps(iter_mark);
                 self.free_temps(mark);
@@ -778,16 +787,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_labeled(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
-        let is_loop = matches!(
-            self.arena.stmt(body).kind,
-            StmtKind::While { .. }
-                | StmtKind::DoWhile { .. }
-                | StmtKind::For { .. }
-                | StmtKind::ForIn { .. }
-                | StmtKind::ForOf { .. }
-        );
-        if is_loop {
-            return self.compile_labeled_loop(label, body, span, ctx);
+        let mut labels: smallvec::SmallVec<[Atom; 4]> = smallvec::SmallVec::new();
+        labels.push(label);
+        let mut target = body;
+        while let StmtKind::Labeled {
+            label: inner,
+            body: inner_body,
+        } = &self.arena.stmt(target).kind
+        {
+            labels.push(*inner);
+            target = *inner_body;
+        }
+        if is_iteration_stmt(&self.arena.stmt(target).kind) {
+            return self.compile_labeled_loop(&labels, target, span, ctx);
         }
         let end = self.new_label();
         self.push_break_target(Some(label), end, usize::MAX);
@@ -798,23 +810,29 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn compile_labeled_loop(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
+    fn compile_labeled_loop(
+        &mut self,
+        labels: &[Atom],
+        body: StmtId,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> R {
         let node = self.arena.stmt(body);
         match &node.kind {
             StmtKind::While { test, body } => {
-                self.compile_while(*test, *body, Some(label), node.span, ctx)
+                self.compile_while(*test, *body, labels, node.span, ctx)
             }
             StmtKind::DoWhile { body, test } => {
-                self.compile_do_while(*body, *test, Some(label), node.span, ctx)
+                self.compile_do_while(*body, *test, labels, node.span, ctx)
             }
             StmtKind::For {
                 init,
                 test,
                 update,
                 body,
-            } => self.compile_for_stmt(init, *test, *update, *body, Some(label), node.span, ctx),
+            } => self.compile_for_stmt(init, *test, *update, *body, labels, node.span, ctx),
             StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, Some(label), node.span, ctx)
+                self.compile_for_in(left, *right, *body, labels, node.span, ctx)
             }
             StmtKind::ForOf {
                 left,
@@ -823,9 +841,9 @@ impl<'a> Compiler<'a> {
                 is_await,
             } => {
                 if *is_await {
-                    self.compile_for_await(left, *right, *body, Some(label), node.span, ctx)
+                    self.compile_for_await(left, *right, *body, labels, node.span, ctx)
                 } else {
-                    self.compile_for_of(left, *right, *body, Some(label), node.span, ctx)
+                    self.compile_for_of(left, *right, *body, labels, node.span, ctx)
                 }
             }
             _ => Ok(()),

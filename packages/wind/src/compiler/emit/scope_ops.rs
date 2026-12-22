@@ -48,6 +48,24 @@ impl<'a> Compiler<'a> {
         f.break_depths.pop();
     }
 
+    /// Records every label directly in front of a loop as one break/continue target.
+    pub(crate) fn push_loop_targets(&mut self, labels: &[Atom], brk: usize, cont: usize) {
+        if labels.is_empty() {
+            self.push_break_target(None, brk, cont);
+        } else {
+            for &label in labels {
+                self.push_break_target(Some(label), brk, cont);
+            }
+        }
+    }
+
+    /// Pops the break targets recorded by `push_loop_targets`.
+    pub(crate) fn pop_loop_targets(&mut self, labels: &[Atom]) {
+        for _ in 0..labels.len().max(1) {
+            self.pop_break_target();
+        }
+    }
+
     /// Closes every scope that a jump to `break_stack[target]` leaves. A closure written after
     /// the jump can exist already when an inner loop repeats, so a scope around such a loop is
     /// closed even if nothing has captured it so far.

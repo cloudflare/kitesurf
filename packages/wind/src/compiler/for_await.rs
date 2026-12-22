@@ -30,11 +30,11 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         right: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        self.compile_for_head(IterKind::Sync, left, right, body, label, span, ctx)
+        self.compile_for_head(IterKind::Sync, left, right, body, labels, span, ctx)
     }
 
     pub(super) fn compile_for_await(
@@ -42,11 +42,11 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         right: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        self.compile_for_head(IterKind::Await, left, right, body, label, span, ctx)
+        self.compile_for_head(IterKind::Await, left, right, body, labels, span, ctx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -56,7 +56,7 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         right: ExprId,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
@@ -82,7 +82,7 @@ impl<'a> Compiler<'a> {
             left,
             obj,
             body,
-            label,
+            labels,
             span,
             ctx,
             per_iteration,
@@ -144,7 +144,7 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         obj: u8,
         body: StmtId,
-        label: Option<Atom>,
+        labels: &[Atom],
         span: Span,
         ctx: &mut Ctx,
         per_iteration: Option<(usize, u8)>,
@@ -234,12 +234,12 @@ impl<'a> Compiler<'a> {
             self.pop_finalizer(ctx);
             return Err(err);
         }
-        self.push_break_target(label, break_label, cont_label);
+        self.push_loop_targets(labels, break_label, cont_label);
         let body_locals = self.ctx().locals_next;
         let body_wide = self.ctx().wide_locals_next;
         let capture_base = self.ctx().capture_events;
         let body_result = self.compile_for_body_with_using(ctx, body, using.take(), span);
-        self.pop_break_target();
+        self.pop_loop_targets(labels);
         if let Err(err) = body_result {
             self.pop_finalizer(ctx);
             return Err(err);
