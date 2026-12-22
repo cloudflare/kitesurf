@@ -8,8 +8,15 @@ use super::Vm;
 use crate::atom::Atom;
 
 fn mark(live: &mut [bool], atom: Atom) {
-    if atom.is_string()
-        && let Some(slot) = live.get_mut(atom.0 as usize)
+    // A private text atom encodes its backing string atom's index in the symbol id,
+    // so the chunk and heap scans never see the string atom itself.
+    let raw = if atom.is_string() {
+        Some(atom)
+    } else {
+        super::call_cold::private_raw_atom(atom)
+    };
+    if let Some(raw) = raw
+        && let Some(slot) = live.get_mut(raw.0 as usize)
     {
         *slot = true;
     }
@@ -62,5 +69,64 @@ impl Vm {
         }
         self.atoms_watermark = self.atoms.live_len();
         freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Engine, atom::Atom, value::SymbolId};
+
+    fn eval(engine: &mut Engine, source: &str) -> String {
+        engine
+            .eval_script(source)
+            .unwrap_or_else(|error| error.to_string())
+    }
+
+    #[test]
+    fn reclaim_atoms_keeps_private_class_hidden_field_atom() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "class N { #e; constructor(e) { this.#e = e } static read(o) { return o.#e } } \
+                     globalThis.N = N; typeof N";
+        assert_eq!(eval(&mut engine, setup), "function");
+        assert!(engine.realm_mut().vm.reclaim_atoms(0) > 0);
+        assert_eq!(eval(&mut engine, "N.read(new N(7))"), "7");
+    }
+
+    #[test]
+    fn reclaim_atoms_keeps_private_method_hidden_atom() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "class M { #m() { return 3 } static read(o) { return o.#m() } } \
+                     globalThis.M = M; typeof M";
+        assert_eq!(eval(&mut engine, setup), "function");
+        assert!(engine.realm_mut().vm.reclaim_atoms(0) > 0);
+        assert_eq!(eval(&mut engine, "M.read(new M())"), "3");
+    }
+
+    #[test]
+    fn mark_keeps_private_text_raw_atom_but_not_runtime_key() {
+        let mut live = vec![false; 5];
+        let symbol_bit = super::super::call_cold::PRIVATE_SYMBOL_BIT;
+        let key_bit = super::super::call_cold::PRIVATE_KEY_BIT;
+        let text = Atom::from_symbol(SymbolId(2 | symbol_bit));
+        super::mark(&mut live, text);
+        assert!(live[2]);
+        let key = Atom::from_symbol(SymbolId(3 | symbol_bit | key_bit));
+        super::mark(&mut live, key);
+        assert!(!live[3]);
+        super::mark(&mut live, Atom(4));
+        assert!(live[4]);
+    }
+
+    #[test]
+    fn reclaim_still_frees_unreferenced_atoms() {
+        let mut engine = Engine::new().expect("engine");
+        let probe = engine
+            .realm_mut()
+            .vm
+            .atoms
+            .intern("__ks_unreferenced_probe");
+        assert!(engine.realm_mut().vm.atoms.resolve(probe).is_some());
+        assert!(engine.realm_mut().vm.reclaim_atoms(0) > 0);
+        assert!(engine.realm_mut().vm.atoms.resolve(probe).is_none());
     }
 }
