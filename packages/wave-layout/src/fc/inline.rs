@@ -3281,10 +3281,10 @@ pub(super) fn local_band(bfc: (f32, f32), origin: f32, inline: f32) -> (f32, f32
     let end = (bfc.1 - origin).clamp(start, inline);
     (start, end)
 }
-/// The part of a box as wide as `inline` that a line can use. Only floats narrow it: a negative
-/// margin moves the box out of its formatting context, and text that just fits must not wrap.
+/// The part of a box as wide as `inline` that a line at `at` can use. Only floats beside it narrow
+/// it: a negative margin moves the box out of its context, and text that just fits must not wrap.
 fn line_band(exclusions: &ExclusionSpace, at: f32, step: f32, container_bfc: f32, origin: f32, inline: f32) -> (f32, f32) {
-    if exclusions.is_empty() { return (0.0, inline); }
+    if exclusions.ends_above(at) { return (0.0, inline); }
     local_band(exclusions.available_band(at, step, container_bfc), origin, inline)
 }
 #[allow(clippy::too_many_arguments)]

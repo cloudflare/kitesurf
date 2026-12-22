@@ -388,6 +388,33 @@ fn text_in_every_container_gets_the_lines_it_would_have_had() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The rects of every element and of what is directly in it, and the box that each of them is
+/// linked to as long as it has no lines.
+fn links(page: &Page) -> Vec<String> {
+    let tree = page.engine.fragments();
+    let elements = page.select("body *").into_iter();
+    let nodes = elements.flat_map(|node| std::iter::once(node).chain(page.doc.children(node)));
+    let describe = |node| {
+        let rects = page.engine.client_rects(node).into_iter().map(units);
+        let rects: Vec<[i32; 4]> = rects.collect();
+        let text = tree.inline_fragment_for_node(node);
+        let text = text.and_then(|id| tree.get(id)).map(|text| text.box_id);
+        format!("{node:?} {rects:?} in {text:?}")
+    };
+    nodes.map(describe).collect()
+}
+
+#[test]
+fn a_copy_of_text_without_lines_keeps_the_links_of_what_is_in_it() {
+    for (name, body) in cases() {
+        let mut page = Page::new(&format!("{STYLE}{body}"), true);
+        let before = links(&page);
+        let Page { doc, text, engine } = &mut page;
+        let _ = engine.layout_document_incremental(doc, text);
+        assert_eq!(links(&page), before, "{name}");
+    }
+}
+
 #[test]
 fn text_in_most_containers_starts_without_lines() {
     // The boxes of an anonymous cell can be gone after the layout, and an absolute box is laid out

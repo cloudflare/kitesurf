@@ -81,7 +81,11 @@ impl LayoutCtx<'_> {
         let oof_mark = self.oof_candidates.len();
         let prev_suppress = self.suppress_cache;
         self.suppress_cache = true;
+        // Nobody takes the floats that leave the box of a trial, so a cached layout with some must
+        // not pass for the one that the caller of an outer layout is waiting for.
+        let outer_replay = std::mem::take(&mut self.float_replay);
         let fragment = self.layout_child(id, space, &mut ExclusionSpace::new());
+        self.float_replay = outer_replay;
         let probed = self.measure_fragment(fragment);
         self.fragments.rollback(mark);
         self.oof_candidates.truncate(oof_mark);
