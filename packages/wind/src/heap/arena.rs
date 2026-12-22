@@ -80,12 +80,27 @@ impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
 }
 
 /// One-based slot arena for GC-managed data with free-list reuse.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Arena<T: BufferBytes> {
     slots: Vec<Option<T>>,
     free: Vec<u32>,
     live: usize,
     bytes: usize,
+}
+
+/// The copy of a buffer has no room to spare, so the total of the original is too high for it.
+/// Every realm starts as a copy of a snapshot, and its total would never become right again.
+impl<T: BufferBytes + Clone> Clone for Arena<T> {
+    fn clone(&self) -> Self {
+        let mut copy = Self {
+            slots: self.slots.clone(),
+            free: self.free.clone(),
+            live: self.live,
+            bytes: 0,
+        };
+        copy.bytes = copy.recompute_bytes();
+        copy
+    }
 }
 
 impl<T: BufferBytes> Default for Arena<T> {
