@@ -50,7 +50,7 @@ impl ShapeId {
 pub const MAX_SHAPE_PROPS: u16 = 64;
 /// The same limit for names in the source, which are few. A computed key can take any number
 /// of values, and the shape made for each of them would never be freed.
-const MAX_NAMED_SHAPE_PROPS: u16 = 512;
+pub(crate) const MAX_NAMED_SHAPE_PROPS: u16 = 512;
 /// Number of properties from which a new computed key suggests a map. Sharing a shape is then
 /// unlikely, and named writes to a few properties still want one.
 const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;

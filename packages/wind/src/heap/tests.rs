@@ -256,11 +256,8 @@ fn arena_symbols_bigints_and_helpers_roundtrip() {
     };
     let dict_id = heap.alloc_dict(dict);
     assert_eq!(heap.dicts.get_raw(dict_id.raw()).map(|d| d.len()), Some(1));
-    let overflow = heap.alloc_overflow(vec![Value::from_i32(1), Value::from_i32(2)]);
-    assert_eq!(
-        heap.overflows.get_raw(overflow.raw()).map(Vec::len),
-        Some(2)
-    );
+    let overflow = heap.alloc_overflow(&[Value::from_i32(1), Value::from_i32(2)]);
+    assert_eq!(overflow.room(), 4);
     let elements = heap.alloc_elements(ElementsKind::PackedI32(vec![3]));
     assert_eq!(
         heap.elements.get_elem(elements, 0),
@@ -326,7 +323,6 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
     let buffer = heap
         .array_buffers
         .alloc_id(crate::heap::ArrayBufferData::default());
-    let overflow = heap.alloc_overflow(Vec::new());
     for step in 0..400 {
         match next() % 6 {
             0 => {
@@ -360,9 +356,8 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
                 }
             }
             _ => {
-                if let Some(mut v) = heap.overflows.get_raw_mut(overflow.raw()) {
-                    v.resize(next() % 64, Value::UNDEFINED);
-                }
+                let count = next() % 64;
+                assert!(heap.reserve_outside(id, count).is_some());
             }
         }
         assert_eq!(heap.miscounted(), [], "step {step}");

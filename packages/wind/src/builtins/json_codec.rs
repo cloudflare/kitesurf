@@ -550,15 +550,11 @@ impl<'a> Parser<'a> {
         if usize::from(offset) < cap {
             heap.set_inline(id, offset as u8, value);
         } else {
-            if header.aux == 0 {
-                let length = members.saturating_sub(cap).max(1);
-                header.aux = heap.alloc_overflow(vec![Value::UNDEFINED; length]).raw();
-            }
             let index = usize::from(offset) - cap;
-            if let Some(mut values) = heap.overflows.get_raw_mut(header.aux)
-                && let Some(slot) = values.get_mut(index)
-            {
-                *slot = value;
+            let count = members.saturating_sub(cap).max(index + 1);
+            if let Some(buffer) = heap.reserve_outside(id, count) {
+                header.aux = buffer.raw();
+                heap.set_outside_value(id, index as u32, value);
             }
         }
         heap.set_header(id, header);

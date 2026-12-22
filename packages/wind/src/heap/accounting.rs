@@ -21,7 +21,7 @@ impl super::Heap {
         self.live_bytes
             + self.strings.live_bytes()
             + self.elements.buffer_bytes()
-            + self.overflows.buffer_bytes()
+            + self.buffers.bytes
             + self.dicts.buffer_bytes()
             + self.closures.buffer_bytes()
             + self.upvalues.buffer_bytes()
@@ -48,9 +48,11 @@ impl super::Heap {
     /// Lists the arenas whose counted bytes are not those of their contents, with both numbers.
     /// Knowing only that some count is off would leave two dozen arenas to search.
     pub fn miscounted(&self) -> Vec<(&'static str, usize, usize)> {
-        let mut counts = counts!(self: elements overflows dicts closures upvalues array_buffers
+        let mut counts = counts!(self: elements dicts closures upvalues array_buffers
             typed_arrays maps sets weak_maps weak_sets weak_refs finalization_registries proxies
             regexps promises native_slots generators arguments stack_traces symbols bigints);
+        let outside = self.recompute_buffer_bytes();
+        counts.push(("buffers", self.buffers.bytes, outside));
         let external = &self.external;
         counts.push(("external", external.bytes(), external.recompute_bytes()));
         let text = self.strings.dynamic.recompute_bytes();

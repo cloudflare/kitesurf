@@ -529,7 +529,8 @@ pub struct BigIntId(pub NonZeroU32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ElementsId(pub NonZeroU32);
 
-/// One-based overflow property buffer handle.
+/// Where an object has the values that do not fit in its cell, and how many it has room for.
+/// `heap::outside` knows how the two share the number.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct OverflowId(pub NonZeroU32);
