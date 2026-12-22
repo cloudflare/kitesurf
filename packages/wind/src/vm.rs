@@ -1001,4 +1001,6 @@ impl Vm {
 }
 
 #[cfg(test)]
+mod page_semantics_tests;
+#[cfg(test)]
 mod safety_tests;
