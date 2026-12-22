@@ -731,6 +731,9 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub active_frames: u32,
+    /// Whether a frame has checked that the code cannot run past its end. It is not part of the
+    /// body, so code that comes back from storage is checked again.
+    pub(crate) checked: bool,
     pub source_url: Option<String>,
     pub storage: ChunkStorage,
 }
@@ -740,6 +743,7 @@ impl Chunk {
     pub fn resident(body: ChunkBody) -> Self {
         Self {
             active_frames: 0,
+            checked: false,
             source_url: None,
             storage: ChunkStorage::Resident(Box::new(body)),
         }

@@ -8,14 +8,6 @@ use super::super::Vm;
 use crate::compiler::bytecode::WIDE_SLOT_BASE;
 use crate::value::Value;
 
-/// True when the active caller frame owns wide locals past the fast window.
-pub(super) fn caller_is_wide(vm: &Vm) -> bool {
-    let Some(caller) = vm.frames.last() else {
-        return false;
-    };
-    caller_top(vm, *caller).saturating_sub(caller.reg_base as usize) > usize::from(WIDE_SLOT_BASE)
-}
-
 /// Returns the caller top when wide locals must stay below the callee frame.
 fn wide_caller_top(vm: &Vm, caller_base: usize) -> Option<usize> {
     let caller = vm.frames.last()?;

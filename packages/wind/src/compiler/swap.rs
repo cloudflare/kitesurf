@@ -455,6 +455,7 @@ pub fn restore_chunk(
     }
     let body = deserialize_chunk(&bytes)?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
+    chunk.checked = false;
     store.release(key32, byte_len as usize);
     Ok(())
 }

@@ -475,6 +475,20 @@ impl Heap {
         )
     }
 
+    /// Reads what a call checks first, the kind, payload and flags, from one cell.
+    #[inline(always)]
+    pub(crate) fn callee_words(&self, id: ObjectId) -> (ObjectKind, u32, u16) {
+        let Some(cell) = self.cells.get(id.raw() as usize + 1) else {
+            return (ObjectKind::Free, 0, 0);
+        };
+        let word3 = cell[1];
+        (
+            ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8),
+            cell[0] as u32,
+            word3 as u16,
+        )
+    }
+
     /// Reads inline slot `slot` without rechecking the header capacity.
     #[inline]
     pub(crate) fn inline_value(&self, id: ObjectId, slot: u8) -> Value {

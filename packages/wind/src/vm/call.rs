@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
+mod enter;
 mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
@@ -149,116 +150,7 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
         vm.regs.truncate(top);
     }
 }
-/// Pushes a plain JS closure frame when the callee needs no cold state.
-#[inline(always)]
-pub(crate) fn push_closure_fast(
-    vm: &mut Vm,
-    callee: ObjectId,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
-    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH || wide::caller_is_wide(vm) {
-        return None;
-    }
-    let (kind, _) = vm.heap.kind_payload_of(callee);
-    if kind != ObjectKind::Closure {
-        return None;
-    }
-    let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
-    if generator || is_async || vm.heap.header(callee).flags & FLAG_CTOR != 0 {
-        return None;
-    }
-    let new_base = caller_base + usize::from(a) + 1;
-    if !strict && !arrow {
-        let this = *vm.regs.get(new_base)?;
-        if this.is_nullish() {
-            vm.regs[new_base] = Value::from_object(vm.global_object?);
-        } else if !this.is_object() {
-            return None;
-        }
-    }
-    pin_chunk(vm, chunk);
-    let first_free = new_base + 1 + usize::from(argc);
-    reserve_frame_regs(vm, new_base, max_regs, first_free);
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
-    }
-    let mut flags = 0u16;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: new_base as u32,
-        ret_dst: u16::from(a),
-        argc: u16::from(argc),
-        flags,
-        cold_idx: u16::MAX,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Some((chunk, new_base))
-}
-/// Pushes a constructor frame with a fast prototype lookup and allocation.
-#[inline]
-pub(crate) fn push_construct_fast(
-    vm: &mut Vm,
-    callee: ObjectId,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> Option<(ChunkId, usize)> {
-    if vm.frames.is_empty() || vm.frames.len() >= MAX_CALL_DEPTH || wide::caller_is_wide(vm) {
-        return None;
-    }
-    let (kind, _) = vm.heap.kind_payload_of(callee);
-    if kind != ObjectKind::Closure {
-        return None;
-    }
-    let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, _, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
-    if generator || is_async || derived || !super::call_cold::closure_is_constructor(vm, callee) {
-        return None;
-    }
-    let proto = fast_prototype(vm, callee, vm.atom_prototype)?.or(vm.intrinsics.object_proto);
-    let new_base = caller_base + usize::from(a);
-    let first_free = new_base + 1 + usize::from(argc);
-    reserve_frame_regs(vm, new_base, max_regs, first_free);
-    let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
-    instance_header.shape = ShapeId::EMPTY;
-    instance_header.proto = proto;
-    let instance_id = vm.rooted_alloc_object(SlabClass::Class3, instance_header);
-    vm.regs[new_base] = Value::from_object(instance_id);
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = Value::from_object(callee);
-    vm.cold_frames.push(cold);
-    pin_chunk(vm, chunk);
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
-    }
-    let mut flags = FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
-    if strict {
-        flags |= FRAME_IS_STRICT;
-    }
-    vm.frames.push(CallFrame {
-        chunk,
-        closure: callee,
-        pc: 0,
-        reg_base: new_base as u32,
-        ret_dst: u16::from(a),
-        argc: u16::from(argc),
-        flags,
-        cold_idx,
-    });
-    vm.active_frames = vm.active_frames.saturating_add(1);
-    Some((chunk, new_base))
-}
+pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };

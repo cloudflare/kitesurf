@@ -633,13 +633,13 @@ impl Vm {
                     let argc = decode_b(word);
                     let callee = pin.reg(reg_base + usize::from(a));
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) =
-                            super::call::push_closure_fast(self, callee_id, reg_base, a, argc, pc)
+                        && let Some((chunk, new_base)) = super::call::push_closure_fast(
+                            self, &mut pin, callee_id, reg_base, a, argc, pc,
+                        )
                     {
                         chunk_id = chunk;
                         reg_base = new_base;
                         pc = 0;
-                        pin.adopt_call(self, chunk);
                         continue;
                     }
                     let result = if callee.is_object() {
@@ -670,13 +670,13 @@ impl Vm {
                         continue;
                     };
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) =
-                            super::call::push_closure_fast(self, callee_id, reg_base, a, argc, pc)
+                        && let Some((chunk, new_base)) = super::call::push_closure_fast(
+                            self, &mut pin, callee_id, reg_base, a, argc, pc,
+                        )
                     {
                         chunk_id = chunk;
                         reg_base = new_base;
                         pc = 0;
-                        pin.adopt_call(self, chunk);
                         continue;
                     }
                     pin.set_reg(reg_base + usize::from(a), callee);
@@ -688,13 +688,13 @@ impl Vm {
                     let argc = decode_b(word);
                     let callee = pin.reg(reg_base + usize::from(a));
                     if let Some(callee_id) = callee.as_object()
-                        && let Some((chunk, new_base)) =
-                            super::call::push_construct_fast(self, callee_id, reg_base, a, argc, pc)
+                        && let Some((chunk, new_base)) = super::call::push_construct_fast(
+                            self, &mut pin, callee_id, reg_base, a, argc, pc,
+                        )
                     {
                         chunk_id = chunk;
                         reg_base = new_base;
                         pc = 0;
-                        pin.adopt(self, chunk);
                         continue;
                     }
                     let result = super::call::construct_ic(self, host, a, argc, ipc, pc);
