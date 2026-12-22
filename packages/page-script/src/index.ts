@@ -1185,8 +1185,37 @@ function warnIframeFailure(error: unknown, context: Record<string, unknown>): vo
   } catch {}
 }
 
+// The document each frame of the page is at: the one that loaded last, or the one that a history
+// move or location.replace is taking it to. Absent before the frame's first load.
+const frameDocuments = new WeakMap<object, string>();
+const framesReplacing = new WeakSet<object>();
+
+// A frame that goes from one document to another adds a step to the history. An unsaid URL is
+// that of a document the frame's own script went to, which the page may not see.
+function noteFrameDocument(iframeEl: object, url: string): void {
+  const replaces = framesReplacing.delete(iframeEl);
+  if (!url) return;
+  const from = frameDocuments.get(iframeEl);
+  frameDocuments.set(iframeEl, url);
+  if (replaces || from === undefined || from === url) return;
+  // The blank document a frame starts with is replaced, and one from srcdoc has no URL to go to.
+  // Leaving either adds no step.
+  if (isAboutBlankUrl(from) || from === SRCDOC_URL || url === SRCDOC_URL) return;
+  ksInternals.enterFrameStep?.(iframeEl, from, url);
+}
+
+// Takes a frame to a document without adding a step, also when a redirect ends at another URL.
+// A step can name a frame that has left the page since.
+function replaceFrameDocument(iframeEl: object, url: string): void {
+  if (Reflect.get(iframeEl, "isConnected") !== true) return;
+  if (frameDocuments.has(iframeEl)) frameDocuments.set(iframeEl, url);
+  handleIframeSrcChange(iframeEl, url);
+  framesReplacing.add(iframeEl);
+}
+
 function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: object) {
   let current = url;
+  let goTo: (iframeEl: object, url: string) => void = handleIframeSrcChange;
   const loc: FacadeLocation = {
     get href() {
       return current;
@@ -1211,7 +1240,7 @@ function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: obje
       }
       current = resolved;
       try {
-        handleIframeSrcChange(iframeEl, resolved);
+        goTo(iframeEl, resolved);
       } catch (error) {
         warnIframeFailure(error, { operation: "navigate location", url: resolved });
       }
@@ -1231,7 +1260,12 @@ function __makeFacadeLocation(iframeEl: object, url: string, contentWindow: obje
       loc.href = locationInputString(v);
     },
     replace(v: unknown) {
-      loc.href = locationInputString(v);
+      goTo = replaceFrameDocument;
+      try {
+        loc.href = locationInputString(v);
+      } finally {
+        goTo = handleIframeSrcChange;
+      }
     },
     reload() {
       loc.href = current;
@@ -1544,6 +1578,7 @@ function preinstallStaticIframes(preScannedIframeIds: readonly number[]) {
   const DOMParserConstructor = ksGlobal.DOMParser;
   if (!DOMParserConstructor || preScannedIframeIds.length === 0) return;
   const iframeElements = wrapStartupElements(preScannedIframeIds);
+  ksInternals.adoptFrames?.(iframeElements);
   const win = ksGlobal.window ?? globalThis;
   for (const iframeElement of iframeElements as any) {
     if (!iframeElement) continue;
@@ -1805,6 +1840,7 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
   if (!iframeEl) return;
   if (!iframeEl.__ks_iframeContentWindow) return;
   pendingDocumentLoads.delete(iframeEl);
+  framesReplacing.delete(iframeEl);
   const win = ksGlobal.window ?? globalThis;
   const DOMParserConstructor = ksGlobal.DOMParser;
   if (!DOMParserConstructor) return;
@@ -2662,6 +2698,7 @@ function markFramePerformanceLoad(iframeElement: any): void {
 }
 
 function fireIframeLoad(iframeElement: any) {
+  noteFrameDocument(iframeElement, iframeFacadeUrl(iframeElement));
   markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
@@ -4276,6 +4313,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           const request = { event: "kitesurf.traverseHistory", params: { delta } } as const;
           nativeSetTimeout(() => runAfterPendingReply(() => sendUpstreamEvent(request)), 0);
         },
+        navigateFrame: replaceFrameDocument,
         setCurrentUrl: (newUrl, kind, history) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
           const previous = state.pageUrl;
@@ -4292,18 +4330,18 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               );
             } catch {}
           }
-          state.pageUrl = newUrl;
+          if (kind !== "frameStep") state.pageUrl = newUrl;
           // A same-document change, including a history traversal, commits now;
           // a cross-document one waits for the new document, so the current one
           // keeps its URL until then.
-          if (kind !== "navigate") {
+          if (kind !== "navigate" && kind !== "frameStep") {
             state.documentUrl = newUrl;
             commitDocumentUrl(newUrl, kind);
           }
           if (kind === "hash" || kind === "hashReplace") scrollToFragment(newUrl);
           // The engine's list of entries mirrors the page's, so it hears of each push and each
           // traversal, even between entries that share a URL.
-          const movesHistory = kind === "pushState" || kind === "traverse";
+          const movesHistory = kind === "pushState" || kind === "traverse" || kind === "frameStep";
           if (previous !== newUrl || kind === "navigate" || movesHistory) {
             const navigationType =
               kind === "hash" || kind === "hashReplace" || kind === "traverse"
@@ -4487,6 +4525,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
     };
     getInternalState().afterIframeRemove = (iframeEl: unknown) => {
+      if (isObjectRecord(iframeEl)) frameDocuments.delete(iframeEl);
       try {
         const frameId = (iframeEl as { __ks_iframeFrameId?: unknown } | null)?.__ks_iframeFrameId;
         if (typeof frameId !== "string" || frameId.length === 0) return;
@@ -5070,6 +5109,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ];
       const settleBaseline = getSettleState();
 
+      // The markup names each frame's first document. Before the page's load listeners run, so
+      // that one which navigates a frame to where it already is adds no step.
+      const restored = navigateOptions?.navigationType ? ksInternals.currentFrames?.() : undefined;
+      for (const [frame, url] of restored ?? []) {
+        if (frameDocuments.get(frame) !== url) replaceFrameDocument(frame, url);
+      }
       state.loadEventFired = true;
       state.setReadyState("complete");
       markDocumentPerformanceTiming("domComplete");

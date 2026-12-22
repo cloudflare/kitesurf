@@ -110,6 +110,12 @@ export interface HistoryEntryRecord {
   scrollX: number;
   scrollY: number;
   scrollRestoration: "auto" | "manual";
+  // The same entry of the page as the record before, whose state it shares: only a frame was
+  // navigated between them.
+  continues?: boolean;
+  // The URLs of the frames that were navigated, by their place in the document's markup. They
+  // are the ones the page gave them.
+  frames?: Array<[index: number, url: string]>;
 }
 
 /** A tab's session history as one document may see it: its own entries, and only the number of

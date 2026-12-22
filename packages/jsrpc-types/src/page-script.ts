@@ -95,8 +95,8 @@ export interface NavigateOptions {
   // The tab's sessionStorage area for the document's origin (engine target.ts), absent whenever
   // localStorage is: its storage then stays in the isolate too.
   sessionStorage?: Array<[string, string]>;
-  // What this document may know of the tab's session history. Absent for a child frame, which
-  // keeps a list of its own and cannot move the tab.
+  // What this document may know of the tab's session history. A child frame gets the counts and
+  // only its own entry.
   history?: DocumentHistory;
   navigationType?: "reload" | "back_forward"; // absent for any other navigation
   // The effective iframe sandbox restrictions for this document, already intersected with its
@@ -155,7 +155,7 @@ export interface SameDocumentNavigationEvent {
   navigationType: "fragment" | "historyApi" | "other";
   kind: string;
   previousUrl: string;
-  historyDelta?: number; // how many entries a traversal (kind "traverse") moved
+  historyDelta?: number; // how many entries a move ("traverse" or "frameStep") went
   // What a cross-document navigation (kind "navigate") does to the current entry. It adds an
   // entry when absent.
   historyHandling?: HistoryHandling;

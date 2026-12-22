@@ -5,6 +5,7 @@
 // Handles child-frame document loads and rasterization in separate PageScript isolates.
 
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
+import type { DocumentHistory } from "@kitesurf/jsrpc-types/shared";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type { PageRendererManager } from "./page-renderer.ts";
@@ -66,6 +67,9 @@ export interface RenderFrameArgs {
   // The origin of the frame's own script when that started the navigation, "null" for an opaque
   // one. Absent when the embedder did.
   startedBy?: string | undefined;
+  // How many entries the tab has around its current one. The frame's history.length counts them,
+  // and it gets nothing else about them.
+  tabHistory?: { before: number; after: number };
   cookieSiteOrigin?: string;
   onUpstreamEvent?: UpstreamEventHandler;
   makeUpstreamHandler?: (isolate: { stub: PageScriptStub; url: string }) => UpstreamEventHandler;
@@ -455,6 +459,11 @@ export async function prespawnFrameIsolate(
   };
 }
 
+function frameHistory(url: string, around: { before: number; after: number }): DocumentHistory {
+  const own = { url, state: null, scrollX: 0, scrollY: 0, scrollRestoration: "auto" } as const;
+  return { entries: [own], index: 0, ...around };
+}
+
 export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
@@ -471,6 +480,7 @@ export async function navigatePrespawnedFrame(
       sandbox: args.sandbox,
       ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       ancestorOrigins: args.ancestorOrigins,
+      ...(args.tabHistory ? { history: frameHistory(finalUrl, args.tabHistory) } : {}),
       ...(contentType ? { contentType } : {}),
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,

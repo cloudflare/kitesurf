@@ -250,6 +250,18 @@ describe("the history that kitesurf.navigatedWithinDocument reports", () => {
     expect(target.navigationHistoryIndex).toBe(0);
   });
 
+  it("lists a frame's step under the page's URL, and says nothing of it", () => {
+    const h = installFor(page);
+    h.target.navigationHistoryScroll = new Map();
+    expect(report(h, "frameStep", "")).toEqual([["", ""], 1]);
+    expect(report(h, "frameStep", "", -1)).toEqual([["", ""], 0]);
+    expect(h.emitted).toEqual([]);
+    expect(report(h, "replaceState", "#a")).toEqual([["#a", "#a"], 0]);
+    expect(report(h, "frameStep", "#a", 1)).toEqual([["#a", "#a"], 1]);
+    expect(report(h, "pushState", "#b")).toEqual([["#a", "#a", "#b"], 2]);
+    expect(report(h, "replaceState", "#c")).toEqual([["#a", "#a", "#c"], 2]);
+  });
+
   it("ignores a traversal to an entry with another URL, or to none", () => {
     const h = installFor(page);
     const [entry] = h.target.navigationHistory;

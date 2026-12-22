@@ -221,7 +221,9 @@ import {
   joinDocument,
   keepHistoryEntries,
   liveHistory,
+  shareEntry,
   sharesDocument,
+  sharesEntry,
   startDocument,
 } from "./session-history.ts";
 import type { ScriptBundle } from "../eval/script-bundle.ts";
@@ -632,6 +634,16 @@ export function recordNavigationHistory(
   addHistoryEntry(target, url, transitionType);
 }
 
+// For a frame of the page that went to another document. The page stays where it is, and so does
+// its URL in the list.
+function recordFrameStep(target: TargetState): void {
+  const from = target.navigationHistory[target.navigationHistoryIndex];
+  if (!from) return;
+  addHistoryEntry(target, from.url, "manual_subframe");
+  const added = target.navigationHistory[target.navigationHistoryIndex];
+  if (added) shareEntry(added, from);
+}
+
 // For a pushState or a new fragment. Loading the entry later gives it back to its document, which
 // only an entry marked as the document's own can do.
 export function recordDocumentEntry(target: TargetState, url: string): void {
@@ -1023,6 +1035,7 @@ export const pageDomain = defineDomain("Page", {
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
       target.title = target.docScan.title;
+      target.historyNavigation = undefined;
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -4471,6 +4484,10 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
     startedBy: f.startedBy?.origin,
+    tabHistory: {
+      before: target.navigationHistoryIndex,
+      after: target.navigationHistory.length - 1 - target.navigationHistoryIndex,
+    },
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -5660,15 +5677,23 @@ function handleUpstreamFrameEvent(
       return;
     }
 
+    // A step for a frame, or a move over one. The page has not navigated, so no event says so;
+    // the frame's own events do.
+    if (kind === "frameStep") {
+      if (params.historyDelta === undefined) recordFrameStep(target);
+      else traverseNavigationHistory(target, url, params.historyDelta);
+      return;
+    }
     // Checked against the isolate's url because target.url is what this event would overwrite.
     if (!canRewriteDocumentUrl(isolateUrl, url)) return;
     target.url = url;
     if (target.committedDocument) target.committedDocument.url = url;
     if (kind === "replaceState" || kind === "hashReplace") {
       const live = target.navigationHistory[target.navigationHistoryIndex];
-      if (live) {
-        live.url = url;
-        live.userTypedURL = url;
+      for (const entry of target.navigationHistory) {
+        if (!live || !sharesEntry(entry, live)) continue;
+        entry.url = url;
+        entry.userTypedURL = url;
       }
     } else if (kind === "hash" || kind === "pushState") {
       recordDocumentEntry(target, url);

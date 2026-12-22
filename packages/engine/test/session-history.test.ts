@@ -10,6 +10,7 @@ import {
   documentHistory,
   keepHistoryEntries,
   liveHistory,
+  shareEntry,
 } from "../src/cdp/session-history.ts";
 import type { TargetState } from "../src/cdp/types.ts";
 
@@ -74,6 +75,21 @@ describe("the history a document gets", () => {
       index: 0,
       entries: [record(A, "one"), record(`${A}#x`, "two")],
     });
+  });
+
+  it("has the frames' URLs, and once the state that their steps share", () => {
+    const target = openTab(A);
+    recordDocumentEntry(target, A);
+    const [entry, step] = target.navigationHistory;
+    shareEntry(step!, entry!);
+    const entries: HistoryEntryRecord[] = [
+      { ...record(A, "one"), frames: [[0, "/one"]] },
+      { ...record(A, null), continues: true, frames: [[0, "/two"]] },
+    ];
+    unload(target, entries);
+    recordNavigationHistory(target, B, "link");
+    load(target, step!.id, A);
+    expect(documentHistory(target, A)).toEqual({ before: 0, after: 1, index: 1, entries });
   });
 
   it("leaves out another document of the same URL", () => {

@@ -313,6 +313,15 @@ export interface KitesurfInternals {
   // The document's own entries with their states as text, read when it is unloaded. The engine
   // gives them back to the next document that has them.
   historyEntries?: () => HistoryEntryRecord[];
+  // A frame of the page went to another document after its first: add a step to the history, as
+  // the frame's URLs say. The page's own entry stays the current one.
+  enterFrameStep?: (frame: object, from: string, to: string) => void;
+  // Name the frames in the markup, in document order, before a script can move them. The steps
+  // that the engine gave back name them by number.
+  adoptFrames?: (frames: readonly object[]) => void;
+  // The documents of the frames that were navigated, at the current step. A page loaded again
+  // brings its frames back to them.
+  currentFrames?: () => ReadonlyMap<object, string>;
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;

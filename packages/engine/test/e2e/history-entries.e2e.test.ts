@@ -411,3 +411,124 @@ for (const [name, attributes, message, title] of STAYS) {
     await lands(page).toMatchObject({ title });
   });
 }
+
+const FRAME_DOCUMENTS = {
+  "the page's origin": [doc("<p>one</p>"), doc("<p>two</p>")],
+  "another origin": [
+    doc("<p>one</p>", "https://ks-other.invalid"),
+    doc("<p>two</p>", "https://ks-other.invalid"),
+  ],
+} as const;
+
+const NAVIGATE_FRAME = {
+  "its src": (page: Page, url: string) =>
+    page.evaluate((to: string) => {
+      document.querySelector("iframe")!.src = to;
+    }, url),
+  "its window's location": (page: Page, url: string) =>
+    page.evaluate((to: string) => {
+      document.querySelector("iframe")!.contentWindow!.location.href = to;
+    }, url),
+};
+
+async function openFramed(page: Page, frame: string, script = ""): Promise<void> {
+  await page.goto(noting("a"), LOAD);
+  await page.goto(doc(`<iframe src="${frame}"></iframe><script>${script}</script>`), LOAD);
+}
+
+const frameIsAt = (cdp: CDPSession) =>
+  expect.poll(
+    async () => {
+      const { frameTree } = await cdp.send("Page.getFrameTree");
+      return frameTree.childFrames?.[0]?.frame.url;
+    },
+    { timeout: 15_000 },
+  );
+
+for (const [origin, [one, two]] of Object.entries(FRAME_DOCUMENTS)) {
+  for (const [way, navigate] of Object.entries(NAVIGATE_FRAME)) {
+    test(`back undoes a frame's navigation by ${way} to ${origin}`, async ({
+      page,
+      cdpSession: cdp,
+    }) => {
+      await openFramed(page, one);
+      await page.evaluate(() => {
+        const log: string[] = [];
+        (globalThis as HistoryPage).__log = log;
+        history.replaceState({ page: 1 }, "");
+        addEventListener("popstate", () => log.push("popstate"));
+      });
+      const seen = () =>
+        page.evaluate(() => [
+          history.length,
+          history.state,
+          (globalThis as HistoryPage).__log ?? null,
+        ]);
+
+      await navigate(page, two);
+      await frameIsAt(cdp).toBe(two);
+      await expect.poll(seen).toEqual([4, { page: 1 }, []]);
+      const { entries, currentIndex } = await cdp.send("Page.getNavigationHistory");
+      expect(entries.slice(-2).map(({ url }) => url)).toEqual([page.url(), page.url()]);
+      expect(currentIndex).toBe(3);
+
+      await page.evaluate(() => history.back());
+      await frameIsAt(cdp).toBe(one);
+      expect(await seen()).toEqual([4, { page: 1 }, []]);
+      await page.evaluate(() => history.forward());
+      await frameIsAt(cdp).toBe(two);
+      expect(await seen()).toEqual([4, { page: 1 }, []]);
+    });
+  }
+}
+
+test("a frame's first load, its removal and a replaced document add nothing", async ({ page }) => {
+  const [one, two] = FRAME_DOCUMENTS["the page's origin"];
+  await openFramed(page, one);
+  const lengths = await page.evaluate(async (url: string) => {
+    const loaded = (frame: HTMLIFrameElement, go: () => void) =>
+      new Promise<number>((resolve) => {
+        frame.addEventListener("load", () => resolve(history.length), { once: true });
+        go();
+      });
+    const frame = document.querySelector("iframe")!;
+    const inserted = document.createElement("iframe");
+    inserted.src = url;
+    const insertion = await loaded(inserted, () => document.body.append(inserted));
+    inserted.remove();
+    const removal = history.length;
+    const redirect = `/__fixtures/cors-redirect?to=${encodeURIComponent(url)}`;
+    const to = new URL(redirect, location.href).href;
+    const replacement = await loaded(frame, () => frame.contentWindow!.location.replace(to));
+    const same = await loaded(frame, () => (frame.src = url));
+    return { insertion, removal, replacement, same };
+  }, two);
+  expect(lengths).toEqual({ insertion: 3, removal: 3, replacement: 3, same: 3 });
+});
+
+test("a reload keeps a frame's step, also one that the page's load listener makes", async ({
+  page,
+  cdpSession: cdp,
+}) => {
+  const [one, two] = FRAME_DOCUMENTS["the page's origin"];
+  const script = `onload = () => (document.querySelector("iframe").src = ${JSON.stringify(two)})`;
+  await openFramed(page, one, script);
+  await frameIsAt(cdp).toBe(two);
+  await lands(page).toMatchObject({ length: 4 });
+
+  await page.reload(LOAD);
+  await frameIsAt(cdp).toBe(two);
+  await lands(page).toMatchObject({ length: 4, type: "reload" });
+  await page.evaluate(() => history.back());
+  await frameIsAt(cdp).toBe(one);
+  await lands(page).toMatchObject({ length: 4, type: "reload" });
+});
+
+test("history.length in a frame is the tab's", async ({ page }) => {
+  const frame = doc(
+    '<script>parent.postMessage("frame " + history.length, "*")</script>',
+    "https://ks-other.invalid",
+  );
+  await openFramed(page, frame, "onmessage = (event) => (document.title = event.data)");
+  await lands(page).toMatchObject({ title: "frame 3", length: 3 });
+});

@@ -118,10 +118,11 @@ export type UrlChangeKind =
   | "navigate"
   | "pushState"
   | "replaceState"
-  | "traverse";
+  | "traverse"
+  | "frameStep";
 
-// `history` is the distance of a "traverse", or what a "navigate" does to the current entry when
-// it does not add one.
+// `history` is the distance of a move, or what a "navigate" does to the current entry when it
+// does not add one. A "frameStep" keeps the URL: it adds a step for a frame, or moves over one.
 export type SetCurrentUrl = (
   newUrl: string,
   kind: UrlChangeKind,
@@ -150,6 +151,7 @@ export interface BuildDocumentOpts {
   setCurrentUrl?: SetCurrentUrl;
   history?: DocumentHistory;
   traverseHistory?: (delta: number) => void; // to an entry of another document
+  navigateFrame?: (frame: object, url: string) => void; // as a history move does
   canonicalizeInlineStyle?: (
     css: string,
   ) => Array<{ name: string; value: string; important?: boolean }>;

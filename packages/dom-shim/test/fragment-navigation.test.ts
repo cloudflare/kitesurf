@@ -14,6 +14,7 @@ import { installWindow, location, type ShimWindow } from "../src/window.js";
 interface GivenOpts {
   history: DocumentHistory;
   traverseHistory: (delta: number) => void;
+  navigateFrame: (frame: object, url: string) => void;
 }
 
 const PAGE = "https://app.example/page";
@@ -25,6 +26,7 @@ const current = vi.hoisted(() => ({
   events: [] as unknown[],
   listener: null as (() => void) | null,
   opts: undefined as GivenOpts | undefined,
+  framesMoved: [] as Array<[frame: object, url: string]>,
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => ({
@@ -69,6 +71,7 @@ beforeEach(() => {
   current.events = [];
   current.listener = null;
   current.opts = undefined;
+  current.framesMoved = [];
   history = installWindow(new DocumentImpl()).windowObj.history;
 });
 
@@ -296,7 +299,11 @@ const entry = (url: string, state: unknown) => ({
 
 function openWith(given: DocumentHistory): number[] {
   const asked: number[] = [];
-  current.opts = { history: given, traverseHistory: (delta) => asked.push(delta) };
+  current.opts = {
+    history: given,
+    traverseHistory: (delta) => asked.push(delta),
+    navigateFrame: (frame, url) => current.framesMoved.push([frame, url]),
+  };
   current.url = given.entries[given.index]!.url;
   history = installWindow(new DocumentImpl()).windowObj.history;
   return asked;
@@ -378,6 +385,83 @@ it("a frame asks for the steps past its own entries, without knowing the tab's",
   move(-1);
   move(3);
   expect(asked).toEqual([-1, -1, 2]);
+});
+
+const page = (state: unknown) => ({
+  before: 0,
+  after: 0,
+  index: 0,
+  entries: [entry(PAGE, state)],
+});
+
+it("a navigated frame adds a step at the page's own entry", () => {
+  openWith(page({ page: 1 }));
+  const frame = { isConnected: true };
+  ksInternals.enterFrameStep?.(frame, "/one", "/two");
+  expect(current.changes).toEqual([[PAGE, "frameStep"]]);
+  expect([history.length, history.state]).toEqual([2, { page: 1 }]);
+  history.replaceState({ page: 2 }, "");
+
+  move(-1);
+  expect(current.changes.at(-1)).toEqual([PAGE, "frameStep", -1]);
+  move(1);
+  expect(current.framesMoved).toEqual([
+    [frame, "/one"],
+    [frame, "/two"],
+  ]);
+  expect([takeEvents(), history.state]).toEqual([[], { page: 2 }]);
+});
+
+it("a move over steps of the page and of frames does both", () => {
+  openWith(page(null));
+  const [first, second] = [{ isConnected: true }, { isConnected: true }];
+  ksInternals.enterFrameStep?.(first, "/one", "/two");
+  history.pushState({ page: 1 }, "", "#a");
+  ksInternals.enterFrameStep?.(second, "/x", "/y");
+  move(-3);
+  expect(current.changes.at(-1)).toEqual([PAGE, "traverse", -3]);
+  expect(current.framesMoved).toEqual([
+    [first, "/one"],
+    [second, "/x"],
+  ]);
+  expect(takeEvents()).toEqual([
+    ["popstate", null],
+    ["hashchange", `${PAGE}#a`, PAGE],
+  ]);
+});
+
+it("a frame that left the page is dropped from the steps after it", () => {
+  openWith(page(null));
+  const frame = { isConnected: true };
+  ksInternals.enterFrameStep?.(frame, "/one", "/two");
+  frame.isConnected = false;
+  history.pushState(null, "", "#a");
+  expect(ksInternals.currentFrames?.().size).toBe(0);
+  expect(history.length).toBe(3);
+});
+
+it("the steps of frames survive the document, for the frames of its markup", () => {
+  openWith(page({ page: 1 }));
+  const [markup, inserted] = [{ isConnected: true }, { isConnected: true }];
+  ksInternals.adoptFrames?.([{}, markup]);
+  ksInternals.enterFrameStep?.(inserted, "/x", "/y");
+  ksInternals.enterFrameStep?.(markup, "/one", "/two");
+  const entries = ksInternals.historyEntries?.() ?? [];
+  const same = { ...entry(PAGE, null), continues: true };
+  expect(entries).toEqual([
+    { ...entry(PAGE, { page: 1 }), frames: [[1, "/one"]] },
+    { ...same, frames: [[1, "/one"]] },
+    { ...same, frames: [[1, "/two"]] },
+  ]);
+
+  openWith({ before: 0, after: 0, index: 2, entries });
+  const again = { isConnected: true };
+  ksInternals.adoptFrames?.([{}, again]);
+  expect([...(ksInternals.currentFrames?.() ?? [])]).toEqual([[again, "/two"]]);
+  expect([history.length, history.state]).toEqual([3, { page: 1 }]);
+  move(-1);
+  expect(current.framesMoved).toEqual([[again, "/one"]]);
+  expect(takeEvents()).toEqual([]);
 });
 
 it("the scroll position is restored between popstate and hashchange", () => {

@@ -5,7 +5,7 @@
 // What a tab's history entries hold besides the URL. Each document runs in an isolate of its own,
 // so the engine keeps the states of the documents that left until one of them is loaded again.
 
-import type { DocumentHistory } from "@kitesurf/jsrpc-types/shared";
+import type { DocumentHistory, HistoryEntryRecord } from "@kitesurf/jsrpc-types/shared";
 import { isRecord } from "../guards.ts";
 import { canRewriteDocumentUrl } from "./page.ts";
 import type { NavigationHistoryEntry, TargetState } from "./types.ts";
@@ -26,6 +26,10 @@ interface KeptEntry {
 // whole. An entry that is dropped takes its state with it.
 const kept = new WeakMap<NavigationHistoryEntry, KeptEntry>();
 
+// The URLs of the frames that the page had navigated at an entry, as the page reports them. Not
+// shared: entries that differ only in a frame share everything else.
+const frameUrls = new WeakMap<NavigationHistoryEntry, NonNullable<HistoryEntryRecord["frames"]>>();
+
 function keptFor(entry: NavigationHistoryEntry): KeptEntry {
   let own = kept.get(entry);
   if (!own) kept.set(entry, (own = { document: {}, state: null, scrollRestoration: "auto" }));
@@ -40,10 +44,21 @@ export function joinDocument(entry: NavigationHistoryEntry, of: NavigationHistor
   keptFor(entry).document = keptFor(of).document;
 }
 
+// For the step that a navigated frame adds: the page is at the same entry as before, with its
+// state, its scroll position and whatever replaceState does to it later.
+export function shareEntry(step: NavigationHistoryEntry, of: NavigationHistoryEntry): void {
+  kept.set(step, keptFor(of));
+}
+
+export function sharesEntry(a: NavigationHistoryEntry, b: NavigationHistoryEntry): boolean {
+  return keptFor(a) === keptFor(b);
+}
+
 // For an entry whose document came from another URL than before, as after a redirect: it must not
 // see what the last one kept.
 export function startDocument(target: TargetState, entry: NavigationHistoryEntry): void {
   kept.delete(entry);
+  frameUrls.delete(entry);
   target.navigationHistoryScroll.delete(entry.id);
 }
 
@@ -95,21 +110,44 @@ export function keepHistoryEntries(
   const own = (entry: NavigationHistoryEntry) =>
     listed.has(entry) && kept.get(entry)?.document === leaving.document;
   let room = MAX_HISTORY_STATE_UNITS;
-  for (const entry of listed) if (!own(entry)) room -= kept.get(entry)?.state?.length ?? 0;
+  const others = target.navigationHistory.filter((entry) => !own(entry));
+  for (const state of new Set(others.map(keptFor))) room -= state.state?.length ?? 0;
+  for (const entry of others) room -= frameUrlUnits(frameUrls.get(entry));
   for (let i = leaving.entries.length - 1; i >= 0; i--) {
     const entry = leaving.entries[i]!;
     const record: unknown = records[i];
     if (!own(entry) || !isRecord(record) || record.url !== entry.url) continue;
+    const frames = readFrameUrls(record.frames);
+    room -= frameUrlUnits(frames);
+    if (frames.length > 0 && room >= 0) frameUrls.set(entry, frames);
+    else frameUrls.delete(entry);
+    const { scrollX: x, scrollY: y } = record;
+    if (typeof x === "number" && typeof y === "number") {
+      target.navigationHistoryScroll.set(entry.id, { x, y });
+    }
+    // The first of the entries that share a state has it.
+    // The page leaves it out of the others.
+    const previous = leaving.entries[i - 1];
+    if (previous && sharesEntry(entry, previous)) continue;
     const state = typeof record.state === "string" ? record.state : null;
     room -= state?.length ?? 0;
     const keeping = keptFor(entry);
     keeping.state = room < 0 ? null : state;
     keeping.scrollRestoration = record.scrollRestoration === "manual" ? "manual" : "auto";
-    const { scrollX: x, scrollY: y } = record;
-    if (typeof x === "number" && typeof y === "number") {
-      target.navigationHistoryScroll.set(entry.id, { x, y });
-    }
   }
+}
+
+function readFrameUrls(raw: unknown): NonNullable<HistoryEntryRecord["frames"]> {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (pair: unknown): pair is [number, string] =>
+      Array.isArray(pair) && Number.isInteger(pair[0]) && typeof pair[1] === "string",
+  );
+}
+
+function frameUrlUnits(frames: HistoryEntryRecord["frames"]): number {
+  const PAIR_UNITS = 16; // so that a page cannot fill the engine with empty URLs either
+  return (frames ?? []).reduce((units, [, url]) => units + PAIR_UNITS + url.length, 0);
 }
 
 // What the document at `url` gets back. It never gets an entry it could not have added itself, so
@@ -121,15 +159,18 @@ export function documentHistory(target: TargetState, url: string): DocumentHisto
   const { first, last } = documentRange(all, current);
   const own = all.slice(first, last + 1);
   if (!own.every((entry) => canRewriteDocumentUrl(url, entry.url))) return undefined;
-  const entries = own.map((entry) => {
+  const entries = own.map((entry, i): HistoryEntryRecord => {
     const { state, scrollRestoration } = keptFor(entry);
+    const continues = i > 0 && sharesEntry(entry, own[i - 1]!);
     const scroll = target.navigationHistoryScroll.get(entry.id);
     return {
       url: entry.url,
-      state,
+      state: continues ? null : state,
       scrollX: scroll?.x ?? 0,
       scrollY: scroll?.y ?? 0,
       scrollRestoration,
+      continues: continues || undefined,
+      frames: frameUrls.get(entry),
     };
   });
   return { entries, index: index - first, before: first, after: all.length - 1 - last };
