@@ -49,6 +49,26 @@ impl<'a> Compiler<'a> {
         self.emit_throw_named_error("ReferenceError", span)
     }
 
+    /// Evaluates a call assignment target for its side effects, then throws the web-compat
+    /// ReferenceError without evaluating the right side. Returns false for non-Call targets.
+    pub(crate) fn call_target_throws(
+        &mut self,
+        target: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        let unwrapped = super::unwrap_paren(self.arena, target);
+        if !matches!(self.arena.expr(unwrapped).kind, ExprKind::Call { .. }) {
+            return Ok(false);
+        }
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        let result = self.compile_expr_to(target, tmp);
+        self.free_temps(mark);
+        result?;
+        self.emit_throw_reference_error(span)?;
+        Ok(true)
+    }
+
     fn emit_throw_named_error(&mut self, name: &str, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2, span)?;

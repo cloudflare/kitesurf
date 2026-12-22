@@ -474,7 +474,11 @@ impl Parser<'_> {
         Ok(())
     }
 
-    pub(crate) fn check_simple_assign_target(&self, expr: ExprId) -> Result<(), JsError> {
+    pub(crate) fn check_simple_assign_target(
+        &self,
+        expr: ExprId,
+        allow_call: bool,
+    ) -> Result<(), JsError> {
         let id = self.unwrap_parens(expr);
         let node = self.arena.expr(id);
         match &node.kind {
@@ -493,7 +497,40 @@ impl Parser<'_> {
                 optional: false,
                 ..
             } => self.check_member_target_chain(*object),
+            ExprKind::Call {
+                callee,
+                optional: false,
+                ..
+            } if allow_call && !self.strict => self.check_call_target_chain(*callee),
             _ => Err(JsError::syntax("Invalid assignment target", node.span)),
+        }
+    }
+
+    /// Rejects a call whose callee chain contains an unparenthesized `?.` continuation.
+    fn check_call_target_chain(&self, callee: ExprId) -> Result<(), JsError> {
+        let mut current = callee;
+        loop {
+            let node = self.arena.expr(current);
+            match &node.kind {
+                ExprKind::Paren { .. } => return Ok(()),
+                ExprKind::Member {
+                    object, optional, ..
+                }
+                | ExprKind::Call {
+                    callee: object,
+                    optional,
+                    ..
+                } => {
+                    if *optional {
+                        return Err(JsError::syntax(
+                            "Invalid assignment target: optional chain",
+                            node.span,
+                        ));
+                    }
+                    current = *object;
+                }
+                _ => return Ok(()),
+            }
         }
     }
 
@@ -530,10 +567,11 @@ impl Parser<'_> {
         &self,
         expr: ExprId,
         allow_pattern: bool,
+        allow_call: bool,
     ) -> Result<(), JsError> {
         let node = self.arena.expr(expr);
         if matches!(node.kind, ExprKind::Paren { .. }) {
-            return self.check_simple_assign_target(expr);
+            return self.check_simple_assign_target(expr, allow_call);
         }
         match &node.kind {
             ExprKind::Array { elems } if allow_pattern => {
@@ -542,7 +580,7 @@ impl Parser<'_> {
             ExprKind::Object { props } if allow_pattern => {
                 self.check_object_target(*props, node.span)
             }
-            _ => self.check_simple_assign_target(expr),
+            _ => self.check_simple_assign_target(expr, allow_call),
         }
     }
 
@@ -574,7 +612,7 @@ impl Parser<'_> {
                                 node.span,
                             ));
                         }
-                        self.check_assign_target(*arg, true)?;
+                        self.check_assign_target(*arg, true, false)?;
                         continue;
                     }
                     self.check_assign_element(*id)?;
@@ -623,9 +661,9 @@ impl Parser<'_> {
                     node.span,
                 ));
             }
-            return self.check_assign_target(*target, true);
+            return self.check_assign_target(*target, true, false);
         }
-        self.check_assign_target(id, true)
+        self.check_assign_target(id, true, false)
     }
 
     fn check_object_target(&self, props: Range, span: Span) -> Result<(), JsError> {
@@ -660,7 +698,7 @@ impl Parser<'_> {
                     if self.has_comma_before_close(arg_end, span.end) {
                         return Err(JsError::syntax("Rest element must be last element", span));
                     }
-                    self.check_simple_assign_target(*arg)?;
+                    self.check_simple_assign_target(*arg, false)?;
                 }
                 PropAst::Method { .. } => {
                     return Err(JsError::syntax(
@@ -709,7 +747,7 @@ impl Parser<'_> {
 
     pub(crate) fn check_for_in_of_target(&self, head: &ForHead) -> Result<(), JsError> {
         match head {
-            ForHead::Expr(expr) => self.check_assign_target(*expr, true),
+            ForHead::Expr(expr) => self.check_assign_target(*expr, true, true),
             ForHead::Var(kind, decls) => {
                 let items = self.arena.declarators(*decls);
                 if items.len() != 1 {

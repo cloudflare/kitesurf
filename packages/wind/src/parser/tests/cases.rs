@@ -5,7 +5,7 @@
 //! ES2025 syntax coverage, cover grammar, early errors, and depth controls.
 
 use super::super::ast::{ExprKind, StmtKind};
-use super::{parse_err, parse_ok, parse_program};
+use super::{parse_err, parse_module_err, parse_ok, parse_program};
 
 #[test]
 fn arrow_functions_and_cover_grammar() {
@@ -221,4 +221,66 @@ fn optional_chaining_and_member_forms() {
     parse_ok("new new Foo()();");
     parse_ok("function f() { new.target; }");
     parse_err("new.target;");
+}
+
+#[test]
+fn sloppy_call_assignment_targets_cover_grammar() {
+    for source in [
+        "function f(){} f() = 1;",
+        "function f(){} f() = g();",
+        "function f(){} f() += 1;",
+        "function f(){} f() **= 2;",
+        "function f(){} f() -= 1;",
+        "function f(){} f() /= 2;",
+        "function f(){} f() %= 2;",
+        "function f(){} f() <<= 2;",
+        "function f(){} f() |= 2;",
+        "function f(){} f() ^= 2;",
+        "function f(){} f()++;",
+        "function f(){} ++f();",
+        "function f(){} (f()) = 1;",
+        "function f(){} ((f())) += 1;",
+        "function f(){} (f())++;",
+        "function f(){} ++((f()));",
+        "function f(){} for (f() in {}) {}",
+        "function f(){} for (f() in {a:1}) {}",
+        "function f(){} for (f() of []) {}",
+        "function f(){} for (f() of [1]) {}",
+        "async function h(){ for await (f() of []) {} }",
+        "function f(){} (a?.b)() = 1;",
+        "function f(){} f().g = 1;",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "function f(){} f() &&= 1;",
+        "function f(){} f() ||= 1;",
+        "function f(){} f() ??= 1;",
+        "function f(){} f?.() = 1;",
+        "function f(){} f?.()() = 1;",
+        "function f(){} a?.b() = 1;",
+        "function f(){} f()?.x = 1;",
+        "function f(){} new f() = 1;",
+        "function f(){} f`` = 1;",
+        "function f(){} (0, f()) = 1;",
+        "function f(){} [f()] = [1];",
+        "function f(){} ({a:f()} = {a:1});",
+        "function f(){} [...f()] = [[1]];",
+        "function f(){} ({...f()} = {});",
+        "function f(){} [f() = 1] = [1];",
+    ] {
+        parse_err(source);
+    }
+    for source in [
+        "function f(){} f() = 1;",
+        "function f(){} f() += 1;",
+        "function f(){} f()++;",
+        "function f(){} ++f();",
+        "function f(){} for (f() in {}) {}",
+        "function f(){} for (f() of []) {}",
+        "function f(){} (f()) = 1;",
+        "function f(){} (a?.b)() = 1;",
+    ] {
+        parse_module_err(source);
+    }
 }

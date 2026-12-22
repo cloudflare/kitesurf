@@ -862,3 +862,66 @@ fn rest_params_survive_default_parameter_evaluation() {
         .expect("defined default");
     assert_eq!(provided, "5:2:2");
 }
+
+#[test]
+fn call_assignment_targets_throw_reference_error_at_runtime() {
+    for (source, expected_log) in [
+        (
+            "var log=[]; function f(){log.push('f')} function g(){log.push('g')} \
+          try { f() = g(); } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f')} function g(){log.push('g')} \
+          try { f() += g(); } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f'); return {valueOf(){log.push('v'); return 1}}} \
+          try { f()++; } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f'); return {valueOf(){log.push('v'); return 1}}} \
+          try { ++f(); } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f')} \
+          try { for (f() in {a:1}) {} } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f')} \
+          try { for (f() of [1]) { log.push('body'); } } catch (e) { log.push(e.name); } log.join(',')",
+            "f,ReferenceError",
+        ),
+        (
+            "var log=[]; function f(){log.push('f')} \
+          try { for (f() in {}) {} } catch (e) { log.push(e.name); } \
+          try { for (f() of []) {} } catch (e) { log.push(e.name); } log.join(',')",
+            "",
+        ),
+    ] {
+        assert_eq!(crate::eval_fresh(source).unwrap(), expected_log, "{source}");
+    }
+    for source in [
+        "function f(){} f() &&= 1",
+        "function f(){} f() ||= 1",
+        "function f(){} f() ??= 1",
+        "function f(){} [f()] = [1]",
+        "function f(){} ({x: f()} = {x: 1})",
+        "\"use strict\"; function f(){} f() = 1",
+        "\"use strict\"; function f(){} f() += 1",
+        "\"use strict\"; function f(){} f()++",
+        "\"use strict\"; function f(){} ++f()",
+        "\"use strict\"; function f(){} for (f() in {}) {}",
+        "\"use strict\"; function f(){} for (f() of []) {}",
+        "\"use strict\"; function f(){} (f()) = 1",
+    ] {
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, ErrorKind::SyntaxError, "{source}");
+    }
+    compile_module_source("function f(){} f() = 1;").expect_err("strict module call target");
+    compile_module_source("function f(){} f()++;").expect_err("strict module call update");
+}

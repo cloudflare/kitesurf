@@ -24,6 +24,9 @@ impl Compiler<'_> {
             UpdateOp::Decrement => -1,
         };
         let target = unwrap_paren(self.arena, arg);
+        if self.call_target_throws(target, span)? {
+            return Ok(());
+        }
         if let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(target).kind

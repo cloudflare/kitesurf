@@ -91,9 +91,10 @@ impl Parser<'_> {
             return Ok(left);
         };
         if op == AssignOp::Assign {
-            self.check_assign_target(left, true)?;
+            self.check_assign_target(left, true, true)?;
         } else {
-            self.check_simple_assign_target(left)?;
+            let allow_call = !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish);
+            self.check_simple_assign_target(left, allow_call)?;
         }
         self.bump()?;
         let value = self.parse_assignment_expression()?;
@@ -322,7 +323,7 @@ impl Parser<'_> {
                 };
                 self.bump()?;
                 let arg = self.parse_unary_expression()?;
-                self.check_simple_assign_target(arg)?;
+                self.check_simple_assign_target(arg, true)?;
                 let end = self.arena.expr(arg).span.end;
                 Ok(self.arena.push_expr(
                     ExprKind::Update {
@@ -351,7 +352,7 @@ impl Parser<'_> {
                     } else {
                         UpdateOp::Decrement
                     };
-                    self.check_simple_assign_target(expr)?;
+                    self.check_simple_assign_target(expr, true)?;
                     let end_tok = self.bump()?;
                     let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
                     return Ok(self.arena.push_expr(

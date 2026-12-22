@@ -381,6 +381,9 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        if self.call_target_throws(target, span)? {
+            return Ok(());
+        }
         let node_kind = &self.arena.expr(target).kind;
         match node_kind {
             ExprKind::Array { elems } => {
@@ -629,6 +632,9 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         let target = unwrap_paren(self.arena, target);
+        if self.call_target_throws(target, span)? {
+            return Ok(());
+        }
         if let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(target).kind
@@ -694,6 +700,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let raw_target = target;
         let target = unwrap_paren(self.arena, target);
+        if self.call_target_throws(target, span)? {
+            return Ok(());
+        }
         if let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(target).kind
