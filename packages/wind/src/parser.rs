@@ -22,6 +22,7 @@ pub use import_scripts::import_scripts_literals;
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 /// Compact parser error handle; boxed only on failure to keep Ok returns small.
@@ -136,6 +137,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
+    pub(crate) failed_arrows: FxHashSet<u64>,
 }
 
 /// Parses a script with the given initial strictness.
@@ -280,6 +282,7 @@ impl<'a> Parser<'a> {
             has_direct_eval: false,
             has_var: false,
             eval_privates: Vec::new(),
+            failed_arrows: FxHashSet::default(),
         })
     }
 

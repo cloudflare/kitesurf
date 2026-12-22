@@ -162,17 +162,48 @@ impl Parser<'_> {
         }
     }
 
+    /// Identifies one attempt to read `(` as arrow parameters. The context is part of the key,
+    /// because `yield`, `await` and strict mode change which parameters are valid.
+    fn arrow_attempt_key(&self, is_async: bool) -> u64 {
+        let mut high = 0u64;
+        for flag in [
+            is_async,
+            self.strict,
+            self.ctx.in_function,
+            self.ctx.class_init,
+            self.ctx.in_generator,
+            self.ctx.allow_await,
+            self.ctx.await_reserved,
+            self.ctx.yield_reserved,
+            self.ctx.allow_super,
+            self.ctx.allow_super_call,
+            self.ctx.allow_return,
+            self.is_module,
+            self.module_top_level,
+            self.allow_in,
+        ] {
+            high = (high << 1) | u64::from(flag);
+        }
+        (high << 32) | u64::from(self.cur.span.start)
+    }
+
     fn try_async_paren_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
+        let key = self.arrow_attempt_key(true);
+        if self.failed_arrows.contains(&key) {
+            return Ok(None);
+        }
         let cp = self.checkpoint();
         let start = self.cur.span.start;
         self.bump()?;
         let saved = self.enter_arrow_scope(true);
         let Ok(params) = self.parse_formal_parameters() else {
             self.restore_checkpoint(cp);
+            self.failed_arrows.insert(key);
             return Ok(None);
         };
         if !self.at_arrow_token() {
             self.restore_checkpoint(cp);
+            self.failed_arrows.insert(key);
             return Ok(None);
         }
         Ok(Some(self.finish_arrow(start, true, params, saved)?))
@@ -206,15 +237,21 @@ impl Parser<'_> {
         if !paren_arrow_possible(self.lexer.bytes, self.cur.span.start as usize) {
             return Ok(None);
         }
+        let key = self.arrow_attempt_key(false);
+        if self.failed_arrows.contains(&key) {
+            return Ok(None);
+        }
         let cp = self.checkpoint();
         let start = self.cur.span.start;
         let saved = self.enter_arrow_scope(false);
         let Ok(params) = self.parse_formal_parameters() else {
             self.restore_checkpoint(cp);
+            self.failed_arrows.insert(key);
             return Ok(None);
         };
         if !self.at_arrow_token() {
             self.restore_checkpoint(cp);
+            self.failed_arrows.insert(key);
             return Ok(None);
         }
         Ok(Some(self.finish_arrow(start, false, params, saved)?))

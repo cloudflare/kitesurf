@@ -54,6 +54,41 @@ fn arrow_functions_and_cover_grammar() {
 }
 
 #[test]
+fn failed_arrow_attempts_are_not_reparsed() {
+    let mut plain = String::from("b.replace(/a/g,\"\")");
+    let mut asyncs = String::from("b.replace(/a/g,\"\")");
+    for _ in 0..60 {
+        plain = format!("(b={plain})");
+        asyncs = format!("async(b={asyncs})");
+    }
+    let mut arrows = String::new();
+    for _ in 0..40 {
+        arrows = format!("(c=(d)=>{{{arrows}}},/a/)");
+    }
+    for source in [plain, asyncs, arrows] {
+        parse_ok(&source);
+    }
+    for source in [
+        "(a=/x/)=>a",
+        "async(a=/x/)=>a",
+        "(a=(b=/x/)=>b)=>a",
+        "((a=/x/)=>a)(1)",
+        "(a=(b=/x/))=>a",
+        "function* g(){ (a=(b=/x/, yield)); }",
+        "async function f(){ (a=(b=/x/, await 1)); }",
+    ] {
+        parse_ok(source);
+    }
+    for source in [
+        "function* g(){ (a=yield)=>1 }",
+        "async function f(){ (a=await 1)=>1 }",
+        "(a)\n=>a",
+    ] {
+        parse_err(source);
+    }
+}
+
+#[test]
 fn destructuring_and_assignment_targets() {
     for source in [
         "({ a, b } = obj);",
