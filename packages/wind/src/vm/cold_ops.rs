@@ -626,6 +626,17 @@ fn run_ext(
                 ExtOutcome::Continue
             }
         }
+        ExtOp::CheckObject => {
+            if read_reg(vm, base, args.reg0()).is_object() {
+                ExtOutcome::Continue
+            } else {
+                error_outcome(
+                    vm,
+                    instr_pc,
+                    JsError::new(ErrorKind::TypeError, "iterator result is not an object"),
+                )
+            }
+        }
         ExtOp::CloseUpvals => {
             let frame = vm.frames.last().copied();
             let Some(frame) = frame else {

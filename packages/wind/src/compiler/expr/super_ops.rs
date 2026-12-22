@@ -122,23 +122,9 @@ impl<'a> Compiler<'a> {
         self.emit_define_function_name(dst, atom, span)
     }
 
-    pub(crate) fn emit_check_object(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let args = self.alloc_temps(3, span)?;
-        let obj = self.alloc_temp(span)?;
-        self.emit_load_named_global(obj, "Object", span)?;
-        self.emit_mov(args, obj, span);
-        self.emit_undefined(args + 1, span);
-        self.emit_mov(args + 2, reg, span);
-        self.emit_abc(Opcode::Call, args, 1, 0, span);
-        let cmp = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, args, reg, span);
-        let ok = self.new_label();
-        self.emit_jmp_if_true_label(cmp, ok, span);
-        self.emit_raise_type_error(span)?;
-        self.bind_label(ok);
-        self.free_temps(mark);
-        Ok(())
+    /// Throws a TypeError unless `reg` holds an object.
+    pub(crate) fn emit_check_object(&mut self, reg: u8, span: Span) {
+        self.emit_ext(ExtOp::CheckObject, u16::from(reg), 0, span);
     }
 
     fn super_this_uninitialized(&self, at: u32) -> bool {

@@ -250,7 +250,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, ret, skip_call, span);
         let result = self.alloc_temp(span)?;
         self.call0_into(ret, iter.iter, result, span)?;
-        self.emit_check_object(result, span)?;
+        self.emit_check_object(result, span);
         self.bind_label(skip_call);
         self.free_temps(mark);
         self.bind_label(skip);

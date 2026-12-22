@@ -346,7 +346,7 @@ fn verify_ext(
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
             check_index(payload >> 16, body.consts.len(), "const")?;
         }
-        ExtOp::Throw | ExtOp::CheckTdz => {
+        ExtOp::Throw | ExtOp::CheckTdz | ExtOp::CheckObject => {
             check_reg(arg0 as u8, max)?;
         }
         ExtOp::CloseUpvals => {

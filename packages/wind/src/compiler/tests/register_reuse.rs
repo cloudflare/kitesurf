@@ -247,7 +247,7 @@ fn pattern_without_defaults_emits_no_resets() {
     let (chunks, atoms, _) = compile_source(source).expect("compile");
     let body = function_body(&chunks, &atoms, "f");
     assert_eq!(close_upvals(body), 0);
-    assert_eq!(body.max_regs, 39);
+    assert!(body.max_regs <= 38, "{}", body.max_regs);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn destructuring_declarators_reuse_iterator_registers() {
     let (chunks, atoms, _) = compile_source(split).expect("compile");
     let body = function_body(&chunks, &atoms, "f");
     assert_eq!(body.max_regs, wide_regs);
-    assert_eq!(body.max_regs, 25);
+    assert!(body.max_regs <= 22, "{}", body.max_regs);
     let mut pc = 0;
     while pc < body.code.len() {
         let word = body.code[pc];
@@ -928,4 +928,16 @@ fn captured_sibling_blocks_close_once_each() {
     let (chunks, atoms, _) = compile_source(&source).expect("compile");
     let body = function_body(&chunks, &atoms, "f");
     assert_eq!(close_upvals(body), 29);
+}
+
+#[test]
+fn closing_an_iterator_does_not_call_the_global_object_function() {
+    let close = |result: &str| {
+        format!(
+            "var Object = function(){{ throw 'called' }}; (function(){{ var it={{[Symbol.iterator](){{ return {{next(){{ return {{value:1,done:false}} }}, return(){{ return {result} }}}} }}}}; try {{ var [a]=it; return a }} catch(e) {{ return e.name || e }} }})()"
+        )
+    };
+    assert_eq!(eval(&close("{}")), "1");
+    assert_eq!(eval(&close("function(){}")), "1");
+    assert_eq!(eval(&close("1")), "TypeError");
 }
