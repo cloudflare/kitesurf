@@ -503,8 +503,7 @@ pub(super) fn direct_eval(
         set_dest(vm, base + window, arg);
         return ExtOutcome::Continue;
     };
-    let (source, decode_surrogates) =
-        crate::parser::parser_source(&vm.heap.strings.code_units(source_id));
+    let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };
