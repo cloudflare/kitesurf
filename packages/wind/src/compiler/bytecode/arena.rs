@@ -271,7 +271,11 @@ impl ChunkArena {
             self.recent.pop();
             self.give_back(root);
             if let Some(stub) = self.get_mut(target) {
+                let inferred = stub.as_resident().map(|body| body.inferred_name);
                 stub.storage = storage;
+                if let (Some(name), Some(body)) = (inferred, stub.as_resident_mut()) {
+                    body.inferred_name = name;
+                }
                 // The stub had fewer registers.
                 // Whatever a call wants to know is worked out again.
                 stub.entry = Entry::default();

@@ -626,6 +626,9 @@ impl ChunkFlags {
 #[derive(Clone, Debug)]
 pub struct ChunkBody {
     pub name: Atom,
+    /// The name that a function without one gets from where it is defined, as in `f = () => 1`.
+    /// Apart from `name`, which stack traces print and which can stand for `eval` code.
+    pub inferred_name: Atom,
     pub flags: ChunkFlags,
     pub param_count: u16,
     pub length: u16,
@@ -651,7 +654,8 @@ pub struct ChunkBody {
 
 impl ChunkBody {
     pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
-        core::iter::once(self.name)
+        [self.name, self.inferred_name]
+            .into_iter()
             .chain(self.atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
     }
@@ -682,12 +686,32 @@ impl ChunkBody {
             + list(&self.child_chunks)
             + self.spans.bytes()
     }
+
+    /// What the property `name` of a function with this code starts with.
+    pub(crate) fn property_name(&self) -> Atom {
+        if self.name.is_invalid() {
+            self.inferred_name
+        } else {
+            self.name
+        }
+    }
+
+    /// Names an anonymous function. Doing that for every closure instead would give each of
+    /// them properties, and a `prototype`, that hardly anybody looks at.
+    pub(crate) fn infer_name(&mut self, name: Atom) -> bool {
+        let anonymous = self.property_name().is_invalid();
+        if anonymous {
+            self.inferred_name = name;
+        }
+        anonymous
+    }
 }
 
 impl Default for ChunkBody {
     fn default() -> Self {
         Self {
             name: Atom::INVALID,
+            inferred_name: Atom::INVALID,
             flags: ChunkFlags(0),
             param_count: 0,
             length: 0,

@@ -12,7 +12,7 @@ use crate::value::{ChunkId, Value};
 use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 3;
+pub(crate) const SWAP_VERSION: u16 = 4;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -110,6 +110,7 @@ impl<'a> Reader<'a> {
 
 fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     w.u32(body.name.0);
+    w.u32(body.inferred_name.0);
     w.u16(body.flags.0);
     w.u16(body.param_count);
     w.u16(body.length);
@@ -219,6 +220,7 @@ pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
 fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
+    let inferred_name = Atom(r.u32()?);
     let flags = ChunkFlags(r.u16()?);
     let param_count = r.u16()?;
     let length = r.u16()?;
@@ -241,6 +243,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     }
     Ok(ChunkBody {
         name,
+        inferred_name,
         flags,
         param_count,
         length,

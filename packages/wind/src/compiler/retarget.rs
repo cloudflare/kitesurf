@@ -12,8 +12,19 @@ use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, MemberProp};
+use crate::value::ChunkId;
 
 impl FuncCtx {
+    /// The code of the closure that the last instruction puts into `dst`.
+    pub(crate) fn last_closure(&self, dst: u8) -> Option<ChunkId> {
+        let end = self.code.len();
+        let pc = self.last_op.filter(|pc| pc + 2 == end)?;
+        let word = encode_abx(Opcode::Ext, ExtOp::NewClosure as u8, u16::from(dst));
+        let child = self.code[pc + 1] as u16;
+        let child = self.child_chunks.get(usize::from(child)).copied();
+        child.filter(|_| self.code[pc] == word)
+    }
+
     /// Makes the last instruction write `to` instead of the temp `from`.
     /// Returns false when the caller must emit a `Mov`.
     pub(crate) fn retarget_last(&mut self, start: usize, from: u8, to: u8) -> bool {

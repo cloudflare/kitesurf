@@ -325,27 +325,34 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn name_last_closure(&mut self, name: Atom) -> bool {
-        let Some(child) = self.last_closure_chunk else {
-            return false;
-        };
-        // Most of the time it is the function that was finished last.
-        // Numbers cannot be turned into positions, because freed ones are used again.
-        let mut built = self.built.iter_mut().enumerate().rev();
-        let Some((_, body)) = built.find(|&(index, _)| self.chunks.upcoming(index) == child) else {
+        let child = self.last_closure_chunk;
+        let Some(body) = child.and_then(|child| self.built_body(child)) else {
             return false;
         };
         body.name = name;
         true
     }
 
-    // The chunk cannot carry an inferred name: a page may pick "eval" or "script", which
-    // scope lookup takes for an eval frame, and stack traces would start to print it.
+    /// The code of a function in this script. Most of the time it is the one finished last.
+    /// Numbers cannot be turned into positions, because freed ones are used again.
+    fn built_body(&mut self, child: ChunkId) -> Option<&mut ChunkBody> {
+        let mut built = self.built.iter_mut().enumerate().rev();
+        let found = built.find(|&(index, _)| self.chunks.upcoming(index) == child);
+        found.map(|(_, body)| body)
+    }
+
     pub(super) fn emit_define_function_name(
         &mut self,
         value_reg: u8,
         name: Atom,
         span: Span,
     ) -> R<()> {
+        let child = self.ctx().last_closure(value_reg);
+        if let Some(body) = child.and_then(|child| self.built_body(child))
+            && body.infer_name(name)
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let text = self.alloc_temp()?;
         self.emit_atom_key_const(name, text, span)?;
