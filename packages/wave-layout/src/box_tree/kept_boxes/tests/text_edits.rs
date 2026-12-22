@@ -9,6 +9,7 @@ use super::*;
 use crate::box_builder::TREE_BUILDS;
 use crate::fc::LAID_OUT;
 use crate::geometry::PhysicalPoint;
+use crate::{fragment_visits, lookup_steps};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Edit {
@@ -475,6 +476,31 @@ fn check_random_edits(name: &str, page: &mut Page) {
         page.layout();
         page.assert_same_as_fresh(&format!("{name}, step {step}: {done:?}"));
     }
+}
+
+#[test]
+fn a_copy_of_text_in_columns_does_not_look_at_the_text_of_other_columns() {
+    let [small, large] = [20, 200].map(|count| {
+        let section = "<section><p>some words that need several lines in a column</p></section>";
+        let css = "section{columns:2;width:120px} #x{width:60px}";
+        let body = format!("<p id='x'>one</p>{}", section.repeat(count));
+        let mut page = Page::new(css, &body);
+        let element = page.only("#x");
+        page.edit(element, Edit::Set, "a text of several lines");
+        let mut steps = 0;
+        let visits = fragment_visits::during(|| {
+            steps = lookup_steps::during(|| page.layout());
+        });
+        assert!(visits.copied >= count, "{visits:?}");
+        for paragraph in page.select("section p") {
+            let text = first_text(&page.doc, paragraph).expect("text");
+            let slices = page.engine.fragments().inline_fragments_for_node(text);
+            assert_eq!(slices.count(), 2, "one in each column");
+        }
+        page.assert_fresh(&format!("{count} sections"));
+        steps
+    });
+    assert!(large <= 11 * small, "{small} steps grew to {large}");
 }
 
 #[test]

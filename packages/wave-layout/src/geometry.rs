@@ -90,40 +90,31 @@ impl LogicalRect {
         dir: Direction,
     ) -> PhysicalRect {
         let mapping = AxisMapping::new(mode, dir);
-        let (x0, x1, y0, y1) = if mode.is_vertical() {
-            let (y0, y1) = physical_span(
-                container,
-                mapping.inline_start,
-                self.origin.inline,
-                self.size.inline,
-            );
-            let (x0, x1) = physical_span(
-                container,
-                mapping.block_start,
-                self.origin.block,
-                self.size.block,
-            );
-            (x0, x1, y0, y1)
+        let inline = offset_from_side(
+            container,
+            mapping.inline_start,
+            self.origin.inline,
+            self.size.inline,
+        );
+        let block = offset_from_side(
+            container,
+            mapping.block_start,
+            self.origin.block,
+            self.size.block,
+        );
+        let (x, y) = if mode.is_vertical() {
+            (block, inline)
         } else {
-            let (x0, x1) = physical_span(
-                container,
-                mapping.inline_start,
-                self.origin.inline,
-                self.size.inline,
-            );
-            let (y0, y1) = physical_span(
-                container,
-                mapping.block_start,
-                self.origin.block,
-                self.size.block,
-            );
-            (x0, x1, y0, y1)
+            (inline, block)
         };
+        // The size does not come from the two edges. Each of them is rounded, so a box would be a
+        // little larger or smaller than its content just because of where it is.
+        let PhysicalSize { width, height } = self.size.to_physical(mode);
         PhysicalRect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
+            x,
+            y,
+            width,
+            height,
         }
     }
 }
@@ -340,20 +331,6 @@ impl AxisMapping {
     }
 }
 
-fn physical_span(container: PhysicalSize, side: Side, offset: f32, length: f32) -> (f32, f32) {
-    let extent = match side {
-        Side::Left | Side::Right => container.width,
-        Side::Top | Side::Bottom => container.height,
-    };
-    match side {
-        Side::Left | Side::Top => (offset, offset + length),
-        Side::Right | Side::Bottom => {
-            let end = extent - offset;
-            (end - length, end)
-        }
-    }
-}
-
 fn offset_from_side(container: PhysicalSize, side: Side, position: f32, extent: f32) -> f32 {
     match side {
         Side::Left | Side::Top => position,
@@ -438,6 +415,31 @@ mod tests {
                 assert_close(logical.inline_end, edges.inline_end);
                 assert_close(logical.block_start, edges.block_start);
                 assert_close(logical.block_end, edges.block_end);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rect_is_as_large_wherever_it_is() {
+        let container = PhysicalSize {
+            width: 9_000.0,
+            height: 9_000.0,
+        };
+        let size = LogicalSize {
+            inline: 31.7,
+            block: 23.6,
+        };
+        for mode in MODES {
+            for dir in DIRECTIONS {
+                for step in 0..200_u8 {
+                    let inline = f32::from(step) * 33.7;
+                    let block = f32::from(step) * 25.6;
+                    let origin = LogicalPoint { inline, block };
+                    let physical = LogicalRect { origin, size }.to_physical(container, mode, dir);
+                    let expected = size.to_physical(mode);
+                    assert_eq!(physical.width, expected.width, "{mode:?} {dir:?}");
+                    assert_eq!(physical.height, expected.height, "{mode:?} {dir:?}");
+                }
             }
         }
     }

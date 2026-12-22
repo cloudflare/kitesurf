@@ -302,7 +302,7 @@ impl LayoutEngine {
             self.cache.clear();
         }
         if reuse_allowed {
-            prev_fragments.index_evicted_text();
+            prev_fragments.index_for_copies();
             self.fragments.reserve_like(&prev_fragments);
         } else {
             prev_fragments.clear();

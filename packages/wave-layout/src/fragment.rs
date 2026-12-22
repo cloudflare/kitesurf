@@ -845,6 +845,7 @@ pub struct FragmentTree {
     checked_columns: FxHashSet<FragmentId>,
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
+    slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
     evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
@@ -919,8 +920,16 @@ impl FragmentTree {
                 padding: init.padding,
                 border: init.border,
                 margin: init.margin,
-                ink_overflow: custom_ink.then_some(ink).unwrap_or_default(),
-                scroll_overflow: custom_scroll.then_some(scroll).unwrap_or_default(),
+                ink_overflow: if custom_ink {
+                    ink
+                } else {
+                    PhysicalRect::default()
+                },
+                scroll_overflow: if custom_scroll {
+                    scroll
+                } else {
+                    PhysicalSize::default()
+                },
                 z_index: init.z_index,
             };
             self.put_rare(id, rare);
@@ -1147,7 +1156,7 @@ impl FragmentTree {
         }
     }
 
-    pub fn has_perspective(&self) -> bool {
+    pub(crate) fn has_perspective(&self) -> bool {
         self.has_perspective
     }
 
@@ -1620,9 +1629,29 @@ impl FragmentTree {
         !self.left_floats.is_empty()
     }
 
-    /// Find what a copy of evicted text needs. Only the tree of the last pass is copied from, so
-    /// one call per pass is enough and no layout has to keep the index up to date.
-    pub(crate) fn index_evicted_text(&mut self) {
+    /// Find what the copy of a fragment needs. Only the tree of the last pass is copied from, so
+    /// one call per pass is enough and no layout has to keep the indexes up to date.
+    pub(crate) fn index_for_copies(&mut self) {
+        self.index_evicted_text();
+        self.index_slices();
+    }
+
+    /// Columns can cut every text of a page, and a box must not look at all of those to be copied.
+    /// The place of a slice in its text goes with it, as the copies have to be in the same order.
+    fn index_slices(&mut self) {
+        let mut slices = std::mem::take(&mut self.slices);
+        slices.clear();
+        for (&node, ids) in &self.inline_node_extra {
+            for (place, &id) in ids.iter().enumerate() {
+                if let Some(id) = self.current(id) {
+                    slices.entry(id).or_default().push((place, node));
+                }
+            }
+        }
+        self.slices = slices;
+    }
+
+    fn index_evicted_text(&mut self) {
         let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
         // Until its text has lines, everything in a sticky box is linked to the box itself, and not
         // to the child that says the text is evicted.
@@ -1702,12 +1731,19 @@ impl FragmentTree {
         src: &FragmentTree,
         mapping: &[(FragmentId, FragmentId)],
     ) {
-        for (&node, list) in &src.inline_node_extra {
-            for old in list.iter().filter_map(|&id| src.current(id)) {
-                if let Some(new) = map_fragment(mapping, old) {
-                    self.register_inline_node_extra(node, new);
-                }
-            }
+        if src.slices.is_empty() {
+            return;
+        }
+        let mut copies = Vec::new();
+        for (old, new) in mapping {
+            #[cfg(test)]
+            crate::lookup_steps::record();
+            let slices = src.slices.get(old).into_iter().flatten();
+            copies.extend(slices.map(|&(place, node)| (place, node, *new)));
+        }
+        copies.sort_unstable_by_key(|&(place, ..)| place);
+        for (_, node, new) in copies {
+            self.register_inline_node_extra(node, new);
         }
     }
 
