@@ -103,6 +103,8 @@ impl<'a> Compiler<'a> {
         let items = arena.pat_items(elems);
         let iter = self.emit_get_iterator(value_reg, span)?;
         let handler = self.emit_iter_open(span)?;
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
         let mut rest: Option<PatId> = None;
         for &item in items {
             if !item.is_none() && matches!(self.arena.pat(item).kind, PatKind::Rest(_)) {
@@ -116,6 +118,7 @@ impl<'a> Compiler<'a> {
                 self.bind_pattern_from_reg(item, val, span)?;
             }
             self.free_temps(mark);
+            self.restore_locals(saved_locals, saved_wide);
         }
         if let Some(rest_pat) = rest {
             let inner = match self.arena.pat(rest_pat).kind {
@@ -342,36 +345,52 @@ impl<'a> Compiler<'a> {
         let entries = arena.pat_props(props);
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
         for prop in entries {
-            match prop {
-                PatProp::KeyValue { key, value } => {
-                    let (key, value) = (*key, *value);
-                    let key = self.resolve_prop_key(key, span)?;
-                    excluded.push(key);
-                    let mark = self.temp_mark();
-                    let out = self.alloc_temp(span)?;
-                    self.get_keyed_value(out, value_reg, key, span)?;
-                    self.bind_pattern_from_reg(value, out, span)?;
-                    self.free_temps(mark);
-                }
-                PatProp::Shorthand { name, init } => {
-                    let (name, init) = (*name, *init);
-                    let key = ExcludedKey::Atom(name);
-                    excluded.push(key);
-                    let mark = self.temp_mark();
-                    let out = self.alloc_temp(span)?;
-                    self.get_keyed_value(out, value_reg, key, span)?;
-                    if !init.is_none() {
-                        self.emit_default_if_undefined(init, out, Some(name), span)?;
+            let saved_locals = self.ctx().locals_next;
+            let saved_wide = self.ctx().wide_locals_next;
+            let result = (|| -> Result<(), JsError> {
+                match prop {
+                    PatProp::KeyValue { key, value } => {
+                        let (key, value) = (*key, *value);
+                        let key = self.resolve_prop_key(key, span)?;
+                        excluded.push(key);
+                        let mark = self.temp_mark();
+                        let out = self.alloc_temp(span)?;
+                        self.get_keyed_value(out, value_reg, key, span)?;
+                        self.bind_pattern_from_reg(value, out, span)?;
+                        self.free_temps(mark);
                     }
-                    self.store_name(name, out, span)?;
-                    self.free_temps(mark);
+                    PatProp::Shorthand { name, init } => {
+                        let (name, init) = (*name, *init);
+                        let key = ExcludedKey::Atom(name);
+                        excluded.push(key);
+                        let mark = self.temp_mark();
+                        let out = self.alloc_temp(span)?;
+                        self.get_keyed_value(out, value_reg, key, span)?;
+                        if !init.is_none() {
+                            self.emit_default_if_undefined(init, out, Some(name), span)?;
+                        }
+                        self.store_name(name, out, span)?;
+                        self.free_temps(mark);
+                    }
+                    PatProp::Rest(rest) => {
+                        let rest = *rest;
+                        let rest_obj = self.emit_object_rest(value_reg, &excluded, span)?;
+                        self.bind_pattern_from_reg(rest, rest_obj, span)?;
+                    }
                 }
-                PatProp::Rest(rest) => {
-                    let rest = *rest;
-                    let rest_obj = self.emit_object_rest(value_reg, &excluded, span)?;
-                    self.bind_pattern_from_reg(rest, rest_obj, span)?;
-                }
-            }
+                Ok(())
+            })();
+            let keep = excluded
+                .iter()
+                .filter_map(|key| match *key {
+                    ExcludedKey::Reg(reg) => Some(u16::from(reg) + 1),
+                    ExcludedKey::Atom(_) => None,
+                })
+                .max()
+                .unwrap_or(saved_locals)
+                .max(saved_locals);
+            self.restore_locals(keep, saved_wide);
+            result?;
         }
         Ok(())
     }
@@ -424,12 +443,15 @@ impl<'a> Compiler<'a> {
             .collect();
         let iter = self.emit_get_iterator(value_reg, span)?;
         let handler = self.emit_iter_open(span)?;
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
         for item in items {
             let mark = self.temp_mark();
             let val = self.alloc_temp(span)?;
             let Some(elem) = item else {
                 self.emit_iter_step(&iter, val, span)?;
                 self.free_temps(mark);
+                self.restore_locals(saved_locals, saved_wide);
                 continue;
             };
             if let ExprKind::Spread { arg } = self.arena.expr(elem).kind {
@@ -446,6 +468,7 @@ impl<'a> Compiler<'a> {
                     None => self.assign_target_value(arg, array, span)?,
                 }
                 self.free_temps(mark);
+                self.restore_locals(saved_locals, saved_wide);
                 break;
             }
             let (target, default_init) = if let ExprKind::Assign {
@@ -476,6 +499,7 @@ impl<'a> Compiler<'a> {
                 None => self.assign_target_value(target, val, span)?,
             }
             self.free_temps(mark);
+            self.restore_locals(saved_locals, saved_wide);
         }
         self.emit_iter_guard(&iter, handler, span)
     }
@@ -490,8 +514,21 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let entries = arena.prop_items(props);
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
+        let saved_locals = self.ctx().locals_next;
+        let saved_wide = self.ctx().wide_locals_next;
         for &prop_id in entries {
-            self.assign_prop_item(prop_id, value_reg, &mut excluded, span)?;
+            let result = self.assign_prop_item(prop_id, value_reg, &mut excluded, span);
+            let keep = excluded
+                .iter()
+                .filter_map(|key| match *key {
+                    ExcludedKey::Reg(reg) => Some(u16::from(reg) + 1),
+                    ExcludedKey::Atom(_) => None,
+                })
+                .max()
+                .unwrap_or(saved_locals)
+                .max(saved_locals);
+            self.restore_locals(keep, saved_wide);
+            result?;
         }
         Ok(())
     }

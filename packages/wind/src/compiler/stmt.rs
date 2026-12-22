@@ -341,18 +341,22 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         for decl in arena.declarators(decls) {
+            let saved_locals = self.ctx().locals_next;
+            let saved_wide = self.ctx().wide_locals_next;
             let (pat, init) = (decl.pat, decl.init);
-            if init.is_none() {
+            let result = if init.is_none() {
                 if kind == VarKind::Let {
-                    self.emit_uninitialized_let(pat)?;
+                    self.emit_uninitialized_let(pat)
+                } else {
+                    Ok(())
                 }
-                continue;
-            }
-            if kind.is_using() {
-                self.emit_using_declaration(ctx, pat, init, span)?;
+            } else if kind.is_using() {
+                self.emit_using_declaration(ctx, pat, init, span)
             } else {
-                self.emit_decl_init(pat, init, kind, span)?;
-            }
+                self.emit_decl_init(pat, init, kind, span)
+            };
+            self.restore_locals(saved_locals, saved_wide);
+            result?;
         }
         Ok(())
     }

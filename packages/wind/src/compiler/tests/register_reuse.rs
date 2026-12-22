@@ -247,7 +247,85 @@ fn pattern_without_defaults_emits_no_resets() {
     let (chunks, atoms, _) = compile_source(source).expect("compile");
     let body = function_body(&chunks, &atoms, "f");
     assert_eq!(close_upvals(body), 0);
-    assert_eq!(body.max_regs, 49);
+    assert_eq!(body.max_regs, 39);
+}
+
+#[test]
+fn row33_many_destructuring_declarators() {
+    let decls: String = (0..120)
+        .map(|index| format!("[a{index},b{index}]=[{index},{}]", index + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!("(function(){{ let {decls}; return a0+':'+b119+':'+(a119+b119); }})()");
+    assert_eq!(eval(&source), "0:120:239");
+}
+
+#[test]
+fn row34_large_array_pattern() {
+    let names: String = (0..300)
+        .map(|index| format!("e{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values: String = (0..300)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let source =
+        format!("(function(){{ let [{names}]=[{values}]; return e0+':'+e150+':'+e299; }})()");
+    assert_eq!(eval(&source), "0:150:299");
+}
+
+#[test]
+fn row35_pattern_defaults_with_closures() {
+    let source = "(function(){ let [a=1,b=a]=[]; let [x=()=>1]=[]; let [y=()=>2]=[]; return a+':'+b+':'+(x()+y()); })()";
+    assert_eq!(eval(source), "1:1:3");
+}
+
+#[test]
+fn row36_object_pattern_with_nested_arrays() {
+    let props: String = (0..100)
+        .map(|index| format!("p{index}:[x{index}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values: String = (0..100)
+        .map(|index| format!("p{index}:[{index}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source =
+        format!("(function(){{ let {{{props}}}={{{values}}}; return x0+':'+x50+':'+x99; }})()");
+    assert_eq!(eval(&source), "0:50:99");
+}
+
+#[test]
+fn row37_computed_keys_and_object_rest() {
+    let source = r#"(function(){ var log=[],s=Symbol(),k={ [Symbol.toPrimitive](){log.push('key');return s;} }; var data={[s]:7,get a(){delete this.b;return 1;},b:2}; var p=new Proxy(data,{getOwnPropertyDescriptor(o,n){log.push(n===s?'symbol':n);return Reflect.getOwnPropertyDescriptor(o,n);}}); var v,r; ({[k]:v,...r}=p); return [v,r.a,Object.hasOwn(r,'b'),Object.hasOwn(r,s),log.join()].join('|'); })()"#;
+    assert_eq!(eval(source), "7|1|false|false|key,a,b");
+}
+
+#[test]
+fn destructuring_declarators_reuse_iterator_registers() {
+    let wide = "function f(x){ let [a,b,c,d]=x; return a+b+c+d; }";
+    let (chunks, atoms, _) = compile_source(wide).expect("compile");
+    let wide_regs = function_body(&chunks, &atoms, "f").max_regs;
+    let split = "function f(x){ let [a,b]=x; let [c,d]=x; return a+c; }";
+    let (chunks, atoms, _) = compile_source(split).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert_eq!(body.max_regs, wide_regs);
+    assert_eq!(body.max_regs, 25);
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            let sub = decode_a(word);
+            assert!(
+                sub != ExtOp::GetIter as u8 && sub != ExtOp::IterNext as u8,
+                "unexpected iterator opcode"
+            );
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
 }
 
 fn close_upvals(body: &ChunkBody) -> usize {
