@@ -25,7 +25,7 @@ pub(crate) use instance_of::instance_of_operator;
 use instance_of::function_has_instance;
 
 use super::install::evaluate_script_source;
-use super::object::{add_method, define_data, get_global, is_callable, set_function_meta};
+use super::object::{add_method, define_data, is_callable, set_function_meta};
 use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_bool, to_text, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
@@ -64,18 +64,6 @@ pub(crate) fn set_function_source(
         )
     });
 }
-const WRAPPER_FACTORY_SOURCE: &str = r#"(function (__ks_w_fn, __ks_w_global, __ks_w_object) {
-  return function anonymous() {
-    var __ks_w_this = this;
-    if (__ks_w_this == null) {
-      __ks_w_this = __ks_w_global;
-    } else if (typeof __ks_w_this !== "object" && typeof __ks_w_this !== "function") {
-      __ks_w_this = __ks_w_object(__ks_w_this);
-    }
-    return __ks_w_fn.apply(__ks_w_this, arguments);
-  };
-})"#;
-
 fn is_function_expression(
     program: &crate::parser::ast::Program,
     mut expr: crate::parser::ast::ExprId,
@@ -175,28 +163,6 @@ fn function_ctor_parts(
     Ok((params, body))
 }
 
-fn wrap_this_coercion(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    global_value: Value,
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(target);
-        vm.root_temp(global_value);
-        let object_ctor = get_global(vm, "Object").unwrap_or(Value::UNDEFINED);
-        vm.root_temp(object_ctor);
-        let factory = evaluate_script_source(vm, host, WRAPPER_FACTORY_SOURCE)?;
-        vm.root_temp(factory);
-        vm.call_value(
-            factory,
-            Value::UNDEFINED,
-            &[target, global_value, object_ctor],
-            host,
-        )
-    })
-}
-
 fn function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -208,21 +174,17 @@ fn function_ctor(
             vm.root_temp(value);
         }
         let (params, body) = function_ctor_parts(vm, host, args)?;
-        let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
-        let source = format!("({display_source})");
+        // Parameters can close the list or start a comment that ends in the body.
+        if params.contains(['/', '\\', '`', '(', ')', '{', '}']) {
+            validate_function_source(vm, &format!("(function ({params}\n) {{\n}})"))?;
+        }
+        // Without a name in the source, since the code must not see a binding for it.
+        let source = format!("(function ({params}\n) {{\n{body}\n}})");
         validate_function_source(vm, &source)?;
-        let target = evaluate_script_source(vm, host, &source)?;
-        vm.root_temp(target);
-        let length = target_length(vm, host, target)? as u32;
-        let result = if closure_is_strict(vm, target) {
-            target
-        } else {
-            let global_value = vm
-                .global_object
-                .map_or(Value::UNDEFINED, Value::from_object);
-            wrap_this_coercion(vm, host, target, global_value)?
-        };
+        let result = evaluate_script_source(vm, host, &source)?;
         vm.root_temp(result);
+        let length = target_length(vm, host, result)? as u32;
+        let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
         set_function_source(vm, host, result, &display_source);
         set_function_meta(vm, result, "anonymous", length);
         Ok(result)

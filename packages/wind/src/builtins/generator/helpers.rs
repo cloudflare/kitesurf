@@ -209,6 +209,9 @@ fn create_ctor(
     let mut header = vm.heap.header(native_id);
     header.flags =
         (header.flags & !crate::builtins::FLAG_NON_CONSTRUCTIBLE) | FLAG_CTOR | FLAG_CALLABLE;
+    if !declare_global && let Some(function) = crate::builtins::object::get_global(vm, "Function") {
+        header.proto = function.as_object();
+    }
     vm.heap.set_header(native_id, &header);
     crate::builtins::object::set_function_meta(vm, native, name, length as u32);
     let proto_atom = vm.atoms.intern("prototype");

@@ -332,3 +332,47 @@ fn repeated_bind_reuses_trampoline_and_chunk() {
         "0,bound f"
     );
 }
+
+#[test]
+fn function_constructor_checks_parameters_and_body_separately() {
+    expect_syntax_error("Function('/*', '*/){')");
+    expect_syntax_error("Function('){', '}')");
+    expect_syntax_error("Function('a){ return 1 }, function(', 'x')");
+    expect_syntax_error("Function('...a', '\"use strict\"')");
+    expect_syntax_error("Function('super()')");
+    assert_eq!(eval("Function('a //', 'return a')(4)"), "4");
+    assert_eq!(eval("Function('a = (1)', 'return a')()"), "1");
+}
+
+#[test]
+fn functions_made_from_text_have_no_binding_for_their_name() {
+    assert_eq!(eval("Function('return typeof anonymous')()"), "undefined");
+    assert_eq!(eval("typeof Function('return this').call(5)"), "object");
+    assert_eq!(
+        eval("typeof Function('\"use strict\"; return this').call(5)"),
+        "number"
+    );
+}
+
+#[test]
+fn generator_constructors_inherit_from_function() {
+    assert_eq!(
+        eval(
+            "[function* () {}, async function* () {}]
+                 .map((f) => Object.getPrototypeOf(f.constructor) === Function).join()"
+        ),
+        "true,true"
+    );
+}
+
+#[test]
+fn a_new_target_revoked_while_its_prototype_is_read_throws() {
+    for constructor in ["Array", "Map", "Function", "function () {}", "Object"] {
+        let source = format!(
+            "const {{ proxy, revoke }} = Proxy.revocable(function () {{}}, {{
+                 get(target, key) {{ if (key === 'prototype') revoke(); }} }});
+             try {{ Reflect.construct({constructor}, [], proxy); 'none' }} catch (e) {{ e.name }}"
+        );
+        assert_eq!(eval(&source), "TypeError", "{constructor}");
+    }
+}

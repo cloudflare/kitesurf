@@ -542,6 +542,21 @@ fn construct_with_target(
         )),
     }
 }
+/// Reading `prototype` can revoke a Proxy, and the default prototype then has no realm to come from.
+fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
+    while let Some(id) = function.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+        && let Some(proxy) = vm.heap.proxies.get_raw(vm.heap.header(id).payload as u32)
+    {
+        if proxy.revoked {
+            return Err(property::type_error(
+                "Cannot perform operation on a revoked proxy",
+            ));
+        }
+        function = proxy.target;
+    }
+    Ok(())
+}
 /// Resolves `new_target.prototype`, falling back to its constructor's prototype.
 fn new_target_prototype_getter(
     vm: &mut Vm,
@@ -558,7 +573,12 @@ fn new_target_prototype_getter(
         vm.root_temp(new_target);
         vm.root_temp(fallback);
         let proto = property::get_property(vm, host, new_target, vm.atom_prototype)?;
-        let resolved = if proto.is_object() { proto } else { fallback };
+        let resolved = if proto.is_object() {
+            proto
+        } else {
+            check_function_realm(vm, new_target)?;
+            fallback
+        };
         if let Some(id) = this.as_object() {
             let read_atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
             let _ = property::define_data_property(
@@ -721,8 +741,9 @@ fn apply_new_target_prototype(
                 vm.heap.set_header(result_id, &header);
                 property::bump_proto_if_needed(vm, result_id);
             }
+            return Ok(());
         }
-        Ok(())
+        check_function_realm(vm, new_target)
     })();
     vm.exit_roots(base);
     outcome
@@ -776,7 +797,11 @@ fn construct_closure(
     } else {
         let proto_atom = vm.atom_prototype;
         let resolved = if !dynamic_ctor && new_target.is_object() {
-            property::get_property(vm, host, new_target, proto_atom)?.as_object()
+            let proto = property::get_property(vm, host, new_target, proto_atom)?.as_object();
+            if proto.is_none() {
+                check_function_realm(vm, new_target)?;
+            }
+            proto
         } else {
             None
         };
