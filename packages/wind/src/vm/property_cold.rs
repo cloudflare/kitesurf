@@ -710,6 +710,13 @@ pub(crate) fn delete_index(
     target: Value,
     key: Value,
 ) -> Result<bool, JsError> {
+    // The error needs the key as well, and a page must not see its conversion twice.
+    let key = if key.is_object() && !target.is_nullish() {
+        let atom = super::ops::value_to_atom(vm, host, key)?;
+        super::property::atom_key_value(vm, atom)
+    } else {
+        key
+    };
     let result = delete_index_raw(vm, host, target, key)?;
     if !result && current_frame_strict(vm) {
         let atom = super::ops::value_to_atom(vm, host, key)?;

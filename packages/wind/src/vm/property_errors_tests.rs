@@ -189,3 +189,13 @@ fn refused_writes_match_v8() {
         assert_eq!(error.to_string(), *expected, "{source}");
     }
 }
+
+#[test]
+fn a_refused_delete_converts_its_key_once() {
+    let source = "'use strict'; let hits = 0; const key = { toString() { hits++; return 'p' } };
+        const seen = []; for (const o of [Object.freeze({ p: 1 }), Object.freeze({}), null]) {
+            try { seen.push(delete o[key]) } catch (e) { seen.push(e.name) } seen.push(hits) }
+        seen.join()";
+    let result = crate::eval_fresh(source);
+    assert_eq!(result.as_deref(), Ok("TypeError,1,true,2,TypeError,2"));
+}
