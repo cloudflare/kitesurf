@@ -14,8 +14,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::property::{add_property, own_private, read_own_slot, write_own_slot};
-use super::property_cold::atom_index;
+use super::ic::place;
+use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
+use super::property_cold::{atom_index, convert_to_dict};
 
 #[cfg(test)]
 mod tests;
@@ -48,13 +49,6 @@ fn accepts_writes(flags: PropertyFlags) -> bool {
 /// Reads a property of `id` or its prototypes, or finds that there is none. The outer `None`
 /// means that a getter or an exotic object has to decide.
 pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
-    read_inlined(vm, id, atom)
-}
-
-/// The same for objects that a script uses as a map. All others can share one function, which
-/// the compiler would otherwise give to these reads as well.
-#[inline(always)]
-pub(crate) fn read_inlined(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
     if is_private_atom(atom) {
         return None;
     }
@@ -119,7 +113,7 @@ pub(crate) fn assign(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) -> boo
 
 /// Writes an own property if it accepts that, and tells whether it did. Returns `None` when
 /// the object has no property called `atom`.
-fn overwrite(
+pub(super) fn overwrite(
     vm: &mut Vm,
     id: ObjectId,
     header: ObjHeader,
@@ -127,7 +121,7 @@ fn overwrite(
     value: Value,
 ) -> Option<bool> {
     let written = if header.shape == ShapeId::DICT {
-        let mut dict = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)?;
+        let mut dict = vm.heap.dicts.get_raw_mut_storing(header.aux, value)?;
         let entry = dict.get_mut(atom)?;
         let writable = accepts_writes(entry.flags);
         if writable {
@@ -135,7 +129,7 @@ fn overwrite(
         }
         writable
     } else {
-        let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+        let slot = place(vm, header.shape, atom)?;
         accepts_writes(slot.flags) && write_own_slot(vm, id, slot.offset, value).is_ok()
     };
     if written && header.flags & FLAG_IS_PROTO != 0 {
@@ -161,14 +155,28 @@ fn adds_freely(vm: &Vm, start: Option<ObjectId>, atom: Atom) -> bool {
     true
 }
 
-/// Deletes a property of an object without a shape and tells whether it is gone. Returns
-/// `None` for other objects.
-pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
-    let header = vm.heap.header(id);
-    if header.shape != ShapeId::DICT || !holds_by_name(vm, header, atom) {
+/// Deletes a property and tells whether it is gone. Returns `None` when the object is not plain.
+/// A name from the source may lead to a new shape. Computed ones can be too many for that.
+pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -> Option<bool> {
+    let mut header = vm.heap.header(id);
+    if !holds_by_name(vm, header, atom) {
         return None;
     }
     let configurable = |flags: PropertyFlags| flags.contains(PropertyFlags::CONFIGURABLE);
+    if header.shape != ShapeId::DICT {
+        let Some(slot) = place(vm, header.shape, atom) else {
+            return Some(true);
+        };
+        if !configurable(slot.flags) {
+            return Some(false);
+        }
+        if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
+            close_gap(vm, id, slot.offset, next).ok()?;
+            return Some(true);
+        }
+        convert_to_dict(vm, id).ok()?;
+        header = vm.heap.header(id);
+    }
     let mut dict = vm.heap.dicts.get_raw_mut(header.aux)?;
     let removed = dict.remove_if(atom, configurable);
     drop(dict);

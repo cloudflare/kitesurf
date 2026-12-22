@@ -173,7 +173,7 @@ fn text_agrees_with_the_functions() {
 #[test]
 fn own_properties_agree_with_the_functions() {
     compare(
-        "const sparse = { a: 1, b: 2, c: 3 }; delete sparse.a;
+        "const sparse = { get a() { return 1 }, b: 2, c: 3 }; delete sparse.a;
          const trap = () => { throw new RangeError('trap') };
          const targets = [{ a: 1, b: 2 }, {}, sparse, Object.create({ a: 1 }), Object.create(null),
              { 7: 1, '07': 2, '-1': 3, [Symbol.iterator]: 4 }, Object.freeze({ a: 1 }), { get a() { return 1 } },

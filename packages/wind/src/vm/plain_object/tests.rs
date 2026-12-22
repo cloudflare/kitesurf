@@ -63,6 +63,7 @@ const COMPARE: &str = "
     }).join();
     const makers = [
         () => ({ a: 1, b: 2, c: 3 }),
+        () => { const o = { get x() { return 0 }, a: 1, b: 2, c: 3 }; delete o.x; return o },
         () => { const o = { x: 0, a: 1, b: 2, c: 3 }; delete o.x; return o },
     ];
     const run = (change) => makers.map((make) => {
@@ -132,7 +133,8 @@ fn changes_do_the_same_with_and_without_a_shape() {
         let source = format!(
             "(() => {{ 'use strict'; {COMPARE} \
              const seen = run((o) => {{ {change} }}); \
-             return seen[0] === seen[1] ? seen[0] : seen.join(' differs from ') }})()"
+             return seen.every((one) => one === seen[0]) ? seen[0] \
+                 : seen.join(' differs from ') }})()"
         );
         assert_eq!(eval(&source), expected, "{change}");
     }
