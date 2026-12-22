@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::builtins::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch};
+use crate::builtins::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch, Steps};
 use crate::heap::Heap;
 use crate::parser::RegExpFlags as Flags;
 
@@ -231,9 +231,10 @@ fn compare(heap: &mut Heap, pattern: &str, bits: u16, subjects: &[Vec<u16>]) -> 
                 continue;
             };
             let wide = compiled.needs_units();
-            let actual = heap
-                .strings
-                .with_view(id, wide, |text| compiled.exec_with(Some(once), text, start));
+            let mut steps = Steps::new(u64::MAX);
+            let actual = heap.strings.with_view(id, wide, |text| {
+                compiled.exec_with(Some(once), text, start, &mut steps)
+            });
             assert_eq!(actual.map(spans), expected, "one position: {context}");
         }
         let past_end = compiled.exec_heap(heap, id, subject.len() as u32 + 1);

@@ -85,7 +85,7 @@ fn compile_re(units: &[u16], flags: RegExpFlags) -> R<Rc<CompiledRegExp>> {
 
 fn exec_at(vm: &mut Vm, arg: &RegexArg, input: StringId, start: u32) -> R<Option<RegExpMatch>> {
     let compiled = compile_re(&vm.heap.strings.code_units(arg.source), arg.flags)?;
-    Ok(compiled.exec_heap(&mut vm.heap, input, start))
+    compiled.exec_heap_vm(vm, input, start)
 }
 
 fn fget(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, name: &str) -> R<Value> {

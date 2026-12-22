@@ -10,9 +10,10 @@ use crate::heap::ElementsKind;
 const STATE_KEY: &str = "\0ks_regexp_legacy";
 const SLOT_INPUT: usize = 0;
 const SLOT_SUBJECT: usize = 1;
-const SPAN_MATCH: usize = 2;
-const SPAN_PAREN: usize = 4;
-const SPAN_CAPTURES: usize = 6;
+const SLOT_GROUPS: usize = 2;
+const SPAN_MATCH: usize = 3;
+const SPAN_PAREN: usize = 5;
+const SPAN_CAPTURES: usize = 7;
 const CAPTURE_LIMIT: usize = 9;
 const SLOT_COUNT: usize = SPAN_CAPTURES + 2 * CAPTURE_LIMIT;
 
@@ -20,6 +21,7 @@ const SLOT_COUNT: usize = SPAN_CAPTURES + 2 * CAPTURE_LIMIT;
 /// them, because nearly every match is recorded and nearly none is asked about.
 enum Span {
     Stored(usize),
+    Group(usize),
     Before,
     After,
 }
@@ -113,6 +115,13 @@ fn get_span(vm: &mut Vm, this: V, span: &Span) -> R<V> {
     };
     let (start, end) = match *span {
         Span::Stored(slot) => (edge(slot)?, edge(slot + 1)?),
+        // The slots of the other groups still hold an older match. Clearing all nine would be
+        // work for every match, and most patterns have no groups.
+        Span::Group(index) if index as u32 >= edge(SLOT_GROUPS)? => (0, 0),
+        Span::Group(index) => {
+            let slot = SPAN_CAPTURES + 2 * index;
+            (edge(slot)?, edge(slot + 1)?)
+        }
         Span::Before => (0, edge(SPAN_MATCH)?),
         Span::After => (edge(SPAN_MATCH + 1)?, u32::MAX),
     };
@@ -135,15 +144,15 @@ span_getter!(get_last_match, Span::Stored(SPAN_MATCH));
 span_getter!(get_last_paren, Span::Stored(SPAN_PAREN));
 span_getter!(get_left, Span::Before);
 span_getter!(get_right, Span::After);
-span_getter!(get_cap1, Span::Stored(SPAN_CAPTURES));
-span_getter!(get_cap2, Span::Stored(SPAN_CAPTURES + 2));
-span_getter!(get_cap3, Span::Stored(SPAN_CAPTURES + 4));
-span_getter!(get_cap4, Span::Stored(SPAN_CAPTURES + 6));
-span_getter!(get_cap5, Span::Stored(SPAN_CAPTURES + 8));
-span_getter!(get_cap6, Span::Stored(SPAN_CAPTURES + 10));
-span_getter!(get_cap7, Span::Stored(SPAN_CAPTURES + 12));
-span_getter!(get_cap8, Span::Stored(SPAN_CAPTURES + 14));
-span_getter!(get_cap9, Span::Stored(SPAN_CAPTURES + 16));
+span_getter!(get_cap1, Span::Group(0));
+span_getter!(get_cap2, Span::Group(1));
+span_getter!(get_cap3, Span::Group(2));
+span_getter!(get_cap4, Span::Group(3));
+span_getter!(get_cap5, Span::Group(4));
+span_getter!(get_cap6, Span::Group(5));
+span_getter!(get_cap7, Span::Group(6));
+span_getter!(get_cap8, Span::Group(7));
+span_getter!(get_cap9, Span::Group(8));
 
 fn set_input(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let ctor = receiver_ctor(vm, this)?;
@@ -251,6 +260,8 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     };
     slots[SLOT_INPUT] = sv(input);
     slots[SLOT_SUBJECT] = sv(input);
+    let groups = matched.captures.iter().take(CAPTURE_LIMIT);
+    slots[SLOT_GROUPS] = num(groups.len() as u32);
     let mut put = |slot: usize, range: Option<&Range<u32>>| {
         let (start, end) = range.map_or((0, 0), |range| (range.start, range.end));
         slots[slot] = num(start);
@@ -258,9 +269,8 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     };
     put(SPAN_MATCH, Some(&matched.range));
     put(SPAN_PAREN, matched.captures.last().and_then(Option::as_ref));
-    for index in 0..CAPTURE_LIMIT {
-        let capture = matched.captures.get(index).and_then(Option::as_ref);
-        put(SPAN_CAPTURES + 2 * index, capture);
+    for (index, capture) in groups.enumerate() {
+        put(SPAN_CAPTURES + 2 * index, capture.as_ref());
     }
 }
 

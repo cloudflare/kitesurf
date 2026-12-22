@@ -6,6 +6,7 @@ use super::*;
 use crate::DefaultHost;
 use crate::realm::Realm;
 
+mod budget;
 mod differential;
 mod legacy_case;
 mod one_position;

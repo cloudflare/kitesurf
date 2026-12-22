@@ -166,7 +166,7 @@ impl RegExpData {
 pub(crate) struct RegExpLookups {
     pub(crate) last_index: Option<Atom>,
     pub(crate) match_shape: Option<ShapeId>,
-    pub(crate) protocol: Option<(u64, ObjectId, bool)>,
+    pub(crate) protocol: Option<(u32, ObjectId, bool)>,
     pub(crate) legacy: Option<(ObjectId, ObjectId)>,
 }
 

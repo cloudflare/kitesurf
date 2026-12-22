@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rustc_hash::FxHashMap;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpMatch};
+use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
@@ -36,37 +36,49 @@ pub struct CompiledPattern {
 }
 
 impl CompiledPattern {
-    fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
-        let Some(own) = &self.own else {
-            return self.regress.exec_view(text, start);
-        };
-        match text {
-            TextView::Ascii(text) => {
-                let units: Vec<u16> = text.bytes().map(u16::from).collect();
-                own.exec_units(&units, start)
+    /// The own engine reads nothing but units, so a pattern that has one always asks for them.
+    /// A global loop then shares one widened copy instead of making one for every match.
+    fn needs_units(&self) -> bool {
+        self.own.is_some() || self.regress.needs_units()
+    }
+
+    fn exec_view(&self, text: TextView<'_>, start: u32, steps: &mut Steps) -> Option<RegExpMatch> {
+        match (&self.own, text) {
+            (Some(own), TextView::Wide(units)) => {
+                steps.run(|budget| own.exec_units(units, start, budget))
             }
-            TextView::Wide(units) => own.exec_units(units, start),
+            _ => self.regress.exec_view(text, start, steps),
         }
     }
 
-    /// Matches a heap string, using UTF-16 code unit offsets.
-    #[allow(dead_code)]
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        let wide = self.regress.needs_units();
-        heap.strings
-            .with_view(input, wide, |text| self.exec_view(text, start))
+    /// Matches a heap string from `start` while charging the VM's native fuel budget. Offsets
+    /// are UTF-16 code units.
+    pub fn exec_heap_fuel(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        start: u32,
+    ) -> R<Option<RegExpMatch>> {
+        let mut steps = Steps::of(vm);
+        let strings = &mut vm.heap.strings;
+        let matched = strings.with_view(input, self.needs_units(), |text| {
+            self.exec_view(text, start, &mut steps)
+        });
+        steps.charge(vm)?;
+        Ok(matched)
     }
 
     /// Every match of a global loop from index zero. Collecting them first is what the
-    /// specification does, and it lets the whole loop share one view of the subject.
-    pub fn exec_all(&self, heap: &mut Heap, input: StringId) -> Vec<RegExpMatch> {
+    /// specification does, and it lets the whole loop share one view and one budget.
+    pub fn exec_all_fuel(&self, vm: &mut Vm, input: StringId) -> R<Vec<RegExpMatch>> {
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
         let unicode = self.regress.flags().0 & UNICODE != 0;
-        let wide = self.regress.needs_units();
-        heap.strings.with_view(input, wide, |text| {
+        let mut steps = Steps::of(vm);
+        let strings = &mut vm.heap.strings;
+        let found = strings.with_view(input, self.needs_units(), |text| {
             let mut found = Vec::new();
             let mut from = 0u32;
-            while let Some(matched) = self.exec_view(text, from) {
+            while let Some(matched) = self.exec_view(text, from, &mut steps) {
                 from = matched.range.end;
                 if matched.range.is_empty() {
                     from = text.after_empty(from, unicode);
@@ -74,9 +86,10 @@ impl CompiledPattern {
                 found.push(matched);
             }
             found
-        })
+        });
+        steps.charge(vm)?;
+        Ok(found)
     }
-
 }
 
 type PatternKey = (u32, u16);
@@ -142,11 +155,13 @@ impl PatternCache {
     }
 
     fn place(&mut self, entry: PatternEntry) -> u32 {
-        let oldest = (0..self.entries.len()).min_by_key(|&slot| self.entries[slot].used);
-        let Some(slot) = oldest.filter(|_| self.entries.len() >= PATTERN_CACHE_CAPACITY) else {
+        if self.entries.len() < PATTERN_CACHE_CAPACITY {
             self.entries.push(entry);
             return self.entries.len() as u32 - 1;
-        };
+        }
+        let slots = 0..self.entries.len();
+        let oldest = slots.min_by_key(|&slot| self.entries[slot].used);
+        let slot = oldest.unwrap_or(0);
         let evicted = std::mem::replace(&mut self.entries[slot], entry);
         if self.slots.get(&evicted.key) == Some(&(slot as u32)) {
             self.slots.remove(&evicted.key);

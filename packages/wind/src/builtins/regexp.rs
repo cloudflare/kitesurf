@@ -74,7 +74,7 @@ fn sym_prop(vm: &mut Vm, host: H<'_>, target: V, symbol: SymbolId) -> R<V> { get
 #[rustfmt::skip]
 fn sv(id: Sid) -> V { V::from_string(id) }
 #[rustfmt::skip]
-fn num(n: u32) -> V { V::from_number(f64::from(n)) }
+fn num(n: u32) -> V { V::from_u32(n) }
 #[rustfmt::skip]
 fn vnum(n: u64) -> V { V::from_number(n as f64) }
 #[rustfmt::skip]

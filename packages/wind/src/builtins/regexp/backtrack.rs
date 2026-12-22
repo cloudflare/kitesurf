@@ -108,22 +108,34 @@ impl OwnRegex {
         })
     }
 
-    /// Matches from `start` and returns UTF-16 indexed spans. Patterns with the unicode or
-    /// ignore-case flags never get here, so every unit is one character.
-    pub fn exec_units(&self, units: &[u16], start: u32) -> Option<RegExpMatch> {
-        let start_index = usize::try_from(start).ok()?;
+    /// Matches within `budget` steps and returns the match, the steps spent and whether they ran
+    /// out. The unicode and ignore-case flags never get here, so every unit is one character.
+    pub fn exec_units(
+        &self,
+        units: &[u16],
+        start: u32,
+        budget: u64,
+    ) -> (Option<RegExpMatch>, u64, bool) {
+        let start_index = start as usize;
         if start_index > units.len() {
-            return None;
+            return (None, 0, false);
         }
-        if self.flags.0 & FLAG_STICKY != 0 {
-            return self.run_at(units, start_index, u64::MAX).0;
-        }
-        for candidate in start_index..=units.len() {
-            if let Some(matched) = self.run_at(units, candidate, u64::MAX).0 {
-                return Some(matched);
+        let mut remaining = budget;
+        let mut used = 0u64;
+        let end = if self.flags.0 & FLAG_STICKY != 0 {
+            start_index
+        } else {
+            units.len()
+        };
+        for candidate in start_index..=end {
+            let (matched, spent, exhausted) = self.run_at(units, candidate, remaining);
+            used = used.saturating_add(spent);
+            remaining = remaining.saturating_sub(spent);
+            if matched.is_some() || exhausted {
+                return (matched, used, exhausted);
             }
         }
-        None
+        (None, used, false)
     }
 
     fn run_at(

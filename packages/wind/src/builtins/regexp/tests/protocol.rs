@@ -236,6 +236,31 @@ fn legacy_statics_keep_the_subject_apart_from_input() {
 }
 
 #[test]
+fn legacy_statics_forget_the_groups_of_an_older_match() {
+    check(
+        "/(a)(b)(c)/.exec('abc');/(x)/.exec('x');var a=[RegExp.$1,RegExp.$2,RegExp.$3,RegExp['$+']];\
+         /y/.exec('y');a.push(RegExp.$1,RegExp['$+'],RegExp.lastMatch);a.join('|')",
+        "x|||x|||y",
+    );
+}
+
+/// A slice lends its range of the text it was cut from, so every operation has to stay within
+/// that range. The copy holds the same text in one piece of its own.
+#[test]
+fn slices_give_the_same_results_as_a_copy() {
+    check(
+        "var bad=[];['x','\\u00e9','\\u03c0'].forEach(function(unit){\
+         var cut=(unit+'a1 b2 ').repeat(40).slice(60,200),copy=cut.split('').join('');\
+         [/\\d/g,/[a-z](\\d)/,/^\\s*|\\s+$/g,/$/,/[^]*/,/(?<=x|^)./g].forEach(function(r){\
+         ['','<$1$&>','\\u03c0$`'].forEach(function(t){\
+         if(cut.replace(r,t)!==copy.replace(r,t)||cut.search(r)!==copy.search(r)\
+         ||String(cut.match(r))!==String(copy.match(r))||cut.split(r).join('~')!==copy.split(r).join('~'))\
+         bad.push(unit+r)})})});bad.join()",
+        "",
+    );
+}
+
+#[test]
 fn legacy_statics_survive_without_the_constructor() {
     let mut realm = Realm::new().expect("realm");
     eval(

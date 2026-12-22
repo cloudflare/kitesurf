@@ -3,8 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+pub(super) use crate::builtins::regexp_cache::last_index_atom;
 use crate::heap::FLAG_IS_PROTO;
-use crate::shape::DictEntry;
 
 /// The lookups behind `exec`, `flags` and `Symbol.match` that scripts can replace or observe.
 /// While all of them are built in, skipping them changes nothing a script can see.
@@ -20,13 +20,6 @@ const PROTOCOL: [(&str, NFn); 10] = [
     ("unicodeSets", regexp_unicode_sets_get),
     ("sticky", regexp_sticky_get),
 ];
-
-pub(super) fn last_index_atom(vm: &mut Vm) -> Atom {
-    let lookups = &mut vm.heap.regexp_lookups;
-    *lookups
-        .last_index
-        .get_or_insert_with(|| vm.atoms.intern("lastIndex"))
-}
 
 pub(super) fn match_shape(vm: &mut Vm) -> ShapeId {
     if let Some(shape) = vm.heap.regexp_lookups.match_shape {
@@ -59,13 +52,13 @@ fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
             .is_some_and(|native| std::ptr::fn_addr_eq(native.func, func))
 }
 
-/// Every write to a prototype moves the epoch that inline caches depend on, so the prototype is
-/// checked again only after something changed.
+/// Every write to a prototype moves the epoch that inline caches depend on, so the ten lookups
+/// run again only after a write to this one or to the few others that share its epoch.
 fn protocol_is_builtin(vm: &mut Vm) -> bool {
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return false;
     };
-    let epoch = vm.heap.shapes.global_proto_epoch();
+    let epoch = vm.heap.shapes.proto_epoch_for(proto);
     if let Some((seen, owner, verdict)) = vm.heap.regexp_lookups.protocol
         && seen == epoch
         && owner == proto
@@ -81,27 +74,25 @@ fn protocol_is_builtin(vm: &mut Vm) -> bool {
     verdict
 }
 
-fn plain_index(entry: &DictEntry) -> Option<f64> {
-    let usable = entry.flags.is_writable() && !entry.flags.is_accessor();
-    entry.value.as_f64().filter(|_| usable)
-}
-
 /// Reads a `lastIndex` that takes no script to read or write. A RegExp that serves as a prototype
 /// is left out, because writes to those have to reach the inline caches.
 fn last_index(vm: &mut Vm, id: Oid) -> Option<f64> {
     let atom = last_index_atom(vm);
     let is_proto = vm.heap.header(id).flags & FLAG_IS_PROTO != 0;
-    let entry = dict_of(vm, id)?.get(atom).filter(|_| !is_proto)?;
-    plain_index(entry)
+    // Every RegExp is created with this property and cannot lose it, so it is always the first
+    // one, and reading that takes no hashing.
+    let entry = dict_of(vm, id).filter(|_| !is_proto)?.iter().next()?;
+    let usable = entry.atom == atom && entry.flags.is_writable() && !entry.flags.is_accessor();
+    entry.value.as_f64().filter(|_| usable)
 }
 
 fn store_last_index(vm: &mut Vm, host: H<'_>, rx: V, direct: bool, index: u32) -> R<()> {
     let atom = last_index_atom(vm);
-    let id = rx.as_object().filter(|_| direct);
-    if let Some(id) = id {
+    if let Some(id) = rx.as_object().filter(|_| direct) {
         let raw = vm.heap.header(id).aux;
         if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
-            && let Some(entry) = dict.get_mut(atom)
+            && let Some(entry) = dict.iter_mut().next()
+            && entry.atom == atom
         {
             entry.value = num(index);
             return Ok(());
@@ -154,7 +145,7 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
             None
         } else {
             let compiled = engine::compile_object(vm, id, &data, flags)?;
-            compiled.exec_heap(&mut vm.heap, input, start as u32)
+            compiled.exec_heap_fuel(vm, input, start as u32)?
         };
         if tracked {
             let next = matched.as_ref().map_or(0, |matched| matched.range.end);
@@ -173,7 +164,7 @@ fn exec_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Vec<RegExpMatch>> 
     let (id, data, flags) = regexp_data(vm, rx)?;
     store_last_index(vm, host, rx, true, 0)?;
     let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let found = compiled.exec_all(&mut vm.heap, input);
+    let found = compiled.exec_all_fuel(vm, input)?;
     if let Some(last) = found.last() {
         legacy::record_match(vm, rx, input, last);
     }
@@ -196,7 +187,7 @@ pub(super) fn match_strings(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V>
 pub(super) fn search(vm: &mut Vm, rx: V, input: Sid) -> R<V> {
     let (id, data, flags) = regexp_data(vm, rx)?;
     let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let Some(matched) = compiled.exec_heap(&mut vm.heap, input, 0) else {
+    let Some(matched) = compiled.exec_heap_fuel(vm, input, 0)? else {
         return Ok(V::from_i32(-1));
     };
     legacy::record_match(vm, rx, input, &matched);
@@ -369,10 +360,10 @@ pub(super) fn replace(
     };
     let narrow: Option<Vec<u8>> = text.iter().map(|&unit| u8::try_from(unit).ok()).collect();
     if let Some(text) = narrow
-        && let Some(input) = vm.heap.strings.as_latin1(input)
+        && let Some(input) = vm.heap.strings.latin1_in_place(input)
     {
         let out = splice.build(input, &text)?;
-        return Ok(sv(vm.heap.strings.intern_latin1(&out)));
+        return Ok(sv(vm.heap.strings.adopt_latin1(out)));
     }
     let out = splice.build(&vm.heap.strings.code_units(input), &text)?;
     Ok(sv(vm.heap.strings.intern_utf16(&out)))

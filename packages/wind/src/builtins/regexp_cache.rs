@@ -11,11 +11,11 @@ use std::rc::Rc;
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{Heap, RegExpData};
-use crate::string::StringKind;
 use crate::parser::RegExpFlags;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::string::TextView;
 use crate::value::{StringId, Value};
+use crate::vm::Vm;
 
 mod decode;
 mod legacy_case;
@@ -78,11 +78,52 @@ impl RegExpMatch {
     }
 }
 
-/// A match, the steps it took, and whether the steps ran out before it was decided.
-type Budgeted = (Option<RegExpMatch>, u64, bool);
+/// What a search may still spend and what it has spent. A global loop shares one of these, so it
+/// reads and charges the fuel of the VM once, however many matches it finds.
+#[derive(Debug)]
+pub(crate) struct Steps {
+    left: u64,
+    used: u64,
+    exhausted: bool,
+}
 
-fn latin1_text(bytes: &[u8]) -> String {
-    bytes.iter().map(|&byte| char::from(byte)).collect()
+impl Steps {
+    pub(crate) fn new(left: u64) -> Self {
+        Self {
+            left,
+            used: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn of(vm: &Vm) -> Self {
+        Self::new(vm.regex_work_budget())
+    }
+
+    /// Runs one search, which gets its budget and returns what it found, the steps it took and
+    /// whether they ran out.
+    pub(crate) fn run<T>(
+        &mut self,
+        search: impl FnOnce(u64) -> (Option<T>, u64, bool),
+    ) -> Option<T> {
+        let (found, used, exhausted) = search(self.left);
+        self.left = self.left.saturating_sub(used);
+        self.used = self.used.saturating_add(used);
+        self.exhausted |= exhausted;
+        found
+    }
+
+    /// A search that ran out of steps has decided nothing. It ends the script like an endless
+    /// loop, because reporting it as a failed match would be a wrong answer.
+    pub(crate) fn charge(&self, vm: &mut Vm) -> Result<(), JsError> {
+        if vm.fuel == u64::MAX {
+            return Ok(());
+        }
+        if self.exhausted {
+            return Err(vm.exhaust_fuel());
+        }
+        vm.charge_regex_work(self.used)
+    }
 }
 
 /// A validated, compiled pattern with metadata for JS match results.
@@ -131,11 +172,17 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
-    pub(crate) fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
+    pub(crate) fn exec_view(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
         let left = text.len().checked_sub(start as usize)?;
         let once = self.one_position.as_ref();
         let once = once.filter(|_| left >= one_position::WORTH_COMPILING);
-        self.exec_with(once.and_then(OnePosition::program), text, start as usize)
+        let once = once.and_then(OnePosition::program);
+        self.exec_with(once, text, start as usize, steps)
     }
 
     /// Matches with `once`, the program for one position, if the caller has decided to use it.
@@ -145,6 +192,7 @@ impl CompiledRegExp {
         once: Option<&regress::Regex>,
         text: TextView<'_>,
         mut start: usize,
+        steps: &mut Steps,
     ) -> Option<RegExpMatch> {
         if self.unicode_input() {
             start = text.character_start(start);
@@ -153,8 +201,8 @@ impl CompiledRegExp {
             return None;
         }
         let raw = match once {
-            Some(program) => without_added_group(self.find(program, text, start)?)?,
-            None => self.find(&self.regex, text, start)?,
+            Some(program) => without_added_group(self.find(program, text, start, steps)?)?,
+            None => self.find(&self.regex, text, start, steps)?,
         };
         if self.is_sticky() && raw.range.start != start {
             return None;
@@ -167,16 +215,17 @@ impl CompiledRegExp {
         program: &regress::Regex,
         text: TextView<'_>,
         start: usize,
+        steps: &mut Steps,
     ) -> Option<regress::Match> {
-        let found = match text {
-            TextView::Ascii(text) => program.find_from(text, start).next(),
+        let found = steps.run(|budget| match text {
+            TextView::Ascii(text) => program.find_from_with_budget(text, start, budget),
             TextView::Wide(units) if self.unicode_input() => {
-                program.find_from_utf16(units, start).next()
+                program.find_from_utf16_with_budget(units, start, budget)
             }
-            TextView::Wide(units) => program.find_from_ucs2(units, start).next(),
-        };
-        // regress goes from position to position, so where it stopped says how many it tried.
-        // After a failure that is every one of them, the end of the text included.
+            TextView::Wide(units) => program.find_from_ucs2_with_budget(units, start, budget),
+        });
+        // regress goes from position to position, so where it stopped says how many it tried. The
+        // exception is a pattern that starts with an open loop such as `a+`, which skips some.
         #[cfg(test)]
         POSITIONS_TRIED.with(|count| {
             let last = found.as_ref().map_or(text.len(), |found| found.range.start);
@@ -185,11 +234,36 @@ impl CompiledRegExp {
         found
     }
 
-    /// Matches a heap string from `start`. Offsets are UTF-16 code units, whichever way the heap
-    /// stores the text.
+    fn exec_stored(
+        &self,
+        heap: &mut Heap,
+        input: StringId,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
+        heap.strings.with_view(input, self.needs_units, |text| {
+            self.exec_view(text, start, steps)
+        })
+    }
+
+    /// Matches a heap string from `start` without a limit, for callers that have no VM. Offsets
+    /// are UTF-16 code units, whichever way the heap stores the text.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        heap.strings
-            .with_view(input, self.needs_units, |text| self.exec_view(text, start))
+        self.exec_stored(heap, input, start, &mut Steps::new(u64::MAX))
+    }
+
+    /// Matches a heap string while charging the VM's native fuel budget. Scripts must always
+    /// come this way, because a page can write a pattern that never finishes.
+    pub fn exec_heap_vm(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        start: u32,
+    ) -> Result<Option<RegExpMatch>, JsError> {
+        let mut steps = Steps::of(vm);
+        let matched = self.exec_stored(&mut vm.heap, input, start, &mut steps);
+        steps.charge(vm)?;
+        Ok(matched)
     }
 
     fn unicode_input(&self) -> bool {
@@ -221,20 +295,6 @@ impl CompiledRegExp {
             indices,
         }
     }
-}
-
-pub(crate) fn charge_fuel(
-    vm: &mut crate::vm::Vm,
-    used: u64,
-    exhausted: bool,
-) -> Result<(), JsError> {
-    if vm.fuel == u64::MAX {
-        return Ok(());
-    }
-    if exhausted {
-        return Err(vm.exhaust_fuel());
-    }
-    vm.charge_regex_work(used)
 }
 
 #[derive(Debug)]
@@ -350,7 +410,21 @@ pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
-    parse_regexp_flags_units(&heap.strings.code_units(flags))
+    let mut bits = 0u16;
+    for index in 0..heap.strings.len(flags) {
+        let unit = heap.strings.code_unit_at(flags, index);
+        add_flag(&mut bits, unit.ok_or_else(invalid_flags)?)?;
+    }
+    validate_regexp_flags(RegExpFlags(bits))
+}
+
+/// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
+/// so it is only looked up by its text once.
+pub(crate) fn last_index_atom(vm: &mut Vm) -> Atom {
+    let lookups = &mut vm.heap.regexp_lookups;
+    *lookups
+        .last_index
+        .get_or_insert_with(|| vm.atoms.intern("lastIndex"))
 }
 
 /// Builds the own-property dictionary for a new `RegExp` instance.
@@ -367,12 +441,12 @@ pub(crate) fn new_regexp_dict(atom: Atom) -> DictObject {
 
 /// Allocates the data payload and `lastIndex` dictionary of a literal `RegExp`.
 pub(crate) fn alloc_regexp_literal(
-    vm: &mut crate::vm::Vm,
+    vm: &mut Vm,
     source: StringId,
     flags: StringId,
 ) -> Result<(u32, u64), JsError> {
     let bits = parse_regexp_flags_from_heap(&vm.heap, flags)?;
-    let atom = vm.atoms.intern("lastIndex");
+    let atom = last_index_atom(vm);
     let aux = vm.heap.alloc_dict(new_regexp_dict(atom)).raw();
     let data = RegExpData::new(source, flags, bits.0);
     let index = vm.heap.regexps.alloc_raw(data);
