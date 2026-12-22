@@ -29,10 +29,9 @@ impl Pace {
         self.kept >= self.full_at || self.skips > 0
     }
 
+    /// There is room for new objects even if the old part has grown too much already. Two
+    /// collections in a row would read all that is new twice, such as a script just loaded.
     pub(crate) fn next_at(&self) -> usize {
-        if self.wants_full() {
-            return self.full_at;
-        }
         self.full_at.max(self.kept + MIN_YOUNG_BYTES)
     }
 
@@ -100,7 +99,7 @@ mod tests {
         pace.after_young(110 * MB, 100 * MB);
         assert_eq!(pace.misses, 0);
         assert!(pace.wants_full());
-        assert_eq!(pace.next_at(), 100 * MB);
+        assert_eq!(pace.next_at(), 100 * MB + MIN_YOUNG_BYTES);
     }
 
     #[test]
@@ -113,7 +112,18 @@ mod tests {
         assert_eq!(pace.next_at(), MB / 8 + MIN_YOUNG_BYTES);
         pace.after_young(MB, MIN_GC_THRESHOLD);
         assert!(pace.wants_full());
-        assert_eq!(pace.next_at(), MIN_GC_THRESHOLD);
+        assert_eq!(pace.next_at(), MIN_GC_THRESHOLD + MIN_YOUNG_BYTES);
+    }
+
+    #[test]
+    fn a_young_collection_that_frees_too_little_is_not_followed_by_a_full_one_at_once() {
+        let mut pace = Pace::default();
+        pace.after_full(4 * MB, 0);
+        pace.after_young(7 * MB, 7 * MB);
+        assert!(pace.wants_full());
+        assert_eq!(pace.next_at(), 7 * MB + MIN_YOUNG_BYTES);
+        pace.after_full(5 * MB, 0);
+        assert!(!pace.wants_full());
     }
 
     #[test]
