@@ -42,10 +42,16 @@ test("matches twice and a children walk over 2,000 elements agree with the DOM",
       if (element.matches("div.item")) first++;
       if (element.matches("span")) second++;
       const children = Array.from(element.children);
-      for (let i = 0; i < children.length; i++) visit(children[i]);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (child) visit(child);
+      }
     };
     const top = Array.from(document.body.children);
-    for (let i = 0; i < top.length; i++) visit(top[i]);
+    for (let i = 0; i < top.length; i++) {
+      const child = top[i];
+      if (child) visit(child);
+    }
     return {
       visited,
       first,

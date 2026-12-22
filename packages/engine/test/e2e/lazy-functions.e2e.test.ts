@@ -101,7 +101,7 @@ test("deferred functions through window.eval match eager behavior", async ({ pag
       window.eval(source);
       return { ok: true, stack: "" };
     } catch (e) {
-      return { ok: false, stack: String(e && e.stack) };
+      return { ok: false, stack: e instanceof Error ? String(e.stack) : String(e) };
     }
   }, ERROR_LINES.join("\n"));
   expect(error.ok).toBe(false);

@@ -78,5 +78,5 @@ test("replacing a platform global is visible through every name", async ({ page 
     page,
     `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(SOURCE)});</script>`,
   );
-  expect(JSON.parse(await page.evaluate("window.__out"))).toEqual(EXPECTED);
+  expect(JSON.parse(String(await page.evaluate("window.__out")))).toEqual(EXPECTED);
 });
