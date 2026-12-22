@@ -888,6 +888,24 @@ fn single_pass_decodes_non_ascii_and_line_continuation_escapes() {
 }
 
 #[test]
+fn octal_escapes_reach_the_ast_compiler() {
+    for (text, expected) in [
+        ("\\033[1m", "4:27"),
+        ("\\101", "1:65"),
+        ("\\08", "2:0"),
+        ("\\00", "1:0"),
+    ] {
+        let source = format!("var s = '{text}'; s.length + ':' + s.charCodeAt(0)");
+        assert_bails(&source);
+        assert_eq!(
+            crate::eval_fresh(&source).as_deref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn single_pass_bailout_falls_back_to_ast_cleanly() {
     let source = "let a = 1; with ({ a: 2 }) { a; }";
     assert!(run_single(source).is_none());
