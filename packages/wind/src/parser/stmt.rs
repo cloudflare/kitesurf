@@ -76,13 +76,7 @@ impl Parser<'_> {
             if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
                 directive_spans.push(dir_span);
                 if raw_use_strict {
-                    if !self.strict {
-                        for &span in &directive_spans {
-                            let mut scratch = AstArena::new();
-                            let _ = decode_string(&mut scratch, self.source, span, true)?;
-                        }
-                        self.strict = true;
-                    }
+                    self.enter_strict(&directive_spans)?;
                     had_use_strict = true;
                 }
             } else {
@@ -91,6 +85,19 @@ impl Parser<'_> {
             stmts.push(stmt);
         }
         Ok((stmts, had_use_strict))
+    }
+
+    /// Turns on strict mode and rejects earlier directives that strict code does not allow.
+    fn enter_strict(&mut self, directives: &[Span]) -> Result<(), JsError> {
+        if self.strict {
+            return Ok(());
+        }
+        for &span in directives {
+            let mut scratch = AstArena::new();
+            let _ = decode_string(&mut scratch, self.source, span, true)?;
+        }
+        self.strict = true;
+        Ok(())
     }
 
     fn raw_is_use_strict(&self, span: Span) -> bool {

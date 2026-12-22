@@ -25,7 +25,7 @@ struct Entry {
     atom: u32,
     epoch: u32,
     /// A value held further up depends on every object below it, and those can be in any epoch
-    /// bucket. Values on the first prototype keep to its own bucket, so unrelated writes spare them.
+    /// bucket. Values on the first prototype use its own bucket, so unrelated writes spare them.
     above: bool,
     value: Value,
 }

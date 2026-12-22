@@ -226,11 +226,12 @@ impl SinglePass<'_> {
                         self.parse_assignment_into(value)?;
                         value
                     };
-                    if self.atoms.resolve(atom) == Some("__proto__") {
-                        if proto_seen {
-                            return Err(());
-                        }
-                        proto_seen = true;
+                    let is_proto = self.atoms.resolve(atom) == Some("__proto__");
+                    if is_proto && proto_seen {
+                        return Err(());
+                    }
+                    proto_seen |= is_proto;
+                    if is_proto {
                         let scratch = self.alloc_temp()?;
                         let payload = u32::from(res) | (u32::from(value) << 8);
                         self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, prop_span);
