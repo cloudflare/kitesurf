@@ -152,7 +152,8 @@ impl DomHandle {
         let Some(kind) = crate::resources::net::drop_pending(&self.net_provider, request_id) else {
             return false;
         };
-        let (unblocked_critical, font_invalidated) = match self.doc.try_borrow_mut() {
+        let (unblocked_critical, font_invalidated, replaced_dirty) = match self.doc.try_borrow_mut()
+        {
             Ok(mut d) => {
                 let was_blocked = d.has_pending_critical_resources();
                 self.drain_document_messages(&mut *d);
@@ -163,16 +164,17 @@ impl DomHandle {
                 (
                     was_blocked && !d.has_pending_critical_resources(),
                     d.has_pending_font_invalidation(),
+                    d.replaced_layout_dirty,
                 )
             }
-            Err(_) => (false, false),
+            Err(_) => (false, false, false),
         };
-        // Failed image/other loads (extensionless CSS background/<img> fetches) and failed
-        // @font-face loads for unregistered families do not alter layout; skip layout_dirty
-        // unless they unblocked critical resources or unmasked a previously registered family.
+        // Failed image loads that belong to no <img> element and other failed loads do not alter
+        // layout; skip layout_dirty unless they unblocked critical resources or changed a box.
         let need_layout = unblocked_critical
             || match kind {
-                "Image" | "Other" => false,
+                "Image" => replaced_dirty,
+                "Other" => false,
                 "Font" => font_invalidated,
                 _ => true,
             };

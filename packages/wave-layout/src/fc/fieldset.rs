@@ -83,14 +83,26 @@ pub(crate) fn content_offset(border_top: f32, legend_height: f32) -> f32 {
 }
 
 /// The legend's border box origin inside the fieldset's border box.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn legend_position(
     border_left: f32,
     padding_left: f32,
     margin_left: f32,
     border_top: f32,
     legend_height: f32,
+    content_width: f32,
+    legend_width: f32,
+    align: Option<&str>,
 ) -> (f32, f32) {
-    let x = border_left + padding_left + margin_left;
+    let content_left = border_left + padding_left;
+    let align = align.map(str::trim).unwrap_or("");
+    let x = if align.eq_ignore_ascii_case("center") {
+        content_left + (content_width - legend_width) * 0.5
+    } else if align.eq_ignore_ascii_case("right") {
+        content_left + content_width - legend_width
+    } else {
+        content_left + margin_left
+    };
     let y = ((border_top - legend_height) * 0.5).max(0.0);
     (x, y)
 }

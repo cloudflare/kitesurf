@@ -73,6 +73,27 @@ fn rendered_legend_sits_on_the_top_border_and_shrinks() {
 }
 
 #[test]
+fn legend_align_attribute_moves_the_legend_in_the_content_box() {
+    let html = concat!(
+        "<!DOCTYPE html><style>html,body{margin:0}",
+        "fieldset{margin:0;padding:10px;border:4px solid;width:150px}",
+        "legend{padding:0;border:0;width:50px;height:20px}</style>",
+        "<fieldset><legend id=l align=left></legend></fieldset>",
+        "<fieldset><legend id=c align=center></legend></fieldset>",
+        "<fieldset><legend id=r align=right></legend></fieldset>"
+    );
+    let dom = laid_out(html);
+    for (selector, want_x) in [("#l", 14.0), ("#c", 64.0), ("#r", 114.0)] {
+        let got = rect(&dom, selector);
+        assert!(
+            (got[0] - want_x).abs() < 0.1,
+            "{selector} x {}, want {want_x}",
+            got[0]
+        );
+    }
+}
+
+#[test]
 fn legend_offset_follows_the_border_and_its_height() {
     let cases = [
         (0.0, 0.0, 20.0, Some(50.0), 0.0, 20.0),

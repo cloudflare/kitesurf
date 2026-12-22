@@ -1879,6 +1879,13 @@ impl WaveDoc {
             }
         }
         let Some(data) = self.decode_image_data(url, bytes, resource_key, dims) else {
+            let mut targets = waiting;
+            if let Some(node) = node_id {
+                if !targets.contains(&node) {
+                    targets.push(node);
+                }
+            }
+            self.mark_image_nodes_failed(url, &targets);
             return;
         };
         self.image_cache_urls.insert(url.to_string());
@@ -2059,13 +2066,17 @@ impl WaveDoc {
                 self.deliver_stylesheet(delivery.node_id, &delivery.url, &css);
             }
             "Image" => {
-                self.deliver_image_with_meta(
-                    &delivery.url,
-                    delivery.node_id,
-                    &delivery.bytes,
-                    delivery.resource_key,
-                    delivery.dims,
-                );
+                if delivery.failed {
+                    self.fail_image_delivery(&delivery.url, delivery.node_id);
+                } else {
+                    self.deliver_image_with_meta(
+                        &delivery.url,
+                        delivery.node_id,
+                        &delivery.bytes,
+                        delivery.resource_key,
+                        delivery.dims,
+                    );
+                }
             }
             "Font" => {
                 let family = delivery.font_family.unwrap_or_default();
@@ -2567,6 +2578,7 @@ impl WaveDoc {
             loaded: false,
             dims_only: self.dims_only_images,
             request_id: 0,
+            failed: false,
         };
         if let Some(slot) = self.dom.replaced_mut(node) {
             *slot = Some(Box::new(ReplacedData::Image(state)));
@@ -2618,6 +2630,7 @@ impl WaveDoc {
                 loaded: true,
                 dims_only: self.dims_only_images,
                 request_id: resource_key as u32,
+                failed: false,
             };
             if let Some(slot) = self.dom.replaced_mut(node) {
                 *slot = Some(Box::new(ReplacedData::Image(state)));
@@ -2627,6 +2640,49 @@ impl WaveDoc {
         self.dom.mark_node_dirty(node, false, true);
         self.dom
             .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+    }
+
+    fn fail_image_delivery(&mut self, url: &str, node_id: Option<NodeId>) {
+        let mut targets = self.pending_images.remove(url).unwrap_or_default();
+        self.pending_background_images.remove(url);
+        self.pending_svg_images.remove(url);
+        if let Some(node) = node_id {
+            if !targets.contains(&node) {
+                targets.push(node);
+            }
+        }
+        self.mark_image_nodes_failed(url, &targets);
+    }
+
+    fn mark_image_nodes_failed(&mut self, url: &str, targets: &[NodeId]) {
+        for &node in targets {
+            if self.image_node_urls.get(&node).map(String::as_str) != Some(url) {
+                continue;
+            }
+            let is_img = self
+                .dom
+                .element(node)
+                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "img");
+            if !is_img {
+                continue;
+            }
+            let state = ImageResourceState {
+                src: url.to_string(),
+                natural_width: 0,
+                natural_height: 0,
+                loaded: false,
+                dims_only: self.dims_only_images,
+                request_id: 0,
+                failed: true,
+            };
+            if let Some(slot) = self.dom.replaced_mut(node) {
+                *slot = Some(Box::new(ReplacedData::Image(state)));
+            }
+            self.replaced_layout_dirty = true;
+            self.dom.mark_node_dirty(node, false, true);
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
     }
 
     /// Paint the current layout into `scene`, clipping to `clip`.

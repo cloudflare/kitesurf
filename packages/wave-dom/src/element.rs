@@ -231,6 +231,7 @@ pub struct ImageResourceState {
     pub loaded: bool,
     pub dims_only: bool,
     pub request_id: u32,
+    pub failed: bool,
 }
 
 /// Cached SVG snapshot and intrinsic dimensions.

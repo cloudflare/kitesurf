@@ -1380,13 +1380,26 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                     let central = s.central_baseline;
                     let piece_cut_start = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
                     let piece_cut_end = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
+                    // An alt-text image is a line box: its height follows line-height.
+                    let line_box_height = node.node_id.is_some_and(|nid| {
+                        ctx.doc.is_some_and(|doc| {
+                            doc.element(nid).is_some_and(|el| {
+                                el.ns.is_html() && &*el.local_name == "img"
+                            })
+                        })
+                    });
+                    let (edge_ascent, edge_descent) = if line_box_height {
+                        (extents.over, extents.under)
+                    } else {
+                        (metrics.ascent, metrics.descent)
+                    };
                     let edge = |start| Edge {
                         generated_by,
                         extents,
                         base,
                         cut_start: start && piece_cut_start,
                         cut_end: !start && piece_cut_end,
-                        ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central)
+                        ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
                     };
                     let (start, end) = (edge(true), edge(false));
                     let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
@@ -1628,7 +1641,16 @@ fn collect_direct_dom(
                     }
                     let base = base.child(st.vertical_align, extents, || parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, parent_style)));
                     let central = s.central_baseline;
-                    let edge = |start| Edge { extents, base, ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central) };
+                    // An alt-text image is a line box: its height follows line-height.
+                    let line_box_height = doc.element(nid).is_some_and(|el| {
+                        el.ns.is_html() && &*el.local_name == "img"
+                    });
+                    let (edge_ascent, edge_descent) = if line_box_height {
+                        (extents.over, extents.under)
+                    } else {
+                        (metrics.ascent, metrics.descent)
+                    };
+                    let edge = |start| Edge { extents, base, ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None { continue; }

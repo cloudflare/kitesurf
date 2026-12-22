@@ -10,6 +10,7 @@ pub mod backgrounds_text;
 pub mod borders_shadows;
 pub mod box_styles;
 pub mod effects_replaced;
+pub mod fieldset;
 pub mod ksc0_sink;
 mod reference_filter;
 pub mod stacking;
@@ -1176,8 +1177,9 @@ fn paint_fragment_entry<S: PaintSink>(
         grid_child.map_or_else(|| frag.border(fragments), |child| child.border(fragments));
     let padding_widths =
         grid_child.map_or_else(|| frag.padding(fragments), |child| child.padding(fragments));
-    let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
-        style_extract::border_radii(cv, bounds)
+    let full_bounds = bounds;
+    let outline_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
+        style_extract::border_radii(cv, full_bounds)
     });
     if entry.phase == stacking::PaintPhase::Outline {
         if let Some(cv) = style {
@@ -1187,8 +1189,8 @@ fn paint_fragment_entry<S: PaintSink>(
                 }
                 borders_shadows::paint_outline(
                     sink,
-                    bounds,
-                    radii,
+                    full_bounds,
+                    outline_radii,
                     outline.width,
                     outline.offset,
                     outline.style,
@@ -1201,6 +1203,15 @@ fn paint_fragment_entry<S: PaintSink>(
         }
         return;
     }
+    let fieldset_paint =
+        fieldset::fieldset_paint(doc, fragments, entry.fragment_id, frag, full_bounds);
+    let bounds = fieldset_paint
+        .as_ref()
+        .map_or(full_bounds, |paint| paint.bounds);
+    let fieldset_gap = fieldset_paint.as_ref().map(|paint| paint.gap);
+    let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
+        style_extract::border_radii(cv, bounds)
+    });
     let suppress_empty_table = style.is_some_and(|cv| {
         let collapsed = matches!(
             *cv.get_box().get_display(),
@@ -1388,7 +1399,35 @@ fn paint_fragment_entry<S: PaintSink>(
                 if let Some(node) = frag.node_id {
                     sink.begin_part(node, PaintPartKind::Border);
                 }
-                borders_shadows::paint_borders(sink, bounds, &spec);
+                let gap = fieldset_gap.filter(|gap| gap.width > 0.0 && gap.height > 0.0);
+                if let Some(gap) = gap {
+                    let x0 = bounds.x.min(gap.x);
+                    let y0 = bounds.y.min(gap.y);
+                    let x1 = (bounds.x + bounds.width).max(gap.x + gap.width);
+                    let y1 = (bounds.y + bounds.height).max(gap.y + gap.height);
+                    let area_rect = PhysicalRect {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    };
+                    let mut area = borders_shadows::build_contour_path_elliptical(
+                        area_rect,
+                        [borders_shadows::CornerRadius::ZERO; 4],
+                        borders_shadows::CornerShape::Round,
+                    );
+                    let hole = borders_shadows::build_contour_path_elliptical(
+                        gap,
+                        [borders_shadows::CornerRadius::ZERO; 4],
+                        borders_shadows::CornerShape::Round,
+                    );
+                    area.extend(hole.reverse_subpaths().elements().iter().copied());
+                    sink.push_clip(ClipShape::Path(area));
+                    borders_shadows::paint_borders(sink, bounds, &spec);
+                    sink.pop_clip();
+                } else {
+                    borders_shadows::paint_borders(sink, bounds, &spec);
+                }
                 if frag.node_id.is_some() {
                     sink.end_part();
                 }
@@ -3788,6 +3827,7 @@ mod tests {
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
+                failed: false,
             },
         )));
         doc.element_mut(fr).unwrap().ensure_rare().replaced =
@@ -3872,6 +3912,7 @@ mod tests {
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
+                failed: false,
             },
         )));
         doc.resolve_styles();

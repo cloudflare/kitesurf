@@ -504,11 +504,7 @@ mod inner {
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, .. } = walker;
         if let Some((legend_frag, legend_height, legend_margin)) = legend_layout {
-            let (x, y) = crate::fc::fieldset::legend_position(border[3], padding[3], legend_margin.left, border[0], legend_height);
-            if let Some(fragment) = ctx.fragments.get_mut(legend_frag) {
-                fragment.border_rect.x = x;
-                fragment.border_rect.y = y;
-            }
+            place_legend(ctx, rendered_legend, legend_frag, border, padding, legend_margin.left, layout_inline);
             ctx.fragments.append_child(fragment_id, legend_frag);
             cursor += crate::fc::fieldset::content_offset(border[0], legend_height);
             has_solid_child = true;
@@ -661,6 +657,18 @@ mod inner {
                 fragment.border_rect.y += dy;
             }
         }
+    }
+
+    #[inline(never)]
+    fn place_legend(ctx: &mut LayoutCtx<'_>, legend: Option<BoxId>, fragment: FragmentId, border: [f32; 4], padding: [f32; 4], margin_left: f32, content_width: f32) {
+        let align = legend
+            .and_then(|legend| ctx.boxes.get(legend)?.node_id)
+            .and_then(|node| ctx.doc?.attr(node, &markup5ever::LocalName::from("align")));
+        let Some(fragment) = ctx.fragments.get_mut(fragment) else { return };
+        let PhysicalRect { width, height, .. } = fragment.border_rect;
+        let (x, y) = crate::fc::fieldset::legend_position(border[3], padding[3], margin_left, border[0], height, content_width, width, align);
+        fragment.border_rect.x = x;
+        fragment.border_rect.y = y;
     }
 
     #[inline(never)]

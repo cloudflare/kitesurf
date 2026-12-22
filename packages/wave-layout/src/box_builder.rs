@@ -290,6 +290,17 @@ impl Builder<'_> {
         if optgroup {
             self.push_optgroup_label(node, style);
         }
+        let alt_text = doc
+            .element(node)
+            .filter(|el| image_without_picture(doc, node, el))
+            .and_then(|_| image_alt_text(doc, node))
+            .map(str::to_owned);
+        if let Some(text) = alt_text {
+            let text_style = self.text_style_for(style);
+            let id = self.tree.alloc_synthetic_text(text, text_style);
+            self.child_stack.push(id);
+            return;
+        }
         for_each_flat_child(doc, node, |child| {
             self.build_node(child, style, kind);
         });
@@ -1635,6 +1646,12 @@ fn box_kind_for_element(
     listbox: bool,
 ) -> Option<BoxKind> {
     if !listbox && is_replaced_tag(el) {
+        if &*el.local_name == "img"
+            && image_without_picture(doc, node, el)
+            && image_alt_text(doc, node).is_some()
+        {
+            return BoxKind::from_display(display);
+        }
         if &*el.local_name == "object" && object_natural_size(doc, node).is_none() {
             return BoxKind::from_display(display);
         }
@@ -1685,10 +1702,54 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
     }
 }
 
-/// Whether an `<img>` names a source to load; one that does not has a 0x0 natural size.
-fn image_has_source(doc: &Document, node: NodeId) -> bool {
+fn image_without_picture(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if !el.ns.is_html() || &*el.local_name != "img" {
+        return false;
+    }
+    let src = doc.attr(node, &LocalName::from("src"));
+    let srcset = doc.attr(node, &LocalName::from("srcset"));
+    let src_empty = src.is_some_and(str::is_empty);
+    let no_source = src.is_none() && srcset.is_none();
+    match el.replaced() {
+        Some(ReplacedData::Image(state)) => {
+            if state.failed {
+                return true;
+            }
+            if state.loaded {
+                return false;
+            }
+            src_empty
+        }
+        Some(_) => false,
+        None => no_source || src_empty,
+    }
+}
+
+fn image_alt_text(doc: &Document, node: NodeId) -> Option<&str> {
+    let el = doc.element(node)?;
+    if !el.ns.is_html() || &*el.local_name != "img" {
+        return None;
+    }
+    if let Some(alt) = doc.attr(node, &LocalName::from("alt")) {
+        return (!alt.is_empty()).then_some(alt);
+    }
+    doc.attr(node, &LocalName::from("title"))
+        .filter(|title| !title.is_empty())
+}
+
+fn populate_image_without_picture(doc: &Document, node: NodeId, meta: &mut BoxMetadata) {
+    let alt_empty = doc
+        .attr(node, &LocalName::from("alt"))
+        .is_some_and(str::is_empty);
     let src = doc.attr(node, &LocalName::from("src")).unwrap_or("");
-    !src.is_empty() || doc.attr(node, &LocalName::from("srcset")).is_some()
+    let (width, height) = if alt_empty || src.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (16.0, 16.0)
+    };
+    meta.natural_width = Some(width);
+    meta.natural_height = Some(height);
+    meta.aspect_ratio = None;
 }
 
 const CANVAS_SIZE: (u32, u32) = (300, 150);
@@ -1781,7 +1842,12 @@ fn populate_replaced_metadata(
     style: &BoxStyle,
     fonts: Option<&FontRegistry>,
 ) {
+    let img_no_picture = &*el.local_name == "img" && image_without_picture(doc, node, el);
     let has_natural_size = match el.replaced() {
+        Some(ReplacedData::Image(image)) if img_no_picture || image.failed => {
+            populate_image_without_picture(doc, node, meta);
+            true
+        }
         Some(ReplacedData::Image(image)) => {
             set_u32_dimensions(meta, image.natural_width, image.natural_height);
             image.natural_width > 0 && image.natural_height > 0
@@ -1823,9 +1889,8 @@ fn populate_replaced_metadata(
                 false
             }
         }
-        None if &*el.local_name == "img" && !image_has_source(doc, node) => {
-            meta.natural_width = Some(0.0);
-            meta.natural_height = Some(0.0);
+        None if img_no_picture => {
+            populate_image_without_picture(doc, node, meta);
             true
         }
         None => {
@@ -1848,8 +1913,8 @@ fn populate_replaced_metadata(
         }
     }
     apply_svg_view_box(doc, node, el, meta);
-    let ratio = if &*el.local_name == "object" && meta.aspect_ratio.is_none() {
-        None
+    let ratio = if (&*el.local_name == "object" && meta.aspect_ratio.is_none()) || img_no_picture {
+        meta.aspect_ratio
     } else {
         meta.aspect_ratio.or_else(|| {
             let (width, height) = (meta.natural_width?, meta.natural_height?);
@@ -3067,6 +3132,7 @@ mod tests {
                 loaded: true,
                 dims_only: false,
                 request_id: 0,
+                failed: false,
             },
         )));
         doc.resolve_styles();

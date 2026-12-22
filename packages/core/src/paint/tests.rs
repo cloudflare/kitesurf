@@ -15,6 +15,7 @@ mod clip_path_shapes;
 mod counter_damage_gate;
 mod css_filters;
 mod damaged_subtree_skip;
+mod fieldset_border;
 mod filter_and_svg_sizes;
 mod first_letter;
 mod font_variant_caps;

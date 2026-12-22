@@ -2537,6 +2537,7 @@ mod tests {
             loaded: true,
             dims_only: false,
             request_id: 0,
+            failed: false,
         })));
         doc.resolve_styles();
         let mut text = TextContext::new();

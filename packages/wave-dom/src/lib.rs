@@ -2194,9 +2194,45 @@ impl Document {
     // Layout hides a closed details' content whatever its display, so toggling `open` must
     // rebuild boxes even when the restyle changes no computed display.
     fn attr_changes_boxes(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
-        ns == NamespaceId::None
-            && (*local == local_name!("contenteditable")
-                || (*local == local_name!("open") && self.is_html_tag(node, "details")))
+        if ns != NamespaceId::None {
+            return false;
+        }
+        if *local == local_name!("contenteditable")
+            || (*local == local_name!("open") && self.is_html_tag(node, "details"))
+        {
+            return true;
+        }
+        if !self.is_html_tag(node, "img") {
+            return false;
+        }
+        if matches!(&**local, "src" | "srcset" | "sizes") {
+            return true;
+        }
+        (*local == local_name!("alt") || *local == local_name!("title"))
+            && self.image_without_picture(node)
+    }
+
+    fn image_without_picture(&self, node: NodeId) -> bool {
+        if !self.is_html_tag(node, "img") {
+            return false;
+        }
+        let src = self.attr(node, &local_name!("src"));
+        let srcset = self.attr(node, &local_name!("srcset"));
+        let src_empty = src.is_some_and(str::is_empty);
+        let no_source = src.is_none() && srcset.is_none();
+        match self.element(node).and_then(|el| el.replaced()) {
+            Some(ReplacedData::Image(state)) => {
+                if state.failed {
+                    return true;
+                }
+                if state.loaded {
+                    return false;
+                }
+                src_empty
+            }
+            Some(_) => false,
+            None => no_source || src_empty,
+        }
     }
 
     /// Borrow the text slice of a Text or Comment node.
