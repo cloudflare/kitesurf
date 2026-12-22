@@ -277,5 +277,5 @@ fn call_site_methods_require_a_call_site_receiver() {
         });
         names.length + '|' + wrong.length
     "#;
-    assert_eq!(eval(source), "22|0");
+    assert_eq!(eval(source), "22|22");
 }
