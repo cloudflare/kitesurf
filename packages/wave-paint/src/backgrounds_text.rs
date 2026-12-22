@@ -17,13 +17,18 @@ use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
     PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
-use wave_layout::geometry::{snap_to_pixel, PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
+use wave_layout::geometry::{
+    snap_to_pixel, Direction, LogicalEdges, PhysicalEdges, PhysicalPoint, PhysicalRect,
+    PhysicalSize, WritingMode,
+};
 use wave_layout::BoxId;
 
 /// Hard per-axis tile cap for repeating background images.
@@ -681,6 +686,8 @@ pub struct LinePaintContext<'a> {
     pub viewport_clip: PhysicalRect,
     pub provider: Option<&'a dyn PaintResourceProvider>,
     pub fragment_hidden: bool,
+    /// Sizes of all pieces of each inline box of this fragment, added up on first use.
+    pub inline_piece_totals: InlinePieceTotals,
 }
 
 impl LinePaintContext<'_> {
@@ -711,6 +718,7 @@ pub fn paint_line_boxes<S: PaintSink>(
         viewport_clip: rect(-1.0e7, -1.0e7, 2.0e7, 2.0e7),
         provider: None,
         fragment_hidden: false,
+        inline_piece_totals: InlinePieceTotals::default(),
     };
     let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
     paint_line_boxes_with_context(sink, tree, frag, &ctx, &mut layer_budget, glyph_scratch);
@@ -781,11 +789,31 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 opacity: item_opacity,
                 node_id,
                 generated_by,
+                cut_start,
+                cut_end,
+                before,
             } = &items[index]
             {
                 let target = decoration_target(ctx, *local, *margin_offset_x);
+                let piece = InlinePiece {
+                    cut_start: *cut_start,
+                    cut_end: *cut_end,
+                    before: *before,
+                };
                 if let Some(pseudo) = ctx.pseudo_box(*generated_by) {
-                    paint_pseudo_inline_box(sink, ctx, items, line, &pseudo, target, layer_budget);
+                    paint_pseudo_inline_box(
+                        sink,
+                        ctx,
+                        tree,
+                        frag,
+                        items,
+                        line,
+                        &pseudo,
+                        *generated_by,
+                        target,
+                        layer_budget,
+                        piece,
+                    );
                     continue;
                 }
                 let effects = (*node_id).map_or_else(Vec::new, |id| {
@@ -795,7 +823,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 let ancestor_opacity = inline_ancestor_opacity(ctx, parent);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
                 paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
-                    paint_inline_decoration(sink, ctx, *node_id, target, alpha);
+                    paint_inline_decoration(sink, ctx, tree, frag, *node_id, target, alpha, piece);
                 });
             }
         }
@@ -1104,17 +1132,294 @@ fn paint_with_inline_effects<S: PaintSink>(
     }
 }
 
+/// An element, or the box of a pseudo-element.
+pub type InlineBoxKey = (Option<NodeId>, Option<BoxId>);
+
+pub type InlinePieceTotals = OnceCell<HashMap<InlineBoxKey, PhysicalSize>>;
+
+/// The cut ends of an inline box piece and how much of the box comes before it.
+#[derive(Clone, Copy, Default)]
+struct InlinePiece {
+    cut_start: bool,
+    cut_end: bool,
+    before: f32,
+}
+
+/// The border and radii a piece keeps after its cut ends lose their sides.
+struct InlinePieceEdges {
+    cut: PhysicalEdges,
+    border: PhysicalEdges,
+    radii: [CornerRadius; 4],
+}
+
+fn inline_axis(cv: &ComputedValues) -> (WritingMode, Direction) {
+    let box_style = cv.get_inherited_box();
+    let mode = match *box_style.get_writing_mode() {
+        style::values::computed::WritingModeProperty::HorizontalTb => WritingMode::HorizontalTb,
+        style::values::computed::WritingModeProperty::VerticalRl => WritingMode::VerticalRl,
+        style::values::computed::WritingModeProperty::VerticalLr => WritingMode::VerticalLr,
+        style::values::computed::WritingModeProperty::SidewaysRl => WritingMode::SidewaysRl,
+        style::values::computed::WritingModeProperty::SidewaysLr => WritingMode::SidewaysLr,
+    };
+    let direction = match *box_style.get_direction() {
+        style::values::computed::DirectionProperty::Ltr => Direction::Ltr,
+        style::values::computed::DirectionProperty::Rtl => Direction::Rtl,
+    };
+    (mode, direction)
+}
+
+fn inline_piece_edges(
+    cv: &ComputedValues,
+    target: PhysicalRect,
+    piece: InlinePiece,
+) -> InlinePieceEdges {
+    let (mode, direction) = inline_axis(cv);
+    let side = |on: bool| if on { 1.0 } else { 0.0 };
+    let cut = LogicalEdges {
+        inline_start: side(piece.cut_start),
+        inline_end: side(piece.cut_end),
+        block_start: 0.0,
+        block_end: 0.0,
+    }
+    .to_physical(mode, direction);
+    let mut border = computed_border_widths(cv);
+    let mut radii = border_radii(cv, target);
+    if cut.top > 0.0 {
+        border.top = 0.0;
+        radii[0] = CornerRadius::ZERO;
+        radii[1] = CornerRadius::ZERO;
+    }
+    if cut.right > 0.0 {
+        border.right = 0.0;
+        radii[1] = CornerRadius::ZERO;
+        radii[2] = CornerRadius::ZERO;
+    }
+    if cut.bottom > 0.0 {
+        border.bottom = 0.0;
+        radii[2] = CornerRadius::ZERO;
+        radii[3] = CornerRadius::ZERO;
+    }
+    if cut.left > 0.0 {
+        border.left = 0.0;
+        radii[3] = CornerRadius::ZERO;
+        radii[0] = CornerRadius::ZERO;
+    }
+    InlinePieceEdges { cut, border, radii }
+}
+
+fn inline_corner_shape(cv: &ComputedValues) -> crate::borders_shadows::CornerShape {
+    let shapes = crate::style_extract::border_corner_shapes(cv);
+    let first = shapes[0];
+    if shapes.iter().all(|shape| *shape == first) {
+        first
+    } else {
+        crate::borders_shadows::CornerShape::Round
+    }
+}
+
+fn inline_has_background_image(cv: &ComputedValues) -> bool {
+    cv.get_background()
+        .background_image
+        .0
+        .iter()
+        .any(|image| !matches!(image, style::values::computed::Image::None))
+}
+
+/// Total width and height of the pieces of `owner`. One scan serves the whole fragment, because
+/// a long paragraph can have thousands of pieces.
+fn inline_piece_total(
+    ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    frag: &Fragment,
+    owner: InlineBoxKey,
+) -> PhysicalSize {
+    let totals = ctx.inline_piece_totals.get_or_init(|| {
+        let mut totals: HashMap<InlineBoxKey, PhysicalSize> = HashMap::new();
+        let lines = tree.lines_for(frag).iter();
+        for item in lines.flat_map(|line| tree.line_items(line)) {
+            let LineItem::InlineBoxDecoration {
+                node_id,
+                generated_by,
+                rect,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let total = totals.entry((*node_id, *generated_by)).or_default();
+            total.width += rect.width.max(0.0);
+            total.height += rect.height.max(0.0);
+        }
+        totals
+    });
+    totals.get(&owner).copied().unwrap_or_default()
+}
+
+fn inline_background_area(
+    cv: &ComputedValues,
+    target: PhysicalRect,
+    before: f32,
+    total: PhysicalSize,
+) -> PhysicalRect {
+    let (mode, direction) = inline_axis(cv);
+    let start = LogicalEdges {
+        inline_start: 1.0,
+        inline_end: 0.0,
+        block_start: 0.0,
+        block_end: 0.0,
+    }
+    .to_physical(mode, direction);
+    let mut area = target;
+    if start.left > 0.0 {
+        area.x = target.x - before;
+        area.width = total.width;
+    } else if start.right > 0.0 {
+        area.x = target.x + target.width + before - total.width;
+        area.width = total.width;
+    } else if start.top > 0.0 {
+        area.y = target.y - before;
+        area.height = total.height;
+    } else {
+        area.y = target.y + target.height + before - total.height;
+        area.height = total.height;
+    }
+    area
+}
+
+fn inline_shadow_clip(
+    target: PhysicalRect,
+    cut: PhysicalEdges,
+    shadows: &[crate::BoxShadowParams],
+) -> Option<PhysicalRect> {
+    if !(cut.top > 0.0 || cut.right > 0.0 || cut.bottom > 0.0 || cut.left > 0.0) {
+        return None;
+    }
+    let mut reach_x: f32 = 0.0;
+    let mut reach_y: f32 = 0.0;
+    for shadow in shadows {
+        let blur = 2.5 * shadow.blur_radius.max(0.0);
+        let spread = shadow.spread_radius.abs();
+        reach_x = reach_x.max(blur + spread + shadow.offset_x.abs());
+        reach_y = reach_y.max(blur + spread + shadow.offset_y.abs());
+    }
+    let left = if cut.left > 0.0 {
+        target.x
+    } else {
+        target.x - reach_x
+    };
+    let right = if cut.right > 0.0 {
+        target.x + target.width
+    } else {
+        target.x + target.width + reach_x
+    };
+    let top = if cut.top > 0.0 {
+        target.y
+    } else {
+        target.y - reach_y
+    };
+    let bottom = if cut.bottom > 0.0 {
+        target.y + target.height
+    } else {
+        target.y + target.height + reach_y
+    };
+    Some(rect(
+        left,
+        top,
+        (right - left).max(0.0),
+        (bottom - top).max(0.0),
+    ))
+}
+
+fn paint_inline_outer_shadows<S: PaintSink>(
+    sink: &mut S,
+    cv: &ComputedValues,
+    target: PhysicalRect,
+    radii: [CornerRadius; 4],
+    cut: PhysicalEdges,
+) {
+    let shadows = crate::style_extract::extract_box_shadows(cv, target, radii);
+    let outset: Vec<_> = shadows.into_iter().filter(|shadow| !shadow.inset).collect();
+    if outset.is_empty() {
+        return;
+    }
+    let clip = inline_shadow_clip(target, cut, &outset);
+    if let Some(clip) = clip {
+        sink.push_clip(ClipShape::Rect(clip));
+    }
+    crate::borders_shadows::paint_box_shadows(
+        sink,
+        target,
+        crate::borders_shadows::shadow_radii(radii),
+        inline_corner_shape(cv),
+        &outset,
+        crate::borders_shadows::OutsetShadowClip::ToBorderShape,
+    );
+    if clip.is_some() {
+        sink.pop_clip();
+    }
+}
+
+fn paint_inline_inset_shadows<S: PaintSink>(
+    sink: &mut S,
+    cv: &ComputedValues,
+    target: PhysicalRect,
+    edges: &InlinePieceEdges,
+) {
+    let border = edges.border;
+    let padding = PhysicalRect {
+        x: target.x + border.left,
+        y: target.y + border.top,
+        width: (target.width - border.left - border.right).max(0.0),
+        height: (target.height - border.top - border.bottom).max(0.0),
+    };
+    let mut padding_radii = crate::style_extract::padding_clip_elliptical_radii(cv, target);
+    for (inner, outer) in padding_radii.iter_mut().zip(edges.radii) {
+        if outer.is_zero() {
+            *inner = CornerRadius::ZERO;
+        }
+    }
+    let shadows = crate::style_extract::extract_box_shadows(cv, padding, padding_radii);
+    let inset: Vec<_> = shadows.into_iter().filter(|shadow| shadow.inset).collect();
+    if inset.is_empty() {
+        return;
+    }
+    crate::borders_shadows::paint_box_shadows(
+        sink,
+        padding,
+        crate::borders_shadows::shadow_radii(padding_radii),
+        inline_corner_shape(cv),
+        &inset,
+        crate::borders_shadows::OutsetShadowClip::ToBorderShape,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_inline_decoration<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    frag: &Fragment,
     node_id: Option<NodeId>,
     target: PhysicalRect,
     alpha: f32,
+    piece: InlinePiece,
 ) {
     if let Some(doc) = ctx.doc {
         if let Some(element) = node_id.and_then(|node| resolve_element_node(doc, node)) {
             doc.with_computed_style(element, |cv| {
-                paint_inline_box(sink, ctx, cv, element, Some(element), target, alpha);
+                paint_inline_box(
+                    sink,
+                    ctx,
+                    tree,
+                    frag,
+                    cv,
+                    element,
+                    Some(element),
+                    None,
+                    target,
+                    alpha,
+                    piece,
+                );
             });
         }
         return;
@@ -1135,14 +1440,19 @@ fn paint_inline_decoration<S: PaintSink>(
 
 /// Paint the box of an inline `::before` or `::after`. It has no fragment, so unlike a block
 /// one its effects, opacity and mask are applied here instead of by an effect scope.
+#[allow(clippy::too_many_arguments)]
 fn paint_pseudo_inline_box<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    frag: &Fragment,
     items: &[LineItem],
     line: &LineBox,
     pseudo: &PseudoBox,
+    generated_by: Option<BoxId>,
     target: PhysicalRect,
     layer_budget: &mut usize,
+    piece: InlinePiece,
 ) {
     let (origin, cv) = (pseudo.origin, &*pseudo.style);
     let effects = pseudo_effect_specs(ctx, items, line, origin, Some(cv), target);
@@ -1164,21 +1474,38 @@ fn paint_pseudo_inline_box<S: PaintSink>(
     );
     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
         sink.begin_pseudo(origin, mask);
-        paint_inline_box(sink, ctx, cv, origin, None, target, alpha.clamp(0.0, 1.0));
+        paint_inline_box(
+            sink,
+            ctx,
+            tree,
+            frag,
+            cv,
+            origin,
+            None,
+            generated_by,
+            target,
+            alpha.clamp(0.0, 1.0),
+            piece,
+        );
         sink.end_pseudo();
     });
 }
 
 /// Paint one line's piece of an inline box styled by `cv`. `part` is the element to report the
 /// drawing as, or `None` for a pseudo-element, which `element` only resolves images for.
+#[allow(clippy::too_many_arguments)]
 fn paint_inline_box<S: PaintSink>(
     sink: &mut S,
     ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    frag: &Fragment,
     cv: &ComputedValues,
     element: NodeId,
     part: Option<NodeId>,
+    generated_by: Option<BoxId>,
     target: PhysicalRect,
     alpha: f32,
+    piece: InlinePiece,
 ) {
     if !matches!(
         cv.get_inherited_box().visibility,
@@ -1190,29 +1517,91 @@ fn paint_inline_box<S: PaintSink>(
     if pushed {
         sink.push_opacity(alpha);
     }
-    let radii = border_radii(cv, target);
-    let border = computed_border_widths(cv);
+    let piece = if matches!(
+        cv.get_border().box_decoration_break,
+        style::values::computed::BoxDecorationBreak::Clone
+    ) {
+        InlinePiece::default()
+    } else {
+        piece
+    };
+    let edges = inline_piece_edges(cv, target, piece);
+    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut);
+    let cut = edges.cut.top > 0.0
+        || edges.cut.right > 0.0
+        || edges.cut.bottom > 0.0
+        || edges.cut.left > 0.0;
+    let area = (cut && inline_has_background_image(cv)).then(|| {
+        let total = inline_piece_total(ctx, tree, frag, (part, generated_by));
+        inline_background_area(cv, target, piece.before, total)
+    });
+    // The whole box, which positions the image, has both ends.
+    let area_border = if area.is_some() {
+        computed_border_widths(cv)
+    } else {
+        edges.border
+    };
+    let border_rect = area.unwrap_or(target);
     let layers = extract_background_layers_with_viewport(
         cv,
         Some(element),
-        target,
-        target,
-        target,
-        radii,
-        border,
+        border_rect,
+        border_rect,
+        border_rect,
+        edges.radii,
+        area_border,
         PhysicalEdges::default(),
         ctx.provider,
         Some(ctx.viewport_clip),
     );
     if !layers.is_empty() {
-        paint_backgrounds(sink, part, target, radii, ctx.viewport_clip, &layers);
+        let clip = area.map(|_| {
+            if edges.radii.iter().any(|radius| !radius.is_zero()) {
+                ClipShape::RoundedRectElliptical {
+                    rect: target,
+                    radii: edges.radii,
+                }
+            } else {
+                ClipShape::Rect(target)
+            }
+        });
+        if let Some(clip) = clip.clone() {
+            sink.push_clip(clip);
+        }
+        paint_backgrounds(sink, part, target, edges.radii, ctx.viewport_clip, &layers);
+        if clip.is_some() {
+            sink.pop_clip();
+        }
     }
-    if border.top > 0.0 || border.right > 0.0 || border.bottom > 0.0 || border.left > 0.0 {
-        let spec = extract_border_spec(cv, border, target);
+    paint_inline_inset_shadows(sink, cv, target, &edges);
+    if edges.border.top > 0.0
+        || edges.border.right > 0.0
+        || edges.border.bottom > 0.0
+        || edges.border.left > 0.0
+    {
+        let mut spec = extract_border_spec(cv, edges.border, target);
+        spec.radii = edges.radii;
         if let Some(part) = part {
             sink.begin_part(part, PaintPartKind::Border);
         }
         crate::borders_shadows::paint_borders(sink, target, &spec);
+        if part.is_some() {
+            sink.end_part();
+        }
+    }
+    if let Some(outline) = crate::style_extract::extract_outline(cv) {
+        if let Some(part) = part {
+            sink.begin_part(part, PaintPartKind::Outline);
+        }
+        crate::borders_shadows::paint_outline(
+            sink,
+            target,
+            edges.radii,
+            outline.width,
+            outline.offset,
+            outline.style,
+            outline.color,
+        );
         if part.is_some() {
             sink.end_part();
         }
@@ -2649,7 +3038,7 @@ fn inset_rect(control: PhysicalRect) -> PhysicalRect {
 #[rustfmt::skip]
 mod tests {
     use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes, paint_line_boxes_with_context, rect};
-    use super::{BackgroundLayer, FormControlPaintSpec, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
+    use super::{BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
     use crate::borders_shadows::CornerRadius;
     use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
     use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
@@ -2840,6 +3229,7 @@ mod tests {
                 LineItem::InlineBoxDecoration {
                     node_id: Some(node(2)), generated_by: None, rect: rect(2.0, 3.0, 10.0, 4.0),
                     margin_offset_x: 1.5, opacity: 0.5,
+                    cut_start: false, cut_end: false, before: 0.0,
                 },
                 text_run(3, glyph_start, glyph_len, 2, false),
             ]),
@@ -2943,6 +3333,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let lines = [line(&mut tree, 12.0, &[LineItem::InlineBoxDecoration {
             node_id: Some(span), generated_by: None, rect: rect(0.0, 0.0, 10.0, 10.0), margin_offset_x: 0.0, opacity: 1.0,
+            cut_start: false, cut_end: false, before: 0.0,
         }])];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(FragmentPayload::LineRange { start, len });
@@ -2950,6 +3341,7 @@ mod tests {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::new(255, 0, 0, 255), opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -2974,6 +3366,7 @@ mod tests {
             doc: Some(&doc), frag_node: Some(heading), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let style = super::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
         assert_close(style.glyph_style.weight, 700.0);
@@ -3008,6 +3401,7 @@ mod tests {
             doc: Some(&doc), frag_node: in_line_of_owner.then_some(owner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: Some(&provider), fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut last = None;
         let generated = super::generated_text_for(&ctx, &fragment(FragmentPayload::None), &run, &mut last);
@@ -3070,6 +3464,7 @@ mod tests {
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3100,6 +3495,7 @@ mod tests {
             doc: Some(&doc), frag_node: Some(inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3121,6 +3517,7 @@ mod tests {
             doc: Some(&doc_boundary), frag_node: Some(abs_inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3200,6 +3597,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let lines = [line(&mut tree, 12.0, &[LineItem::InlineBoxDecoration {
             node_id: Some(span), generated_by: None, rect: rect(0.0, 0.0, 20.0, 20.0), margin_offset_x: 0.0, opacity: 1.0,
+            cut_start: false, cut_end: false, before: 0.0,
         }])];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(FragmentPayload::LineRange { start, len });
@@ -3207,6 +3605,7 @@ mod tests {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3234,6 +3633,7 @@ mod tests {
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3265,6 +3665,7 @@ mod tests {
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
@@ -3355,6 +3756,7 @@ mod tests {
             doc: Some(&doc), frag_node: Some(p), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
+            inline_piece_totals: InlinePieceTotals::default(),
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;

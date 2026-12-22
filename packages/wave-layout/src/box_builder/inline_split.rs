@@ -10,7 +10,10 @@ use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
 use super::Builder;
-use crate::box_tree::{BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT, BOX_FLAG_INLINE_DOM_DIRECT};
+use crate::box_tree::{
+    BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT, BOX_FLAG_INLINE_DOM_DIRECT,
+    BOX_FLAG_PIECE_CUT_END, BOX_FLAG_PIECE_CUT_START,
+};
 use crate::geometry::{LogicalEdges, PhysicalEdges};
 use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, PositionKind};
 use crate::BoxId;
@@ -122,6 +125,14 @@ impl Builder<'_> {
             }
         }
         let piece = self.alloc_piece(node, style, &kept);
+        if let Some(piece_node) = self.tree.get_mut(piece) {
+            if !ends.start {
+                piece_node.flags |= BOX_FLAG_PIECE_CUT_START;
+            }
+            if !ends.end {
+                piece_node.flags |= BOX_FLAG_PIECE_CUT_END;
+            }
+        }
         if !self.has_inline_content(piece) || (kept.is_empty() && !(ends.start && ends.end)) {
             self.note_empty_piece(piece);
         }

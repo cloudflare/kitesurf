@@ -49,14 +49,10 @@ impl CornerRadius {
         }
     }
 
-    pub fn inset(self, amount: f32) -> Self {
-        Self {
-            rx: (self.rx - amount).max(0.0),
-            ry: (self.ry - amount).max(0.0),
-        }
-    }
-
     pub fn expand(self, amount: f32) -> Self {
+        if self.is_zero() {
+            return self;
+        }
         Self {
             rx: (self.rx + amount).max(0.0),
             ry: (self.ry + amount).max(0.0),
@@ -930,19 +926,6 @@ fn paint_side_style<S: PaintSink>(
     }
 }
 
-fn is_uniform_solid(widths: [f32; 4], spec: &BorderSpec) -> bool {
-    let width = widths[0];
-    let same_width = widths.iter().all(|&v| (v - width).abs() <= f32::EPSILON);
-    let solid = spec.styles.iter().all(|&s| s == BorderStyleKind::Solid);
-    let color = spec.colors[0];
-    width.is_finite()
-        && width > 0.0
-        && same_width
-        && solid
-        && !color.is_transparent()
-        && spec.colors.iter().all(|&v| v == color)
-}
-
 // Independently antialiased diagonals leave a seam at a same-color corner.
 // Give each corner to the horizontal edge, even when another side is absent.
 fn paint_square_solid<S: PaintSink>(
@@ -967,47 +950,45 @@ fn paint_square_solid<S: PaintSink>(
     fill(x + bounds.width - right, y + top, right, inner_h);
 }
 
-fn paint_uniform_solid<S: PaintSink>(
+fn paint_solid_ring<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     spec: &BorderSpec,
-    width: f32,
+    widths: [f32; 4],
+    color: Rgba8,
 ) {
-    let color = spec.colors[0];
-    if has_corner_shape(spec.corner_shapes) {
-        let outer = build_shaped_contour(
-            bounds,
-            spec.radii,
-            spec.corner_shapes,
-            PhysicalEdges::default(),
-        );
-        let insets = PhysicalEdges {
-            top: width,
-            right: width,
-            bottom: width,
-            left: width,
-        };
-        let hole = build_shaped_contour(bounds, spec.radii, spec.corner_shapes, insets);
-        if hole.elements().is_empty() {
-            return sink.fill_path(&outer, color);
+    let shaped = has_corner_shape(spec.corner_shapes);
+    let contour = |insets: [f32; 4]| {
+        if shaped {
+            return build_shaped_contour(
+                bounds,
+                spec.radii,
+                spec.corner_shapes,
+                edge_insets(insets),
+            );
         }
-        let mut ring = outer;
+        let [top, right, bottom, left] = insets;
+        let inner = rect(
+            bounds.x + left,
+            bounds.y + top,
+            bounds.width - left - right,
+            bounds.height - top - bottom,
+        );
+        if inner.width <= 0.0 || inner.height <= 0.0 {
+            return BezPath::new();
+        }
+        let radii = inner_border_radii(spec.radii, insets);
+        build_contour_path_elliptical(inner, radii, CornerShape::Round)
+    };
+    let mut ring = contour([0.0; 4]);
+    let hole = contour(widths);
+    if !hole.elements().is_empty() {
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
-        return sink.fill_path(&ring, color);
     }
-    let outer = build_contour_path_elliptical(bounds, spec.radii, CornerShape::Round);
-    let inner = inset_rect(bounds, width);
-    if inner.width <= 0.0 || inner.height <= 0.0 {
-        return sink.fill_path(&outer, color);
-    }
-    let inner_radii = spec.radii.map(|r| r.inset(width));
-    let hole = build_contour_path_elliptical(inner, inner_radii, CornerShape::Round);
-    let mut ring = outer;
-    ring.extend(hole.reverse_subpaths().elements().iter().copied());
     sink.fill_path(&ring, color);
 }
 
-/// Paint borders, taking the uniform solid fast path when all sides match.
+/// Paint borders, as one shape when every visible side is solid and has the same color.
 pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &BorderSpec) {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return;
@@ -1027,16 +1008,15 @@ pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &Bo
         return;
     };
     let color = spec.colors[first];
-    if spec.radii.iter().all(|r| r.is_zero())
-        && (0..4).all(|side| {
-            widths[side] == 0.0
-                || (spec.styles[side] == BorderStyleKind::Solid && spec.colors[side] == color)
-        })
-    {
+    let one_solid_color = (0..4).all(|side| {
+        widths[side] == 0.0
+            || (spec.styles[side] == BorderStyleKind::Solid && spec.colors[side] == color)
+    });
+    if one_solid_color && spec.radii.iter().all(|r| r.is_zero()) {
         return paint_square_solid(sink, bounds, widths, color);
     }
-    if is_uniform_solid(widths, spec) {
-        return paint_uniform_solid(sink, bounds, spec, widths[0]);
+    if one_solid_color {
+        return paint_solid_ring(sink, bounds, spec, widths, color);
     }
     if has_corner_shape(spec.corner_shapes)
         && spec

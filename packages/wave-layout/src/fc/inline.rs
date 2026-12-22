@@ -121,7 +121,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, cut_start: bool, before: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
 struct RelativeOwner {
@@ -289,6 +289,8 @@ struct Edge {
     descent: f32,
     extents: BoxExtents,
     base: BaselineShift,
+    cut_start: bool,
+    cut_end: bool,
 }
 impl Edge {
     #[inline]
@@ -1193,7 +1195,16 @@ fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_b
                 if !skip_edges {
                     let generated_by = node.node_id.is_none().then_some(id);
                     let central = s.central_baseline;
-                    let edge = |start| Edge { generated_by, extents, base, ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central) };
+                    let piece_cut_start = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
+                    let piece_cut_end = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
+                    let edge = |start| Edge {
+                        generated_by,
+                        extents,
+                        base,
+                        cut_start: start && piece_cut_start,
+                        cut_end: !start && piece_cut_end,
+                        ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, metrics.ascent, metrics.descent, central)
+                    };
                     let (start, end) = (edge(true), edge(false));
                     let (open, close) = inline_bidi_wrap(ctx.doc, node.node_id, node_style.direction);
                     s.raw.push(Raw::Edge(start, true));
@@ -3134,7 +3145,8 @@ fn emit_line_items(
     }
     record_relative_fragments(s, ctx.boxes, &ctx.text.fonts, block, line_ascent, line_descent, container, style);
     if retain_lines {
-        apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style);
+        let truncated_end = ellipsis.is_some().then(|| container_inline - edges.logical.inline_end);
+        apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, truncated_end);
     }
     if has_atomic_or_oof {
         collect_line_oofs(s, plan, origin, block, line_height, edges);
@@ -3405,7 +3417,7 @@ fn absorb_span_extents(spans: &mut [ActiveSpan], x0: f32, x1: f32) {
     }
 }
 
-fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, line_ascent: f32, line_descent: f32, container: PhysicalSize, style: &BoxStyle) {
+fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, line_ascent: f32, line_descent: f32, container: PhysicalSize, style: &BoxStyle, truncated_end: Option<f32>) {
     for index in 0..plan.end.saturating_sub(plan.start) {
         let (x0, x1) = s.item_extents[index];
         if x0 > x1 {
@@ -3414,23 +3426,30 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
         match s.items.get(plan.start + index).copied() {
             Some(Item::Edge(edge)) if edge.start => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                s.active_spans.push(ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base });
+                s.active_spans.push(ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, cut_start: edge.cut_start, before: 0.0 });
             }
             Some(Item::Edge(edge)) => {
                 absorb_span_extents(&mut s.active_spans, x0, x1);
                 let is_own = |span: &ActiveSpan| span.node == edge.node_id && span.generated_by == edge.generated_by;
                 let Some(pos) = s.active_spans.iter().rposition(is_own) else { continue };
                 let span = s.active_spans.remove(pos);
-                emit_span_decoration(s, span, block, line_ascent, line_descent, container, style);
+                emit_span_decoration(s, span, block, line_ascent, line_descent, container, style, edge.cut_end);
             }
             _ => absorb_span_extents(&mut s.active_spans, x0, x1),
         }
     }
     for index in 0..s.active_spans.len() {
-        let span = s.active_spans[index];
-        if span.max_x >= span.min_x {
-            emit_span_decoration(s, span, block, line_ascent, line_descent, container, style);
+        let mut span = s.active_spans[index];
+        if span.max_x < span.min_x {
+            continue;
         }
+        if let Some(end) = truncated_end {
+            span.max_x = span.max_x.max(end);
+        }
+        let width = (span.max_x - span.min_x).max(0.0);
+        emit_span_decoration(s, span, block, line_ascent, line_descent, container, style, true);
+        s.active_spans[index].cut_start = true;
+        s.active_spans[index].before += width;
     }
 }
 
@@ -3442,6 +3461,7 @@ fn emit_span_decoration(
     line_descent: f32,
     container: PhysicalSize,
     style: &BoxStyle,
+    cut_end: bool,
 ) {
     let x = span.min_x + span.offset_x;
     let width = (span.max_x - span.min_x).max(0.0);
@@ -3450,7 +3470,7 @@ fn emit_span_decoration(
     let edge = block_baseline(style.writing_mode, span.ascent, span.descent);
     let (top, height) = (baseline - edge, (span.ascent + span.descent).max(0.0));
     let rect = physical_inline_rect(x, top, width, height, container, style.writing_mode, style.direction);
-    s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity });
+    s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity, cut_start: span.cut_start, cut_end, before: span.before });
     if let Some(node_id) = span.node { mark_seen(s, node_id); }
 }
 
@@ -4035,7 +4055,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under }
+    Edge { node_id, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {

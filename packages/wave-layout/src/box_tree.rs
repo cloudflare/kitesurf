@@ -183,6 +183,12 @@ pub const BOX_FLAG_INLINE_CONTENT: u8 = 16;
 /// editing host. It creates one line with the parent's strut and nothing visible.
 pub const BOX_FLAG_PLACEHOLDER_LINE: u8 = 128;
 
+/// Flag on [`BoxNode::flags`] of a split inline piece that continues before its inline-start.
+pub const BOX_FLAG_PIECE_CUT_START: u8 = 32;
+
+/// Flag on [`BoxNode::flags`] of a split inline piece that continues past its inline-end.
+pub const BOX_FLAG_PIECE_CUT_END: u8 = 64;
+
 /// Compact 32-byte CSS layout box stored inside [`BoxTree`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxNode {
@@ -238,6 +244,18 @@ impl BoxNode {
     #[inline]
     pub const fn is_placeholder_line(&self) -> bool {
         self.flags & BOX_FLAG_PLACEHOLDER_LINE != 0
+    }
+
+    /// Whether this split inline piece continues before its inline-start edge.
+    #[inline]
+    pub const fn is_piece_cut_start(&self) -> bool {
+        self.flags & BOX_FLAG_PIECE_CUT_START != 0
+    }
+
+    /// Whether this split inline piece continues past its inline-end edge.
+    #[inline]
+    pub const fn is_piece_cut_end(&self) -> bool {
+        self.flags & BOX_FLAG_PIECE_CUT_END != 0
     }
 }
 

@@ -19,6 +19,7 @@ mod glyph_cache_panic;
 mod gradient_interpolation;
 mod ink_rect;
 mod inline_block_border;
+mod inline_pieces;
 mod inline_span_background;
 mod marker_images;
 mod negative_z_index_body_bg;

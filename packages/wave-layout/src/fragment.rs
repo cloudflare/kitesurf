@@ -94,6 +94,11 @@ pub enum LineItem {
         rect: PhysicalRect,
         margin_offset_x: f32,
         opacity: f32,
+        /// A cut end continues in another piece of the same element.
+        cut_start: bool,
+        cut_end: bool,
+        /// Total inline length of the earlier pieces of this element in this fragment.
+        before: f32,
     },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

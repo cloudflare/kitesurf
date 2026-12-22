@@ -1120,6 +1120,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 viewport_clip,
                 provider: resources,
                 fragment_hidden: hidden,
+                inline_piece_totals: backgrounds_text::InlinePieceTotals::default(),
             };
             backgrounds_text::paint_line_boxes_with_context(
                 sink,

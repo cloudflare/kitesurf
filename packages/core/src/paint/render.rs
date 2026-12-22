@@ -213,7 +213,9 @@ fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     if !visible {
         return None;
     }
-    ink_bounds(doc, node_id)
+    let bounds = ink_bounds(doc, node_id)?;
+    let reach = paint_outset(doc, node_id).unwrap_or(0.0);
+    Some(bounds.inflate(reach, reach))
 }
 
 const SHADOW_BLUR_REACH: f64 = 2.5;
@@ -479,6 +481,19 @@ fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
                             }
                         };
                         add_rect(transform_local_rect(affine, run));
+                    } else if let wave_layout::fragment::LineItem::InlineBoxDecoration {
+                        rect,
+                        margin_offset_x,
+                        ..
+                    } = item
+                    {
+                        let local = PhysicalRect {
+                            x: rect.x + margin_offset_x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
+                        };
+                        add_rect(transform_local_rect(affine, local));
                     }
                 }
             }
