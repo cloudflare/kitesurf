@@ -15,6 +15,8 @@ pub mod flat_tree;
 pub mod parse;
 mod linked_rules;
 mod presentational_hints;
+#[cfg(test)]
+mod restyle_reads_tests;
 mod rule_change;
 mod selector_features;
 mod sheet_sets;
@@ -396,6 +398,9 @@ pub(crate) struct RareDocumentData {
     pub restyled_markers: Vec<(NodeId, Damage)>,
     pub replaced_styles: Vec<(NodeId, style::data::ElementStyles)>,
     pub keeps_replaced_styles: bool,
+    /// The elements whose style attribute was set since the last style resolution, which parses it.
+    /// Any other element with the attribute has its declarations.
+    pub unparsed_styles: FxHashSet<NodeId>,
     pub id_index: FxHashMap<String, Vec<NodeId>>,
     pub anchor_name_index: FxHashMap<String, Vec<NodeId>>,
     pub url_fragment_names: Vec<String>,
@@ -462,6 +467,7 @@ impl Default for RareDocumentData {
             restyled_markers: Vec::new(),
             replaced_styles: Vec::new(),
             keeps_replaced_styles: false,
+            unparsed_styles: FxHashSet::default(),
             id_index: FxHashMap::default(),
             anchor_name_index: FxHashMap::default(),
             url_fragment_names: Vec::new(),
@@ -549,7 +555,6 @@ pub struct Document {
     pub(crate) animations: Box<DocumentAnimationSet>,
     root: NodeId,
     damage: Damage,
-    pub(crate) inline_styles_dirty: bool,
     pub(crate) full_restyle_needed: bool,
     pub(crate) style_snapshots: Option<Box<style::selector_parser::SnapshotMap>>,
     style_epoch: u32,
@@ -640,7 +645,6 @@ impl Document {
             animations: Box::new(DocumentAnimationSet::default()),
             root,
             damage: Damage::ALL,
-            inline_styles_dirty: false,
             full_restyle_needed: true,
             style_snapshots: None,
             style_epoch: 0,
@@ -2019,12 +2023,9 @@ impl Document {
 
     fn push_dirty_children(&self, id: NodeId, bits: u8, stack: &mut Vec<NodeId>) {
         let mut child = self.links(id).and_then(|links| links.first_child);
-        while let Some(child_id) = child {
-            child = self.links(child_id).and_then(|links| links.next_sibling);
-            if self
-                .links(child_id)
-                .is_some_and(|links| links.flags & bits != 0)
-            {
+        while let Some((child_id, links)) = child.and_then(|id| Some((id, self.links(id)?))) {
+            child = links.next_sibling;
+            if links.flags & bits != 0 {
                 stack.push(child_id);
             }
         }
@@ -2859,13 +2860,16 @@ impl Document {
             ns == NamespaceId::Custom,
             Some(value),
         );
+        let is_style = ns == NamespaceId::None && local == local_name!("style");
+        if is_style {
+            self.rare_doc_mut().unparsed_styles.insert(node);
+        }
         {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
             };
-            if ns == NamespaceId::None && local == markup5ever::local_name!("style") {
+            if is_style {
                 el.set_inline_style(None);
-                self.inline_styles_dirty = true;
             }
             el.set_attr_with_spec(
                 &mut self.attr_pool,
@@ -2990,9 +2994,6 @@ impl Document {
         };
         if !removed {
             return false;
-        }
-        if is_style {
-            self.inline_styles_dirty = true;
         }
         if is_contenteditable && is_html {
             let rare = self.rare_doc_mut();
@@ -3694,7 +3695,7 @@ impl Document {
                 rare.disabled_container_attr_count.saturating_add(1);
         }
         if is_style {
-            self.inline_styles_dirty = true;
+            self.rare_doc_mut().unparsed_styles.insert(node);
         }
         if is_contenteditable && is_html {
             self.handle_contenteditable_attr_change(node);
@@ -6166,54 +6167,6 @@ impl Document {
         self.resolve_styles_at(0.0);
     }
 
-    fn style_restyle_pending(&self) -> bool {
-        if self.full_restyle_needed || self.inline_styles_dirty || self.has_active_animations() {
-            return true;
-        }
-        if self.stylist.stylesheets_have_changed() {
-            return true;
-        }
-        self.links(self.root).is_some_and(|links| {
-            links.flags
-                & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY)
-                != 0
-        })
-    }
-
-    fn snapshot_fixed_cb_styles(&self) -> Vec<(NodeId, bool)> {
-        let mut snapshot = Vec::new();
-        if !self.style_restyle_pending() {
-            return snapshot;
-        }
-        for (id, links) in self.iter_nodes() {
-            if links.kind != NodeKind::Element {
-                continue;
-            }
-            if let Some(is_cb) = stylo_bridge::with_computed_style(self, id, establishes_fixed_cb) {
-                snapshot.push((id, is_cb));
-            }
-        }
-        snapshot
-    }
-
-    fn apply_fixed_cb_layout_damage(&mut self, snapshot: Vec<(NodeId, bool)>) {
-        let mut changed = Vec::new();
-        for (id, was_cb) in snapshot {
-            let is_cb =
-                stylo_bridge::with_computed_style(self, id, establishes_fixed_cb).unwrap_or(false);
-            if is_cb != was_cb && self.links(id).is_some() {
-                changed.push(id);
-            }
-        }
-        if changed.is_empty() {
-            return;
-        }
-        for id in changed {
-            self.mark_layout_dirty(id);
-        }
-        self.damage.insert(Damage::LAYOUT);
-    }
-
     /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
     pub fn resolve_styles_at(&mut self, now: f64) {
         self.settle_style_elements();
@@ -6237,7 +6190,6 @@ impl Document {
                 .into_iter()
                 .map(|node| (node, self.computed_style(node)))
                 .collect();
-        let fixed_cb_snapshot = self.snapshot_fixed_cb_styles();
         let _live_value_guard = LiveInputValueGuard::enter();
         stylo_bridge::resolve_styles_at(self, now);
         // Animation-only restyles skip layout damage, so sync box styles here.
@@ -6266,7 +6218,6 @@ impl Document {
             }
         }
         self.stylist.remove_unique_author_data_cache_entries();
-        self.apply_fixed_cb_layout_damage(fixed_cb_snapshot);
     }
 
     fn active_animation_nodes(&self) -> Vec<NodeId> {
@@ -6688,6 +6639,8 @@ impl Document {
     pub fn iter_nodes(&self) -> impl Iterator<Item = (NodeId, &TreeLinks)> + '_ {
         let count = self.nodes.len() as u32;
         (0..count).filter_map(move |index| {
+            #[cfg(test)]
+            LINK_READS.set(LINK_READS.get() + 1);
             let links = self.nodes.get(index)?;
             let id = NodeId::from_parts(index, links.generation)?;
             Some((id, links))
@@ -8499,7 +8452,6 @@ mod tests {
             .expect("element")
             .inline_style()
             .is_none());
-        assert!(doc.inline_styles_dirty);
         assert!(!doc.remove_attr(input, &LocalName::from("style"), NamespaceId::None));
     }
 

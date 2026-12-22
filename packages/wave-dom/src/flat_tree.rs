@@ -38,20 +38,13 @@ pub fn assign_slots(doc: &mut Document, shadow_root: NodeId) {
 
 /// Reassign every dirty shadow root in the document.
 pub fn assign_all_dirty_slots(doc: &mut Document) {
-    let count = doc.nodes.len() as u32;
-    for index in 0..count {
-        let Some(node) = doc.node_id_at(index) else {
-            continue;
-        };
-        let dirty = doc
-            .links(node)
-            .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
-            && doc
-                .shadow_root_data(node)
-                .is_some_and(|data| data.slot_assignment_dirty);
-        if dirty {
-            assign_slots(doc, node);
-        }
+    let shadows = (0..doc.shadows.len() as u32).filter_map(|index| doc.shadows.get(index));
+    let dirty = shadows.filter(|data| data.slot_assignment_dirty);
+    let roots = dirty.filter_map(|data| doc.element(data.host)?.shadow_root());
+    let mut roots: Vec<NodeId> = roots.collect();
+    roots.sort_unstable_by_key(|root| root.index());
+    for root in roots {
+        assign_slots(doc, root);
     }
 }
 

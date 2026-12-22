@@ -77,7 +77,7 @@ use crate::element::{
     EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
-use crate::{Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
+use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
 static NS_ALL: [M5Namespace; 7] = [
@@ -1879,49 +1879,37 @@ pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
         .attrs(&doc.attr_pool)
         .iter()
         .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
-        .map(|attr| doc.strings.get(attr.value).to_owned());
+        .map(|attr| doc.strings.get(attr.value));
     let Some(css) = css else {
         return;
     };
     let quirks = doc.quirks_mode();
-    let url_data = doc.url_extra_data.clone();
-    let lock = doc.shared_lock.clone();
-    let block = parse_style_attribute(&css, &url_data, None, quirks, CssRuleType::Style);
+    let block = parse_style_attribute(css, &doc.url_extra_data, None, quirks, CssRuleType::Style);
+    let style = ServoArc::new(doc.shared_lock.wrap(block));
     if let Some(el) = doc.element_mut(node) {
-        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
+        el.set_inline_style(Some(style));
     }
 }
 
 fn prepare_inline_styles(doc: &mut Document) {
-    if !doc.inline_styles_dirty {
-        return;
+    let rare = doc.rare_doc.as_mut();
+    let unparsed = rare.map(|rare| std::mem::take(&mut rare.unparsed_styles));
+    for node in unparsed.into_iter().flatten() {
+        flush_pending_inline_style(doc, node);
     }
-    let quirks = doc.quirks_mode();
-    let url_data = doc.url_extra_data.clone();
-    let lock = doc.shared_lock.clone();
-    let elements = &mut doc.elements;
-    let attr_pool = &doc.attr_pool;
-    let strings = &doc.strings;
-    let count = u32::try_from(elements.len()).unwrap_or(u32::MAX);
-    for index in 0..count {
-        let Some(el) = elements.get_mut(index) else {
-            continue;
-        };
-        if el.flags & EL_HAS_STYLE_ATTR == 0 || el.inline_style().is_some() {
-            continue;
-        }
-        let Some(css) = el
-            .attrs(attr_pool)
-            .iter()
-            .find(|attr| attr.ns == NamespaceId::None && attr.local == local_name!("style"))
-            .map(|attr| strings.get(attr.value))
-        else {
-            continue;
-        };
-        let block = parse_style_attribute(css, &url_data, None, quirks, CssRuleType::Style);
-        el.set_inline_style(Some(ServoArc::new(lock.wrap(block))));
-    }
-    doc.inline_styles_dirty = false;
+}
+
+/// The elements that started or stopped to contain fixed boxes. Stylo takes some of these changes
+/// for a repaint, but layout reads them to find the box that a fixed one is placed in.
+fn changed_fixed_cbs(doc: &Document, replaced: &[(NodeId, ElementStyles)]) -> Vec<NodeId> {
+    let is_changed = |(node, old): &&(NodeId, ElementStyles)| {
+        old.get_primary().is_some_and(|old| {
+            let is_cb = with_computed_style(doc, *node, establishes_fixed_cb);
+            establishes_fixed_cb(old) != is_cb.unwrap_or(false)
+        })
+    };
+    let changed = replaced.iter().filter(is_changed);
+    changed.map(|&(node, _)| node).collect()
 }
 
 /// Enable Stylo prefs Blitz set before the Wave cutover.
@@ -2238,7 +2226,9 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.note_restyled_markers(markers);
-    doc.note_replaced_styles(REPLACED_STYLES.take());
+    let replaced = REPLACED_STYLES.take();
+    let fixed_cbs = changed_fixed_cbs(doc, &replaced);
+    doc.note_replaced_styles(replaced);
     let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
     let had_restyled = !restyled.is_empty();
     for id in restyled {
@@ -2321,6 +2311,12 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         }
     }
     doc.set_background_attachment_changed(bg_changed);
+    if !fixed_cbs.is_empty() {
+        remaining.insert(Damage::LAYOUT);
+    }
+    for node in fixed_cbs {
+        doc.mark_layout_dirty(node);
+    }
     doc.damage.insert(remaining);
 }
 

@@ -1,0 +1,161 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A style resolution reads the elements that changed and those around them. One that reads the
+//! page makes a hover cost as much as the page is long.
+
+use markup5ever::LocalName;
+
+use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, LINK_READS};
+
+const ROW: &str = "<p><b>b</b><i style='margin:1px'>i</i><u>u</u></p>";
+const ELEMENTS_PER_ROW: usize = 4;
+
+/// A page that was laid out, which is what takes the marks of its new nodes. Whatever its size, the
+/// boxes that change have the same ones around them.
+fn page(rules: &str, elements: usize) -> (Document, NodeId) {
+    let rows = ROW.repeat(elements / ELEMENTS_PER_ROW);
+    let mut doc = Document::from_html(&format!(
+        "<!doctype html><style>{rules}</style><body><div><a id=box>box</a><a>other</a></div>\
+         <div>{rows}</div></body>"
+    ));
+    doc.resolve_styles();
+    settle(&mut doc);
+    let found = doc.query_selector_all(doc.root(), "#box");
+    let node = found.expect("valid selector")[0];
+    (doc, node)
+}
+
+fn settle(doc: &mut Document) -> Damage {
+    doc.clear_all_layout_dirty();
+    doc.take_damage()
+}
+
+fn set(doc: &mut Document, node: NodeId, name: &str, value: &str) {
+    assert!(doc.set_attr(node, LocalName::from(name), NamespaceId::None, None, value));
+}
+
+/// The attributes that change in turn. The first is none, but tells whether the pointer is over
+/// the box.
+const CHANGES: [(&str, Option<&str>); 7] = [
+    (":hover", Some("")),
+    (":hover", None),
+    ("class", Some("hot")),
+    ("class", Some("moved")),
+    ("style", Some("color:blue")),
+    ("style", Some("filter:blur(1px)")),
+    ("style", None),
+];
+
+fn change(doc: &mut Document, node: NodeId, name: &str, value: Option<&str>) {
+    match (name, value) {
+        (":hover", value) => assert!(doc.set_hover_node(value.map(|_| node))),
+        (name, Some(value)) => set(doc, node, name, value),
+        (name, None) => {
+            assert!(doc.remove_attr(node, &LocalName::from(name), NamespaceId::None));
+        }
+    }
+}
+
+fn reads_per_change(elements: usize) -> Vec<usize> {
+    let rules = "#box:hover,.hot{color:red}.moved{transform:rotate(1deg)}";
+    let (mut doc, node) = page(rules, elements);
+    let reads = CHANGES.map(|(name, value)| {
+        let before = LINK_READS.get();
+        change(&mut doc, node, name, value);
+        doc.resolve_styles();
+        let reads = LINK_READS.get() - before;
+        settle(&mut doc);
+        reads
+    });
+    reads.to_vec()
+}
+
+#[test]
+fn a_change_of_one_element_reads_the_same_nodes_on_any_page() {
+    let small = reads_per_change(2_000);
+    assert!(!small.contains(&0), "{small:?}");
+    assert_eq!(small, reads_per_change(8_000));
+}
+
+#[test]
+fn a_shadow_tree_elsewhere_adds_no_walk_of_the_page() {
+    let [small, large] = [2_000, 8_000].map(|elements| {
+        let (mut doc, node) = page("a:hover{color:red}", elements);
+        let parent = |doc: &Document, node| doc.links(node).and_then(|links| links.parent);
+        let around = parent(&doc, node).expect("a box around the links");
+        let body = parent(&doc, around).expect("a body");
+        let [host, slot] = ["div", "slot"]
+            .map(|name| doc.create_element(LocalName::from(name), NamespaceId::Html, None));
+        assert!(doc.append_child(body, host));
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        assert!(doc.append_child(shadow.expect("a shadow root"), slot));
+        // The pointer comes from the other link, so that the next hover changes nothing around
+        // the two. A page without any hover would have all of its ancestors restyled.
+        assert!(doc.set_hover_node(doc.last_child(around)));
+        doc.resolve_styles();
+        settle(&mut doc);
+        let before = LINK_READS.get();
+        assert!(doc.set_hover_node(node));
+        doc.flush_slot_assignments();
+        doc.resolve_styles();
+        LINK_READS.get() - before
+    });
+    assert_eq!(small, large);
+}
+
+#[test]
+fn an_element_that_starts_or_stops_to_contain_fixed_boxes_needs_a_layout() {
+    for (declaration, contains) in [
+        ("transform:rotate(1deg)", true),
+        ("translate:1px", true),
+        ("filter:blur(1px)", true),
+        ("backdrop-filter:blur(1px)", true),
+        ("perspective:9px", true),
+        ("contain:paint", true),
+        ("will-change:transform", true),
+        ("color:red", false),
+        ("background:red", false),
+    ] {
+        // Hovering marks no box for layout, as a new attribute would. So a mark has to come from
+        // the styles.
+        let (mut doc, node) = page(&format!("#box:hover{{{declaration}}}"), ELEMENTS_PER_ROW);
+        for hovered in [Some(node), None] {
+            assert!(doc.set_hover_node(hovered), "{declaration}");
+            doc.resolve_styles();
+            let case = format!("{declaration}, hovered: {}", hovered.is_some());
+            assert_eq!(doc.is_layout_dirty(node), contains, "{case}");
+            assert_eq!(
+                settle(&mut doc).contains(Damage::LAYOUT),
+                contains,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_style_attribute_is_parsed_wherever_it_was_set() {
+    let (mut doc, node) = page("", ELEMENTS_PER_ROW);
+    let is_parsed = |doc: &Document, node| {
+        let element = doc.element(node).expect("an element");
+        element.inline_style().is_some()
+    };
+    set(&mut doc, node, "style", "color:red");
+    let copy = doc.deep_clone_node(node);
+    let detached = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+    assert!(doc.set_inner_html(detached, "<i style='color:red'>i</i>"));
+    let inner = doc.children(detached)[0];
+    assert!(![node, copy, inner]
+        .iter()
+        .any(|&node| is_parsed(&doc, node)));
+    doc.resolve_styles();
+    assert!([node, copy, inner]
+        .iter()
+        .all(|&node| is_parsed(&doc, node)));
+    set(&mut doc, node, "style", "color:blue");
+    assert!(!is_parsed(&doc, node), "a new value waits for the next one");
+    doc.resolve_styles();
+    assert!(is_parsed(&doc, node));
+}

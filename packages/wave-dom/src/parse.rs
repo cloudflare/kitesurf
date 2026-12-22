@@ -681,11 +681,7 @@ fn set_attr_with_style(
     } else {
         doc.set_attr(node, name.local, name.ns, name.prefix, value);
     }
-    if is_style {
-        if !style_attr_needs_eager_parse(value) {
-            doc.inline_styles_dirty = true;
-            return;
-        }
+    if is_style && style_attr_needs_eager_parse(value) {
         let url = &doc.url_extra_data;
         let quirks = doc.quirks_mode;
         let block = parse_style(value, url, None, quirks, Rule::Style);
