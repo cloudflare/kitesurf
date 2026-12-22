@@ -71,3 +71,13 @@ fn a_descriptor_trap_may_hide_that_a_configurable_property_is_writable() {
         "false,TypeError,TypeError,TypeError"
     );
 }
+
+#[test]
+fn reflect_define_property_converts_attributes_to_booleans() {
+    let source = "const o = {}; \
+        Reflect.defineProperty(o, 'a', { value: 1, writable: 1, enumerable: '', configurable: {} }); \
+        const d = Object.getOwnPropertyDescriptor(o, 'a'); \
+        [d.writable, d.enumerable, d.configurable].join()";
+    let actual = crate::eval_fresh(source).expect("define");
+    assert_eq!(actual, "true,false,true");
+}

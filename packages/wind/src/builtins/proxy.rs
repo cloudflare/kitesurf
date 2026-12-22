@@ -216,11 +216,6 @@ fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
         vm.intrinsics.object_proto,
     )
 }
-fn require_bool(value: Value, name: &str) -> R<bool> {
-    value
-        .as_bool()
-        .ok_or_else(|| type_error(&format!("descriptor field {name} must be boolean")))
-}
 pub(crate) fn to_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -237,10 +232,10 @@ pub(crate) fn to_property_descriptor(
         }
         let item = object_get(vm, host, value, atom, value)?;
         match name {
-            "enumerable" => desc.enumerable = Some(require_bool(item, name)?),
-            "configurable" => desc.configurable = Some(require_bool(item, name)?),
+            "enumerable" => desc.enumerable = Some(crate::vm::ops::to_boolean(vm, item)),
+            "configurable" => desc.configurable = Some(crate::vm::ops::to_boolean(vm, item)),
             "value" => desc.value = Some(item),
-            "writable" => desc.writable = Some(require_bool(item, name)?),
+            "writable" => desc.writable = Some(crate::vm::ops::to_boolean(vm, item)),
             "get" | "set" => {
                 if !item.is_undefined() && !is_callable_value(vm, item) {
                     return Err(type_error("accessor must be callable"));
