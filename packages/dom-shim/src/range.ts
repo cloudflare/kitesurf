@@ -316,7 +316,7 @@ function makeTransientRange(
 
 function rangeCloneOrExtract(
   range: AbstractRangeImpl,
-  mode: "clone" | "extract",
+  mode: "clone" | "extract" | "delete",
 ): DocumentFragmentImpl {
   const frag = liveDocument().createDocumentFragment();
   if (range.collapsed) return frag;
@@ -336,7 +336,7 @@ function rangeCloneOrExtract(
       clone.data = d.slice(origStartO, origEndO);
     }
     frag.appendChild(clone);
-    if (mode === "extract") {
+    if (mode !== "clone") {
       if (typeof origStartN.replaceData === "function") {
         origStartN.replaceData(origStartO, origEndO - origStartO, "");
       } else {
@@ -416,7 +416,7 @@ function rangeCloneOrExtract(
       clone.data = d.slice(origStartO, len);
     }
     frag.appendChild(clone);
-    if (mode === "extract") {
+    if (mode !== "clone") {
       if (typeof origStartN.replaceData === "function") {
         origStartN.replaceData(origStartO, len - origStartO, "");
       } else {
@@ -438,11 +438,9 @@ function rangeCloneOrExtract(
   }
 
   for (const c of containedChildren) {
-    if (mode === "clone") {
-      frag.appendChild(cloneWrapper(c, true));
-    } else {
-      frag.appendChild(c);
-    }
+    if (mode === "clone") frag.appendChild(cloneWrapper(c, true));
+    else if (mode === "extract") frag.appendChild(c);
+    else commonAncestor.removeChild(c);
   }
 
   // A character-data last partially contained child is origEndN.
@@ -455,7 +453,7 @@ function rangeCloneOrExtract(
       clone.data = d.slice(0, origEndO);
     }
     frag.appendChild(clone);
-    if (mode === "extract") {
+    if (mode !== "clone") {
       if (typeof origEndN.replaceData === "function") {
         origEndN.replaceData(0, origEndO, "");
       } else {
@@ -471,7 +469,7 @@ function rangeCloneOrExtract(
     clone.appendChild(subFrag);
   }
 
-  if (mode === "extract") {
+  if (mode !== "clone") {
     rangeBounds(range).startContainer = newNode;
     rangeBounds(range).startOffset = newOffset;
     rangeBounds(range).endContainer = newNode;
@@ -482,7 +480,7 @@ function rangeCloneOrExtract(
 
 function rangeExtractOrDelete(range: AbstractRangeImpl): void {
   if (range.collapsed) return;
-  rangeCloneOrExtract(range, "extract");
+  rangeCloneOrExtract(range, "delete");
 }
 
 // A DetachedDocument (createDocument, DOMParser-free XML documents) can hold
