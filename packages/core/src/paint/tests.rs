@@ -5,6 +5,7 @@
 //! Tests for the paint stage; they use crate internals.
 
 mod atomic_paint_order;
+mod backdrop_children;
 mod background_clip_text;
 mod box_shadow_blur_accuracy;
 mod box_shadow_corner_shapes;

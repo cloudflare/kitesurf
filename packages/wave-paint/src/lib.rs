@@ -1507,7 +1507,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     let offset = i as f32 * (info.width + info.gap) - info.gap * 0.5;
                     let rect =
                         column_rule_rect(content_abs, offset, rule_width, vertical, reversed);
-                    sink.fill_rect(rect, color);
+                    sink.fill_rect(rect.pixel_snapped(), color);
                 }
             }
         }
@@ -4247,7 +4247,7 @@ mod tests {
             "expected two column rules: {:?}",
             sink.fills
         );
-        for (rule, expected_x) in rules.iter().zip([96.33_f32, 199.66_f32]) {
+        for (rule, expected_x) in rules.iter().zip([96.0_f32, 200.0_f32]) {
             assert!((rule.x - expected_x).abs() < 0.02, "rule x: {rule:?}");
             assert!((rule.width - 4.0).abs() < 0.01, "rule width: {rule:?}");
             assert!((rule.height - 50.0).abs() < 0.01, "rule height: {rule:?}");

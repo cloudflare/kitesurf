@@ -65,7 +65,7 @@ impl Default for EffectLayerSpec {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ActiveEffectGuard {
     pushed_transform: bool,
-    pushed_backdrop: bool,
+    pushed_filter: bool,
     pushed_clip: bool,
     pushed_layer: bool,
 }
@@ -172,40 +172,52 @@ pub fn push_effects<S: PaintSink>(
         sink.push_clip(clip.clone());
         guard.pushed_clip = true;
     }
-    if !spec.backdrop_filters.is_empty() {
+    let has_filters = has_effective_filters(&spec.filters);
+    let has_backdrop = !spec.backdrop_filters.is_empty();
+    let alpha = spec.opacity.clamp(0.0, 1.0);
+    // The outermost layer blends with the page, so a filter layer carries the blend mode. It also
+    // carries the opacity, unless the filtered backdrop has to be drawn inside it first.
+    let filter_alpha = if has_backdrop { 1.0 } else { alpha };
+    if has_filters && *layer_budget_remaining > 0 {
+        *layer_budget_remaining -= 1;
+        let layer_clip = spec
+            .filter_bounds
+            .map(|rect| expanded_filter_clip(rect, &spec.filters));
+        sink.push_layer_filter(&spec.filters);
+        sink.push_layer(spec.blend_mode, filter_alpha, layer_clip);
+        guard.pushed_filter = true;
+    }
+    if has_backdrop {
         let clip = ClipShape::RoundedRect {
             rect: spec.border_rect,
             radii: spec.border_radii,
         };
         sink.push_backdrop_filter(clip, &spec.backdrop_filters);
-        guard.pushed_backdrop = true;
+        // The backdrop layer is self-contained; pop it before the element paints so its
+        // border-box clip limits only the filtered backdrop, not the element's children.
+        sink.pop_backdrop_filter();
     }
-    let has_filters = has_effective_filters(&spec.filters);
-    let needs_layer = spec.opacity < 1.0
-        || spec.blend_mode != BlendModeKind::Normal
-        || spec.isolation
-        || spec.clip_path.is_some()
-        || has_filters;
+    let needs_layer = if guard.pushed_filter {
+        has_backdrop
+    } else {
+        spec.opacity < 1.0
+            || spec.blend_mode != BlendModeKind::Normal
+            || spec.isolation
+            || spec.clip_path.is_some()
+            || has_backdrop
+    };
     if needs_layer && *layer_budget_remaining > 0 {
         *layer_budget_remaining -= 1;
-        let alpha = spec.opacity.clamp(0.0, 1.0);
-        let layer_clip = if has_filters {
-            spec.filter_bounds
-                .map(|rect| expanded_filter_clip(rect, &spec.filters))
+        let blend_mode = if guard.pushed_filter {
+            BlendModeKind::Normal
         } else {
-            None
+            spec.blend_mode
         };
-        let isolation_only = (spec.isolation || spec.clip_path.is_some())
-            && alpha >= 1.0
-            && spec.blend_mode == BlendModeKind::Normal
-            && !has_filters;
+        let isolation_only = alpha >= 1.0 && blend_mode == BlendModeKind::Normal;
         if isolation_only {
             sink.push_isolation_layer();
         } else {
-            if has_filters {
-                sink.push_layer_filter(&spec.filters);
-            }
-            sink.push_layer(spec.blend_mode, alpha, layer_clip);
+            sink.push_layer(blend_mode, alpha, None);
         }
         guard.pushed_layer = true;
     }
@@ -222,8 +234,9 @@ pub fn pop_effects<S: PaintSink>(
         sink.pop_layer();
         *layer_budget_remaining = (*layer_budget_remaining).saturating_add(1);
     }
-    if guard.pushed_backdrop {
-        sink.pop_backdrop_filter();
+    if guard.pushed_filter {
+        sink.pop_layer();
+        *layer_budget_remaining = (*layer_budget_remaining).saturating_add(1);
     }
     if guard.pushed_clip {
         sink.pop_clip();
@@ -1380,9 +1393,19 @@ mod tests {
         let mut sink = RecordingSink::default();
         let mut budget = 2;
         let guard = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget, 1);
-        assert_eq!(sink.ops, ["transform", "clip", "backdrop", "layer"]);
-        assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
+        assert_eq!(budget, 0);
+        assert_eq!(
+            sink.ops,
+            [
+                "transform",
+                "clip",
+                "layer",
+                "backdrop",
+                "/backdrop",
+                "layer"
+            ]
+        );
+        assert_eq!(sink.layer, Some((BlendModeKind::Normal, 0.5)));
         assert!(matches!(
             sink.layer_clips.first(),
             Some(Some(ClipShape::Rect(rect))) if (rect.width - 112.0).abs() < 1e-3
@@ -1390,7 +1413,22 @@ mod tests {
         sink.ops.clear();
         pop_effects(&mut sink, guard, &mut budget);
         assert_eq!(budget, 2);
-        assert_eq!(sink.ops, ["/layer", "/backdrop", "/clip", "/transform"]);
+        assert_eq!(sink.ops, ["/layer", "/layer", "/clip", "/transform"]);
+    }
+
+    #[test]
+    fn a_filter_layer_blends_with_the_page() {
+        let spec = EffectLayerSpec {
+            blend_mode: BlendModeKind::Multiply,
+            opacity: 0.5,
+            filters: vec![FilterOp::GaussianBlur(1.0)],
+            ..EffectLayerSpec::default()
+        };
+        let mut sink = RecordingSink::default();
+        let mut budget = 4;
+        push_effects(&mut sink, &spec, &mut budget);
+        assert_eq!(sink.ops, ["layer"]);
+        assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
     }
 
     #[test]

@@ -1084,6 +1084,10 @@ impl PaintSink for Ksc0Sink {
         self.pop_layer();
     }
 
+    fn push_isolation_layer(&mut self) {
+        self.push_layer(BlendModeKind::Normal, 1.0 - f32::EPSILON, None);
+    }
+
     fn push_layer_filter(&mut self, filters: &[FilterOp]) {
         if filters.is_empty() {
             return;
