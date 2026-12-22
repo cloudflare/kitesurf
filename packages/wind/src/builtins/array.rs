@@ -270,17 +270,11 @@ pub(super) fn symbol_property_atom(
 
 fn array_ctor(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let proto = if crate::builtins::number::is_construct_call(vm, this, array_ctor) {
-        let atom = vm.atoms.intern("prototype");
-        get_property(vm, host, this, atom)?.as_object().or(vm.intrinsics.array_proto)
-    } else {
-        vm.intrinsics.array_proto
-    };
-    let value = if args.len() == 1
+    if args.len() == 1
         && let Some(number) = args[0].as_f64()
     {
         if !number.is_finite()
@@ -290,16 +284,9 @@ fn array_ctor(
         {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
-        array_with_len(vm, number as u32)?
-    } else {
-        make_array(vm, args)?
-    };
-    if let (Some(id), Some(proto)) = (value.as_object(), proto) {
-        let mut header = vm.heap.header(id);
-        header.proto = Some(proto);
-        vm.heap.set_header(id, &header);
+        return array_with_len(vm, number as u32);
     }
-    Ok(value)
+    make_array(vm, args)
 }
 
 fn array_is_array(
