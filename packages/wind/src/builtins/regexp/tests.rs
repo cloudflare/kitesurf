@@ -135,6 +135,18 @@ fn last_index_property_storage_and_recompilation() {
 }
 #[test]
 #[rustfmt::skip]
+fn source_escaping_and_tostring_constructor_order() {
+    check(r#"JSON.stringify(/a\/b/.source)"#, r#""a\\/b""#);
+    check(r#"JSON.stringify(new RegExp("\\\\").source)"#, r#""\\\\""#);
+    check(r#"JSON.stringify(new RegExp("\\n").source)"#, r#""\\n""#);
+    check(r#"RegExp.prototype.toString.call({get source(){return {toString(){return 'a'}}}, get flags(){return 'g'}})"#, "/a/g");
+    check(r#"var log=''; RegExp.prototype.toString.call({get source(){log+='s,';return {toString(){log+='st,';return 'a'}}}, get flags(){log+='f,';return 'g'}}); log"#, "s,st,f,");
+    check(r#"var log=''; var f={toString(){log+='flags,';return 'g'}}; var nt=Object.defineProperty(function(){}.bind(null),'prototype',{get(){log+='proto,';return RegExp.prototype}}); Reflect.construct(RegExp,[/a/,f],nt); log"#, "proto,flags,");
+    check(r#"RegExp("\\\n").source === "\\n" && eval("/"+RegExp("\\\n").source+"/").source === "\\n""#, "true");
+    check(r#"RegExp("\\[/\\]").source === "\\[\\/\\]""#, "true");
+}
+#[test]
+#[rustfmt::skip]
 fn compile_reinitializes_direct_instances_only() {
     check("[RegExp.prototype.compile.name,RegExp.prototype.compile.length,typeof RegExp.prototype.compile].join('|')", "compile|2|function");
     check("var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'compile');[d.writable,d.enumerable,d.configurable].join('|')", "true|false|true");

@@ -341,6 +341,10 @@ impl AstArena {
         self.strings.push_str(text)
     }
 
+    pub(crate) fn intern_units(&mut self, units: &[u16]) -> StrId {
+        self.strings.push_utf16(units)
+    }
+
     #[inline]
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.exprs[id.0 as usize]

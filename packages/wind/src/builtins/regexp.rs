@@ -7,6 +7,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use super::number::{is_construct_call, new_target_prototype};
 use super::number_ops::to_uint32;
 use super::object::{define_data, set_function_meta};
 use super::proxy::{construct_function, is_constructor_value};
@@ -318,7 +319,7 @@ fn fresh_null(vm: &mut Vm) -> V {
     fresh(vm, None, SlabClass::Class3)
 }
 
-fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags) -> R<V> {
+fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oid>) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(sv(src));
         vm.root_temp(sv(ftext));
@@ -332,7 +333,7 @@ fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags) -> R<V> {
         dict.insert(atom, PFlags::WRITABLE, V0, V::UNDEFINED);
         let aux = vm.heap.alloc_dict(dict).raw();
         let header = ObjHeader {
-            proto: vm.intrinsics.regexp_proto,
+            proto: proto.or(vm.intrinsics.regexp_proto),
             shape: ShapeId::DICT,
             aux,
             payload: u64::from(raw),
@@ -347,9 +348,8 @@ fn alloc_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags) -> R<V> {
 #[rustfmt::skip]
 fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let (pattern, flags_arg) = (arg(args, 0), arg(args, 1));
-    let constructing = this.as_object().filter(|&id| vm.heap.kind_of(id) == ObjectKind::NativeFn)
-        .and_then(|id| vm.natives.get(vm.heap.header(id).aux_u32 as usize).copied())
-        .is_some_and(|native| native.name == vm.atoms.intern("RegExp"));
+    let constructing = is_construct_call(vm, this, regexp_ctor);
+    let proto = if constructing { new_target_prototype(vm, host, this, vm.intrinsics.regexp_proto)? } else { vm.intrinsics.regexp_proto };
     let pattern_is_regexp = is_regexp(vm, host, pattern)?;
     if !constructing && pattern_is_regexp && flags_arg.is_undefined() {
         let ctor = prop(vm, host, pattern, "constructor")?;
@@ -374,7 +374,7 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let _ = compiled_for(vm, source, bits)?;
     let canonical = regexp_flags_to_string(bits);
     let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
-    alloc_regexp(vm, source, canonical_id, bits)
+    alloc_regexp(vm, source, canonical_id, bits, proto)
 }
 
 #[rustfmt::skip]
@@ -489,8 +489,9 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let source = prop(vm, host, this, "source")?; vm.root_temp(source);
+        let source = to_text(vm, source)?;
         let flags = prop(vm, host, this, "flags")?; vm.root_temp(flags);
-        let (source, flags) = (to_text(vm, source)?, to_text(vm, flags)?);
+        let flags = to_text(vm, flags)?;
         Ok(sval(vm, &format!("/{source}/{flags}")))
     })
 }

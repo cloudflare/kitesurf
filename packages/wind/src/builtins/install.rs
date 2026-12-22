@@ -27,7 +27,7 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    let source = vm.heap.strings.to_rust_string_lossy(string);
+    let source = crate::parser::parser_source(&vm.heap.strings.code_units(string));
     evaluate_script_source(vm, host, &source)
 }
 

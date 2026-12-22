@@ -25,6 +25,54 @@ use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+/// Base of a private-use range that carries lone surrogates through parser input.
+const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
+
+/// Converts UTF-16 source units into UTF-8 parser input without losing lone surrogates.
+pub(crate) fn parser_source(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            let cp = 0x1_0000 + (u32::from(unit - 0xD800) << 10) + u32::from(low - 0xDC00);
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            }
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            let cp = SURROGATE_PLACEHOLDER_BASE + u32::from(unit - 0xD800);
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            }
+        } else if let Some(ch) = char::from_u32(u32::from(unit)) {
+            out.push(ch);
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Decodes parser text back to UTF-16, restoring lone surrogates from placeholders.
+pub(crate) fn parser_units(text: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (SURROGATE_PLACEHOLDER_BASE..SURROGATE_PLACEHOLDER_BASE + 0x800).contains(&cp) {
+            out.push(0xD800 + (cp - SURROGATE_PLACEHOLDER_BASE) as u16);
+        } else {
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    out
+}
+
 /// Compact parser error handle; boxed only on failure to keep Ok returns small.
 pub(crate) struct PError(Box<JsError>);
 

@@ -416,45 +416,70 @@ pub fn escape_regexp_source_units(pattern: &[u16]) -> Vec<u16> {
         return "(?:)".encode_utf16().collect();
     }
     let mut out = Vec::with_capacity(pattern.len());
-    let mut escaped = false;
     let mut in_class = false;
-    for &unit in pattern {
-        if escaped {
-            escaped = false;
-            push_source_unit(unit, &mut out);
-            continue;
-        }
+    let mut index = 0usize;
+    while index < pattern.len() {
+        let unit = pattern[index];
         if unit == u16::from(b'\\') {
-            escaped = true;
+            if let Some(&next) = pattern.get(index + 1) {
+                if is_line_terminator_unit(next) {
+                    push_source_unit(next, &mut out);
+                    index += 2;
+                    continue;
+                }
+                out.push(unit);
+                out.push(next);
+                index += 2;
+                continue;
+            }
             out.push(unit);
+            index += 1;
             continue;
         }
         if unit == u16::from(b'[') && !in_class {
             in_class = true;
             out.push(unit);
+            index += 1;
             continue;
         }
         if unit == u16::from(b']') && in_class {
             in_class = false;
             out.push(unit);
+            index += 1;
             continue;
         }
         if unit == u16::from(b'/') && !in_class {
             out.push(u16::from(b'\\'));
             out.push(unit);
+            index += 1;
+            continue;
+        }
+        if is_high_surrogate(unit)
+            && let Some(&low) = pattern.get(index + 1)
+            && is_low_surrogate(low)
+        {
+            out.push(unit);
+            out.push(low);
+            index += 2;
             continue;
         }
         push_source_unit(unit, &mut out);
+        index += 1;
     }
     out
+}
+
+fn is_line_terminator_unit(unit: u16) -> bool {
+    matches!(unit, 0x000A | 0x000D | 0x2028 | 0x2029)
 }
 
 fn push_source_unit(unit: u16, out: &mut Vec<u16>) {
     match unit {
         0x000A => out.extend("\\n".encode_utf16()),
         0x000D => out.extend("\\r".encode_utf16()),
-        0x2028 => out.extend("\\u2028".encode_utf16()),
-        0x2029 => out.extend("\\u2029".encode_utf16()),
+        0x2028 | 0x2029 => {
+            push_hex_escape(out, u16::from(b'u'), u32::from(unit), 4);
+        }
         _ => out.push(unit),
     }
 }

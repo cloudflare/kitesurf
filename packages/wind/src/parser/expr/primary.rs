@@ -180,7 +180,9 @@ impl Parser<'_> {
             ));
         };
         let pattern_text = self.slice(Span::new(start + 1, pattern_end));
-        let pattern = self.arena.intern_str(pattern_text);
+        let pattern = self
+            .arena
+            .intern_units(&crate::parser::parser_units(pattern_text));
         Ok(self
             .arena
             .push_expr(ExprKind::RegExp { pattern, flags }, consumed.span))

@@ -409,7 +409,7 @@ pub(super) fn direct_eval(
         set_dest(vm, base + window, arg);
         return ExtOutcome::Continue;
     };
-    let source = vm.heap.strings.to_rust_string_lossy(source_id);
+    let source = crate::parser::parser_source(&vm.heap.strings.code_units(source_id));
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };

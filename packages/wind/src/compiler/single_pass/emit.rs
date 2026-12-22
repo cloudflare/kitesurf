@@ -265,7 +265,10 @@ impl<'a> SinglePass<'a> {
     }
 
     pub(super) fn emit_regexp(&mut self, dst: u8, pattern: &str, flags: u16, span: Span) -> R<()> {
-        let pattern_id = self.heap.strings.intern_str(pattern);
+        let pattern_id = self
+            .heap
+            .strings
+            .intern_utf16(&crate::parser::parser_units(pattern));
         let flag_units = regexp_flag_units(flags);
         let flag_id = self.heap.strings.intern_utf16(&flag_units);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
