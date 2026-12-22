@@ -254,6 +254,16 @@ impl<'a> Compiler<'a> {
         let argc = arg_ids.len() as u16;
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
+        if !self.temps_fit(argc.saturating_add(2)) {
+            let base = self.alloc_temps(3, span)?;
+            self.emit_super_callee(base, property, span)?;
+            self.emit_argument_array(base + 2, arg_ids, span)?;
+            let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+            self.emit_ext(ExtOp::CallSpread, u16::from(base), payload, span);
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         let base = self.alloc_temps(2 + argc, span)?;
         self.emit_super_callee(base, property, span)?;
         for (index, &arg) in arg_ids.iter().enumerate() {

@@ -112,6 +112,10 @@ impl<'a> Compiler<'a> {
         } = node.kind
             && matches!(self.arena.expr(object).kind, ExprKind::Super)
         {
+            let argc = self.arena.expr_items(args).len() as u16;
+            if !self.temps_fit(argc.saturating_add(2)) {
+                return self.emit_super_call_method(dst, MemberProp::Ident(atom), args, span);
+            }
             return self.emit_super_method_call(dst, atom, args, span);
         }
         let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);

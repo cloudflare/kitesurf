@@ -163,3 +163,17 @@ fn a_sloppy_for_in_loop_runs_its_initializer_once() {
         ),
     ]);
 }
+
+#[test]
+fn super_methods_take_more_arguments_than_there_are_registers() {
+    let zeros = vec!["0"; 300].join(",");
+    let class = format!(
+        "class A {{ m() {{ return arguments.length + this.k }} }}
+         class B extends A {{
+             constructor() {{ super(); this.k = 1 }}
+             a() {{ return super.m({zeros}) }} b() {{ return super['m']({zeros}) }}
+         }}
+         const b = new B; return [b.a(), b.b()].join()"
+    );
+    check(&[(class.as_str(), "301,301")]);
+}
