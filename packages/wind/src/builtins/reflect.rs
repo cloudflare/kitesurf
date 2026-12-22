@@ -495,8 +495,21 @@ pub(crate) fn object_set(
                 return proxy::proxy_set(vm, host, obj, atom, value, receiver);
             }
             if vm.heap.header(obj).kind == ObjectKind::Host {
-                let h = vm.heap.header(obj).host_handle();
-                return host.host_set_prop(vm, h, receiver, atom, value);
+                let handle = vm.heap.header(obj).host_handle();
+                let Some(desc) = ordinary_own_descriptor(vm, host, obj, atom)? else {
+                    current = host.host_get_proto(vm, handle)?;
+                    continue;
+                };
+                if desc_is_accessor(&desc) {
+                    let setter = desc.set.unwrap_or(Value::UNDEFINED);
+                    if !is_callable_value(vm, setter) {
+                        return Ok(false);
+                    }
+                    let _ = call_function(vm, host, setter, receiver, &[value])?;
+                    return Ok(true);
+                }
+                writable = desc.writable.unwrap_or(false);
+                break;
             }
             if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
                 if receiver.as_object() == Some(obj) {
