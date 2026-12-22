@@ -17,7 +17,9 @@ const STYLE: &str = "<style>table { border-spacing: 0; } td { padding: 0; } u { 
     .flex { display: flex; } .grid { display: grid; grid-template-columns: 90px 1fr; }\
     .left { float: left; } .rel { position: relative; height: 120px; } .abs { position: absolute; }\
     .port { overflow: auto; width: 150px; height: 60px; } .down { writing-mode: vertical-rl; }\
-    .break { white-space: pre-wrap; overflow-wrap: break-word; }</style>";
+    .break { white-space: pre-wrap; overflow-wrap: break-word; }\
+    .small { font: 10px/20px monospace; } .wrap { display: flex; flex-wrap: wrap; margin: -4px; }\
+    .wrap > div { margin: 4px; }</style>";
 
 const CASES: &[(&str, &str)] = &[
     ("block", "<p>one two three four <u>five six</u></p>"),
@@ -217,6 +219,51 @@ const CASES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Text that fits exactly, with letters of 6px, in or beside a negative margin. Both pages would
+/// agree on a wrong wrap, so each case also says how many lines its texts have, in tree order.
+const COUNTED: &[(&str, &str, &[usize])] = &[
+    (
+        "flex item, grown around a wrapping flex",
+        "<div class='flex small' style='flex-wrap:wrap;justify-content:flex-end;width:660px'>\
+         <div style='flex:1 auto;width:96px;margin-right:16px'><div class='wrap'><div>Share</div>\
+         <div><a>Improve this question</a></div><div>Follow</div></div></div>\
+         <div style='width:200px'>signature</div></div>",
+        &[1, 1, 1, 1],
+    ),
+    (
+        "flex item, shrunk around a wrapping flex",
+        "<div class='flex small' style='width:200px'><div style='flex:0 1 300px'>\
+         <div class='wrap'><div>Improve this question</div><div><a>one two three</a></div></div>\
+         </div><div style='flex:0 0 100px'>fixed</div></div>",
+        &[2, 1, 1],
+    ),
+    (
+        "grid item, in a track that grows",
+        "<div class='small' style='display:grid;grid-template-columns:minmax(60px,1fr) 100px;\
+         width:400px'><div><div class='wrap'><div>Share</div><div><a>Improve this question</a>\
+         </div></div></div><div>end</div></div>",
+        &[1, 1, 1],
+    ),
+    (
+        "flex item, stretched in a column",
+        "<div style='width:300px'><div class='flex small' style='flex-direction:column;\
+         margin:-4px'><p>one two three four five six seven eight nine eleven</p>\
+         <p style='align-self:flex-start'><a>Improve this question</a></p></div></div>",
+        &[1, 1],
+    ),
+    (
+        "block, negative margins",
+        "<div class='small' style='width:96px'><p>one</p><p style='margin:0 -4px'>\
+         <a>Improve questions</a></p></div>",
+        &[1, 1],
+    ),
+];
+
+fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let counted = COUNTED.iter().map(|&(name, body, _)| (name, body));
+    CASES.iter().copied().chain(counted)
+}
+
 fn units(rect: PhysicalRect) -> [i32; 4] {
     [rect.x, rect.y, rect.width, rect.height].map(|value| (value * 64.0).round() as i32)
 }
@@ -332,7 +379,7 @@ fn difference(body: &str, copies: bool) -> Option<String> {
 #[test]
 fn text_in_every_container_gets_the_lines_it_would_have_had() {
     let mut wrong = Vec::new();
-    for (name, body) in CASES {
+    for (name, body) in cases() {
         for (copies, label) in [(false, "first layout"), (true, "copied")] {
             let difference = difference(body, copies);
             wrong.extend(difference.map(|found| format!("{name}, {label}: {found}")));
@@ -346,11 +393,46 @@ fn text_in_most_containers_starts_without_lines() {
     // The boxes of an anonymous cell can be gone after the layout, and an absolute box is laid out
     // before its place is known, so these keep their lines. Others would prove nothing with them.
     let keeps_lines = |name: &str| name == "cell, anonymous" || name.starts_with("absolute, ");
-    let cases = CASES.iter().filter(|(name, _)| !keeps_lines(name));
+    let cases = cases().filter(|(name, _)| !keeps_lines(name));
     let shaped = cases.filter(|(_, body)| {
         let page = Page::new(&format!("{STYLE}{body}"), true);
         evicted(&page) == 0
     });
-    let shaped: Vec<&str> = shaped.map(|(name, _)| *name).collect();
+    let shaped: Vec<&str> = shaped.map(|(name, _)| name).collect();
     assert!(shaped.is_empty(), "nothing to reshape: {shaped:?}");
+}
+
+fn line_counts(page: &Page) -> Vec<usize> {
+    let tree = page.engine.fragments();
+    let found = fragments(tree).into_iter().filter_map(|id| tree.get(id));
+    let counts = found.map(|fragment| tree.lines_for(fragment).len());
+    counts.filter(|&count| count > 0).collect()
+}
+
+fn assert_link_on_one_line(page: &Page, name: &str) {
+    let link = page.select("a")[0];
+    let text = page.doc.links(link).and_then(|links| links.first_child);
+    let text = text.and_then(|text| page.doc.text(text)).expect("text");
+    let rects = page.engine.client_rects(link).into_iter();
+    let widths: Vec<i32> = rects.map(|rect| units(rect)[2]).collect();
+    assert_eq!(widths, [text.len() as i32 * 6 * 64], "{name}");
+}
+
+#[test]
+fn text_that_fits_exactly_does_not_wrap_in_a_box_with_negative_margins() {
+    for &(name, body, lines) in COUNTED {
+        let body = format!("{STYLE}{body}");
+        let kept = Page::new(&body, false);
+        assert_eq!(line_counts(&kept), lines, "{name}, never evicted");
+        assert_link_on_one_line(&kept, name);
+
+        let mut page = Page::new(&body, true);
+        let link = page.doc.links(page.select("a")[0]);
+        let around = link.and_then(|links| links.parent).expect("parent");
+        assert!(page.shape(around), "{name}: the text has no lines yet");
+        assert_link_on_one_line(&page, name);
+        page.scroll_to(5000.0);
+        assert_eq!(line_counts(&page), lines, "{name}, scrolled into view");
+        assert_link_on_one_line(&page, name);
+    }
 }
