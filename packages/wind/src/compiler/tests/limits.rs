@@ -249,6 +249,68 @@ fn duplicate_names_and_annex_b_behavior_are_unchanged() {
     );
 }
 
+fn parse_deep_source(source: String) -> Result<(), String> {
+    run_deep(move || {
+        let mut atoms = AtomTable::new();
+        parse_script(&source, &mut atoms, false)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[test]
+fn long_addition_chains_parse_and_validate_on_a_small_stack() {
+    let sum = format!("{}1", "1+".repeat(70_000));
+    parse_deep_source(sum).expect("70k sum parse");
+    let adds = format!("{}a", "a+".repeat(30_000));
+    parse_deep_source(adds.clone()).expect("30k add parse");
+    run_deep(move || {
+        let mut atoms = AtomTable::new();
+        let program = parse_script(&adds, &mut atoms, false).expect("parse");
+        let stmt = program.statements()[0];
+        let expr = match &program.arena.stmt(stmt).kind {
+            crate::parser::ast::StmtKind::Expr { expr } => *expr,
+            _ => panic!("expected expression statement"),
+        };
+        let atom_a = atoms.intern("a");
+        let atom_b = atoms.intern("b");
+        let eval_atom = atoms.intern("eval");
+        assert!(crate::compiler::scope::expr_references_any(
+            &program.arena,
+            expr,
+            &[atom_a],
+            eval_atom
+        ));
+        assert!(!crate::compiler::scope::expr_references_any(
+            &program.arena,
+            expr,
+            &[atom_b],
+            eval_atom
+        ));
+    });
+}
+
+#[test]
+fn constant_folding_and_early_errors_still_work() {
+    let (chunks, _, id) = super::compile_source("1+1").expect("compile");
+    let body = chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("resident");
+    let folded = body.code.iter().any(|&word| {
+        crate::compiler::bytecode::decode_op(word) == Opcode::LoadSmi
+            && crate::compiler::bytecode::decode_bx(word) == 2
+    });
+    assert!(folded, "1+1 folds to LoadSmi 2");
+    let error = parse_deep_source("function bad(){return (1;}".to_owned()).unwrap_err();
+    assert!(error.starts_with("SyntaxError"), "got {error}");
+    let error = parse_deep_source("let a=1; let a=2;".to_owned()).unwrap_err();
+    assert!(
+        error.contains("Identifier has already been declared"),
+        "got {error}"
+    );
+}
+
 #[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {

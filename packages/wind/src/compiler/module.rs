@@ -4,6 +4,8 @@
 
 //! ES module root compilation (imports, exports, top-level await).
 
+const MAX_FOLD_DEPTH: u32 = 512;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -440,7 +442,11 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn fold_expr(&self, expr: ExprId) -> Option<Folded> {
-        if expr.is_none() {
+        self.fold_expr_depth(expr, 0)
+    }
+
+    fn fold_expr_depth(&self, expr: ExprId, depth: u32) -> Option<Folded> {
+        if expr.is_none() || depth > MAX_FOLD_DEPTH {
             return None;
         }
         let node = self.arena.expr(expr);
@@ -455,19 +461,19 @@ impl<'a> Compiler<'a> {
                 }
                 Some(Folded::Str(SmallVec::from_slice(units)))
             }
-            ExprKind::Paren { inner } => self.fold_expr(*inner),
-            ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg),
+            ExprKind::Paren { inner } => self.fold_expr_depth(*inner, depth + 1),
+            ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg, depth),
             ExprKind::Binary { op, left, right } => {
-                let b = self.fold_expr(*right)?;
-                let a = self.fold_expr(*left)?;
+                let b = self.fold_expr_depth(*right, depth + 1)?;
+                let a = self.fold_expr_depth(*left, depth + 1)?;
                 apply_binary_const(*op, &a, &b)
             }
             _ => None,
         }
     }
 
-    fn fold_unary(&self, op: UnaryOp, arg: ExprId) -> Option<Folded> {
-        let value = self.fold_expr(arg)?;
+    fn fold_unary(&self, op: UnaryOp, arg: ExprId, depth: u32) -> Option<Folded> {
+        let value = self.fold_expr_depth(arg, depth + 1)?;
         Some(match op {
             UnaryOp::Void => Folded::Undefined,
             UnaryOp::Typeof => {

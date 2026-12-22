@@ -252,6 +252,26 @@ impl BodyScanner<'_> {
         }
     }
 
+    fn object_props(&mut self, props: Range, pending: &mut Vec<(ExprId, bool)>) {
+        let arena = self.arena;
+        for prop_id in arena.prop_items(props).iter().rev() {
+            match &arena.props[prop_id.0 as usize] {
+                PropAst::Init { key, value, .. } => {
+                    pending.push((*value, false));
+                    if let PropKey::Computed(e) = key {
+                        pending.push((*e, false));
+                    }
+                }
+                PropAst::Method { key, func, .. } => {
+                    self.prop_key(key);
+                    self.function(*func);
+                }
+                PropAst::Spread { arg } => pending.push((*arg, false)),
+                PropAst::CoverInitialized { init, .. } => pending.push((*init, false)),
+            }
+        }
+    }
+
     fn function(&mut self, id: FnId) {
         let arena = self.arena;
         let node = &arena.functions[id.0 as usize];
@@ -295,107 +315,99 @@ impl BodyScanner<'_> {
         }
     }
 
-    fn expr(&mut self, id: ExprId) {
-        if id.is_none() {
-            return;
-        }
-        let arena = self.arena;
-        let node = arena.expr(id);
-        if node.span.start >= self.max_pos {
-            return;
-        }
-        match &node.kind {
-            ExprKind::Identifier(atom) => self.note_identifier(*atom, node.span.start),
-            ExprKind::Array { elems } => {
-                for elem in arena.array_elems(*elems) {
-                    if let ArrayElem::Expr(e) = elem {
-                        self.expr(*e);
+    fn expr(&mut self, root: ExprId) {
+        let mut pending: Vec<(ExprId, bool)> = vec![(root, false)];
+        while let Some((id, _)) = pending.pop() {
+            if id.is_none() {
+                continue;
+            }
+            let arena = self.arena;
+            let node = arena.expr(id);
+            if node.span.start >= self.max_pos {
+                continue;
+            }
+            match &node.kind {
+                ExprKind::Identifier(atom) => self.note_identifier(*atom, node.span.start),
+                ExprKind::Array { elems } => {
+                    for elem in arena.array_elems(*elems) {
+                        if let ArrayElem::Expr(e) = elem {
+                            pending.push((*e, false));
+                        }
                     }
                 }
-            }
-            ExprKind::Object { props } => {
-                for prop_id in arena.prop_items(*props) {
-                    match &arena.props[prop_id.0 as usize] {
-                        PropAst::Init { key, value, .. } => {
-                            self.prop_key(key);
-                            self.expr(*value);
-                        }
-                        PropAst::Method { key, func, .. } => {
-                            self.prop_key(key);
-                            self.function(*func);
-                        }
-                        PropAst::Spread { arg } => self.expr(*arg),
-                        PropAst::CoverInitialized { init, .. } => self.expr(*init),
+                ExprKind::Object { props } => self.object_props(*props, &mut pending),
+                ExprKind::Template { parts } => self.template(*parts),
+                ExprKind::TaggedTemplate { tag, parts } => {
+                    self.template(*parts);
+                    pending.push((*tag, false));
+                }
+                ExprKind::Function(func) | ExprKind::Arrow(func) => self.function(*func),
+                ExprKind::Class(class) => self.class(*class),
+                ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => {
+                    pending.push((*arg, false))
+                }
+                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                    pending.push((*right, false));
+                    pending.push((*left, false));
+                }
+                ExprKind::Assign { target, value, .. } => {
+                    pending.push((*value, false));
+                    pending.push((*target, false));
+                }
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } => {
+                    pending.push((*alternate, false));
+                    pending.push((*consequent, false));
+                    pending.push((*test, false));
+                }
+                ExprKind::Sequence { items } => {
+                    for &e in arena.expr_items(*items).iter().rev() {
+                        pending.push((e, false));
                     }
                 }
-            }
-            ExprKind::Template { parts } => self.template(*parts),
-            ExprKind::TaggedTemplate { tag, parts } => {
-                self.expr(*tag);
-                self.template(*parts);
-            }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => self.function(*func),
-            ExprKind::Class(class) => self.class(*class),
-            ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => self.expr(*arg),
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.expr(*left);
-                self.expr(*right);
-            }
-            ExprKind::Assign { target, value, .. } => {
-                self.expr(*target);
-                self.expr(*value);
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expr(*test);
-                self.expr(*consequent);
-                self.expr(*alternate);
-            }
-            ExprKind::Sequence { items } => {
-                for &e in arena.expr_items(*items) {
-                    self.expr(e);
+                ExprKind::Member {
+                    object, property, ..
+                } => {
+                    if let MemberProp::Expr(e) = property {
+                        pending.push((*e, false));
+                    }
+                    pending.push((*object, false));
                 }
+                ExprKind::Call { callee, args, .. } => {
+                    let mut id = *callee;
+                    while let ExprKind::Paren { inner } = arena.expr(id).kind {
+                        id = inner;
+                    }
+                    if matches!(arena.expr(id).kind, ExprKind::Identifier(atom) if atom == self.eval_atom)
+                    {
+                        self.tracker.note_all(node.span.start);
+                    }
+                    for &a in arena.expr_items(*args).iter().rev() {
+                        pending.push((a, false));
+                    }
+                    pending.push((*callee, false));
+                }
+                ExprKind::New { callee, args } => {
+                    for &a in arena.expr_items(*args).iter().rev() {
+                        pending.push((a, false));
+                    }
+                    pending.push((*callee, false));
+                }
+                ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } => {
+                    pending.push((*arg, false))
+                }
+                ExprKind::Await { arg } => pending.push((*arg, false)),
+                ExprKind::ImportCall { args } => {
+                    for &a in arena.expr_items(*args).iter().rev() {
+                        pending.push((a, false));
+                    }
+                }
+                ExprKind::Paren { inner } => pending.push((*inner, false)),
+                _ => {}
             }
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                self.expr(*object);
-                if let MemberProp::Expr(e) = property {
-                    self.expr(*e);
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                let mut id = *callee;
-                while let ExprKind::Paren { inner } = arena.expr(id).kind {
-                    id = inner;
-                }
-                if matches!(arena.expr(id).kind, ExprKind::Identifier(atom) if atom == self.eval_atom)
-                {
-                    self.tracker.note_all(node.span.start);
-                }
-                self.expr(*callee);
-                for &a in arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::New { callee, args } => {
-                self.expr(*callee);
-                for &a in arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } => self.expr(*arg),
-            ExprKind::Await { arg } => self.expr(*arg),
-            ExprKind::ImportCall { args } => {
-                for &a in arena.expr_items(*args) {
-                    self.expr(a);
-                }
-            }
-            ExprKind::Paren { inner } => self.expr(*inner),
-            _ => {}
         }
     }
 }

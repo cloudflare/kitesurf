@@ -27,6 +27,8 @@ use crate::value::{ChunkId, Value};
 
 mod scope_ops;
 
+const MAX_FOLD_DEPTH: u32 = 512;
+
 /// Max normal register index (255 is reserved for the compare fallback scratch).
 pub(crate) const MAX_LOCAL_REG: u16 = 255;
 
@@ -767,6 +769,13 @@ impl<'a> Compiler<'a> {
 
     /// Evaluates a side-effect-free constant expression for `owner`.
     pub(crate) fn eval_const_expr(&mut self, expr: ExprId, owner: usize) -> Option<Value> {
+        self.eval_const_expr_depth(expr, owner, 0)
+    }
+
+    fn eval_const_expr_depth(&mut self, expr: ExprId, owner: usize, depth: u32) -> Option<Value> {
+        if depth > MAX_FOLD_DEPTH {
+            return None;
+        }
         let arena = self.arena;
         let node = arena.expr(expr);
         let at = node.span.start;
@@ -774,15 +783,15 @@ impl<'a> Compiler<'a> {
             ExprKind::Number(number) => Some(Value::from_number(number)),
             ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
             ExprKind::Null => Some(Value::NULL),
-            ExprKind::Paren { inner } => self.eval_const_expr(inner, owner),
+            ExprKind::Paren { inner } => self.eval_const_expr_depth(inner, owner, depth + 1),
             ExprKind::Identifier(atom) => self.const_binding_value_from(owner, atom, at),
             ExprKind::Unary { op, arg } => {
-                let value = self.eval_const_expr(arg, owner)?;
+                let value = self.eval_const_expr_depth(arg, owner, depth + 1)?;
                 eval_const_unary(op, value)
             }
             ExprKind::Binary { op, left, right } => {
-                let left = self.eval_const_expr(left, owner)?;
-                let right = self.eval_const_expr(right, owner)?;
+                let left = self.eval_const_expr_depth(left, owner, depth + 1)?;
+                let right = self.eval_const_expr_depth(right, owner, depth + 1)?;
                 eval_const_binary(op, left, right)
             }
             _ => None,

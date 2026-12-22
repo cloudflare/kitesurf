@@ -714,101 +714,100 @@ impl Validator<'_> {
     }
 
     fn visit_expr(&mut self, id: ExprId, target: bool) -> Result<(), JsError> {
-        if id.is_none() {
-            return Ok(());
+        let mut pending: Vec<(ExprId, bool)> = vec![(id, target)];
+        while let Some((id, target)) = pending.pop() {
+            if id.is_none() {
+                continue;
+            }
+            let node = self.arena.expr(id);
+            match &node.kind {
+                ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::RegExp { .. }
+                | ExprKind::Boolean(_)
+                | ExprKind::Null
+                | ExprKind::This
+                | ExprKind::Super
+                | ExprKind::Identifier(_)
+                | ExprKind::MetaProperty { .. } => {}
+                ExprKind::PrivateName(atom) => self.check_private_declared(*atom, node.span)?,
+                ExprKind::Array { elems } => self.visit_array(elems, target)?,
+                ExprKind::Object { props } => self.visit_object(props, target, node.span)?,
+                ExprKind::Template { parts } => self.visit_template(*parts)?,
+                ExprKind::TaggedTemplate { tag, parts } => {
+                    self.visit_template(*parts)?;
+                    pending.push((*tag, false));
+                }
+                ExprKind::Function(func) | ExprKind::Arrow(func) => self.visit_function(*func)?,
+                ExprKind::Class(class) => self.visit_class(*class)?,
+                ExprKind::Unary { arg, .. }
+                | ExprKind::Update { arg, .. }
+                | ExprKind::Await { arg } => pending.push((*arg, false)),
+                ExprKind::Spread { arg } => pending.push((*arg, target)),
+                ExprKind::Yield { arg, .. } => {
+                    if !arg.is_none() {
+                        pending.push((*arg, false));
+                    }
+                }
+                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                    pending.push((*right, false));
+                    pending.push((*left, false));
+                }
+                ExprKind::Assign {
+                    op,
+                    target: lhs,
+                    value,
+                } => {
+                    let is_assign = *op == super::super::AssignOp::Assign;
+                    pending.push((*value, false));
+                    pending.push((*lhs, is_assign));
+                }
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } => {
+                    pending.push((*alternate, false));
+                    pending.push((*consequent, false));
+                    pending.push((*test, false));
+                }
+                ExprKind::Sequence { items } => {
+                    for &item in self.arena.expr_items(*items).iter().rev() {
+                        pending.push((item, false));
+                    }
+                }
+                ExprKind::Member {
+                    object, property, ..
+                } => {
+                    if let MemberProp::Expr(expr) = property {
+                        pending.push((*expr, false));
+                    } else if let MemberProp::Private(atom) = property {
+                        self.check_private_declared(*atom, node.span)?;
+                    }
+                    pending.push((*object, false));
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    for &arg in self.arena.expr_items(*args).iter().rev() {
+                        pending.push((arg, false));
+                    }
+                    pending.push((*callee, false));
+                }
+                ExprKind::New { callee, args } => {
+                    for &arg in self.arena.expr_items(*args).iter().rev() {
+                        pending.push((arg, false));
+                    }
+                    pending.push((*callee, false));
+                }
+                ExprKind::ImportCall { args } => {
+                    for &arg in self.arena.expr_items(*args).iter().rev() {
+                        pending.push((arg, false));
+                    }
+                }
+                ExprKind::Paren { inner } => pending.push((*inner, false)),
+            }
         }
-        let node = self.arena.expr(id);
-        match &node.kind {
-            ExprKind::Number(_)
-            | ExprKind::BigInt(_)
-            | ExprKind::String(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::Super
-            | ExprKind::Identifier(_)
-            | ExprKind::MetaProperty { .. } => Ok(()),
-            ExprKind::PrivateName(atom) => self.check_private_declared(*atom, node.span),
-            ExprKind::Array { elems } => self.visit_array(elems, target),
-            ExprKind::Object { props } => self.visit_object(props, target, node.span),
-            ExprKind::Template { parts } => self.visit_template(*parts),
-            ExprKind::TaggedTemplate { tag, parts } => {
-                self.visit_expr(*tag, false)?;
-                self.visit_template(*parts)
-            }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => self.visit_function(*func),
-            ExprKind::Class(class) => self.visit_class(*class),
-            ExprKind::Unary { arg, .. }
-            | ExprKind::Update { arg, .. }
-            | ExprKind::Await { arg } => self.visit_expr(*arg, false),
-            ExprKind::Spread { arg } => self.visit_expr(*arg, target),
-            ExprKind::Yield { arg, .. } => {
-                if !arg.is_none() {
-                    self.visit_expr(*arg, false)?;
-                }
-                Ok(())
-            }
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.visit_expr(*left, false)?;
-                self.visit_expr(*right, false)
-            }
-            ExprKind::Assign {
-                op,
-                target: lhs,
-                value,
-            } => {
-                let is_assign = *op == super::super::AssignOp::Assign;
-                self.visit_expr(*lhs, is_assign)?;
-                self.visit_expr(*value, false)
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.visit_expr(*test, false)?;
-                self.visit_expr(*consequent, false)?;
-                self.visit_expr(*alternate, false)
-            }
-            ExprKind::Sequence { items } => {
-                for &item in self.arena.expr_items(*items) {
-                    self.visit_expr(item, false)?;
-                }
-                Ok(())
-            }
-            ExprKind::Member {
-                object, property, ..
-            } => {
-                self.visit_expr(*object, false)?;
-                match property {
-                    MemberProp::Expr(expr) => self.visit_expr(*expr, false),
-                    MemberProp::Private(atom) => self.check_private_declared(*atom, node.span),
-                    MemberProp::Ident(_) => Ok(()),
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                self.visit_expr(*callee, false)?;
-                for &arg in self.arena.expr_items(*args) {
-                    self.visit_expr(arg, false)?;
-                }
-                Ok(())
-            }
-            ExprKind::New { callee, args } => {
-                self.visit_expr(*callee, false)?;
-                for &arg in self.arena.expr_items(*args) {
-                    self.visit_expr(arg, false)?;
-                }
-                Ok(())
-            }
-            ExprKind::ImportCall { args } => {
-                for &arg in self.arena.expr_items(*args) {
-                    self.visit_expr(arg, false)?;
-                }
-                Ok(())
-            }
-            ExprKind::Paren { inner } => self.visit_expr(*inner, false),
-        }
+        Ok(())
     }
 
     fn visit_array(&mut self, elems: &Range, target: bool) -> Result<(), JsError> {
