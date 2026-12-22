@@ -717,12 +717,27 @@ pub(crate) fn point_in_clipping_ancestors(
     hit_point: PhysicalPoint,
     scroll: &ScrollState,
 ) -> bool {
-    let mut current = tree.get(frag_id).and_then(|f| f.parent);
+    let Some(fragment) = tree.get(frag_id) else {
+        return false;
+    };
+    let is_fixed = |candidate: &crate::fragment::Fragment| {
+        candidate.is_fixed_position()
+            || (candidate.offset_root() && candidate.is_positioned() && !candidate.is_body())
+    };
+    let mut fixed_skip = is_fixed(fragment);
+    let mut current = fragment.parent;
     while let Some(id) = current {
         let Some(ancestor) = tree.get(id) else {
             break;
         };
-        if ancestor.clips_overflow() {
+        if tree.root() == Some(id) {
+            break;
+        }
+        let ancestor_fixed = is_fixed(ancestor);
+        if fixed_skip && tree.transform(id).is_some() {
+            fixed_skip = false;
+        }
+        if ancestor.clips_overflow() && !fixed_skip {
             let Some(matrix) = fragment_to_viewport(tree, id, Some(scroll)) else {
                 return false;
             };
@@ -737,6 +752,9 @@ pub(crate) fn point_in_clipping_ancestors(
             if !rect_contains(clip_rect, hit_point) {
                 return false;
             }
+        }
+        if ancestor_fixed {
+            fixed_skip = true;
         }
         current = ancestor.parent;
     }

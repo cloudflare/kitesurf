@@ -131,6 +131,28 @@ fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
 }
 
+fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
+    let root = doc.root();
+    let mut current = Some(node);
+    let mut steps = 0usize;
+    while let Some(id) = current {
+        if id == root {
+            return true;
+        }
+        steps += 1;
+        if steps > 100_000 {
+            return false;
+        }
+        let Some(links) = doc.links(id) else {
+            return false;
+        };
+        current = links
+            .parent
+            .or_else(|| doc.shadow_root_data(id).map(|data| data.host));
+    }
+    false
+}
+
 fn has_dirty_form_control(doc: &Document) -> bool {
     doc.iter_nodes().any(|(node, _)| {
         doc.is_layout_dirty(node)
@@ -204,7 +226,7 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
-        self.capture_scroll_offsets();
+        let page_scroll = self.capture_scroll_offsets();
         std::mem::swap(&mut self.fragments, &mut self.prev_fragments);
         self.round_backup.restore(&mut self.prev_fragments);
         self.fragments.clear();
@@ -276,7 +298,7 @@ impl LayoutEngine {
             self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
             &mut self.round_backup,
         );
-        self.restore_scroll_offsets();
+        self.restore_scroll_offsets(doc, page_scroll);
         self.cache_hits = hits;
         self.cache_misses = misses;
         self.has_laid_out = true;
@@ -298,10 +320,9 @@ impl LayoutEngine {
         }
     }
 
-    fn capture_scroll_offsets(&mut self) {
-        let Some(root) = self.fragments.root() else {
-            return;
-        };
+    fn capture_scroll_offsets(&mut self) -> Option<PhysicalPoint> {
+        let root = self.fragments.root()?;
+        let page_scroll = self.scroll.get(root);
         let mut updates = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -319,29 +340,44 @@ impl LayoutEngine {
                 self.scroll_by_node.remove(&node);
             }
         }
+        Some(page_scroll)
     }
 
-    fn restore_scroll_offsets(&mut self) {
+    fn restore_scroll_offsets(&mut self, doc: &Document, page_scroll: Option<PhysicalPoint>) {
+        self.scroll = ScrollState::default();
         let entries: Vec<(NodeId, BoxId, PhysicalPoint)> = self
             .scroll_by_node
             .iter()
             .map(|(&node, &(box_id, offset))| (node, box_id, offset))
             .collect();
+        let mut dropped = Vec::new();
         for (node, box_id, offset) in entries {
             let id = self
                 .fragments
                 .fragments_for_node(node)
                 .first()
                 .copied()
-                .or_else(|| self.fragments.inline_fragment_for_node(node))
-                .unwrap_or_else(|| {
-                    self.fragments.alloc_fragment(FragmentInit::new(
-                        box_id,
-                        Some(node),
-                        PhysicalRect::default(),
-                    ))
-                });
+                .or_else(|| self.fragments.inline_fragment_for_node(node));
+            if let Some(id) = id {
+                self.scroll.set(id, offset);
+                continue;
+            }
+            if !node_connected_to_document(doc, node) {
+                dropped.push(node);
+                continue;
+            }
+            let id = self.fragments.alloc_fragment(FragmentInit::new(
+                box_id,
+                Some(node),
+                PhysicalRect::default(),
+            ));
             self.scroll.set(id, offset);
+        }
+        for node in dropped {
+            self.scroll_by_node.remove(&node);
+        }
+        if let (Some(root), Some(page_scroll)) = (self.fragments.root(), page_scroll) {
+            self.scroll.set(root, page_scroll);
         }
     }
 

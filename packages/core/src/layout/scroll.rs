@@ -319,7 +319,7 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
     let root_origin = query::absolute_layout_rect(tree, start).map_or((0.0, 0.0), |r| (r.x, r.y));
     let (mut max_x, mut max_y) = (viewport.width, viewport.height);
     let mut min_x = 0.0f32;
-    let mut stack: Vec<FragmentId> = tree.children(start).collect();
+    let mut stack: Vec<FragmentId> = vec![start];
     let mut visited = 0usize;
     while let Some(id) = stack.pop() {
         visited += 1;
@@ -352,7 +352,7 @@ fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
             max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
             max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
         }
-        if !fragment.clips_overflow() {
+        if id == start || !fragment.clips_overflow() {
             stack.extend(tree.children(id));
         }
     }
