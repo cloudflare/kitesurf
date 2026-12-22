@@ -289,9 +289,13 @@ pub(super) const CURRENCIES: &str = "AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD INR
 const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/Nairobi America/Chicago America/Denver America/Los_Angeles America/Mexico_City America/New_York America/Sao_Paulo America/Toronto Asia/Bangkok Asia/Dubai Asia/Hong_Kong Asia/Jakarta Asia/Kolkata Asia/Manila Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Taipei Asia/Tokyo Australia/Melbourne Australia/Sydney Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Amsterdam Europe/Berlin Europe/Brussels Europe/Dublin Europe/Lisbon Europe/London Europe/Madrid Europe/Moscow Europe/Paris Europe/Rome Europe/Stockholm Europe/Vienna Europe/Warsaw Europe/Zurich Pacific/Auckland Pacific/Honolulu UTC";
 
 #[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); values.sort_unstable(); values }
-#[rustfmt::skip] fn pair_lookup(table: &str, key: &str) -> Option<String> {
-    for pair in table.split_ascii_whitespace() { if let Some((name, value)) = pair.split_once('=') && name == key { return Some(value.to_owned()) } }
-    None
+type AliasIndex = std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, &'static str>>;
+static LANGUAGE_INDEX: AliasIndex = AliasIndex::new();
+static REGION_INDEX: AliasIndex = AliasIndex::new();
+/// Finds `key` in a table of `name=value` pairs, which the first call indexes.
+fn pair_lookup(index: &AliasIndex, table: &'static str, key: &str) -> Option<String> {
+    let pairs = || table.split_ascii_whitespace().filter_map(|pair| pair.split_once('='));
+    index.get_or_init(|| pairs().collect()).get(key).map(|&value| value.to_owned())
 }
 #[rustfmt::skip] fn complete_tag_mapping(tag: &str) -> Option<&'static str> { match tag { "art-lojban" => Some("jbo"), "cel-gaulish" => Some("xtg"), "zh-guoyu" => Some("zh"), "zh-hakka" => Some("hak"), "zh-xiang" => Some("hsn"), "sgn-gr" => Some("gss"), _ => None } }
 #[rustfmt::skip] fn complex_region(region: &str, language: &str, script: Option<&str>) -> Option<String> {
@@ -470,7 +474,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
 }
 #[rustfmt::skip] fn canonicalize_language(loc: &mut LocaleId) {
     let language = loc.language.as_str();
-    if let Some(mapped) = pair_lookup(LANGUAGE_ALIASES, language) { loc.language = mapped; return }
+    if let Some(mapped) = pair_lookup(&LANGUAGE_INDEX, LANGUAGE_ALIASES, language) { loc.language = mapped; return }
     let mapped = match language {
         "cnr" => Some(("sr", None, Some("ME"))), "drw" | "prs" | "tnf" => Some(("fa", None, Some("AF"))),
         "hbs" | "sh" => Some(("sr", Some("Latn"), None)), "swc" => Some(("sw", None, Some("CD"))), _ => None,
@@ -484,7 +488,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
 #[rustfmt::skip] fn canonicalize_region(loc: &mut LocaleId) {
     let Some(region) = loc.region.clone() else { return };
     let script = loc.script.clone();
-    if let Some(mapped) = pair_lookup(REGION_ALIASES, &region) { loc.region = Some(mapped); }
+    if let Some(mapped) = pair_lookup(&REGION_INDEX, REGION_ALIASES, &region) { loc.region = Some(mapped); }
     else if let Some(mapped) = complex_region(&region, &loc.language, script.as_deref()) { loc.region = Some(mapped); }
 }
 #[rustfmt::skip] fn canonicalize_variants(loc: &mut LocaleId) {
