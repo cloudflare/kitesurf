@@ -268,6 +268,65 @@ fn object_literal_shorthand_is_not_a_prototype_setter() {
 }
 
 #[test]
+fn duplicate_proto_in_object_literal_bails() {
+    for source in [
+        "({__proto__: 1, __proto__: 2})",
+        "({__proto__: 1, \"__proto__\": 2})",
+        "({ \"__proto__\": 1, __proto__: 2, __proto__: 3})",
+        "({a: {__proto__: 1, __proto__: 2}})",
+    ] {
+        assert!(run_single(source).is_none(), "{source}");
+        let error = run_ast(source).unwrap_err();
+        assert!(error.starts_with("SyntaxError:"), "{source}: {error}");
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, crate::ErrorKind::SyntaxError, "{source}");
+    }
+    for (source, expected, evaluated) in [
+        (
+            "var o = {__proto__: 1, ['__proto__']: 2}; \
+             Object.getPrototypeOf(o) === Object.prototype",
+            "btrue",
+            "true",
+        ),
+        (
+            "var o = {['__proto__']: 1, __proto__: 2}; Object.keys(o).join()",
+            "s__proto__",
+            "__proto__",
+        ),
+        (
+            "var __proto__ = 1, o = {__proto__, __proto__: 2}; o.__proto__",
+            "i1",
+            "1",
+        ),
+        (
+            "var o = {__proto__: 1, get __proto__(){ return 1 }}; o.__proto__",
+            "i1",
+            "1",
+        ),
+        (
+            "var o = {__proto__: 1, *__proto__(){}}; typeof o.__proto__",
+            "sfunction",
+            "function",
+        ),
+        (
+            "var o = {__proto__: null}; Object.getPrototypeOf(o) === null",
+            "btrue",
+            "true",
+        ),
+    ] {
+        assert_eq!(run_ast(source).as_deref(), Ok(expected), "{source}");
+        assert_eq!(
+            crate::eval_fresh(source).as_deref(),
+            Ok(evaluated),
+            "{source}"
+        );
+        if let Some(result) = run_single(source) {
+            assert_eq!(result.as_deref(), Ok(expected), "{source}");
+        }
+    }
+}
+
+#[test]
 fn object_literal_numeric_keys_format_like_es() {
     for (source, expected) in [
         ("Object.keys({1e21: 1})[0]", "s1e+21"),

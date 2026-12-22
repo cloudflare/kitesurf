@@ -176,6 +176,7 @@ impl SinglePass<'_> {
             None => self.alloc_temp()?,
         };
         self.emit_abx(Opcode::NewObject, res, class << 14, span);
+        let mut proto_seen = false;
         loop {
             if self.at_p(P::RBrace) {
                 break;
@@ -226,6 +227,10 @@ impl SinglePass<'_> {
                         value
                     };
                     if self.atoms.resolve(atom) == Some("__proto__") {
+                        if proto_seen {
+                            return Err(());
+                        }
+                        proto_seen = true;
                         let scratch = self.alloc_temp()?;
                         let payload = u32::from(res) | (u32::from(value) << 8);
                         self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, prop_span);
