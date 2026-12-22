@@ -38,3 +38,48 @@ test("generateKey accepts a Set of key usages", async ({ page, cdpSession }) => 
     type: "secret",
   });
 }, 60_000);
+
+const RUN_KEYS = `(async () => {
+  const subtle = crypto.subtle;
+  const out = {};
+  const run = async (name, work) => {
+    try {
+      out[name] = await work();
+    } catch (e) {
+      out[name] = e.name + ": " + e.message;
+    }
+  };
+  const raw = new Uint8Array(16).fill(7);
+  const hmac = { name: "HMAC", hash: "SHA-256" };
+  await run("raw", async () => (await subtle.importKey("raw", raw, hmac, false, ["sign"])).usages);
+  await run("jwk", async () => {
+    const jwk = { kty: "oct", k: "BwcHBwcHBwcHBwcHBwcHBw", alg: "HS256", key_ops: ["sign"], ext: true };
+    return (await subtle.importKey("jwk", jwk, hmac, true, ["sign"])).usages;
+  });
+  await run("derive", async () => {
+    const base = await subtle.importKey("raw", raw, "PBKDF2", false, ["deriveKey"]);
+    const how = { name: "PBKDF2", hash: "SHA-256", salt: raw, iterations: 1 };
+    const aes = { name: "AES-GCM", length: 128 };
+    return (await subtle.deriveKey(how, base, aes, false, ["encrypt"])).usages;
+  });
+  await run("unwrap", async () => {
+    const kw = await subtle.importKey("raw", raw, "AES-KW", false, ["wrapKey", "unwrapKey"]);
+    const key = await subtle.importKey("raw", raw, "AES-GCM", true, ["encrypt"]);
+    const wrapped = await subtle.wrapKey("raw", key, kw, "AES-KW");
+    return (await subtle.unwrapKey("raw", wrapped, kw, "AES-KW", "AES-GCM", true, ["encrypt"])).usages;
+  });
+  await run("missing", () => subtle.importKey("raw", raw, hmac, false));
+  return JSON.stringify(out);
+})()`;
+
+test("keys take usages from an array of a script that Wind runs", async ({ page }) => {
+  await setContent(page, "<body></body>", { waitUntil: "domcontentloaded" });
+  const report = await page.evaluate(async (source) => String(await (0, eval)(source)), RUN_KEYS);
+  expect(JSON.parse(report)).toEqual({
+    raw: ["sign"],
+    jwk: ["sign"],
+    derive: ["encrypt"],
+    unwrap: ["encrypt"],
+    missing: expect.stringMatching(/^TypeError: /),
+  });
+}, 60_000);

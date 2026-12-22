@@ -224,6 +224,37 @@ type KeyUsageInput = Iterable<string> | ArrayLike<string>;
 // workerd requires keyUsages to be a real Array; pages pass Sets and array-likes.
 const toKeyUsages = (value: KeyUsageInput): string[] => Array.from(value);
 
+// The methods other than generateKey that take key usages, with the position of that argument.
+const KEY_USAGE_ARGUMENTS = [
+  ["importKey", 4],
+  ["deriveKey", 4],
+  ["unwrapKey", 6],
+] as const;
+
+// Gives a method of SubtleCrypto the arrays that workerd requires. An array of a script that runs
+// in Wind arrives here as a proxy.
+const withKeyUsageArrays = (
+  name: string,
+  native: (...args: unknown[]) => Promise<unknown>,
+  usagesAt: number,
+): ((...args: unknown[]) => Promise<unknown>) => {
+  const method = async (...args: unknown[]): Promise<unknown> => {
+    const usages = args[usagesAt];
+    if (usages !== null && typeof usages === "object") {
+      args[usagesAt] = toKeyUsages(usages as KeyUsageInput);
+    }
+    const key = args[1];
+    if (name === "importKey" && args[0] === "jwk" && key !== null && typeof key === "object") {
+      const keyOps = (key as JsonWebKey).key_ops;
+      if (Array.isArray(keyOps)) args[1] = { ...key, key_ops: Array.from(keyOps) };
+    }
+    return native(...args);
+  };
+  Object.defineProperty(method, "name", { value: name, configurable: true });
+  Object.defineProperty(method, "length", { value: usagesAt + 1, configurable: true });
+  return method;
+};
+
 type PageNavigator = ShimNavigator & {
   userAgentData?: unknown;
   webdriver?: unknown;
@@ -1327,6 +1358,9 @@ export function installGlobals(
           "unwrapKey",
         ]) {
           installBoundShadow(subtle, methodName, subtle);
+        }
+        for (const [name, usagesAt] of KEY_USAGE_ARGUMENTS) {
+          subtle[name] = withKeyUsageArrays(name, subtle[name], usagesAt);
         }
 
         {
