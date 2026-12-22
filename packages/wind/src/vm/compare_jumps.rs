@@ -5,20 +5,19 @@
 //! Comparisons that only decide where to continue. Most conditions test a value against a
 //! constant, so loading it, comparing and jumping would be three instructions for one test.
 
-use super::dispatch_cold::{CompareVerdict, Pin, compare_fast, strict_eq_fast};
+use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
 use super::{OpResult, Vm, exception, ops};
 use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH};
 use crate::host::HostHooks;
 use crate::value::Value;
 
-impl Pin {
-    /// Reads the second word of the instruction at `ipc`.
-    #[inline(always)]
-    pub(super) fn second_word(&self, ipc: u32) -> u32 {
-        // SAFETY: verify_chunk bounds both words of every instruction that has two, and the
-        // active frame pins the code of its chunk.
-        unsafe { *self.code.add(ipc as usize + 1) }
-    }
+/// Reads the second word of the instruction at `ipc`. Only instructions that have two may ask
+/// for it, as the last instruction of a function has nothing after it.
+#[inline(always)]
+pub(super) fn second_word(ipc: *const u32) -> u32 {
+    // SAFETY: verify_chunk bounds both words of every instruction that has two, and the
+    // active frame pins the code of its chunk.
+    unsafe { *ipc.add(1) }
 }
 
 /// Whether `value` is the constant of a `CmpPrimJmp`. Each of them has only one bit pattern.
@@ -84,105 +83,83 @@ pub(super) fn compare_slow(
     }
 }
 
-macro_rules! fused_cmp_arm {
-    ($vm:expr, $host:expr, $pin:expr, $cmp:expr, $word:expr, $ipc:expr, $pc:expr, $chunk:expr,
-     $base:expr, $back_edges:expr, $threshold:expr) => {{
-        let left = $pin.reg($base + usize::from(decode_a($word)));
-        let right = $pin.reg($base + usize::from(decode_b($word)));
-        match compare_verdict($vm, $host, $cmp, left, right, $ipc) {
+/// Turns the verdict of a slow comparison into its result. An operand can have a `valueOf`, so
+/// the registers may have moved and the loop may have to continue at a handler.
+macro_rules! settle_verdict {
+    ($vm:expr, $pin:expr, $pc:expr, $verdict:expr) => {
+        match $verdict {
             CompareVerdict::Bool(result) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                if !result {
-                    let imm = i32::from(decode_imm8($word));
-                    jump_delta!(
-                        $vm,
-                        $host,
-                        $pin,
-                        $ipc,
-                        imm,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                }
+                $pin.regs = Pin::registers($vm);
+                result
             }
-            CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
+            CompareVerdict::Caught => {
+                resume_top!($vm, $pin, $pc);
+                continue;
+            }
             CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
+        }
+    };
+}
+
+macro_rules! fused_cmp_arm {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let right = $pin.reg(usize::from(decode_b($word)));
+        let result = match compare_values($vm, $test, left, right) {
+            Some(result) => result,
+            None => {
+                let ipc = $pin.index($ipc);
+                let verdict = compare_slow($vm, $host, $test, left, right, ipc);
+                settle_verdict!($vm, $pin, $pc, verdict)
+            }
+        };
+        if !result {
+            let delta = i32::from(decode_imm8($word));
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
         }
     }};
 }
 
 macro_rules! imm_cmp_arm {
-    ($cmp:expr, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr, $chunk:expr,
-     $base:expr, $back_edges:expr, $threshold:expr) => {{
-        let left = $pin.reg($base + usize::from(decode_a($word)));
-        let imm = i32::from(decode_bx($word));
-        let delta = super::sign_extend_24($pin.second_word($ipc)) as i32;
-        $pc = $ipc + 2;
-        match compare_verdict($vm, $host, $cmp, left, Value::from_i32(imm), $ipc) {
-            CompareVerdict::Bool(result) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                if !result {
-                    jump_delta!(
-                        $vm,
-                        $host,
-                        $pin,
-                        $ipc,
-                        delta,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                }
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let right = Value::from_i32(i32::from(decode_bx($word)));
+        let delta = super::sign_extend_24(second_word($ipc)) as i32;
+        $pc = $ipc.wrapping_add(2);
+        let result = match compare_values($vm, $test, left, right) {
+            Some(result) => result,
+            None => {
+                let ipc = $pin.index($ipc);
+                let verdict = compare_slow($vm, $host, $test, left, right, ipc);
+                settle_verdict!($vm, $pin, $pc, verdict)
             }
-            CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
+        };
+        if !result {
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
         }
     }};
 }
 
 macro_rules! test_jump_arm {
-    ($vm:expr, $host:expr, $pin:expr, $right:expr, $word:expr, $ipc:expr, $pc:expr, $chunk:expr,
-     $base:expr, $back_edges:expr, $threshold:expr) => {{
-        let left = $pin.reg($base + usize::from(decode_a($word)));
-        let payload = $pin.second_word($ipc);
+    ($vm:expr, $host:expr, $pin:expr, $right:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
+     $back_edges:expr) => {{
+        let left = $pin.reg(usize::from(decode_a($word)));
+        let payload = second_word($ipc);
         let test = CompareTest::from_payload(payload).unwrap_or(CompareTest::StrictEq);
-        $pc = $ipc + 2;
+        $pc = $ipc.wrapping_add(2);
         let result = match compare_values($vm, test, left, $right) {
             Some(result) => result,
-            None => match compare_slow($vm, $host, test, left, $right, $ipc) {
-                CompareVerdict::Bool(result) => {
-                    $pin.reload_regs($vm);
-                    $pin.reload_cells($vm);
-                    result
-                }
-                CompareVerdict::Caught => {
-                    reload_top!($vm, $pin, $pc, $chunk, $base);
-                    continue;
-                }
-                CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
-            },
+            None => {
+                let ipc = $pin.index($ipc);
+                let verdict = compare_slow($vm, $host, test, left, $right, ipc);
+                settle_verdict!($vm, $pin, $pc, verdict)
+            }
         };
         if result == (payload & JUMP_WHEN_TRUE != 0) {
             let delta = super::sign_extend_24(payload) as i32;
-            jump_delta!(
-                $vm,
-                $host,
-                $pin,
-                $ipc,
-                delta,
-                $pc,
-                $chunk,
-                $base,
-                $back_edges,
-                $threshold
-            );
+            jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
         }
     }};
 }

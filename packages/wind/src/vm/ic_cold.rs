@@ -462,14 +462,17 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 #[allow(clippy::too_many_arguments)]
 /// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
 /// the loop continue there.
+#[inline(never)]
 pub(crate) fn read_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
     let dest = decode_a(word);
     if let Some(cache) = load_ic(vm, chunk, ic_index) {
@@ -568,6 +571,7 @@ pub(crate) fn get_prop_ic(
     }
 }
 
+#[inline(never)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -597,6 +601,7 @@ pub(crate) fn get_elem_slow(
     }
 }
 
+#[inline(never)]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -650,15 +655,18 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
     existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
+#[inline(never)]
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     target: Value,
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(

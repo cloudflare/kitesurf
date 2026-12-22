@@ -5,9 +5,9 @@
 //! Returns that stay in the interpreter loop. The frame of the caller has everything the loop
 //! needs to go on, so a plain return reads two frames and little else.
 
-use crate::value::{ChunkId, Value};
+use crate::value::Value;
 
-use super::super::dispatch_cold::Pin;
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
     FRAME_IS_SAMPLED, FRAME_IS_SUPER, NO_RESULT,
@@ -18,43 +18,30 @@ use super::{chunk_is_derived_ctor, instance};
 /// Frames that return to Rust. The loop ends with them.
 const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR;
 
-/// Returns `value` to a caller in the same loop. `false` leaves everything as it was, and
-/// `return_value` takes over.
+/// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
+/// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
-pub(crate) fn fast_return(
-    vm: &mut Vm,
-    pin: &mut Pin,
-    value: Value,
-    pc: &mut u32,
-    chunk_id: &mut ChunkId,
-    reg_base: &mut usize,
-) -> bool {
+pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
     let [.., caller, frame] = vm.frames.as_slice() else {
-        return false;
+        return None;
     };
     let (caller, frame) = (*caller, *frame);
     let mut value = value;
     if frame.flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD) != 0 {
         if frame.flags & LEAVES_LOOP != 0 {
-            return false;
+            return None;
         }
-        match finish_unusual(vm, value) {
-            Some(result) => value = result,
-            None => return false,
-        }
+        value = finish_unusual(vm, value)?;
     }
     if vm.open_upvals_top > frame.reg_base {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
     vm.frames.pop();
-    pin.follow(&caller);
-    *pc = caller.pc;
-    *chunk_id = caller.chunk;
-    *reg_base = caller.reg_base as usize;
+    let resume = Resume::at(vm, &caller);
     if frame.ret_dst != NO_RESULT {
-        pin.set_reg(*reg_base + usize::from(frame.ret_dst), value);
+        resume.pin.set_reg(usize::from(frame.ret_dst), value);
     }
-    true
+    Some(resume)
 }
 
 /// Does what constructors and frames with a cold part need before they return, and gives the

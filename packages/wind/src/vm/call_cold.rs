@@ -134,6 +134,7 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         ReturnOutcome::Resumed
     }
 }
+#[inline(never)]
 pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
     let _ = instr_pc;
     if super::call::finish_invoked(vm) {

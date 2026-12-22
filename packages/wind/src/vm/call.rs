@@ -393,8 +393,7 @@ fn call_other(
     site: CallSite,
 ) -> Other {
     let (callee, site) = forward::resolve(vm, callee, site);
-    let depth = vm.frames.last().map_or(0, CallFrame::call_depth);
-    if enter::push_call(vm, depth, callee, site).is_some() {
+    if enter::push_call(vm, callee, site).is_some() {
         return Other::Done(CallOutcome::Pushed);
     }
     if let Some(native) = Native::find(vm, callee) {

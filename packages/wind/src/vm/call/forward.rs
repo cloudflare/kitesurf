@@ -14,11 +14,11 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
 use super::super::call_cold::BOUND_CHUNK_FLAG;
-use super::super::dispatch_cold::Pin;
 use super::super::frame::CallFrame;
 use super::super::property::is_callable;
 use super::super::{CallOutcome, Vm, arguments};
-use super::{CallSite, body_of, call_known, current_site, fail_call, push_closure_fast};
+use super::enter::push_call;
+use super::{CallSite, body_of, call_known, current_site, fail_call};
 
 type Args = SmallVec<[Value; 8]>;
 
@@ -85,10 +85,10 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
 
 /// Runs `target.apply(this, arguments)` for a function that keeps its arguments in registers.
 /// `list` is the register for the `arguments` object, and stays undefined until a call needs it.
+#[inline(never)]
 pub(crate) fn apply_arguments(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    pin: &mut Pin,
     a: u8,
     list: u8,
     instr_pc: u32,
@@ -102,7 +102,7 @@ pub(crate) fn apply_arguments(
     let mut argc = site.argc;
     if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
         argc = site.argc;
-        if push_closure_fast(vm, pin, target, base, a, argc, resume_pc).is_some() {
+        if push_call(vm, target, site).is_some() {
             return CallOutcome::Pushed;
         }
     } else {
