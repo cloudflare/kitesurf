@@ -192,6 +192,7 @@ impl LayoutEngine {
     }
 
     /// Incremental layout pass that preserves clean subtrees and clears layout damage.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_document_incremental(
         &mut self,
         doc: &mut Document,
@@ -205,6 +206,7 @@ impl LayoutEngine {
         &self.fragments
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn layout_pass(
         &mut self,
         doc: &Document,
@@ -431,6 +433,7 @@ impl LayoutEngine {
     }
 
     /// Re-shape evicted inline blocks that intersect the current visible band.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn ensure_visible_inline_shaped(
         &mut self,
         doc: &Document,

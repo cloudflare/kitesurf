@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod font_demand;
+
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::font_face::{
@@ -17,13 +19,13 @@ use style::font_face::{
     FontStyleRange, Source, SourceList,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclarationId};
+use style::properties::ComputedValues;
+use crate::style_change::{classify_style_change, StyleChange};
 use style::selector_parser::PseudoElement;
 use url::Url;
 use wave_dom::element::{ImageResourceState, NamespaceId, ReplacedData, SvgSnapshot};
 use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PSEUDOS};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::marker_chars::MarkerChars;
 use wave_layout::style_extract::{
     extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
 };
@@ -719,6 +721,7 @@ impl WaveDoc {
     }
 
     /// Resolve styles at timeline time `now` and record layout damage flags.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn resolve_style(&mut self, now: f64) -> bool {
         self.last_resolve_now = now;
         let had_font_invalidation = self.pending_font_invalidation;
@@ -885,6 +888,7 @@ impl WaveDoc {
     }
 
     /// Run incremental layout without resolving styles again.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
         self.layout
             .layout_document_incremental(&mut self.dom, &mut self.text);
@@ -1417,133 +1421,6 @@ impl WaveDoc {
     }
 
     /// Start pending faces whose families appear in computed styles.
-    pub fn flush_needed_font_faces(&mut self) {
-        if self.pending_font_faces.is_empty() {
-            return;
-        }
-        let mut active_text = String::new();
-        let mut demands = Vec::new();
-        let mut marker_chars = MarkerChars::new(&self.dom);
-        let mut marker_demands = Vec::new();
-        for (id, links) in self.dom.iter_nodes() {
-            if !self.dom.is_in_document(id) {
-                continue;
-            }
-            match links.kind {
-                NodeKind::Text => {
-                    if self.text_node_renders(id) {
-                        if let Some(value) = self.dom.text(id) {
-                            active_text.push_str(value);
-                        }
-                    }
-                }
-                NodeKind::Element
-                    if self.element_renders(id) && !self.in_display_none_subtree(id) =>
-                {
-                    self.collect_element_font_demands(id, &mut active_text, &mut demands);
-                    self.collect_marker_font_demand(id, &mut marker_chars, &mut marker_demands);
-                }
-                _ => {}
-            }
-        }
-        // A demand asks only whether any or all characters are covered, and every element makes
-        // one, so each of them would otherwise read the whole text of the page again.
-        let mut seen = FxHashSet::default();
-        active_text.retain(|ch| seen.insert(ch));
-        for (families, style, weight, load_all) in demands {
-            self.demand_families_in_order(&families, style, weight, &active_text, load_all);
-        }
-        for ((families, style, weight, load_all), chars) in marker_demands {
-            if chars.is_empty() {
-                continue;
-            }
-            let text: String = chars.into_iter().collect();
-            self.demand_families_in_order(&families, style, weight, &text, load_all);
-        }
-    }
-
-    fn collect_element_font_demands(
-        &self,
-        id: NodeId,
-        active_text: &mut String,
-        out: &mut Vec<FontDemand>,
-    ) {
-        if let Some(computed) = self.dom.primary_styles(id) {
-            let style = extract_box_style(&computed);
-            if style.display != DisplayMode::None {
-                out.extend(font_demand(&style));
-            }
-        }
-        let Some(el) = self.dom.element(id) else {
-            return;
-        };
-        let data = el.stylo_data.borrow();
-        for pseudo in BOX_PSEUDOS {
-            let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-                continue;
-            };
-            let style = extract_box_style(cv);
-            if style.display == DisplayMode::None || style.content_none() {
-                continue;
-            }
-            let text = pseudo_content_text(&style);
-            if text.is_empty() && !pseudo.is_first_letter() {
-                continue;
-            }
-            active_text.push_str(&text);
-            out.extend(font_demand(&style));
-        }
-    }
-
-    /// A marker asks with its own characters, because the page's text would pick other subsets.
-    /// Markers in one font share an entry, so a long list asks once instead of once per item.
-    fn collect_marker_font_demand(
-        &self,
-        id: NodeId,
-        marker_chars: &mut MarkerChars<'_>,
-        out: &mut Vec<(FontDemand, FxHashSet<char>)>,
-    ) {
-        let Some(marker) = self.dom.probe_pseudo_style(id, PseudoElement::Marker) else {
-            return;
-        };
-        let Some(item) = self.dom.primary_styles(id) else {
-            return;
-        };
-        let style = extract_box_style(&marker);
-        let Some(demand) = font_demand(&style) else {
-            return;
-        };
-        let known = out.iter().position(|(other, _)| *other == demand);
-        let index = known.unwrap_or_else(|| {
-            out.push((demand, FxHashSet::default()));
-            out.len() - 1
-        });
-        marker_chars.add(&item, &marker, &style, &mut out[index].1);
-    }
-
-    fn text_node_renders(&self, id: NodeId) -> bool {
-        let mut current = self.dom.links(id).and_then(|links| links.parent);
-        while let Some(node) = current {
-            if let Some(el) = self.dom.element(node) {
-                if el.ns.is_html()
-                    && matches!(
-                        &*el.local_name,
-                        "script" | "style" | "noscript" | "template" | "title" | "head"
-                    )
-                {
-                    return false;
-                }
-                if let Some(styles) = self.dom.primary_styles(node) {
-                    if extract_box_style(&styles).display == DisplayMode::None {
-                        return false;
-                    }
-                }
-            }
-            current = self.dom.links(node).and_then(|links| links.parent);
-        }
-        true
-    }
-
     fn demand_families_in_order(
         &mut self,
         families: &[String],
@@ -1646,32 +1523,6 @@ impl WaveDoc {
         for face in ready {
             self.start_pending_font_face_fetch(face);
         }
-    }
-
-    fn element_renders(&self, id: NodeId) -> bool {
-        let Some(el) = self.dom.element(id) else {
-            return false;
-        };
-        if !el.ns.is_html() {
-            return true;
-        }
-        !matches!(
-            &*el.local_name,
-            "script" | "style" | "noscript" | "template" | "title" | "head"
-        )
-    }
-
-    fn in_display_none_subtree(&self, id: NodeId) -> bool {
-        let mut current = Some(id);
-        while let Some(node) = current {
-            if let Some(styles) = self.dom.primary_styles(node) {
-                if extract_box_style(&styles).display == DisplayMode::None {
-                    return true;
-                }
-            }
-            current = self.dom.links(node).and_then(|links| links.parent);
-        }
-        false
     }
 
     fn family_registered(&self, family: &str) -> bool {
@@ -2730,6 +2581,7 @@ impl WaveDoc {
     }
 
     /// Paint the current layout into `scene`, clipping to `clip`.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn paint_into_recording_scene(
         &mut self,
         scene: &mut RecordingScene,
@@ -3627,165 +3479,6 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
     out
 }
 
-#[derive(Clone, Copy)]
-enum StyleChange {
-    None,
-    Paint,
-    Ink,
-    Layout,
-}
-
-#[derive(Clone, Copy)]
-struct ClassifiedLonghand {
-    id: style::properties::LonghandId,
-    struct_bit: u32,
-    overflow: bool,
-}
-
-const CLASSIFIED_PROPERTIES: &str = concat!(
-    "border.layout=-moz-float-edge,border-block-end-style,border-block-end-width,",
-    "border-block-start-style,border-block-start-width,border-bottom-style,",
-    "border-bottom-width,border-inline-end-style,border-inline-end-width,",
-    "border-inline-start-style,border-inline-start-width,border-left-style,",
-    "border-left-width,border-right-style,border-right-width,border-top-style,",
-    "border-top-width,box-decoration-break;",
-    "box.layout=-moz-orient,-moz-scrollbar-inset-block,-moz-scrollbar-inset-inline,",
-    "-moz-top-layer,-servo-top-layer,alignment-baseline,baseline-shift,baseline-source,",
-    "block-step-align,block-step-insert,block-step-round,block-step-size,break-after,",
-    "break-before,break-inside,clear,contain,container-type,content-visibility,display,",
-    "fit-tolerance,float,line-clamp,overflow-block,overflow-inline,overflow-x,overflow-y,",
-    "position,reading-flow,reading-order,resize,scrollbar-gutter,shape-image-threshold,",
-    "shape-margin,shape-outside,will-change,zoom;",
-    "box.overflow=offset-anchor,offset-distance,offset-path,offset-position,offset-rotate,",
-    "perspective,perspective-origin,rotate,scale,transform,transform-box,transform-origin,",
-    "transform-style,translate;",
-    "column.layout=column-count,column-fill,column-height,column-rule-width,column-span,",
-    "column-width,column-wrap;",
-    "counters.layout=content,counter-increment,counter-reset,counter-set;",
-    "effects.overflow=backdrop-filter,box-shadow,clip,filter;",
-    "font.layout=-moz-math-variant,-moz-min-font-size-ratio,-x-lang,-x-text-scale,",
-    "font-family,font-feature-settings,font-kerning,font-language-override,",
-    "font-optical-sizing,font-palette,font-size,font-size-adjust,font-style,",
-    "font-synthesis-position,font-synthesis-small-caps,font-synthesis-style,",
-    "font-synthesis-weight,font-variant-alternates,font-variant-caps,",
-    "font-variant-east-asian,font-variant-emoji,font-variant-ligatures,",
-    "font-variant-numeric,font-variant-position,font-variation-settings,font-weight,",
-    "font-width,line-height,math-shift,math-style;",
-    "inherited_box.layout=-moz-box-collapse,direction,dominant-baseline,image-orientation,",
-    "orphans,text-orientation,widows,writing-mode;",
-    "inherited_svg.layout=marker-end,marker-mid,marker-start,stroke-linecap,",
-    "stroke-linejoin,stroke-miterlimit,stroke-width,text-anchor;",
-    "inherited_table.layout=border-collapse,border-spacing,caption-side;",
-    "inherited_text.layout=-moz-control-character-visibility,-moz-text-size-adjust,",
-    "-webkit-text-security,hyphenate-character,hyphenate-limit-chars,hyphens,",
-    "letter-spacing,line-break,overflow-wrap,ruby-align,ruby-position,tab-size,text-align,",
-    "text-align-all,text-align-last,text-autospace,text-autospace-size,text-box-edge,",
-    "text-combine-upright,text-emphasis-position,text-group-align,text-indent,text-justify,",
-    "text-rendering,text-transform,text-wrap-mode,text-wrap-style,white-space-collapse,",
-    "word-break,word-spacing;",
-    "inherited_text.overflow=-webkit-text-stroke-width,text-decoration-skip-ink,",
-    "text-emphasis-style,text-shadow,text-underline-offset,text-underline-position;",
-    "list.layout=list-style-image,list-style-position,list-style-type,quotes;",
-    "margin.layout=margin-block-end,margin-block-start,margin-bottom,margin-inline-end,",
-    "margin-inline-start,margin-left,margin-right,margin-top,margin-trim;",
-    "margin.overflow=overflow-clip-margin;",
-    "outline.overflow=outline-offset,outline-style,outline-width;",
-    "padding.layout=padding-block-end,padding-block-start,padding-bottom,",
-    "padding-inline-end,padding-inline-start,padding-left,padding-right,padding-top;",
-    "page.layout=page,page-orientation,size;",
-    "position.layout=align-content,align-items,align-self,aspect-ratio,block-size,bottom,",
-    "box-sizing,column-gap,contain-intrinsic-block-size,contain-intrinsic-height,",
-    "contain-intrinsic-inline-size,contain-intrinsic-width,flex-basis,flex-direction,",
-    "flex-grow,flex-line-count,flex-shrink,flex-wrap,grid-auto-columns,grid-auto-flow,",
-    "grid-auto-rows,grid-column-end,grid-column-start,grid-row-end,grid-row-start,",
-    "grid-template-areas,grid-template-columns,grid-template-rows,height,inline-size,",
-    "inset-block-end,inset-block-start,inset-inline-end,inset-inline-start,justify-content,",
-    "justify-items,justify-self,left,max-block-size,max-height,max-inline-size,max-width,",
-    "min-block-size,min-height,min-inline-size,min-width,object-fit,object-position,order,",
-    "position-anchor,position-area,position-try-fallbacks,position-try-order,",
-    "position-visibility,right,row-gap,top,width;",
-    "svg.layout=cx,cy,d,r,rx,ry,vector-effect,x,y;",
-    "table.layout=-x-span,table-layout;",
-    "text.layout=initial-letter,text-box-trim,unicode-bidi;",
-    "text.overflow=text-decoration-inset,text-decoration-line,text-decoration-style,",
-    "text-decoration-thickness;",
-    "ui.layout=-moz-force-broken-image-icon,field-sizing,scrollbar-width;",
-    "ui.overflow=-moz-window-shadow,-moz-window-transform;",
-    "xul.layout=-moz-box-align,-moz-box-direction,-moz-box-flex,-moz-box-ordinal-group,",
-    "-moz-box-orient,-moz-box-pack;"
-);
-
-const STYLE_STRUCT_NAMES: [&str; 23] = [
-    "background",
-    "border",
-    "box",
-    "column",
-    "counters",
-    "effects",
-    "font",
-    "inherited_box",
-    "inherited_svg",
-    "inherited_table",
-    "inherited_text",
-    "inherited_ui",
-    "list",
-    "margin",
-    "outline",
-    "padding",
-    "page",
-    "position",
-    "svg",
-    "table",
-    "text",
-    "ui",
-    "xul",
-];
-
-std::thread_local! {
-    static CLASSIFIED_LONGHANDS: Vec<ClassifiedLonghand> = build_classified_longhands();
-}
-
-fn build_classified_longhands() -> Vec<ClassifiedLonghand> {
-    let mut spec: FxHashMap<&str, (u32, bool)> = FxHashMap::default();
-    for entry in CLASSIFIED_PROPERTIES.split(';') {
-        let Some((key, names)) = entry.split_once('=') else {
-            continue;
-        };
-        let Some((struct_name, kind)) = key.split_once('.') else {
-            continue;
-        };
-        let Some(bit) = STYLE_STRUCT_NAMES
-            .iter()
-            .position(|name| *name == struct_name)
-            .map(|index| 1u32 << index)
-        else {
-            continue;
-        };
-        let overflow = kind == "overflow";
-        for name in names.split(',') {
-            spec.insert(name, (bit, overflow));
-        }
-    }
-    let mut out = Vec::new();
-    for non_custom in NonCustomPropertyId::iter() {
-        let Some(id) = non_custom.as_longhand() else {
-            continue;
-        };
-        if let Some(&(struct_bit, overflow)) = spec.get(id.name()) {
-            out.push(ClassifiedLonghand {
-                id,
-                struct_bit,
-                overflow,
-            });
-        }
-    }
-    out
-}
-
-fn same_style_struct<T: PartialEq>(old: &T, new: &T) -> bool {
-    std::ptr::eq(old, new) || old == new
-}
-
 type PseudoStyles = [Option<style::servo_arc::Arc<ComputedValues>>; BOX_PSEUDOS.len() + 1];
 
 fn box_pseudo_styles(dom: &Document, id: NodeId) -> PseudoStyles {
@@ -3810,118 +3503,6 @@ fn pseudo_style_changed(old: Option<&ComputedValues>, new: Option<&ComputedValue
         (None, None) => false,
         (Some(old), Some(new)) => !matches!(classify_style_change(old, new), StyleChange::None),
         _ => true,
-    }
-}
-
-fn changed_struct_mask(old: &ComputedValues, new: &ComputedValues) -> u32 {
-    let mut mask = 0u32;
-    if !same_style_struct(old.get_background(), new.get_background()) {
-        mask |= 1 << 0;
-    }
-    if !same_style_struct(old.get_border(), new.get_border()) {
-        mask |= 1 << 1;
-    }
-    if !same_style_struct(old.get_box(), new.get_box()) {
-        mask |= 1 << 2;
-    }
-    if !same_style_struct(old.get_column(), new.get_column()) {
-        mask |= 1 << 3;
-    }
-    if !same_style_struct(old.get_counters(), new.get_counters()) {
-        mask |= 1 << 4;
-    }
-    if !same_style_struct(old.get_effects(), new.get_effects()) {
-        mask |= 1 << 5;
-    }
-    if !same_style_struct(old.get_font(), new.get_font()) {
-        mask |= 1 << 6;
-    }
-    if !same_style_struct(old.get_inherited_box(), new.get_inherited_box()) {
-        mask |= 1 << 7;
-    }
-    if !same_style_struct(old.get_inherited_svg(), new.get_inherited_svg()) {
-        mask |= 1 << 8;
-    }
-    if !same_style_struct(old.get_inherited_table(), new.get_inherited_table()) {
-        mask |= 1 << 9;
-    }
-    if !same_style_struct(old.get_inherited_text(), new.get_inherited_text()) {
-        mask |= 1 << 10;
-    }
-    if !same_style_struct(old.get_inherited_ui(), new.get_inherited_ui()) {
-        mask |= 1 << 11;
-    }
-    if !same_style_struct(old.get_list(), new.get_list()) {
-        mask |= 1 << 12;
-    }
-    if !same_style_struct(old.get_margin(), new.get_margin()) {
-        mask |= 1 << 13;
-    }
-    if !same_style_struct(old.get_outline(), new.get_outline()) {
-        mask |= 1 << 14;
-    }
-    if !same_style_struct(old.get_padding(), new.get_padding()) {
-        mask |= 1 << 15;
-    }
-    if !same_style_struct(old.get_page(), new.get_page()) {
-        mask |= 1 << 16;
-    }
-    if !same_style_struct(old.get_position(), new.get_position()) {
-        mask |= 1 << 17;
-    }
-    if !same_style_struct(old.get_svg(), new.get_svg()) {
-        mask |= 1 << 18;
-    }
-    if !same_style_struct(old.get_table(), new.get_table()) {
-        mask |= 1 << 19;
-    }
-    if !same_style_struct(old.get_text(), new.get_text()) {
-        mask |= 1 << 20;
-    }
-    if !same_style_struct(old.get_ui(), new.get_ui()) {
-        mask |= 1 << 21;
-    }
-    if !same_style_struct(old.get_xul(), new.get_xul()) {
-        mask |= 1 << 22;
-    }
-    mask
-}
-
-fn classify_style_change(old: &ComputedValues, new: &ComputedValues) -> StyleChange {
-    if std::ptr::eq(old, new) {
-        return StyleChange::None;
-    }
-    let mask = changed_struct_mask(old, new);
-    if mask == 0 {
-        return StyleChange::None;
-    }
-    let (layout, overflow) = CLASSIFIED_LONGHANDS.with(|properties| {
-        let mut layout = false;
-        let mut overflow = false;
-        for prop in properties {
-            if mask & prop.struct_bit == 0 {
-                continue;
-            }
-            let old_value = old.computed_value_to_string(PropertyDeclarationId::Longhand(prop.id));
-            let new_value = new.computed_value_to_string(PropertyDeclarationId::Longhand(prop.id));
-            if old_value == new_value {
-                continue;
-            }
-            if prop.overflow {
-                overflow = true;
-            } else {
-                layout = true;
-                break;
-            }
-        }
-        (layout, overflow)
-    });
-    if layout {
-        StyleChange::Layout
-    } else if overflow {
-        StyleChange::Ink
-    } else {
-        StyleChange::Paint
     }
 }
 

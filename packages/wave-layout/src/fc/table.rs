@@ -1115,6 +1115,7 @@ fn effective_table(boxes: &BoxTree, box_id: BoxId) -> BoxId {
 }
 /// Lay out a table into its grid, captions, and cells.
 #[rustfmt::skip]
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let doc = ctx.doc;

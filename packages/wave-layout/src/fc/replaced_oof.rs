@@ -430,6 +430,7 @@ pub fn layout_oof_candidates(
 
 /// Lay out candidates without linking them, for a caller that resolves several containing
 /// blocks into one fragment and has to order all of their boxes together.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn place_oof_candidates(
     ctx: &mut LayoutCtx<'_>,
     cb_fragment: FragmentId,

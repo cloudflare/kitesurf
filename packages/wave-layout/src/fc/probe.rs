@@ -54,6 +54,7 @@ impl LayoutCtx<'_> {
     /// Lay out `id` in its own formatting context and keep only the measurements.
     /// A container probes its child and then lays it out, so a repeated probe of the same
     /// key would double the cost at every nesting level.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn probe(&mut self, id: BoxId, space: &ConstraintSpace) -> Probed {
         let style_id = self
             .boxes

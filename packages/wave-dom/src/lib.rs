@@ -6,6 +6,7 @@
 
 //! Wasm32-first DOM storage, HTML/XML parsing, Shadow flat-tree, and Stylo 0.25 bridge.
 
+mod attr_references;
 pub mod arena;
 pub mod counters;
 mod css_compat;
@@ -351,7 +352,7 @@ pub(crate) struct RareDocumentData {
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
-    pub has_attr_content: bool,
+    pub attr_references: attr_references::AttrReferences,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
@@ -398,7 +399,7 @@ impl Default for RareDocumentData {
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
-            has_attr_content: false,
+            attr_references: attr_references::AttrReferences::default(),
             document_selector_flags: 0,
             fragment_scratch: None,
             shadow_sheet_features: Vec::new(),
@@ -2226,16 +2227,10 @@ impl Document {
             .is_some_and(|rare| rare.has_sibling_selector)
     }
 
-    #[inline]
-    fn has_attr_content(&self) -> bool {
-        self.rare_doc
-            .as_ref()
-            .is_some_and(|rare| rare.has_attr_content)
-    }
-
-    fn note_stylesheet_attr_content(&mut self, css: &str) {
-        if stylesheet_has_attr_content(css) {
-            self.rare_doc_mut().has_attr_content = true;
+    fn note_stylesheet_attr_references(&mut self, css: &str) {
+        let found = attr_references::AttrReferences::in_css(css);
+        if !found.is_empty() {
+            self.rare_doc_mut().attr_references.extend(found);
         }
     }
 
@@ -2245,13 +2240,14 @@ impl Document {
         local: &LocalName,
         ns: NamespaceId,
     ) -> bool {
+        let references = self.rare_doc.as_deref().map(|rare| &rare.attr_references);
         if ns != NamespaceId::None {
-            return self.has_attr_content();
+            return references.is_some_and(|references| !references.is_empty());
         }
         (*local == local_name!("value") && self.is_html_tag(node, "li"))
             || ((*local == local_name!("start") || *local == local_name!("reversed"))
                 && self.is_html_tag(node, "ol"))
-            || self.has_attr_content()
+            || references.is_some_and(|references| references.may_name(local))
     }
 
     // Layout hides a closed details' content whatever its display, so toggling `open` must
@@ -2676,22 +2672,8 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, &local, ns) {
             self.mark_preserve_damage();
         }
-        self.damage.insert(
-            Damage::STYLE
-                | Damage::CONSTRUCT_BOX
-                | Damage::LAYOUT
-                | Damage::PAINT
-                | if affects_slots {
-                    Damage::SLOTS
-                } else {
-                    Damage::NONE
-                }
-                | if affects_generated_content {
-                    Damage::COUNTERS
-                } else {
-                    Damage::NONE
-                },
-        );
+        self.damage
+            .insert(attr_damage(affects_slots, affects_generated_content));
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
@@ -2798,7 +2780,8 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, local, ns) {
             self.mark_preserve_damage();
         }
-        self.damage.insert(Damage::ALL);
+        self.damage
+            .insert(attr_damage(affects_slots, affects_generated_content));
         if ns == NamespaceId::None
             && (local == &local_name!("media") || local == &local_name!("type"))
             && is_style_element(self, node)
@@ -4327,7 +4310,7 @@ impl Document {
 
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, None, None);
         let guard = self.shared_lock.read();
@@ -4471,7 +4454,7 @@ impl Document {
         index: usize,
         base_url: Option<&Url>,
     ) -> bool {
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, media, base_url);
         let insert_at = index.min(self.author_stylesheets.len());
@@ -4548,7 +4531,7 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow_root) else {
             return;
         };
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let sheet = DocumentStyleSheet(self.build_stylesheet(css, None, None));
         let guard = self.shared_lock.read();
@@ -4843,7 +4826,7 @@ impl Document {
         let containing_shadow = self.containing_shadow_root_for(node);
         let connected = self.is_connected_to_root(node);
         let css = self.collect_element_text(node);
-        let has_attr_content = stylesheet_has_attr_content(&css);
+        let attr_references = attr_references::AttrReferences::in_css(&css);
         let should_build = type_ok && (containing_shadow.is_some() || connected);
         let (has_has, has_sibling) = if should_build {
             stylesheet_selector_features(&css)
@@ -4852,8 +4835,8 @@ impl Document {
         };
         let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref(), None));
         drop(css);
-        if has_attr_content {
-            self.rare_doc_mut().has_attr_content = true;
+        if !attr_references.is_empty() {
+            self.rare_doc_mut().attr_references.extend(attr_references);
         }
         if let Some(shadow) = containing_shadow {
             let removed = self.remove_shadow_sheet_for_node(shadow, node);
@@ -6763,10 +6746,16 @@ fn has_pseudo_rules(data: &CascadeData, pseudo: &PseudoElement) -> bool {
         || data.part_rules(pseudo).is_some()
 }
 
-fn stylesheet_has_attr_content(css: &str) -> bool {
-    css.as_bytes()
-        .windows(5)
-        .any(|window| window.eq_ignore_ascii_case(b"attr("))
+/// What a set or removed attribute can change, before the restyle narrows it down.
+fn attr_damage(affects_slots: bool, affects_generated_content: bool) -> Damage {
+    let mut damage = Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT;
+    if affects_slots {
+        damage.insert(Damage::SLOTS);
+    }
+    if affects_generated_content {
+        damage.insert(Damage::COUNTERS);
+    }
+    damage
 }
 
 fn stylesheet_selector_features(css: &str) -> (bool, bool) {
@@ -7886,8 +7875,8 @@ mod tests {
         let damage = doc.damage();
         assert!(damage.contains(Damage::STYLE));
         assert!(damage.contains(Damage::CONSTRUCT_BOX));
-        assert!(damage.contains(Damage::COUNTERS));
-        assert!(damage.contains(Damage::SLOTS));
+        assert!(!damage.contains(Damage::COUNTERS));
+        assert!(!damage.contains(Damage::SLOTS));
         let state = doc.element(input).expect("element").state;
         assert!(!state.contains(ElementState::REQUIRED));
         assert!(state.contains(ElementState::OPTIONAL_));
