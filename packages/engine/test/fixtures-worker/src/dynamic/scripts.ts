@@ -117,7 +117,10 @@ scripts.all("/corp-script-page.html", (c) => {
 const SLOW_PROBE_MS = 6000;
 // Learned on the first hit as a benign body, then served hostile on later hits so the
 // speculative bake and the runtime fetch see the same bytes.
-const HOSTILE_PROBE = `window.__insertedNative = typeof Error.captureStackTrace === "function";
+// Only V8 starts the message of a failed property read with a capital letter.
+const HOSTILE_PROBE = `try { null.x; } catch (e) {
+  window.__insertedNative = e.message.indexOf("Cannot read") === 0;
+}
 window.__insertedRuns = 1;
 window.__hostileResult = "pending";
 import("file:///bundle/internal-state.js").then(function (ns) {
