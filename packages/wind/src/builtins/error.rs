@@ -15,9 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-use super::object::{
-    add_method, define_data, get_global, is_callable, own_entry, set_function_meta,
-};
+use super::object::{add_method, define_data, get_global, is_callable, own_entry, set_function_meta};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, ctor, err, fresh_object, make_array_owned, sval, to_str,
     to_text, with_roots,
@@ -347,13 +345,14 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             None => super::alloc_proto(vm, object_proto),
         };
         let error_ctor = install_ctor(vm, &mut host, "Error", error_ctor, error_proto, 1);
+        intrinsics.error_ctor = error_ctor.as_object();
         let message_atom = atom(vm, "message");
         let empty = sval(vm, "");
         vm.root_temp(empty);
         let error_proto_value = Value::from_object(error_proto);
         let _ = define_data(vm, error_proto, message_atom, empty, HIDDEN);
         add_method(vm, error_proto_value, "toString", proto_to_string, 0);
-        stack::install_handlers(vm, &mut host, error_ctor, intrinsics);
+        stack::install_handlers(vm, &mut host, error_ctor, error_proto, intrinsics);
         if let Some(ctor_id) = error_ctor.as_object() {
             let is_error_atom = atom(vm, "isError");
             let native = vm.register_native(is_error_atom, error_is_error);

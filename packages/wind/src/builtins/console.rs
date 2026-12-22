@@ -70,12 +70,7 @@ fn print(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value
     emit_line(vm, args)
 }
 
-fn define_console_method(
-    vm: &mut Vm,
-    console: crate::value::ObjectId,
-    name: &str,
-    length: u32,
-) {
+fn define_console_method(vm: &mut Vm, console: crate::value::ObjectId, name: &str, length: u32) {
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, console_log);
     set_function_meta(vm, native, name, length);

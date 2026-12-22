@@ -13,9 +13,7 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
 use super::object::{KeyKind, own_entry, own_keys};
-use super::{
-    FALSE, FLAG_NON_CONSTRUCTIBLE, R, TRUE, arg, err, global_fn, to_bool, with_roots,
-};
+use super::{FALSE, FLAG_NON_CONSTRUCTIBLE, R, TRUE, arg, err, global_fn, to_bool, with_roots};
 
 const JS_CTOR_KEY: &str = "\0ks_promise_ctor_impl";
 
@@ -653,7 +651,12 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     let host_then = vm.register_native(then_atom, host_promise_then);
     let proposals = if vm.proposals { TRUE } else { FALSE };
     let result = vm
-        .call_value(factory, Value::UNDEFINED, &[host_then, proposals], &mut host)
+        .call_value(
+            factory,
+            Value::UNDEFINED,
+            &[host_then, proposals],
+            &mut host,
+        )
         .expect("promise prelude runs");
     vm.root_temp(result);
     let promise_key = vm.atoms.intern("promise");

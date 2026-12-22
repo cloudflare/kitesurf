@@ -160,10 +160,6 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
 }
 
 fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
-    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.starts_with("-000000-") || trimmed.starts_with("-000000T") {
-        return f64::NAN;
-    }
     let initial = host.local_tz_offset_ms(0.0);
     let first = dm::parse_date_with_offset(text, initial);
     if !first.is_finite() {

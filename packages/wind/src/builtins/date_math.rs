@@ -312,6 +312,9 @@ fn parse_iso_year(bytes: &[u8]) -> Option<(i64, usize)> {
     let first = *bytes.first()?;
     if first == b'+' || first == b'-' {
         let (value, next) = parse_digits(bytes, 1, 6, 6)?;
+        if first == b'-' && value == 0 {
+            return None;
+        }
         let signed = if first == b'-' {
             -i64::from(value)
         } else {
@@ -589,6 +592,7 @@ struct LegacyFields {
     ampm: Option<bool>,
     numbers: Vec<(u32, usize)>,
     saw_date: bool,
+    saw_number: bool,
 }
 fn process_time_token(token: &str, fields: &mut LegacyFields) -> bool {
     let split = token
@@ -674,6 +678,33 @@ fn classify_date_part(part: &str, index: usize) -> Option<(i64, usize)> {
     classify_numeric_part(part).map(|(value, len)| (i64::from(value), len))
 }
 fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> bool {
+    if let Some(rest) = token.strip_prefix("-000000-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() == 3 {
+            return parse_legacy_date_token(rest, fields);
+        }
+        let Some((month, month_len)) = classify_numeric_part(parts[0]) else {
+            return false;
+        };
+        let day = if parts.len() == 2 {
+            let Some((day, _)) = classify_numeric_part(parts[1]) else {
+                return false;
+            };
+            day
+        } else if parts.len() == 1 {
+            1
+        } else {
+            return false;
+        };
+        let _ = month_len;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return false;
+        }
+        fields.month = Some(month);
+        fields.day = Some(day);
+        fields.saw_date = true;
+        return true;
+    }
     let separator = if token.contains('/') { '/' } else { '-' };
     let parts: Vec<&str> = token.split(separator).collect();
     if parts.len() != 3 {
@@ -890,7 +921,13 @@ fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
             continue;
         }
         if !process_token(token, &mut fields) {
+            if token.bytes().all(|byte| byte.is_ascii_alphabetic()) && !fields.saw_number {
+                continue;
+            }
             return None;
+        }
+        if token.bytes().any(|byte| byte.is_ascii_digit()) {
+            fields.saw_number = true;
         }
     }
     if !fields.saw_date {
@@ -990,6 +1027,29 @@ mod tests {
             assert!(parse_date(input).is_nan(), "{input} should be invalid");
         }
         assert_eq!(parse_date("99/1/1"), 915_148_800_000.0); assert_eq!(parse_date("1/1/99"), 915_148_800_000.0);
+    }
+    #[test]
+    fn legacy_negative_zero_year_and_unknown_leading_word() {
+        assert_eq!(parse_date("-000000-01-01"), 978_307_200_000.0);
+        assert_eq!(parse_date("-000000-02-03"), 981_158_400_000.0);
+        assert_eq!(
+            parse_date_with_offset("-000000-01-01", -28_800_000),
+            978_336_000_000.0
+        );
+        assert_eq!(parse_date("foo 2020"), 1_577_836_800_000.0);
+        assert_eq!(parse_date("foo foo 2020"), 1_577_836_800_000.0);
+        assert_eq!(parse_date("foo Jan 2020"), 1_577_836_800_000.0);
+        assert_eq!(parse_date("foo 12:34 2020"), 1_577_882_040_000.0);
+        for input in [
+            "-000000",
+            "-000000-01-01T00:00:00",
+            "foo",
+            "foo 2020 bar",
+            "2020 foo",
+            "foo 2020 foo 1",
+        ] {
+            assert!(parse_date(input).is_nan(), "{input}");
+        }
     }
     #[test]
     fn hour_24_needs_zero_subfields() {

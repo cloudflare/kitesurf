@@ -485,7 +485,13 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     method(vm, &mut host, ab_value, "resize", ab_resize);
     method(vm, &mut host, ab_value, "transfer", ab_transfer);
     if vm.proposals {
-        view::install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
+        view::install_method_with_length(
+            vm,
+            ab_value,
+            "sliceToImmutable",
+            ab_slice_to_immutable,
+            2,
+        );
     }
     method(
         vm,
@@ -663,11 +669,8 @@ mod tests {
     use crate::error::ErrorKind;
 
     fn check(src: &str, expected: &str) {
-        let got = crate::eval_fresh_with_options(
-            src,
-            crate::RealmOptions { proposals: true },
-        )
-        .unwrap_or_else(|error| panic!("{error}"));
+        let got = crate::eval_fresh_with_options(src, crate::RealmOptions { proposals: true })
+            .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(got, expected);
     }
 

@@ -6,12 +6,10 @@
 
 use smallvec::SmallVec;
 
-use crate::builtins::object::{define_accessor, get_global, own_entry};
+use crate::builtins::object::{define_accessor, own_entry};
 use crate::builtins::{R, arg, err, sval, to_text};
 use crate::error::ErrorKind;
-use crate::heap::{
-    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackTraceData, payload_index,
-};
+use crate::heap::{FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjectKind, StackTraceData, payload_index};
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -26,10 +24,7 @@ enum StackLimit {
 }
 
 fn stack_limit(vm: &mut Vm) -> StackLimit {
-    let Some(error) = get_global(vm, "Error") else {
-        return StackLimit::Disabled;
-    };
-    let Some(id) = error.as_object() else {
+    let Some(id) = vm.intrinsics.error_ctor else {
         return StackLimit::Disabled;
     };
     let atom = vm.atoms.intern("stackTraceLimit");
@@ -51,7 +46,9 @@ fn stack_limit(vm: &mut Vm) -> StackLimit {
 
 fn page_frames(vm: &Vm) -> SmallVec<[ChunkId; 8]> {
     let innermost = vm.frames.iter().rev().map(|frame| frame.chunk);
-    innermost.filter(|&chunk| !vm.chunks.is_builtin(chunk)).collect()
+    innermost
+        .filter(|&chunk| !vm.chunks.is_builtin(chunk))
+        .collect()
 }
 
 fn limited_frames(vm: &Vm, limit: usize) -> SmallVec<[ChunkId; 8]> {
@@ -110,7 +107,10 @@ fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<SmallVec<[ChunkId; 8]>>
     let Some(frames) = frames else {
         return;
     };
-    let slot = vm.heap.stack_traces.alloc_raw(StackTraceData::Frames(frames));
+    let slot = vm
+        .heap
+        .stack_traces
+        .alloc_raw(StackTraceData::Frames(frames));
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
         let mut next = header;
@@ -150,7 +150,9 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
         StackLimit::Frames(limit) => Some(limited_frames(vm, limit)),
     };
     store_trace(vm, id, frames);
-    install_error_accessor(vm, id);
+    if !vm.proposals {
+        install_error_accessor(vm, id);
+    }
 }
 
 fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
@@ -169,7 +171,10 @@ fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
         *trace = StackTraceData::Override(value);
         return;
     }
-    let slot = vm.heap.stack_traces.alloc_raw(StackTraceData::Override(value));
+    let slot = vm
+        .heap
+        .stack_traces
+        .alloc_raw(StackTraceData::Override(value));
     if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
         let mut next = header;
         next.payload = u64::from(slot);
@@ -192,6 +197,9 @@ pub(crate) fn stack_getter(
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "get stack requires an object"));
     };
+    if vm.proposals && !crate::builtins::error::is_error_object(vm, id) {
+        return Ok(Value::UNDEFINED);
+    }
     read(vm, host, id)
 }
 
@@ -206,12 +214,48 @@ pub(crate) fn stack_setter(
     };
     let value = arg(args, 0);
     let stack_atom = vm.atoms.intern("stack");
+    if vm.proposals {
+        if !value.is_string() {
+            return Err(err(ErrorKind::TypeError, "set stack requires a string"));
+        }
+        if vm.intrinsics.error_proto == Some(id) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "cannot set stack on Error.prototype",
+            ));
+        }
+        let stack_value = sval(vm, "stack");
+        vm.root_temp(stack_value);
+        let desc = crate::vm::get_own_property_desc(vm, host, this, stack_value)?;
+        if let Some(own) = desc {
+            let accessor = own.get.is_some() || own.set.is_some();
+            if accessor
+                && !own
+                    .set
+                    .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
+            {
+                return Err(err(ErrorKind::TypeError, "stack has no setter"));
+            }
+            if !crate::builtins::reflect::object_set(vm, host, this, stack_atom, value, this)? {
+                return Err(err(ErrorKind::TypeError, "cannot set stack"));
+            }
+        } else {
+            let prop = PropDesc::data(value, true, true, true);
+            if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
+                return Err(err(ErrorKind::TypeError, "cannot define stack"));
+            }
+        }
+        return Ok(Value::UNDEFINED);
+    }
     let stack_value = sval(vm, "stack");
     vm.root_temp(stack_value);
     let desc = crate::vm::get_own_property_desc(vm, host, this, stack_value)?;
     if let Some(own) = desc {
         if own.get.is_some() || own.set.is_some() {
-            if !own.set.is_some_and(|setter| crate::builtins::object::is_callable(vm, setter)) {
+            if !own
+                .set
+                .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
+            {
                 return Err(err(ErrorKind::TypeError, "stack has no setter"));
             }
             if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
@@ -271,32 +315,35 @@ pub(crate) fn install_handlers(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     error_ctor: Value,
+    error_proto: ObjectId,
     intrinsics: &mut Intrinsics,
 ) {
     let stack_atom = vm.atoms.intern("stack");
     let getter = vm.register_native(stack_atom, stack_getter);
-    crate::builtins::object::set_function_meta(vm, getter, "", 0);
     let setter = vm.register_native(stack_atom, stack_setter);
-    crate::builtins::object::set_function_meta(vm, setter, "", 1);
+    if vm.proposals {
+        crate::builtins::object::set_function_meta(vm, getter, "get stack", 0);
+        crate::builtins::object::set_function_meta(vm, setter, "set stack", 1);
+    } else {
+        crate::builtins::object::set_function_meta(vm, getter, "", 0);
+        crate::builtins::object::set_function_meta(vm, setter, "", 1);
+    }
     vm.root_temp(getter);
     vm.root_temp(setter);
     intrinsics.error_stack_getter = getter.as_object();
     intrinsics.error_stack_setter = setter.as_object();
+    if vm.proposals {
+        let _ = define_accessor(vm, error_proto, stack_atom, getter, setter, false, true);
+    }
     let Some(ctor_id) = error_ctor.as_object() else {
         return;
     };
     let capture_atom = vm.atoms.intern("captureStackTrace");
     let capture_fn = vm.register_native(capture_atom, capture_stack_trace);
     crate::builtins::object::set_function_meta(vm, capture_fn, "captureStackTrace", 2);
-    let mutable = crate::shape::PropertyFlags::WRITABLE
-        .union(crate::shape::PropertyFlags::CONFIGURABLE);
-    let _ = crate::builtins::object::define_data(
-        vm,
-        ctor_id,
-        capture_atom,
-        capture_fn,
-        mutable,
-    );
+    let mutable =
+        crate::shape::PropertyFlags::WRITABLE.union(crate::shape::PropertyFlags::CONFIGURABLE);
+    let _ = crate::builtins::object::define_data(vm, ctor_id, capture_atom, capture_fn, mutable);
     let _ = host;
 }
 

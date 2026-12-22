@@ -77,6 +77,7 @@ pub struct Intrinsics {
     pub int32_array_proto: Option<ObjectId>,
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
+    pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
     pub host_classes: HostClassIds,
@@ -254,10 +255,12 @@ mod tests {
             crate::eval_fresh(probe).expect("surface"),
             "0|undefined|undefined|undefined|undefined|false|0|0"
         );
-        let promises =
-            "[Object.hasOwn(Promise.all, 'prototype'), Object.hasOwn(Object.getPrototypeOf, 'prototype'), \
+        let promises = "[Object.hasOwn(Promise.all, 'prototype'), Object.hasOwn(Object.getPrototypeOf, 'prototype'), \
               Object.hasOwn(Object.getOwnPropertyDescriptor(Iterator.prototype, 'constructor').get, 'prototype')].join('|')";
-        assert_eq!(crate::eval_fresh(promises).expect("methods"), "false|false|false");
+        assert_eq!(
+            crate::eval_fresh(promises).expect("methods"),
+            "false|false|false"
+        );
     }
 
     #[test]

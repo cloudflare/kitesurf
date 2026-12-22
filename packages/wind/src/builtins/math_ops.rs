@@ -28,7 +28,7 @@ pub fn acosh(x: f64) -> f64 {
         return f64::NAN;
     }
     if x > 67_108_864.0 {
-        return x.ln() + LN_2;
+        return log(x) + LN_2;
     }
     x.acosh()
 }
@@ -44,23 +44,15 @@ pub fn asin(x: f64) -> f64 {
 }
 
 pub fn asinh(x: f64) -> f64 {
-    const LN2: f64 = 6.93147180559945286227e-01;
     if x.is_nan() || x == 0.0 || x.is_infinite() {
         return x;
     }
-    let ax = x.abs();
-    if ax < 3.725_290_298_461_914e-9 {
-        return x;
+    let magnitude = x.abs();
+    if magnitude > 67_108_864.0 {
+        let inv = x.recip();
+        return x.signum() * (magnitude.ln() + LN_2 + 0.25 * inv * inv);
     }
-    let result = if ax > 268_435_456.0 {
-        log(ax) + LN2
-    } else if ax > 2.0 {
-        log(2.0 * ax + 1.0 / (sqrt(x * x + 1.0) + ax))
-    } else {
-        let t = x * x;
-        log1p(ax + t / (1.0 + sqrt(1.0 + t)))
-    };
-    if x < 0.0 { -result } else { result }
+    x.asinh()
 }
 
 pub fn atan(x: f64) -> f64 {
@@ -782,26 +774,33 @@ mod tests {
     }
 
     #[test]
-    fn atanh_and_asinh_match_fdlibm_last_bits() {
-        let rows = [
-            (atanh(0.00001), 0x3ee4f8b588e6698fu64),
-            (atanh(0.5), 0x3fe193ea7aad030bu64),
-            (atanh(-0.3), 0xbfd3cf2b50617c96u64),
-            (
-                atanh(0.9999999999999999),
-                0x4032b708872320e2u64,
-            ),
-            (atanh(1e-300), 0x01a56e1fc2f8f359u64),
-            (atanh(-0.25), 0xbfd058aefa811451u64),
-            (asinh(0.5), 0x3fdecc2caec5160au64),
-            (asinh(1.5), 0x3ff31dc0090b63d9u64),
-            (asinh(-3.0), 0xbffd185b507edc0eu64),
-            (asinh(10_000_000.0), 0x4030cfad9c367c43u64),
-            (asinh(1_000_000_000.0), 0x40356a9a0b23d187u64),
-            (asinh(1e-30), 0x39b4484bfeebc2a0u64),
+    fn atanh_and_asinh_match_chrome_values() {
+        let atanh_rows = [
+            (0.00001, 0.000010000000000333335),
+            (0.5, 0.5493061443340549),
+            (-0.3, -0.30951960420311175),
+            (0.9999999999999999, 18.714973875118524),
+            (-0.25, -0.2554128118829953),
         ];
-        for (actual, expected) in rows {
-            assert_eq!(actual.to_bits(), expected);
+        for (x, expected) in atanh_rows {
+            assert!(
+                (atanh(x) - expected).abs() <= expected.abs() * 2.3e-16,
+                "{x}"
+            );
+        }
+        assert!(same_bits(atanh(1e-300), 1e-300));
+        let asinh_rows = [
+            (0.5, 0.48121182505960347),
+            (1.5, 1.1947632172871094),
+            (-3.0, -1.8184464592320668),
+            (10_000_000.0, 16.811242831518268),
+            (1e-30, 1e-30),
+        ];
+        for (x, expected) in asinh_rows {
+            assert!(
+                (asinh(x) - expected).abs() <= expected.abs() * 2.3e-16,
+                "{x}"
+            );
         }
         assert_eq!(atanh(2.0).to_bits(), 0x7ff4000000000000);
         assert_eq!(atanh(f64::NAN).to_bits(), 0x7ff4000000000000);

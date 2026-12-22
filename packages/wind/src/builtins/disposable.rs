@@ -484,6 +484,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         };
         let value = Value::from_object(object);
         vm.root_temp(value);
+        crate::builtins::error::stack::capture(vm, object);
         let message_text = if message.is_undefined() { None } else { Some(to_text(vm, message)?) };
         if let Some(text) = &message_text {
             let message_value = sval(vm, text);
@@ -769,11 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_error_stack_is_inherited_from_error_prototype() {
+    fn suppressed_error_has_own_stack_accessor() {
         let source = "var e = new SuppressedError(1, 2, 'm'); \
             var own = Object.prototype.hasOwnProperty.call(e, 'stack'); \
-            [own, e.stack].join('|')";
-        assert_eq!(eval(source), "false|SuppressedError: m");
+            [own, e.stack, Object.getOwnPropertyNames(e).join(',')].join('|')";
+        assert_eq!(
+            eval(source),
+            "true|SuppressedError: m|stack,message,error,suppressed"
+        );
     }
 
     #[test]
