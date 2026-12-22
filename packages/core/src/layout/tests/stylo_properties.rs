@@ -315,3 +315,28 @@ fn box_shadow_offset_is_none_or_a_length_pair() {
         "none"
     );
 }
+
+#[test]
+fn a_font_size_relative_to_a_keyword_stays_at_the_smallest_keyword() {
+    let nested = |parent: &str, child: &str| {
+        let dom = document(&format!(
+            "<!DOCTYPE html><html><body><b style=\"{parent}\">\
+             <i id=\"target\" style=\"font-size:{child}\">x</i></b></body></html>"
+        ));
+        computed(&dom, "#target", "font-size")
+    };
+    for child in [".5em", "20%", ".01em", "1ex"] {
+        assert_eq!(nested("", child), "9px", "{child}");
+    }
+    assert_eq!(nested("font-size: xx-small", "smaller"), "9px");
+    assert_eq!(nested("font-family: monospace", ".5em"), "9px");
+    assert_eq!(nested("font-size: 200%", ".5em"), "16px");
+    // Zero, absolute, root-relative and calc() sizes are exact.
+    assert_eq!(nested("", "0em"), "0px");
+    assert_eq!(nested("", "5px"), "5px");
+    assert_eq!(nested("", ".5rem"), "8px");
+    assert_eq!(nested("", "calc(.5em + 0px)"), "8px");
+    // So are sizes relative to a length.
+    assert_eq!(nested("font-size: 16px", ".5em"), "8px");
+    assert_eq!(nested("font-size: 1rem", "25%"), "4px");
+}

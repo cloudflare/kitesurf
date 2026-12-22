@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 11:13:06 +0000
+Subject: [PATCH] Keep keyword-relative font sizes at the smallest keyword size
+
+A font size relative to a keyword-derived size is never below 9px, unless it is zero. calc(), rem and absolute sizes stay exact.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ values/specified/font.rs | 36 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/values/specified/font.rs b/values/specified/font.rs
+index 5781f58..bca76e0 100644
+--- a/values/specified/font.rs
++++ b/values/specified/font.rs
+@@ -652,8 +652,23 @@ impl KeywordInfo {
+         debug_assert_ne!(self.kw, FontSizeKeyword::Math);
+         let base = context.maybe_zoom_text(self.kw.to_length(context).0);
+         let zoom_factor = context.style().effective_zoom.value();
+-        CSSPixelLength::new(base.px() * self.factor * zoom_factor)
+-            + context.maybe_zoom_text(self.offset)
++        let size = CSSPixelLength::new(base.px() * self.factor * zoom_factor)
++            + context.maybe_zoom_text(self.offset);
++        if self.kw.is_math() {
++            return size;
++        }
++        Self::raise_to_smallest_keyword(size, context)
++    }
++
++    /// A size relative to a keyword-derived size is never below the smallest keyword size, unless
++    /// it is zero.
++    fn raise_to_smallest_keyword(size: CSSPixelLength, context: &Context) -> CSSPixelLength {
++        const SMALLEST_KEYWORD_SIZE: f32 = 9.;
++        if size.px() <= 0. {
++            return size;
++        }
++        let smallest = SMALLEST_KEYWORD_SIZE * context.style().effective_zoom.value();
++        CSSPixelLength::new(size.px().max(smallest))
+     }
+
+     /// Given a parent keyword info (self), apply an additional factor/offset to
+@@ -1041,6 +1056,23 @@ impl FontSize {
+                     }
+                 },
+             };
++        let relative_to_keyword = match *self {
++            FontSize::Length(LengthPercentage::Length(ref l))
++                if matches!(
++                    l.length_unit(),
++                    LengthUnit::Ex | LengthUnit::Ch | LengthUnit::Cap | LengthUnit::Ic
++                ) =>
++            {
++                compose_keyword(1.).kw
++            },
++            _ => info.kw,
++        };
++        let size = if relative_to_keyword == FontSizeKeyword::None || relative_to_keyword.is_math()
++        {
++            size
++        } else {
++            KeywordInfo::raise_to_smallest_keyword(size, context)
++        };
+         let size = NonNegative(Self::quantize_font_size(size));
+         computed::FontSize {
+             computed_size: size,
