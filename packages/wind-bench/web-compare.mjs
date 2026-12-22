@@ -8,9 +8,9 @@
 
 import { startEngine } from "../engine-server/server.mjs";
 import { connect } from "./cdp.mjs";
-import { cpuMs } from "./cpu.mjs";
+import { workerdPids } from "./cpu.mjs";
 import { Recording } from "./recording.mjs";
-import { loadPage, pageFacts } from "./web-load.mjs";
+import { closePage, loadPage, pageFacts } from "./web-load.mjs";
 
 const [baseline, candidate, origin] = process.argv.slice(2);
 const MIN_PAIRS = 2;
@@ -20,6 +20,7 @@ const started = performance.now();
 
 const recording = new Recording();
 async function start(dist) {
+  const others = workerdPids();
   const { miniflare, url } = await startEngine({
     dist,
     port: 0,
@@ -29,27 +30,35 @@ async function start(dist) {
   const client = await connect(`ws://127.0.0.1:${url.port}/devtools/page/web`);
   await client.call("Page.enable");
   await client.call("Runtime.enable");
-  return { miniflare, client, cpu: [], wall: [] };
+  const pids = workerdPids().filter((pid) => !others.includes(pid));
+  return { miniflare, client, pids, cpu: [], wall: [], settled: [] };
 }
 
-const engines = await Promise.all([start(baseline), start(candidate)]);
+const engines = [await start(baseline), await start(candidate)];
 try {
-  await loadPage(engines[0].client, origin, recording);
+  const [first] = engines;
+  await loadPage(first.client, origin, recording, first.pids);
+  await closePage(first.client, recording, first.pids);
   recording.replaying = true;
   // The first load of each engine compiles its code, so it does not count.
-  for (const { client } of engines) await loadPage(client, origin, recording);
+  for (const engine of engines) {
+    await loadPage(engine.client, origin, recording, engine.pids);
+    engine.page = await pageFacts(engine.client);
+    await closePage(engine.client, recording, engine.pids);
+  }
   for (let pair = 0; pair < MAX_PAIRS; pair++) {
     if (pair >= MIN_PAIRS && performance.now() - started > BUDGET_MS) break;
     for (const engine of pair % 2 ? engines.toReversed() : engines) {
-      const before = cpuMs();
-      const { ms } = await loadPage(engine.client, origin, recording);
-      engine.cpu.push(cpuMs() - before);
+      const { ms, cpu, settled } = await loadPage(engine.client, origin, recording, engine.pids);
+      engine.cpu.push(cpu);
       engine.wall.push(ms);
+      engine.settled.push(settled);
+      await closePage(engine.client, recording, engine.pids);
     }
   }
-  const pages = await Promise.all(engines.map(({ client }) => pageFacts(client)));
-  const [before, after] = engines.map(({ cpu, wall }) => ({ cpu, wall }));
-  console.log(JSON.stringify({ origin, page: pages[0], after: pages[1], times: [before, after] }));
+  const times = engines.map(({ cpu, wall, settled }) => ({ cpu, wall, settled }));
+  const [page, after] = engines.map((engine) => engine.page);
+  console.log(JSON.stringify({ origin, page, after, times }));
 } finally {
   for (const { client, miniflare } of engines) {
     client.close();

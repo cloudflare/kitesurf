@@ -4,11 +4,8 @@
 
 import { readFileSync, readdirSync } from "node:fs";
 
-/** The CPU time of all workerd processes that this one started, in milliseconds. Linux only.
- * @returns {number} */
-export function cpuMs() {
-  if (process.platform !== "linux") return performance.now();
-  let ticks = 0;
+/** The fields of /proc/<pid>/stat after the name, for each workerd that this process started. */
+function* workerdStats() {
   for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
     let stat;
     try {
@@ -17,10 +14,21 @@ export function cpuMs() {
       continue;
     }
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    if (stat.includes("(workerd)") && Number(fields[1]) === process.pid) {
-      ticks += Number(fields[11]) + Number(fields[12]);
-    }
+    if (stat.includes("(workerd)") && Number(fields[1]) === process.pid) yield { pid, fields };
   }
-  if (!ticks) throw new Error("no workerd process found");
+}
+
+/** The workerd processes that this process started. Linux only. @returns {string[]} */
+export function workerdPids() {
+  return process.platform === "linux" ? [...workerdStats()].map(({ pid }) => pid) : [];
+}
+
+/** The CPU time of workerd in milliseconds: of the given processes, or of all that this process
+ * started. Linux only. @param {string[]} [pids] @returns {number} */
+export function cpuMs(pids) {
+  if (process.platform !== "linux") return performance.now();
+  const stats = [...workerdStats()].filter(({ pid }) => !pids || pids.includes(pid));
+  if (!stats.length) throw new Error("no workerd process found");
+  const ticks = stats.reduce((sum, { fields }) => sum + Number(fields[11]) + Number(fields[12]), 0);
   return ticks * 10;
 }
