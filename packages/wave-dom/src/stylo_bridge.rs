@@ -292,13 +292,16 @@ fn attr_local_matches(
     stored: &M5LocalName,
     expected: &M5LocalName,
 ) -> bool {
+    if stored == expected {
+        return true;
+    }
+    // Chrome folds attribute names on non-HTML elements in an HTML document, not on HTML ones.
+    if doc.is_xml() || el.ns.is_html() {
+        return false;
+    }
     let stored: &str = stored;
     let expected: &str = expected;
-    if doc.is_xml() || !el.ns.is_html() {
-        stored == expected
-    } else {
-        stored.eq_ignore_ascii_case(expected)
-    }
+    stored.eq_ignore_ascii_case(expected)
 }
 
 fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
@@ -898,6 +901,17 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     result
 }
 
+fn attr_value_matches(
+    doc: &Document,
+    value: crate::text_buf::InternedStr,
+    operation: &AttrSelectorOperation<&AtomString>,
+) -> bool {
+    match operation {
+        AttrSelectorOperation::Exists => true,
+        _ => operation.eval_str(doc.strings.get(value)),
+    }
+}
+
 fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
     match ns {
         NamespaceId::Html => &NS_ALL[0],
@@ -1122,18 +1136,41 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let doc = self.doc();
         el.attrs(&doc.attr_pool).iter().enumerate().any(|(index, attr)| {
             if !attr_local_matches(doc, el, &attr.local, &local_name.0) { return false; }
-            let slot = el.attr_start + index as u32;
             let ns_matches = match ns {
                 NamespaceConstraint::Any => true,
                 NamespaceConstraint::Specific(expected) => {
                     if attr.ns == NamespaceId::Custom {
+                        let slot = el.attr_start + index as u32;
                         doc.attr_pool.custom_attr_ns(slot) == Some(&expected.0)
                     } else {
-                        attr.ns.to_markup5ever() == expected.0
+                        namespace_atom(attr.ns) == &expected.0
                     }
                 }
             };
-            ns_matches && operation.eval_str(doc.strings.get(attr.value))
+            ns_matches && attr_value_matches(doc, attr.value, operation)
+        })
+    }
+    #[inline]
+    fn has_attr_in_no_namespace(&self, local_name: &style::LocalName) -> bool {
+        let Some(el) = self.element() else { return false; };
+        let doc = self.doc();
+        el.attrs(&doc.attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && attr_local_matches(doc, el, &attr.local, &local_name.0)
+        })
+    }
+    #[inline]
+    fn attr_matches_in_no_namespace(
+        &self,
+        local_name: &style::LocalName,
+        operation: &AttrSelectorOperation<&AtomString>,
+    ) -> bool {
+        let Some(el) = self.element() else { return false; };
+        let doc = self.doc();
+        el.attrs(&doc.attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && attr_local_matches(doc, el, &attr.local, &local_name.0)
+                && attr_value_matches(doc, attr.value, operation)
         })
     }
     fn match_non_ts_pseudo_class(
