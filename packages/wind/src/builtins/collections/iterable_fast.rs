@@ -117,7 +117,8 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<Vec<Value
     };
     let header = vm.heap.header(id);
     let length = crate::vm::property::current_array_length(vm, id, header, Atom::LENGTH);
-    (length.as_f64() == Some(values.len() as f64) && !values.iter().any(|value| value.is_empty())).then_some(values)
+    (length.as_f64() == Some(values.len() as f64) && !values.iter().any(|value| value.is_empty()))
+        .then_some(values)
 }
 
 pub(crate) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
