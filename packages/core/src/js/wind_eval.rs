@@ -672,7 +672,7 @@ mod tests {
         ctx.set_budget(EvalBudget::limited(10, DEFAULT_MICROTASK_STEPS));
         let straight = ctx.eval_script("1 + 1").expect("no back edge");
         assert_eq!(straight.as_i32(), Some(2));
-        let src = "let total = 0; for (let i = 0; i < 1000; i++) total += i; total";
+        let src = "{ let total = 0; for (let i = 0; i < 1000; i++) total += i; total }";
         let error = ctx.eval_script(src).expect_err("fuel budget");
         assert_eq!(error.kind, ErrorKind::InternalError);
         assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
