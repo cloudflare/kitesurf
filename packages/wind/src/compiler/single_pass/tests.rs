@@ -22,6 +22,7 @@ mod comments;
 mod full_compiler;
 mod jumps;
 mod operands;
+mod redeclare;
 mod root;
 mod unresolved;
 
