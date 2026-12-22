@@ -21,6 +21,7 @@ use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
 use super::convert::name_to_v8;
 use super::glue::{ObjectIds, V8Kind, classify, object_id};
+use crate::js::wind_bridge::BridgeCaches;
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
 
@@ -119,6 +120,7 @@ pub(crate) struct Shared {
     pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
+    pub spare_caches: Vec<BridgeCaches>,
 }
 
 const V8_ERROR_LIMIT: usize = 16;
@@ -299,6 +301,7 @@ impl Shared {
             job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
             v8_errors: Vec::new(),
+            spare_caches: Vec::new(),
         }
     }
 

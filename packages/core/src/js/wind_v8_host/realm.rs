@@ -15,7 +15,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 
 use super::backend::V8Host;
-use super::convert::{v8_to_wind, wind_to_v8};
+use super::convert::{v8_to_wind, wind_to_v8, with_bridge_host};
 use super::handles::{SharedRef, VmLease, VmSwap, return_parked_vm};
 use super::runtime::RuntimeError;
 use crate::js::wind_bridge::WindBridgeHost;
@@ -112,10 +112,10 @@ pub(crate) fn with_realm<T>(
     }
     let shared = handle.shared.clone();
     let mut lease = VmLease::take(&shared).ok_or_else(RuntimeError::busy)?;
-    let mut host = WindBridgeHost::new(V8Host::from_shared(shared.clone()));
-    let _ = host.v8_entry(lease.vm());
-    let result = run(lease.vm(), &mut host, &shared);
-    let _ = host.v8_exit(lease.vm());
+    let result = with_bridge_host(&shared, lease.vm(), |vm, host| {
+        let _ = host.v8_entry(vm);
+        run(vm, host, &shared)
+    });
     if result.is_ok() {
         shared.borrow_mut().clear_v8_errors();
     }
