@@ -295,8 +295,6 @@ impl Heap {
         }
         if let Some(dict) = self.dict_of(header) {
             visit(&self.dicts, dict.raw(), edges);
-        } else if let Some(overflow) = self.overflow_of(header) {
-            visit(&self.overflows, overflow.raw(), edges);
         }
         if let Some(slot) = self.stack_trace_of(id, header) {
             visit(&self.stack_traces, slot, edges);
@@ -305,8 +303,8 @@ impl Heap {
         with_payload_arena!([&] self, header, |arena| visit(arena, payload, edges), else {});
     }
 
-    /// The references in the cell itself.
-    /// Everything else an object holds is in slots of the arenas.
+    /// The references in the cell and in the buffer for properties outside of it, which share the
+    /// flag for writes. Everything else an object holds is in slots of the arenas.
     #[inline]
     pub(crate) fn trace_cell(&self, id: ObjectId, header: &ObjHeader, edges: &mut impl Edges) {
         if let Some(proto) = header.proto {
@@ -316,6 +314,9 @@ impl Heap {
         let end = first + usize::from(header.inline_cap) / 2;
         for &bits in self.cells.get(first..end).unwrap_or(&[]).as_flattened() {
             edges.value(Value(bits));
+        }
+        for value in self.outside_values(header) {
+            edges.value(value);
         }
     }
 
@@ -332,8 +333,6 @@ impl Heap {
         }
         if let Some(dict) = self.dict_of(header) {
             settle(&mut self.dicts, dict.raw(), edges);
-        } else if let Some(overflow) = self.overflow_of(header) {
-            settle(&mut self.overflows, overflow.raw(), edges);
         }
         if let Some(slot) = self.stack_trace_of(id, header) {
             settle(&mut self.stack_traces, slot, edges);
@@ -352,8 +351,8 @@ impl Heap {
         }
         if let Some(dict) = self.dict_of(header) {
             self.dicts.free_raw(dict.raw());
-        } else if let Some(overflow) = self.overflow_of(header) {
-            self.overflows.free_raw(overflow.raw());
+        } else if let Some(buffer) = self.overflow_of(header) {
+            self.free_overflow(buffer);
         }
         if let Some(slot) = self.stack_trace_of(id, header) {
             self.stack_trace_objects.remove(&id);
@@ -385,7 +384,6 @@ impl Heap {
             symbols,
             bigints,
             elements,
-            overflows,
             dicts,
             closures,
             upvalues,
@@ -404,6 +402,7 @@ impl Heap {
             generators,
             arguments,
             stack_traces,
+            buffers: _, // `trace_cell` reads these with their owners.
             page_class: _,
             free_heads: _,
             bump_next: _,
@@ -430,7 +429,6 @@ impl Heap {
         revisit(symbols, work);
         revisit(bigints, work);
         revisit(&mut elements.slots, work);
-        revisit(overflows, work);
         revisit(dicts, work);
         revisit(closures, work);
         revisit(upvalues, work);
@@ -488,7 +486,6 @@ impl Heap {
         clean(&self.strings.dynamic, edges);
         clean(&self.symbols, edges);
         clean(&self.elements.slots, edges);
-        clean(&self.overflows, edges);
         clean(&self.dicts, edges);
         clean(&self.closures, edges);
         clean(&self.upvalues, edges);
@@ -513,11 +510,9 @@ impl Heap {
         }
         let elements = header.elements.map(|elements| elements.raw());
         let dict = self.dict_of(header).map(|dict| dict.raw());
-        let overflow = self.overflow_of(header).map(|overflow| overflow.raw());
         let payload = Some(payload_index(header));
         known(&self.elements.slots, elements)
             && known(&self.dicts, dict)
-            && known(&self.overflows, overflow)
             && known(&self.stack_traces, self.stack_trace_of(id, header))
             && with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
     }

@@ -5,9 +5,9 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, IcKind, JUMP_WHEN_TRUE, NO_RECEIVER,
-    Opcode, PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
-    decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode,
+    PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op,
+    decode_sbx, decode_sjx,
 };
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
@@ -17,12 +17,12 @@ use super::dispatch_cold::{
     binary_const_slow, compare_fast, compare_op, compare_verdict, ext_ordered_opcode,
     ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem,
     fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub, fast_write_upval, mod_op,
-    own_inline_get, strict_eq_fast,
+    strict_eq_fast,
 };
 use super::call::fast_return;
 use super::compare_jumps::{compare_slow, compare_values, is_prim};
 use super::fast_ops::loose_eq_fast;
-use super::ic::{fast_get_other, fast_set_prop};
+use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 macro_rules! reload_top {
@@ -479,9 +479,9 @@ impl Vm {
                     let c = decode_c(word);
                     let obj = pin.reg(reg_base + usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if cache.aux & 0xFF == IcKind::OwnInline as u32 {
+                    if is_own(cache.aux) {
                         if let Some(id) = obj.as_object()
-                            && let Some(value) = own_inline_get(&pin, cache, id)
+                            && let Some(value) = view_own(self, pin.raw(), cache, id)
                         {
                             pin.set_reg(reg_base + usize::from(a), value);
                             continue;
@@ -499,7 +499,8 @@ impl Vm {
                     let target = pin.reg(reg_base + usize::from(a));
                     let value = pin.reg(reg_base + usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if fast_set_prop(self, &pin, cache, target, value, op == Opcode::DefinePropIc) {
+                    let defines = op == Opcode::DefinePropIc;
+                    if fast_set_prop(self, &mut pin, cache, target, value, defines) {
                         continue;
                     }
                     let result =

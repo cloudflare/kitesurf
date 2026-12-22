@@ -110,6 +110,7 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use crate::Engine;
+    use crate::counters::{Event, total};
 
     fn room(engine: &mut Engine, source: &str) -> u8 {
         let source = format!("globalThis.probe = {source}; 0");
@@ -175,13 +176,14 @@ mod tests {
         let writes: String = (0..20).map(|i| format!("this.p{i} = {i};")).collect();
         let setup = format!("var Big = function () {{ {writes} }}; new Big; new Big; 0");
         engine.eval_script(&setup).expect("setup");
+        let before = total(Event::Buffer);
         assert_eq!(room(&mut engine, "new Big"), 8);
+        assert_eq!(total(Event::Buffer) - before, 1);
         let vm = &mut engine.realm_mut().vm;
         let atom = vm.atoms.intern("probe");
         let object = vm.global_binding(atom).expect("probe").value;
-        let outside = vm.heap.header(object.as_object().expect("object")).aux;
-        let values = vm.heap.overflows.get_raw(outside).expect("values");
-        assert_eq!((values.len(), values.capacity()), (12, 12));
+        let object = object.as_object().expect("object");
+        assert_eq!(vm.heap.outside_room(object), 16);
     }
 
     #[test]

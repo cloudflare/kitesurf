@@ -72,6 +72,7 @@ impl Edges for OnlyAlive<'_> {
 /// Runs before a young collection. Even if the young value is also reachable in another way, and
 /// so survives, this finds the missing report.
 pub(super) fn every_write_was_noted(heap: &Heap) {
+    heap.check_buffer_owners();
     for raw in 0..heap.cells.len() as u32 {
         if !heap.marks.contains(raw) {
             continue;

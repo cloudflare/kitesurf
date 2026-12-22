@@ -493,7 +493,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         .transition(current, atom_x, PropertyFlags::DEFAULT);
     let mut header = ObjHeader::new(crate::heap::ObjectKind::Ordinary);
     header.shape = current;
-    let overflow = vm.heap.alloc_overflow(vec![
+    let overflow = vm.heap.alloc_overflow(&[
         Value::from_i32(1),
         Value::from_i32(2),
         Value::from_i32(3),

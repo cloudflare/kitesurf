@@ -166,14 +166,8 @@ fn read_plain_property(heap: &Heap, id: ObjectId, header: &ObjHeader, offset: u1
         let inline = heap.get_inline(id, offset as u8);
         return inline.unwrap_or(Value::UNDEFINED);
     }
-    let Some(overflow) = heap.overflow_of(header) else {
-        return Value::UNDEFINED;
-    };
-    let index = usize::from(offset) - usize::from(header.inline_cap);
-    heap.overflows
-        .get_raw(overflow.raw())
-        .and_then(|values| values.get(index).copied())
-        .unwrap_or(Value::UNDEFINED)
+    let index = u32::from(offset) - u32::from(header.inline_cap);
+    heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 
 #[cfg(test)]
