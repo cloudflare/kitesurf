@@ -35,6 +35,12 @@ js_library(
 )
 
 js_library(
+    name = "document_url_source",
+    srcs = ["src/document-url.ts"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+js_library(
     name = "frame_bitmap_gate_source",
     srcs = ["src/frame-bitmap-gate.ts"],
     deps = [":node_modules/@kitesurf/jsrpc-types"],

@@ -74,6 +74,41 @@ fn set_url_moves_and_clears_the_target() {
 }
 
 #[test]
+fn a_history_url_moves_the_base_but_not_the_target() {
+    let mut dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="target"></div><div id="second"></div></body></html>"#,
+        "https://example.test/page#target",
+    );
+    let first = element(&dom, "#target");
+    let second = element(&dom, "#second");
+    let pushed = "https://example.test/deep/page#second";
+
+    assert!(dom.set_history_url(pushed));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(first).unwrap()]);
+    assert_eq!(dom.base_url(), pushed);
+    assert_eq!(dom.document_base_url(), pushed);
+
+    assert!(dom.set_url(pushed));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(second).unwrap()]);
+}
+
+#[test]
+fn a_url_that_cannot_be_a_base_still_names_the_target() {
+    let mut dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><div id="target"></div><div id="second"></div></body></html>"#,
+        "data:text/html,page#target",
+    );
+    let first = element(&dom, "#target");
+    let second = element(&dom, "#second");
+    assert_eq!(target_ids(&dom), vec![i32::try_from(first).unwrap()]);
+
+    assert!(dom.set_url("data:text/html,page#second"));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(second).unwrap()]);
+    assert!(dom.set_url("data:text/html,page"));
+    assert!(target_ids(&dom).is_empty());
+}
+
+#[test]
 fn set_url_keeps_the_base_href_base() {
     let mut dom = DomHandle::new(
         r#"<!DOCTYPE html><head><base href="/b/"></head><body><div id="target"></div></body></html>"#,

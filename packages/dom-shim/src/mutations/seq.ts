@@ -5,6 +5,7 @@
 // Tracks DOM and paint mutation sequences and runs post-mutation hooks.
 
 import { getInternalState } from "../internal-state.js";
+import { ksInternals } from "../internals.js";
 import { adoptedWrapperIds, liveWrapper, postMutationHooks } from "../registries.js";
 
 /** Mutation categories let post-mutation hooks skip unrelated caches and work. */
@@ -45,6 +46,8 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
     } catch {}
   }
 }
+
+ksInternals.noteStyleChange = () => bumpMutationSeq("style");
 
 export function markDamageNode(nodeId: number): void {
   if (!Number.isFinite(nodeId) || nodeId < 0) return;

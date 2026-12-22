@@ -100,6 +100,7 @@ import {
 } from "./internal-state.js";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
 import { invokeSessionMethod } from "./session-methods.ts";
+import { applyDocumentUrl, type SameDocumentUrlChange } from "./document-url.ts";
 import { webStorage } from "./storage-buckets.ts";
 import {
   cancelSessionResponseBodies,
@@ -516,13 +517,25 @@ function queuePageTask(callback: () => void): void {
   }
 }
 
+// Call before the scroll and before a hashchange listener can run: both must see the element
+// that `:target` moved to, and a script may read its style in the statement after.
+function commitDocumentUrl(url: string, kind: SameDocumentUrlChange): void {
+  if (!state.dom) return;
+  try {
+    if (applyDocumentUrl(state.dom, url, kind)) ksInternals.noteStyleChange?.();
+  } catch (e) {
+    console.error("[kitesurf] document URL update failed:", e);
+  }
+}
+
 function scrollToFragment(url: string): void {
   try {
     const hashIdx = String(url || "").indexOf("#");
     if (hashIdx < 0) return;
-    let frag = url.slice(hashIdx + 1);
+    const raw = url.slice(hashIdx + 1);
+    let frag = raw;
     try {
-      frag = decodeURIComponent(frag);
+      frag = decodeURIComponent(raw);
     } catch {}
     if (!frag) {
       setScrollOffset(state.scrollX, 0);
@@ -530,9 +543,11 @@ function scrollToFragment(url: string): void {
     }
     const doc = state.document as FragmentLookupDoc | null;
     if (!doc) return;
-    const element = ((doc.getElementById && doc.getElementById(frag)) ||
-      (doc.getElementsByName && doc.getElementsByName(frag)[0]) ||
-      null) as { scrollIntoView?: () => void } | null;
+    const find = (name: string): unknown =>
+      (doc.getElementById && doc.getElementById(name)) ||
+      (doc.getElementsByName && doc.getElementsByName(name)[0]) ||
+      null;
+    const element = (find(raw) ?? find(frag)) as { scrollIntoView?: () => void } | null;
     if (element && typeof element.scrollIntoView === "function") {
       element.scrollIntoView();
       return;
@@ -3287,6 +3302,7 @@ function activateAnchorNavigation(
     const previous = state.pageUrl;
     state.pageUrl = resolved;
     state.documentUrl = resolved;
+    commitDocumentUrl(resolved, "hash");
     const win = state.window;
     if (win) {
       const stateForPopstate = win.history?.state ?? null;
@@ -4456,7 +4472,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           // A same-document change, including a history traversal, commits now;
           // a cross-document one waits for the new document, so the current one
           // keeps its URL until then.
-          if (kind !== "navigate") state.documentUrl = newUrl;
+          if (kind !== "navigate") {
+            state.documentUrl = newUrl;
+            commitDocumentUrl(newUrl, kind);
+          }
           if (kind === "hash" && previous !== newUrl && state.window) {
             const stateForPopstate = state.window.history?.state ?? null;
             queuePageTask(() => {

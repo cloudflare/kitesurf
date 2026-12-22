@@ -894,8 +894,20 @@ impl DomHandle {
     fn resolve_base_url(base_url: &str) -> String {
         match url::Url::parse(base_url) {
             Ok(url) if !url.cannot_be_a_base() => base_url.to_string(),
-            _ => "https://kitesurf.local/".to_string(),
+            Ok(url) => Self::hierarchical_url(url).to_string(),
+            Err(_) => "https://kitesurf.local/".to_string(),
         }
+    }
+
+    /// `url`, or for one that cannot be a base (`data:`, `about:`) the stand-in that such a
+    /// document resolves against, with the fragment of `url` because `:target` follows it.
+    pub(crate) fn hierarchical_url(url: url::Url) -> url::Url {
+        if !url.cannot_be_a_base() {
+            return url;
+        }
+        let mut stand_in = url::Url::parse("https://kitesurf.local/").expect("static URL parses");
+        stand_in.set_fragment(url.fragment());
+        stand_in
     }
 
     /// A handle for the document `parse` builds from the handle's configuration, out of a

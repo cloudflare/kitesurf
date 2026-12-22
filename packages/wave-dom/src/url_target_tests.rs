@@ -226,6 +226,42 @@ fn changes_after_a_new_url_follow_its_fragment() {
     assert_target(&doc, None);
 }
 
+fn is_hidden(doc: &Document, node: NodeId) -> bool {
+    doc.with_computed_style(node, |style| style.get_box().display.is_none())
+        .expect("styled")
+}
+
+#[test]
+fn a_fragment_navigation_restyles_only_what_the_target_reaches() {
+    let mut doc = page(
+        "a",
+        "<style>:target{display:none}</style><p id=a>1</p><p id=b>2</p>",
+    );
+    let (a, b) = (only(&doc, "#a"), only(&doc, "#b"));
+    doc.resolve_styles();
+    assert_eq!((is_hidden(&doc, a), is_hidden(&doc, b)), (true, false));
+    doc.set_url(app_url("b"));
+    assert!(!doc.full_restyle_needed);
+    doc.resolve_styles();
+    assert_eq!((is_hidden(&doc, a), is_hidden(&doc, b)), (false, true));
+}
+
+#[test]
+fn a_history_entry_moves_the_base_url_but_not_the_target() {
+    let mut doc = page("a", "<p id=a>1</p><p id=b>2</p>");
+    let (a, b) = (only(&doc, "#a"), only(&doc, "#b"));
+    let pushed = Url::parse("https://example.test/deep/page#b").expect("valid URL");
+    doc.resolve_styles();
+    doc.set_history_url(pushed.clone());
+    assert_eq!(select(&doc, ":target"), [a]);
+    assert_eq!(doc.base_url(), &pushed);
+    assert!(!doc.full_restyle_needed);
+    set(&mut doc, b, "title", "still not a navigation");
+    assert_eq!(select(&doc, ":target"), [a]);
+    doc.set_url(pushed);
+    assert_eq!(select(&doc, ":target"), [b]);
+}
+
 #[test]
 fn content_copied_from_the_selected_option_can_hold_the_target() {
     let body = "<select><button><selectedcontent></selectedcontent></button>\
