@@ -46,7 +46,7 @@ use crate::vm::{
 use from::{array_from, array_of};
 use generic::{
     array_length_writable, charged_dense, construct_species, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, elements_have_holes, has_at, index_atom, is_callable,
+    define_values, delete_at, dense_mutable, has_at, index_atom, is_callable,
     is_constructor, present_at, proto_range_clear, put_at, species_info, to_object, value_at,
 };
 
@@ -132,7 +132,7 @@ fn install_array(
         _ => ctor(vm, host, "Array", array_ctor, Some(array_proto)),
     };
     if let Some(ctor_id) = ctor_value.as_object() {
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = crate::builtins::object::define_data(
             vm,
             ctor_id,
@@ -148,7 +148,7 @@ fn install_array(
     from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
-    let constructor_atom = vm.atoms.intern("constructor");
+    let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = crate::builtins::object::define_data(
         vm,
         array_proto,
@@ -295,7 +295,7 @@ pub(crate) fn array_ctor(
     args: &[Value],
 ) -> R<Value> {
     let proto = if crate::builtins::number::is_construct_call(vm, this, array_ctor) {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         get_property(vm, host, this, atom)?
             .as_object()
             .or(vm.intrinsics.array_proto)
@@ -420,7 +420,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     {
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT {
-            let length_atom = vm.atoms.intern("length");
+            let length_atom = crate::atom::Atom::LENGTH;
             if crate::builtins::object::own_entry(vm, id, length_atom).is_some() {
                 return get_property(vm, host, target, length_atom);
             }
@@ -432,7 +432,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     if let Some(id) = target.as_string() {
         return Ok(Value::from_number(f64::from(vm.heap.strings.len(id))));
     }
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     get_property(vm, host, target, atom)
 }
 
@@ -459,7 +459,7 @@ pub(super) fn write_length(
     target: Value,
     length: u64,
 ) -> R<()> {
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
@@ -712,10 +712,14 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        if let Some(id) = this
-            .as_object()
-            .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
+        // Only the last element matters. Looking for holes in all of them would make emptying an
+        // array quadratic.
+        if let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
             && let Some(elements) = vm.heap.elements_of(id)
+            && vm.heap.elements.get(elements).is_some_and(|kind| {
+                let last = kind.len().checked_sub(1).and_then(|last| kind.get(last));
+                !matches!(kind, ElementsKind::Sparse(_)) && last.is_none_or(|item| !item.is_empty())
+            })
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
             return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
@@ -734,6 +738,21 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
     })
 }
 
+/// An array whose elements can move down together. Holes move like values when no prototype has
+/// an element that would show through them.
+fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<ObjectId>> {
+    if let Some(id) = target.as_object()
+        && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
+        && dense_mutable(vm, id)
+        && let Some(elements) = vm.heap.elements_of(id)
+        && !matches!(vm.heap.elements.get(elements), Some(ElementsKind::Sparse(_)))
+    {
+        vm.charge_work(len)?;
+        return Ok(Some(id));
+    }
+    charged_dense(vm, target, len)
+}
+
 fn array_shift(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -744,7 +763,7 @@ fn array_shift(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
-        if let Some(id) = charged_dense(vm, this, len)?
+        if let Some(id) = shiftable(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
