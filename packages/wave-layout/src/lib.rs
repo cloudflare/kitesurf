@@ -3016,9 +3016,9 @@ mod tests {
         );
         let image = rect_of(&doc, &engine, "image");
         let submit = rect_of(&doc, &engine, "submit");
-        // A 16px icon stands before the label.
+        // The label stands between two gaps of 8px.
         close(image.width, submit.width + 16.0);
-        close(image.height, submit.height.max(16.0));
+        close(image.height, submit.height);
         let empty = rect_of(&doc, &engine, "empty");
         close(empty.width, 0.0);
         close(empty.height, 0.0);
