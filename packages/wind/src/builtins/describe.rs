@@ -1,0 +1,184 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Side-effect-free text for values in error messages, matching V8's wording.
+
+use crate::atom::Atom;
+use crate::builtins::number_ops::number_to_string;
+use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
+use crate::builtins::proxy::is_callable_value;
+use crate::builtins::symbol::descriptive_text;
+use crate::heap::{ObjHeader, ObjectKind};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+
+const MAX_VALUE_TEXT: usize = 100;
+
+/// Formats a value the way V8 prints it inside a builtin's error message.
+pub(crate) fn value_text(vm: &Vm, value: Value) -> String {
+    let text = if value.is_undefined() {
+        "undefined".to_owned()
+    } else if value.is_null() {
+        "null".to_owned()
+    } else if let Some(flag) = value.as_bool() {
+        flag.to_string()
+    } else if value.is_number() {
+        number_text(value)
+    } else if value.is_bigint() {
+        bigint_text(vm, value)
+    } else if value.is_string() {
+        string_text(vm, value)
+    } else if value.is_symbol() {
+        symbol_text(vm, value)
+    } else {
+        object_text(vm, value)
+    };
+    cut_text(text)
+}
+
+/// Formats a value as V8's call-site text when it has no source position.
+pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
+    if value.is_undefined() {
+        return "undefined".to_owned();
+    }
+    if value.is_null() {
+        return "object null".to_owned();
+    }
+    if let Some(flag) = value.as_bool() {
+        return format!("boolean {flag}");
+    }
+    if value.is_number() {
+        return format!("number {}", number_text(value));
+    }
+    if value.is_bigint() {
+        return format!("bigint {}", bigint_text(vm, value));
+    }
+    if value.is_string() {
+        return format!("string \"{}\"", string_text(vm, value));
+    }
+    if value.is_symbol() {
+        return format!("symbol {}", symbol_text(vm, value));
+    }
+    if is_callable_value(vm, value) {
+        return "function".to_owned();
+    }
+    "object".to_owned()
+}
+
+fn number_text(value: Value) -> String {
+    if let Some(int) = value.as_i32() {
+        return int.to_string();
+    }
+    number_to_string(value.as_f64_unchecked(), 10)
+}
+
+fn bigint_text(vm: &Vm, value: Value) -> String {
+    value
+        .as_bigint()
+        .and_then(|id| vm.heap.bigint(id))
+        .map_or_else(String::new, |big| big.to_string())
+}
+
+fn string_text(vm: &Vm, value: Value) -> String {
+    value
+        .as_string()
+        .map_or_else(String::new, |id| vm.heap.strings.to_rust_string_lossy(id))
+}
+
+fn symbol_text(vm: &Vm, value: Value) -> String {
+    value
+        .as_symbol()
+        .map_or_else(String::new, |id| descriptive_text(vm, id))
+}
+
+fn object_text(vm: &Vm, value: Value) -> String {
+    if is_callable_value(vm, value) {
+        return "function".to_owned();
+    }
+    let Some(id) = value.as_object() else {
+        return String::new();
+    };
+    if vm.heap.kind_of(id) == ObjectKind::Array {
+        return "[object Array]".to_owned();
+    }
+    format!("#<{}>", constructor_name(vm, id))
+}
+
+fn is_opaque_proto(header: ObjHeader) -> bool {
+    header.kind == ObjectKind::Proxy
+        || header.kind == ObjectKind::Host
+        || header.shape == ShapeId::PROXY
+}
+
+fn constructor_name(vm: &Vm, id: ObjectId) -> String {
+    let mut proto = vm.heap.header(id).proto;
+    while let Some(current) = proto {
+        let header = vm.heap.header(current);
+        if is_opaque_proto(header) {
+            break;
+        }
+        if let Some(entry) = own_entry(vm, current, Atom::CONSTRUCTOR) {
+            if entry.flags.is_accessor() {
+                proto = header.proto;
+                continue;
+            }
+            if !is_callable_value(vm, entry.value) {
+                return "Object".to_owned();
+            }
+            return function_name(vm, entry.value).unwrap_or_else(|| "Object".to_owned());
+        }
+        proto = header.proto;
+    }
+    "Object".to_owned()
+}
+
+fn function_name(vm: &Vm, value: Value) -> Option<String> {
+    let id = value.as_object()?;
+    if let Some(entry) = own_entry(vm, id, Atom::NAME) {
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        return entry
+            .value
+            .as_string()
+            .map(|text| vm.heap.strings.to_rust_string_lossy(text));
+    }
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Closure && header.flags & CLOSURE_META_FLAG == 0 {
+        return chunk_name(vm, header);
+    }
+    if header.kind == ObjectKind::NativeFn {
+        return native_name(vm, header);
+    }
+    None
+}
+
+fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
+    vm.heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .and_then(|entry| entry.as_resident())
+        .and_then(|body| vm.atoms.resolve(body.name))
+        .map(str::to_owned)
+}
+
+fn native_name(vm: &Vm, header: ObjHeader) -> Option<String> {
+    vm.natives
+        .get(header.aux_u32 as usize)
+        .and_then(|native| vm.atoms.resolve(native.name))
+        .map(str::to_owned)
+}
+
+fn cut_text(text: String) -> String {
+    if text.chars().count() <= MAX_VALUE_TEXT {
+        return text;
+    }
+    text.chars().take(MAX_VALUE_TEXT).collect()
+}
+
+#[cfg(test)]
+#[path = "describe_tests.rs"]
+mod tests;

@@ -19,7 +19,7 @@ use super::methods::{
 };
 use super::view::{
     alloc_buffer, alloc_ta_filled, alloc_view, buffer_ref, ctor_proto, re, resolve_ta,
-    sync_view_buffer, te, to_index,
+    sync_view_buffer, te, to_typed_array_length,
 };
 
 #[derive(Clone, Copy)]
@@ -118,7 +118,7 @@ fn make_typed_array_with(
         let len = if source.is_undefined() {
             0
         } else {
-            to_index(vm, host, source)?
+            to_typed_array_length(vm, host, source)?
         };
         let byte_len = len
             .checked_mul(kind.elem_size())

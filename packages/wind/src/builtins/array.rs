@@ -65,7 +65,6 @@ pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
     let raw = vm.atoms.intern(name);
     Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
 }
-const CALLBACK_ERROR: &str = "callback is not a function";
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;
 const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
@@ -310,7 +309,7 @@ pub(crate) fn array_ctor(
             || number.fract() != 0.0
             || number > f64::from(u32::MAX)
         {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         array_with_len(vm, number as u32)?
     } else {
@@ -375,7 +374,13 @@ pub(super) fn require_callable(vm: &Vm, value: Value) -> R<()> {
     if is_callable(vm, value) {
         Ok(())
     } else {
-        Err(err(ErrorKind::TypeError, CALLBACK_ERROR))
+        Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "{} is not a function",
+                crate::builtins::describe::call_site_text(vm, value)
+            ),
+        ))
     }
 }
 
@@ -466,7 +471,7 @@ pub(super) fn write_length(
             return Err(err(ErrorKind::TypeError, "cannot set array length"));
         }
         if length > MAX_ARRAY_LENGTH {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let length = length as u32;
         let header = vm.heap.header(id);
@@ -697,7 +702,7 @@ fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let new_len = len
             .checked_add(count)
             .filter(|&value| value <= MAX_SAFE_LENGTH)
-            .ok_or_else(|| err(ErrorKind::TypeError, "invalid array length"))?;
+            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
         for (offset, &value) in args.iter().enumerate() {
             put_at(vm, host, this, len + offset as u64, value)?;
         }
@@ -802,7 +807,7 @@ fn array_unshift(
         let new_len = len
             .checked_add(count)
             .filter(|&value| value <= MAX_SAFE_LENGTH)
-            .ok_or_else(|| err(ErrorKind::TypeError, "invalid array length"))?;
+            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
         unshift_elements(vm, host, this, len, count)?;
         for (offset, &value) in args.iter().enumerate() {
             put_at(vm, host, this, offset as u64, value)?;

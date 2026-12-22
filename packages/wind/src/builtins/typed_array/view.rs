@@ -465,6 +465,22 @@ pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
     }
     Ok(trunc as u32)
 }
+/// Converts a TypedArray constructor length argument, reporting V8's message on failure.
+pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
+    let number = to_num(vm, host, value)?;
+    if number.is_nan() {
+        return Ok(0);
+    }
+    let trunc = number.trunc();
+    if trunc < 0.0 || trunc > f64::from(u32::MAX) {
+        let message = format!(
+            "Invalid typed array length: {}",
+            crate::builtins::describe::value_text(vm, value)
+        );
+        return Err(re(&message));
+    }
+    Ok(trunc as u32)
+}
 /// Normalizes a relative slice/fill index into `0..=len`.
 pub(super) fn norm_rel(
     vm: &mut Vm,

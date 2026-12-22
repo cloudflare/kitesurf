@@ -13,8 +13,8 @@ use super::view::{
     TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
     buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
     from_end, from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer,
-    sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index, to_length,
-    value_to_element,
+    sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index, to_typed_array_length,
+    to_length, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -47,10 +47,14 @@ pub(super) fn ta_from_buffer(
     };
     let size = kind.elem_size();
     if offset % size != 0 {
-        return Err(re("byte offset is not aligned"));
+        return Err(re(&format!(
+            "start offset of {} should be a multiple of {}",
+            kind_name(kind),
+            size
+        )));
     }
     let explicit_length = if explicit {
-        Some(to_index(vm, host, arg(args, 2))?)
+        Some(to_typed_array_length(vm, host, arg(args, 2))?)
     } else {
         None
     };
@@ -74,7 +78,11 @@ pub(super) fn ta_from_buffer(
         }
         None => {
             if !tracking && !total.is_multiple_of(size) {
-                return Err(re("byte length is not a multiple of element size"));
+                return Err(re(&format!(
+                    "byte length of {} should be a multiple of {}",
+                    kind_name(kind),
+                    size
+                )));
             }
             if offset > total {
                 return Err(re("byte offset is out of bounds"));
@@ -103,7 +111,12 @@ pub(super) fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
     let atom = vm.atoms.intern("length");
     let value = get_property(vm, host, source, atom)?;
     let length = to_length(vm, host, value)?;
-    u32::try_from(length).map_err(|_| re("invalid typed array length"))
+    u32::try_from(length).map_err(|_| {
+        re(&format!(
+            "Invalid typed array length: {}",
+            crate::builtins::describe::value_text(vm, value)
+        ))
+    })
 }
 
 pub(super) fn collect_source(
@@ -499,7 +512,12 @@ fn set_source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -
     let atom = vm.atoms.intern("length");
     let value = get_property(vm, host, source, atom)?;
     let length = to_length(vm, host, value)?;
-    u32::try_from(length).map_err(|_| re("invalid typed array length"))
+    u32::try_from(length).map_err(|_| {
+        re(&format!(
+            "Invalid typed array length: {}",
+            crate::builtins::describe::value_text(vm, value)
+        ))
+    })
 }
 
 fn store_current(vm: &mut Vm, this: Value, index: u32, element: TypedElement) -> R<()> {

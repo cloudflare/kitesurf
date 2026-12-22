@@ -83,7 +83,13 @@ pub(crate) fn to_primitive_string(
         let exotic = crate::vm::get_property(vm, host, value, symbol_key)?;
         if !exotic.is_nullish() {
             if !crate::builtins::object::is_callable(vm, exotic) {
-                return Err(err(ErrorKind::TypeError, "toPrimitive is not a function"));
+                return Err(err(
+                    ErrorKind::TypeError,
+                    &format!(
+                        "{} is not a function",
+                        crate::builtins::describe::call_site_text(vm, exotic)
+                    ),
+                ));
             }
             let hint = crate::builtins::sval(vm, "string");
             let result = vm.call_value(exotic, value, &[hint], host)?;

@@ -169,7 +169,13 @@ fn s_from_cp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
         let valid =
             number.is_finite() && number.fract() == 0.0 && (0.0..=1_114_111.0).contains(&number);
         if !valid {
-            return Err(err(ErrorKind::RangeError, "invalid code point"));
+            return Err(err(
+                ErrorKind::RangeError,
+                &format!(
+                    "Invalid code point {}",
+                    number_ops::number_to_string(number, 10)
+                ),
+            ));
         }
         let code = number as u32;
         if code <= 0xFFFF {
@@ -474,7 +480,7 @@ fn s_norm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
         _ => {
             return Err(err(
                 ErrorKind::RangeError,
-                "normalize form must be NFC, NFD, NFKC or NFKD",
+                "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
             ));
         }
     };
@@ -522,7 +528,13 @@ fn s_repeat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
     let id = this_string_id(vm, host, this)?;
     let count = to_integer_or_infinity(vm, host, arg(args, 0))?;
     if count < 0.0 || count == f64::INFINITY {
-        return Err(err(ErrorKind::RangeError, "invalid repeat count"));
+        return Err(err(
+            ErrorKind::RangeError,
+            &format!(
+                "Invalid count value: {}",
+                number_ops::number_to_string(count, 10)
+            ),
+        ));
     }
     let size = u64::from(vm.heap.strings.len(id)).saturating_mul(count as u64);
     if size <= u64::from(u32::MAX) {
@@ -556,7 +568,7 @@ fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         }
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert a Symbol value to a string",
+            "Cannot convert a Symbol value to a string",
         ));
     } else {
         to_str(vm, host, args[0])?

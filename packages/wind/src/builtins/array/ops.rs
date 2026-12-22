@@ -179,7 +179,7 @@ pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: V
     if value.is_symbol() {
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert a Symbol value to a string",
+            "Cannot convert a Symbol value to a string",
         ));
     }
     to_text(vm, host, value)
@@ -205,7 +205,7 @@ pub(super) fn splice(
             vm.root_temp(result);
         }
         if target.is_none() && delete_count > u64::from(u32::MAX) {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         if target.is_none()
             && let (Ok(start32), Ok(delete32)) = (u32::try_from(start), u32::try_from(delete_count))
@@ -306,7 +306,7 @@ fn splice_generic(
     let item_count = items.len() as u64;
     let new_len_u128 = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
     if new_len_u128 > u128::from(MAX_SAFE_LENGTH_U64) {
-        return Err(err(ErrorKind::TypeError, "invalid array length"));
+        return Err(err(ErrorKind::TypeError, "Invalid array length"));
     }
     let new_len = new_len_u128 as u64;
     if item_count < delete_count {
@@ -345,7 +345,13 @@ pub(super) fn sort_array_like(
     len: u64,
 ) -> R<()> {
     if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(err(ErrorKind::TypeError, "comparator is not a function"));
+        return Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "The comparison function must be either a function or undefined: {}",
+                crate::builtins::describe::value_text(vm, comparator)
+            ),
+        ));
     }
     if comparator.is_undefined()
         && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
@@ -379,7 +385,13 @@ pub(super) fn sort(
         let comparator = arg(args, 0);
         vm.root_temp(comparator);
         if !comparator.is_undefined() && !is_callable(vm, comparator) {
-            return Err(err(ErrorKind::TypeError, "comparator is not a function"));
+            return Err(err(
+                ErrorKind::TypeError,
+                &format!(
+                    "The comparison function must be either a function or undefined: {}",
+                    crate::builtins::describe::value_text(vm, comparator)
+                ),
+            ));
         }
         let len = length_of(vm, host, this)?;
         sort_array_like(vm, host, this, comparator, len)?;
@@ -420,7 +432,7 @@ pub(super) fn slice_to_array(
         return array_from_kind(vm, sliced);
     }
     if end.saturating_sub(start) > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "invalid array length"));
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);
@@ -626,7 +638,7 @@ pub(super) fn reversed(
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
         if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         for offset in 0..len {
@@ -647,14 +659,20 @@ pub(super) fn sorted(
     let this = to_object(vm, host, this)?;
     let comparator = arg(args, 0);
     if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(err(ErrorKind::TypeError, "comparator is not a function"));
+        return Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "The comparison function must be either a function or undefined: {}",
+                crate::builtins::describe::value_text(vm, comparator)
+            ),
+        ));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
         let len = length_of(vm, host, this)?;
         if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         let mut undefined_count: u64 = 0;
@@ -690,11 +708,11 @@ pub(super) fn spliced(
         let item_count = items.len() as u64;
         let new_len_u128 = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
         if new_len_u128 > u128::from(MAX_SAFE_LENGTH_U64) {
-            return Err(err(ErrorKind::TypeError, "invalid array length"));
+            return Err(err(ErrorKind::TypeError, "Invalid array length"));
         }
         let new_len_u64 = new_len_u128 as u64;
         if new_len_u64 > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let new_len = new_len_u64 as u32;
         let mut values: Vec<Value> = Vec::with_capacity(new_len.min(4096) as usize);
@@ -732,7 +750,7 @@ pub(super) fn with_index(
             return Err(err(ErrorKind::RangeError, "invalid array index"));
         }
         if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let value = arg(args, 1);
         vm.root_temp(value);

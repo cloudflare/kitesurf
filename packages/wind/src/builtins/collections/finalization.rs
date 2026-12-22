@@ -19,7 +19,7 @@ pub(super) fn cleanup_some(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
         vm,
         this,
         ObjectKind::FinalizationRegistry,
-        "FinalizationRegistry method on non-FinalizationRegistry",
+        "FinalizationRegistry.prototype.cleanupSome",
     )?;
     let callback = arg(args, 0);
     if !callback.is_undefined() && !is_callable_value(vm, callback) {

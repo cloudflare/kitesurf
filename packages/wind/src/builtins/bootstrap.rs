@@ -595,7 +595,7 @@ fn dataview_ctor(
     else {
         return Err(err(
             ErrorKind::TypeError,
-            "DataView requires an ArrayBuffer",
+            "First argument to DataView constructor must be an ArrayBuffer",
         ));
     };
     with_roots(vm, |vm| {

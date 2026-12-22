@@ -219,11 +219,20 @@ pub(super) fn promise_ctor(
     args: &[Value],
 ) -> R<Value> {
     if !is_construct_call(vm, this, promise_ctor) {
-        return Err(err(ErrorKind::TypeError, "Promise requires new"));
+        return Err(err(
+            ErrorKind::TypeError,
+            "Promise constructor cannot be invoked without 'new'",
+        ));
     }
     let executor = arg(args, 0);
     if !is_callable(vm, executor) {
-        return Err(err(ErrorKind::TypeError, "executor is not a function"));
+        return Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "Promise resolver {} is not a function",
+                crate::builtins::describe::value_text(vm, executor)
+            ),
+        ));
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);

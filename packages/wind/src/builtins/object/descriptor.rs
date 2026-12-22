@@ -30,9 +30,12 @@ const FIELDS: [Atom; 6] = [
 /// Converts an object to a descriptor, which holds only the fields that the object has or
 /// inherits.
 pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
-    let type_error = |message| Err(err(ErrorKind::TypeError, message));
+    let type_error = |message: &str| Err(err(ErrorKind::TypeError, message));
     let Some(id) = value.as_object() else {
-        return type_error("Property description must be an object");
+        return type_error(&format!(
+            "Property description must be an object: {}",
+            crate::builtins::describe::value_text(vm, value)
+        ));
     };
     let mut desc = Desc::default();
     for field in FIELDS {

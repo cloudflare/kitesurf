@@ -15,12 +15,12 @@ use crate::vm::{Vm, caught_value, define_data_property};
 
 use super::protocol;
 
-fn check_receiver(this: Value) -> R<()> {
+fn check_receiver(this: Value, method: &str) -> R<()> {
     if this.is_object() {
         return Ok(());
     }
-    let message = "Promise static method called on non-object";
-    Err(err(ErrorKind::TypeError, message))
+    let message = format!("{method} called on non-object");
+    Err(err(ErrorKind::TypeError, &message))
 }
 
 pub(super) fn promise_resolve(
@@ -29,7 +29,7 @@ pub(super) fn promise_resolve(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    check_receiver(this)?;
+    check_receiver(this, "PromiseResolve")?;
     with_roots(vm, |vm| {
         let value = arg(args, 0);
         vm.root_temp(this);
@@ -52,7 +52,7 @@ pub(super) fn promise_reject(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    check_receiver(this)?;
+    check_receiver(this, "PromiseReject")?;
     with_roots(vm, |vm| {
         let reason = arg(args, 0);
         vm.root_temp(this);
@@ -67,7 +67,7 @@ pub(super) fn promise_with_resolvers(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    check_receiver(this)?;
+    check_receiver(this, "Promise.withResolvers")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let capability = protocol::new_capability(vm, host, this)?;
@@ -102,7 +102,7 @@ pub(super) fn promise_try(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    check_receiver(this)?;
+    check_receiver(this, "Promise.try")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         for &value in args {

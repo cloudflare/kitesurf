@@ -22,7 +22,7 @@ pub(super) fn array_of(
             array_with_len(
                 vm,
                 u32::try_from(len)
-                    .map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?,
+                    .map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?,
             )?
         };
         vm.root_temp(target);
@@ -61,7 +61,10 @@ pub(super) fn array_from(
     if !mapfn.is_undefined() && !is_callable(vm, mapfn) {
         return Err(err(
             ErrorKind::TypeError,
-            "Array.from mapfn is not callable",
+            &format!(
+                "{} is not a function",
+                crate::builtins::describe::call_site_text(vm, mapfn)
+            ),
         ));
     }
     let this_arg = arg(args, 2);
@@ -176,7 +179,7 @@ fn from_iterable(
             vm.heap.roots.truncate(roots);
             index = index
                 .checked_add(1)
-                .ok_or_else(|| err(ErrorKind::RangeError, "invalid array length"))?;
+                .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
         }
     })
 }
@@ -191,14 +194,14 @@ fn from_array_like(
 ) -> R<Value> {
     let len = length_of(vm, host, items)?;
     if len > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "invalid array length"));
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
     }
     let target = if is_constructor(vm, this) {
         construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
     } else {
         array_with_len(
             vm,
-            u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?,
+            u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?,
         )?
     };
     vm.root_temp(target);

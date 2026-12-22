@@ -563,11 +563,11 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     if locales.is_undefined() { return Ok(Vec::new()) }
     if let Some(id) = locales.as_string() {
         let tag = vm.heap.strings.to_rust_string_lossy(id);
-        let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?;
+        let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {tag}")))?;
         return Ok(vec![canonical.to_string()]);
     }
     if let Some(tag) = locale_object_tag(vm, locales) {
-        let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?;
+        let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {tag}")))?;
         return Ok(vec![canonical.to_string()]);
     }
     if locales.is_nullish() { return Err(err(ErrorKind::TypeError, "cannot convert undefined or null to object")) }
@@ -587,7 +587,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
             let tag = if let Some(tag) = locale_object_tag(vm, element) { tag }
                 else if element.is_string() || element.is_object() { to_text(vm, host, element)? }
                 else { return Err(err(ErrorKind::TypeError, "locale must be a string or object")) };
-            let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?.to_string();
+            let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {tag}")))?.to_string();
             if !out.contains(&canonical) { out.push(canonical); }
         }
         Ok(out)
@@ -627,7 +627,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         let raw = if let Some(tag) = locale_object_tag(vm, tag_value) { tag }
             else if tag_value.is_string() || tag_value.is_object() { to_text(vm, host, tag_value)? }
             else { return Err(err(ErrorKind::TypeError, "locale tag must be a string or object")) };
-        let mut loc = canonicalize_id(parse_tag_parts(&raw, true).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?);
+        let mut loc = canonicalize_id(parse_tag_parts(&raw, true).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {raw}")))?);
         let options = options_object(vm, arg(args, 1))?;
         apply_locale_options(vm, host, &mut loc, options)?;
         let loc = canonicalize_id(loc);

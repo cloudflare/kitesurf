@@ -245,14 +245,23 @@ pub fn key_for_symbol(vm: &mut Vm, symbol: SymbolId) -> Option<String> {
     None
 }
 
-pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
-    let text = match description_value(vm, id).as_string() {
-        Some(desc) => {
-            let desc = vm.heap.strings.to_rust_string_lossy(desc);
-            format!("Symbol({desc})")
-        }
-        None => "Symbol()".to_owned(),
+pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
+    let description = if id.is_well_known() {
+        well_known_name(id).map(str::to_owned)
+    } else {
+        vm.heap
+            .symbol(id)
+            .and_then(|data| data.description)
+            .map(|desc| vm.heap.strings.to_rust_string_lossy(desc))
     };
+    match description {
+        Some(desc) => format!("Symbol({desc})"),
+        None => "Symbol()".to_owned(),
+    }
+}
+
+pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
+    let text = descriptive_text(vm, id);
     Ok(sval(vm, &text))
 }
 

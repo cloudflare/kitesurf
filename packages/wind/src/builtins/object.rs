@@ -76,7 +76,7 @@ fn key_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
         let exotic_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
         let exotic = crate::builtins::reflect::object_get(vm, host, value, exotic_atom, value)?;
         if !exotic.is_nullish() {
-            if !is_callable(vm, exotic) { return Err(err(ErrorKind::TypeError, "toPrimitive is not a function")); }
+            if !is_callable(vm, exotic) { return Err(err(ErrorKind::TypeError, &format!("{} is not a function", crate::builtins::describe::call_site_text(vm, exotic)))); }
             vm.root_temp(exotic); let hint = sval(vm, "string"); vm.root_temp(hint);
             let result = vm.call_value(exotic, value, &[hint], host)?;
             return if result.is_object() { Err(err(ErrorKind::TypeError, "Cannot convert object to primitive value")) } else { Ok(result) };
@@ -508,6 +508,43 @@ fn object_keys(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<V
 fn object_values(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 1) }
 fn object_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { collect_kinds(vm, host, args, 2) }
 fn object_assign(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { assign(vm, host, args) }
+fn property_name(vm: &Vm, key: KeyKind) -> String {
+    match key {
+        KeyKind::Index(index) => index.to_string(),
+        KeyKind::Atom(atom) => match atom.symbol_id() {
+            Some(symbol) => crate::builtins::describe::value_text(vm, Value::from_symbol(symbol)),
+            None => vm.atoms.resolve(atom).unwrap_or("").to_owned(),
+        },
+    }
+}
+fn define_error(
+    vm: &mut Vm,
+    host: Host<'_>,
+    id: ObjectId,
+    key: KeyKind,
+) -> R<crate::error::JsError> {
+    let name = property_name(vm, key);
+    let header = vm.heap.header(id);
+    let opaque = header.kind == ObjectKind::Proxy
+        || header.kind == ObjectKind::Host
+        || header.shape == ShapeId::PROXY;
+    let extensible = header.flags & FLAG_EXTENSIBLE != 0;
+    let missing = if opaque {
+        false
+    } else {
+        own_lookup(vm, host, Value::from_object(id), key)?.is_none()
+    };
+    if missing && !extensible {
+        return Ok(err(
+            ErrorKind::TypeError,
+            &format!("Cannot define property {name}, object is not extensible"),
+        ));
+    }
+    Ok(err(
+        ErrorKind::TypeError,
+        &format!("Cannot redefine property: {name}"),
+    ))
+}
 fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     let props = nn(props)?;
     let mut pending = Vec::new();
@@ -524,13 +561,15 @@ fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> 
     })?;
 
     for (key, desc) in pending {
-        if !define_own(vm, host, target, key, &desc)? { return Err(err(ErrorKind::TypeError, "Cannot define property")); }
+        if !define_own(vm, host, target, key, &desc)? { return Err(define_error(vm, host, target, key)?); }
     }
     Ok(())
 }
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     let proto_value = arg(args, 0);
-    let proto = if proto_value.is_null() { None } else { Some(require_object(proto_value, "Object prototype may only be an Object or null")?) };
+    let proto = if proto_value.is_null() { None } else {
+        Some(require_object(proto_value, &format!("Object prototype may only be an Object or null: {}", crate::builtins::describe::value_text(vm, proto_value)))?)
+    };
     with_roots(vm, |vm| {
         let value = Value::from_object(fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto));
         vm.root_temp(value);
@@ -543,7 +582,7 @@ fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Val
     let target = arg(args, 0);
     let id = require_object(target, "Object.defineProperty called on non-object")?;
     let (key, desc) = (key_kind(vm, host, arg(args, 1))?, to_desc(vm, host, arg(args, 2))?);
-    if !define_own(vm, host, id, key, &desc)? { return Err(err(ErrorKind::TypeError, "Cannot define property on object")); }
+    if !define_own(vm, host, id, key, &desc)? { return Err(define_error(vm, host, id, key)?); }
     Ok(target)
 }
 fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -552,14 +591,18 @@ fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[V
 }
 fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let iterable = arg(args, 0);
-    let _ = require_object(iterable, "fromEntries requires an iterable")?;
+    let not_iterable = format!(
+        "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
+        crate::builtins::describe::call_site_text(vm, iterable)
+    );
+    let _ = require_object(iterable, &not_iterable)?;
     with_roots(vm, |vm| {
         vm.root_temp(iterable);
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
         let result = Value::from_object(id); vm.root_temp(result);
         crate::builtins::collections::for_each_iterable(vm, &mut *host, iterable, |vm, host, entry| {
             vm.root_temp(entry);
-            if !entry.is_object() { return Err(err(ErrorKind::TypeError, "Iterator value is not an entry object")); }
+            if !entry.is_object() { return Err(err(ErrorKind::TypeError, &format!("Iterator value {} is not an entry object", crate::builtins::describe::value_text(vm, entry)))); }
             let key_value = crate::vm::get_element(vm, host, entry, Value::from_i32(0))?; vm.root_temp(key_value);
             let item = crate::vm::get_element(vm, host, entry, Value::from_i32(1))?; vm.root_temp(item);
             let key = key_kind(vm, host, key_value)?;
@@ -628,9 +671,9 @@ fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     Ok(proto.map_or(Value::NULL, Value::from_object))
 }
 fn object_get_prototype_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { object_proto_value(vm, host, arg(args, 0)) }
-fn parse_proto(value: Value) -> R<Option<ObjectId>> {
+fn parse_proto(vm: &Vm, value: Value) -> R<Option<ObjectId>> {
     if value.is_null() { return Ok(None); }
-    value.as_object().map(Some).ok_or_else(|| err(ErrorKind::TypeError, "Prototype must be an object or null"))
+    value.as_object().map(Some).ok_or_else(|| err(ErrorKind::TypeError, &format!("Object prototype may only be an Object or null: {}", crate::builtins::describe::value_text(vm, value))))
 }
 fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> bool {
     if Some(id) == vm.intrinsics.object_proto { return proto.is_none(); }
@@ -646,7 +689,7 @@ fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> boo
 }
 fn object_set_prototype_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
-    let proto = parse_proto(arg(args, 1))?;
+    let proto = parse_proto(vm, arg(args, 1))?;
     let Some(id) = target.as_object() else { return Ok(target) };
     if is_proxy_header(vm.heap.header(id)) {
         if !proxy::proxy_set_prototype_of(vm, host, id, proto)? { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }

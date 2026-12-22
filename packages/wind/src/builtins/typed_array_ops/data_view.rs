@@ -9,7 +9,7 @@ use super::{
     range_error, type_error,
 };
 
-const OFFSET_OOB: &str = "offset is outside the bounds of the DataView";
+const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
 const DATA_VIEW_OOB: &str = "DataView is out of bounds";
 const ALLOC_FAILED: &str = "ArrayBuffer allocation failed";
 const MAX_LENGTH: &str = "new ArrayBuffer length exceeds maxByteLength";

@@ -38,7 +38,9 @@ pub(super) fn dv_ctor(
         .as_object()
         .filter(|&id| vm.heap.kind_of(id) == ObjectKind::ArrayBuffer)
     else {
-        return Err(te("DataView requires an ArrayBuffer"));
+        return Err(te(
+            "First argument to DataView constructor must be an ArrayBuffer",
+        ));
     };
     sync_external_buffer(vm, host, buf);
     with_roots(vm, |vm| {
@@ -151,7 +153,7 @@ fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
     let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     if offset > f64::from(u32::MAX) {
-        return Err(re("offset is outside the bounds of the DataView"));
+        return Err(re("Offset is outside the bounds of the DataView"));
     }
     if let Some(handle) = external_buffer_handle(vm, buf) {
         let size = kind.elem_size() as usize;
@@ -160,11 +162,11 @@ fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
             .checked_add(size)
             .is_none_or(|end| end > buffer_byte_len(vm, buf))
         {
-            return Err(re("offset is outside the bounds of the DataView"));
+            return Err(re("Offset is outside the bounds of the DataView"));
         }
         let mut bytes = [0u8; 8];
         if !host.host_buffer_read(vm, handle, start as u32, &mut bytes[..size]) {
-            return Err(re("offset is outside the bounds of the DataView"));
+            return Err(re("Offset is outside the bounds of the DataView"));
         }
         let element = data_view::get_value_bytes(kind, &bytes[..size], little);
         return element_to_value(vm, kind, element);
@@ -186,7 +188,7 @@ fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
     let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     if offset > f64::from(u32::MAX) {
-        return Err(re("offset is outside the bounds of the DataView"));
+        return Err(re("Offset is outside the bounds of the DataView"));
     }
     if let Some(handle) = external_buffer_handle(vm, buf) {
         let size = kind.elem_size() as usize;
@@ -195,12 +197,12 @@ fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
             .checked_add(size)
             .is_none_or(|end| end > buffer_byte_len(vm, buf))
         {
-            return Err(re("offset is outside the bounds of the DataView"));
+            return Err(re("Offset is outside the bounds of the DataView"));
         }
         let mut bytes = [0u8; 8];
         data_view::set_value_bytes(kind, element, &mut bytes[..size], little)?;
         if !host.host_buffer_write(vm, handle, start as u32, &bytes[..size]) {
-            return Err(re("offset is outside the bounds of the DataView"));
+            return Err(re("Offset is outside the bounds of the DataView"));
         }
         return Ok(Value::UNDEFINED);
     }
@@ -274,7 +276,7 @@ fn to_index_wide(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u
     }
     let trunc = number.trunc();
     if !(0.0..=MAX_INDEX).contains(&trunc) {
-        return Err(re("invalid integer index"));
+        return Err(re("Invalid array buffer length"));
     }
     Ok(trunc as u64)
 }

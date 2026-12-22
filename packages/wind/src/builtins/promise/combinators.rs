@@ -323,8 +323,21 @@ fn add_iterable(
     combination: &Combination,
     iterable: Value,
 ) -> Result<(), Value> {
-    let (iterator, next) =
-        get_iterator(vm, host, iterable).map_err(|error| caught_value(vm, &error))?;
+    let (iterator, next) = get_iterator(vm, host, iterable).map_err(|error| {
+        let error =
+            if error.kind == ErrorKind::TypeError && error.message == "value is not iterable" {
+                err(
+                    ErrorKind::TypeError,
+                    &format!(
+                        "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
+                        crate::builtins::describe::call_site_text(vm, iterable)
+                    ),
+                )
+            } else {
+                error
+            };
+        caught_value(vm, &error)
+    })?;
     vm.root_temp(iterator);
     vm.root_temp(next);
     loop {

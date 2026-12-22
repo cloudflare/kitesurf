@@ -371,7 +371,9 @@ fn create_proxy(
 ) -> R<Value> {
     let _ = host;
     if !target.is_object() || !handler.is_object() {
-        return Err(type_error("Proxy target and handler must be objects"));
+        return Err(type_error(
+            "Cannot create proxy with a non-object as target or handler",
+        ));
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);

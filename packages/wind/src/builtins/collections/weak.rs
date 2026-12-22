@@ -100,16 +100,17 @@ pub(super) fn define_method(vm: &mut Vm, target: ObjectId, atom: Atom, func: Nat
     native
 }
 
-pub(super) fn this_payload(
-    vm: &Vm,
-    this: Value,
-    kind: ObjectKind,
-    message: &'static str,
-) -> R<u32> {
+pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
     this.as_object()
         .filter(|&id| vm.heap.kind_of(id) == kind)
         .map(|id| vm.heap.header(id).payload as u32)
-        .ok_or_else(|| err(ErrorKind::TypeError, message))
+        .ok_or_else(|| {
+            let message = format!(
+                "Method {method} called on incompatible receiver {}",
+                crate::builtins::describe::value_text(vm, this)
+            );
+            err(ErrorKind::TypeError, &message)
+        })
 }
 
 pub(super) fn is_callable_value(vm: &Vm, value: Value) -> bool {
@@ -130,7 +131,10 @@ pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     if ok {
         return Ok(());
     }
-    Err(err(ErrorKind::TypeError, &format!("{name} requires 'new'")))
+    Err(err(
+        ErrorKind::TypeError,
+        &format!("Constructor {name} requires 'new'"),
+    ))
 }
 
 pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectId> {
@@ -257,7 +261,13 @@ pub(crate) fn for_each_iterable(
     }
     let iter_fn = iterator_method(vm, host, iterable)?;
     if !is_callable_value(vm, iter_fn) {
-        return Err(err(ErrorKind::TypeError, "value is not iterable"));
+        return Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
+                crate::builtins::describe::call_site_text(vm, iterable)
+            ),
+        ));
     }
     let iterator = vm.call_value(iter_fn, iterable, &[], host)?;
     for_each_iterator(vm, host, iterator, &mut f)
@@ -276,11 +286,12 @@ fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     }
 }
 
-fn weak_key_error() -> crate::error::JsError {
-    err(
-        ErrorKind::TypeError,
-        "Invalid value used as weak collection key",
-    )
+fn weak_map_key_error() -> crate::error::JsError {
+    err(ErrorKind::TypeError, "Invalid value used as weak map key")
+}
+
+fn weak_set_key_error() -> crate::error::JsError {
+    err(ErrorKind::TypeError, "Invalid value used in weak set")
 }
 
 pub(super) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
@@ -328,7 +339,10 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
             if entry.as_object().is_none() {
                 return Err(err(
                     ErrorKind::TypeError,
-                    "Iterator value is not an entry object",
+                    &format!(
+                        "Iterator value {} is not an entry object",
+                        crate::builtins::describe::value_text(vm, entry)
+                    ),
                 ));
             }
             let inner = vm.enter_roots();
@@ -353,12 +367,7 @@ fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakMap,
-        "WeakMap method on non-WeakMap",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.get")?;
     let key = arg(args, 0);
     if !can_be_held_weakly(vm, key) {
         return Ok(Value::UNDEFINED);
@@ -369,27 +378,17 @@ fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
 }
 
 fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakMap,
-        "WeakMap method on non-WeakMap",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.set")?;
     let key = arg(args, 0);
     if !can_be_held_weakly(vm, key) {
-        return Err(weak_key_error());
+        return Err(weak_map_key_error());
     }
     weak_map_store(vm, payload, key, arg(args, 1));
     Ok(this)
 }
 
 fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakMap,
-        "WeakMap method on non-WeakMap",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.has")?;
     let key = arg(args, 0);
     if !can_be_held_weakly(vm, key) {
         return Ok(FALSE);
@@ -401,12 +400,7 @@ fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
 }
 
 fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakMap,
-        "WeakMap method on non-WeakMap",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.delete")?;
     let key = arg(args, 0);
     if !can_be_held_weakly(vm, key) {
         return Ok(FALSE);
@@ -455,27 +449,17 @@ fn add_weak_set_value(vm: &mut Vm, payload: u32, value: Value) {
 }
 
 fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakSet,
-        "WeakSet method on non-WeakSet",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.add")?;
     let value = arg(args, 0);
     if !can_be_held_weakly(vm, value) {
-        return Err(weak_key_error());
+        return Err(weak_set_key_error());
     }
     add_weak_set_value(vm, payload, value);
     Ok(this)
 }
 
 fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakSet,
-        "WeakSet method on non-WeakSet",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.has")?;
     let value = arg(args, 0);
     if !can_be_held_weakly(vm, value) {
         return Ok(FALSE);
@@ -487,12 +471,7 @@ fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
 }
 
 fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakSet,
-        "WeakSet method on non-WeakSet",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.delete")?;
     let value = arg(args, 0);
     if !can_be_held_weakly(vm, value) {
         return Ok(FALSE);
@@ -522,12 +501,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let payload = this_payload(
-        vm,
-        this,
-        ObjectKind::WeakRef,
-        "WeakRef method on non-WeakRef",
-    )?;
+    let payload = this_payload(vm, this, ObjectKind::WeakRef, "WeakRef.prototype.deref")?;
     let Some(value) = vm.heap.weak_refs.get_raw(payload).and_then(|d| d.target) else {
         return Ok(Value::UNDEFINED);
     };
@@ -572,7 +546,7 @@ fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value])
         vm,
         this,
         ObjectKind::FinalizationRegistry,
-        "FinalizationRegistry method on non-FinalizationRegistry",
+        "FinalizationRegistry.prototype.register",
     )?;
     let target = arg(args, 0);
     if !can_be_held_weakly(vm, target) {
@@ -604,7 +578,7 @@ fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value
         vm,
         this,
         ObjectKind::FinalizationRegistry,
-        "FinalizationRegistry method on non-FinalizationRegistry",
+        "FinalizationRegistry.prototype.unregister",
     )?;
     let token = arg(args, 0);
     if !can_be_held_weakly(vm, token) {

@@ -23,7 +23,7 @@ const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags:
 struct BuiltinHost;
 impl HostHooks<Vm> for BuiltinHost {}
 
-fn range_error(message: &'static str) -> crate::error::JsError {
+fn range_error(message: &str) -> crate::error::JsError {
     err(ErrorKind::RangeError, message)
 }
 
@@ -40,8 +40,12 @@ fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
 }
 
 fn bigint_from_f64(number: f64) -> R<BigInt> {
-    bigint_ops::from_f64_exact(number)
-        .ok_or_else(|| range_error("cannot convert a non-integer to BigInt"))
+    bigint_ops::from_f64_exact(number).ok_or_else(|| {
+        range_error(&format!(
+            "The number {} cannot be converted to a BigInt because it is not an integer",
+            number_ops::number_to_string(number, 10)
+        ))
+    })
 }
 
 fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
@@ -58,8 +62,12 @@ fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        return bigint_ops::from_str_ecma(&text)
-            .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"));
+        return bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+            err(
+                ErrorKind::SyntaxError,
+                &format!("Cannot convert {text} to a BigInt"),
+            )
+        });
     }
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
@@ -99,8 +107,12 @@ fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         BigInt::from(if super::to_bool(vm, source) { 1 } else { 0 })
     } else if let Some(id) = source.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        bigint_ops::from_str_ecma(&text)
-            .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?
+        bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+            err(
+                ErrorKind::SyntaxError,
+                &format!("Cannot convert {text} to a BigInt"),
+            )
+        })?
     } else if let Some(number) = source.as_f64() {
         bigint_from_f64(number)?
     } else {

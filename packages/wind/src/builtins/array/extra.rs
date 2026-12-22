@@ -269,7 +269,7 @@ fn species_target(
 
 #[inline(never)]
 fn empty_results(len: u64) -> R<Vec<Value>> {
-    let too_long = || err(ErrorKind::RangeError, "invalid array length");
+    let too_long = || err(ErrorKind::RangeError, "Invalid array length");
     if len > MAX_ARRAY_MATERIALIZE_LEN {
         return Err(too_long());
     }
@@ -629,7 +629,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             return Ok(result);
         }
         if count > u64::from(u32::MAX) {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         ops::slice_to_array(vm, host, this, start, end)
     })
@@ -679,7 +679,7 @@ fn concat_store(
     }
     *next = next
         .checked_add(1)
-        .ok_or_else(|| err(ErrorKind::TypeError, "invalid array length"))?;
+        .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
     Ok(())
 }
 
@@ -696,7 +696,7 @@ fn concat_item_into(
     }
     let len = length_of(vm, host, item)?;
     if u128::from(*next) + u128::from(len) > u128::from(MAX_SAFE_LENGTH_U64) {
-        return Err(err(ErrorKind::TypeError, "invalid array length"));
+        return Err(err(ErrorKind::TypeError, "Invalid array length"));
     }
     if target.is_none()
         && let Some(kind) = dense_concat_kind(vm, item, len)
@@ -713,7 +713,7 @@ fn concat_item_into(
         }
         *next = next
             .checked_add(len)
-            .ok_or_else(|| err(ErrorKind::TypeError, "invalid array length"))?;
+            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
         return Ok(());
     }
     for index in 0..len {

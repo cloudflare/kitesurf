@@ -96,7 +96,10 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     let exotic = property::get_property(vm, host, value, exotic_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
-            return Err(type_error("toPrimitive is not a function"));
+            return Err(type_error(&format!(
+                "{} is not a function",
+                crate::builtins::describe::call_site_text(vm, exotic)
+            )));
         }
         let hint_value = crate::builtins::sval(vm, hint.text());
         let result = vm.call_value(exotic, value, &[hint_value], host)?;
@@ -174,10 +177,10 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
         return Ok(strings.with_text(id, number_ops::string_to_number));
     }
     if value.is_symbol() {
-        return Err(type_error("cannot convert a Symbol value to a number"));
+        return Err(type_error("Cannot convert a Symbol value to a number"));
     }
     if value.is_bigint() {
-        return Err(type_error("cannot convert a BigInt value to a number"));
+        return Err(type_error("Cannot convert a BigInt value to a number"));
     }
     Err(type_error("cannot convert an object value to a number"))
 }
@@ -220,7 +223,7 @@ pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Valu
         return Ok(Value::from_string(id));
     }
     if value.is_symbol() {
-        return Err(type_error("cannot convert a Symbol value to a string"));
+        return Err(type_error("Cannot convert a Symbol value to a string"));
     }
     if value.is_bigint() {
         let id = value
@@ -471,7 +474,11 @@ fn text_result(vm: &mut Vm, pc: u32, text: Res<StringId>) -> OpResult {
 }
 
 fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
-    exception::raise_error(vm, pc, type_error("cannot mix BigInt and other types"))
+    exception::raise_error(
+        vm,
+        pc,
+        type_error("Cannot mix BigInt and other types, use explicit conversions"),
+    )
 }
 
 /// Computes `left + right` for non-fast-path operands.

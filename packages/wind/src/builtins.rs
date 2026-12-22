@@ -17,6 +17,7 @@ pub mod console;
 pub(crate) mod convert;
 pub mod date;
 pub mod date_math;
+pub(crate) mod describe;
 pub mod disposable;
 pub mod error;
 pub mod function;
@@ -726,7 +727,10 @@ fn bigint_ctor(
         if !number.is_finite() || number.fract() != 0.0 {
             return Err(err(
                 ErrorKind::RangeError,
-                "cannot convert a non-integer to BigInt",
+                &format!(
+                    "The number {} cannot be converted to a BigInt because it is not an integer",
+                    number_ops::number_to_string(number, 10)
+                ),
             ));
         }
         if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&number) {
@@ -736,8 +740,12 @@ fn bigint_ctor(
         }
     } else if source.is_string() {
         let text = to_text(vm, host, source)?;
-        bigint_ops::from_str_ecma(&text)
-            .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?
+        bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+            err(
+                ErrorKind::SyntaxError,
+                &format!("Cannot convert {text} to a BigInt"),
+            )
+        })?
     } else if source.is_bool() {
         BigInt::from(if to_bool(vm, source) { 1 } else { 0 })
     } else {

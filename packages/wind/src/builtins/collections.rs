@@ -83,10 +83,11 @@ fn map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
         }
         for_each_iterable(vm, host, iterable, |vm, host, entry| {
             if entry.as_object().is_none() {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "Iterator value is not an entry object",
-                ));
+                let message = format!(
+                    "Iterator value {} is not an entry object",
+                    crate::builtins::describe::value_text(vm, entry)
+                );
+                return Err(err(ErrorKind::TypeError, &message));
             }
             let inner = vm.enter_roots();
             let step = (|| -> R<()> {
@@ -140,13 +141,13 @@ fn set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
 
 #[rustfmt::skip]
 fn map_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "size called on incompatible receiver")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "get Map.prototype.size")?;
     Ok(Value::from_i32(size::<MapEntry>(vm, p) as i32))
 }
 
 #[rustfmt::skip]
 fn set_size_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "size called on incompatible receiver")?;
+    let p = this_payload(vm, this, ObjectKind::Set, "get Set.prototype.size")?;
     Ok(Value::from_i32(size::<Value>(vm, p) as i32))
 }
 
@@ -156,35 +157,35 @@ fn map_value(vm: &mut Vm, p: u32, key: Value) -> Option<Value> {
 
 #[rustfmt::skip]
 fn map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.get")?;
     Ok(map_value(vm, p, arg(args, 0)).unwrap_or(Value::UNDEFINED))
 }
 
 fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.set")?;
     map_store(vm, p, arg(args, 0), arg(args, 1));
     Ok(this)
 }
 
 fn map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.has")?;
     Ok(bool_value(has_entry::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.delete")?;
     Ok(bool_value(remove::<MapEntry>(vm, p, arg(args, 0))))
 }
 
 fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.clear")?;
     clear::<MapEntry>(vm, p);
     Ok(Value::UNDEFINED)
 }
 
 #[rustfmt::skip]
 fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsert")?;
     let key = canonical_key(arg(args, 0)); let value = arg(args, 1);
     if let Some(found) = map_value(vm, p, key) { return Ok(found); }
     map_store(vm, p, key, value); Ok(value)
@@ -192,7 +193,7 @@ fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> 
 
 #[rustfmt::skip]
 fn map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsertComputed")?;
     let callback = arg(args, 1);
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     let key = canonical_key(arg(args, 0));
@@ -213,41 +214,41 @@ fn weak_map_get_value(vm: &Vm, p: u32, key: Value) -> Option<Value> {
 
 #[rustfmt::skip]
 fn weak_map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap method on non-WeakMap")?;
+    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.getOrInsert")?;
     let key = arg(args, 0); let value = arg(args, 1);
-    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
+    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak map key")); }
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
     weak_map_store(vm, p, key, value); Ok(value)
 }
 
 #[rustfmt::skip]
 fn weak_map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap method on non-WeakMap")?;
+    let p = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.getOrInsertComputed")?;
     let key = arg(args, 0); let callback = arg(args, 1);
-    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak collection key")); }
+    if !weak_key_ok(vm, key) { return Err(err(ErrorKind::TypeError, "Invalid value used as weak map key")); }
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     if let Some(found) = weak_map_get_value(vm, p, key) { return Ok(found); }
     with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); weak_map_store(vm, p, key, value); Ok(value) })
 }
 
 fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.add")?;
     set_add_value(vm, p, arg(args, 0));
     Ok(this)
 }
 
 fn set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.has")?;
     Ok(bool_value(has_entry::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.delete")?;
     Ok(bool_value(remove::<Value>(vm, p, arg(args, 0))))
 }
 
 fn set_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.clear")?;
     clear::<Value>(vm, p);
     Ok(Value::UNDEFINED)
 }
@@ -259,11 +260,11 @@ fn collection_for_each(
     args: &[Value],
     kind: ObjectKind,
 ) -> R<Value> {
-    let message = match kind {
-        ObjectKind::Map => "Map method on non-Map",
-        _ => "Set method on non-Set",
+    let method = match kind {
+        ObjectKind::Map => "Map.prototype.forEach",
+        _ => "Set.prototype.forEach",
     };
-    let payload = this_payload(vm, this, kind, message)?;
+    let payload = this_payload(vm, this, kind, method)?;
     let callback = arg(args, 0);
     crate::builtins::array::require_callable(vm, callback)?;
     with_callback(vm, host, callback, arg(args, 1), |vm, host, callback| {
@@ -314,27 +315,27 @@ fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
 }
 
 fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    this_payload(vm, this, ObjectKind::Map, "Map.prototype.keys")?;
     Ok(create_iterator(vm, this, MAP_KEYS))
 }
 
 fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    this_payload(vm, this, ObjectKind::Map, "Map.prototype.values")?;
     Ok(create_iterator(vm, this, MAP_VALUES))
 }
 
 fn map_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    this_payload(vm, this, ObjectKind::Map, "Map method on non-Map")?;
+    this_payload(vm, this, ObjectKind::Map, "Map.prototype.entries")?;
     Ok(create_iterator(vm, this, MAP_ENTRIES))
 }
 
 fn set_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    this_payload(vm, this, ObjectKind::Set, "Set.prototype.values")?;
     Ok(create_iterator(vm, this, SET_VALUES))
 }
 
 fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")?;
+    this_payload(vm, this, ObjectKind::Set, "Set.prototype.entries")?;
     Ok(create_iterator(vm, this, SET_ENTRIES))
 }
 
@@ -511,7 +512,7 @@ fn result_set(vm: &mut Vm, host: Host<'_>, data: SetData) -> R<(Value, u32)> {
     let proto = global_proto(vm, host, "Set")?;
     let result = alloc_set_instance(vm, proto, data);
     vm.root_temp(result);
-    let payload = set_this_payload(vm, result)?;
+    let payload = set_this_payload(vm, result, "Set.prototype.values")?;
     Ok((result, payload))
 }
 
@@ -521,8 +522,8 @@ fn copy_set(vm: &mut Vm, host: Host<'_>, payload: u32) -> R<(Value, u32)> {
 }
 
 #[rustfmt::skip]
-fn set_this_payload(vm: &Vm, this: Value) -> R<u32> {
-    this_payload(vm, this, ObjectKind::Set, "Set method on non-Set")
+fn set_this_payload(vm: &Vm, this: Value, method: &'static str) -> R<u32> {
+    this_payload(vm, this, ObjectKind::Set, method)
 }
 
 #[rustfmt::skip]
@@ -570,7 +571,7 @@ fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, f: impl FnM
 
 #[rustfmt::skip]
 fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.union")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -588,7 +589,7 @@ fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
 
 #[rustfmt::skip]
 fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.intersection")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -613,7 +614,7 @@ fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 
 #[rustfmt::skip]
 fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.difference")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -635,7 +636,7 @@ fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
 
 #[rustfmt::skip]
 fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.symmetricDifference")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -653,7 +654,7 @@ fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
 
 #[rustfmt::skip]
 fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.isSubsetOf")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -665,7 +666,7 @@ fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 
 #[rustfmt::skip]
 fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.isSupersetOf")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -681,7 +682,7 @@ fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
 
 #[rustfmt::skip]
 fn set_is_disjoint_from(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this)?;
+    let payload = set_this_payload(vm, this, "Set.prototype.isDisjointFrom")?;
     let record = set_record(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);

@@ -339,30 +339,32 @@ pub fn parse_regexp_flags(flags: &str) -> Result<RegExpFlags, JsError> {
     let mut bits = 0u16;
     for ch in flags.chars() {
         if !ch.is_ascii() {
-            return Err(invalid_flags());
+            return Err(invalid_flags(flags));
         }
-        add_flag(&mut bits, ch as u16)?;
+        add_flag(&mut bits, ch as u16, flags)?;
     }
-    validate_regexp_flags(RegExpFlags(bits))
+    validate_regexp_flags_with(RegExpFlags(bits), flags)
 }
 
 /// Parses and validates ES2025 RegExp flags from UTF-16 code units.
 pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
+    let text = String::from_utf16_lossy(flags);
     let mut bits = 0u16;
     for &unit in flags {
-        add_flag(&mut bits, unit)?;
+        add_flag(&mut bits, unit, &text)?;
     }
-    validate_regexp_flags(RegExpFlags(bits))
+    validate_regexp_flags_with(RegExpFlags(bits), &text)
 }
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
+    let text = heap.strings.to_rust_string_lossy(flags);
     let mut bits = 0u16;
     for index in 0..heap.strings.len(flags) {
         let unit = heap.strings.code_unit_at(flags, index);
-        add_flag(&mut bits, unit.ok_or_else(invalid_flags)?)?;
+        add_flag(&mut bits, unit.ok_or_else(|| invalid_flags(&text))?, &text)?;
     }
-    validate_regexp_flags(RegExpFlags(bits))
+    validate_regexp_flags_with(RegExpFlags(bits), &text)
 }
 
 /// The atom of `lastIndex`, which every new RegExp and every match needs. The heap remembers it,
@@ -560,11 +562,30 @@ fn push_source_unit(unit: u16, out: &mut Vec<u16>) {
     }
 }
 
-fn invalid_flags() -> JsError {
-    JsError::new(ErrorKind::SyntaxError, "Invalid regular expression flags")
+fn invalid_flags(text: &str) -> JsError {
+    JsError::new(
+        ErrorKind::SyntaxError,
+        format!("Invalid flags supplied to RegExp constructor '{text}'"),
+    )
 }
 
-fn add_flag(bits: &mut u16, unit: u16) -> Result<(), JsError> {
+fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError {
+    let source = String::from_utf16_lossy(&escape_regexp_source_units(pattern));
+    let reason = if reason == "Unbalanced bracket" {
+        "Unterminated character class"
+    } else {
+        reason
+    };
+    JsError::new(
+        ErrorKind::SyntaxError,
+        format!(
+            "Invalid regular expression: /{source}/{}: {reason}",
+            regexp_flags_to_string(flags)
+        ),
+    )
+}
+
+fn add_flag(bits: &mut u16, unit: u16, text: &str) -> Result<(), JsError> {
     let bit = match unit {
         0x64 => RegExpFlags::HAS_INDICES,
         0x67 => RegExpFlags::GLOBAL,
@@ -574,23 +595,28 @@ fn add_flag(bits: &mut u16, unit: u16) -> Result<(), JsError> {
         0x75 => RegExpFlags::UNICODE,
         0x76 => RegExpFlags::UNICODE_SETS,
         0x79 => RegExpFlags::STICKY,
-        _ => return Err(invalid_flags()),
+        _ => return Err(invalid_flags(text)),
     };
     if *bits & bit != 0 {
-        return Err(invalid_flags());
+        return Err(invalid_flags(text));
     }
     *bits |= bit;
     Ok(())
 }
 
 fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
+    let text = regexp_flags_to_string(flags);
+    validate_regexp_flags_with(flags, &text)
+}
+
+fn validate_regexp_flags_with(flags: RegExpFlags, text: &str) -> Result<RegExpFlags, JsError> {
     if flags.0 & !ALL_FLAGS != 0 {
-        return Err(invalid_flags());
+        return Err(invalid_flags(text));
     }
     let both_unicode =
         flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
     if both_unicode {
-        return Err(invalid_flags());
+        return Err(invalid_flags(text));
     }
     Ok(flags)
 }
@@ -616,15 +642,11 @@ pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsErro
     let flags = validate_regexp_flags(flags)?;
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let regress_flags = regress_flags(flags, unicode);
-    let codepoints = decode::decode_pattern(pattern, flags)?;
+    let codepoints = decode::decode_pattern(pattern, flags)
+        .map_err(|error| invalid_pattern(pattern, flags, &error.message))?;
     regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
         .map(|_| ())
-        .map_err(|err| {
-            JsError::new(
-                ErrorKind::SyntaxError,
-                format!("Invalid regular expression: {err}"),
-            )
-        })
+        .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))
 }
 
 fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
@@ -642,14 +664,10 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
 fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let regress_flags = regress_flags(flags, unicode);
-    let codepoints = decode::decode_pattern(pattern, flags)?;
-    let regex =
-        regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags).map_err(|err| {
-            JsError::new(
-                ErrorKind::SyntaxError,
-                format!("Invalid regular expression: {err}"),
-            )
-        })?;
+    let codepoints = decode::decode_pattern(pattern, flags)
+        .map_err(|error| invalid_pattern(pattern, flags, &error.message))?;
+    let regex = regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
+        .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?;
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     let named = scan_named_groups(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0);

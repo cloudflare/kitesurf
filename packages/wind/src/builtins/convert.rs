@@ -59,7 +59,13 @@ fn to_primitive_object(
     let exotic = get_property(vm, host, value, symbol_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
-            return Err(err(ErrorKind::TypeError, "toPrimitive is not a function"));
+            return Err(err(
+                ErrorKind::TypeError,
+                &format!(
+                    "{} is not a function",
+                    crate::builtins::describe::call_site_text(vm, exotic)
+                ),
+            ));
         }
         let hint = sval(vm, if hint_string { "string" } else { "number" });
         let result = vm.call_value(exotic, value, &[hint], host)?;
@@ -105,7 +111,7 @@ pub(crate) fn to_string_value(
     if value.is_symbol() {
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert a Symbol value to a string",
+            "Cannot convert a Symbol value to a string",
         ));
     }
     if let Some(id) = value.as_bigint() {

@@ -22,7 +22,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
 
-const NOT_DATE: &str = "this is not a Date object";
+const NOT_DATE: &str = "this is not a Date object.";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 
 fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
@@ -93,7 +93,10 @@ fn to_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, hint: &
         if !is_callable(vm, exotic) {
             return Err(err(
                 ErrorKind::TypeError,
-                "Symbol.toPrimitive is not a function",
+                &format!(
+                    "{} is not a function",
+                    crate::builtins::describe::call_site_text(vm, exotic)
+                ),
             ));
         }
         let hint_value = sval(vm, hint);

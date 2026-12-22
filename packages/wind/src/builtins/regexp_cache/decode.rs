@@ -10,10 +10,7 @@ use crate::parser::RegExpFlags;
 use super::{hex_value, is_high_surrogate, is_low_surrogate};
 
 fn invalid_escape() -> JsError {
-    JsError::new(
-        ErrorKind::SyntaxError,
-        "Invalid regular expression: Invalid unicode escape",
-    )
+    JsError::new(ErrorKind::SyntaxError, "Invalid unicode escape")
 }
 
 fn push_hex4(out: &mut Vec<u32>, value: u16) {

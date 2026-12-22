@@ -223,6 +223,15 @@ fn coerce_this_argument(
     })
 }
 
+/// Text for `Function.prototype.call`/`apply` or `Reflect.apply` on a non-callable value.
+pub(crate) fn non_callable_message(vm: &Vm, method: &str, value: Value) -> String {
+    format!(
+        "Function.prototype.{method} was called on {}, which is a {} and not a function",
+        super::describe::value_text(vm, value),
+        crate::vm::ops::type_of(value)
+    )
+}
+
 fn function_call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -232,7 +241,7 @@ fn function_call(
     if !is_callable(vm, this) {
         return Err(err(
             ErrorKind::TypeError,
-            "Function.prototype.call called on non-callable",
+            &non_callable_message(vm, "call", this),
         ));
     }
     let this_arg = arg(args, 0);
@@ -257,7 +266,7 @@ fn function_apply(
     if !is_callable(vm, this) {
         return Err(err(
             ErrorKind::TypeError,
-            "Function.prototype.apply called on non-callable",
+            &non_callable_message(vm, "apply", this),
         ));
     }
     let this_arg = arg(args, 0);
@@ -589,13 +598,13 @@ fn function_to_string(
     if !is_callable(vm, this) {
         return Err(err(
             ErrorKind::TypeError,
-            "Function.prototype.toString called on non-function",
+            "Function.prototype.toString requires that 'this' be a Function",
         ));
     }
     let Some(id) = this.as_object() else {
         return Err(err(
             ErrorKind::TypeError,
-            "Function.prototype.toString called on non-function",
+            "Function.prototype.toString requires that 'this' be a Function",
         ));
     };
     let source_atom = source_slot_atom(vm);

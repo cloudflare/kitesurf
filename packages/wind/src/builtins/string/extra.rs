@@ -336,7 +336,9 @@ fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value
         .code_units(flags_id)
         .contains(&u16::from(b'g'))
     {
-        return Err(terr("matchAll requires a global RegExp"));
+        return Err(terr(
+            "String.prototype.matchAll called with a non-global RegExp argument",
+        ));
     }
     Ok(())
 }
@@ -420,7 +422,9 @@ fn do_replace(
                     .code_units(flags_id)
                     .contains(&u16::from(b'g'))
                 {
-                    return Err(terr("replaceAll requires a global RegExp"));
+                    return Err(terr(
+                        "String.prototype.replaceAll called with a non-global RegExp argument",
+                    ));
                 }
             }
             if let Some(result) = call_symbol_method(
