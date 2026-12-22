@@ -313,10 +313,7 @@ impl Builder<'_> {
 
     /// An `<optgroup>` always shows a bold label row above its options, even with no label.
     fn push_optgroup_label(&mut self, node: NodeId, style: StyleId) {
-        let label = self
-            .doc
-            .attr(node, &local_name!("label"))
-            .unwrap_or("");
+        let label = self.doc.attr(node, &local_name!("label")).unwrap_or("");
         let parent = self.tree.style_by_id(style);
         let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
         label_style.font_weight = 700.0;
