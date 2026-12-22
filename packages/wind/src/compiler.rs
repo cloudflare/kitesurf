@@ -156,6 +156,16 @@ fn expansion_words(kind: emit::FixupKind) -> (u32, u32, emit::FixupKind) {
 }
 
 fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
+    // Most functions are too short for any jump to be out of reach, and looking at each jump to
+    // find that out would show up when a page loads code.
+    let reach = if fused {
+        i8::MAX as usize
+    } else {
+        i16::MAX as usize
+    };
+    if f.code.len() <= reach {
+        return Ok(false);
+    }
     let old_fixups = std::mem::take(&mut f.fixups);
     let mut expansions: Vec<PendingExpansion> = Vec::new();
     let mut expansion_of: Vec<Option<usize>> = vec![None; old_fixups.len()];
@@ -257,8 +267,8 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
     thread_jumps(f);
     while expand_unfit_pass(f, true)? {}
     while expand_unfit_pass(f, false)? {}
-    let fixups = std::mem::take(&mut f.fixups);
-    for fixup in fixups {
+    for index in 0..f.fixups.len() {
+        let fixup = f.fixups[index];
         let target = label_pos(f, fixup.label)? as i64;
         let delta = target - (fixup.pc as i64 + 1);
         match fixup.kind {
