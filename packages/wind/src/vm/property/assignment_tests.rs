@@ -1,6 +1,10 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache License 2.0.
 
+use super::*;
+use crate::heap::SlabClass;
+use crate::host::{HostHandle, PropDesc};
+
 fn eval_cases(cases: &[(&str, &str)]) {
     for (source, expected) in cases {
         assert_eq!(
@@ -105,4 +109,70 @@ fn array_length_assignment_converts_and_stops_at_nonconfigurable_indices() {
             "TypeError|false",
         ),
     ]);
+}
+
+/// A window whose `fetch` has only a getter but whose own rules accept a write to it.
+#[derive(Default)]
+struct WindowHost {
+    writes: Vec<f64>,
+    refuse: bool,
+}
+
+impl HostHooks<Vm> for WindowHost {
+    fn host_get_own_prop_desc(
+        &mut self,
+        _vm: &mut Vm,
+        _handle: HostHandle,
+        _key: Value,
+    ) -> Result<Option<PropDesc>, JsError> {
+        Ok(Some(PropDesc {
+            get: Some(Value::UNDEFINED),
+            ..PropDesc::default()
+        }))
+    }
+
+    fn host_set_prop(
+        &mut self,
+        _vm: &mut Vm,
+        _handle: HostHandle,
+        _receiver: Value,
+        _key: Atom,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        self.writes.push(value.as_f64().unwrap_or(f64::NAN));
+        Ok(!self.refuse)
+    }
+}
+
+#[test]
+fn the_window_decides_about_global_writes_to_its_getters() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let window = vm.alloc_host_object(HostHandle::new(5), false);
+    let global = vm.global_object.expect("global");
+    let mut header = vm.heap.header(global);
+    header.proto = window.as_object();
+    vm.heap.set_header(global, &header);
+    let fetch = vm.intern("fetch");
+    let target = Value::from_object(global);
+    let mut host = WindowHost::default();
+
+    let write = |vm: &mut Vm, host: &mut WindowHost, target: Value, strict: bool| {
+        set_property(vm, host, target, fetch, Value::from_i32(7), strict)
+    };
+    assert!(write(vm, &mut host, target, true).expect("accepted"));
+    assert_eq!(host.writes, [7.0]);
+
+    host.refuse = true;
+    assert!(!write(vm, &mut host, target, false).expect("sloppy"));
+    assert!(write(vm, &mut host, target, true).is_err());
+    assert_eq!(host.writes.len(), 3);
+
+    let child = vm.alloc_plain_object(SlabClass::Class3, ShapeId::EMPTY);
+    let child_id = child.as_object().expect("object");
+    let mut header = vm.heap.header(child_id);
+    header.proto = window.as_object();
+    vm.heap.set_header(child_id, &header);
+    assert!(write(vm, &mut host, child, true).is_err());
+    assert_eq!(host.writes.len(), 3);
 }

@@ -38,28 +38,34 @@ fn set_on_host_proto(
         vm.heap.header(proto).host_handle(),
         atom_key_value(vm, atom),
     );
+    // The page global stands in for the window behind it. Window accepts writes to its own
+    // getter-only properties, such as fetch, so its [[Set]] decides instead of the descriptor.
+    let is_window_of_global =
+        vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto);
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
         if desc.get.is_some() || desc.set.is_some() {
             if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) {
                 vm.call_value(setter, recv, &[value], host)?;
                 return Ok(Some(Inherited::Handled));
             }
-            return if strict {
-                Err(type_error("property has no setter"))
-            } else {
-                Ok(Some(Inherited::Refused))
-            };
-        }
-        if !desc.writable.unwrap_or(true) {
+            if !is_window_of_global {
+                return if strict {
+                    Err(type_error("property has no setter"))
+                } else {
+                    Ok(Some(Inherited::Refused))
+                };
+            }
+        } else if !desc.writable.unwrap_or(true) {
             return if strict {
                 Err(type_error("inherited property is not writable"))
             } else {
                 Ok(Some(Inherited::Refused))
             };
+        } else {
+            return Ok(Some(Inherited::Absent));
         }
-        return Ok(Some(Inherited::Absent));
     }
-    if vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto) {
+    if is_window_of_global {
         let ok = host.host_set_prop(vm, handle, Value::from_object(proto), atom, value)?;
         return if ok {
             Ok(Some(Inherited::Handled))

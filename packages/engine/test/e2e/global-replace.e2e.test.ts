@@ -1,0 +1,53 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// A page can replace a platform global through any of its names, and every name sees it.
+import { expect, test } from "./harness";
+import { setContent } from "./set-content";
+
+const SOURCE = `(function () {
+  var out = {};
+  var names = ["fetch", "innerWidth", "screen", "length", "opener"];
+  var writers = {
+    globalThis: function (v) { "use strict"; globalThis.fetch = v; },
+    bare: function (v) { "use strict"; fetch = v; },
+    window: function (v) { "use strict"; window.fetch = v; },
+    computed: function (v) { "use strict"; globalThis["fe" + "tch"] = v; },
+    reflect: function (v) { Reflect.set(globalThis, "fetch", v); }
+  };
+  var original = fetch;
+  Object.keys(writers).forEach(function (name) {
+    var next = function () { return name; };
+    try {
+      writers[name](next);
+      out[name] = [fetch === next, globalThis.fetch === next, window.fetch === next].join();
+    } catch (e) { out[name] = String(e); }
+    window.fetch = original;
+  });
+  out.restored = fetch === original;
+  out.strict = names.map(function (name) {
+    try { (function () { "use strict"; globalThis[name] = globalThis[name]; })(); return "ok"; }
+    catch (e) { return name + ":" + e.message; }
+  }).join();
+  Object.defineProperty(window, "pageOnly", { get: function () { return 1; }, configurable: true });
+  try { (function () { "use strict"; pageOnly = 2; })(); out.pageGetter = "written"; }
+  catch (e) { out.pageGetter = e.name + ":" + pageOnly; }
+  return JSON.stringify(out);
+})()`;
+
+const EXPECTED = {
+  globalThis: "true,true,true",
+  bare: "true,true,true",
+  window: "true,true,true",
+  computed: "true,true,true",
+  reflect: "true,true,true",
+  restored: true,
+  strict: "ok,ok,ok,ok,ok",
+  pageGetter: "TypeError:1",
+};
+
+test("replacing a platform global is visible through every name", async ({ page }) => {
+  await setContent(page, `<!doctype html><script>window.__out = (0, eval)(${JSON.stringify(SOURCE)});</script>`);
+  expect(JSON.parse(await page.evaluate("window.__out"))).toEqual(EXPECTED);
+});
