@@ -5,8 +5,8 @@
 //! Locale-sensitive string comparison and case mapping.
 
 use crate::builtins::intl::{
-    BRAND_COLLATOR, DEFAULT_LOCALE, brand_state, canonicalize_locale_list,
-    get_global_value, make_bound_function, split_fields,
+    BRAND_COLLATOR, DEFAULT_LOCALE, brand_state, canonicalize_locale_list, get_global_value,
+    make_bound_function, split_fields,
 };
 use crate::builtins::object::add_accessor;
 use crate::builtins::string_ops;
