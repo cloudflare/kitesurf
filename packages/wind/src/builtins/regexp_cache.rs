@@ -8,10 +8,12 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::Heap;
+use crate::heap::{Heap, RegExpData};
 use crate::parser::RegExpFlags;
-use crate::value::StringId;
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{StringId, Value};
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
@@ -291,6 +293,35 @@ pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
     parse_regexp_flags_units(&heap.strings.code_units(flags))
+}
+
+/// Builds the own-property dictionary for a new `RegExp` instance.
+pub(crate) fn new_regexp_dict(atom: Atom) -> DictObject {
+    let mut dict = DictObject::new();
+    dict.insert(
+        atom,
+        PropertyFlags::WRITABLE,
+        Value::from_i32(0),
+        Value::UNDEFINED,
+    );
+    dict
+}
+
+/// Allocates the data payload and `lastIndex` dictionary of a literal `RegExp`.
+pub(crate) fn alloc_regexp_literal(
+    vm: &mut crate::vm::Vm,
+    source: StringId,
+    flags: StringId,
+) -> Result<(u32, u64), JsError> {
+    let bits = parse_regexp_flags_from_heap(&vm.heap, flags)?;
+    let atom = vm.atoms.intern("lastIndex");
+    let aux = vm.heap.alloc_dict(new_regexp_dict(atom)).raw();
+    let index = vm.heap.regexps.alloc_raw(RegExpData {
+        source,
+        flags,
+        flags_bits: u32::from(bits.0),
+    });
+    Ok((aux, u64::from(index)))
 }
 
 /// Returns the canonical flag string in `dgimsuvy` order.

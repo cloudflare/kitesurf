@@ -511,15 +511,16 @@ fn slice_value(vm: &mut Vm, input: Sid, range: &Range<u32>) -> V { let len = ran
 
 #[rustfmt::skip]
 fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
-    let (_, data, flags) = regexp_data(vm, rx)?;
-    let (global, sticky) = (flags.0 & Flags::GLOBAL != 0, flags.0 & Flags::STICKY != 0);
-    let tracked = global || sticky;
+    regexp_data(vm, rx)?;
     with_roots(vm, |vm| {
         vm.root_temp(rx);
         vm.root_temp(sv(input));
         let last = get_last_index(vm, host, rx)?;
         vm.root_temp(last);
         let start = to_length(vm, last)?;
+        let (_, data, flags) = regexp_data(vm, rx)?;
+        let (global, sticky) = (flags.0 & Flags::GLOBAL != 0, flags.0 & Flags::STICKY != 0);
+        let tracked = global || sticky;
         if tracked && start > u64::from(vm.heap.strings.len(input)) { set_li(vm, host, rx, 0)?; return Ok(V::NULL); }
         let search = if tracked { start } else { 0 };
         let compiled = compiled_for(vm, data.source, flags)?;
@@ -805,9 +806,7 @@ fn get_substitution(vm: &mut Vm, host: H<'_>, sub: &Substitution<'_>) -> R<Vec<u
 }
 
 #[rustfmt::skip]
-fn collect_captures(vm: &mut Vm, host: H<'_>, result: V) -> R<Vec<V>> {
-    let length = prop(vm, host, result, "length")?;
-    let count = usize::try_from(to_length(vm, length)?).unwrap_or(usize::MAX).saturating_sub(1);
+fn collect_captures(vm: &mut Vm, host: H<'_>, result: V, count: usize) -> R<Vec<V>> {
     let mut captures = Vec::with_capacity(count.min(16));
     for index in 1..=count {
         let value = get_element(vm, host, result, V::from_number(index as f64))?;
@@ -869,13 +868,15 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
 fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut ReplaceJob) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(result);
+        let length = prop(vm, host, result, "length")?;
+        let count = usize::try_from(to_length(vm, length)?).unwrap_or(usize::MAX).saturating_sub(1);
         let matched = result_zero(vm, host, result)?;
         let match_len = vm.heap.strings.len(matched) as usize;
         let index = prop(vm, host, result, "index")?;
         let number = to_num(vm, index)?;
         let len = job.input_units.len();
         let pos = if number.is_nan() || number <= 0.0 { 0 } else if number >= len as f64 { len } else { number.trunc() as usize };
-        let captures = collect_captures(vm, host, result)?;
+        let captures = collect_captures(vm, host, result, count)?;
         let named = prop(vm, host, result, "groups")?;
         vm.root_temp(named);
         let units = repl_units(vm, host, job, (matched, pos), &captures, named)?;

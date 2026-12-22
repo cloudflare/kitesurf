@@ -124,6 +124,17 @@ fn symbol_methods_installed_and_dispatch() {
 }
 #[test]
 #[rustfmt::skip]
+fn last_index_property_storage_and_recompilation() {
+    check("var d=Object.getOwnPropertyDescriptor(/a/,'lastIndex');[/a/.lastIndex,'lastIndex' in /a/,d.value,d.writable,d.enumerable,d.configurable].join('|')", "0|true|0|true|false|false");
+    check("var r=/a/g;[r.lastIndex,Object.getOwnPropertyDescriptor(r,'lastIndex').enumerable,Object.getOwnPropertyDescriptor(r,'lastIndex').configurable].join()", "0,false,false");
+    check("var r=/a/;r.lastIndex=5;var d=Object.getOwnPropertyDescriptor(r,'lastIndex');[r.lastIndex,d.writable,d.enumerable,d.configurable].join()", "5,true,false,false");
+    check("var r=/a/;r.exec('a').length+':'+r.lastIndex", "1:0");
+    check("var r=new RegExp('a','y');r.lastIndex={valueOf(){r.compile('a','');r.lastIndex=9000;return 0}};r[Symbol.match]('a');r.lastIndex", "9000");
+    check("var r=new RegExp('a','y');r.lastIndex={valueOf(){r.compile('a','');r.lastIndex=9001;return 0}};r[Symbol.replace]('a','');r.lastIndex", "9001");
+    check("var log='';var re={get flags(){log+='g';return 'g'},set lastIndex(v){log+='s'},get exec(){log+='e';return function(){return null}}};RegExp.prototype[Symbol.replace].call(re,'a','b');log", "gse");
+}
+#[test]
+#[rustfmt::skip]
 fn compile_reinitializes_direct_instances_only() {
     check("[RegExp.prototype.compile.name,RegExp.prototype.compile.length,typeof RegExp.prototype.compile].join('|')", "compile|2|function");
     check("var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'compile');[d.writable,d.enumerable,d.configurable].join('|')", "true|false|true");

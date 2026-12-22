@@ -10,7 +10,7 @@ use crate::compiler::bytecode::Opcode;
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, RegExpData, SlabClass};
+use crate::heap::{FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
@@ -866,15 +866,12 @@ pub(crate) fn new_regexp_object(
     let (Some(source), Some(flag_id)) = (pattern.as_string(), flags.as_string()) else {
         return Err(type_error("invalid RegExp"));
     };
-    let data = RegExpData {
-        source,
-        flags: flag_id,
-        flags_bits: 0,
-    };
-    let index = vm.heap.regexps.alloc_raw(data);
+    let (aux, payload) = crate::builtins::regexp_cache::alloc_regexp_literal(vm, source, flag_id)?;
     let mut header = ObjHeader::new(ObjectKind::RegExp);
     header.proto = vm.intrinsics.regexp_proto;
-    header.payload = u64::from(index);
+    header.shape = crate::value::ShapeId::DICT;
+    header.aux = aux;
+    header.payload = payload;
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
     Ok(id)
 }
