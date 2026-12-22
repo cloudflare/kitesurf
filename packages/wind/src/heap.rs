@@ -55,10 +55,9 @@ pub const PAGE_GRANULES: u32 = 1024;
 pub const PAGE_SHIFT: u32 = 10;
 /// Sentinel class for the reserved page zero.
 const PAGE_RESERVED: u8 = 0xFF;
-/// Objects larger than this live heap size grow in fixed increments.
-const LINEAR_GROWTH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
-/// Granule increment used for linear growth above the threshold (2 MiB).
-const LINEAR_GROWTH_STEP_GRANULES: usize = (2 * 1024 * 1024) / GRANULE_BYTES;
+/// The slab doubles until that would add more than this. The old and the new cells are in memory
+/// together while they are copied, and everything in a Worker has to fit into 128 MiB.
+const MAX_GROWTH_GRANULES: usize = 16 * 1024 * 1024 / GRANULE_BYTES;
 /// Minimum GC trigger threshold.
 pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
 
@@ -732,14 +731,9 @@ impl Heap {
     }
 
     fn reserve_granules(&mut self, additional: usize) {
-        if self.cells.len() + additional <= self.cells.capacity() {
-            return;
-        }
-        if self.cells.len() * GRANULE_BYTES >= LINEAR_GROWTH_THRESHOLD_BYTES {
-            self.cells
-                .reserve_exact(LINEAR_GROWTH_STEP_GRANULES.max(additional));
-        } else {
-            self.cells.reserve(additional);
+        let len = self.cells.len();
+        if len + additional > self.cells.capacity() {
+            self.cells.reserve_exact(growth(len, additional));
         }
     }
 
@@ -886,6 +880,12 @@ impl core::fmt::Debug for Heap {
             .field("gc_count", &self.gc_count)
             .finish()
     }
+}
+
+/// How many granules to add to `len`. Small steps would copy a large heap over and over, and
+/// leave holes behind that are too small for the next copy.
+fn growth(len: usize, additional: usize) -> usize {
+    len.min(MAX_GROWTH_GRANULES).max(additional)
 }
 
 /// Maps a cell-relative word index into the flat granule array.
