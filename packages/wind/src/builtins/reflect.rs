@@ -433,7 +433,9 @@ fn ordinary_define_own(
             enumerable: desc.enumerable,
             configurable: desc.configurable,
         };
-        return crate::builtins::object::array_length::define_array_length(vm, id, atom, &desc);
+        return crate::builtins::object::array_length::define_array_length(
+            vm, host, id, atom, &desc,
+        );
     }
     let current = ordinary_own_descriptor(vm, host, id, atom)?;
     if let Some(current) = &current {

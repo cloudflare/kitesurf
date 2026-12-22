@@ -26,8 +26,8 @@ use super::options::{
 use super::plain::{bool_value, install_type, text_value, value_of};
 use super::{TAG_DURATION, create_instance};
 
-fn duration_field_i64(vm: &mut Vm, value: Value) -> R<i64> {
-    let number = to_num(vm, value)?;
+fn duration_field_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i64> {
+    let number = to_num(vm, host, value)?;
     if !number.is_finite() || number.fract() != 0.0 {
         return Err(err(
             ErrorKind::RangeError,
@@ -40,8 +40,8 @@ fn duration_field_i64(vm: &mut Vm, value: Value) -> R<i64> {
     Ok(number as i64)
 }
 
-fn duration_field_i128(vm: &mut Vm, value: Value) -> R<i128> {
-    let number = to_num(vm, value)?;
+fn duration_field_i128(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i128> {
+    let number = to_num(vm, host, value)?;
     if !number.is_finite() || number.fract() != 0.0 {
         return Err(err(
             ErrorKind::RangeError,
@@ -54,21 +54,21 @@ fn duration_field_i128(vm: &mut Vm, value: Value) -> R<i128> {
     Ok(number as i128)
 }
 
-fn ctor_i64(vm: &mut Vm, args: &[Value], index: usize) -> R<i64> {
+fn ctor_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index: usize) -> R<i64> {
     let value = arg(args, index);
     if value.is_undefined() {
         Ok(0)
     } else {
-        duration_field_i64(vm, value)
+        duration_field_i64(vm, host, value)
     }
 }
 
-fn ctor_i128(vm: &mut Vm, args: &[Value], index: usize) -> R<i128> {
+fn ctor_i128(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index: usize) -> R<i128> {
     let value = arg(args, index);
     if value.is_undefined() {
         Ok(0)
     } else {
-        duration_field_i128(vm, value)
+        duration_field_i128(vm, host, value)
     }
 }
 
@@ -90,16 +90,16 @@ fn duration_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let years = ctor_i64(vm, args, 0)?;
-    let months = ctor_i64(vm, args, 1)?;
-    let weeks = ctor_i64(vm, args, 2)?;
-    let days = ctor_i64(vm, args, 3)?;
-    let hours = ctor_i64(vm, args, 4)?;
-    let minutes = ctor_i64(vm, args, 5)?;
-    let seconds = ctor_i64(vm, args, 6)?;
-    let milliseconds = ctor_i64(vm, args, 7)?;
-    let microseconds = ctor_i128(vm, args, 8)?;
-    let nanoseconds = ctor_i128(vm, args, 9)?;
+    let years = ctor_i64(vm, host, args, 0)?;
+    let months = ctor_i64(vm, host, args, 1)?;
+    let weeks = ctor_i64(vm, host, args, 2)?;
+    let days = ctor_i64(vm, host, args, 3)?;
+    let hours = ctor_i64(vm, host, args, 4)?;
+    let minutes = ctor_i64(vm, host, args, 5)?;
+    let seconds = ctor_i64(vm, host, args, 6)?;
+    let milliseconds = ctor_i64(vm, host, args, 7)?;
+    let microseconds = ctor_i128(vm, host, args, 8)?;
+    let nanoseconds = ctor_i128(vm, host, args, 9)?;
     let duration = Duration::new(
         years,
         months,

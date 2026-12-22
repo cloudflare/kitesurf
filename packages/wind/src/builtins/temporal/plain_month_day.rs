@@ -41,13 +41,13 @@ fn month_day_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let month = u8_arg(vm, args, 0)?;
-    let day = u8_arg(vm, args, 1)?;
+    let month = u8_arg(vm, host, args, 0)?;
+    let day = u8_arg(vm, host, args, 1)?;
     let calendar = calendar_slot_value(vm, host, arg(args, 2))?;
     let reference_year = if arg(args, 3).is_undefined() {
         None
     } else {
-        Some(i32_arg(vm, args, 3)?)
+        Some(i32_arg(vm, host, args, 3)?)
     };
     let md =
         PlainMonthDay::new_with_overflow(month, day, calendar, Overflow::Reject, reference_year)

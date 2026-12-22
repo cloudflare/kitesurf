@@ -79,14 +79,13 @@ fn vnum(n: u64) -> V { V::from_number(n as f64) }
 #[rustfmt::skip]
 fn clear_ctor(vm: &mut Vm, native: V) { if let Some(id) = native.as_object() { let mut header = vm.heap.header(id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(id, &header); } }
 #[rustfmt::skip]
-fn data_prop(vm: &mut Vm, target: V, name: &str, value: V) -> R<()> {
+fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()> {
     let id = target.as_object().ok_or_else(|| type_err(BAD))?;
     let atom = vm.atoms.intern(name);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array {
         let mut stripped = header; stripped.proto = None; vm.heap.set_header(id, &stripped);
-        let mut dummy = crate::DefaultHost;
-        let outcome = set_property(vm, &mut dummy, target, atom, value, false);
+        let outcome = set_property(vm, host, target, atom, value, false);
         let mut restored = vm.heap.header(id); restored.proto = header.proto; vm.heap.set_header(id, &restored);
         outcome?;
         return Ok(());
@@ -104,7 +103,7 @@ fn is_regexp(vm: &mut Vm, host: H<'_>, value: V) -> R<bool> {
 #[rustfmt::skip]
 fn flags_string(vm: &mut Vm, host: H<'_>, this: V) -> R<String> {
     let value = prop(vm, host, this, "flags")?;
-    let id = to_str(vm, value)?;
+    let id = to_str(vm, host, value)?;
     Ok(vm.heap.strings.to_rust_string_lossy(id))
 }
 #[rustfmt::skip]
@@ -263,8 +262,8 @@ fn regexp_data(vm: &Vm, value: V) -> R<(Oid, RegExpData, Flags)> {
     Ok((id, data, flags))
 }
 
-fn parse_flags(vm: &mut Vm, value: V) -> R<Flags> {
-    let id = to_str(vm, value)?;
+fn parse_flags(vm: &mut Vm, host: H<'_>, value: V) -> R<Flags> {
+    let id = to_str(vm, host, value)?;
     parse_regexp_flags_from_heap(&vm.heap, id)
 }
 
@@ -302,7 +301,7 @@ fn set_li(vm: &mut Vm, host: H<'_>, rx: V, value: u32) -> R<()> {
 
 fn result_zero(vm: &mut Vm, host: H<'_>, result: V) -> R<Sid> {
     let value = get_element(vm, host, result, V0)?;
-    to_str(vm, value)
+    to_str(vm, host, value)
 }
 
 fn fresh(vm: &mut Vm, proto: Option<Oid>, class: SlabClass) -> V {
@@ -384,10 +383,10 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         let proto = if constructing { new_target_prototype(vm, host, this, vm.intrinsics.regexp_proto)? } else { vm.intrinsics.regexp_proto };
         let source = match (source_sid, source_value) {
             (Some(id), _) => id,
-            (None, Some(value)) => to_str(vm, value)?,
+            (None, Some(value)) => to_str(vm, host, value)?,
             (None, None) => Sid::EMPTY,
         };
-        if let Some(value) = flags_value { bits = parse_flags(vm, value)?; }
+        if let Some(value) = flags_value { bits = parse_flags(vm, host, value)?; }
         let _ = compiled_for(vm, source, bits)?;
         let canonical = regexp_flags_to_string(bits);
         let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
@@ -461,14 +460,14 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp split called on non-object"))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let input = to_str(vm, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
+        let input = to_str(vm, host, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
         let ctor = species_constructor(vm, host, this)?; vm.root_temp(ctor);
         let flags = flags_string(vm, host, this)?;
         let new_flags = if flags.contains('y') { flags.clone() } else { format!("{flags}y") };
         let flags_value = sval(vm, &new_flags); vm.root_temp(flags_value);
         let splitter = construct_function(vm, host, ctor, &[this, flags_value], ctor)?; vm.root_temp(splitter);
         let limit_arg = arg(args, 1);
-        let limit = if limit_arg.is_undefined() { u64::from(u32::MAX) } else { u64::from(to_uint32(to_num(vm, limit_arg)?)) };
+        let limit = if limit_arg.is_undefined() { u64::from(u32::MAX) } else { u64::from(to_uint32(to_num(vm, host, limit_arg)?)) };
         if limit == 0 { return make_array(vm, &[]); }
         let unicode = flags.contains('u') || flags.contains('v');
         let units = vm.heap.strings.code_units(input); let size = units.len();
@@ -480,13 +479,13 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             let z = exec_abstract(vm, host, splitter, input)?; vm.root_temp(z);
             if z.is_nullish() { q = clamp_u32(advance_index(&units, u64::from(q), unicode)); continue; }
             let last = prop(vm, host, splitter, "lastIndex")?;
-            let e = clamp_u32(to_length(vm, last)?).min(size32);
+            let e = clamp_u32(to_length(vm, host, last)?).min(size32);
             if e == p { q = clamp_u32(advance_index(&units, u64::from(q), unicode)); continue; }
             let head = slice_value(vm, input, &(p..q)); vm.root_temp(head); parts.push(head);
             if parts.len() as u64 >= limit { return make_array_owned(vm, parts); }
             p = e;
             let length_value = prop(vm, host, z, "length")?;
-            let captures = to_length(vm, length_value)?.saturating_sub(1);
+            let captures = to_length(vm, host, length_value)?.saturating_sub(1);
             let mut index = 1u64;
             while index <= captures {
                 let capture = get_element(vm, host, z, V::from_number(index as f64))?;
@@ -507,16 +506,16 @@ fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let source = prop(vm, host, this, "source")?; vm.root_temp(source);
-        let source = to_text(vm, source)?;
+        let source = to_text(vm, host, source)?;
         let flags = prop(vm, host, this, "flags")?; vm.root_temp(flags);
-        let flags = to_text(vm, flags)?;
+        let flags = to_text(vm, host, flags)?;
         Ok(sval(vm, &format!("/{source}/{flags}")))
     })
 }
 
 #[rustfmt::skip]
-fn to_length(vm: &mut Vm, value: V) -> R<u64> {
-    let number = to_num(vm, value)?;
+fn to_length(vm: &mut Vm, host: H<'_>, value: V) -> R<u64> {
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 { return Ok(0); }
     if number == f64::INFINITY { return Ok(MAX_LEN); }
     Ok((number.trunc() as u64).min(MAX_LEN))
@@ -536,7 +535,7 @@ fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
         vm.root_temp(sv(input));
         let last = get_last_index(vm, host, rx)?;
         vm.root_temp(last);
-        let start = to_length(vm, last)?;
+        let start = to_length(vm, host, last)?;
         let (_, data, flags) = regexp_data(vm, rx)?;
         let (global, sticky) = (flags.0 & Flags::GLOBAL != 0, flags.0 & Flags::STICKY != 0);
         let tracked = global || sticky;
@@ -555,7 +554,7 @@ fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
 
 fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     regexp_data(vm, this)?;
-    let input = to_str(vm, arg(args, 0))?;
+    let input = to_str(vm, host, arg(args, 0))?;
     builtin_exec(vm, host, this, input)
 }
 
@@ -578,7 +577,7 @@ fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
 #[rustfmt::skip]
 fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp test called on non-RegExp"))?;
-    let input = to_str(vm, arg(args, 0))?;
+    let input = to_str(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this); vm.root_temp(sv(input));
         let result = exec_abstract(vm, host, this, input)?;
@@ -587,7 +586,7 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-fn build_match_array(vm: &mut Vm, _host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
+fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     with_roots(vm, |vm| {
         let input_value = sv(input); vm.root_temp(input_value);
         let mut elements = Vec::with_capacity(1 + matched.captures.len());
@@ -597,17 +596,17 @@ fn build_match_array(vm: &mut Vm, _host: H<'_>, input: Sid, matched: &RegExpMatc
             vm.root_temp(value); elements.push(value);
         }
         let result = make_array_owned(vm, elements)?; vm.root_temp(result);
-        data_prop(vm, result, "index", num(matched.range.start))?;
-        data_prop(vm, result, "input", input_value)?;
-        let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, input, matched, false)? };
-        vm.root_temp(groups); data_prop(vm, result, "groups", groups)?;
-        if matched.indices.is_some() { let indices = build_indices(vm, input, matched)?; vm.root_temp(indices); data_prop(vm, result, "indices", indices)?; }
+        data_prop(vm, host, result, "index", num(matched.range.start))?;
+        data_prop(vm, host, result, "input", input_value)?;
+        let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, host, input, matched, false)? };
+        vm.root_temp(groups); data_prop(vm, host, result, "groups", groups)?;
+        if matched.indices.is_some() { let indices = build_indices(vm, host, input, matched)?; vm.root_temp(indices); data_prop(vm, host, result, "indices", indices)?; }
         Ok(result)
     })
 }
 
 #[rustfmt::skip]
-fn named_obj(vm: &mut Vm, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
+fn named_obj(vm: &mut Vm, host: H<'_>, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
     with_roots(vm, |vm| {
         let value = fresh_null(vm); vm.root_temp(value);
         let mut seen: Vec<&str> = Vec::new();
@@ -616,7 +615,7 @@ fn named_obj(vm: &mut Vm, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
             seen.push(name.as_ref());
             let group = match m.named_group_range(name) { Some(r) if ind => build_pair(vm, &r)?, Some(r) => slice_value(vm, i, &r), None => V::UNDEFINED };
             vm.root_temp(group);
-            data_prop(vm, value, name, group)?;
+            data_prop(vm, host, value, name, group)?;
         }
         Ok(value)
     })
@@ -626,7 +625,7 @@ fn named_obj(vm: &mut Vm, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
 fn build_pair(vm: &mut Vm, range: &Range<u32>) -> R<V> { make_array(vm, &[num(range.start), num(range.end)]) }
 
 #[rustfmt::skip]
-fn build_indices(vm: &mut Vm, input: Sid, matched: &RegExpMatch) -> R<V> {
+fn build_indices(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     let spans = matched.indices.as_deref().unwrap_or(&[]);
     with_roots(vm, |vm| {
         let mut elements = Vec::with_capacity(spans.len());
@@ -635,8 +634,8 @@ fn build_indices(vm: &mut Vm, input: Sid, matched: &RegExpMatch) -> R<V> {
             vm.root_temp(value); elements.push(value);
         }
         let result = make_array_owned(vm, elements)?; vm.root_temp(result);
-        let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, input, matched, true)? };
-        vm.root_temp(groups); data_prop(vm, result, "groups", groups)?;
+        let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, host, input, matched, true)? };
+        vm.root_temp(groups); data_prop(vm, host, result, "groups", groups)?;
         Ok(result)
     })
 }
@@ -653,7 +652,7 @@ fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V
         let match_id = result_zero(vm, host, result)?;
         if vm.heap.strings.len(match_id) == 0 {
             let last = get_last_index(vm, host, rx)?;
-            let next = advance_index(&units, to_length(vm, last)?, unicode);
+            let next = advance_index(&units, to_length(vm, host, last)?, unicode);
             set_last_index(vm, host, rx, vnum(next))?;
         }
         let value = if opts & STRINGS != 0 { sv(match_id) } else { result };
@@ -667,7 +666,7 @@ pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp match called on non-object"))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let input = to_str(vm, arg(args, 0))?; vm.root_temp(sv(input));
+        let input = to_str(vm, host, arg(args, 0))?; vm.root_temp(sv(input));
         let flags = flags_string(vm, host, this)?;
         if !flags.contains('g') { return exec_abstract(vm, host, this, input); }
         let unicode = flags.contains('u') || flags.contains('v');
@@ -683,13 +682,13 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp matchAll called on non-object"))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let input = to_str(vm, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
+        let input = to_str(vm, host, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
         let ctor = species_constructor(vm, host, this)?; vm.root_temp(ctor);
         let flags = flags_string(vm, host, this)?;
         let flags_value = sval(vm, &flags); vm.root_temp(flags_value);
         let matcher = construct_function(vm, host, ctor, &[this, flags_value], ctor)?; vm.root_temp(matcher);
         let last = prop(vm, host, this, "lastIndex")?; vm.root_temp(last);
-        let last_len = to_length(vm, last)?;
+        let last_len = to_length(vm, host, last)?;
         set_last_index(vm, host, matcher, vnum(last_len))?;
         let unicode = flags.contains('u') || flags.contains('v');
         let global = flags.contains('g');
@@ -722,7 +721,7 @@ fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
             let flag = get_element(vm, host, state, V2)?; let unicode = to_bool(vm, flag);
             let last = get_last_index(vm, host, rx)?;
             let units = vm.heap.strings.code_units(input_id);
-            let next = advance_index(&units, to_length(vm, last)?, unicode);
+            let next = advance_index(&units, to_length(vm, host, last)?, unicode);
             set_last_index(vm, host, rx, vnum(next))?;
         }
         make_iter_result(vm, host, result, false)
@@ -730,12 +729,12 @@ fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-fn make_iter_result(vm: &mut Vm, _host: H<'_>, value: V, done: bool) -> R<V> {
+fn make_iter_result(vm: &mut Vm, host: H<'_>, value: V, done: bool) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
         let result = fresh_obj(vm); vm.root_temp(result);
-        data_prop(vm, result, "value", value)?;
-        data_prop(vm, result, "done", vb(done))?;
+        data_prop(vm, host, result, "value", value)?;
+        data_prop(vm, host, result, "done", vb(done))?;
         Ok(result)
     })
 }
@@ -746,7 +745,7 @@ pub fn regexp_search(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp search called on non-object"))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let input = to_str(vm, arg(args, 0))?; vm.root_temp(sv(input));
+        let input = to_str(vm, host, arg(args, 0))?; vm.root_temp(sv(input));
         let previous = get_last_index(vm, host, this)?; vm.root_temp(previous);
         if !same_value_number(previous, V0) { set_last_index(vm, host, this, V0)?; }
         let result = exec_abstract(vm, host, this, input)?; vm.root_temp(result);
@@ -782,7 +781,7 @@ fn subst_named(vm: &mut Vm, h: H<'_>, sub: &Substitution<'_>, at: usize, out: &m
     let name = String::from_utf16_lossy(&sub.template[body..body + rel]);
     let value = prop(vm, h, named, &name)?;
     if !value.is_undefined() {
-        let id = to_str(vm, value)?;
+        let id = to_str(vm, h, value)?;
         push_units(out, &vm.heap.strings.code_units(id))?;
     }
     Ok(body + rel + 1)
@@ -829,7 +828,7 @@ fn collect_captures(vm: &mut Vm, host: H<'_>, result: V, count: usize) -> R<Vec<
     let mut captures = Vec::with_capacity(count.min(16));
     for index in 1..=count {
         let value = get_element(vm, host, result, V::from_number(index as f64))?;
-        let capture = if value.is_undefined() { V::UNDEFINED } else { sv(to_str(vm, value)?) };
+        let capture = if value.is_undefined() { V::UNDEFINED } else { sv(to_str(vm, host, value)?) };
         vm.root_temp(capture);
         captures.push(capture);
     }
@@ -873,7 +872,7 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
         let this_arg = replacement_this(vm, function);
         let replaced = vm.call_value(function, this_arg, &args, h)?;
         vm.root_temp(replaced);
-        let id = to_str(vm, replaced)?;
+        let id = to_str(vm, h, replaced)?;
         return Ok(vm.heap.strings.code_units(id));
     }
     if named.is_null() { return Err(type_err("named capture groups must be an object")); }
@@ -888,11 +887,11 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
     with_roots(vm, |vm| {
         vm.root_temp(result);
         let length = prop(vm, host, result, "length")?;
-        let count = usize::try_from(to_length(vm, length)?).unwrap_or(usize::MAX).saturating_sub(1);
+        let count = usize::try_from(to_length(vm, host, length)?).unwrap_or(usize::MAX).saturating_sub(1);
         let matched = result_zero(vm, host, result)?;
         let match_len = vm.heap.strings.len(matched) as usize;
         let index = prop(vm, host, result, "index")?;
-        let number = to_num(vm, index)?;
+        let number = to_num(vm, host, index)?;
         let len = job.input_units.len();
         let pos = if number.is_nan() || number <= 0.0 { 0 } else if number >= len as f64 { len } else { number.trunc() as usize };
         let captures = collect_captures(vm, host, result, count)?;
@@ -914,13 +913,13 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp replace called on non-object"))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let input = to_str(vm, arg(args, 0))?;
+        let input = to_str(vm, host, arg(args, 0))?;
         vm.root_temp(sv(input));
         let replace_value = arg(args, 1);
         vm.root_temp(replace_value);
         let function = is_callable(vm, replace_value).then_some(replace_value);
         let template = if function.is_some() { Vec::new() } else {
-            let id = to_str(vm, replace_value)?;
+            let id = to_str(vm, host, replace_value)?;
             vm.root_temp(sv(id));
             vm.heap.strings.code_units(id)
         };

@@ -136,7 +136,7 @@ pub(crate) fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<At
     if let Some(id) = key.as_string() { let text = vm.heap.strings.to_rust_string_lossy(id); return Ok(vm.atoms.intern(&text)); }
     let primitive = if key.is_object() { key_primitive(vm, host, key)? } else { key };
     if let Some(symbol) = primitive.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
-    let text = crate::builtins::to_text_with_host(vm, host, primitive)?;
+    let text = crate::builtins::to_text(vm, host, primitive)?;
     Ok(vm.atoms.intern(&text))
 }
 /// Converts a runtime property key into an indexed or atom key.
@@ -316,7 +316,6 @@ fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
         return define_mapped_index(vm, id, index, desc);
     }
     if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); }
-    if vm.heap.header(id).kind == ObjectKind::Array && vm.atoms.resolve(atom).is_some_and(|t| t == "length") { return crate::builtins::object::array_length::define_array_length(vm, id, atom, desc); }
     let entry = match own_entry(vm, id, atom) {
         Some(cur) => match merge_desc(vm, cur, desc) { Some(v) => v, None => return Ok(false) },
         None if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 => return Ok(false),
@@ -366,7 +365,19 @@ pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind
         let prop_desc = PropDesc { value: desc.value, get: desc.get, set: desc.set, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };
         return with_roots(vm, |vm| { for value in [desc.value, desc.get, desc.set].into_iter().flatten() { vm.root_temp(value); } if is_proxy_header(vm.heap.header(id)) { proxy::proxy_define_own_property(vm, host, id, atom, &prop_desc) } else { crate::builtins::reflect::object_define_own(vm, host, Value::from_object(id), atom, &prop_desc) } });
     }
-    match key { KeyKind::Index(index) => define_index(vm, id, index, desc), KeyKind::Atom(atom) => define_atom(vm, id, atom, desc) }
+    match key {
+        KeyKind::Index(index) => define_index(vm, id, index, desc),
+        KeyKind::Atom(atom) => {
+            if vm.heap.header(id).kind == ObjectKind::Array
+                && vm.atoms.resolve(atom).is_some_and(|t| t == "length")
+            {
+                return crate::builtins::object::array_length::define_array_length(
+                    vm, host, id, atom, desc,
+                );
+            }
+            define_atom(vm, id, atom, desc)
+        }
+    }
 }
 /// Defines a data property on `id` with explicit attributes.
 pub(crate) fn define_data(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) -> R<bool> { define_atom(vm, id, atom, &Desc::data(value, flags)) }

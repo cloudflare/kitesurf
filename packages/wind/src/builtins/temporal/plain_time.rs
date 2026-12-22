@@ -28,29 +28,39 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     create_instance(vm, host, this, time_ctor, "PlainTime", TAG_TIME, state)
 }
 
-fn time_ctor_arg_u8(vm: &mut Vm, args: &[Value], index: usize) -> R<u8> {
+fn time_ctor_arg_u8(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<u8> {
     if arg(args, index).is_undefined() {
         Ok(0)
     } else {
-        u8_arg(vm, args, index)
+        u8_arg(vm, host, args, index)
     }
 }
 
-fn time_ctor_arg_u16(vm: &mut Vm, args: &[Value], index: usize) -> R<u16> {
+fn time_ctor_arg_u16(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<u16> {
     if arg(args, index).is_undefined() {
         Ok(0)
     } else {
-        u16_arg(vm, args, index)
+        u16_arg(vm, host, args, index)
     }
 }
 
 fn time_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let hour = time_ctor_arg_u8(vm, args, 0)?;
-    let minute = time_ctor_arg_u8(vm, args, 1)?;
-    let second = time_ctor_arg_u8(vm, args, 2)?;
-    let millisecond = time_ctor_arg_u16(vm, args, 3)?;
-    let microsecond = time_ctor_arg_u16(vm, args, 4)?;
-    let nanosecond = time_ctor_arg_u16(vm, args, 5)?;
+    let hour = time_ctor_arg_u8(vm, host, args, 0)?;
+    let minute = time_ctor_arg_u8(vm, host, args, 1)?;
+    let second = time_ctor_arg_u8(vm, host, args, 2)?;
+    let millisecond = time_ctor_arg_u16(vm, host, args, 3)?;
+    let microsecond = time_ctor_arg_u16(vm, host, args, 4)?;
+    let nanosecond = time_ctor_arg_u16(vm, host, args, 5)?;
     let time =
         temporal_rs::PlainTime::try_new(hour, minute, second, millisecond, microsecond, nanosecond)
             .map_err(temporal_error)?;

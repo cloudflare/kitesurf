@@ -64,12 +64,12 @@ pub(super) fn array_length_writable(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     true
 }
 #[rustfmt::skip]
-pub(crate) fn define_array_length(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
+pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     if desc.get.is_some() || desc.set.is_some() { return Ok(false); }
     let mut requested: Option<u32> = None;
     if let Some(raw) = desc.value {
-        let new_len = crate::builtins::number_ops::to_uint32(crate::builtins::to_num(vm, raw)?);
-        if f64::from(new_len) != crate::builtins::to_num(vm, raw)? { return Err(err(ErrorKind::RangeError, "Invalid array length")); }
+        let new_len = crate::builtins::number_ops::to_uint32(crate::builtins::to_num(vm, host, raw)?);
+        if f64::from(new_len) != crate::builtins::to_num(vm, host, raw)? { return Err(err(ErrorKind::RangeError, "Invalid array length")); }
         requested = Some(new_len);
     }
     let current_len = crate::builtins::array_len(vm, id); let writable = array_length_writable(vm, id, atom);

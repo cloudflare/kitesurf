@@ -36,7 +36,7 @@ use super::string_ops;
 use super::SYMBOL_ITERATOR;
 use crate::builtins::{
     FALSE, R, TRUE, arg, err, fresh_object, global_fn, make_array_owned, method, set_prop, to_bool,
-    to_num, to_str, to_str_with_host, with_roots,
+    to_num, to_str, with_roots,
 };
 
 const TARGET: &str = "\u{0}ksStringTarget";
@@ -203,7 +203,7 @@ fn regexp_create(
         let pattern = if pattern.is_undefined() {
             pattern
         } else {
-            let id = to_str_with_host(vm, host, pattern)?;
+            let id = to_str(vm, host, pattern)?;
             let value = sv(id);
             vm.root_temp(value);
             value
@@ -245,7 +245,7 @@ fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         {
             return Ok(result);
         }
-        let input = to_str(vm, receiver)?;
+        let input = to_str(vm, &mut *host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
         let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
@@ -269,7 +269,7 @@ fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
         {
             return Ok(result);
         }
-        let input = to_str(vm, receiver)?;
+        let input = to_str(vm, &mut *host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
         let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
@@ -356,13 +356,13 @@ fn sym_method(
     }
 }
 
-fn to_index(vm: &mut Vm, value: Value) -> R<u32> {
-    Ok(to_num(vm, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
+fn to_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
+    Ok(to_num(vm, host, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
 }
 
-fn s_iter(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
-    let input = to_str(vm, receiver)?;
+    let input = to_str(vm, host, receiver)?;
     let slot_atom = vm.atoms.intern("__ks_string_iter_proto");
     let proto = vm
         .global_binding(slot_atom)
@@ -407,7 +407,7 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
     let index_value = crate::builtins::object::own_entry(vm, id, index_atom)
         .ok_or_else(|| terr("bad iterator receiver"))?
         .value;
-    let index = to_index(vm, index_value)?;
+    let index = to_index(vm, host, index_value)?;
     let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
         return iter_result(vm, host, Value::UNDEFINED, true);
     };
@@ -425,7 +425,7 @@ fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value
     if flags.is_nullish() {
         return Err(terr("flags is not coercible"));
     }
-    let flags_id = to_str(vm, flags)?;
+    let flags_id = to_str(vm, host, flags)?;
     if !vm
         .heap
         .strings
@@ -496,7 +496,7 @@ fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
                 return Ok(result);
             }
         }
-        let input = to_str(vm, receiver)?;
+        let input = to_str(vm, &mut *host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
         let flags = sv(vm.heap.strings.intern_latin1(b"g"));
@@ -627,7 +627,7 @@ fn call_repl(
         vm.root_temp(input_value);
         args.push(input_value);
         let result = vm.call_value(replacer, Value::UNDEFINED, &args, &mut *host)?;
-        to_str(vm, result)
+        to_str(vm, &mut *host, result)
     })
 }
 
@@ -734,7 +734,7 @@ fn do_replace(
                     return Err(terr("flags is not coercible"));
                 }
                 vm.root_temp(flags);
-                let flags_id = to_str(vm, flags)?;
+                let flags_id = to_str(vm, &mut *host, flags)?;
                 if !vm
                     .heap
                     .strings
@@ -754,15 +754,15 @@ fn do_replace(
                 return Ok(result);
             }
         }
-        let input = to_str(vm, receiver)?;
+        let input = to_str(vm, &mut *host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
-        let search_id = to_str(vm, search)?;
+        let search_id = to_str(vm, &mut *host, search)?;
         vm.root_temp(sv(search_id));
         let repl = if is_callable(vm, replace_value) {
             Replacement::Function(replace_value)
         } else {
-            let id = to_str(vm, replace_value)?;
+            let id = to_str(vm, &mut *host, replace_value)?;
             vm.root_temp(sv(id));
             Replacement::Template(vm.heap.strings.code_units(id))
         };
@@ -798,7 +798,7 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         {
             return Ok(result);
         }
-        let input = to_str_with_host(vm, host, receiver)?;
+        let input = to_str(vm, host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
         let lim = if limit.is_undefined() {
@@ -806,7 +806,7 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         } else {
             crate::vm::ops::to_int32_with_host(vm, host, limit)? as u32
         };
-        let separator_id = to_str_with_host(vm, host, separator)?;
+        let separator_id = to_str(vm, host, separator)?;
         if lim == 0 {
             return make_array_owned(vm, Vec::new());
         }
@@ -823,8 +823,8 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
 
 macro_rules! uri_global {
     ($name:ident, $func:path) => {
-        fn $name(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
-            let id = to_str(vm, arg(args, 0))?;
+        fn $name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
+            let id = to_str(vm, host, arg(args, 0))?;
             let result = $func(&mut vm.heap, id)?;
             Ok(Value::from_string(result))
         }

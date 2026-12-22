@@ -412,7 +412,7 @@ fn header_part(
     if value.is_undefined() {
         return Ok(missing.to_owned());
     }
-    to_text(vm, value)
+    to_text(vm, host, value)
 }
 
 fn append_frames(vm: &Vm, frames: &[ChunkId], text: &mut String) {
@@ -613,7 +613,7 @@ mod tests {
         let vm = &mut realm.vm;
         vm.eval_source_named(&mut host, script, url).expect("setup");
         let value = vm.eval_source(" saved.stack", &mut host).expect("read");
-        let text = crate::builtins::to_text(vm, value).expect("text");
+        let text = crate::builtins::to_text(vm, &mut host, value).expect("text");
         assert_eq!(
             text,
             "Error: boom\n    at inner (https://example.test/app.js:1:1)\

@@ -501,15 +501,20 @@ pub(super) fn format_temporal_value(
     };
     Ok((out, key))
 }
-pub(super) fn check_temporal_range(vm: &mut Vm, start_value: Value, end_value: Value) -> R<()> {
+pub(super) fn check_temporal_range(
+    vm: &mut Vm,
+    host: &mut dyn crate::host::HostHooks<Vm>,
+    start_value: Value,
+    end_value: Value,
+) -> R<()> {
     let start_kind = temporal_kind(vm, start_value);
     let end_kind = temporal_kind(vm, end_value);
     if (start_kind.is_some() || end_kind.is_some()) && start_kind != end_kind {
         if start_kind.is_none() {
-            let _ = to_num(vm, start_value);
+            let _ = to_num(vm, host, start_value);
         }
         if end_kind.is_none() {
-            let _ = to_num(vm, end_value);
+            let _ = to_num(vm, host, end_value);
         }
         return Err(err(ErrorKind::TypeError, "Temporal types must match"));
     }

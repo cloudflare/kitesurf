@@ -48,8 +48,8 @@ fn state_of(vm: &Vm, value: Value, tag: u32, name: &str) -> R<String> {
 }
 
 /// Implements `ToIntegerWithTruncation` and returns the truncated finite value.
-pub(crate) fn finite_f64(vm: &mut Vm, value: Value) -> R<f64> {
-    let number = to_num(vm, value)?;
+pub(crate) fn finite_f64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    let number = to_num(vm, host, value)?;
     if !number.is_finite() {
         return Err(err(ErrorKind::RangeError, "value must be finite"));
     }
@@ -540,7 +540,7 @@ pub(crate) fn to_partial_duration(
         if raw.is_undefined() {
             continue;
         }
-        let number = finite_f64(vm, raw)?;
+        let number = finite_f64(vm, host, raw)?;
         let integral = |v: f64| -> R<i64> {
             if v.fract() != 0.0 || v < i64::MIN as f64 || v > i64::MAX as f64 {
                 Err(err(

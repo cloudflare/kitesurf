@@ -187,23 +187,23 @@ fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
 }
 fn collator_compare_call(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_COLLATOR)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_fields(&state);
-    let a = to_text(vm, arg(args, 0))?;
-    let b = to_text(vm, arg(args, 1))?;
+    let a = to_text(vm, host, arg(args, 0))?;
+    let b = to_text(vm, host, arg(args, 1))?;
     Ok(Value::from_i32(compare_strings(&a, &b, &config)))
 }
 fn collator_compare_getter(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let (id, _) = brand_state(vm, this, BRAND_COLLATOR)?;
+    let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     make_bound_function(vm, id, BOUND_SLOT, collator_compare_call, this, "", 2)
 }
 fn intrinsic_collator(vm: &mut Vm) -> Option<Value> {
@@ -222,8 +222,8 @@ fn s_locale_compare(
             "String method called on null or undefined",
         ));
     }
-    let left = to_str(vm, this)?;
-    let right = to_str(vm, arg(args, 0))?;
+    let left = to_str(vm, host, this)?;
+    let right = to_str(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         let left_value = Value::from_string(left);
         vm.root_temp(left_value);
@@ -454,7 +454,7 @@ fn locale_case(
     let id = if let Some(id) = this.as_string() {
         id
     } else {
-        to_str(vm, this)?
+        to_str(vm, host, this)?
     };
     let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let locale = requested

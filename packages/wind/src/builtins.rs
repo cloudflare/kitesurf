@@ -58,7 +58,7 @@ use crate::vm::{NativeFnPtr, Vm, ops, set_property};
 pub(crate) use meta::FLAG_NON_CONSTRUCTIBLE;
 
 pub(crate) type R<T> = Result<T, JsError>;
-type Host<'a> = &'a mut dyn HostHooks<Vm>;
+pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(crate) const TRUE: Value = Value::TRUE;
 pub(crate) const FALSE: Value = Value::FALSE;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
@@ -85,48 +85,33 @@ pub(crate) fn to_bool(vm: &Vm, value: Value) -> bool {
     ops::to_boolean(vm, value)
 }
 
-pub(crate) fn to_num(vm: &mut Vm, value: Value) -> R<f64> {
-    convert::to_number(vm, value)
+pub(crate) fn to_num(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    convert::to_number(vm, host, value)
 }
 
-pub(crate) fn to_num_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
-    convert::to_number_with_host(vm, host, value)
-}
-
-pub(crate) fn to_i32(vm: &mut Vm, value: Value) -> R<i32> {
+pub(crate) fn to_i32(vm: &mut Vm, host: Host<'_>, value: Value) -> R<i32> {
     if let Some(int) = value.as_i32() {
         return Ok(int);
     }
-    let number = convert::to_number(vm, value)?;
+    let number = convert::to_number(vm, host, value)?;
     Ok(number_ops::to_int32(number))
 }
 
-fn arg_i32(vm: &mut Vm, value: Value) -> R<i32> {
+fn arg_i32(vm: &mut Vm, host: Host<'_>, value: Value) -> R<i32> {
     match value.as_i32() {
         Some(int) => Ok(int),
-        None => to_i32(vm, value),
+        None => to_i32(vm, host, value),
     }
 }
 
-pub(crate) fn to_str(vm: &mut Vm, value: Value) -> R<StringId> {
-    let text = convert::to_string_value(vm, value)?;
+pub(crate) fn to_str(vm: &mut Vm, host: Host<'_>, value: Value) -> R<StringId> {
+    let text = convert::to_string_value(vm, host, value)?;
     text.as_string()
         .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))
 }
 
-pub(crate) fn to_str_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<StringId> {
-    let text = convert::to_string_value_with_host(vm, host, value)?;
-    text.as_string()
-        .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))
-}
-
-pub(crate) fn to_text(vm: &mut Vm, value: Value) -> R<String> {
-    let id = to_str(vm, value)?;
-    Ok(vm.heap.strings.to_rust_string_lossy(id))
-}
-
-pub(crate) fn to_text_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
-    let id = to_str_with_host(vm, host, value)?;
+pub(crate) fn to_text(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
+    let id = to_str(vm, host, value)?;
     Ok(vm.heap.strings.to_rust_string_lossy(id))
 }
 
@@ -368,14 +353,14 @@ pub(crate) fn dataview_buffer(vm: &Vm, this: Value) -> R<ObjectId> {
 }
 
 /// Converts a DataView byte offset argument to an index.
-pub(crate) fn dataview_offset(vm: &mut Vm, args: &[Value]) -> R<usize> {
+pub(crate) fn dataview_offset(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<usize> {
     if let Some(int) = arg(args, 0).as_i32() {
         if int < 0 {
             return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
         }
         return Ok(int as usize);
     }
-    let offset = to_num(vm, arg(args, 0))?;
+    let offset = to_num(vm, host, arg(args, 0))?;
     if !offset.is_finite() || offset < 0.0 || offset.fract() != 0.0 {
         return Err(err(ErrorKind::RangeError, "invalid DataView offset"));
     }
@@ -434,14 +419,20 @@ pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
     })
 }
 
-pub(crate) fn normalize_index(vm: &mut Vm, value: Value, len: u32, default: u32) -> R<u32> {
+pub(crate) fn normalize_index(
+    vm: &mut Vm,
+    host: Host<'_>,
+    value: Value,
+    len: u32,
+    default: u32,
+) -> R<u32> {
     if value.is_undefined() {
         return Ok(default);
     }
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, value)?
+        to_num(vm, host, value)?
     };
     if number.is_nan() {
         return Ok(0);
@@ -662,7 +653,7 @@ fn boolean_ctor(
 
 fn number_ctor(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -677,29 +668,29 @@ fn number_ctor(
         let number = bigint_to_f64(vm, source).unwrap_or(f64::NAN);
         return Ok(Value::from_number(number));
     }
-    Ok(Value::from_number(to_num(vm, source)?))
+    Ok(Value::from_number(to_num(vm, host, source)?))
 }
 
-fn is_nan(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    Ok(if to_num(vm, arg(args, 0))?.is_nan() {
+fn is_nan(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    Ok(if to_num(vm, host, arg(args, 0))?.is_nan() {
         TRUE
     } else {
         FALSE
     })
 }
 
-fn is_finite(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    Ok(if to_num(vm, arg(args, 0))?.is_finite() {
+fn is_finite(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    Ok(if to_num(vm, host, arg(args, 0))?.is_finite() {
         TRUE
     } else {
         FALSE
     })
 }
 
-fn parse_int(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let text = to_text(vm, arg(args, 0))?;
+fn parse_int(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let text = to_text(vm, host, arg(args, 0))?;
     let radix = if args.len() > 1 {
-        let n = to_num(vm, args[1])?;
+        let n = to_num(vm, host, args[1])?;
         if n.is_nan() { 0 } else { n.trunc() as i32 }
     } else {
         0
@@ -709,17 +700,17 @@ fn parse_int(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
 
 fn parse_float(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = to_text(vm, arg(args, 0))?;
+    let text = to_text(vm, host, arg(args, 0))?;
     Ok(Value::from_number(number_ops::parse_float(&text)))
 }
 
 fn bigint_ctor(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -728,7 +719,7 @@ fn bigint_ctor(
         return Ok(source);
     }
     let big = if source.is_number() {
-        let number = to_num(vm, source)?;
+        let number = to_num(vm, host, source)?;
         if !number.is_finite() || number.fract() != 0.0 {
             return Err(err(
                 ErrorKind::RangeError,
@@ -741,7 +732,7 @@ fn bigint_ctor(
             BigInt::parse_bytes(format!("{:.0}", number).as_bytes(), 10).unwrap_or_default()
         }
     } else if source.is_string() {
-        let text = to_text(vm, source)?;
+        let text = to_text(vm, host, source)?;
         bigint_ops::from_str_ecma(&text)
             .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?
     } else if source.is_bool() {
@@ -755,7 +746,7 @@ fn bigint_ctor(
 
 fn string_ctor(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -765,14 +756,14 @@ fn string_ctor(
     if let Some(symbol) = args[0].as_symbol() {
         return symbol::descriptive_string(vm, symbol);
     }
-    Ok(Value::from_string(to_str(vm, args[0])?))
+    Ok(Value::from_string(to_str(vm, host, args[0])?))
 }
 
-fn char_code_unit(vm: &mut Vm, value: Value) -> R<u16> {
+fn char_code_unit(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u16> {
     if let Some(int) = value.as_i32() {
         return Ok((int as u32 & 0xFFFF) as u16);
     }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     Ok(if number.is_finite() {
         (number.trunc() as i64).rem_euclid(65_536) as u16
     } else {
@@ -782,20 +773,20 @@ fn char_code_unit(vm: &mut Vm, value: Value) -> R<u16> {
 
 fn string_from_char_code(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let mut units = smallvec::SmallVec::<[u16; 8]>::with_capacity(args.len());
     for &value in args {
-        units.push(char_code_unit(vm, value)?);
+        units.push(char_code_unit(vm, host, value)?);
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 
 fn string_char_code_at(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -808,7 +799,7 @@ fn string_char_code_at(
         }
         int as u32
     } else {
-        let number = to_num(vm, arg(args, 0))?;
+        let number = to_num(vm, host, arg(args, 0))?;
         if !number.is_finite() || number < 0.0 {
             return Ok(Value::from_f64(f64::NAN));
         }
@@ -822,7 +813,7 @@ fn string_char_code_at(
 
 fn string_slice(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -830,24 +821,24 @@ fn string_slice(
         return Ok(Value::from_string(StringId::EMPTY));
     };
     let length = vm.heap.strings.len(id);
-    let start = normalize_index(vm, arg(args, 0), length, 0)? as i64;
-    let end = normalize_index(vm, arg(args, 1), length, length)? as i64;
+    let start = normalize_index(vm, host, arg(args, 0), length, 0)? as i64;
+    let end = normalize_index(vm, host, arg(args, 1), length, length)? as i64;
     let id = string_ops::slice(&mut vm.heap, id, start, Some(end));
     Ok(Value::from_string(id))
 }
 
 fn string_index_of(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let Some(id) = this.as_string() else {
         return Ok(Value::from_i32(-1));
     };
-    let search = to_str(vm, arg(args, 0))?;
+    let search = to_str(vm, host, arg(args, 0))?;
     let pos = if args.len() > 1 {
-        let n = to_num(vm, args[1])?;
+        let n = to_num(vm, host, args[1])?;
         if n.is_nan() { 0 } else { n.trunc() as i64 }
     } else {
         0
@@ -858,7 +849,7 @@ fn string_index_of(
 
 fn string_split(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -875,7 +866,7 @@ fn string_split(
         if separator.is_undefined() {
             return make_array(vm, &[this]);
         }
-        let separator_id = to_str(vm, separator)?;
+        let separator_id = to_str(vm, host, separator)?;
         let units = vm.heap.strings.code_units(id);
         let sep = vm.heap.strings.code_units(separator_id);
         let mut parts: Vec<Value> = Vec::new();
@@ -914,11 +905,11 @@ macro_rules! math_unary_fn {
     ($name:ident, $method:ident) => {
         fn $name(
             vm: &mut Vm,
-            _host: &mut dyn HostHooks<Vm>,
+            host: &mut dyn HostHooks<Vm>,
             _this: Value,
             args: &[Value],
         ) -> R<Value> {
-            let value = to_num(vm, arg(args, 0))?;
+            let value = to_num(vm, host, arg(args, 0))?;
             Ok(Value::from_number(f64::$method(value)))
         }
     };
@@ -932,20 +923,20 @@ math_unary_fn!(math_sin, sin);
 math_unary_fn!(math_cos, cos);
 math_unary_fn!(math_round, round);
 
-fn math_pow(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let base = to_num(vm, arg(args, 0))?;
-    let exponent = to_num(vm, arg(args, 1))?;
+fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let base = to_num(vm, host, arg(args, 0))?;
+    let exponent = to_num(vm, host, arg(args, 1))?;
     Ok(Value::from_number(math_ops::pow(base, exponent)))
 }
 
-fn math_minmax(vm: &mut Vm, args: &[Value], min: bool) -> R<Value> {
+fn math_minmax(vm: &mut Vm, host: Host<'_>, args: &[Value], min: bool) -> R<Value> {
     let mut result = if min {
         f64::INFINITY
     } else {
         f64::NEG_INFINITY
     };
     for &value in args {
-        let number = to_num(vm, value)?;
+        let number = to_num(vm, host, value)?;
         if number.is_nan() {
             return Ok(Value::from_f64(f64::NAN));
         }
@@ -958,27 +949,22 @@ fn math_minmax(vm: &mut Vm, args: &[Value], min: bool) -> R<Value> {
     Ok(Value::from_number(result))
 }
 
-fn math_min(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    math_minmax(vm, args, true)
+fn math_min(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    math_minmax(vm, host, args, true)
 }
 
-fn math_max(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    math_minmax(vm, args, false)
+fn math_max(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    math_minmax(vm, host, args, false)
 }
 
-fn math_imul(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let a = arg_i32(vm, arg(args, 0))?;
-    let b = arg_i32(vm, arg(args, 1))?;
+fn math_imul(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let a = arg_i32(vm, host, arg(args, 0))?;
+    let b = arg_i32(vm, host, arg(args, 1))?;
     Ok(Value::from_i32(a.wrapping_mul(b)))
 }
 
-fn math_clz32(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let value = arg_i32(vm, arg(args, 0))? as u32;
+fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let value = arg_i32(vm, host, arg(args, 0))? as u32;
     Ok(Value::from_i32(value.leading_zeros() as i32))
 }
 

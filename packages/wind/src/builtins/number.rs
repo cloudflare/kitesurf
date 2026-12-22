@@ -261,24 +261,24 @@ fn bigint_f64(vm: &Vm, value: Value) -> f64 {
         .map_or(f64::NAN, bigint_ops::to_f64)
 }
 
-fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
     }
-    super::to_num(vm, value)
+    super::to_num(vm, host, value)
 }
 
-fn to_integer_arg(vm: &mut Vm, value: Value) -> R<f64> {
-    let number = to_number_arg(vm, value)?;
+fn to_integer_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    let number = to_number_arg(vm, host, value)?;
     Ok(number_ops::to_integer_or_infinity(number))
 }
 
-fn js_to_string(vm: &mut Vm, value: Value) -> R<String> {
+fn js_to_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
     if let Some(number) = value.as_f64() {
         return Ok(number_ops::number_to_string(number, 10));
     }
-    super::to_text(vm, value)
+    super::to_text(vm, host, value)
 }
 
 fn this_number(vm: &Vm, this: Value) -> R<f64> {
@@ -335,10 +335,10 @@ fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         } else if source.is_bigint() {
             bigint_f64(vm, source)
         } else if source.is_string() {
-            let text = js_to_string(vm, source)?;
+            let text = js_to_string(vm, host, source)?;
             number_ops::string_to_number(&text)
         } else {
-            super::to_num_with_host(vm, host, source)?
+            super::to_num(vm, host, source)?
         }
     };
     if is_construct_call(vm, this, number_ctor) {
@@ -394,23 +394,23 @@ fn number_is_safe_integer(
 
 fn number_parse_float(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = js_to_string(vm, arg(args, 0))?;
+    let text = js_to_string(vm, host, arg(args, 0))?;
     Ok(Value::from_number(number_ops::parse_float(&text)))
 }
 
 fn number_parse_int(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = js_to_string(vm, arg(args, 0))?;
+    let text = js_to_string(vm, host, arg(args, 0))?;
     let radix = if args.len() > 1 {
-        let number = to_number_arg(vm, args[1])?;
+        let number = to_number_arg(vm, host, args[1])?;
         number_ops::to_int32(number)
     } else {
         0
@@ -420,7 +420,7 @@ fn number_parse_int(
 
 fn number_to_string_method(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -429,7 +429,7 @@ fn number_to_string_method(
     let radix = if radix_arg.is_undefined() {
         10u8
     } else {
-        let radix = to_integer_arg(vm, radix_arg)?;
+        let radix = to_integer_arg(vm, host, radix_arg)?;
         if !(2.0..=36.0).contains(&radix) {
             return Err(range_error(
                 "toString() radix argument must be between 2 and 36",
@@ -443,12 +443,12 @@ fn number_to_string_method(
 
 fn number_to_fixed(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let value = this_number(vm, this)?;
-    let digits = to_integer_arg(vm, arg(args, 0))?;
+    let digits = to_integer_arg(vm, host, arg(args, 0))?;
     if !(0.0..=100.0).contains(&digits) {
         return Err(range_error(
             "toFixed() digits argument must be between 0 and 100",
@@ -460,7 +460,7 @@ fn number_to_fixed(
 
 fn number_to_exponential(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -469,7 +469,7 @@ fn number_to_exponential(
     let digits = if digits_arg.is_undefined() {
         None
     } else {
-        Some(to_integer_arg(vm, digits_arg)?)
+        Some(to_integer_arg(vm, host, digits_arg)?)
     };
     let text = match digits {
         None => number_ops::to_exponential(value, None)?,
@@ -488,7 +488,7 @@ fn number_to_exponential(
 
 fn number_to_precision(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -498,7 +498,7 @@ fn number_to_precision(
         let text = number_ops::number_to_string(value, 10);
         return Ok(sval(vm, &text));
     }
-    let precision = to_integer_arg(vm, precision_arg)?;
+    let precision = to_integer_arg(vm, host, precision_arg)?;
     if !value.is_finite() {
         let text = number_ops::number_to_string(value, 10);
         return Ok(sval(vm, &text));

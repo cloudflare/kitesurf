@@ -39,35 +39,35 @@ const CONSOLE_METHODS: &[(&str, u32)] = &[
     ("warn", 0),
 ];
 
-fn format_args(vm: &mut Vm, args: &[Value]) -> R<String> {
+fn format_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<String> {
     let mut out = String::new();
     for (index, &value) in args.iter().enumerate() {
         if index > 0 {
             out.push(' ');
         }
-        let text = to_text(vm, value)?;
+        let text = to_text(vm, host, value)?;
         out.push_str(&text);
     }
     Ok(out)
 }
 
-fn emit_line(vm: &mut Vm, args: &[Value]) -> R<Value> {
-    let line = format_args(vm, args)?;
+fn emit_line(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Value> {
+    let line = format_args(vm, host, args)?;
     println!("{line}");
     Ok(Value::UNDEFINED)
 }
 
 fn console_log(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    emit_line(vm, args)
+    emit_line(vm, host, args)
 }
 
-fn print(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    emit_line(vm, args)
+fn print(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    emit_line(vm, host, args)
 }
 
 fn define_console_method(vm: &mut Vm, console: crate::value::ObjectId, name: &str, length: u32) {

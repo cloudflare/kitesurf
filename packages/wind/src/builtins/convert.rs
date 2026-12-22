@@ -89,13 +89,8 @@ fn to_primitive_object(
     ))
 }
 
-/// Converts any value with ECMAScript `ToString`.
-pub(crate) fn to_string_value(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
-    to_string_value_with_host(vm, &mut crate::DefaultHost, value)
-}
-
 /// Converts any value with ECMAScript `ToString` using `host`.
-pub(crate) fn to_string_value_with_host(
+pub(crate) fn to_string_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
@@ -108,7 +103,7 @@ pub(crate) fn to_string_value_with_host(
     }
     if value.is_object() {
         let primitive = to_primitive(vm, host, value, true)?;
-        return to_string_value_with_host(vm, host, primitive);
+        return to_string_value(vm, host, primitive);
     }
     if value.is_symbol() {
         return Err(err(
@@ -126,20 +121,15 @@ pub(crate) fn to_string_value_with_host(
     ops::to_string_value_with_host(vm, host, value)
 }
 
-/// Converts any value with ECMAScript `ToNumber`.
-pub(crate) fn to_number(vm: &mut Vm, value: Value) -> Result<f64, JsError> {
-    to_number_with_host(vm, &mut crate::DefaultHost, value)
-}
-
 /// Converts any value with ECMAScript `ToNumber` using `host`.
-pub(crate) fn to_number_with_host(
+pub(crate) fn to_number(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<f64, JsError> {
     if value.is_object() {
         let primitive = to_primitive(vm, host, value, false)?;
-        return to_number_with_host(vm, host, primitive);
+        return to_number(vm, host, primitive);
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);

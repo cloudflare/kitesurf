@@ -196,7 +196,7 @@ fn currency_digits(code: &str) -> u32 {
 }
 
 fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, number_format_ctor, "NumberFormat", true)?;
+    let receiver = receiver_for_call(vm, host, this, number_format_ctor, "NumberFormat", true)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -369,7 +369,7 @@ fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
         }
         .to_owned()
     } else {
-        let text = to_text(vm, use_grouping_value)?;
+        let text = to_text(vm, host, use_grouping_value)?;
         let truthy = to_bool(vm, use_grouping_value);
         if text == "true" || text == "false" {
             use_grouping_default.to_owned()
@@ -469,30 +469,25 @@ fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     finish_instance(vm, receiver, BRAND_NUMBER_FORMAT, &config.encode())
 }
 
-fn format_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (id, _) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (id, _) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     make_bound_function(vm, id, BOUND_SLOT, number_format_format_call, this, "", 1)
 }
-fn number_format_format_call(
-    vm: &mut Vm,
-    _host: Host<'_>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn number_format_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     let config = Config::decode(&state);
-    format_value(vm, &config, arg(args, 0))
+    format_value(vm, host, &config, arg(args, 0))
 }
-fn format_value(vm: &mut Vm, config: &Config, value: Value) -> R<Value> {
-    let (parts, _) = format_parts(vm, config, value)?;
+fn format_value(vm: &mut Vm, host: Host<'_>, config: &Config, value: Value) -> R<Value> {
+    let (parts, _) = format_parts(vm, host, config, value)?;
     let joined: String = parts.iter().map(|(_, text)| text.as_str()).collect();
     Ok(sval(vm, &joined))
 }
 
 // Prototype and static methods.
 
-fn resolved_options(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn resolved_options(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     let config = Config::decode(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
@@ -571,10 +566,10 @@ fn resolved_options(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) 
         Ok(value)
     })
 }
-fn format_to_parts(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     let config = Config::decode(&state);
-    let (parts, _) = format_parts(vm, &config, arg(args, 0))?;
+    let (parts, _) = format_parts(vm, host, &config, arg(args, 0))?;
     parts_to_array(vm, parts)
 }
 fn parts_to_array(vm: &mut Vm, parts: Vec<(String, String)>) -> R<Value> {
@@ -609,16 +604,16 @@ fn parity_separator(config: &Config) -> &'static str {
     }
     " – "
 }
-fn format_range(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn format_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     let config = Config::decode(&state);
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
     if start_value.is_undefined() || end_value.is_undefined() {
         return Err(err(ErrorKind::TypeError, "formatRange requires two values"));
     }
-    let start = parse_math_value(vm, start_value)?;
-    let end = parse_math_value(vm, end_value)?;
+    let start = parse_math_value(vm, host, start_value)?;
+    let end = parse_math_value(vm, host, end_value)?;
     if matches!(start.special, Some(Special::Nan)) || matches!(end.special, Some(Special::Nan)) {
         return Err(err(ErrorKind::RangeError, "formatRange cannot format NaN"));
     }
@@ -704,8 +699,8 @@ fn common_suffix_len(a: &[(String, String)], b: &[(String, String)]) -> usize {
 fn concat_parts(parts: &[(String, String)]) -> String {
     parts.iter().map(|(_, text)| text.as_str()).collect()
 }
-fn format_range_to_parts(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_NUMBER_FORMAT)?;
+fn format_range_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
     let config = Config::decode(&state);
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
@@ -715,8 +710,8 @@ fn format_range_to_parts(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Valu
             "formatRangeToParts requires two values",
         ));
     }
-    let start = parse_math_value(vm, start_value)?;
-    let end = parse_math_value(vm, end_value)?;
+    let start = parse_math_value(vm, host, start_value)?;
+    let end = parse_math_value(vm, host, end_value)?;
     if matches!(start.special, Some(Special::Nan)) || matches!(end.special, Some(Special::Nan)) {
         return Err(err(
             ErrorKind::RangeError,

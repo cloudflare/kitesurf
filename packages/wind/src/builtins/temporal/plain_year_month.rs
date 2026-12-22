@@ -42,13 +42,13 @@ fn year_month_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let year = i32_arg(vm, args, 0)?;
-    let month = u8_arg(vm, args, 1)?;
+    let year = i32_arg(vm, host, args, 0)?;
+    let month = u8_arg(vm, host, args, 1)?;
     let calendar = calendar_slot_value(vm, host, arg(args, 2))?;
     let reference_day = if arg(args, 3).is_undefined() {
         None
     } else {
-        Some(u8_arg(vm, args, 3)?)
+        Some(u8_arg(vm, host, args, 3)?)
     };
     let ym = PlainYearMonth::new_with_overflow(
         year,

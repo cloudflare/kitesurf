@@ -19,7 +19,7 @@ use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
-use crate::builtins::to_num_with_host;
+use crate::builtins::to_num;
 use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
@@ -519,7 +519,7 @@ pub(super) fn ta_set(
     let offset_int = if offset_value.is_undefined() {
         0.0
     } else {
-        let number = to_num_with_host(vm, host, offset_value)?;
+        let number = to_num(vm, host, offset_value)?;
         number_ops::to_integer_or_infinity(number)
     };
     if offset_int < 0.0 {
@@ -661,7 +661,7 @@ fn sort_values(
             error = result.err();
             return Ordering::Equal;
         };
-        let ordering = match to_num_with_host(vm, host, value) {
+        let ordering = match to_num(vm, host, value) {
             Ok(number) if number < 0.0 => Ordering::Less,
             Ok(number) if number > 0.0 => Ordering::Greater,
             Ok(_) => Ordering::Equal,
@@ -759,7 +759,7 @@ pub(super) fn ta_with(
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
-    let number = to_num_with_host(vm, host, arg(args, 0))?;
+    let number = to_num(vm, host, arg(args, 0))?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let actual = if trunc < 0.0 {
         f64::from(len) + trunc
@@ -886,7 +886,7 @@ pub(super) fn ta_includes(
 
 pub(super) fn ta_join(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -894,7 +894,7 @@ pub(super) fn ta_join(
     let separator = if arg(args, 0).is_undefined() {
         ",".to_owned()
     } else {
-        to_text(vm, arg(args, 0))?
+        to_text(vm, host, arg(args, 0))?
     };
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -908,7 +908,7 @@ pub(super) fn ta_join(
             }
             let value = get_iter_value(vm, this, index)?;
             vm.root_temp(value);
-            out.push_str(&to_text(vm, value)?);
+            out.push_str(&to_text(vm, host, value)?);
         }
         Ok(sval(vm, &out))
     })

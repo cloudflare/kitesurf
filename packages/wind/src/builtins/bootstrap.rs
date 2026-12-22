@@ -75,16 +75,11 @@ fn array_pop(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[V
     Ok(array_ops::pop_dense(kind).unwrap_or(Value::UNDEFINED))
 }
 
-fn array_slice(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = array_id(vm, this)?;
     let len = array_len(vm, id);
-    let start = normalize_index(vm, arg(args, 0), len, 0)?;
-    let end = normalize_index(vm, arg(args, 1), len, len)?;
+    let start = normalize_index(vm, host, arg(args, 0), len, 0)?;
+    let end = normalize_index(vm, host, arg(args, 1), len, len)?;
     if let Some(kind) = vm
         .heap
         .elements_of(id)
@@ -121,13 +116,13 @@ fn array_slice(
     })
 }
 
-fn array_join(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = array_id(vm, this)?;
     let separator = arg(args, 0);
     let separator_id = if separator.is_undefined() {
         None
     } else {
-        Some(to_str(vm, separator)?)
+        Some(to_str(vm, host, separator)?)
     };
     let Some(elements) = vm.heap.elements_of(id) else {
         return Ok(super::sval(vm, ""));
@@ -152,7 +147,7 @@ fn array_join(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         let text = if let Some(id) = value.as_string() {
             id
         } else {
-            to_str(vm, value)?
+            to_str(vm, host, value)?
         };
         append_string_utf8(&vm.heap.strings, text, &mut out);
     }
@@ -223,7 +218,7 @@ fn array_reduce(
 
 fn array_index_of(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -231,7 +226,7 @@ fn array_index_of(
     let search = arg(args, 0);
     let len = array_len(vm, id);
     let from = if args.len() > 1 {
-        let n = to_num(vm, args[1])?;
+        let n = to_num(vm, host, args[1])?;
         if n.is_nan() {
             0
         } else {
@@ -276,17 +271,17 @@ fn array_index_of(
 
 fn array_splice(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let id = array_id(vm, this)?;
     let len = array_len(vm, id);
-    let start = normalize_index(vm, arg(args, 0), len, 0)?;
+    let start = normalize_index(vm, host, arg(args, 0), len, 0)?;
     let delete_count = if args.len() < 2 || arg(args, 1).is_undefined() {
         len - start
     } else {
-        let n = to_num(vm, arg(args, 1))?;
+        let n = to_num(vm, host, arg(args, 1))?;
         if n.is_nan() || n < 0.0 {
             0
         } else {
@@ -323,8 +318,8 @@ fn sort_compare(
     right: Value,
 ) -> R<f64> {
     if comparator.is_undefined() || comparator.is_null() {
-        let a = to_text(vm, left)?;
-        let b = to_text(vm, right)?;
+        let a = to_text(vm, host, left)?;
+        let b = to_text(vm, host, right)?;
         return Ok(match a.cmp(&b) {
             core::cmp::Ordering::Less => -1.0,
             core::cmp::Ordering::Equal => 0.0,
@@ -332,7 +327,7 @@ fn sort_compare(
         });
     }
     let result = vm.call_value(comparator, Value::UNDEFINED, &[left, right], host)?;
-    let number = to_num(vm, result)?;
+    let number = to_num(vm, host, result)?;
     Ok(if number.is_nan() { 0.0 } else { number })
 }
 
@@ -395,12 +390,7 @@ fn cached_regexp_find(
     Ok(matched)
 }
 
-fn regexp_test(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn regexp_test(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let non_regexp = || err(ErrorKind::TypeError, NON_REGEXP_ERROR);
     let id = this
         .as_object()
@@ -412,7 +402,7 @@ fn regexp_test(
     };
     let pattern = vm.heap.strings.to_rust_string_lossy(data.source);
     let flags = vm.heap.strings.to_rust_string_lossy(data.flags);
-    let text = to_text(vm, arg(args, 0))?;
+    let text = to_text(vm, host, arg(args, 0))?;
     let matched = REGEXP_CACHE
         .with(|cell| cached_regexp_find(&mut cell.borrow_mut(), pattern, flags, &text))?;
     Ok(if matched { TRUE } else { FALSE })
@@ -420,19 +410,19 @@ fn regexp_test(
 
 fn regexp_ctor(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let pattern = if arg(args, 0).is_undefined() {
         StringId::EMPTY
     } else {
-        to_str(vm, arg(args, 0))?
+        to_str(vm, host, arg(args, 0))?
     };
     let flags = if arg(args, 1).is_undefined() {
         StringId::EMPTY
     } else {
-        to_str(vm, arg(args, 1))?
+        to_str(vm, host, arg(args, 1))?
     };
     with_roots(vm, |vm| {
         let raw = vm.heap.regexps.alloc_raw(crate::heap::RegExpData {
@@ -501,12 +491,12 @@ fn make_typed_array(
                 .get_raw(header.payload as u32)
                 .map_or(0, |data| data.bytes.len());
             let offset = if args.len() > 1 && !args[1].is_undefined() {
-                to_num(vm, args[1])? as u32
+                to_num(vm, host, args[1])? as u32
             } else {
                 0
             };
             let length = if args.len() > 2 && !args[2].is_undefined() {
-                to_num(vm, args[2])? as u32
+                to_num(vm, host, args[2])? as u32
             } else {
                 (total.saturating_sub(offset as usize) / size) as u32
             };
@@ -539,7 +529,7 @@ fn make_typed_array(
         let length = if source.is_undefined() {
             0
         } else {
-            let number = to_num(vm, source)?;
+            let number = to_num(vm, host, source)?;
             if !number.is_finite() || number < 0.0 {
                 return Err(err(ErrorKind::RangeError, "invalid typed array length"));
             }
@@ -573,14 +563,14 @@ typed_ctor_fn!(float64_array_ctor, TYPED_FLOAT64, float64_array_proto);
 
 fn array_buffer_ctor(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
     let length = if args.is_empty() {
         0
     } else {
-        let number = to_num(vm, args[0])?;
+        let number = to_num(vm, host, args[0])?;
         if !number.is_finite() || number < 0.0 {
             return Err(err(ErrorKind::RangeError, "invalid ArrayBuffer length"));
         }
@@ -624,12 +614,12 @@ fn dataview_ctor(
 
 fn dataview_get_i32(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let buffer = dataview_buffer(vm, this)?;
-    let start = dataview_offset(vm, args)?;
+    let start = dataview_offset(vm, host, args)?;
     let little = args.len() > 2 && !args[2].is_undefined() && to_bool(vm, args[2]);
     let header = vm.heap.header(buffer);
     let Some(data) = vm.heap.array_buffers.get_raw(header.payload as u32) else {
@@ -649,13 +639,13 @@ fn dataview_get_i32(
 
 fn dataview_set_i32(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let start = dataview_offset(vm, args)?;
+    let start = dataview_offset(vm, host, args)?;
     let little = args.len() > 3 && !args[3].is_undefined() && to_bool(vm, args[3]);
-    let value = to_i32(vm, arg(args, 1))?;
+    let value = to_i32(vm, host, arg(args, 1))?;
     let buffer = dataview_buffer(vm, this)?;
     let header = vm.heap.header(buffer);
     let Some(data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {

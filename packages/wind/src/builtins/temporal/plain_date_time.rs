@@ -43,19 +43,24 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     )
 }
 
-fn time_part_u8(vm: &mut Vm, args: &[Value], index: usize) -> R<u8> {
+fn time_part_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index: usize) -> R<u8> {
     if arg(args, index).is_undefined() {
         Ok(0)
     } else {
-        u8_arg(vm, args, index)
+        u8_arg(vm, host, args, index)
     }
 }
 
-fn time_part_u16(vm: &mut Vm, args: &[Value], index: usize) -> R<u16> {
+fn time_part_u16(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<u16> {
     if arg(args, index).is_undefined() {
         Ok(0)
     } else {
-        u16_arg(vm, args, index)
+        u16_arg(vm, host, args, index)
     }
 }
 
@@ -65,15 +70,15 @@ fn datetime_ctor(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let year = i32_arg(vm, args, 0)?;
-    let month = u8_arg(vm, args, 1)?;
-    let day = u8_arg(vm, args, 2)?;
-    let hour = time_part_u8(vm, args, 3)?;
-    let minute = time_part_u8(vm, args, 4)?;
-    let second = time_part_u8(vm, args, 5)?;
-    let millisecond = time_part_u16(vm, args, 6)?;
-    let microsecond = time_part_u16(vm, args, 7)?;
-    let nanosecond = time_part_u16(vm, args, 8)?;
+    let year = i32_arg(vm, host, args, 0)?;
+    let month = u8_arg(vm, host, args, 1)?;
+    let day = u8_arg(vm, host, args, 2)?;
+    let hour = time_part_u8(vm, host, args, 3)?;
+    let minute = time_part_u8(vm, host, args, 4)?;
+    let second = time_part_u8(vm, host, args, 5)?;
+    let millisecond = time_part_u16(vm, host, args, 6)?;
+    let microsecond = time_part_u16(vm, host, args, 7)?;
+    let nanosecond = time_part_u16(vm, host, args, 8)?;
     let calendar = calendar_slot_value(vm, host, arg(args, 9))?;
     let dt = temporal_rs::PlainDateTime::try_new(
         year,

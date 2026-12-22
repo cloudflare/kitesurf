@@ -16,7 +16,7 @@ use crate::builtins::proxy::is_constructor_value;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::data_view;
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
-use crate::builtins::{FALSE, R, TRUE, arg, to_bool, to_num_with_host, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, to_bool, to_num, with_roots};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
@@ -126,7 +126,7 @@ pub(super) fn dv_byte_offset(
 const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
 
 fn dv_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() {
         return Ok(0.0);
     }
@@ -226,7 +226,7 @@ fn named_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Option<
 /// ToIndex that keeps the full 2^53 - 1 range for buffer lengths.
 fn to_index_wide(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }

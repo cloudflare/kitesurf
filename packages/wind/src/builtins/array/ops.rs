@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 use super::array_ops::IndexEqMode;
 use super::*;
 use super::join::{self, COMMA, JoinText, Sep};
-use crate::builtins::{err, fresh_object, make_array, to_str, to_text};
+use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
@@ -23,7 +23,7 @@ pub(super) fn to_string_id_value(
         return Ok(id);
     }
     if value.is_number() || value.is_bool() || value.is_nullish() || value.is_bigint() {
-        return to_str(vm, value);
+        return to_str(vm, host, value);
     }
     let text = to_rust_string(vm, host, value)?;
     Ok(vm.heap.strings.intern_str(&text))
@@ -176,7 +176,7 @@ pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: V
             "cannot convert a Symbol value to a string",
         ));
     }
-    to_text(vm, value)
+    to_text(vm, host, value)
 }
 
 pub(super) fn splice(
@@ -190,8 +190,8 @@ pub(super) fn splice(
         vm.root_temp(this);
         root_args(vm, args);
         let len = length_of(vm, host, this)?;
-        let start = normalize_index_u64(vm, arg(args, 0), len, 0)?;
-        let delete_count = splice_delete_count(vm, args, len, start)?;
+        let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+        let delete_count = splice_delete_count(vm, host, args, len, start)?;
         let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, delete_count)?;
@@ -244,8 +244,8 @@ struct SplicePlan<'a> {
     species_target: Option<Value>,
 }
 
-fn splice_delete_count(vm: &mut Vm, args: &[Value], len: u64, start: u64) -> R<u64> {
-    let remaining = len - start;
+fn splice_delete_count(vm: &mut Vm, host: Host<'_>, args: &[Value], len: u64, at: u64) -> R<u64> {
+    let remaining = len - at;
     if args.is_empty() {
         return Ok(0);
     }
@@ -256,7 +256,7 @@ fn splice_delete_count(vm: &mut Vm, args: &[Value], len: u64, start: u64) -> R<u
     let number = if let Some(int) = count_value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, count_value)?
+        to_num(vm, host, count_value)?
     };
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
@@ -447,7 +447,7 @@ fn compare_sort(
     vm.charge_work(ELEMENT_ACCESS_WORK)?;
     let this_arg = coerce_callback_this(vm, host, comparator, Value::UNDEFINED)?;
     let result = vm.call_value(comparator, this_arg, &[left, right], host)?;
-    let number = to_num(vm, result)?;
+    let number = to_num(vm, host, result)?;
     if number.is_nan() || number == 0.0 {
         return Ok(Ordering::Equal);
     }
@@ -536,8 +536,8 @@ pub(super) fn slice_to_array(
     })
 }
 
-fn from_index(vm: &mut Vm, value: Value, len: u64) -> R<u64> {
-    let relative = relative_index(vm, value, len)?;
+fn from_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<u64> {
+    let relative = relative_index(vm, host, value, len)?;
     Ok(relative.clamp(0, len as i64) as u64)
 }
 
@@ -615,7 +615,7 @@ pub(super) fn at(
 ) -> R<Value> {
     let this = to_object(vm, host, this)?;
     let len = length_of(vm, host, this)?;
-    let index = relative_index(vm, arg(args, 0), len)?;
+    let index = relative_index(vm, host, arg(args, 0), len)?;
     if index < 0 || index >= len as i64 {
         return Ok(Value::UNDEFINED);
     }
@@ -634,7 +634,7 @@ pub(super) fn index_of(
         return Ok(Value::from_i32(-1));
     }
     let search = arg(args, 0);
-    let from = from_index(vm, arg(args, 1), len)?;
+    let from = from_index(vm, host, arg(args, 1), len)?;
     if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::StrictEq) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(found.map_or(Value::from_i32(-1), index_key));
@@ -667,7 +667,7 @@ pub(super) fn rindex(
     let start = if args.len() < 2 {
         len_i64 - 1
     } else {
-        let relative = relative_index(vm, args[1], len)?;
+        let relative = relative_index(vm, host, args[1], len)?;
         relative.min(len_i64 - 1)
     };
     if start < 0 {
@@ -699,7 +699,7 @@ pub(super) fn includes(
         return Ok(FALSE);
     }
     let search = arg(args, 0);
-    let from = from_index(vm, arg(args, 1), len)?;
+    let from = from_index(vm, host, arg(args, 1), len)?;
     if let Some(found) = dense_search(vm, this, search, from, len, IndexEqMode::SameValueZero) {
         vm.charge_work(found.map_or(len, |i| u64::from(i) + 1).saturating_sub(from))?;
         return Ok(if found.is_some() { TRUE } else { FALSE });
@@ -782,8 +782,8 @@ pub(super) fn spliced(
         vm.root_temp(this);
         root_args(vm, args);
         let len = length_of(vm, host, this)?;
-        let start = normalize_index_u64(vm, arg(args, 0), len, 0)?;
-        let delete_count = splice_delete_count(vm, args, len, start)?;
+        let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+        let delete_count = splice_delete_count(vm, host, args, len, start)?;
         let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
         let item_count = items.len() as u64;
         let new_len_u128 = u128::from(len) - u128::from(delete_count) + u128::from(item_count);
@@ -825,7 +825,7 @@ pub(super) fn with_index(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
-        let relative = relative_index(vm, arg(args, 0), len)?;
+        let relative = relative_index(vm, host, arg(args, 0), len)?;
         if relative < 0 || relative >= len as i64 {
             return Err(err(ErrorKind::RangeError, "invalid array index"));
         }
@@ -978,7 +978,7 @@ pub(super) fn iter_next(
         };
         let index_slot = hidden_iter_atom(vm, ITER_INDEX_SLOT);
         let index_value = get_property(vm, host, this, index_slot)?;
-        let index = to_length(vm, index_value)?;
+        let index = to_length(vm, host, index_value)?;
         if index >= len {
             let _ = set_property(vm, host, this, target_slot, Value::UNDEFINED, false)?;
             return make_iterator_result(vm, host, Value::UNDEFINED, true);

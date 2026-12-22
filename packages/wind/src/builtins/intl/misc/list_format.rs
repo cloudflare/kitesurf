@@ -19,7 +19,7 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, list_format_ctor, "ListFormat", false)?;
+    let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -61,7 +61,7 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
     }
     if value.is_string() {
-        let text = to_text(vm, value)?;
+        let text = to_text(vm, host, value)?;
         return Ok(text.chars().map(|ch| ch.to_string()).collect());
     }
     if value.as_object().is_none() {
@@ -103,7 +103,7 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
                 close_list_iterator(vm, host, iterator);
                 return Err(err(ErrorKind::TypeError, "list element must be a string"));
             }
-            out.push(to_text(vm, item)?);
+            out.push(to_text(vm, host, item)?);
         }
         Ok(())
     })?;
@@ -165,7 +165,7 @@ pub(in super::super) fn list_parts(
     out
 }
 fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_LIST_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
     let fields = split_state(&state);
     let parts = collect_list(vm, host, arg(args, 0))?;
     let rendered = list_parts(
@@ -178,7 +178,7 @@ fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     Ok(sval(vm, &text))
 }
 fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_LIST_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
     let fields = split_state(&state);
     let parts = collect_list(vm, host, arg(args, 0))?;
     let rendered = list_parts(
@@ -204,8 +204,8 @@ fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
         make_array_owned(vm, values)
     })
 }
-fn list_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_LIST_FORMAT)?;
+fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

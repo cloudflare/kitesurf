@@ -20,7 +20,7 @@ use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, segmenter_ctor, "Segmenter", false)?;
+    let receiver = receiver_for_call(vm, host, this, segmenter_ctor, "Segmenter", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -229,7 +229,7 @@ fn segment_symbol_iterator(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Va
     )?;
     vm.call_value(method, this, &[], host)
 }
-fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "invalid segments receiver"));
     };
@@ -243,7 +243,7 @@ fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value])
         .ok_or_else(|| err(ErrorKind::TypeError, "invalid segments receiver"))?;
     let granularity = vm.heap.strings.to_rust_string_lossy(state_value);
     let text = vm.heap.strings.to_rust_string_lossy(input_id);
-    let number = to_num(vm, arg(args, 0))?;
+    let number = to_num(vm, host, arg(args, 0))?;
     if number.is_infinite() {
         return Ok(Value::UNDEFINED);
     }
@@ -285,10 +285,10 @@ fn segment_containing(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value])
     }
     Ok(Value::UNDEFINED)
 }
-fn segment_method(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_SEGMENTER)?;
+fn segment_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
     let fields = split_state(&state);
-    let input_id = to_str(vm, arg(args, 0))?;
+    let input_id = to_str(vm, host, arg(args, 0))?;
     let text = vm.heap.strings.to_rust_string_lossy(input_id);
     segment_create(
         vm,
@@ -297,8 +297,8 @@ fn segment_method(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> 
         fields.get(1).map(String::as_str).unwrap_or("grapheme"),
     )
 }
-fn segmenter_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_SEGMENTER)?;
+fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

@@ -119,9 +119,9 @@ slot_getter!(get_cap7, SLOT_CAPTURES + 6);
 slot_getter!(get_cap8, SLOT_CAPTURES + 7);
 slot_getter!(get_cap9, SLOT_CAPTURES + 8);
 
-fn set_input(vm: &mut Vm, _: H<'_>, this: V, args: &[V]) -> R<V> {
+fn set_input(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let ctor = receiver_ctor(vm, this)?;
-    let value = sv(to_str(vm, arg(args, 0))?);
+    let value = sv(to_str(vm, host, arg(args, 0))?);
     set_slot(vm, ctor, SLOT_INPUT, value);
     Ok(V::UNDEFINED)
 }
@@ -253,12 +253,12 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
             let source = if pattern.is_undefined() {
                 Sid::EMPTY
             } else {
-                to_str(vm, pattern)?
+                to_str(vm, host, pattern)?
             };
             let bits = if flags_arg.is_undefined() {
                 Flags(0)
             } else {
-                parse_flags(vm, flags_arg)?
+                parse_flags(vm, host, flags_arg)?
             };
             (source, bits)
         }

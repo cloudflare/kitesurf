@@ -18,7 +18,14 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, relative_time_ctor, "RelativeTimeFormat", false)?;
+    let receiver = receiver_for_call(
+        vm,
+        host,
+        this,
+        relative_time_ctor,
+        "RelativeTimeFormat",
+        false,
+    )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -195,14 +202,14 @@ fn relative_parts(
     value: Value,
     unit_value: Value,
 ) -> R<Vec<(String, String, Option<String>)>> {
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     if !number.is_finite() {
         return Err(err(
             ErrorKind::RangeError,
             "relative time value must be finite",
         ));
     }
-    let raw_unit = to_text(vm, unit_value)?;
+    let raw_unit = to_text(vm, host, unit_value)?;
     let unit = match raw_unit.as_str() {
         "year" | "years" => "year",
         "quarter" | "quarters" => "quarter",
@@ -259,7 +266,7 @@ fn relative_parts(
         rounding_mode: "halfExpand",
         sign_display: "never",
     };
-    let number_parts = format_parts_for(vm, &spec, Value::from_number(abs))?;
+    let number_parts = format_parts_for(vm, host, &spec, Value::from_number(abs))?;
     let negative = number.is_sign_negative();
     let (prefix_text, suffix_text) = if language == "pl" {
         let category = polish_category(number);
@@ -303,7 +310,7 @@ fn relative_parts(
     Ok(parts)
 }
 fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
     let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
     Ok(sval(
         vm,
@@ -311,7 +318,7 @@ fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
     ))
 }
 fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
     let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
     with_roots(vm, |vm| {
         let mut values = Vec::with_capacity(parts.len());
@@ -335,8 +342,8 @@ fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
         make_array_owned(vm, values)
     })
 }
-fn relative_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_RELATIVE_TIME_FORMAT)?;
+fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

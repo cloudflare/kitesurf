@@ -14,7 +14,7 @@ use crate::builtins::bigint_ops;
 use crate::builtins::convert::to_primitive;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, to_bool, to_num_with_host, with_roots};
+use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
@@ -519,7 +519,7 @@ pub(super) fn dv_bounds(
 }
 /// Converts a value to a JS integer index in `0..=u32::MAX` or throws RangeError.
 pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }
@@ -540,7 +540,7 @@ pub(super) fn norm_rel(
     if value.is_undefined() {
         return Ok(default);
     }
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() {
         return Ok(0);
     }
@@ -562,7 +562,7 @@ pub(super) fn relative_index(
     value: Value,
     len: u32,
 ) -> R<Option<u32>> {
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let limit = f64::from(len);
     let index = if trunc < 0.0 { limit + trunc } else { trunc };
@@ -580,7 +580,7 @@ pub(super) fn from_start(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32)
 }
 /// Resolves the starting index for `lastIndexOf`.
 pub(super) fn from_end(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -> R<Option<u32>> {
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     let limit = f64::from(len);
     if trunc < 0.0 {
@@ -636,12 +636,12 @@ pub(super) fn value_to_element(
         }
         return Err(te("cannot convert value to BigInt"));
     }
-    Ok(TypedElement::Number(to_num_with_host(vm, host, value)?))
+    Ok(TypedElement::Number(to_num(vm, host, value)?))
 }
 
 /// Converts a value with ECMAScript `ToLength` semantics into a `u64`.
 pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
     }

@@ -303,7 +303,7 @@ pub(crate) fn create_list_from_array_like(
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
     let length_atom = vm.atoms.intern("length");
     let length_value = object_get(vm, host, value, length_atom, value)?;
-    let number = to_num(vm, length_value)?;
+    let number = to_num(vm, host, length_value)?;
     let length = if number.is_nan() {
         0.0
     } else {

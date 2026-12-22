@@ -499,14 +499,14 @@ fn array_reduce_right(
     })
 }
 
-fn flat_depth(vm: &mut Vm, value: Value) -> R<u32> {
+fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
     if value.is_undefined() {
         return Ok(1);
     }
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, value)?
+        to_num(vm, host, value)?
     };
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
@@ -551,7 +551,7 @@ fn flatten_into(
 
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
-    let depth = flat_depth(vm, arg(args, 0))?;
+    let depth = flat_depth(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
@@ -621,8 +621,8 @@ fn array_flat_map(
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
     let len = length_of(vm, host, this)?;
-    let start = normalize_index_u64(vm, arg(args, 0), len, 0)?;
-    let end = normalize_index_u64(vm, arg(args, 1), len, len)?;
+    let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+    let end = normalize_index_u64(vm, host, arg(args, 1), len, len)?;
     let count = end.saturating_sub(start);
     with_roots(vm, |vm| {
         vm.root_temp(this);

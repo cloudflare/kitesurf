@@ -35,7 +35,7 @@ pub(super) fn join_parts(parts: &[(String, String)]) -> String {
     parts.iter().map(|(_, text)| text.as_str()).collect()
 }
 fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     let config = Config::decode(&state);
     let parts = format_config_parts(vm, host, &config, arg(args, 0))?;
     Ok(sval(vm, &join_parts(&parts)))
@@ -59,20 +59,15 @@ fn last_format_target(vm: &Vm) -> Option<Value> {
         .map(|entry| entry.value)
 }
 fn format_bound_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let dtf = if brand_state(vm, this, BRAND_DATE_TIME_FORMAT).is_ok() {
+    let dtf = if brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT).is_ok() {
         this
     } else {
         last_format_target(vm).ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?
     };
     dtf_format_call(vm, host, dtf, args)
 }
-pub(super) fn format_getter(
-    vm: &mut Vm,
-    _host: Host<'_>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let (id, _) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+pub(super) fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (id, _) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     remember_format_target(vm, this);
     if let Some(cached) = hidden_value(vm, id, BOUND_SLOT)
         && cached.as_object().is_some()
@@ -89,7 +84,7 @@ pub(super) fn format_to_parts(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     let config = Config::decode(&state);
     let parts = format_config_parts(vm, host, &config, arg(args, 0))?;
     parts_to_array(vm, parts)
@@ -200,14 +195,14 @@ fn range_sourced_parts(
     out
 }
 pub(super) fn format_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     let config = Config::decode(&state);
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
     if start_value.is_undefined() || end_value.is_undefined() {
         return Err(err(ErrorKind::TypeError, "formatRange requires two dates"));
     }
-    check_temporal_range(vm, start_value, end_value)?;
+    check_temporal_range(vm, host, start_value, end_value)?;
     let first = format_config_parts(vm, host, &config, start_value)?;
     let second = format_config_parts(vm, host, &config, end_value)?;
     let sourced = range_sourced_parts(&config, &first, &second);
@@ -246,7 +241,7 @@ pub(super) fn format_range_to_parts(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     let config = Config::decode(&state);
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
@@ -256,7 +251,7 @@ pub(super) fn format_range_to_parts(
             "formatRangeToParts requires two dates",
         ));
     }
-    check_temporal_range(vm, start_value, end_value)?;
+    check_temporal_range(vm, host, start_value, end_value)?;
     let first = format_config_parts(vm, host, &config, start_value)?;
     let second = format_config_parts(vm, host, &config, end_value)?;
     let sourced = range_sourced_parts(&config, &first, &second);
@@ -264,11 +259,11 @@ pub(super) fn format_range_to_parts(
 }
 pub(super) fn resolved_options(
     vm: &mut Vm,
-    _host: Host<'_>,
+    host: Host<'_>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DATE_TIME_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     let config = Config::decode(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

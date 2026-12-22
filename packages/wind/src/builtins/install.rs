@@ -208,7 +208,7 @@ fn make_error(
         let value = Value::from_object(id);
         vm.root_temp(value);
         if !arg(args, 0).is_undefined() {
-            let message = Value::from_string(to_str(vm, arg(args, 0))?);
+            let message = Value::from_string(to_str(vm, host, arg(args, 0))?);
             vm.root_temp(message);
             set_prop(vm, host, value, "message", message);
         }

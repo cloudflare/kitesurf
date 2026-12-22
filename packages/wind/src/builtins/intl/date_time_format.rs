@@ -289,7 +289,14 @@ fn default_numbering_system(language: &str) -> &'static str {
 }
 
 fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, date_time_format_ctor, "DateTimeFormat", true)?;
+    let receiver = receiver_for_call(
+        vm,
+        host,
+        this,
+        date_time_format_ctor,
+        "DateTimeFormat",
+        true,
+    )?;
     let config = build_config(vm, host, arg(args, 0), arg(args, 1))?;
     finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
 }
@@ -537,7 +544,7 @@ fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     {
         f64::from_bits(vm.heap.header(id).payload)
     } else {
-        to_num(vm, value)?
+        to_num(vm, host, value)?
     };
     if !millis.is_finite() {
         return Err(err(ErrorKind::RangeError, "invalid time value"));

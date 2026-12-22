@@ -74,11 +74,11 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
     vm.heap.get_inline(id, 0).filter(|value| value.is_bigint())
 }
 
-fn key_string(vm: &mut Vm, key: Value) -> R<Value> {
+fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
     if key.is_string() {
         Ok(key)
     } else {
-        Ok(Value::from_string(super::to_str(vm, key)?))
+        Ok(Value::from_string(super::to_str(vm, host, key)?))
     }
 }
 
@@ -108,9 +108,9 @@ fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Val
     get_element(vm, host, holder, key)
 }
 
-fn to_length(vm: &mut Vm, value: Value) -> R<u64> {
+fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
     }
@@ -124,7 +124,7 @@ fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
     let length_atom = vm.atoms.intern("length");
     let length = get_property(vm, host, value, length_atom)?;
     vm.root_temp(length);
-    to_length(vm, length)
+    to_length(vm, host, length)
 }
 
 fn create_json_property(
@@ -185,11 +185,11 @@ fn validate_raw_json(text: &str) -> R<()> {
 
 fn raw_json_native(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text_id = to_str(vm, arg(args, 0))?;
+    let text_id = to_str(vm, host, arg(args, 0))?;
     let text = vm.heap.strings.to_rust_string_lossy(text_id);
     validate_raw_json(&text)?;
     let text_value = Value::from_string(text_id);
@@ -279,7 +279,7 @@ fn internalize(
             let mut indexed: Vec<(u32, Value)> = Vec::new();
             let mut named: Vec<Value> = Vec::new();
             for raw in raw_keys {
-                let key = key_string(vm, raw)?;
+                let key = key_string(vm, host, raw)?;
                 vm.root_temp(key);
                 match array_index(vm, key) {
                     Some(index) if !proxy => indexed.push((index, key)),
@@ -324,7 +324,7 @@ fn parse_native(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = to_text(vm, arg(args, 0))?;
+    let text = to_text(vm, host, arg(args, 0))?;
     let reviver = arg(args, 1);
     with_roots(vm, |vm| {
         vm.root_temp(reviver);
@@ -374,8 +374,8 @@ fn quote_value_string(vm: &Vm, id: crate::value::StringId) -> R<String> {
         .ok_or_else(|| err(ErrorKind::TypeError, "cannot serialize string"))
 }
 
-fn quote_key(vm: &mut Vm, key: Value) -> R<String> {
-    let value = key_string(vm, key)?;
+fn quote_key(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<String> {
+    let value = key_string(vm, host, key)?;
     let Some(id) = value.as_string() else {
         return Err(err(ErrorKind::TypeError, "invalid JSON key"));
     };
@@ -460,7 +460,7 @@ fn build_property_list(
                 && (super::number::boxed_string_id(vm, item).is_some()
                     || super::number::boxed_number_value(vm, item).is_some()))
         {
-            Value::from_string(to_str(vm, item)?)
+            Value::from_string(to_str(vm, host, item)?)
         } else {
             index += 1;
             continue;
@@ -482,12 +482,12 @@ fn build_property_list(
     Ok(Some(list))
 }
 
-fn compute_gap(vm: &mut Vm, space: Value) -> R<String> {
+fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<String> {
     let space = if space.is_object() {
         if super::number::boxed_number_value(vm, space).is_some() {
-            Value::from_number(to_num(vm, space)?)
+            Value::from_number(to_num(vm, host, space)?)
         } else if super::number::boxed_string_id(vm, space).is_some() {
-            Value::from_string(to_str(vm, space)?)
+            Value::from_string(to_str(vm, host, space)?)
         } else {
             space
         }
@@ -592,7 +592,7 @@ fn serialize_property(
     {
         let atom = vm.atoms.intern("rawJSON");
         let raw = get_property(vm, host, value, atom)?;
-        return to_text(vm, raw).map(Some);
+        return to_text(vm, host, raw).map(Some);
     }
     if value.is_object()
         && let Some(id) = value.as_object()
@@ -600,10 +600,10 @@ fn serialize_property(
         if let Some(big) = boxed_bigint(vm, id) {
             value = big;
         } else if super::number::boxed_number_value(vm, value).is_some() {
-            value = Value::from_f64(super::to_num(vm, value)?);
+            value = Value::from_f64(super::to_num(vm, host, value)?);
             vm.root_temp(value);
         } else if super::number::boxed_string_id(vm, value).is_some() {
-            value = Value::from_string(super::to_str(vm, value)?);
+            value = Value::from_string(super::to_str(vm, host, value)?);
             vm.root_temp(value);
         } else if let Some(b) = super::number::boxed_boolean_value(vm, value) {
             value = if b { Value::TRUE } else { Value::FALSE };
@@ -684,7 +684,7 @@ fn serialize_object(
         let raw = own_enumerable_keys(vm, host, value)?;
         let mut keys = Vec::with_capacity(raw.len());
         for key in raw {
-            keys.push(key_string(vm, key)?);
+            keys.push(key_string(vm, host, key)?);
         }
         keys
     };
@@ -694,7 +694,7 @@ fn serialize_object(
         let Some(serialized) = serialize_property(vm, host, state, key, value, depth + 1)? else {
             continue;
         };
-        let mut member = quote_key(vm, key)?;
+        let mut member = quote_key(vm, host, key)?;
         member.push_str(if state.gap.is_empty() { ":" } else { ": " });
         member.push_str(&serialized);
         members.push(member);
@@ -724,7 +724,7 @@ fn stringify_native(
     let value = arg(args, 0);
     let replacer = arg(args, 1);
     let space = arg(args, 2);
-    let gap = compute_gap(vm, space)?;
+    let gap = compute_gap(vm, host, space)?;
     let replacer_callable = is_callable(vm, replacer);
     with_roots(vm, |vm| {
         vm.root_temp(value);

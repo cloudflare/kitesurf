@@ -149,12 +149,16 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
 }
 
-fn function_ctor_parts(vm: &mut Vm, args: &[Value]) -> R<(String, String)> {
+fn function_ctor_parts(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+) -> R<(String, String)> {
     let mut params = String::new();
     let mut body = String::new();
     let count = args.len();
     for (index, &value) in args.iter().enumerate() {
-        let text = to_text(vm, value)?;
+        let text = to_text(vm, host, value)?;
         if index + 1 == count {
             body = text;
         } else {
@@ -199,7 +203,7 @@ fn function_ctor(
         for &value in args {
             vm.root_temp(value);
         }
-        let (params, body) = function_ctor_parts(vm, args)?;
+        let (params, body) = function_ctor_parts(vm, host, args)?;
         let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
         let source = format!("({display_source})");
         validate_function_source(vm, &source)?;

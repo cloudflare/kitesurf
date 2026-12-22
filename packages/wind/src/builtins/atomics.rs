@@ -12,7 +12,7 @@ use super::symbol::SYMBOL_TO_STRING_TAG;
 use super::typed_array_ops::TypedArrayKind;
 use super::{
     FALSE, Host, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
-    to_num_with_host, with_roots,
+    to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::error::ErrorKind;
@@ -160,7 +160,7 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num_with_host(vm, host, value)?
+        to_num(vm, host, value)?
     };
     let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
     if !trunc.is_finite() || !(0.0..=MAX_SAFE_INTEGER).contains(&trunc) {
@@ -290,7 +290,7 @@ fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -
         let converted = to_bigint_primitive(vm, host, value)?;
         return Ok(bigint_bits(vm, converted)? & mask_for(kind));
     }
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
     let bits = u64::from(number_ops::to_int32(integer) as u32);
     Ok(bits & mask_for(kind))
@@ -345,7 +345,7 @@ fn atomics_store(
         write_raw(vm, &target, index, raw)?;
         return Ok(converted);
     }
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
     let raw = u64::from(number_ops::to_int32(integer) as u32);
     write_raw(vm, &target, index, raw)?;
@@ -409,7 +409,7 @@ fn atomics_is_lock_free(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let number = to_num_with_host(vm, host, arg(args, 0))?;
+    let number = to_num(vm, host, arg(args, 0))?;
     let size = number_ops::to_integer_or_infinity(number);
     let locked = matches!(size, 1.0 | 2.0 | 4.0 | 8.0);
     Ok(if locked { TRUE } else { FALSE })
@@ -427,7 +427,7 @@ fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     require_shared(&target)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
-    let timeout_number = to_num_with_host(vm, host, arg(args, 3))?;
+    let timeout_number = to_num(vm, host, arg(args, 3))?;
     let timeout = if timeout_number.is_nan() {
         f64::INFINITY
     } else {
@@ -536,7 +536,7 @@ fn notify_count(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     if value.is_undefined() {
         return Ok(f64::INFINITY);
     }
-    let number = to_num_with_host(vm, host, value)?;
+    let number = to_num(vm, host, value)?;
     Ok(number_ops::to_integer_or_infinity(number).max(0.0))
 }
 
@@ -568,7 +568,7 @@ fn atomics_pause(
     if count.is_undefined() {
         return Ok(Value::UNDEFINED);
     }
-    let number = to_num_with_host(vm, host, count)?;
+    let number = to_num(vm, host, count)?;
     let value = number_ops::to_integer_or_infinity(number);
     if !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
         return Err(range_error("Atomics.pause count is out of range"));

@@ -148,7 +148,7 @@ fn temporal_duration_values(_vm: &mut Vm, _input: Value) -> Option<Vec<f64>> {
 }
 pub(in super::super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Value) -> R<Vec<f64>> {
     let values = if input.is_string() {
-        let text = to_text(vm, input)?;
+        let text = to_text(vm, host, input)?;
         parse_duration_string(&text)
             .ok_or_else(|| err(ErrorKind::RangeError, "invalid duration string"))?
             .0
@@ -165,7 +165,7 @@ pub(in super::super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Valu
                 continue;
             }
             any = true;
-            let number = to_num(vm, raw)?;
+            let number = to_num(vm, host, raw)?;
             if !number.is_finite() || number.fract() != 0.0 {
                 return Err(err(ErrorKind::RangeError, "invalid duration value"));
             }

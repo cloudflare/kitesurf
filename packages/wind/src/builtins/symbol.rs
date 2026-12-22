@@ -136,26 +136,21 @@ fn symbol_this(vm: &Vm, this: Value) -> R<SymbolId> {
         .ok_or_else(|| err(ErrorKind::TypeError, "Symbol method called on non-symbol"))
 }
 
-fn symbol_ctor(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn symbol_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if super::number::is_construct_call(vm, this, symbol_ctor) {
         return Err(err(ErrorKind::TypeError, "Symbol is not a constructor"));
     }
     let description = if arg(args, 0).is_undefined() {
         None
     } else {
-        Some(to_str(vm, arg(args, 0))?)
+        Some(to_str(vm, host, arg(args, 0))?)
     };
     Ok(Value::from_symbol(vm.heap.alloc_symbol(description, false)))
 }
 
 fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
-        let key_id = to_str(vm, arg(args, 0))?;
+        let key_id = to_str(vm, host, arg(args, 0))?;
         let key_value = Value::from_string(key_id);
         vm.root_temp(key_value);
         let text = vm.heap.strings.to_rust_string_lossy(key_id);

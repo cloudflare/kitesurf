@@ -105,7 +105,7 @@ pub(crate) fn enum_option<T: FromStr>(
     if value.is_undefined() {
         return Ok(None);
     }
-    let text = to_text(vm, value)?;
+    let text = to_text(vm, host, value)?;
     Ok(Some(parse_option(&text, message)?))
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn rounding_increment_option(
     if value.is_undefined() {
         return Ok(None);
     }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     RoundingIncrement::try_from(number)
         .map(Some)
         .map_err(temporal_error)
@@ -182,7 +182,7 @@ pub(crate) fn precision_option(
         return Ok(Precision::Auto);
     }
     if value.is_number() {
-        let number = to_num(vm, value)?;
+        let number = to_num(vm, host, value)?;
         if !number.is_finite() {
             return Err(err(
                 ErrorKind::RangeError,
@@ -198,7 +198,7 @@ pub(crate) fn precision_option(
         }
         return Ok(Precision::Digit(digits as u8));
     }
-    let text = to_text(vm, value)?;
+    let text = to_text(vm, host, value)?;
     if text != "auto" {
         return Err(err(
             ErrorKind::RangeError,

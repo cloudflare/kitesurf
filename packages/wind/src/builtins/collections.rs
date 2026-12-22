@@ -488,7 +488,7 @@ fn set_record(vm: &mut Vm, host: Host<'_>, value: Value) -> R<SetRecord> {
     if value.as_object().is_none() { return Err(err(ErrorKind::TypeError, "Set operation argument is not an object")); }
     let size_atom = vm.atoms.intern("size");
     let raw_size = get_property(vm, host, value, size_atom)?;
-    let num_size = to_num(vm, raw_size)?;
+    let num_size = to_num(vm, host, raw_size)?;
     if num_size.is_nan() { return Err(err(ErrorKind::TypeError, "Set-like object size is NaN")); }
     let int_size = num_size.trunc();
     if int_size < 0.0 { return Err(err(ErrorKind::RangeError, "Set-like object size is negative")); }

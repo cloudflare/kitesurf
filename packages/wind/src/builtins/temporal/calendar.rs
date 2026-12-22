@@ -21,16 +21,16 @@ use super::options::property;
 use super::{TAG_DATE, TAG_DATETIME, TAG_MONTH_DAY, TAG_YEAR_MONTH, TAG_ZONED, value_tag};
 
 /// Converts a JavaScript value into a `FiniteF64`-checked number.
-fn finite(vm: &mut Vm, value: Value) -> R<f64> {
-    let number = to_num(vm, value)?;
+fn finite(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    let number = to_num(vm, host, value)?;
     if !number.is_finite() {
         return Err(err(ErrorKind::RangeError, "value must be finite"));
     }
     Ok(number)
 }
 
-fn to_positive_u8(vm: &mut Vm, value: Value) -> R<u8> {
-    let number = finite(vm, value)?;
+fn to_positive_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u8> {
+    let number = finite(vm, host, value)?;
     let truncated = number.trunc();
     let clamped = truncated.clamp(0.0, 255.0) as u8;
     if clamped == 0 {
@@ -39,15 +39,20 @@ fn to_positive_u8(vm: &mut Vm, value: Value) -> R<u8> {
     Ok(clamped)
 }
 
-fn to_i32(vm: &mut Vm, value: Value) -> R<i32> {
-    let number = finite(vm, value)?;
+fn to_i32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i32> {
+    let number = finite(vm, host, value)?;
     Ok(number
         .trunc()
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
-fn to_time_component(vm: &mut Vm, value: Value, max: u16) -> R<(u16, bool)> {
-    let number = finite(vm, value)?;
+fn to_time_component(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    max: u16,
+) -> R<(u16, bool)> {
+    let number = finite(vm, host, value)?;
     let negative = number < 0.0;
     Ok((number.trunc().clamp(0.0, f64::from(max)) as u16, negative))
 }
@@ -234,7 +239,7 @@ fn read_u8_field(
     if value.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(to_positive_u8(vm, value)?))
+    Ok(Some(to_positive_u8(vm, host, value)?))
 }
 
 fn read_i32_field(
@@ -247,7 +252,7 @@ fn read_i32_field(
     if value.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(to_i32(vm, value)?))
+    Ok(Some(to_i32(vm, host, value)?))
 }
 
 /// Reads a single optional `day` field value.
@@ -260,7 +265,7 @@ pub(crate) fn read_day_field(
     if value.is_undefined() {
         return Ok(None);
     }
-    Ok(Some(to_positive_u8(vm, value)?))
+    Ok(Some(to_positive_u8(vm, host, value)?))
 }
 
 /// Reads a single optional `year` field value, falling back to `era`/`eraYear`.
@@ -271,14 +276,14 @@ pub(crate) fn read_year_field(
 ) -> R<Option<i32>> {
     let value = property(vm, host, Some(object), "year")?;
     if !value.is_undefined() {
-        return Ok(Some(to_i32(vm, value)?));
+        return Ok(Some(to_i32(vm, host, value)?));
     }
     let era = property(vm, host, Some(object), "era")?;
     let era_year = property(vm, host, Some(object), "eraYear")?;
     if era_year.is_undefined() || era.is_undefined() {
         return Ok(None);
     }
-    let year = to_i32(vm, era_year)?;
+    let year = to_i32(vm, host, era_year)?;
     let era_text = to_primitive_string(vm, host, era)?;
     let lower = era_text.to_ascii_lowercase();
     if matches!(lower.as_str(), "bc" | "bce") {
@@ -372,7 +377,7 @@ pub(crate) fn read_time_field_values(
         if value.is_undefined() {
             continue;
         }
-        let (component, is_negative) = to_time_component(vm, value, 65535)?;
+        let (component, is_negative) = to_time_component(vm, host, value, 65535)?;
         negative |= is_negative;
         match name {
             "hour" => time.hour = Some(component as u8),
@@ -428,7 +433,7 @@ fn read_time_field_value(
     if value.is_undefined() {
         return Ok(());
     }
-    let (component, is_negative) = to_time_component(vm, value, 65535)?;
+    let (component, is_negative) = to_time_component(vm, host, value, 65535)?;
     *negative |= is_negative;
     match name {
         "hour" => time.hour = Some(component as u8),

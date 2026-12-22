@@ -17,7 +17,7 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, display_names_ctor, "DisplayNames", false)?;
+    let receiver = receiver_for_call(vm, host, this, display_names_ctor, "DisplayNames", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -66,12 +66,12 @@ fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     ]);
     finish_instance(vm, receiver, BRAND_DISPLAY_NAMES, &state)
 }
-fn display_names_of(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DISPLAY_NAMES)?;
+fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let fields = split_state(&state);
     let kind = fields.get(2).map(String::as_str).unwrap_or("language");
     let fallback_none = fields.get(3).map(String::as_str) == Some("none");
-    let code = to_text(vm, arg(args, 0))?;
+    let code = to_text(vm, host, arg(args, 0))?;
     let result = match kind {
         "language" => {
             let canonical = canonicalize_tag(&code)
@@ -203,8 +203,8 @@ fn display_names_of(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -
     };
     Ok(result.map_or(Value::UNDEFINED, |text| sval(vm, &text)))
 }
-fn display_names_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DISPLAY_NAMES)?;
+fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

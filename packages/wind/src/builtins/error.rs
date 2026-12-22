@@ -144,7 +144,7 @@ fn make_error(
     };
     stack::capture(vm, id);
     if !message.is_undefined() {
-        let string_id = to_str(vm, message)?;
+        let string_id = to_str(vm, host, message)?;
         let message_value = Value::from_string(string_id);
         vm.root_temp(message_value);
         let message_atom = atom(vm, "message");
@@ -293,10 +293,10 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
     }
     let name_atom = atom(vm, "name");
     let name_value = get_property(vm, host, this, name_atom)?;
-    let name = if name_value.is_undefined() { "Error".to_owned() } else { to_text(vm, name_value)? };
+    let name = if name_value.is_undefined() { "Error".to_owned() } else { to_text(vm, host, name_value)? };
     let message_atom = atom(vm, "message");
     let message_value = get_property(vm, host, this, message_atom)?;
-    let message = if message_value.is_undefined() { String::new() } else { to_text(vm, message_value)? };
+    let message = if message_value.is_undefined() { String::new() } else { to_text(vm, host, message_value)? };
     let text = if name.is_empty() {
         message
     } else if message.is_empty() {

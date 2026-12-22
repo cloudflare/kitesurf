@@ -485,7 +485,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         let value = Value::from_object(object);
         vm.root_temp(value);
         crate::builtins::error::stack::capture(vm, object);
-        let message_text = if message.is_undefined() { None } else { Some(to_text(vm, message)?) };
+        let message_text = if message.is_undefined() { None } else { Some(to_text(vm, host, message)?) };
         if let Some(text) = &message_text {
             let message_value = sval(vm, text);
             vm.root_temp(message_value);

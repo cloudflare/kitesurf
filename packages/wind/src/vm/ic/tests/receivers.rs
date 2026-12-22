@@ -179,7 +179,7 @@ fn host_objects_answer_every_read_through_a_chain() {
         [far(node), far(child), far(child), far(proto), near(child), near(child)].join()";
     let mut run = |source: &str| {
         let value = vm.eval_source(source, &mut host).expect("script");
-        crate::builtins::to_text_with_host(vm, &mut host, value).expect("text")
+        crate::builtins::to_text(vm, &mut host, value).expect("text")
     };
     assert_eq!(run(source), "1,2,3,4,near,near");
     assert_eq!(

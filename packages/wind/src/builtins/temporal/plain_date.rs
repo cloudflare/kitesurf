@@ -30,9 +30,9 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
 }
 
 fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let year = i32_arg(vm, args, 0)?;
-    let month = u8_arg(vm, args, 1)?;
-    let day = u8_arg(vm, args, 2)?;
+    let year = i32_arg(vm, host, args, 0)?;
+    let month = u8_arg(vm, host, args, 1)?;
+    let day = u8_arg(vm, host, args, 2)?;
     let calendar = calendar_slot_value(vm, host, arg(args, 3))?;
     let date = PlainDate::try_new(year, month, day, calendar).map_err(temporal_error)?;
     finish(vm, host, this, &date.to_ixdtf_string(DisplayCalendar::Auto))

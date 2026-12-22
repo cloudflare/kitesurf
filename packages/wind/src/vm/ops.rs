@@ -148,7 +148,7 @@ fn to_primitives(
 /// Converts `value` to an IEEE 754 number.
 pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     if value.is_object() {
-        return crate::builtins::to_num_with_host(vm, host, value);
+        return crate::builtins::to_num(vm, host, value);
     }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());
@@ -216,7 +216,7 @@ pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Valu
         return Ok(value);
     }
     if value.is_object() {
-        let id = crate::builtins::to_str_with_host(vm, host, value)?;
+        let id = crate::builtins::to_str(vm, host, value)?;
         return Ok(Value::from_string(id));
     }
     if value.is_undefined() {
@@ -975,9 +975,9 @@ mod tests {
         let mut host = PrimitiveHost { to_string_fn: callable, get_calls: 0, call_calls: 0 };
         let object = realm.vm.alloc_host_object(HostHandle::new(32), false); let atom = realm.vm.intern("hostObj"); realm.vm.declare_global(atom, object, true);
         let add = realm.vm.eval_source(r#""prefix" + hostObj"#, &mut host).expect("host add");
-        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, add).expect("add string"); assert_eq!(text, "prefixhost-primitive");
+        let text = crate::builtins::to_text(&mut realm.vm, &mut host, add).expect("add string"); assert_eq!(text, "prefixhost-primitive");
         let string_call = realm.vm.eval_source("String(hostObj)", &mut host).expect("host String()");
-        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, string_call).expect("String string"); assert_eq!(text, "host-primitive");
+        let text = crate::builtins::to_text(&mut realm.vm, &mut host, string_call).expect("String string"); assert_eq!(text, "host-primitive");
         assert!(host.get_calls >= 4); assert!(host.call_calls >= 2);
     }
 }

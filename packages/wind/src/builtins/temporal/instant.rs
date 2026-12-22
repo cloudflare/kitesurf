@@ -56,11 +56,11 @@ fn instant_from(
 
 fn instant_from_epoch_milliseconds(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let number = to_num(vm, arg(args, 0))?;
+    let number = to_num(vm, host, arg(args, 0))?;
     if !number.is_finite() || number.fract() != 0.0 || number.abs() > 8_640_000_000_000_000.0 {
         return Err(err(
             ErrorKind::RangeError,

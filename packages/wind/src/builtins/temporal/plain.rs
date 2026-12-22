@@ -14,14 +14,24 @@ use super::convert::finite_f64;
 use super::{add_constructor, add_getter, add_method_len};
 
 /// Converts a constructor argument with `ToIntegerWithTruncation`.
-pub(crate) fn integer_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<f64> {
+pub(crate) fn integer_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<f64> {
     let value = arg(args, index);
-    Ok(finite_f64(vm, value)?.trunc())
+    Ok(finite_f64(vm, host, value)?.trunc())
 }
 
 /// Converts a constructor argument to an `i32`, rejecting out-of-range values.
-pub(crate) fn i32_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<i32> {
-    let value = integer_arg(vm, args, index)?;
+pub(crate) fn i32_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<i32> {
+    let value = integer_arg(vm, host, args, index)?;
     if value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
         return Err(err(ErrorKind::RangeError, "integer argument out of range"));
     }
@@ -29,8 +39,13 @@ pub(crate) fn i32_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<i32> {
 }
 
 /// Converts a constructor argument to a `u8`, rejecting negatives.
-pub(crate) fn u8_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<u8> {
-    let value = integer_arg(vm, args, index)?;
+pub(crate) fn u8_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<u8> {
+    let value = integer_arg(vm, host, args, index)?;
     if !(0.0..=255.0).contains(&value) {
         return Err(err(ErrorKind::RangeError, "integer argument out of range"));
     }
@@ -38,8 +53,13 @@ pub(crate) fn u8_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<u8> {
 }
 
 /// Converts a constructor argument to a `u16`, rejecting negatives.
-pub(crate) fn u16_arg(vm: &mut Vm, args: &[Value], index: usize) -> R<u16> {
-    let value = integer_arg(vm, args, index)?;
+pub(crate) fn u16_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<u16> {
+    let value = integer_arg(vm, host, args, index)?;
     if !(0.0..=65535.0).contains(&value) {
         return Err(err(ErrorKind::RangeError, "integer argument out of range"));
     }
@@ -62,7 +82,7 @@ fn to_primitive(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let hint = crate::builtins::to_text(vm, arg(args, 0))?;
+    let hint = crate::builtins::to_text(vm, host, arg(args, 0))?;
     let method = match hint.as_str() {
         "string" | "default" => "toString",
         "number" => "valueOf",

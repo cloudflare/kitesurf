@@ -179,7 +179,7 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
     }
 }
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let proto = proto_for_call(vm, this, collator_ctor, "Collator")?;
+    let proto = proto_for_call(vm, host, this, collator_ctor, "Collator")?;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(proto));
         let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -285,19 +285,19 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         alloc_intl_instance(vm, proto, BRAND_COLLATOR, &state)
     })
 }
-fn collator_compare_call(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_COLLATOR)?;
+fn collator_compare_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_state(&state);
-    let a = to_text(vm, arg(args, 0))?;
-    let b = to_text(vm, arg(args, 1))?;
+    let a = to_text(vm, host, arg(args, 0))?;
+    let b = to_text(vm, host, arg(args, 1))?;
     Ok(Value::from_i32(compare_strings(&a, &b, &config)))
 }
-fn collator_compare_getter(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (id, _) = brand_state(vm, this, BRAND_COLLATOR)?;
+fn collator_compare_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     make_bound_function(vm, id, BOUND_SLOT, collator_compare_call, this, "", 2)
 }
-fn collator_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_COLLATOR)?;
+fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

@@ -169,7 +169,7 @@ fn ta_to_locale_string(
             let func = get_property(vm, host, value, atom)?;
             let text_value = vm.call_value(func, value, &[], host)?;
             vm.root_temp(text_value);
-            out.push_str(&to_text(vm, text_value)?);
+            out.push_str(&to_text(vm, host, text_value)?);
         }
         Ok(sval(vm, &out))
     })

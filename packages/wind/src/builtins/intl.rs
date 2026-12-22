@@ -54,24 +54,24 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     let atom = vm.atoms.intern(name);
     vm.global_binding(atom).filter(|binding| binding.defined).map(|binding| binding.value)
 }
-#[rustfmt::skip] pub(super) fn default_proto(vm: &mut Vm, ctor: &str) -> R<ObjectId> {
+#[rustfmt::skip] pub(super) fn default_proto(vm: &mut Vm, host: Host<'_>, ctor: &str) -> R<ObjectId> {
     let hidden = match ctor { "NumberFormat" => Some("__ks_intl_number_format"), "DateTimeFormat" => Some("__ks_intl_date_time_format"), _ => None };
     let ctor_value = match hidden.and_then(|name| intrinsic_intl_ctor(vm, name)) {
         Some(value) => value,
         None => {
             let intl = get_global_value(vm, "Intl").ok_or_else(|| err(ErrorKind::Error, "Intl missing"))?;
-            get_prop(vm, &mut crate::DefaultHost, intl, ctor)?
+            get_prop(vm, host, intl, ctor)?
         }
     };
-    let proto = get_prop(vm, &mut crate::DefaultHost, ctor_value, "prototype")?;
+    let proto = get_prop(vm, host, ctor_value, "prototype")?;
     proto.as_object().ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
-#[rustfmt::skip] pub(super) fn proto_for_call(vm: &mut Vm, this: Value, func: NativeFnPtr, ctor: &str) -> R<ObjectId> {
+#[rustfmt::skip] pub(super) fn proto_for_call(vm: &mut Vm, host: Host<'_>, this: Value, func: NativeFnPtr, ctor: &str) -> R<ObjectId> {
     if is_construct_call(vm, this, func) {
-        let proto = get_prop(vm, &mut crate::DefaultHost, this, "prototype")?;
+        let proto = get_prop(vm, host, this, "prototype")?;
         if let Some(id) = proto.as_object() { return Ok(id) }
     }
-    default_proto(vm, ctor)
+    default_proto(vm, host, ctor)
 }
 #[rustfmt::skip] pub(super) enum Receiver { New(ObjectId), Existing(Value), Legacy { target: Value, proto: ObjectId } }
 #[rustfmt::skip] fn inherits_proto(vm: &Vm, mut id: ObjectId, target: ObjectId) -> bool {
@@ -82,9 +82,9 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     }
     false
 }
-#[rustfmt::skip] pub(super) fn receiver_for_call(vm: &mut Vm, this: Value, func: NativeFnPtr, ctor: &str, legacy: bool) -> R<Receiver> {
-    if is_construct_call(vm, this, func) { return Ok(Receiver::New(proto_for_call(vm, this, func, ctor)?)) }
-    let proto = default_proto(vm, ctor)?;
+#[rustfmt::skip] pub(super) fn receiver_for_call(vm: &mut Vm, host: Host<'_>, this: Value, func: NativeFnPtr, ctor: &str, legacy: bool) -> R<Receiver> {
+    if is_construct_call(vm, this, func) { return Ok(Receiver::New(proto_for_call(vm, host, this, func, ctor)?)) }
+    let proto = default_proto(vm, host, ctor)?;
     if let Some(id) = this.as_object() {
         let in_construct = vm.frames.last().is_some_and(|frame| frame.has_flag(crate::vm::FRAME_IS_CONSTRUCT));
         if in_construct && hidden_value(vm, id, BRAND_SLOT).is_none() && inherits_proto(vm, id, proto) {
@@ -139,11 +139,11 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
         define_hidden(vm, id, STATE_SLOT, state_value)?; Ok(value)
     })
 }
-#[rustfmt::skip] pub(super) fn brand_state(vm: &mut Vm, this: Value, brand: i32) -> R<(ObjectId, String)> {
+#[rustfmt::skip] pub(super) fn brand_state(vm: &mut Vm, host: Host<'_>, this: Value, brand: i32) -> R<(ObjectId, String)> {
     let mut id = this.as_object().ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?;
     if matches!(brand, BRAND_NUMBER_FORMAT | BRAND_DATE_TIME_FORMAT) && let Some(symbol) = legacy_fallback_symbol(vm) {
         let atom = Atom::from_symbol(symbol);
-        let unwrapped = get_property(vm, &mut crate::DefaultHost, this, atom)?;
+        let unwrapped = get_property(vm, host, this, atom)?;
         if let Some(unwrapped_id) = unwrapped.as_object()
             && hidden_value(vm, unwrapped_id, BRAND_SLOT).and_then(Value::as_i32) == Some(brand) { id = unwrapped_id; }
     }
@@ -255,7 +255,7 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     Err(err(ErrorKind::TypeError, "options must be an object"))
 }
 #[rustfmt::skip] pub(super) fn option_get(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Value> { let Some(options) = options else { return Ok(Value::UNDEFINED) }; get_prop(vm, host, options, name) }
-#[rustfmt::skip] pub(super) fn get_option_string(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<String>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { to_text(vm, value).map(Some) } }
+#[rustfmt::skip] pub(super) fn get_option_string(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<String>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { to_text(vm, host, value).map(Some) } }
 #[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&str]) -> R<Option<String>> {
     let Some(value) = get_option_string(vm, host, options, name)? else { return Ok(None) };
     if allowed.contains(&value.as_str()) { Ok(Some(value)) } else { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) }
@@ -263,12 +263,12 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 #[rustfmt::skip] pub(super) fn get_option_bool(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<bool>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { Ok(Some(to_bool(vm, value))) } }
 #[rustfmt::skip] pub(super) fn get_option_number(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, min: f64, max: f64) -> R<Option<f64>> {
     let value = option_get(vm, host, options, name)?; if value.is_undefined() { return Ok(None) }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number < min || number > max { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) } else { Ok(Some(number.floor())) }
 }
-#[rustfmt::skip] pub(super) fn to_length_u32(vm: &mut Vm, value: Value) -> R<u32> {
+#[rustfmt::skip] pub(super) fn to_length_u32(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
     if let Some(int) = value.as_i32() { return Ok(int.max(0) as u32) }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 { Ok(0) } else if number.is_infinite() || number >= f64::from(u32::MAX) { Ok(u32::MAX) } else { Ok(number.trunc() as u32) }
 }
 #[rustfmt::skip] pub(super) fn join_fields(fields: &[String]) -> String { fields.join("\u{1f}") }
@@ -595,13 +595,13 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         };
     with_roots(vm, |vm| {
         vm.root_temp(object);
-        let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, length)?;
+        let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, host, length)?;
         let mut out: Vec<String> = Vec::new();
         for index in 0..len {
             if !has_index_key(vm, host, object, index)? { continue }
             let element = get_index_key(vm, host, object, index)?; vm.root_temp(element);
             let tag = if let Some(tag) = locale_object_tag(vm, element) { tag }
-                else if element.is_string() || element.is_object() { to_text(vm, element)? }
+                else if element.is_string() || element.is_object() { to_text(vm, host, element)? }
                 else { return Err(err(ErrorKind::TypeError, "locale must be a string or object")) };
             let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?.to_string();
             if !out.contains(&canonical) { out.push(canonical); }
@@ -617,8 +617,8 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         make_array_owned(vm, values)
     })
 }
-#[rustfmt::skip] fn supported_values_of(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let key = to_text(vm, arg(args, 0))?;
+#[rustfmt::skip] fn supported_values_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    let key = to_text(vm, host, arg(args, 0))?;
     let values: Vec<&str> = match key.as_str() {
         "calendar" => sorted_list(CALENDARS), "collation" => sorted_list(COLLATIONS),
         "currency" => sorted_list(CURRENCIES), "numberingSystem" => sorted_list(NUMBERING_SYSTEMS),
@@ -636,12 +636,12 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
 
 #[rustfmt::skip] fn locale_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, locale_ctor) { return Err(err(ErrorKind::TypeError, "Intl.Locale requires new")) }
-    let proto = proto_for_call(vm, this, locale_ctor, "Locale")?;
+    let proto = proto_for_call(vm, host, this, locale_ctor, "Locale")?;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(proto));
         let tag_value = arg(args, 0);
         let raw = if let Some(tag) = locale_object_tag(vm, tag_value) { tag }
-            else if tag_value.is_string() || tag_value.is_object() { to_text(vm, tag_value)? }
+            else if tag_value.is_string() || tag_value.is_object() { to_text(vm, host, tag_value)? }
             else { return Err(err(ErrorKind::TypeError, "locale tag must be a string or object")) };
         let mut loc = canonicalize_id(parse_tag_parts(&raw, true).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?);
         let options = options_object(vm, arg(args, 1))?;
@@ -709,19 +709,19 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     if !is_type_value(&value) { return Err(err(ErrorKind::RangeError, "invalid Unicode locale option")) }
     let value = canonicalize_uvalue(key, &value); loc.set_keyword(key, value); Ok(())
 }
-#[rustfmt::skip] fn locale_this_state(vm: &mut Vm, this: Value) -> R<String> { brand_state(vm, this, BRAND_LOCALE).map(|(_, state)| state) }
-#[rustfmt::skip] fn locale_parsed(vm: &mut Vm, this: Value) -> R<LocaleId> {
-    let state = locale_this_state(vm, this)?;
+#[rustfmt::skip] fn locale_this_state(vm: &mut Vm, host: Host<'_>, this: Value) -> R<String> { brand_state(vm, host, this, BRAND_LOCALE).map(|(_, state)| state) }
+#[rustfmt::skip] fn locale_parsed(vm: &mut Vm, host: Host<'_>, this: Value) -> R<LocaleId> {
+    let state = locale_this_state(vm, host, this)?;
     parse_tag_parts(&state, false).ok_or_else(|| err(ErrorKind::TypeError, "invalid Locale object"))
 }
-#[rustfmt::skip] fn locale_to_string(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let state = locale_this_state(vm, this)?; Ok(sval(vm, &state))
+#[rustfmt::skip] fn locale_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let state = locale_this_state(vm, host, this)?; Ok(sval(vm, &state))
 }
-#[rustfmt::skip] fn locale_base_name(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; Ok(sval(vm, &base_string(&loc)))
+#[rustfmt::skip] fn locale_base_name(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; Ok(sval(vm, &base_string(&loc)))
 }
-#[rustfmt::skip] fn locale_string_prop(vm: &mut Vm, _host: Host<'_>, this: Value, getter: fn(&LocaleId) -> Option<String>) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; Ok(getter(&loc).map_or(Value::UNDEFINED, |text| sval(vm, &text)))
+#[rustfmt::skip] fn locale_string_prop(vm: &mut Vm, host: Host<'_>, this: Value, getter: fn(&LocaleId) -> Option<String>) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; Ok(getter(&loc).map_or(Value::UNDEFINED, |text| sval(vm, &text)))
 }
 #[rustfmt::skip] fn locale_language(loc: &LocaleId) -> Option<String> { Some(loc.language.clone()) }
 #[rustfmt::skip] fn locale_script(loc: &LocaleId) -> Option<String> { loc.script.clone() }
@@ -731,8 +731,8 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
 #[rustfmt::skip] fn locale_script_prop(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { locale_string_prop(vm, host, this, locale_script) }
 #[rustfmt::skip] fn locale_region_prop(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { locale_string_prop(vm, host, this, locale_region) }
 #[rustfmt::skip] fn locale_variants_prop(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> { locale_string_prop(vm, host, this, locale_variants) }
-#[rustfmt::skip] fn locale_keyword_prop(vm: &mut Vm, _host: Host<'_>, this: Value, key: &str) -> R<Value> {
-    let loc = locale_parsed(vm, this)?;
+#[rustfmt::skip] fn locale_keyword_prop(vm: &mut Vm, host: Host<'_>, this: Value, key: &str) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?;
     Ok(loc.keyword(key).filter(|value| !value.is_empty()).map_or(Value::UNDEFINED, |value| sval(vm, &value)))
 }
 macro_rules! keyword_getter {
@@ -745,28 +745,28 @@ keyword_getter!(locale_collation_prop, "co");
 keyword_getter!(locale_hour_cycle_prop, "hc");
 keyword_getter!(locale_numbering_system_prop, "nu");
 keyword_getter!(locale_first_day_prop, "fw");
-#[rustfmt::skip] fn locale_case_first_prop(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?;
+#[rustfmt::skip] fn locale_case_first_prop(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?;
     let Some(value) = loc.keyword("kf") else { return Ok(Value::UNDEFINED) };
     let value = if value == "true" { String::new() } else { value };
     Ok(sval(vm, &value))
 }
-#[rustfmt::skip] fn locale_numeric_prop(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?;
+#[rustfmt::skip] fn locale_numeric_prop(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?;
     let Some(value) = loc.keyword("kn") else { return Ok(FALSE) };
     Ok(if value == "false" { FALSE } else { TRUE })
 }
-#[rustfmt::skip] fn clone_locale_with(vm: &mut Vm, loc: LocaleId) -> R<Value> {
-    let proto = default_proto(vm, "Locale")?; alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
+#[rustfmt::skip] fn clone_locale_with(vm: &mut Vm, host: Host<'_>, loc: LocaleId) -> R<Value> {
+    let proto = default_proto(vm, host, "Locale")?; alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
 }
-#[rustfmt::skip] fn locale_maximize(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; clone_locale_with(vm, misc::maximize_id(loc))
+#[rustfmt::skip] fn locale_maximize(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; clone_locale_with(vm, host, misc::maximize_id(loc))
 }
-#[rustfmt::skip] fn locale_minimize(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; clone_locale_with(vm, misc::minimize_id(loc))
+#[rustfmt::skip] fn locale_minimize(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; clone_locale_with(vm, host, misc::minimize_id(loc))
 }
-#[rustfmt::skip] fn locale_array_prop(vm: &mut Vm, _host: Host<'_>, this: Value, values: fn(&LocaleId) -> Vec<String>) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; let list = values(&loc);
+#[rustfmt::skip] fn locale_array_prop(vm: &mut Vm, host: Host<'_>, this: Value, values: fn(&LocaleId) -> Vec<String>) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; let list = values(&loc);
     with_roots(vm, |vm| {
         let mut out = Vec::with_capacity(list.len());
         for item in list { let value = sval(vm, &item); vm.root_temp(value); out.push(value); }
@@ -779,8 +779,8 @@ keyword_getter!(locale_first_day_prop, "fw");
 #[rustfmt::skip] fn locale_get_numbering_systems(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     locale_array_prop(vm, host, this, misc::numbering_systems_for_locale)
 }
-#[rustfmt::skip] fn locale_get_time_zones(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?;
+#[rustfmt::skip] fn locale_get_time_zones(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?;
     let Some(region) = loc.region.clone() else { return Ok(Value::UNDEFINED) };
     let zones: Vec<String> = misc::zones_for_region(&region).into_iter().map(str::to_owned).collect();
     with_roots(vm, |vm| {
@@ -789,16 +789,16 @@ keyword_getter!(locale_first_day_prop, "fw");
         make_array_owned(vm, out)
     })
 }
-#[rustfmt::skip] fn locale_get_text_info(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?;
+#[rustfmt::skip] fn locale_get_text_info(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?;
     let direction = match loc.language.as_str() { "ar" | "he" | "fa" | "ur" | "ps" | "yi" => "rtl", _ => "ltr" };
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm)); let value = Value::from_object(id); vm.root_temp(value);
         let dir = sval(vm, direction); vm.root_temp(dir); set_data_prop(vm, value, "direction", dir)?; Ok(value)
     })
 }
-#[rustfmt::skip] fn locale_get_week_info(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let loc = locale_parsed(vm, this)?; let (first_day, weekend) = misc::week_info_for_locale(&loc);
+#[rustfmt::skip] fn locale_get_week_info(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let loc = locale_parsed(vm, host, this)?; let (first_day, weekend) = misc::week_info_for_locale(&loc);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm)); let value = Value::from_object(id); vm.root_temp(value);
         set_data_prop(vm, value, "firstDay", Value::from_i32(first_day))?;

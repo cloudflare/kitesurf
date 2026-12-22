@@ -29,7 +29,14 @@ fn duration_style_values(unit: &str) -> &'static [&'static str] {
 }
 
 fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, duration_format_ctor, "DurationFormat", false)?;
+    let receiver = receiver_for_call(
+        vm,
+        host,
+        this,
+        duration_format_ctor,
+        "DurationFormat",
+        false,
+    )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -261,7 +268,7 @@ fn format_parsed_duration(
             rounding_mode,
             sign_display,
         };
-        let parts = format_parts_for(vm, &spec, value_arg)?;
+        let parts = format_parts_for(vm, host, &spec, value_arg)?;
         let with_unit: Vec<(String, String, Option<String>)> = parts
             .into_iter()
             .map(|(kind, text)| (kind, text, Some(singular.to_owned())))
@@ -312,7 +319,7 @@ fn format_parsed_duration(
 }
 
 fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DURATION_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
     let parts = format_parsed_duration(vm, host, &state, arg(args, 0))?;
     Ok(sval(
         vm,
@@ -324,7 +331,7 @@ fn format_duration(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
 }
 
 fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DURATION_FORMAT)?;
+    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
     let parts = format_parsed_duration(vm, host, &state, arg(args, 0))?;
     with_roots(vm, |vm| {
         let mut values = Vec::with_capacity(parts.len());
@@ -349,8 +356,8 @@ fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
     })
 }
 
-fn duration_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_DURATION_FORMAT)?;
+fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_DURATION_FORMAT)?;
     let fields = split_fields(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

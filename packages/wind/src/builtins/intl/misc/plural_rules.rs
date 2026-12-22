@@ -17,7 +17,7 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, this, plural_rules_ctor, "PluralRules", false)?;
+    let receiver = receiver_for_call(vm, host, this, plural_rules_ctor, "PluralRules", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
@@ -210,26 +210,26 @@ fn plural_select(kind: &str, locale: &str, notation: &str, number: f64) -> &'sta
     }
     if number == 1.0 { "one" } else { "other" }
 }
-fn plural_select_method(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_PLURAL_RULES)?;
+fn plural_select_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
     let fields = split_state(&state);
-    let number = to_num(vm, arg(args, 0))?;
+    let number = to_num(vm, host, arg(args, 0))?;
     let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
     let locale = fields.first().map(String::as_str).unwrap_or("en");
     let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
     let category = plural_select(kind, locale, notation, number);
     Ok(sval(vm, category))
 }
-fn plural_select_range(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_PLURAL_RULES)?;
+fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
     let fields = split_state(&state);
     let start_value = arg(args, 0);
     let end_value = arg(args, 1);
     if start_value.is_undefined() || end_value.is_undefined() {
         return Err(err(ErrorKind::TypeError, "selectRange requires two values"));
     }
-    let start = to_num(vm, start_value)?;
-    let end = to_num(vm, end_value)?;
+    let start = to_num(vm, host, start_value)?;
+    let end = to_num(vm, host, end_value)?;
     if start.is_nan() || end.is_nan() {
         return Err(err(ErrorKind::RangeError, "selectRange cannot accept NaN"));
     }
@@ -249,8 +249,8 @@ fn plural_select_range(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]
         };
     Ok(sval(vm, category))
 }
-fn plural_resolved(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, this, BRAND_PLURAL_RULES)?;
+fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));

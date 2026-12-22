@@ -53,27 +53,27 @@ fn number_result(value: f64) -> Value {
 }
 
 #[inline(always)]
-fn to_number_arg(vm: &mut Vm, value: Value) -> R<f64> {
+fn to_number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
     if let Some(number) = fast_number(value) {
         return Ok(number);
     }
-    to_number_arg_slow(vm, value)
+    to_number_arg_slow(vm, host, value)
 }
 
 #[cold]
 #[inline(never)]
-fn to_number_arg_slow(vm: &mut Vm, value: Value) -> R<f64> {
+fn to_number_arg_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
     }
-    super::to_num(vm, value)
+    super::to_num(vm, host, value)
 }
 
-fn collect_numbers(vm: &mut Vm, args: &[Value]) -> R<Vec<f64>> {
+fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Vec<f64>> {
     let mut values = Vec::with_capacity(args.len());
     for &value in args {
-        values.push(to_number_arg(vm, value)?);
+        values.push(to_number_arg(vm, host, value)?);
     }
     Ok(values)
 }
@@ -110,11 +110,11 @@ macro_rules! unary_math {
         $(
             fn $native(
                 vm: &mut Vm,
-                _host: &mut dyn HostHooks<Vm>,
+                host: &mut dyn HostHooks<Vm>,
                 _this: Value,
                 args: &[Value],
             ) -> R<Value> {
-                let value = to_number_arg(vm, arg(args, 0))?;
+                let value = to_number_arg(vm, host, arg(args, 0))?;
                 Ok(number_result(math_ops::$kernel(value)))
             }
         )*
@@ -146,11 +146,11 @@ unary_math!(
 
 fn math_f16round(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let value = to_number_arg(vm, arg(args, 0))?;
+    let value = to_number_arg(vm, host, arg(args, 0))?;
     let rounded = math_ops::f16round(value);
     // `math_ops::f16round` returns 2^-1022 for inputs that round up to the
     // smallest normal binary16 value; rewrite that marker to 2^-14.
@@ -168,7 +168,7 @@ macro_rules! integral_unary_math {
         $(
             fn $native(
                 vm: &mut Vm,
-                _host: &mut dyn HostHooks<Vm>,
+                host: &mut dyn HostHooks<Vm>,
                 _this: Value,
                 args: &[Value],
             ) -> R<Value> {
@@ -176,7 +176,7 @@ macro_rules! integral_unary_math {
                 if value.is_i32() {
                     return Ok(value);
                 }
-                let number = to_number_arg(vm, value)?;
+                let number = to_number_arg(vm, host, value)?;
                 Ok(number_result(math_ops::$kernel(number)))
             }
         )*
@@ -190,7 +190,7 @@ integral_unary_math!(
     trunc => math_trunc,
 );
 
-fn math_abs(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn math_abs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
     if let Some(int) = value.as_i32() {
         return Ok(match int.checked_abs() {
@@ -198,65 +198,50 @@ fn math_abs(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
             None => Value::from_f64(2_147_483_648.0),
         });
     }
-    let number = to_number_arg(vm, value)?;
+    let number = to_number_arg(vm, host, value)?;
     Ok(Value::from_number(math_ops::abs(number)))
 }
 
-fn math_sign(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn math_sign(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
     if let Some(int) = value.as_i32() {
         return Ok(Value::from_i32(int.signum()));
     }
-    let number = to_number_arg(vm, value)?;
+    let number = to_number_arg(vm, host, value)?;
     Ok(Value::from_number(math_ops::sign(number)))
 }
 
-fn math_sqrt(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn math_sqrt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
     if let Some(int) = value.as_i32() {
         return Ok(Value::from_number(math_ops::sqrt(f64::from(int))));
     }
-    let number = to_number_arg(vm, value)?;
+    let number = to_number_arg(vm, host, value)?;
     Ok(Value::from_number(math_ops::sqrt(number)))
 }
 
-fn math_atan2(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let y = to_number_arg(vm, arg(args, 0))?;
-    let x = to_number_arg(vm, arg(args, 1))?;
+fn math_atan2(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let y = to_number_arg(vm, host, arg(args, 0))?;
+    let x = to_number_arg(vm, host, arg(args, 1))?;
     Ok(Value::from_number(math_ops::atan2(y, x)))
 }
 
-fn math_clz32(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
     if let Some(int) = value.as_i32() {
         return Ok(Value::from_i32(math_ops::clz32(int as u32) as i32));
     }
-    let number = to_number_arg(vm, value)?;
+    let number = to_number_arg(vm, host, value)?;
     let bits = number_ops::to_uint32(number);
     Ok(Value::from_i32(math_ops::clz32(bits) as i32))
 }
 
-fn math_hypot(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let values = collect_numbers(vm, args)?;
+fn math_hypot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    let values = collect_numbers(vm, host, args)?;
     Ok(Value::from_number(math_ops::hypot(&values)))
 }
 
-fn math_imul(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn math_imul(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let left_value = arg(args, 0);
     let right_value = arg(args, 1);
     if Value::both_i32(left_value, right_value) {
@@ -264,8 +249,8 @@ fn math_imul(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
         let right = right_value.as_i32_unchecked();
         return Ok(Value::from_i32(left.wrapping_mul(right)));
     }
-    let left = to_i32(vm, left_value)?;
-    let right = to_i32(vm, right_value)?;
+    let left = to_i32(vm, host, left_value)?;
+    let right = to_i32(vm, host, right_value)?;
     Ok(Value::from_i32(math_ops::imul(left, right)))
 }
 
@@ -313,7 +298,7 @@ fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
 
 fn min_max<const MIN: bool>(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -334,7 +319,7 @@ fn min_max<const MIN: bool>(
     if args.iter().all(|value| value.is_number()) {
         return Ok(fold_numbers::<MIN>(args));
     }
-    let values = collect_numbers(vm, args)?;
+    let values = collect_numbers(vm, host, args)?;
     Ok(Value::from_number(if MIN {
         math_ops::min(&values)
     } else {
@@ -342,14 +327,14 @@ fn min_max<const MIN: bool>(
     }))
 }
 
-fn math_pow(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let base_value = arg(args, 0);
     let exponent_value = arg(args, 1);
     if let (Some(base), Some(exponent)) = (fast_number(base_value), fast_number(exponent_value)) {
         return Ok(Value::from_number(math_ops::pow(base, exponent)));
     }
-    let base = to_number_arg(vm, base_value)?;
-    let exponent = to_number_arg(vm, exponent_value)?;
+    let base = to_number_arg(vm, host, base_value)?;
+    let exponent = to_number_arg(vm, host, exponent_value)?;
     Ok(Value::from_number(math_ops::pow(base, exponent)))
 }
 

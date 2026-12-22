@@ -9,6 +9,7 @@ use super::decimal::{Decimal, decimal_to_f64, format_number_parts, parse_decimal
 use super::{Config, digit_map, localize_digits};
 use crate::builtins::number_ops::number_to_string;
 use crate::builtins::{R, to_num, to_text};
+use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -41,7 +42,11 @@ pub(super) struct ParsedValue {
     pub(super) approx: f64,
 }
 
-pub(super) fn parse_math_value(vm: &mut Vm, value: Value) -> R<ParsedValue> {
+pub(super) fn parse_math_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> R<ParsedValue> {
     if let Some(id) = value.as_bigint() {
         let text = vm
             .heap
@@ -60,7 +65,7 @@ pub(super) fn parse_math_value(vm: &mut Vm, value: Value) -> R<ParsedValue> {
         });
     }
     if value.is_string() {
-        let text = to_text(vm, value)?;
+        let text = to_text(vm, host, value)?;
         let trimmed = text.trim();
         if trimmed == "NaN" {
             return Ok(ParsedValue {
@@ -100,7 +105,7 @@ pub(super) fn parse_math_value(vm: &mut Vm, value: Value) -> R<ParsedValue> {
             });
         }
     }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     let negative = number.is_sign_negative() && !number.is_nan();
     let special = if number.is_nan() {
         Some(Special::Nan)
@@ -124,10 +129,11 @@ pub(super) fn parse_math_value(vm: &mut Vm, value: Value) -> R<ParsedValue> {
 
 pub(super) fn format_parts(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     config: &Config,
     value: Value,
 ) -> R<(Vec<(String, String)>, f64)> {
-    let parsed = parse_math_value(vm, value)?;
+    let parsed = parse_math_value(vm, host, value)?;
     Ok((format_parsed_parts(config, &parsed), parsed.approx))
 }
 
@@ -639,6 +645,7 @@ pub(in crate::builtins::intl) struct UnitFormatSpec<'a> {
 
 pub(in crate::builtins::intl) fn format_parts_for(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     spec: &UnitFormatSpec<'_>,
     value: Value,
 ) -> R<Vec<(String, String)>> {
@@ -670,6 +677,6 @@ pub(in crate::builtins::intl) fn format_parts_for(
         rounding_priority: "auto".to_owned(),
         trailing_zero: "auto".to_owned(),
     };
-    let (parts, _) = format_parts(vm, &config, value)?;
+    let (parts, _) = format_parts(vm, host, &config, value)?;
     Ok(parts)
 }

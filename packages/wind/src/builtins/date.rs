@@ -185,22 +185,28 @@ fn format_date_string(host: &dyn HostHooks<Vm>, t: f64) -> String {
     )
 }
 
-fn arg_num(vm: &mut Vm, args: &[Value], index: usize, default: f64) -> R<f64> {
+fn arg_num(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+    default: f64,
+) -> R<f64> {
     if index < args.len() {
-        to_num(vm, args[index])
+        to_num(vm, host, args[index])
     } else {
         Ok(default)
     }
 }
 
-fn component_time(vm: &mut Vm, host: &dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
-    let mut year = to_num(vm, arg(args, 0))?;
-    let month = arg_num(vm, args, 1, 0.0)?;
-    let date = arg_num(vm, args, 2, 1.0)?;
-    let hours = arg_num(vm, args, 3, 0.0)?;
-    let minutes = arg_num(vm, args, 4, 0.0)?;
-    let seconds = arg_num(vm, args, 5, 0.0)?;
-    let millis = arg_num(vm, args, 6, 0.0)?;
+fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
+    let mut year = to_num(vm, host, arg(args, 0))?;
+    let month = arg_num(vm, host, args, 1, 0.0)?;
+    let date = arg_num(vm, host, args, 2, 1.0)?;
+    let hours = arg_num(vm, host, args, 3, 0.0)?;
+    let minutes = arg_num(vm, host, args, 4, 0.0)?;
+    let seconds = arg_num(vm, host, args, 5, 0.0)?;
+    let millis = arg_num(vm, host, args, 6, 0.0)?;
     if year.is_finite() {
         let int = year.trunc();
         if (0.0..=99.0).contains(&int) {
@@ -231,10 +237,10 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     }
     let primitive = to_primitive(vm, host, value, "default")?;
     if primitive.is_string() {
-        let text = to_text(vm, primitive)?;
+        let text = to_text(vm, host, primitive)?;
         return Ok(parse_with_host(host, &text));
     }
-    to_num(vm, primitive)
+    to_num(vm, host, primitive)
 }
 
 fn is_construct_call(vm: &Vm, this: Value) -> bool {
@@ -286,7 +292,7 @@ fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[V
 }
 
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let text = to_text(vm, arg(args, 0))?;
+    let text = to_text(vm, host, arg(args, 0))?;
     Ok(Value::from_number(parse_with_host(host, &text)))
 }
 
@@ -364,12 +370,12 @@ fn get_timezone_offset(
 
 fn set_time_native(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
     let id = require_date(vm, this)?;
-    let time = to_num(vm, arg(args, 0))?;
+    let time = to_num(vm, host, arg(args, 0))?;
     Ok(store_time(vm, id, time))
 }
 
@@ -377,9 +383,14 @@ fn invalid_time_nan() -> Value {
     Value::from_number(f64::NAN)
 }
 
-fn optional_num(vm: &mut Vm, args: &[Value], index: usize) -> R<Option<f64>> {
+fn optional_num(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> R<Option<f64>> {
     if index < args.len() {
-        Ok(Some(to_num(vm, args[index])?))
+        Ok(Some(to_num(vm, host, args[index])?))
     } else {
         Ok(None)
     }
@@ -387,14 +398,14 @@ fn optional_num(vm: &mut Vm, args: &[Value], index: usize) -> R<Option<f64>> {
 
 fn set_ms_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let millis = to_num(vm, arg(args, 0))?;
+    let millis = to_num(vm, host, arg(args, 0))?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -411,15 +422,15 @@ fn set_ms_impl(
 
 fn set_seconds_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let seconds = to_num(vm, arg(args, 0))?;
-    let millis = optional_num(vm, args, 1)?;
+    let seconds = to_num(vm, host, arg(args, 0))?;
+    let millis = optional_num(vm, host, args, 1)?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -437,16 +448,16 @@ fn set_seconds_impl(
 
 fn set_minutes_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let minutes = to_num(vm, arg(args, 0))?;
-    let seconds = optional_num(vm, args, 1)?;
-    let millis = optional_num(vm, args, 2)?;
+    let minutes = to_num(vm, host, arg(args, 0))?;
+    let seconds = optional_num(vm, host, args, 1)?;
+    let millis = optional_num(vm, host, args, 2)?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -460,17 +471,17 @@ fn set_minutes_impl(
 
 fn set_hours_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let hours = to_num(vm, arg(args, 0))?;
-    let minutes = optional_num(vm, args, 1)?;
-    let seconds = optional_num(vm, args, 2)?;
-    let millis = optional_num(vm, args, 3)?;
+    let hours = to_num(vm, host, arg(args, 0))?;
+    let minutes = optional_num(vm, host, args, 1)?;
+    let seconds = optional_num(vm, host, args, 2)?;
+    let millis = optional_num(vm, host, args, 3)?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -485,14 +496,14 @@ fn set_hours_impl(
 
 fn set_date_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let date = to_num(vm, arg(args, 0))?;
+    let date = to_num(vm, host, arg(args, 0))?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -504,15 +515,15 @@ fn set_date_impl(
 
 fn set_month_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let month = to_num(vm, arg(args, 0))?;
-    let date = optional_num(vm, args, 1)?;
+    let month = to_num(vm, host, arg(args, 0))?;
+    let date = optional_num(vm, host, args, 1)?;
     if !t.is_finite() {
         return Ok(invalid_time_nan());
     }
@@ -525,21 +536,21 @@ fn set_month_impl(
 
 fn set_full_year_impl(
     vm: &mut Vm,
-    host: &dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     local: bool,
 ) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let year = to_num(vm, arg(args, 0))?;
+    let year = to_num(vm, host, arg(args, 0))?;
     let base = if t.is_finite() {
         base_time(host, t, local)
     } else {
         0.0
     };
-    let month = arg_num(vm, args, 1, dm::month_from_time(base))?;
-    let date = arg_num(vm, args, 2, dm::date_from_time(base))?;
+    let month = arg_num(vm, host, args, 1, dm::month_from_time(base))?;
+    let date = arg_num(vm, host, args, 2, dm::date_from_time(base))?;
     let day = dm::make_day(year, month, date);
     let built = dm::make_date(day, dm::time_within_day(base));
     Ok(store_time(vm, id, unbase_time(host, built, local)))
@@ -585,7 +596,7 @@ fn get_year(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Val
 fn set_year(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let id = require_date(vm, this)?;
     let t = get_time_value(vm, this)?;
-    let year = to_num(vm, arg(args, 0))?;
+    let year = to_num(vm, host, arg(args, 0))?;
     if year.is_nan() {
         return Ok(store_time(vm, id, f64::NAN));
     }

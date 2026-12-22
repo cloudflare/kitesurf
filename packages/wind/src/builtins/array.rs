@@ -19,9 +19,9 @@ mod ops_tests;
 
 use super::array_ops;
 use super::{
-    FALSE, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg, array_len,
-    array_with_len, ctor, ensure_elements, err, fresh_object, make_array, make_array_owned, method,
-    to_bool, to_num, with_roots,
+    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg,
+    array_len, array_with_len, ctor, ensure_elements, err, fresh_object, make_array,
+    make_array_owned, method, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -369,14 +369,14 @@ pub(super) fn index_key<T: Into<u64>>(index: T) -> Value {
     }
 }
 
-pub(super) fn to_length(vm: &mut Vm, value: Value) -> R<u64> {
+pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     if value.is_undefined() {
         return Ok(0);
     }
     if let Some(int) = value.as_i32() {
         return Ok(if int <= 0 { 0 } else { int as u64 });
     }
-    let number = to_num(vm, value)?;
+    let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
         return Ok(0);
     }
@@ -385,10 +385,9 @@ pub(super) fn to_length(vm: &mut Vm, value: Value) -> R<u64> {
     }
     Ok(number.floor() as u64)
 }
-
 pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
     let value = length_value(vm, host, target)?;
-    to_length(vm, value)
+    to_length(vm, host, value)
 }
 
 fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<Value> {
@@ -544,13 +543,13 @@ pub(super) fn get_at(
     get_property(vm, host, target, atom)
 }
 
-pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u64) -> R<i64> {
+pub(super) fn relative_index(vm: &mut Vm, host: Host<'_>, value: Value, len: u64) -> R<i64> {
     let number = if value.is_undefined() {
         0.0
     } else if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, value)?
+        to_num(vm, host, value)?
     };
     if number.is_nan() {
         return Ok(0);
@@ -568,14 +567,20 @@ pub(super) fn relative_index(vm: &mut Vm, value: Value, len: u64) -> R<i64> {
 }
 
 /// ECMA-262 index normalization clamped to `[0, len]`.
-pub(super) fn normalize_index_u64(vm: &mut Vm, value: Value, len: u64, default: u64) -> R<u64> {
+pub(super) fn normalize_index_u64(
+    vm: &mut Vm,
+    host: Host<'_>,
+    value: Value,
+    len: u64,
+    default: u64,
+) -> R<u64> {
     if value.is_undefined() {
         return Ok(default);
     }
     let number = if let Some(int) = value.as_i32() {
         f64::from(int)
     } else {
-        to_num(vm, value)?
+        to_num(vm, host, value)?
     };
     if number.is_nan() {
         return Ok(0);
@@ -877,8 +882,8 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let value = arg(args, 0);
         vm.root_temp(value);
         let len = length_of(vm, host, this)?;
-        let start = normalize_index_u64(vm, arg(args, 1), len, 0)?;
-        let end = normalize_index_u64(vm, arg(args, 2), len, len)?;
+        let start = normalize_index_u64(vm, host, arg(args, 1), len, 0)?;
+        let end = normalize_index_u64(vm, host, arg(args, 2), len, len)?;
         if start < end
             && let (Ok(start32), Ok(end32)) = (u32::try_from(start), u32::try_from(end))
             && let Some(id) = charged_dense(vm, this, end - start)?
@@ -906,9 +911,9 @@ fn array_copy_within(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
-        let target = normalize_index_u64(vm, arg(args, 0), len, 0)?;
-        let start = normalize_index_u64(vm, arg(args, 1), len, 0)?;
-        let end = normalize_index_u64(vm, arg(args, 2), len, len)?;
+        let target = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
+        let start = normalize_index_u64(vm, host, arg(args, 1), len, 0)?;
+        let end = normalize_index_u64(vm, host, arg(args, 2), len, len)?;
         let count = end.saturating_sub(start).min(len.saturating_sub(target));
         if count == 0 {
             return Ok(this);
@@ -989,7 +994,7 @@ mod host_array_tests {
         for (handle, name) in [(7, "hostArr"), (8, "hostObj")] { let value = realm.vm.alloc_host_object(HostHandle::new(handle), false); let atom = realm.vm.intern(name); realm.vm.declare_global(atom, value, true); }
         let source = r#"Array.isArray(hostArr) + "|" + Array.isArray(hostObj) + "|" + Array.isArray(new Proxy(hostArr, {})) + "|" + JSON.stringify(hostArr) + "|" + JSON.stringify(hostObj) + "|" + [0].concat(hostArr, hostObj).length + "|" + [[hostArr], hostObj].flat(2).length + "|" + [0].flatMap(() => hostArr)"#;
         let value = realm.vm.eval_source(source, &mut host).expect("eval host array");
-        let text = crate::builtins::to_text_with_host(&mut realm.vm, &mut host, value).expect("text");
+        let text = crate::builtins::to_text(&mut realm.vm, &mut host, value).expect("text");
         assert_eq!(text, "true|false|true|[1,2]|{}|4|3|1,2");
     }
 }

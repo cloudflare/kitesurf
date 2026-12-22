@@ -32,7 +32,7 @@ fn to_number_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         return Ok(number_ops::string_to_number(&text));
     }
-    super::to_num_with_host(vm, host, value)
+    super::to_num(vm, host, value)
 }
 
 fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
