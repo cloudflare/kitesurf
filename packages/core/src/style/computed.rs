@@ -673,9 +673,11 @@ impl DomHandle {
         if let Some(custom) = name.strip_prefix("--") {
             return self.computed_custom_property(node_id, custom);
         }
-        let id = ::style::properties::PropertyId::parse_enabled_for_all_content(name)
-            .ok()?
-            .longhand_id()?;
+        let property = ::style::properties::PropertyId::parse_enabled_for_all_content(name).ok()?;
+        if let Ok(shorthand) = property.as_shorthand() {
+            return self.computed_shorthand(node_id, shorthand, name);
+        }
+        let id = property.longhand_id()?;
         if NonCustomPropertyId::from(id).name() != name {
             return None;
         }
@@ -711,6 +713,27 @@ impl DomHandle {
         }))
         .ok()
         .flatten()
+    }
+}
+
+impl DomHandle {
+    /// A shorthand put together from its own longhands. `None` leaves the answer to the bulk list:
+    /// `text-decoration` reads its color in another form, and `all` has no value.
+    fn computed_shorthand(&self, node_id: u32, id: ShorthandId, name: &str) -> Option<String> {
+        if NonCustomPropertyId::from(id).name() != name
+            || matches!(id, ShorthandId::TextDecoration | ShorthandId::All)
+        {
+            return None;
+        }
+        let mut css = String::new();
+        for longhand in id.longhands() {
+            let longhand = cssom_property_name(longhand);
+            css.push_str(longhand);
+            css.push_str(": ");
+            css.push_str(&self.computed_style_value(node_id, longhand)?);
+            css.push_str("; ");
+        }
+        Some(crate::style::cssom::ks_get_property_value(&css, name))
     }
 }
 

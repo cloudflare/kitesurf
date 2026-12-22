@@ -91,6 +91,71 @@ fn single_value_matches_bulk_for_used_value_longhands() {
     }
 }
 
+const SHORTHANDS: &[&str] = &[
+    "animation",
+    "background",
+    "background-position",
+    "border",
+    "border-block",
+    "border-color",
+    "border-image",
+    "border-inline-start",
+    "border-radius",
+    "border-style",
+    "border-top",
+    "border-width",
+    "column-rule",
+    "columns",
+    "container",
+    "flex",
+    "flex-flow",
+    "font",
+    "font-variant",
+    "gap",
+    "grid",
+    "grid-area",
+    "grid-template",
+    "inset",
+    "inset-block",
+    "list-style",
+    "margin",
+    "margin-inline",
+    "mask",
+    "outline",
+    "overflow",
+    "padding",
+    "padding-block",
+    "place-content",
+    "place-items",
+    "text-decoration",
+    "transition",
+    "white-space",
+];
+
+#[test]
+fn single_shorthand_matches_the_one_built_from_the_bulk_list() {
+    let dom = DomHandle::new(PAGE, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let mut answered = 0;
+    for id in IDS {
+        let node = crate::test_support::query_selector_id(&dom, &format!("#{id}"));
+        let bulk = dom.computed_props(node).expect("document not borrowed");
+        let css: String = bulk
+            .iter()
+            .map(|p| format!("{}: {}; ", p.name, p.value))
+            .collect();
+        for name in SHORTHANDS {
+            if let Some(value) = dom.computed_style_value(node, name) {
+                answered += 1;
+                let expected = crate::style::cssom::ks_get_property_value(&css, name);
+                assert_eq!(value, expected, "#{id} {name}");
+            }
+        }
+    }
+    assert!(answered > IDS.len() * 30, "{answered} answered");
+}
+
 #[test]
 fn auto_margins_resolve_to_used_pixels() {
     let dom = DomHandle::new(PAGE, "https://example.com/");
