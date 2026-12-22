@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Cloudflare, Inc.
-// Licensed under the Apache License 2.0.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
 
-//! Shared `ArraySetLength` (ECMA-262 10.4.2.4) for `Object.defineProperty` and `Reflect.defineProperty`.
+//! `ArraySetLength` (ECMA-262 10.4.2.4), shared by `Object.defineProperty` and
+//! `Reflect.defineProperty`.
 
 use super::imp::{Desc, OwnEntry, bump_proto, merge_desc, store_entry};
 use crate::atom::Atom;
