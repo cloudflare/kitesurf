@@ -68,6 +68,19 @@ pub(super) fn evaluate_script_source(
     })
 }
 
+/// Compiles a builtin written in JS when a page first needs it. Page code may have run by then,
+/// so the source must take every intrinsic it uses from its caller.
+pub(super) fn evaluate_late_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+) -> R<Value> {
+    let first = vm.chunks.len();
+    let result = evaluate_script_source(vm, host, source);
+    vm.chunks.mark_late_builtins(first);
+    result
+}
+
 pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;

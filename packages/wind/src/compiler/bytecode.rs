@@ -840,6 +840,8 @@ impl Chunk {
 pub struct ChunkArena {
     chunks: Vec<Chunk>,
     builtin_len: usize,
+    /// Engine code compiled after page code: first index and end of each run of chunks.
+    late_builtins: Vec<(usize, usize)>,
     fast_regs: FxHashMap<ChunkId, u16>,
 }
 
@@ -849,6 +851,7 @@ impl ChunkArena {
         Self {
             chunks: Vec::new(),
             builtin_len: 0,
+            late_builtins: Vec::new(),
             fast_regs: FxHashMap::default(),
         }
     }
@@ -875,8 +878,18 @@ impl ChunkArena {
         self.builtin_len = self.chunks.len();
     }
 
+    /// Marks the chunks added since there were `first` as engine code.
+    pub(crate) fn mark_late_builtins(&mut self, first: usize) {
+        self.late_builtins.push((first, self.chunks.len()));
+    }
+
     pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
-        id.0.get() as usize <= self.builtin_len
+        let number = id.0.get() as usize;
+        number <= self.builtin_len
+            || self
+                .late_builtins
+                .iter()
+                .any(|&(first, end)| number > first && number <= end)
     }
 
     /// Records the fast-register high-water mark used while compiling `id`.
