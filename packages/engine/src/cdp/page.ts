@@ -203,6 +203,7 @@ import {
   sessionStorageForTarget,
   announceOopifTarget,
   destroyOopifTarget,
+  pickTarget,
 } from "./target.ts";
 import {
   ensureTargetDom,
@@ -958,13 +959,7 @@ export const pageDomain = defineDomain("Page", {
     },
 
     "Page.createIsolatedWorld": ({ ctx }, req) => {
-      const targetForIsoWorld = (() => {
-        try {
-          return resolveTarget(ctx, req.sessionId);
-        } catch {
-          return null;
-        }
-      })();
+      const targetForIsoWorld = pickTarget(ctx, req.sessionId);
       const worldName = req.params?.worldName ?? "";
       const frameId = req.params?.frameId ?? targetForIsoWorld?.frameId ?? "";
       const existing = targetForIsoWorld?.isolatedWorlds?.find(
@@ -4475,6 +4470,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     sandbox: f.sandbox,
     ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
+    startedBy: f.startedBy?.origin,
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),
     attributionHeaders: ctx.browser.attributionHeaders,
@@ -4496,12 +4492,11 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
           routeChildFramePostMessage(target, f, params, url, sealedSandbox);
         } else if (isWorkerUpstreamEvent(event)) {
           ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
-        } else if (event === "kitesurf.traverseHistory") {
-          // A sandbox without allow-top-navigation keeps a frame from moving the tab this way too.
-          // A frame that was removed, or that has another document by now, no longer counts.
-          const live =
-            target.frames.get(f.frameId) === f && (!f.pageScript || f.pageScript === stub);
-          if (live && sealedSandbox.topNavigation) traverseFromScript(ctx, target, params.delta);
+        } else if (target.frames.get(f.frameId) === f && (f.pageScript ?? stub) === stub) {
+          // Not for a document the frame no longer has. One that still loads has no stub yet.
+          // It can start a navigation too, as a page that only redirects does.
+          const from = { url, sandbox: sealedSandbox };
+          handleFrameNavigationEvent(ctx, target, f, event, params, from);
         }
       };
     },
@@ -4701,6 +4696,10 @@ async function spawnOopifPipeline(
   const browser = ctx.browser;
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
+  const startedByAtStart = f.startedBy;
+  // A frame that reloads itself keeps its URL, and each time gets another startedBy.
+  // The embedder always sets another URL.
+  const movedOn = () => f.url !== urlAtStart || f.startedBy !== startedByAtStart;
   try {
     const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
       await import("../eval/oopif-render.ts");
@@ -4788,7 +4787,7 @@ async function spawnOopifPipeline(
       f.pageScriptLease = null;
       return;
     }
-    if (f.url !== urlAtStart) {
+    if (movedOn()) {
       await disposeStub(
         spawn.stub,
         { unload: "awaited", reason: "oopif spawn stale: src changed mid-spawn" },
@@ -4870,12 +4869,14 @@ async function spawnOopifPipeline(
       !f.pageScript &&
       !browser.wsClosing &&
       target.navigateGeneration === generationAtStart &&
-      f.url !== urlAtStart &&
+      movedOn() &&
       f.url &&
       f.url !== "about:blank" &&
       frameNeedsIsolate(f)
     ) {
       ctx.ctx.waitUntil(spawnOopifPipeline(ctx, target, f).catch(() => {}));
+    } else {
+      await reportFrameLoad(ctx, target, f).catch(() => {});
     }
   }
 }
@@ -5467,6 +5468,101 @@ export function formPostContentType(raw: unknown): string | null {
   return MULTIPART_CONTENT_TYPE.test(type) ? type : null;
 }
 
+// Counts the times in a row that a page, or a frame, takes itself to one URL without staying
+// there. Past the limit it stays where it is.
+function isReloadLoop(
+  page: Pick<FrameState, "autoReloadUrl" | "autoReloadCount" | "lastLoadAt">,
+  url: string,
+): boolean {
+  const { autoReloadUrl, autoReloadCount = 0, lastLoadAt = 0 } = page;
+  const settled = lastLoadAt > 0 && Date.now() - lastLoadAt > AUTO_RELOAD_SETTLED_MS;
+  const count = autoReloadUrl === url && !settled ? autoReloadCount + 1 : 1;
+  page.autoReloadCount = count;
+  page.autoReloadUrl = url;
+  if (count <= MAX_CONSECUTIVE_AUTO_RELOADS) return false;
+  console.warn(
+    `kitesurf: suppressing self-reload #${count} to ${url}; ` +
+      `${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
+      `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load: reload loop`,
+  );
+  return true;
+}
+
+// A sandbox without allow-top-navigation keeps a frame from moving the tab through its history
+// too. The frame may always navigate itself.
+function handleFrameNavigationEvent(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  event: UpstreamEventName,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): void {
+  if (event === "kitesurf.traverseHistory") {
+    if (from.sandbox.topNavigation) traverseFromScript(ctx, target, params.delta);
+  } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "navigate") {
+    const navigation = navigateFrameFromScript(ctx, target, frame, params, from);
+    ctx.ctx.waitUntil(navigation.catch(() => {}));
+  }
+}
+
+function setFrameUrl(target: TargetState, frame: FrameState, url: string): void {
+  frame.url = url;
+  frame.securityOrigin = originOf(url);
+  frame.isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
+}
+
+// A frame's script set its location. The new document always gets an isolate: a document read by
+// the embedder's page, as a new src can be, is requested with the embedder's cookies and origin.
+async function navigateFrameFromScript(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+  params: ReceivedUpstreamParams,
+  from: { url: string; sandbox: SandboxRestrictions },
+): Promise<void> {
+  const url = typeof params.url === "string" ? params.url : "";
+  if (frame.parentFrameId !== target.frameId || !/^(https?|data):/i.test(url)) return;
+  if (from.sandbox.sameOrigin) applyReportedCookieWrites(ctx, target, params, from.url);
+  if (isReloadLoop(frame, url)) return;
+  const origin = from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null;
+  teardownOopifStubForFrame(target, frame, "frame navigated itself", ctx);
+  frame.startedBy = { origin: origin ?? "null" };
+  frame.hasScript = true;
+  frame.framePolicyBlocked = false;
+  frame.lifecycle = "init";
+  setFrameUrl(target, frame, url);
+  emitFrameStartedLoading(ctx, target, frame, undefined);
+  emitFrameNavigated(ctx, target, frame, undefined);
+  emitFrameTarget(ctx, frame);
+  // A spawn that still runs starts over once it finds that the frame has moved on, and reports
+  // the load. One that could not start, as for a blocked URL, leaves that to this.
+  await spawnOopifPipeline(ctx, target, frame);
+  await reportFrameLoad(ctx, target, frame);
+}
+
+// Fires the iframe's load event for a document that the frame's own script went to. The page is
+// not told its URL, which another origin's document keeps to itself.
+async function reportFrameLoad(
+  ctx: DispatchCtx,
+  target: TargetState,
+  frame: FrameState,
+): Promise<void> {
+  if (!frame.startedBy || frame.lifecycle === "load" || frame.oopifSpawning) return;
+  if (frame.detached || target.frames.get(frame.frameId) !== frame) return;
+  frame.lastLoadAt = Date.now();
+  await target.pageScript?.installIframeContent({
+    frameId: frame.frameId,
+    ownerBackendNodeId: frame.ownerBackendNodeId,
+    html: "",
+    url: "",
+    failed: false,
+    crossOrigin: true,
+    sandbox: frame.sandbox,
+  });
+  emitChildFrameDclLoad(ctx, target, frame, undefined);
+}
+
 function handleUpstreamFrameEvent(
   ctx: DispatchCtx,
   target: TargetState,
@@ -5550,19 +5646,7 @@ function handleUpstreamFrameEvent(
 
     if (crossDocument) {
       applyReportedCookieWrites(ctx, target, params, isolateUrl);
-      const settled =
-        target.lastLoadAt > 0 && Date.now() - target.lastLoadAt > AUTO_RELOAD_SETTLED_MS;
-      const consecutive = target.autoReloadUrl === url && !settled;
-      target.autoReloadCount = consecutive ? target.autoReloadCount + 1 : 1;
-      target.autoReloadUrl = url;
-      if (target.autoReloadCount > MAX_CONSECUTIVE_AUTO_RELOADS) {
-        console.warn(
-          `kitesurf: suppressing self-reload #${target.autoReloadCount} to ` +
-            `${url}; ${MAX_CONSECUTIVE_AUTO_RELOADS} consecutive reloads ` +
-            `fired within ${AUTO_RELOAD_SETTLED_MS}ms of load — reload loop`,
-        );
-        return;
-      }
+      if (isReloadLoop(target, url)) return;
     }
 
     if (refetchOnHistoryApi || crossDocument) {
@@ -5673,12 +5757,8 @@ function handleUpstreamFrameEvent(
         typeof params.sandbox === "string" ? params.sandbox : null,
       );
     }
-    if (urlChanged) {
-      frame.url = url;
-      frame.securityOrigin = originOf(url);
-      frame.isCrossOrigin =
-        !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
-    }
+    frame.startedBy = undefined;
+    if (urlChanged) setFrameUrl(target, frame, url);
     emitFrameNavigated(ctx, target, frame, sessionId);
     if (urlChanged && !revived) {
       teardownOopifStubForFrame(target, frame, "iframe src changed", ctx);

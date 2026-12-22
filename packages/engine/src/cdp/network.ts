@@ -10,10 +10,11 @@ import { defineDomain, stub } from "./domain.ts";
 import type { Protocol } from "devtools-protocol";
 import { entryToCdp, setCdpCookie, type CdpCookie, type CookieJar } from "../cookies.ts";
 import {
-  findSessionOwner,
   jarForContextId,
   jarForTarget,
   localStorageForTarget,
+  pickTarget,
+  requireSessionOwner,
 } from "./target.ts";
 import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
@@ -45,7 +46,7 @@ export const networkDomain = defineDomain("Network", {
 
     "Network.setUserAgentOverride": (ctx, req) => {
       const ua = typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
-      const resolved = resolveNetworkTarget(ctx, req.sessionId);
+      const resolved = pickTarget(ctx, req.sessionId);
       if (resolved) resolved.userAgentOverride = ua;
       return {};
     },
@@ -58,18 +59,18 @@ export const networkDomain = defineDomain("Network", {
         if (k.toLowerCase().startsWith("x-kitesurf-")) continue;
         sanitized[k] = v;
       }
-      const resolved = resolveNetworkTarget(ctx, req.sessionId);
+      const resolved = pickTarget(ctx, req.sessionId);
       if (resolved) resolved.extraHttpHeaders = sanitized;
       return {};
     },
 
     "Network.getAllCookies": (ctx, req) => {
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       return { cookies: protocolCookies(jar.getAll().map(entryToCdp)) };
     },
 
     "Network.getCookies": (ctx, req) => {
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       const urls = req.params?.urls;
       if (!urls || urls.length === 0) {
         return { cookies: protocolCookies(jar.getAll().map(entryToCdp)) };
@@ -88,12 +89,12 @@ export const networkDomain = defineDomain("Network", {
     },
 
     "Network.setCookie": (ctx, req) => {
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       return { success: setCdpCookie(jar, req.params) !== null };
     },
 
     "Network.setCookies": (ctx, req) => {
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       const list: unknown = req.params?.cookies;
       if (Array.isArray(list)) for (const c of list) setCdpCookie(jar, c);
       return {};
@@ -102,7 +103,7 @@ export const networkDomain = defineDomain("Network", {
     "Network.deleteCookies": (ctx, req) => {
       const p = req.params!;
       if (!p.name) return {};
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       jar.remove({
         name: p.name,
         url: p.url,
@@ -113,7 +114,7 @@ export const networkDomain = defineDomain("Network", {
     },
 
     "Network.clearBrowserCookies": (ctx, req) => {
-      const jar = jarForTarget(ctx, resolveNetworkTarget(ctx, req.sessionId));
+      const jar = jarForTarget(ctx, pickTarget(ctx, req.sessionId));
       jar.clear();
       return {};
     },
@@ -245,10 +246,7 @@ function storageSessionTarget(
   ctx: DispatchCtx,
   sessionId: string | undefined,
 ): TargetState | undefined {
-  if (!sessionId) return undefined;
-  const owner = findSessionOwner(ctx, sessionId);
-  if (!owner) throw new Error("Session with given id not found.");
-  return owner.target;
+  return sessionId ? requireSessionOwner(ctx, sessionId).target : undefined;
 }
 
 // Every cookie a request to `host` would carry: host-only cookies of the host and domain cookies
@@ -267,19 +265,4 @@ function parseUrl(s: string): URL | null {
   } catch {
     return null;
   }
-}
-
-function resolveNetworkTarget(
-  ctx: DispatchCtx,
-  sessionId: string | undefined,
-): TargetState | undefined {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
 }

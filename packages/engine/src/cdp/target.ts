@@ -801,12 +801,37 @@ export function findSessionOwner(
   ctx: DispatchCtx,
   sessionId: string,
 ): { target: TargetState; frame: FrameState | null } | null {
-  for (const t of ctx.browser.targets.values()) {
-    if (t.sessions.has(sessionId)) return { target: t, frame: null };
-    for (const f of t.frames.values())
+  const targets = [...ctx.browser.targets.values()];
+  const target = targets.find((t) => t.sessions.has(sessionId));
+  if (target) return { target, frame: null };
+  for (const t of targets) {
+    for (const f of t.frames.values()) {
       if (f.sessions.has(sessionId)) return { target: t, frame: f };
+    }
   }
   return null;
+}
+
+// Throws for a session that is gone: its command was for a tab that closed or was detached, and
+// must not run in another one, as it did when every domain fell back to the first page.
+export function requireSessionOwner(
+  ctx: DispatchCtx,
+  sessionId: string,
+): { target: TargetState; frame: FrameState | null } {
+  const owner = findSessionOwner(ctx, sessionId);
+  if (!owner) throw new Error("Session with given id not found.");
+  return owner;
+}
+
+// The tab a command acts on. Only a command without a session means the first page. A frame
+// session gets its own tab.
+export function pickTarget(
+  ctx: DispatchCtx,
+  sessionId: string | undefined,
+): TargetState | undefined {
+  if (sessionId) return requireSessionOwner(ctx, sessionId).target;
+  for (const t of ctx.browser.targets.values()) if (t.type === "page") return t;
+  return undefined;
 }
 
 export function findOopifFrameBySession(

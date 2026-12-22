@@ -219,10 +219,12 @@ describe("a navigation that one of two tabs starts", () => {
     expect(first.url).toBe("about:blank");
   });
 
-  it("a click for a session that is gone reaches no tab", async () => {
+  it("a click for a session that is gone fails and reaches no tab", async () => {
     const { ctx, first, second } = openSecondTab({ navigateTo: VICTIM });
     first.pageScript = second.pageScript;
-    await handleInput(ctx, click("session-3"));
+    await expect(handleInput(ctx, click("session-3"))).rejects.toThrow(
+      "Session with given id not found.",
+    );
     expect([first.url, second.url]).toEqual(["about:blank", PAGE]);
   });
 

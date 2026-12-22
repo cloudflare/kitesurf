@@ -262,6 +262,14 @@ export interface FrameState {
   pendingLoad: Promise<void> | null;
   delaysLoadEvent: boolean;
   readyState: "loading" | "interactive" | "complete";
+  // Set while the frame's document is one that the frame's own script went to: the origin of that
+  // script. Absent when the embedder chose the document.
+  startedBy?: { origin: string };
+  // The guard against a frame that keeps navigating itself, as TargetState has for the page.
+  // Absent until the frame does.
+  autoReloadUrl?: string | null;
+  autoReloadCount?: number;
+  lastLoadAt?: number;
   pageScript: PageScriptStub | null;
   // The final document URL associated with the installed OOPIF isolate.
   pageScriptUrl: string | null;

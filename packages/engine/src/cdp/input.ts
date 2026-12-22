@@ -22,6 +22,7 @@ import {
   recordDocumentEntry,
 } from "./page.ts";
 import { applyCookieWrites } from "./runtime.ts";
+import { pickTarget } from "./target.ts";
 import { terminalSceneWheelQueue } from "./scene-stream.ts";
 import {
   fenceWheelQueues,
@@ -530,21 +531,6 @@ async function dispatchMouseMove(
     const result = await pageScript.dispatchMouseEvent("mousemove", init);
     applyReply(ctx, target, pageScript, result, sessionId);
   } catch {}
-}
-
-// Only a request without a session means the first tab. One whose session is gone was for a tab
-// that closed or was detached, and its click must not land in another.
-function pickTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | undefined {
-  if (sessionId) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(sessionId)) return t;
-    }
-    return undefined;
-  }
-  for (const t of ctx.browser.targets.values()) {
-    if (t.type === "page") return t;
-  }
-  return undefined;
 }
 
 function mapMouseType(cdp: string): string | null {

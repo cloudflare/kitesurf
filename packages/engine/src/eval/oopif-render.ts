@@ -63,6 +63,9 @@ export interface RenderFrameArgs {
   ancestorOrigins: CommittedOrigin[];
   viewport?: { width: number; height: number };
   parentOrigin?: string;
+  // The origin of the frame's own script when that started the navigation, "null" for an opaque
+  // one. Absent when the embedder did.
+  startedBy?: string | undefined;
   cookieSiteOrigin?: string;
   onUpstreamEvent?: UpstreamEventHandler;
   makeUpstreamHandler?: (isolate: { stub: PageScriptStub; url: string }) => UpstreamEventHandler;
@@ -123,6 +126,17 @@ export function frameDocumentCookieSite(
   if (!requestSite) return requestSite;
   const top = schemefulSite(requestSite);
   return top !== null && top === schemefulSite(documentUrl) ? requestSite : "";
+}
+
+// A frame that navigates itself started the request, so SameSite cookies need its site to match
+// too: a frame of another site cannot make the embedder's site act for the user.
+export function frameRequestCookieSite(
+  ancestorSite: string | undefined,
+  startedBy: string | undefined,
+): string | undefined {
+  if (startedBy === undefined || !ancestorSite) return ancestorSite;
+  const site = schemefulSite(startedBy);
+  return site !== null && site === schemefulSite(ancestorSite) ? ancestorSite : "";
 }
 
 function prepareFrameIsolate(stub: PageScriptStub, args: RenderFrameArgs): Promise<void> {
@@ -209,11 +223,12 @@ export async function prespawnFrameIsolate(
   }
   // The embedder's document request keeps its URL origin; only the child isolate's identity is
   // opaque when allow-same-origin is missing (spawnFramePageScript seals it).
+  const initiator = args.startedBy ?? args.parentOrigin;
   const docOutbound = args.sandboxOutbound.parent({
     ...localTraceParentProps(),
     pageOrigin,
-    privateNetworkInitiator: args.parentOrigin,
-    cookieSiteOrigin: args.cookieSiteOrigin,
+    privateNetworkInitiator: initiator,
+    cookieSiteOrigin: frameRequestCookieSite(args.cookieSiteOrigin, args.startedBy),
     mainFrameId: args.frameId,
     mainLoaderId: args.frameLoaderId,
     connectionId: args.connectionId,
@@ -254,8 +269,7 @@ export async function prespawnFrameIsolate(
     OOPIF_DOC_WALK_BUDGET_MS,
   );
   try {
-    const secFetchSite =
-      args.parentOrigin && args.parentOrigin === pageOrigin ? "same-origin" : "cross-site";
+    const secFetchSite = initiator && initiator === pageOrigin ? "same-origin" : "cross-site";
     const walk = await walkRedirects({
       url: args.frameUrl,
       signal: walkAbort.signal,
@@ -271,7 +285,7 @@ export async function prespawnFrameIsolate(
         "sec-fetch-dest": "iframe",
         "sec-fetch-mode": "navigate",
         "sec-fetch-site": secFetchSite,
-        ...(args.parentOrigin ? { referer: args.parentOrigin + "/" } : {}),
+        ...(initiator && initiator !== "null" ? { referer: initiator + "/" } : {}),
       },
     });
     if (!walk.ok) {

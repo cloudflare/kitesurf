@@ -12,7 +12,7 @@ import type { FrameState, TargetState } from "./types.ts";
 import { defineDomain } from "./domain.ts";
 import type { PageScriptStub } from "../eval/page-script.ts";
 import { localStorageOrigin, type LocalStorage } from "../state/local-storage.ts";
-import { findSessionOwner, localStorageForTarget, sessionStorageForTarget } from "./target.ts";
+import { localStorageForTarget, requireSessionOwner, sessionStorageForTarget } from "./target.ts";
 import { resolveTarget } from "./page-session.ts";
 import { changeLocalStorage, documentOrigin, liveCopies, NO_SESSION } from "./storage-copies.ts";
 
@@ -81,9 +81,7 @@ function sessionOwner(
   sessionId: string | undefined,
 ): { target: TargetState; frame: FrameState | null } {
   if (!sessionId) return { target: resolveTarget(ctx, undefined), frame: null };
-  const owner = findSessionOwner(ctx, sessionId);
-  if (!owner) throw new Error("Session with given id not found.");
-  return owner;
+  return requireSessionOwner(ctx, sessionId);
 }
 
 export const domStorageDomain = defineDomain("DOMStorage", {
