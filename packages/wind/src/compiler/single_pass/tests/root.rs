@@ -201,6 +201,10 @@ fn compile_in(vm: &mut Vm, source: &str, single: bool) -> ChunkId {
 
 fn run_in(vm: &mut Vm, source: &str, single: bool) -> String {
     let id = compile_in(vm, source, single);
+    execute(vm, id)
+}
+
+pub(super) fn execute(vm: &mut Vm, id: ChunkId) -> String {
     let this = vm
         .global_object
         .map_or(Value::UNDEFINED, Value::from_object);
@@ -299,7 +303,10 @@ impl Programs {
                 let body = self.list(depth, loops + 1, breaks + 1);
                 format!("for (let i = 0; i < 4 && t(); i++) {{ {body} i; {body} }}")
             }
-            6 => format!("{{ {} }}", self.list(depth, loops, breaks)),
+            6 => {
+                let inner = self.list(depth, loops, breaks);
+                format!("{{ let c = v + {id}; k(() => c++); {inner} c; }}")
+            }
             _ => self.switch(depth, loops, breaks),
         }
     }
@@ -326,7 +333,8 @@ impl Programs {
     }
 }
 
-const PROGRAM_SETUP: &str = "var seed, fuel, log, v; \
+const PROGRAM_SETUP: &str = "var seed, fuel, log, v, made; \
+    function k(read) { made.push(read); return 0; } \
     function step() { seed = (seed * 75 + 74) % 65537; return seed; } \
     function t() { fuel--; return fuel > 0 && step() % 3 !== 0; } \
     function r() { var n = step() % 10; return n > 6 ? '' + (n - 5) : n; } \
@@ -357,10 +365,14 @@ fn random_programs_match_the_ast_compiler() {
         };
         let mut results = Vec::new();
         for single in [true, false] {
-            let reset = format!("seed = {seed}; fuel = 40; log = ''; v = 0;");
+            let reset = format!("seed = {seed}; fuel = 40; log = ''; v = 0; made = [];");
             run_in(vm, &reset, false);
             let value = run_in(vm, &source, single);
-            results.push((value, run_in(vm, "log + '|' + v", false)));
+            // Two calls of each function tell which of them share a variable.
+            // They run after the program, when all of its blocks are gone.
+            let calls = "made.concat(made).map((read) => read()).join()";
+            let after = format!("log + '|' + v + '|' + {calls}");
+            results.push((value, run_in(vm, &after, false)));
         }
         if results[0] != results[1] {
             failures.push(format!("{source}\n  {results:?}"));
