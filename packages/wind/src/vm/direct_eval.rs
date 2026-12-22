@@ -13,7 +13,7 @@ use crate::value::{ChunkId, ShapeId, SymbolId, Value};
 
 use crate::vm::eval_scope::parse_eval_scope;
 use crate::vm::frame::{CallFrame, FRAME_IS_INVOKE, FRAME_IS_STRICT};
-use crate::vm::{call, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
+use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
 
 use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
 
@@ -418,8 +418,27 @@ pub(super) fn direct_eval(
     args: ExtArgs,
     instr_pc: u32,
 ) -> ExtOutcome {
+    let spread = args.b1() & 2 != 0;
+    let spread_values = if spread {
+        match iter::spread_arguments(vm, host, base, args.reg0() + 2, args.b0()) {
+            Ok(values) => Some(values),
+            Err(error) => return error_outcome(vm, instr_pc, error),
+        }
+    } else {
+        None
+    };
     let callee = read_reg(vm, base, args.reg0());
     if !is_intrinsic_eval(vm, callee) {
+        if let Some(values) = spread_values {
+            let receiver = read_reg(vm, base, args.reg0().saturating_add(1));
+            return match vm.call_value(callee, receiver, &values, host) {
+                Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            };
+        }
         let outcome = call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2);
         return match outcome {
             CallOutcome::Pushed => ExtOutcome::Pushed,
@@ -430,7 +449,11 @@ pub(super) fn direct_eval(
     }
     let window = usize::from(args.reg0());
     let source_reg = (args.arg0 >> 8) as u8;
-    let arg = if args.b0() == 0 {
+    let arg = if spread {
+        spread_values
+            .and_then(|values| values.first().copied())
+            .unwrap_or(Value::UNDEFINED)
+    } else if args.b0() == 0 {
         Value::UNDEFINED
     } else {
         vm.regs
@@ -474,7 +497,7 @@ pub(super) fn direct_eval(
             .into_iter()
             .map(|name| vm.atoms.intern(&name))
             .collect();
-        let class_init = args.b1() != 0;
+        let class_init = args.b1() & 1 != 0;
         let rules = crate::parser::EvalRules {
             allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
             allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),

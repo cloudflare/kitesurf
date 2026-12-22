@@ -143,14 +143,7 @@ impl<'a> Compiler<'a> {
                 self.compile_expr_to(arg, reg)?;
             }
             if self.is_direct_eval_callee(callee) {
-                let in_params = self.ctx().eval.in_params;
-                let scope_const = self.record_eval_scope(in_params)?;
-                let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
-                let arg0 = u16::from(base) | (u16::from(source) << 8);
-                let payload = u32::from(argc as u8)
-                    | (u32::from(self.ctx().class_init) << 8)
-                    | (u32::from(scope_const) << 16);
-                self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
+                self.emit_direct_eval(base, argc as u8, false, span)?;
             } else {
                 self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
             }
@@ -218,8 +211,12 @@ impl<'a> Compiler<'a> {
                 self.wrap_spread_argument(reg, span);
             }
         }
-        let payload = (base + 2) as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if self.is_direct_eval_callee(callee) {
+            self.emit_direct_eval(base, argc as u8, true, span)?;
+        } else {
+            let payload = (base + 2) as u32 | ((argc as u32) << 8);
+            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        }
         if base != dst {
             self.emit_mov(dst, base, span);
         }
@@ -241,17 +238,27 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(arg, base + 2 + index as u8)?;
         }
         if is_direct_eval {
-            let in_params = self.ctx().eval.in_params;
-            let scope_const = self.record_eval_scope(in_params)?;
-            let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
-            let arg0 = u16::from(base) | (u16::from(source) << 8);
-            let payload = u32::from(argc as u8)
-                | (u32::from(self.ctx().class_init) << 8)
-                | (u32::from(scope_const) << 16);
-            self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
+            self.emit_direct_eval(base, argc as u8, false, span)?;
         } else {
             self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
         }
+        Ok(())
+    }
+
+    fn emit_direct_eval(
+        &mut self,
+        base: u8,
+        argc: u8,
+        spread: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let in_params = self.ctx().eval.in_params;
+        let scope_const = self.record_eval_scope(in_params)?;
+        let source = self.scope_source().unwrap_or(SCOPE_FROM_CLOSURE);
+        let arg0 = u16::from(base) | (u16::from(source) << 8);
+        let flags = u8::from(self.ctx().class_init) | (u8::from(spread) << 1);
+        let payload = u32::from(argc) | (u32::from(flags) << 8) | (u32::from(scope_const) << 16);
+        self.emit_ext(ExtOp::CallDirectEval, arg0, payload, span);
         Ok(())
     }
 

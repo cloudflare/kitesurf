@@ -288,6 +288,32 @@ fn eval_sees_enclosing_bindings_and_writes() {
 }
 
 #[test]
+fn eval_with_spread_arguments_is_direct() {
+    check_bodies(&[
+        ("var q=5;return eval(...[\"q\"])", "5"),
+        ("var q=5;return eval(\"q\",...[1])", "5"),
+        ("var q=5;return eval(...[],\"q\")", "5"),
+        ("return eval(...[])", "undefined"),
+        ("var q=5;eval(...[\"q=6\"]);return q", "6"),
+        ("eval(...[\"var z=3\"]);return z", "3"),
+        ("return eval(...[7,\"q\"])", "7"),
+        ("var q=5;return (0,eval)(...[\"typeof q\"])", "undefined"),
+        (
+            "var eval=function(a,b){return a+b};return eval(...[1,2])",
+            "3",
+        ),
+        (
+            "var l=[];try{eval(...{[Symbol.iterator](){l.push(\"i\");throw new Error(\"x\")}})}catch(e){l.push(e.message)}return l.join()",
+            "i,x",
+        ),
+        (
+            "class A{f=eval(...[\"this\"]);}var a=new A;return a.f===a",
+            "true",
+        ),
+    ]);
+}
+
+#[test]
 fn eval_assigns_function_expression_name_only_in_strict_mode() {
     check_scripts(&[
         ("let f=function B(){eval('B=1');return B===f};f()", "true"),
