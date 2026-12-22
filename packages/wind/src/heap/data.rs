@@ -73,6 +73,19 @@ impl SpareLists {
             self.0.push(list);
         }
     }
+
+    /// Between two full collections there are several young ones, which bring new lists. So this
+    /// one can leave less behind when the program has stopped creating closures.
+    pub(super) fn trim(&mut self) {
+        self.0.truncate(MAX_SPARE_LISTS / 8);
+        self.0.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity_bytes(&self) -> usize {
+        let lists = self.0.len() * LIST_ROOM * size_of::<UpvalId>();
+        self.0.capacity() * size_of::<Vec<UpvalId>>() + lists
+    }
 }
 
 /// Closed upvalue cell.

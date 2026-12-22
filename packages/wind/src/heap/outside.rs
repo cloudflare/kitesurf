@@ -238,6 +238,43 @@ impl Heap {
         words.unwrap_or(&[]).iter().map(|&bits| Value(bits))
     }
 
+    /// The last page that has a buffer in use. Buffers have no marks, but whatever is not free by
+    /// the end of a sweep belongs to an object.
+    pub(super) fn last_page_with_a_buffer(&self) -> u32 {
+        let mut unused = vec![0; self.page_class.len()];
+        for (size, &head) in self.buffers.free.iter().enumerate() {
+            let mut next = head as usize;
+            while next != 0 {
+                unused[next >> PAGE_SHIFT] += granules_of(size);
+                next = self.cells[next][0] as u32 as usize;
+            }
+        }
+        let pages = self.page_class.iter().zip(unused);
+        let mut pages = pages.enumerate().rev();
+        let in_use = pages.find(|&(_, (&class, unused))| {
+            class == PAGE_OF_BUFFERS && unused < PAGE_GRANULES as usize
+        });
+        in_use.map_or(0, |(page, _)| page as u32)
+    }
+
+    /// Takes the free buffers from granule `end` on out of the lists, because their pages are
+    /// about to go away. The others stay in the same order.
+    pub(super) fn forget_buffers_from(&mut self, end: usize) {
+        for size in 0..SIZES {
+            let mut kept = Vec::new();
+            let mut next = core::mem::take(&mut self.buffers.free[size]) as usize;
+            while next != 0 {
+                if next < end {
+                    kept.push(next);
+                }
+                next = self.cells[next][0] as u32 as usize;
+            }
+            for granule in kept.into_iter().rev() {
+                self.keep_buffer(granule, size);
+            }
+        }
+    }
+
     /// Counts the bytes in use from the pages and the free buffers. A buffer that was lost or
     /// freed twice makes this differ from the running total.
     pub(super) fn recompute_buffer_bytes(&self) -> usize {
@@ -424,6 +461,43 @@ mod tests {
         crate::gc::collect(&mut heap, &[], hooks);
         assert_eq!((heap.buffers.bytes, heap.live_bytes()), (0, 0));
         assert_eq!(heap.miscounted(), []);
+    }
+
+    /// A buffer can be in use behind the last object that is alive, and free ones can be in pages
+    /// that go away. The gc_zeal build would take minutes for so many objects.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[test]
+    fn a_heap_that_gets_smaller_keeps_the_buffers_in_use() {
+        let mut heap = Heap::new();
+        let first = object(&mut heap);
+        (0..400).for_each(|_| _ = object(&mut heap));
+        assert!(heap.reserve_outside(first, 100).is_some());
+        for index in 0..100 {
+            assert!(heap.set_outside_value(first, index, Value::from_i32(index as i32)));
+        }
+        for _ in 0..8 {
+            (0..300).for_each(|_| _ = object(&mut heap));
+            let id = object(&mut heap);
+            assert!(heap.reserve_outside(id, 512).is_some());
+        }
+        let pages = heap.page_class.len();
+        heap.roots.truncate(1);
+        crate::gc::collect(&mut heap, &[], &mut NoopHostHooks);
+        let left = heap.page_class.len();
+        assert!(left * 2 < pages && heap.last_page_with_a_buffer() as usize == left - 1);
+        assert_eq!(heap.cells.len(), left * PAGE_GRANULES as usize);
+        for room in [512, 512, 512, 512, 4] {
+            let id = object(&mut heap);
+            assert!(heap.reserve_outside(id, room).is_some());
+            assert!(heap.set_outside_value(id, 0, Value::TRUE));
+        }
+        let expected = (0..100).map(Value::from_i32);
+        assert!(values(&heap, first).into_iter().take(100).eq(expected));
+        heap.check_buffer_owners();
+        assert_eq!(heap.miscounted(), []);
+        heap.roots.truncate(0);
+        crate::gc::collect(&mut heap, &[], &mut NoopHostHooks);
+        assert_eq!((heap.buffers.bytes, heap.miscounted()), (0, vec![]));
     }
 
     #[test]

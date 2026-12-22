@@ -21,6 +21,23 @@ impl BitSet {
         self.words.resize(len.div_ceil(64), 0);
     }
 
+    /// The memory behind `len` goes back to the allocator.
+    /// Nothing in the set may be that high.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.words.truncate(len.div_ceil(64));
+        self.words.shrink_to_fit();
+    }
+
+    pub(crate) fn last(&self) -> Option<u32> {
+        let at = self.words.iter().rposition(|&word| word != 0)?;
+        Some(at as u32 * 64 + self.word(at).ilog2())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.words.fill(0);
     }
@@ -94,8 +111,14 @@ mod tests {
         assert!(!set.contains(0) && set.contains(69));
         set.resize(300);
         assert!(set.contains(69) && set.insert(200));
+        assert_eq!(set.last(), Some(200));
+        set.remove(200);
+        assert_eq!(set.last(), Some(69));
+        set.truncate(70);
+        assert!(set.contains(69) && !set.insert(200));
+        assert_eq!(set.capacity_bytes(), 16);
         set.clear();
-        assert!(!set.contains(69) && !set.contains(200));
+        assert!(!set.contains(69) && set.last().is_none());
     }
 
     #[test]

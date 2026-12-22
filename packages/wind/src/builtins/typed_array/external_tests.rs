@@ -397,7 +397,8 @@ fn external_accounting_counts_hosted_bytes_once() {
         Some(0)
     );
     let after_buffer = vm.heap.live_bytes();
-    assert_eq!(after_buffer, baseline + 32 + 32 + 64);
+    let slot = size_of::<Option<crate::heap::ArrayBufferData>>();
+    assert_eq!(after_buffer, baseline + 32 + 32 + 64 + slot);
     let view = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -410,7 +411,8 @@ fn external_accounting_counts_hosted_bytes_once() {
     );
     keep(&mut vm, view);
     let _ = view;
-    assert_eq!(vm.heap.live_bytes(), after_buffer + 32 + 32);
+    let slot = size_of::<Option<crate::heap::TypedArrayData>>();
+    assert_eq!(vm.heap.live_bytes(), after_buffer + 32 + 32 + slot);
     vm.exit_roots(roots);
     vm.collect_garbage(&mut host);
     assert_eq!(vm.heap.live_bytes(), baseline);
