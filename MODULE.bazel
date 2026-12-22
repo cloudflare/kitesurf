@@ -516,6 +516,15 @@ http_archive(
     url = "https://codeload.github.com/WebKit/JetStream/tar.gz/19027ebd82a40f3a39ab2b3c1ef5ad87118d4147",
 )
 
+http_archive(
+    name = "speedometer",
+    build_file = "//bazel:speedometer.BUILD",
+    sha256 = "b6a248ae7cc18f2a904fadbe3094d10e4b23c21477b70a988655303993d99385",
+    strip_prefix = "Speedometer-a9ba16a2e6536c0d0aa44d3af271154d96ba12d0",
+    type = "tar.gz",
+    url = "https://codeload.github.com/WebKit/Speedometer/tar.gz/a9ba16a2e6536c0d0aa44d3af271154d96ba12d0",
+)
+
 wpt = use_repo_rule("//bazel:wpt.bzl", "wpt")
 wpt(name = "wpt_corpus", pin = "//:tests/wpt-revision.json")
 

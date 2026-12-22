@@ -103,3 +103,33 @@ SUBSET = [
     "stanford-crypto-pbkdf2",
     "tagcloud-SP",
 ]
+
+# Pages of the Speedometer 3 suite; pages.mjs says how each one is used.
+PAGES = [
+    "chartjs",
+    "codemirror",
+    "news-next",
+    "news-nuxt",
+    "plot",
+    "stockcharts",
+    "tiptap",
+    "todo-angular",
+    "todo-backbone",
+    "todo-es5",
+    "todo-es6",
+    "todo-jquery",
+    "todo-preact",
+    "todo-react",
+    "todo-react-redux",
+    "todo-svelte",
+    "todo-vue",
+]
+
+# Chosen by hand: two frameworks, a news site, an editor and a chart.
+PAGE_SUBSET = [
+    "codemirror",
+    "news-next",
+    "plot",
+    "todo-react",
+    "todo-vue",
+]

@@ -2,7 +2,7 @@ load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
-load(":workloads.bzl", "WORKLOADS")
+load(":workloads.bzl", "PAGES", "WORKLOADS")
 
 [
     rust_shared_library(
@@ -118,11 +118,47 @@ genrule(
     for name in WORKLOADS
 ]
 
+# The engine on workerd with real pages. A test compares two builds of the whole engine.
+[
+    js_test(
+        name = "page-" + name,
+        size = "large",
+        args = [
+            "$(rootpath @speedometer//:LICENSE)",
+            name,
+        ],
+        data = [
+            "page-run.mjs",
+            "pages.mjs",
+            "//packages/engine:assets",
+            "//packages/engine:dist",
+            "//packages/engine-server:pkg",
+            "//scripts/hotpath:compare_source",
+            "@speedometer//:LICENSE",
+            "@speedometer//:files",
+        ] + glob(
+            ["baseline-engine/**"],
+            allow_empty = True,
+        ),
+        entry_point = "page-case.mjs",
+        no_copy_to_bin = [
+            "@speedometer//:LICENSE",
+            "@speedometer//:files",
+        ],
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
+    for name in PAGES
+]
+
 js_test(
     name = "plan_test",
     size = "small",
     args = ["$(rootpath @jetstream//:JetStreamDriver.js)"],
     data = [
+        "pages.mjs",
         "plan.mjs",
         "workloads.bzl",
         "@jetstream//:JetStreamDriver.js",

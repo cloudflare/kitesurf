@@ -2,12 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// node packages/wind-bench/bench.mjs [workload ...] [--all] [--quick] [--profile]
+// node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
 //   [--against v8|baseline] [--save-baseline] [--json file] [--bazel flag]
-// Builds and measures on Bazelflare. Without names it runs the subset in workloads.bzl.
+// Builds and measures on Bazelflare; without names it runs a subset in workloads.bzl. --pages
+// loads real pages in the engine; v8 then means the same scripts in V8 instead of Wind.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { outputComparison } from "../../scripts/hotpath/compare.mjs";
@@ -17,6 +18,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     all: { type: "boolean" },
+    pages: { type: "boolean" },
     quick: { type: "boolean" },
     profile: { type: "boolean" },
     against: { type: "string", default: "v8" },
@@ -41,6 +43,19 @@ function names(list) {
   return [...body.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
 }
 
+if (values["save-baseline"] && values.pages) {
+  const targets = ["//packages/engine:dist", "//packages/engine:public"];
+  if (bazel("build", ["--remote_download_outputs=toplevel", ...targets]) !== 0) process.exit(1);
+  const saved = join(here, "baseline-engine");
+  rmSync(saved, { recursive: true, force: true });
+  // The engine looks for its fonts in the folder next to its bundle.
+  for (const folder of ["dist", "public"]) {
+    const from = join(root, "bazel-bin/packages/engine", folder);
+    cpSync(from, join(saved, folder), { recursive: true, dereference: true });
+  }
+  console.log("Saved this engine as the baseline");
+  process.exit(0);
+}
 if (values["save-baseline"]) {
   if (bazel("build", ["//packages/wind-bench:pkg"]) !== 0) process.exit(1);
   mkdirSync(join(here, "baseline"), { recursive: true });
@@ -52,8 +67,11 @@ if (values["save-baseline"]) {
   process.exit(0);
 }
 
-const known = names("WORKLOADS");
-const selected = positionals.length ? positionals : values.all ? known : names("SUBSET");
+if (values.pages && values.profile) throw new Error("--profile does not work with --pages yet");
+const known = names(values.pages ? "PAGES" : "WORKLOADS");
+const subset = values.pages ? "PAGE_SUBSET" : "SUBSET";
+const selected = positionals.length ? positionals : values.all ? known : names(subset);
+const target = (name) => (values.pages ? "page-" + name : name);
 const unknown = selected.filter((name) => !known.includes(name));
 if (unknown.length) throw new Error("unknown workloads: " + unknown.join(" "));
 const mode = values.profile ? "profile" : values.quick ? "quick" : "full";
@@ -65,12 +83,12 @@ bazel("test", [
   `--test_arg=${mode}`,
   `--test_arg=${values.against}`,
   `--test_arg=${invocation}`,
-  ...selected.map((name) => `//packages/wind-bench:${name}`),
+  ...selected.map((name) => `//packages/wind-bench:${target(name)}`),
 ]);
 
 const results = [];
 for (const name of selected) {
-  const log = join(root, "bazel-testlogs/packages/wind-bench", name, "test.log");
+  const log = join(root, "bazel-testlogs/packages/wind-bench", target(name), "test.log");
   const text = existsSync(log) ? readFileSync(log, "utf8") : "";
   // A test that did not run leaves the log of an earlier invocation behind.
   const prefix = `WIND_RESULT:${invocation}:`;
@@ -106,7 +124,7 @@ if (values.profile) {
   const cases = results.flatMap((result) => result.cases);
   const { pairCount, confidence } = results[0];
   outputComparison({ pairCount, confidence, cases }, false);
-  for (const { cases, memory } of results) {
+  for (const { cases, memory } of values.pages ? [] : results) {
     const [before] = memory.baseline;
     const change = before ? `${mib(before)} -> ` : "";
     console.log(`${cases[0].name.padEnd(30)} Wasm memory ${change}${mib(memory.candidate[0])} MiB`);
