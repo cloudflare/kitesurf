@@ -825,6 +825,7 @@ function assertOneElementChild(
   parent: TreeParent,
   newChild: TreeArg | null | undefined,
   op: string,
+  replaced?: NodeBase,
 ): void {
   if (!newChild) return;
   let pType;
@@ -852,7 +853,7 @@ function assertOneElementChild(
     const kids = doc.childNodes;
     for (let i = 0; i < kids.length; i++) {
       const k = kids[i];
-      if (k && k.nodeType === ELEMENT_NODE && k !== newChild) existing++;
+      if (k && k.nodeType === ELEMENT_NODE && k !== newChild && k !== replaced) existing++;
     }
   } catch {
     return;
@@ -1048,9 +1049,12 @@ function replaceChildWithFragment(parent: NodeBase, fragment: NodeBase, oldChild
   const added = Array.from(fragment.childNodes);
   const previous = oldChild.previousSibling;
   const next = oldChild.nextSibling;
+  // insertBefore makes this check too, but by then the old child is gone.
+  // A replacement that fails must leave the tree as it was.
+  for (const child of added) assertNotTextIntoDocument(parent, child, "replaceChild");
   suppressChildListMutations(parent, () => {
-    parent.insertBefore(fragment, oldChild);
     parent.removeChild(oldChild);
+    parent.insertBefore(fragment, next);
   });
   recordChildListMutation(parent, added, [oldChild], previous, next);
 }
@@ -1911,6 +1915,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     assertNotAttrChild(newChild, "replaceChild");
     assertDoctypeOnlyInDocument(this, newChild, "replaceChild");
     assertNotTextIntoDocument(this, newChild, "replaceChild");
+    assertOneElementChild(this, newChild, "replaceChild", oldChild);
     if (typeof newChild._id !== "number" || newChild._id < 0) {
       throw notSupported("replaceChild: invalid new child");
     }
@@ -1949,7 +1954,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (oldChildIdx >= 0) {
       rangeBeforeRemove(this, oldChildIdx, oldChild);
     }
-    if (!isSelfReplace) notifyIframeRemoves(oldChild);
+    if (!isSelfReplace) {
+      runIteratorPreRemove(oldChild);
+      notifyIframeRemoves(oldChild);
+    }
     dom.replaceChildNode(newChild._id, oldChild._id);
     if (oldChildIdx >= 0) {
       let landedIdx = oldChildIdx;
@@ -1993,6 +2001,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
+    if (!isSelfReplace) notifySubtreeInserts(newChild);
+    notifyConnectedCallbacks(newChild);
     if (movedFromParent && !replaceIntraParent) {
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
@@ -2040,11 +2050,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viableNext && argSet.has(viableNext)) {
       viableNext = viableNext.nextSibling;
     }
-    const selfInArgs = argSet.has(this);
     const node = convertNodesIntoNode(nodes);
-    if (viableNext) parent.insertBefore(node, viableNext);
+    if (this.parentNode === parent) parent.replaceChild(node, this);
+    else if (viableNext) parent.insertBefore(node, viableNext);
     else parent.appendChild(node);
-    if (!selfInArgs) parent.removeChild(this);
   }
   remove(): void {
     const parent = this.parentNode;
