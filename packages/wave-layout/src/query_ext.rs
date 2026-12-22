@@ -4,15 +4,16 @@
 
 //! Additional hit-test, caret, inline geometry, transform, scroll, and sticky queries.
 
+use smallvec::SmallVec;
 use wave_dom::NodeId;
-use wave_text::bidi_segment::{collapse_whitespace_into, grapheme_boundaries, WhiteSpaceMode};
 
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
     collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
     point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
-    sticky_offset, transform_local_rect, union_rects, HitTestResult, ScrollState, IDENTITY,
+    sticky_offset, transform_local_rect, union_rects, HitTestResult, RunText, ScrollState,
+    IDENTITY,
 };
 use crate::FragmentId;
 
@@ -22,6 +23,8 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     };
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         let Some(fragment) = tree.get(id) else {
             continue;
         };
@@ -38,19 +41,25 @@ fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragm
     }
 }
 
-fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    let mut ids: Vec<FragmentId> = tree
-        .inline_fragments_for_node(node)
-        .filter(|&id| tree.get(id).is_some_and(|f| !tree.lines_for(f).is_empty()))
-        .collect();
-    if ids.is_empty() {
-        walk_fragments(tree, &mut |id, fragment| {
-            if !tree.lines_for(fragment).is_empty() {
-                ids.push(id);
-            }
-        });
+/// The fragments whose lines hold `node`. Layout registers each text run and decoration there, so
+/// a node it does not know has no lines at all, and searching the tree for some finds nothing.
+pub fn fragments_with_lines_for(tree: &FragmentTree, node: NodeId) -> SmallVec<[FragmentId; 2]> {
+    let has_lines = |id: &FragmentId| tree.get(*id).is_some_and(|f| !tree.lines_for(f).is_empty());
+    let registered = tree.inline_fragments_for_node(node).filter(has_lines);
+    let mut found: SmallVec<[FragmentId; 2]> = registered.collect();
+    if found.is_empty() {
+        let own = tree.fragments_for_node(node).iter();
+        found.extend(own.copied().find_map(|id| line_holder_of_box(tree, id)));
     }
-    ids
+    found
+}
+
+/// The fragment whose lines place the inline-level box `id`. Layout does not register such a box
+/// with its lines, because its parent already leads to them.
+fn line_holder_of_box(tree: &FragmentTree, id: FragmentId) -> Option<FragmentId> {
+    let holder = tree.text_fragment(tree.get(id)?.parent?)?;
+    let has_lines = !tree.lines_for(tree.get(holder)?).is_empty();
+    has_lines.then_some(holder)
 }
 
 fn inline_hit_at(
@@ -367,27 +376,6 @@ fn offset_in_run(
     best_offset
 }
 
-fn node_utf16_offset(doc: &wave_dom::Document, node: NodeId, byte_offset: usize) -> usize {
-    let Some(raw) = doc.text(node) else {
-        return byte_offset;
-    };
-    let max_utf16 = raw.encode_utf16().count();
-    let mut collapsed = String::new();
-    collapse_whitespace_into(raw, WhiteSpaceMode::Normal, true, &mut collapsed, None);
-    let mut end = byte_offset.min(collapsed.len());
-    while end > 0 && !collapsed.is_char_boundary(end) {
-        end -= 1;
-    }
-    // A zero-width mark starts at the same x as the letter after it, so the nearest glyph can
-    // be inside a grapheme, where a caret cannot stand. Its end is at that x too.
-    let boundaries = grapheme_boundaries(&collapsed);
-    let next = boundaries.partition_point(|&boundary| (boundary as usize) < end);
-    let end = boundaries
-        .get(next)
-        .map_or(end, |&boundary| boundary as usize);
-    collapsed[..end].encode_utf16().count().min(max_utf16)
-}
-
 fn caret_in_fragment(
     tree: &FragmentTree,
     doc: &wave_dom::Document,
@@ -415,6 +403,11 @@ fn caret_in_fragment(
         else {
             continue;
         };
+        // A `<br>` leaves an empty run at the end of its line too, but it has no offsets, so the
+        // caret has to stay in the text beside it.
+        if doc.text(*node).is_none() {
+            continue;
+        }
         let clamped_x = lx.clamp(*x, *x + width);
         let dist = (lx - clamped_x).abs();
         let offset = offset_in_run(
@@ -435,8 +428,9 @@ fn caret_in_fragment(
             best = Some((dist, *node, offset));
         }
     }
-    let (_, node, byte_offset) = best?;
-    Some((node, node_utf16_offset(doc, node, byte_offset)))
+    let (_, node, offset) = best?;
+    let text = RunText::of_node(doc, node)?;
+    Some((node, text.caret_offset(offset)))
 }
 
 fn caret_in_letter_beside(
@@ -554,119 +548,6 @@ fn union_optional(current: Option<PhysicalRect>, next: PhysicalRect) -> Option<P
     let x1 = (bounds.x + bounds.width).max(next.x + next.width);
     let y1 = (bounds.y + bounds.height).max(next.y + next.height);
     Some(rect(x0, y0, x1 - x0, y1 - y0))
-}
-
-fn run_overlap_span(
-    tree: &FragmentTree,
-    glyph_start: u32,
-    glyph_len: u32,
-    run_x: f32,
-    run_width: f32,
-    source_end: usize,
-    range: (usize, usize),
-) -> Option<(f32, f32)> {
-    let groups = glyph_groups(tree, glyph_start, glyph_len, run_x);
-    if groups.is_empty() {
-        return Some((run_x, run_x + run_width.max(0.0)));
-    }
-    let (start, end) = range;
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for (index, group) in groups.iter().enumerate() {
-        let byte_start = group.0;
-        let byte_end = groups.get(index + 1).map_or(source_end, |next| next.0);
-        if byte_start < end && byte_end > start {
-            lo = lo.min(group.1);
-            hi = hi.max(group.2);
-        }
-    }
-    lo.is_finite().then_some((lo, hi))
-}
-
-fn run_overlap_rect(
-    tree: &FragmentTree,
-    node: NodeId,
-    item: &LineItem,
-    line_height: f32,
-    start: usize,
-    end: usize,
-) -> Option<PhysicalRect> {
-    let LineItem::TextRun {
-        node_id: Some(nid),
-        glyph_start,
-        glyph_len,
-        source_start,
-        source_end,
-        x,
-        y,
-        width,
-        ..
-    } = item
-    else {
-        return None;
-    };
-    if *nid != node {
-        return None;
-    }
-    let source_start = *source_start as usize;
-    let source_end = *source_end as usize;
-    if source_end <= start || source_start >= end {
-        return None;
-    }
-    let (x0, x1) = run_overlap_span(
-        tree,
-        *glyph_start,
-        *glyph_len,
-        *x,
-        *width,
-        source_end,
-        (start, end),
-    )?;
-    Some(rect(x0, *y, (x1 - x0).max(0.0), line_height))
-}
-
-fn line_range_rect(
-    tree: &FragmentTree,
-    node: NodeId,
-    line: &LineBox,
-    start: usize,
-    end: usize,
-) -> Option<PhysicalRect> {
-    let mut bounds = None;
-    for item in tree.line_items(line) {
-        if let Some(rect) = run_overlap_rect(tree, node, item, line.rect.height, start, end) {
-            bounds = union_optional(bounds, rect);
-        }
-    }
-    bounds
-}
-
-/// Per-line viewport-space rects covering `[start_byte, end_byte)` in a text node.
-pub fn text_range_rects(
-    tree: &FragmentTree,
-    node: NodeId,
-    start_byte: usize,
-    end_byte: usize,
-    scroll: &ScrollState,
-) -> Vec<PhysicalRect> {
-    if start_byte >= end_byte {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for frag_id in fragments_with_lines_for(tree, node) {
-        let Some(fragment) = tree.get(frag_id) else {
-            continue;
-        };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
-            continue;
-        };
-        for line in tree.lines_for(fragment) {
-            if let Some(local) = line_range_rect(tree, node, line, start_byte, end_byte) {
-                out.push(transform_local_rect(matrix, local));
-            }
-        }
-    }
-    out
 }
 
 fn inline_line_rect(tree: &FragmentTree, node: NodeId, line: &LineBox) -> Option<PhysicalRect> {
@@ -964,7 +845,7 @@ mod tests {
     use crate::query::{absolute_border_rect, bounding_client_rect};
     use crate::{BoxId, LayoutEngine};
     use wave_dom::Document;
-    use wave_text::bidi_segment::utf8_to_utf16_offset;
+    use wave_text::bidi_segment::{grapheme_boundaries, utf8_to_utf16_offset};
     use wave_text::TextContext;
 
     fn node(index: u32) -> NodeId {
@@ -1116,42 +997,6 @@ mod tests {
     }
 
     #[test]
-    fn text_range_rects_cover_subranges_per_line() {
-        let (doc, engine) = layout_html(
-            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
-             <div style='width:300px'>hello world</div></body></html>",
-        );
-        let div = doc
-            .query_selector(doc.root(), "div")
-            .expect("selector")
-            .expect("div");
-        let text = first_text_child(&doc, div);
-        let full = text_range_rects(engine.fragments(), text, 0, 11, engine.scroll());
-        assert_eq!(full.len(), 1);
-        assert!(full[0].width > 0.0);
-        let first = text_range_rects(engine.fragments(), text, 0, 5, engine.scroll());
-        assert_eq!(first.len(), 1);
-        assert!(first[0].width > 0.0 && first[0].width < full[0].width);
-        let second = text_range_rects(engine.fragments(), text, 6, 11, engine.scroll());
-        assert_eq!(second.len(), 1);
-        assert!(second[0].x > first[0].x);
-        assert!(text_range_rects(engine.fragments(), text, 4, 4, engine.scroll()).is_empty());
-
-        let (doc, engine) = layout_html(
-            "<!doctype html><html><head><style>body{margin:0;font-size:16px}</style></head><body>\
-             <div style='width:60px'>aaaa bbbb cccc dddd</div></body></html>",
-        );
-        let div = doc
-            .query_selector(doc.root(), "div")
-            .expect("selector")
-            .expect("div");
-        let text = first_text_child(&doc, div);
-        let len = doc.text(text).expect("text").len();
-        let wrapped = text_range_rects(engine.fragments(), text, 0, len, engine.scroll());
-        assert!(wrapped.len() >= 2, "rects={wrapped:?}");
-    }
-
-    #[test]
     fn inline_line_rects_cover_span_and_descendant_text() {
         let (doc, engine) = layout_html(
             "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
@@ -1244,7 +1089,9 @@ mod tests {
             let mut pen = 0.0;
             for (start, ch) in source.char_indices() {
                 let end = start + ch.len_utf8();
-                let range = text_range_rects(tree, text, start, end, scroll)[0];
+                let offsets = [start, end].map(|byte| utf8_to_utf16_offset(source, byte));
+                let offsets = offsets[0]..offsets[1];
+                let range = engine.text_rects(&doc, &TextContext::new(), text, offsets)[0];
                 let near = if is_rtl {
                     bounds.x + bounds.width - range.x - range.width
                 } else {

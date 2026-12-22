@@ -5,20 +5,18 @@
 //! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
 
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use wave_dom::arena::ChunkedArena;
 use wave_dom::NodeId;
 use wave_text::shape::ShapedGlyph;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
+use crate::context::ConstraintSpace;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
-
-/// Fragments whose content moved (`Some` names its new place) or left the tree (`None`) while
-/// evicted text was reshaped, kept so that one pass can correct every inline node of the page.
-pub type ReplacedFragments = FxHashMap<FragmentId, Option<FragmentId>>;
 
 const _: () = assert!(std::mem::size_of::<LayoutCacheEntry>() <= 56);
 const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
@@ -103,6 +101,22 @@ pub enum LineItem {
         before: f32,
     },
 }
+
+impl LineItem {
+    /// Whether this is the empty run that a `<br>` or a kept newline leaves at the end of its
+    /// line. It exists for its rect alone, and no font drew it.
+    pub fn is_newline(&self) -> bool {
+        matches!(
+            self,
+            Self::TextRun {
+                font_id: u32::MAX,
+                glyph_len: 0,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineBox {
     pub rect: PhysicalRect,
@@ -147,6 +161,7 @@ const FLAG_SKIPS_CONTENTS: u32 = 1 << 16;
 const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
 const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const FLAG_BASELINE_IN_CHILDREN: u32 = 1 << 19;
+const FLAG_CONTENT_MOVED: u32 = 1 << 20;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -308,6 +323,13 @@ impl Fragment {
     #[inline]
     pub fn set_float(&mut self, value: bool) {
         self.set_flag(FLAG_FLOAT, value);
+    }
+
+    /// Whether another box moved the content after the layout of this one, as a table does to align
+    /// its cells. The table does that again in the next pass, so the content of a copy moves twice.
+    #[inline]
+    pub fn has_moved_content(&self) -> bool {
+        self.flags & FLAG_CONTENT_MOVED != 0
     }
 
     #[inline]
@@ -532,6 +554,14 @@ impl Fragment {
     }
 }
 
+/// What belongs to text without lines: the boxes of its inline elements, which have it as parent
+/// but are not in its list of children, and every node that shows up in it.
+#[derive(Debug, Default)]
+struct EvictedText {
+    pieces: SmallVec<[FragmentId; 2]>,
+    nodes: SmallVec<[NodeId; 4]>,
+}
+
 /// Builder for [`Fragment`] allocation with cold fields stored in [`FragmentTree::rare`].
 #[derive(Clone, Copy, Debug)]
 pub struct FragmentInit {
@@ -695,6 +725,54 @@ impl Iterator for FragmentChildren<'_> {
     }
 }
 
+/// One registration of a node with the fragment that holds its text, and the fragment it took
+/// the place of. The log of them lets a rollback put the lookups back as they were.
+#[derive(Clone, Copy, Debug)]
+enum InlineChange {
+    Line(NodeId, Option<FragmentId>),
+    Extra(NodeId),
+    Letter(NodeId, Option<FragmentId>),
+    SplitPart(NodeId, Option<FragmentId>),
+}
+
+fn restore_entry(
+    entries: &mut FxHashMap<NodeId, FragmentId>,
+    node: NodeId,
+    before: Option<FragmentId>,
+) {
+    match before {
+        Some(fragment) => entries.insert(node, fragment),
+        None => entries.remove(&node),
+    };
+}
+
+fn remove_last<A>(lists: &mut FxHashMap<NodeId, SmallVec<A>>, node: NodeId)
+where
+    A: smallvec::Array<Item = FragmentId>,
+{
+    if let Some(list) = lists.get_mut(&node) {
+        list.pop();
+        if list.is_empty() {
+            lists.remove(&node);
+        }
+    }
+}
+
+/// What a container can no longer ask evicted text for, or give it again: the space it was laid out
+/// in, where its last line ends, and how far the container moved its lines since.
+#[derive(Clone, Debug)]
+pub(crate) struct EvictedLayout {
+    /// Text mostly has the same space as the text around it, so they share this one. A long page
+    /// would otherwise need more memory for the spaces than for the fragments.
+    pub(crate) space: Rc<ConstraintSpace>,
+    pub(crate) lines_end: f32,
+    pub(crate) shift: (f32, f32),
+}
+
+/// Spaces that new text is compared with. The cells of a table take turns with one for each
+/// column, so comparing with the last one alone would share nothing there.
+const RECENT_SPACES: usize = 32;
+
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -719,7 +797,7 @@ pub struct FragmentTree {
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
-    inline_node_log: Vec<NodeId>,
+    inline_log: Vec<InlineChange>,
     /// Fragments of floated first letters, by the text node they start. The rest of that text
     /// has its own fragment in `inline_node_fragment`, which holds one per node.
     letter_fragments: FxHashMap<NodeId, FragmentId>,
@@ -729,7 +807,13 @@ pub struct FragmentTree {
     split_parts: FxHashMap<NodeId, SmallVec<[FragmentId; 4]>>,
     ruby_annotations: FxHashMap<FragmentId, (f32, f32)>,
     inline_bottom_gaps: FxHashMap<FragmentId, f32>,
+    replaced: FxHashMap<FragmentId, Option<FragmentId>>,
+    has_evicted: bool,
+    checked_columns: FxHashSet<FragmentId>,
     alloc_order: Vec<FragmentId>,
+    evicted_text: FxHashMap<FragmentId, EvictedText>,
+    evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
+    recent_spaces: Vec<Rc<ConstraintSpace>>,
 }
 
 impl FragmentTree {
@@ -751,6 +835,7 @@ impl FragmentTree {
         fragment.set_fixed_position(init.is_fixed_position);
         fragment.set_inline_level(init.is_inline_level);
         fragment.set_payload(init.payload);
+        self.has_evicted |= matches!(init.payload, FragmentPayload::EvictedInline { .. });
         let border_local = fragment.border_local();
         let border_size = fragment.border_size();
         let ink = init.ink_overflow.unwrap_or(border_local);
@@ -808,30 +893,21 @@ impl FragmentTree {
     }
     fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
         let Some(node) = node_id else { return };
-        if self.node_first_fragment.get(&node) == Some(&id) {
-            let next = self.node_extra_fragments.get_mut(&node).and_then(|list| {
-                if list.is_empty() {
-                    None
-                } else {
-                    Some(list.remove(0))
-                }
-            });
-            match next {
-                Some(next) => {
-                    self.node_first_fragment.insert(node, next);
-                }
-                None => {
-                    self.node_first_fragment.remove(&node);
-                    self.node_extra_fragments.remove(&node);
-                }
+        let Some(list) = self.node_extra_fragments.get_mut(&node) else {
+            if self.node_first_fragment.get(&node) == Some(&id) {
+                self.node_first_fragment.remove(&node);
             }
             return;
+        };
+        // The list has the first fragment too, so what is left of it says which one is first now.
+        // A list of one goes, or a later removal of that one would bring an old fragment back.
+        list.retain(|candidate| *candidate != id);
+        let (first, is_single) = (list.first().copied(), list.len() < 2);
+        if is_single {
+            self.node_extra_fragments.remove(&node);
         }
-        if let Some(list) = self.node_extra_fragments.get_mut(&node) {
-            list.retain(|candidate| *candidate != id);
-            if list.is_empty() {
-                self.node_extra_fragments.remove(&node);
-            }
+        if let Some(first) = first {
+            self.node_first_fragment.insert(node, first);
         }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
@@ -1081,8 +1157,59 @@ impl FragmentTree {
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
-        self.inline_node_fragment.insert(node, fragment);
-        self.inline_node_log.push(node);
+        let before = self.inline_node_fragment.insert(node, fragment);
+        self.inline_log.push(InlineChange::Line(node, before));
+    }
+
+    /// Whether any fragment since the last layout had its text evicted. It can outlast them, so
+    /// only `false` says something about the tree: a search for evicted text finds none.
+    pub fn has_evicted(&self) -> bool {
+        self.has_evicted
+    }
+
+    /// Keep the space of evicted text, or of columns around some. Only the container knows it: a
+    /// cell is as wide as its column, and a float as its text.
+    pub(crate) fn keep_evicted_layout(
+        &mut self,
+        id: FragmentId,
+        space: &ConstraintSpace,
+        lines_end: f32,
+    ) {
+        let layout = EvictedLayout {
+            space: self.share_space(space.without_position()),
+            lines_end,
+            shift: (0.0, 0.0),
+        };
+        self.evicted_layouts.insert(id, layout);
+    }
+
+    fn share_space(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
+        let mut recent = self.recent_spaces.iter().rev();
+        if let Some(known) = recent.find(|known| ***known == space) {
+            return Rc::clone(known);
+        }
+        if self.recent_spaces.len() == RECENT_SPACES {
+            self.recent_spaces.remove(0);
+        }
+        let space = Rc::new(space);
+        self.recent_spaces.push(Rc::clone(&space));
+        space
+    }
+
+    pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
+        self.evicted_layouts.get(&id)
+    }
+
+    fn copy_evicted_layout(&mut self, src: &FragmentTree, src_id: FragmentId, id: FragmentId) {
+        if let Some(layout) = src.evicted_layouts.get(&src_id) {
+            self.evicted_layouts.insert(id, layout.clone());
+        }
+    }
+
+    /// Returns whether `columns` were not noted before. No text gets evicted between two layouts,
+    /// so one look at the text in them is enough for all reads until the next one.
+    pub(crate) fn note_checked_columns(&mut self, columns: FragmentId) -> bool {
+        self.checked_columns.insert(columns)
     }
 
     pub fn register_inline_node_extra(&mut self, node: NodeId, fragment: FragmentId) {
@@ -1096,19 +1223,93 @@ impl FragmentTree {
         let list = self.inline_node_extra.entry(node).or_default();
         if !list.contains(&fragment) {
             list.push(fragment);
+            self.inline_log.push(InlineChange::Extra(node));
         }
     }
 
     pub fn register_letter_node(&mut self, node: NodeId, fragment: FragmentId) {
-        self.letter_fragments.insert(node, fragment);
-        self.inline_node_log.push(node);
+        let before = self.letter_fragments.insert(node, fragment);
+        self.inline_log.push(InlineChange::Letter(node, before));
     }
 
     pub fn inline_fragment_for_node(&self, node: NodeId) -> Option<FragmentId> {
         let rest = self.inline_node_fragment.get(&node);
-        rest.or_else(|| self.letter_fragments.get(&node))
-            .or_else(|| self.split_parts(node).first())
-            .copied()
+        rest.and_then(|&id| self.current(id))
+            .or_else(|| self.current(*self.letter_fragments.get(&node)?))
+            .or_else(|| self.split_parts(node).first().copied())
+    }
+
+    /// The fragment that holds what layout put in `id`, which reshaping may have moved. There is
+    /// none once `id` left the tree, because its box was laid out again into another fragment.
+    fn current(&self, id: FragmentId) -> Option<FragmentId> {
+        let mut current = id;
+        while let Some(&moved) = self.replaced.get(&current) {
+            current = moved?;
+        }
+        Some(current)
+    }
+
+    /// Whether reshaping the text around `id` took it out of the tree. Its box was laid out again
+    /// into another fragment, which is the one to use.
+    pub fn is_detached(&self, id: FragmentId) -> bool {
+        matches!(self.replaced.get(&id), Some(None))
+    }
+
+    /// The box whose evicted text `id` stands in for a line of, if it is not a box of its own. An
+    /// inline element gets one for each line that it is on, as long as the lines are not there.
+    pub fn stand_in_owner(&self, id: FragmentId) -> Option<FragmentId> {
+        let fragment = self.get(id)?;
+        let owner = fragment.parent?;
+        let is_same_box = self.get(owner)?.box_id == fragment.box_id;
+        (is_same_box && fragment.node_id.is_some()).then_some(owner)
+    }
+
+    /// The fragment with the text of the box of `id`. A sticky box has a constraint in the slot for
+    /// lines, so it keeps them in an unnamed child for the same box.
+    pub fn text_fragment(&self, id: FragmentId) -> Option<FragmentId> {
+        let fragment = self.get(id)?;
+        if !matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
+            return Some(id);
+        }
+        self.children(id).find(|&child| {
+            self.get(child)
+                .is_some_and(|child| child.node_id.is_none() && child.box_id == fragment.box_id)
+        })
+    }
+
+    /// The fragment whose layout gives `id` its text. For the text of a sticky box that is the box
+    /// itself, because laying it out makes both.
+    pub(crate) fn text_owner(&self, id: FragmentId) -> FragmentId {
+        let parent = self.get(id).and_then(|fragment| fragment.parent);
+        let owner = parent.filter(|&parent| self.text_fragment(parent) == Some(id));
+        owner.unwrap_or(id)
+    }
+
+    /// Unregister the stand-ins of all text that got its lines since `before`. The lines place the
+    /// same inline elements, so a read would find each of those twice.
+    pub(crate) fn drop_stand_ins(&mut self, before: &FragmentMark) {
+        for index in before.inline_log..self.inline_log.len() {
+            let InlineChange::Line(node, _) = self.inline_log[index] else {
+                continue;
+            };
+            let fragments = self.fragments_for_node(node).iter().copied();
+            let outdated: SmallVec<[FragmentId; 2]> = fragments
+                .filter(|&id| self.is_outdated_stand_in(id))
+                .collect();
+            for id in outdated {
+                self.unregister_node(Some(node), id);
+            }
+        }
+    }
+
+    fn is_outdated_stand_in(&self, id: FragmentId) -> bool {
+        let Some(owner) = self.stand_in_owner(id) else {
+            return false;
+        };
+        let text = self.text_fragment(owner).and_then(|id| self.get(id));
+        let payload = text.map(Fragment::payload);
+        let is_evicted = matches!(payload, Some(FragmentPayload::EvictedInline { .. }));
+        self.is_detached(owner) || !is_evicted
     }
 
     /// Every fragment with lines of `node`, in text order. There are several only for a text node
@@ -1118,13 +1319,14 @@ impl FragmentTree {
         let parts = self.split_parts(node);
         let single = self.inline_node_fragment.get(&node);
         let single = single.filter(|_| parts.is_empty()).into_iter();
-        let is_line = |id: &&FragmentId| self.split_block_node(**id).is_none();
+        let is_line = |id: &FragmentId| self.split_block_node(*id).is_none();
         let extra = self.inline_node_extra.get(&node).into_iter().flatten();
         letter
             .chain(single)
-            .chain(parts.iter().filter(is_line))
-            .chain(extra)
             .copied()
+            .chain(parts.into_iter().filter(is_line))
+            .chain(extra.copied())
+            .filter_map(|id| self.current(id))
     }
 
     /// Record that `fragment` holds block children of the inline element `node`.
@@ -1149,6 +1351,11 @@ impl FragmentTree {
     /// Record a part of an inline element that blocks split. A box laid out again takes the
     /// place of its older fragment.
     pub fn register_split_part(&mut self, node: NodeId, fragment: FragmentId) {
+        let before = self.put_split_part(node, fragment);
+        self.inline_log.push(InlineChange::SplitPart(node, before));
+    }
+
+    fn put_split_part(&mut self, node: NodeId, fragment: FragmentId) -> Option<FragmentId> {
         let box_of = |id: FragmentId| self.fragments.get(id.index()).map(|part| part.box_id);
         let own_box = box_of(fragment);
         let parts = self.split_parts.get(&node).map(SmallVec::as_slice);
@@ -1157,20 +1364,21 @@ impl FragmentTree {
             .iter()
             .position(|&part| box_of(part) == own_box);
         let parts = self.split_parts.entry(node).or_default();
-        match older {
-            Some(index) => parts[index] = fragment,
-            None => parts.push(fragment),
-        }
-        self.inline_node_log.push(node);
+        let Some(index) = older else {
+            parts.push(fragment);
+            return None;
+        };
+        Some(std::mem::replace(&mut parts[index], fragment))
     }
 
     /// The parts of the inline element `node`, if blocks split it.
     #[inline]
-    pub fn split_parts(&self, node: NodeId) -> &[FragmentId] {
+    pub fn split_parts(&self, node: NodeId) -> SmallVec<[FragmentId; 4]> {
         if self.split_parts.is_empty() {
-            return &[];
+            return SmallVec::new();
         }
-        self.split_parts.get(&node).map_or(&[], SmallVec::as_slice)
+        let parts = self.split_parts.get(&node).into_iter().flatten();
+        parts.filter_map(|&id| self.current(id)).collect()
     }
 
     /// The inline element whose block children `fragment` holds.
@@ -1195,7 +1403,8 @@ impl FragmentTree {
             self.get(*id)
                 .is_some_and(|letter| letter.parent == fragment.parent)
         };
-        self.letter_fragments.values().copied().find(is_beside)
+        let letters = self.letter_fragments.values();
+        letters.filter_map(|&id| self.current(id)).find(is_beside)
     }
 
     pub fn mark(&self) -> FragmentMark {
@@ -1208,11 +1417,18 @@ impl FragmentTree {
             sticky: self.sticky_constraints.len(),
             grid: self.grid_infos.len(),
             columns: self.column_infos.len(),
-            inline_log: self.inline_node_log.len(),
+            inline_log: self.inline_log.len(),
         }
     }
 
     pub fn rollback(&mut self, mark: FragmentMark) {
+        // Undoing each registration, and not only dropping those of freed fragments, keeps a node
+        // that was laid out before the probe findable without a search through the whole tree.
+        while self.inline_log.len() > mark.inline_log {
+            if let Some(change) = self.inline_log.pop() {
+                self.undo_inline_change(change);
+            }
+        }
         while self.alloc_order.len() > mark.alloc_order {
             if let Some(id) = self.alloc_order.pop() {
                 if let Some(fragment) = self.fragments.get(id.index()) {
@@ -1224,6 +1440,7 @@ impl FragmentTree {
                 self.collapsed_margins.remove(&id);
                 self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
+                self.evicted_layouts.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -1234,26 +1451,20 @@ impl FragmentTree {
         self.sticky_constraints.truncate(mark.sticky);
         self.grid_infos.truncate(mark.grid);
         self.column_infos.truncate(mark.columns);
-        self.inline_node_extra.retain(|_, list| {
-            list.retain(|id| self.fragments.get(id.index()).is_some());
-            !list.is_empty()
-        });
-        // Only a node registered since the mark can point at a freed fragment. A flex container
-        // probes each absolute child, so a scan of the whole map here is one per child.
-        for node in self.inline_node_log.drain(mark.inline_log..) {
-            for map in [&mut self.inline_node_fragment, &mut self.letter_fragments] {
-                let stale = map
-                    .get(&node)
-                    .is_some_and(|frag| self.fragments.get(frag.index()).is_none());
-                if stale {
-                    map.remove(&node);
-                }
+    }
+
+    fn undo_inline_change(&mut self, change: InlineChange) {
+        match change {
+            InlineChange::Line(node, before) => {
+                restore_entry(&mut self.inline_node_fragment, node, before);
             }
-            if let Some(parts) = self.split_parts.get_mut(&node) {
-                parts.retain(|part| self.fragments.get(part.index()).is_some());
-                if parts.is_empty() {
-                    self.split_parts.remove(&node);
-                }
+            InlineChange::Letter(node, before) => {
+                restore_entry(&mut self.letter_fragments, node, before);
+            }
+            InlineChange::Extra(node) => remove_last(&mut self.inline_node_extra, node),
+            InlineChange::SplitPart(node, None) => remove_last(&mut self.split_parts, node),
+            InlineChange::SplitPart(node, Some(before)) => {
+                self.put_split_part(node, before);
             }
         }
     }
@@ -1277,13 +1488,82 @@ impl FragmentTree {
         Some((root, mapping))
     }
 
+    /// Find what a copy of evicted text needs. Only the tree of the last pass is copied from, so
+    /// one call per pass is enough and no layout has to keep the index up to date.
+    pub(crate) fn index_evicted_text(&mut self) {
+        let mut index: FxHashMap<FragmentId, EvictedText> = FxHashMap::default();
+        let evicted = |id: FragmentId| {
+            let payload = self.get(id)?.payload();
+            matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
+        };
+        for &id in &self.alloc_order {
+            let Some(fragment) = self.get(id) else {
+                continue;
+            };
+            let Some(text) = fragment.parent.and_then(evicted) else {
+                continue;
+            };
+            let last_child = self.get(text).and_then(|text| text.last_child);
+            if fragment.next_sibling.is_none() && last_child != Some(id) {
+                index.entry(text).or_default().pieces.push(id);
+            }
+        }
+        let nodes = self.inline_node_fragment.iter();
+        let nodes = nodes.map(|(&node, &id)| (node, id));
+        let parts = self.split_parts.iter();
+        let parts = parts.flat_map(|(&node, parts)| parts.iter().map(move |&id| (node, id)));
+        for (node, id) in nodes.chain(parts) {
+            if let Some(text) = self.current(id).and_then(evicted) {
+                index.entry(text).or_default().nodes.push(node);
+            }
+        }
+        self.evicted_text = index;
+    }
+
+    fn copy_evicted_text(&mut self, src: &FragmentTree, src_id: FragmentId, new_id: FragmentId) {
+        let Some(text) = src.evicted_text.get(&src_id) else {
+            return;
+        };
+        for piece in text.pieces.iter().filter_map(|&id| src.get(id)) {
+            self.push_fragment(Fragment {
+                parent: Some(new_id),
+                ..*piece
+            });
+        }
+        for &node in &text.nodes {
+            self.register_inline_node(node, new_id);
+            if src.split_parts(node).contains(&src_id) {
+                self.register_split_part(node, new_id);
+            }
+        }
+    }
+
+    /// Give the fragments the ids that their boxes have in a new box tree. A box without one keeps
+    /// the old id, which nothing reads: no cached layout is left of it or of a box around it.
+    pub(crate) fn renumber_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        for index in 0..self.fragments.len() as u32 {
+            if let Some(fragment) = self.fragments.get_mut(index) {
+                fragment.box_id = new_id(fragment.box_id).unwrap_or(fragment.box_id);
+            }
+        }
+        for item in &mut self.line_items {
+            match item {
+                LineItem::TextRun { generated_by, .. }
+                | LineItem::InlineBoxDecoration { generated_by, .. } => {
+                    *generated_by = generated_by.map(|id| new_id(id).unwrap_or(id));
+                }
+                LineItem::AtomicBox { .. } => {}
+            }
+        }
+    }
+
     fn copy_inline_extra_mappings(
         &mut self,
         src: &FragmentTree,
         mapping: &[(FragmentId, FragmentId)],
     ) {
         for (&node, list) in &src.inline_node_extra {
-            for &old in list {
+            for old in list.iter().filter_map(|&id| src.current(id)) {
                 if let Some(new) = map_fragment(mapping, old) {
                     self.register_inline_node_extra(node, new);
                 }
@@ -1358,9 +1638,12 @@ impl FragmentTree {
         match payload {
             FragmentPayload::None => {}
             FragmentPayload::EvictedInline { line_count } => {
+                self.has_evicted = true;
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::EvictedInline { line_count });
                 }
+                self.copy_evicted_text(src, src_id, new_id);
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::Sticky(index) => {
                 let Some(mut constraint) = src.sticky(index).copied() else {
@@ -1394,6 +1677,7 @@ impl FragmentTree {
                 if let Some(f) = self.get_mut(new_id) {
                     f.set_payload(FragmentPayload::Columns(new_index));
                 }
+                self.copy_evicted_layout(src, src_id, new_id);
             }
             FragmentPayload::LineRange { start, len } => {
                 // Atomic boxes are children of the fragment that owns their line. Pairing the
@@ -1441,7 +1725,7 @@ impl FragmentTree {
                     let is_extra = src
                         .inline_node_extra
                         .get(&node)
-                        .is_some_and(|list| list.contains(&src_id));
+                        .is_some_and(|list| list.iter().any(|&id| src.current(id) == Some(src_id)));
                     let is_split_part = src.split_parts(node).contains(&src_id);
                     if is_floated_letter {
                         self.register_letter_node(node, new_id);
@@ -1521,10 +1805,23 @@ impl FragmentTree {
                 crate::geometry::WritingMode::VerticalLr
                 | crate::geometry::WritingMode::SidewaysLr => (delta, 0.0),
             };
-        let Some(fragment) = self.get(frag_id) else {
+        let Some(fragment) = self.get_mut(frag_id) else {
             return;
         };
-        if let FragmentPayload::LineRange { start, len } = fragment.payload() {
+        fragment.set_flag(FLAG_CONTENT_MOVED, true);
+        if let Some(layout) = self.evicted_layouts.get_mut(&frag_id) {
+            layout.shift.0 += dx;
+            layout.shift.1 += dy;
+        }
+        self.shift_content(frag_id, (dx, dy));
+    }
+
+    /// Move the lines and the children of `id` within it. The text child of a sticky box is as
+    /// large as the box, so only the lines in it move.
+    pub(crate) fn shift_content(&mut self, id: FragmentId, (dx, dy): (f32, f32)) {
+        let text = self.text_fragment(id);
+        let payload = text.and_then(|text| self.get(text)).map(Fragment::payload);
+        if let Some(FragmentPayload::LineRange { start, len }) = payload {
             let start = start as usize;
             let end = start.saturating_add(len as usize).min(self.lines.len());
             for line_index in start..end {
@@ -1541,10 +1838,11 @@ impl FragmentTree {
                 }
             }
         }
-        let mut child = self.get(frag_id).and_then(|f| f.first_child);
+        let mut child = self.get(id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);
-            if let Some(child_frag) = self.get_mut(child_id) {
+            let moved = self.get_mut(child_id).filter(|_| text != Some(child_id));
+            if let Some(child_frag) = moved {
                 child_frag.border_rect.x += dx;
                 child_frag.border_rect.y += dy;
             }
@@ -1552,32 +1850,47 @@ impl FragmentTree {
         }
     }
 
-    /// Move the content of `new_id` into `old_id`. Inline nodes keep their old targets until the
-    /// caller passes `replaced` to [`Self::relink_inline_nodes`], once for all its blocks.
-    pub fn replace_fragment_content(
-        &mut self,
-        old_id: FragmentId,
-        new_id: FragmentId,
-        replaced: &mut ReplacedFragments,
-    ) {
+    /// Move the content of `new_id` into `old_id`, which keeps its box as its container left it.
+    /// Inline nodes find it through `replaced`, as correcting them visits the whole page each time.
+    pub fn replace_fragment_content(&mut self, old_id: FragmentId, new_id: FragmentId) {
         if old_id == new_id {
             return;
         }
         let (Some(old), Some(new)) = (self.get(old_id).copied(), self.get(new_id).copied()) else {
             return;
         };
-        let old_parent = old.parent;
-        let old_next = old.next_sibling;
-        let old_rect = old.border_rect;
-        let old_node = old.node_id;
-        let new_node = new.node_id;
-        self.detach_child_subtree(old.first_child, replaced);
-        if let Some(slot) = self.get_mut(old_id) {
-            *slot = new;
-            slot.parent = old_parent;
-            slot.next_sibling = old_next;
-            slot.border_rect = old_rect;
+        // Columns cut their text elsewhere once it has lines, so what reached out of them before
+        // does not count. Any other text overflows as it did, and can now also paint outside.
+        let is_columns = matches!(new.payload(), FragmentPayload::Columns(_));
+        let (mut ink, mut scroll) = if is_columns {
+            (old.border_local(), old.border_size())
+        } else {
+            (old.ink_overflow(self), old.scroll_overflow(self))
+        };
+        if new.flags & FLAG_CUSTOM_INK != 0 {
+            let inks = [ink, new.ink_overflow(self)].into_iter();
+            ink = crate::query::union_rects(inks).unwrap_or(ink);
         }
+        if new.flags & FLAG_CUSTOM_SCROLL != 0 {
+            let size = new.scroll_overflow(self);
+            scroll.width = scroll.width.max(size.width);
+            scroll.height = scroll.height.max(size.height);
+        }
+        self.detach_child_subtree(old.first_child);
+        if let Some(slot) = self.get_mut(old_id) {
+            slot.first_child = new.first_child;
+            slot.last_child = new.last_child;
+            slot.first_baseline = new.first_baseline;
+            slot.last_baseline = new.last_baseline;
+            slot.set_baseline_in_children(new.baseline_in_children());
+            // A sticky box has its constraint here and not its text. The old one is right, since
+            // the container of the new one was not there to resolve it against.
+            if !matches!(old.payload(), FragmentPayload::Sticky(_)) {
+                slot.set_payload(new.payload());
+            }
+        }
+        self.set_ink_overflow(old_id, ink);
+        self.set_scroll_overflow(old_id, scroll);
         let mut child = self.get(old_id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);
@@ -1586,62 +1899,15 @@ impl FragmentTree {
             }
             child = next;
         }
-        self.unregister_node(new_node, new_id);
-        if old_node != new_node {
-            self.unregister_node(old_node, old_id);
-            if let Some(node) = new_node {
-                self.register_node_fragment(node, old_id);
-            }
-        }
-        if let Some(transform) = self.transforms.remove(&new_id) {
-            self.transforms.insert(old_id, transform);
-        }
-        if let Some(perspective) = self.perspectives.remove(&new_id) {
-            self.perspectives.insert(old_id, perspective);
-            self.has_perspective = true;
-        }
-        if let Some(node) = self.split_blocks.remove(&new_id) {
-            self.split_blocks.insert(old_id, node);
-        }
-        replaced.insert(new_id, Some(old_id));
+        self.unregister_node(new.node_id, new_id);
+        self.transforms.remove(&new_id);
+        self.remove_perspective(new_id);
+        self.split_blocks.remove(&new_id);
+        self.evicted_layouts.remove(&new_id);
+        self.replaced.insert(new_id, Some(old_id));
     }
 
-    /// Point inline nodes at the fragments that now hold them. This visits every inline node of
-    /// the page, which is why it runs once per scroll and not once per reshaped block.
-    pub fn relink_inline_nodes(&mut self, replaced: &ReplacedFragments) {
-        if replaced.is_empty() {
-            return;
-        }
-        let relink = |fragment: &mut FragmentId| {
-            #[cfg(test)]
-            crate::lookup_steps::record();
-            match replaced.get(fragment) {
-                Some(Some(target)) => {
-                    *fragment = *target;
-                    true
-                }
-                Some(None) => false,
-                None => true,
-            }
-        };
-        self.inline_node_fragment
-            .retain(|_, fragment| relink(fragment));
-        self.letter_fragments.retain(|_, fragment| relink(fragment));
-        self.split_parts.retain(|_, parts| {
-            parts.retain(relink);
-            !parts.is_empty()
-        });
-        self.inline_node_extra.retain(|_, list| {
-            list.retain(relink);
-            !list.is_empty()
-        });
-    }
-
-    fn detach_child_subtree(
-        &mut self,
-        first: Option<FragmentId>,
-        replaced: &mut ReplacedFragments,
-    ) {
+    fn detach_child_subtree(&mut self, first: Option<FragmentId>) {
         let mut stack: Vec<FragmentId> = Vec::new();
         let mut child = first;
         while let Some(id) = child {
@@ -1662,7 +1928,8 @@ impl FragmentTree {
             self.transforms.remove(&id);
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
-            replaced.insert(id, None);
+            self.evicted_layouts.remove(&id);
+            self.replaced.insert(id, None);
         }
     }
 
@@ -1994,6 +2261,7 @@ pub struct LayoutCache {
     rare_free: Vec<u32>,
     index: FxHashMap<(BoxId, u64), u32>,
     by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
+    pass: u32,
 }
 impl LayoutCache {
     pub fn new() -> Self {
@@ -2011,7 +2279,31 @@ impl LayoutCache {
             .and_then(|slot| self.rare.get((slot.get() - 1) as usize));
         Some((entry, rare))
     }
+    /// Start a layout pass, which only has the fragments of the pass before it. An older entry has
+    /// a fragment id that belongs to nothing or to another box by now.
+    pub(crate) fn begin_pass(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
+    }
+    pub(crate) fn is_from_last_pass(&self, entry: &LayoutCacheEntry) -> bool {
+        entry.pass == self.pass.wrapping_sub(1)
+    }
+    /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
+    /// which would add up: a flex item gets another width each time that its list grows.
+    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        self.by_box.clear();
+        for ((box_id, hash), entry_index) in std::mem::take(&mut self.index) {
+            let entry = self.entries.get(entry_index);
+            let is_usable = entry.is_some_and(|entry| self.is_from_last_pass(entry));
+            let Some(box_id) = new_id(box_id).filter(|_| is_usable) else {
+                self.free_entry(entry_index);
+                continue;
+            };
+            self.index.insert((box_id, hash), entry_index);
+            self.by_box.entry(box_id).or_default().push(hash);
+        }
+    }
     pub fn insert(&mut self, box_id: BoxId, mut entry: LayoutCacheEntry, rare: Option<CachedRare>) {
+        entry.pass = self.pass;
         let hash = entry.constraint_hash;
         let key = (box_id, hash);
         if let Some(&entry_index) = self.index.get(&key) {
@@ -2039,13 +2331,15 @@ impl LayoutCache {
         let Some(hashes) = self.by_box.get(&box_id).cloned() else {
             return;
         };
+        let last_pass = self.pass.wrapping_sub(1);
         for hash in hashes {
             let Some(&entry_index) = self.index.get(&(box_id, hash)) else {
                 continue;
             };
             if let Some(entry) = self.entries.get_mut(entry_index) {
-                if entry.prev_frag_id == Some(old) {
+                if entry.prev_frag_id == Some(old) && entry.pass == last_pass {
                     entry.prev_frag_id = Some(new);
+                    entry.pass = self.pass;
                 }
             }
         }
@@ -2106,9 +2400,11 @@ impl LayoutCache {
         }
     }
     fn remove_entry(&mut self, box_id: BoxId, hash: u64) {
-        let Some(entry_index) = self.index.remove(&(box_id, hash)) else {
-            return;
-        };
+        if let Some(entry_index) = self.index.remove(&(box_id, hash)) {
+            self.free_entry(entry_index);
+        }
+    }
+    fn free_entry(&mut self, entry_index: u32) {
         let entry = self.entries.get_mut(entry_index);
         if let Some(slot) = entry.and_then(|entry| entry.rare_idx.take()) {
             self.release_rare(slot);
@@ -2142,8 +2438,7 @@ impl LayoutCache {
 mod tests {
     use super::{
         CachedRare, DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-        FragmentTree, LayoutCache, LineBox, LineItem, ReplacedFragments, StickyConstraint,
-        DEFAULT_CACHE_CAP,
+        FragmentTree, LayoutCache, LineBox, LineItem, StickyConstraint, DEFAULT_CACHE_CAP,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -2331,6 +2626,44 @@ mod tests {
         assert_eq!((cache.entries.len(), cache.rare.len()), (1, 1));
     }
     #[test]
+    fn layout_cache_forgets_fragments_of_older_passes() {
+        let mut cache = LayoutCache::new();
+        let fragment = |index| FragmentId::from_index(index).expect("fragment id");
+        let old = |hash| LayoutCacheEntry {
+            prev_frag_id: Some(fragment(3)),
+            ..entry(hash, 0.0)
+        };
+        let is_usable = |cache: &LayoutCache, id, hash| {
+            let entry = cache.lookup(box_id(id), hash).map(|(entry, _)| *entry);
+            entry.is_some_and(|entry| cache.is_from_last_pass(&entry))
+        };
+        cache.insert(box_id(1), old(7), None);
+        cache.begin_pass();
+        assert!(is_usable(&cache, 1, 7));
+        cache.insert(box_id(1), old(8), None);
+        cache.begin_pass();
+        assert!(!is_usable(&cache, 1, 7));
+        assert!(is_usable(&cache, 1, 8));
+
+        cache.remap_fragment(box_id(1), fragment(3), fragment(4));
+        let named = |hash| cache.lookup(box_id(1), hash).map(|(e, _)| e.prev_frag_id);
+        assert_eq!(
+            named(7),
+            Some(Some(fragment(3))),
+            "fragment 3 of an older tree"
+        );
+        assert_eq!(named(8), Some(Some(fragment(4))));
+        cache.begin_pass();
+        cache.insert(box_id(2), old(8), None);
+        cache.begin_pass();
+        cache.insert(box_id(3), old(8), None);
+        cache.keep_boxes(|id| (id != box_id(3)).then(|| box_id(id.index() + 1)));
+        assert_eq!(cache.len(), 1);
+        assert!(is_usable(&cache, 3, 8));
+        cache.invalidate_box(box_id(3));
+        assert!(cache.is_empty());
+    }
+    #[test]
     fn layout_cache_capacity_stays_bounded() {
         let mut cache = LayoutCache::new();
         let total = DEFAULT_CACHE_CAP + 16;
@@ -2442,9 +2775,9 @@ mod tests {
         ));
         tree.append_child(new, new_child);
         tree.register_inline_node(child_node, new);
-        let mut replaced = ReplacedFragments::default();
-        tree.replace_fragment_content(old, new, &mut replaced);
-        tree.relink_inline_nodes(&replaced);
+        tree.replace_fragment_content(old, new);
+        assert!(tree.is_detached(old_child));
+        assert!(!tree.is_detached(old) && !tree.is_detached(new_child));
         assert_eq!(tree.fragments_for_node(child_node), &[new_child]);
         assert_eq!(tree.inline_fragment_for_node(child_node), Some(old));
         assert_eq!(tree.fragments_for_node(old_node), &[old]);
@@ -2452,6 +2785,30 @@ mod tests {
             tree.get(old_child).map(|f| f.node_id),
             Some(Some(child_node))
         );
+    }
+
+    #[test]
+    fn replaced_content_leaves_the_box_as_its_container_made_it() {
+        let mut tree = FragmentTree::new();
+        let old = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        let new = tree.alloc_fragment(empty_fragment(1, Some(1)));
+        let child = tree.alloc_fragment(empty_fragment(2, Some(2)));
+        tree.append_child(new, child);
+        let padding = PhysicalEdges {
+            left: 7.0,
+            ..Default::default()
+        };
+        let place = rect(3.0, 4.0, 90.0, 150.0);
+        tree.get_mut(old).expect("old").border_rect = place;
+        tree.set_padding(old, padding);
+        tree.set_visibility_hidden(old, true);
+        tree.replace_fragment_content(old, new);
+        let fragment = tree.get(old).expect("old");
+        assert_eq!(fragment.border_rect, place);
+        assert_eq!(fragment.padding(&tree), padding);
+        assert!(fragment.visibility_hidden());
+        assert_eq!(tree.children(old).collect::<Vec<_>>(), [child]);
+        assert_eq!(tree.get(child).and_then(|child| child.parent), Some(old));
     }
 
     #[test]
@@ -2481,15 +2838,50 @@ mod tests {
         ));
         tree.append_child(new, keep_frag);
         tree.register_inline_node(keep_node, new);
-        let mut replaced = ReplacedFragments::default();
-        tree.replace_fragment_content(old, new, &mut replaced);
-        tree.relink_inline_nodes(&replaced);
+        tree.replace_fragment_content(old, new);
         for (node, frag) in detached_nodes {
             assert_eq!(tree.inline_fragment_for_node(node), None);
             assert!(tree.fragments_for_node(node).is_empty(), "frag {frag:?}");
         }
         assert_eq!(tree.inline_fragment_for_node(keep_node), Some(old));
         assert_eq!(tree.fragments_for_node(keep_node), &[keep_frag]);
+    }
+
+    #[test]
+    fn every_inline_lookup_follows_replaced_content() {
+        let mut tree = FragmentTree::new();
+        let [link, text, letter] = [5, 6, 7].map(|index| NodeId::from_index(index).expect("node"));
+        let [(old, old_child), (new, new_child)] = [(); 2].map(|()| {
+            let block = tree.alloc_fragment(empty_fragment(1, None));
+            let child = tree.alloc_fragment(empty_fragment(2, None));
+            tree.append_child(block, child);
+            tree.register_split_part(link, block);
+            tree.register_inline_node(text, block);
+            tree.register_inline_node_extra(text, child);
+            tree.register_letter_node(letter, child);
+            (block, child)
+        });
+        tree.replace_fragment_content(old, new);
+        assert!(tree.is_detached(old_child));
+        assert_eq!(tree.split_parts(link).as_slice(), [old]);
+        let lookup = |node| tree.inline_fragments_for_node(node).collect::<Vec<_>>();
+        assert_eq!(lookup(text), [old, new_child]);
+        assert_eq!(lookup(letter), [new_child]);
+    }
+
+    #[test]
+    fn a_node_forgets_its_fragments_in_any_order() {
+        let node = NodeId::from_index(7).expect("node");
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let mut tree = FragmentTree::new();
+            let ids = [0, 1, 2].map(|index| tree.alloc_fragment(empty_fragment(index, Some(7))));
+            let mut left = ids.to_vec();
+            for index in order {
+                tree.unregister_node(Some(node), ids[index]);
+                left.retain(|&id| id != ids[index]);
+                assert_eq!(tree.fragments_for_node(node), left, "{order:?}");
+            }
+        }
     }
 
     #[test]
@@ -2526,5 +2918,44 @@ mod tests {
         assert_eq!(tree.inline_fragments_for_node(node(8)).count(), 0);
         let left: Vec<FragmentId> = tree.inline_fragments_for_node(node(7)).collect();
         assert_eq!(left, [kept]);
+    }
+
+    #[test]
+    fn rollback_restores_split_parts_and_slices_in_order() {
+        let mut tree = FragmentTree::new();
+        let [link, text] = [7, 8].map(|index| NodeId::from_index(index).expect("node"));
+        let kept: Vec<FragmentId> = (0..3)
+            .map(|index| tree.alloc_fragment(empty_fragment(index, None)))
+            .collect();
+        for &part in &kept {
+            tree.register_split_part(link, part);
+            tree.register_inline_node_extra(text, part);
+        }
+        let mark = tree.mark();
+        for index in [1, 3, 1] {
+            let probe = tree.alloc_fragment(empty_fragment(index, None));
+            tree.register_split_part(link, probe);
+            tree.register_inline_node_extra(text, probe);
+        }
+        assert_eq!(tree.split_parts(link).len(), 4);
+        tree.rollback(mark);
+        assert_eq!(tree.split_parts(link).as_slice(), kept);
+        let slices: Vec<FragmentId> = tree.inline_fragments_for_node(text).collect();
+        assert_eq!(slices, kept);
+    }
+
+    #[test]
+    fn rollback_restores_the_mapping_a_probe_replaced() {
+        let mut tree = FragmentTree::new();
+        let kept = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let node = NodeId::from_index(7).expect("node");
+        tree.register_inline_node(node, kept);
+        let mark = tree.mark();
+        for index in 1..3 {
+            let probe = tree.alloc_fragment(empty_fragment(index, Some(index)));
+            tree.register_inline_node(node, probe);
+        }
+        tree.rollback(mark);
+        assert_eq!(tree.inline_fragment_for_node(node), Some(kept));
     }
 }

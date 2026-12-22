@@ -30,6 +30,7 @@ use crate::fragment::{
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, WritingMode,
 };
+use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{
     BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
 };
@@ -203,8 +204,7 @@ impl<'a> LayoutCtx<'a> {
             combine_cache_hash(space.layout_cache_hash(), style_hash),
             first_line_hash,
         );
-        let style_changed =
-            self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
+        let style_changed = self.cache_enabled && self.box_style_changed(node_id);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
         let clean = exclusions_empty
             && self.cache_enabled
@@ -216,7 +216,7 @@ impl<'a> LayoutCtx<'a> {
                 })
             });
         if clean {
-            if let Some(root) = self.try_cache_hit(box_id, cache_hash, style_id, space) {
+            if let Some(root) = self.try_cache_hit(box_id, cache_hash, space) {
                 return root;
             }
             if self.prev_fragments.is_some() {
@@ -282,6 +282,11 @@ impl<'a> LayoutCtx<'a> {
             self.layout_outside_marker(box_id, frag_id, space);
         }
         self.apply_style_flags(box_id, frag_id);
+        let payload = self.fragments.get(frag_id).map(Fragment::payload);
+        let is_columns = matches!(payload, Some(FragmentPayload::Columns(_)));
+        if is_columns && self.fragments.has_evicted() {
+            self.fragments.keep_evicted_layout(frag_id, space, 0.0);
+        }
         let added_uncontained_floats = exclusions.len() > exclusions_before;
         if self.cache_enabled
             && !self.suppress_cache
@@ -323,12 +328,9 @@ impl<'a> LayoutCtx<'a> {
                     content_height,
                     first_baseline,
                     last_baseline,
-                    min_content: 0.0,
-                    max_content: 0.0,
                     flags,
-                    style_id: style_id.0,
                     prev_frag_id: Some(frag_id),
-                    rare_idx: None,
+                    ..LayoutCacheEntry::default()
                 },
                 None,
             );
@@ -341,7 +343,6 @@ impl<'a> LayoutCtx<'a> {
         &mut self,
         box_id: BoxId,
         cache_hash: u64,
-        style_id: StyleId,
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
         let prev = self.prev_fragments?;
@@ -349,30 +350,20 @@ impl<'a> LayoutCtx<'a> {
             .cache
             .lookup(box_id, cache_hash)
             .map(|(entry, _)| *entry)?;
-        if entry.style_id != style_id.0 {
+        if !self.cache.is_from_last_pass(&entry) {
             return None;
         }
         self.try_reuse_cached(prev, entry, space)
     }
 
-    fn box_style_changed(
-        &self,
-        box_id: BoxId,
-        node_id: Option<wave_dom::NodeId>,
-        style_id: StyleId,
-        cache_hash: u64,
-    ) -> bool {
-        if let (Some(node), Some(doc)) = (node_id, self.doc) {
-            let style_dirty = doc
-                .links(node)
-                .is_some_and(|links| links.flags & wave_dom::TreeLinks::NODE_STYLE_DIRTY != 0);
-            if style_dirty || doc.is_layout_dirty(node) {
-                return true;
-            }
-        }
-        self.cache
-            .lookup(box_id, cache_hash)
-            .is_some_and(|(entry, _)| entry.style_id != style_id.0)
+    fn box_style_changed(&self, node_id: Option<wave_dom::NodeId>) -> bool {
+        let (Some(node), Some(doc)) = (node_id, self.doc) else {
+            return false;
+        };
+        let style_dirty = doc
+            .links(node)
+            .is_some_and(|links| links.flags & wave_dom::TreeLinks::NODE_STYLE_DIRTY != 0);
+        style_dirty || doc.is_layout_dirty(node)
     }
 
     fn layout_inline_dispatch(
@@ -406,12 +397,7 @@ impl<'a> LayoutCtx<'a> {
         let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
             let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
                 && space.keeps_inline_block(space.abs_block_y, entry.height);
-            let sliced = prev
-                .get(prev_id)
-                .and_then(|fragment| fragment.node_id)
-                .is_some_and(|node| prev.fragments_for_node(node).len() > 1);
-            prev.get(prev_id).is_some()
-                && !sliced
+            is_as_laid_out(prev, prev_id, &entry)
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
                 && entry.flags
@@ -1017,6 +1003,23 @@ fn symbol_marker_box(
         _ => return None,
     };
     Some((offset + SYMBOL_MARKER_GAP, size))
+}
+
+/// Whether other boxes at most moved the fragment after its layout. A table also stretches, aligns
+/// and pins its cells, and columns cut their blocks, so a copy is not what a layout returns.
+fn is_as_laid_out(prev: &FragmentTree, id: FragmentId, entry: &LayoutCacheEntry) -> bool {
+    let Some(fragment) = prev.get(id) else {
+        return false;
+    };
+    let is_sliced = fragment
+        .node_id
+        .is_some_and(|node| prev.fragments_for_node(node).len() > 1);
+    let is_close = |a: f32, b: f32| (a - b).abs() < LAYOUT_UNIT.0;
+    !is_sliced
+        && !fragment.has_moved_content()
+        && !matches!(fragment.payload(), FragmentPayload::Sticky(_))
+        && is_close(fragment.border_rect.width, entry.width)
+        && is_close(fragment.border_rect.height, entry.height)
 }
 
 fn combine_cache_hash(constraint_hash: u64, style_hash: u64) -> u64 {

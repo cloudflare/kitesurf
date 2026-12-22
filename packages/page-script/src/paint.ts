@@ -203,6 +203,24 @@ export function rectWithScrollOffset<R extends { x: number; y: number }>(rect: R
   };
 }
 
+// Rects as flat `x, y, width, height` numbers, moved from document to viewport coordinates. They
+// become doubles first, so that they equal what `rectWithScrollOffset` makes of the same rect.
+export function readViewportRects(
+  read: (dom: DomHandle) => Float32Array | undefined,
+): number[] | null {
+  const dom = geometryDom();
+  if (!dom) return null;
+  try {
+    const rects = read(dom);
+    if (!rects) return null;
+    const scroll = [state.scrollX, state.scrollY, 0, 0];
+    return Array.from(rects, (value, i) => value - scroll[i % scroll.length]);
+  } catch {
+    invalidatePaintDom();
+    return null;
+  }
+}
+
 export function documentScrollSize(): { width: number; height: number } {
   const paint = ensurePaintDom();
   if (!paint) return { width: state.paintViewportW, height: state.paintViewportH };

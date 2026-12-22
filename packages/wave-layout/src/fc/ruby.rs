@@ -391,6 +391,9 @@ pub fn layout_ruby(
     child_space.available.inline = used_inline;
     child_space.pct_inline = Some(used_inline);
     child_space.fixed_inline = Some(used_inline);
+    // Annotations are placed by the glyphs in both boxes, so far offscreen the lines stay too.
+    // Without them the paragraph around the ruby would be shorter than it is on screen.
+    child_space.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
     let mut layouts = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
         let extra = extra_annotations(&naturals[index]);
