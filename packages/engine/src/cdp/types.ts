@@ -354,6 +354,9 @@ export interface TargetState {
   // The url the page isolate was sealed with. Page.navigate moves target.url to the next
   // document before it retires the isolate, so writes from the isolate's unload use this url.
   pageScriptUrl?: string;
+  // The loader the page isolate belongs to. While loaderId names another one, a navigation is
+  // replacing the document or has failed, and the engine drops what the isolate reports.
+  pageScriptLoaderId?: string;
   pageSession?: PageSession;
   pageScriptLease: WorkerLease | null;
   // Detached about:blank holder being retired concurrently with Page.navigate prefetches,

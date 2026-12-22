@@ -558,6 +558,30 @@ function traverseNavigationHistory(target: TargetState, url: string, delta: unkn
   target.navigationHistoryIndex = index;
 }
 
+// The page knows which entries are its own document's and answers false for any other. A document
+// that a navigation is replacing is not asked: its report of the move would be dropped.
+async function traverseInDocument(
+  ctx: DispatchCtx,
+  target: TargetState,
+  index: number,
+): Promise<boolean> {
+  const dest = target.navigationHistory[index];
+  if (!dest || target.pageScriptLoaderId !== target.loaderId) return false;
+  const delta = index - target.navigationHistoryIndex;
+  try {
+    const reply = await withTimeout(
+      sessionOf(ctx, target).callIfLive.traverseHistory({ delta, url: dest.url }),
+      NAVIGATE_DRAIN_TIMEOUT_MS,
+      "traverse history",
+    );
+    return reply?.moved === true;
+  } catch {
+    // The page reports the move before its listeners run, and those can outlast the bound:
+    // loading the entry then would throw away the page they are rendering.
+    return target.navigationHistory[target.navigationHistoryIndex] === dest;
+  }
+}
+
 export function recordNavigationHistory(
   target: TargetState,
   url: string,
@@ -829,8 +853,9 @@ export const pageDomain = defineDomain("Page", {
       };
       if (indexOfEntry() === target.navigationHistoryIndex) return {};
       await saveCurrentHistoryScroll(ctx, target);
-      // Looked up again: the page can push while its scroll position is read, and a push at the
-      // limit shifts every index or drops this entry.
+      if (await traverseInDocument(ctx, target, indexOfEntry())) return {};
+      // Looked up again: the page can push while it answers, and a push at the limit shifts
+      // every index or drops this entry.
       const newIndex = indexOfEntry();
       const dest = target.navigationHistory[newIndex]!;
       target.navigationHistoryIndex = newIndex;
@@ -4903,6 +4928,7 @@ export function installUpstreamEventHandler(
 ): void {
   if (target.navigateGeneration === generation) {
     target.pageScriptUrl = url;
+    target.pageScriptLoaderId = target.loaderId;
     target.committedDocument = { url, referrerPolicy: target.docReferrerPolicy ?? null };
   }
   if (typeof stub.setUpstreamEventHandler !== "function") return;

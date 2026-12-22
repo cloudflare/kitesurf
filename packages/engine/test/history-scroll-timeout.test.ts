@@ -39,7 +39,7 @@ import { handlePage } from "../src/cdp/page.ts";
 import { NetworkEventTracker } from "../src/cdp/network-events.ts";
 import type { CdpRequest, TargetState } from "../src/cdp/types.ts";
 import { createCookieJar } from "../src/cookies.ts";
-import type { PageScriptStub } from "../src/eval/page-script.ts";
+import type { PageScriptStub, UpstreamEventHandler } from "../src/eval/page-script.ts";
 import type { SandboxOutboundOverride } from "../src/eval/outbound.ts";
 import { DynamicWorkerBudget } from "../src/eval/worker-budget.ts";
 import { LocalStorage } from "../src/state/local-storage.ts";
@@ -59,20 +59,47 @@ interface ScrollMetrics {
   scrollY: number;
 }
 
+interface HistoryMove {
+  delta: number;
+  url: string;
+}
+
 function fakePageScript(
   opts: {
     metrics?: ScrollMetrics;
     hangMetrics?: boolean;
     evaluate?: "record" | "hang";
+    traverse?: "move" | "move and hang" | "refuse" | "hang";
   } = {},
 ) {
   const evaluations: string[] = [];
+  const moves: HistoryMove[] = [];
+  let handler: UpstreamEventHandler | null = null;
+  const report = (kind: string, url: string, historyDelta?: number) =>
+    handler?.("kitesurf.navigatedWithinDocument", {
+      url,
+      kind,
+      navigationType: "historyApi",
+      previousUrl: "",
+      ...(historyDelta ? { historyDelta } : {}),
+    });
+  const traverse = async (move: HistoryMove) => {
+    moves.push(move);
+    const moved = opts.traverse?.startsWith("move") === true;
+    if (moved) report("traverse", move.url, move.delta);
+    if (opts.traverse?.endsWith("hang")) return new Promise<never>(() => {});
+    return { moved };
+  };
   const stub = {
+    setUpstreamEventHandler: (next: UpstreamEventHandler | null) => {
+      handler = next;
+    },
     navigate: async () => ({}),
     unload: async () => ({ console: [], cookieWrites: [] }),
     close: () => {},
     killIsolate: () => {},
-    queryDom: async (method: string) => {
+    queryDom: async (method: string, args: HistoryMove) => {
+      if (method === "traverseHistory") return traverse(args);
       if (method !== "layoutMetrics") return {};
       if (opts.hangMetrics) return new Promise<never>(() => {});
       return opts.metrics ?? { scrollX: 0, scrollY: 0 };
@@ -84,7 +111,7 @@ function fakePageScript(
     },
   };
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only the RPC verbs this path calls.
-  return { stub: stub as unknown as PageScriptStub, evaluations };
+  return { stub: stub as unknown as PageScriptStub, evaluations, moves, report };
 }
 
 function setup() {
@@ -220,5 +247,45 @@ describe("history scroll is restored within a bound", () => {
 
     expect(Date.now() - started).toBeLessThan(BOUNDED_WITHIN_MS);
     expect(h.target.url).toBe(FIRST);
+  });
+});
+
+describe("a history navigation to an entry of the same document", () => {
+  const ROUTE = `${FIRST}route`;
+  const asked: HistoryMove[] = [{ delta: -1, url: FIRST }];
+
+  async function goBack(traverse: "move" | "move and hang" | "refuse" | "hang", inFlight = false) {
+    const h = setup();
+    const page = h.install(FIRST, fakePageScript({ traverse }));
+    await h.navigate(FIRST);
+    page.report("pushState", ROUTE);
+    expect(h.target.url).toBe(ROUTE);
+    if (inFlight) h.target.loaderId = "a navigation that has not committed";
+    h.install(FIRST, fakePageScript());
+    const generation = h.target.navigateGeneration;
+
+    const started = Date.now();
+    await h.navigateToHistoryEntry(h.target.navigationHistory.find((e) => e.url === FIRST)!.id);
+
+    expect(Date.now() - started).toBeLessThan(BOUNDED_WITHIN_MS);
+    const current = h.target.navigationHistory[h.target.navigationHistoryIndex];
+    expect([h.target.url, current?.url]).toEqual([FIRST, FIRST]);
+    return { moves: page.moves, loaded: h.target.navigateGeneration !== generation };
+  }
+
+  it("keeps the document that moves", async () => {
+    expect(await goBack("move")).toEqual({ moves: asked, loaded: false });
+  });
+
+  it("keeps the document that moved but whose listeners outlast the bound", async () => {
+    expect(await goBack("move and hang")).toEqual({ moves: asked, loaded: false });
+  });
+
+  it.each(["refuse", "hang"] as const)("loads the entry on a %s answer", async (answer) => {
+    expect(await goBack(answer)).toEqual({ moves: asked, loaded: true });
+  });
+
+  it("does not ask a document that a navigation is replacing", async () => {
+    expect(await goBack("move", true)).toEqual({ moves: [], loaded: true });
   });
 });

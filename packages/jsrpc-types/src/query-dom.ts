@@ -392,6 +392,9 @@ export interface QueryDomMethods {
       contentHeight: number;
     };
   };
+  // Page.navigateToHistoryEntry: `moved` is false when the entry belongs to another document,
+  // which the engine then loads.
+  traverseHistory: { args: { delta: number; url: string }; result: { moved?: boolean } };
   setCdpDomActive: { args: { active: boolean }; result: { ok?: boolean } };
   setFrameContext: {
     args: { parentOrigin: string };
