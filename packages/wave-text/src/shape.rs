@@ -53,6 +53,9 @@ const _: () = assert!(size_of::<ShapedGlyph>() <= 28);
 
 /// Whether a cluster asks for emoji presentation: VS16, or a default-emoji base without VS15.
 pub fn emoji_presentation_for_text(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
     let mut has_emoji = false;
     for ch in text.chars() {
         match ch {
