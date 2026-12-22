@@ -1,0 +1,102 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import { expect, test } from "./harness";
+import { setContent } from "./set-content";
+
+const PAGE = `<!doctype html><style>
+  body { margin: 0; font: 20px/30px monospace }
+  #row { display: flex } #row > p { width: 200px }
+</style>
+<p id="a">
+      one
+      two <b>
+      three</b>
+      four
+    </p>
+<p id="b">one <br> two<br></p><p id="c">three</p>
+<pre id="d">a  b
+  c</pre>
+<p id="e">a&nbsp;&nbsp; b</p>
+<div id="row"><p id="left">
+      left side</p><p id="right">
+      right side</p></div>`;
+
+test("a selection gives the text that is rendered", async ({ page }) => {
+  await setContent(page, PAGE);
+  const texts = await page.evaluate(() => {
+    const byId = (id: string) => document.getElementById(id)!;
+    const selection = getSelection()!;
+    const read = (from: Node, start: number, to: Node, end: number) => {
+      selection.setBaseAndExtent(from, start, to, end);
+      return selection.toString();
+    };
+    const first = byId("a").firstChild as Text;
+    const bold = byId("a").querySelector("b")!.firstChild as Text;
+    const inFirst = (start: number, end: number) => read(first, start, first, end);
+    return {
+      word: inFirst(7, 10),
+      wordAndSpace: inFirst(7, 17),
+      spaceAndWord: inFirst(10, 20),
+      onlySpace: inFirst(10, 17),
+      restOfSpaceAndWord: inFirst(11, 20),
+      spaceBeforeElement: inFirst(17, first.length),
+      indentation: inFirst(0, 10),
+      acrossElements: read(first, 18, bold, 10),
+      paragraph: read(byId("a"), 0, byId("a"), byId("a").childNodes.length),
+      lineBreaks: read(byId("b"), 0, byId("b"), byId("b").childNodes.length),
+      breakAtEndOfBlock: read(byId("b"), 0, byId("c"), 1),
+      pre: read(byId("d"), 0, byId("d"), 1),
+      noBreakSpaces: read(byId("e"), 0, byId("e"), 1),
+    };
+  });
+  expect(texts).toEqual({
+    word: "one",
+    wordAndSpace: "one ",
+    spaceAndWord: " two",
+    onlySpace: " ",
+    restOfSpaceAndWord: "two",
+    spaceBeforeElement: "two ",
+    indentation: "one",
+    acrossElements: "wo thr",
+    paragraph: "one two three four",
+    lineBreaks: "one\ntwo\n",
+    breakAtEndOfBlock: "one\ntwo\n\nthree",
+    pre: "a  b\n  c",
+    noBreakSpaces: "a\u00a0\u00a0 b",
+  });
+});
+
+test("a drag selects the letters under the mouse", async ({ page, cdpSession }) => {
+  await setContent(page, PAGE);
+  const place = (id: string, offset: number) =>
+    page.evaluate(
+      (name: string, at: number) => {
+        const range = document.createRange();
+        range.setStart(document.getElementById(name)!.firstChild!, at);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.x + 2, y: rect.y + rect.height / 2 };
+      },
+      id,
+      offset,
+    );
+  const drag = async (id: string, from: number, to: number) => {
+    const [start, end] = [await place(id, from), await place(id, to)];
+    const left = { button: "left", buttons: 1, clickCount: 1 } as const;
+    await cdpSession.send("Input.dispatchMouseEvent", { type: "mousePressed", ...left, ...start });
+    await cdpSession.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...left, ...end });
+    const found = await page.evaluate(() => {
+      const selection = getSelection()!;
+      const owner = selection.anchorNode?.parentElement?.id;
+      return [owner, selection.anchorOffset, selection.focusOffset, selection.toString()];
+    });
+    const up = { ...left, buttons: 0 };
+    await cdpSession.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...up, ...end });
+    return found;
+  };
+  expect(await drag("a", 7, 19)).toEqual(["a", 7, 19, "one tw"]);
+  expect(await drag("a", 19, 8)).toEqual(["a", 19, 8, "ne tw"]);
+  expect(await drag("left", 8, 13)).toEqual(["left", 8, 13, "eft s"]);
+  expect(await drag("right", 8, 14)).toEqual(["right", 8, 14, "ight s"]);
+});

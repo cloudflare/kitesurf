@@ -264,20 +264,7 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        let anchor_offset = if doc.is_text_node(anchor_id) {
-            doc.text(anchor_id).map_or(anchor_offset as usize, |text| {
-                utf16_offset_to_byte(text, anchor_offset as usize)
-            })
-        } else {
-            anchor_offset as usize
-        };
-        let focus_offset = if doc.is_text_node(focus_id) {
-            doc.text(focus_id).map_or(focus_offset as usize, |text| {
-                utf16_offset_to_byte(text, focus_offset as usize)
-            })
-        } else {
-            focus_offset as usize
-        };
+        let (anchor_offset, focus_offset) = (anchor_offset as usize, focus_offset as usize);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             doc.set_dom_selection(anchor_id, anchor_offset, focus_id, focus_offset)
         }));

@@ -7,6 +7,7 @@
 use crate::borders_shadows::{build_contour_path_elliptical, CornerRadius};
 use crate::box_styles::{BoxStyles, PseudoBox};
 use crate::effects_replaced::{extract_mask_spec, pop_effects, push_effects, EffectLayerSpec};
+use crate::selected_text::{source_text, SourceText};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
@@ -19,6 +20,7 @@ use crate::{
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use style::properties::ComputedValues;
 use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
@@ -735,6 +737,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
 ) {
     let opacity = ctx.opacity.clamp(0.0, 1.0);
     let mut last_generated = None;
+    let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
     let mut decorations: Vec<(usize, usize)> = Vec::new();
     for line in tree.lines_for(frag) {
         let items = tree.line_items(line);
@@ -801,6 +804,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 if let Some(style) = resolve_text_run_style(ctx, generated, item) {
                     let effects = text_run_effects(ctx, items, line, item, generated);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
+                    let source = source_text(ctx.doc, item, wants_text, &mut last_source);
                     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
@@ -815,6 +819,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                             ctx,
                             style,
                             generated,
+                            source,
                             glyph_scratch,
                         );
                         if inline_pseudo.is_some() {
@@ -2053,6 +2058,7 @@ fn paint_text_run<S: PaintSink>(
     ctx: &LinePaintContext<'_>,
     style: ResolvedTextRunStyle,
     generated: Option<&GeneratedText>,
+    text: Option<&SourceText<'_>>,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let LineItem::TextRun {
@@ -2096,15 +2102,13 @@ fn paint_text_run<S: PaintSink>(
         .windows(2)
         .all(|pair| pair[0].cluster <= pair[1].cluster);
     let reverse_source = rtl && ascending && source.len() > 1;
-    let sel_range = ctx
-        .doc
-        .and_then(|doc| (*node_id).and_then(|id| selected_text_byte_range(doc, id)));
-    let mut sel_lo = f32::INFINITY;
-    let mut sel_hi = f32::NEG_INFINITY;
+    let selected = text.and_then(|text| text.selected_span(tree, item));
     glyph_scratch.clear();
     glyph_scratch.reserve(source.len());
     let mut pen = 0.0;
-    let mut prev = None;
+    // Glyphs of one cluster all draw the same letters. These end where the next cluster in reading
+    // order starts, which is the one before it in a right-to-left run.
+    let mut prev: Option<(u32, u32)> = None;
     let count = source.len();
     for index in 0..count {
         let glyph = if reverse_source {
@@ -2113,23 +2117,14 @@ fn paint_text_run<S: PaintSink>(
             &source[index]
         };
         let cluster = glyph.cluster;
-        let next = source.get(index + 1).map(|g| g.cluster);
-        let next = if rtl { prev } else { next };
-        let end = next
-            .map_or(se, |c| if c > cluster { c } else { se })
-            .max(cluster);
-        if let Some((sel_start, sel_end)) = sel_range {
-            extend_selection_span(
-                cluster as usize,
-                end as usize,
-                sel_start,
-                sel_end,
-                pen,
-                glyph.advance,
-                &mut sel_lo,
-                &mut sel_hi,
-            );
-        }
+        let next = if rtl {
+            prev.map(|(start, end)| if start == cluster { end } else { start })
+        } else {
+            let mut clusters = source[index..].iter().map(|g| g.cluster);
+            clusters.find(|&next| next != cluster)
+        };
+        let end = next.filter(|&next| next > cluster).unwrap_or(se);
+        let end = end.max(cluster);
         // The transform of a vertical run puts its origin on the baseline.
         let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
         glyph_scratch.push(PaintGlyph {
@@ -2140,7 +2135,7 @@ fn paint_text_run<S: PaintSink>(
             source_end: end,
         });
         pen += glyph.advance;
-        prev = Some(cluster);
+        prev = Some((cluster, end));
     }
     paint_text_run_selection(
         sink,
@@ -2160,13 +2155,11 @@ fn paint_text_run<S: PaintSink>(
             positive_or(*font_size_px, 16.0),
         ),
         vert,
-        sel_lo,
-        sel_hi,
+        &selected.unwrap_or_default(),
     );
     sink.set_glyph_run_style(Some(style.glyph_style));
-    let text_hint = ctx
-        .doc
-        .and_then(|doc| (*node_id).and_then(|id| doc.text(id)));
+    let wants_hint = sink.wants_text_run_hint();
+    let text_hint = text.filter(|_| wants_hint).and_then(SourceText::text);
     if let Some(bg) = text_clip_background(ctx, tree, frag, items, line, item, generated) {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(
@@ -2529,24 +2522,6 @@ const SELECT_ARROW_SPACE: f32 = 17.0;
 pub const PLACEHOLDER_COLOR: Rgba8 = Rgba8::new(117, 117, 117, 255);
 
 #[allow(clippy::too_many_arguments)]
-fn extend_selection_span(
-    g_start: usize,
-    g_end: usize,
-    sel_start: usize,
-    sel_end: usize,
-    pen: f32,
-    advance: f32,
-    sel_lo: &mut f32,
-    sel_hi: &mut f32,
-) {
-    let end = if g_end > g_start { g_end } else { g_start + 1 };
-    if g_start < sel_end && end > sel_start {
-        *sel_lo = sel_lo.min(pen);
-        *sel_hi = sel_hi.max(pen + advance);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn paint_text_run_selection<S: PaintSink>(
     sink: &mut S,
     bx: f32,
@@ -2554,124 +2529,18 @@ fn paint_text_run_selection<S: PaintSink>(
     line_start: f32,
     line_height: f32,
     vert: bool,
-    sel_lo: f32,
-    sel_hi: f32,
+    selected: &Range<f32>,
 ) {
-    if !sel_lo.is_finite() || sel_hi <= sel_lo {
+    let (start, length) = (selected.start, selected.end - selected.start);
+    if length <= 0.0 {
         return;
     }
     let highlight = if vert {
-        rect(line_start, by + sel_lo, line_height, sel_hi - sel_lo)
+        rect(line_start, by + start, line_height, length)
     } else {
-        rect(bx + sel_lo, line_start, sel_hi - sel_lo, line_height)
+        rect(bx + start, line_start, length, line_height)
     };
     sink.fill_rect(highlight.pixel_snapped(), SELECTION_HIGHLIGHT_COLOR);
-}
-
-fn dom_ancestor_path(doc: &Document, mut node: NodeId) -> Vec<NodeId> {
-    let mut path = Vec::new();
-    for _ in 0..4096 {
-        path.push(node);
-        let Some(parent) = doc.links(node).and_then(|links| links.parent) else {
-            break;
-        };
-        node = parent;
-    }
-    path.reverse();
-    path
-}
-
-fn child_index_in_parent(doc: &Document, parent: NodeId, target: NodeId) -> Option<usize> {
-    doc.children(parent)
-        .iter()
-        .position(|&child| child == target)
-}
-
-fn compare_boundary_points(
-    doc: &Document,
-    a: (NodeId, usize),
-    b: (NodeId, usize),
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if a.0 == b.0 {
-        return a.1.cmp(&b.1);
-    }
-    let path_a = dom_ancestor_path(doc, a.0);
-    let path_b = dom_ancestor_path(doc, b.0);
-    let common = path_a
-        .iter()
-        .zip(path_b.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if common == path_a.len() {
-        let idx = child_index_in_parent(doc, a.0, path_b[common]).unwrap_or(0);
-        return if a.1 <= idx {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-    }
-    if common == path_b.len() {
-        let idx = child_index_in_parent(doc, b.0, path_a[common]).unwrap_or(0);
-        return if b.1 <= idx {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if common == 0 {
-        return Ordering::Equal;
-    }
-    let parent = path_a[common - 1];
-    let idx_a = child_index_in_parent(doc, parent, path_a[common]).unwrap_or(0);
-    let idx_b = child_index_in_parent(doc, parent, path_b[common]).unwrap_or(0);
-    idx_a.cmp(&idx_b)
-}
-
-fn utf16_offset_to_byte(text: &str, utf16_offset: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        if units >= utf16_offset {
-            return byte_idx;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
-fn selected_text_byte_range(doc: &Document, text_node: NodeId) -> Option<(usize, usize)> {
-    use std::cmp::Ordering;
-    let selection = doc.text_selection()?;
-    let a = (selection.anchor, selection.anchor_offset);
-    let b = (selection.focus, selection.focus_offset);
-    let order = compare_boundary_points(doc, a, b);
-    if order == Ordering::Equal {
-        return None;
-    }
-    let (start, end) = if order == Ordering::Less {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let text = doc.text(text_node)?;
-    if text.is_empty() {
-        return None;
-    }
-    let sel_start = if start.0 == text_node {
-        utf16_offset_to_byte(text, start.1)
-    } else if compare_boundary_points(doc, start, (text_node, 0)) == Ordering::Greater {
-        return None;
-    } else {
-        0
-    };
-    let sel_end = if end.0 == text_node {
-        utf16_offset_to_byte(text, end.1)
-    } else if compare_boundary_points(doc, end, (text_node, 0)) == Ordering::Less {
-        return None;
-    } else {
-        text.len()
-    };
-    (sel_start < sel_end).then_some((sel_start, sel_end))
 }
 
 /// The chevron that marks a dropdown.

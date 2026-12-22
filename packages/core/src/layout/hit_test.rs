@@ -17,6 +17,7 @@ use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::HitTestResult;
+use wave_layout::FragmentId;
 
 use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
 use crate::wave_doc::WaveDoc;
@@ -612,6 +613,30 @@ pub(crate) fn form_control_caret(
     None
 }
 
+/// Give the text under a point its lines if it has none. A click can come right after a scroll or
+/// go to a place off the screen, and a caret goes between letters.
+fn shape_text_at(doc: &mut WaveDoc, point: PhysicalPoint) {
+    let WaveDoc {
+        dom, layout, text, ..
+    } = doc;
+    if !layout.fragments().has_evicted() {
+        return;
+    }
+    let hits = layout.hit_candidates(point);
+    let hits: Vec<FragmentId> = hits.map(|hit| hit.fragment_id).collect();
+    for id in hits {
+        layout.ensure_inline_shaped(dom, text, id);
+    }
+}
+
+/// The text node or text control at a document point, and the UTF-16 offset in it.
+/// The export has no test on the host, because its result needs a JS array.
+pub(crate) fn caret_at(doc: &mut WaveDoc, x: f32, y: f32) -> Option<(NodeId, usize)> {
+    let point = viewport_point(doc, x, y);
+    shape_text_at(doc, point);
+    form_control_caret(doc, x, y, point).or_else(|| doc.layout.caret_from_point(&doc.dom, point))
+}
+
 impl DomHandle {
     /// The element at a point in document coordinates. The shim adds the page
     /// scroll first, so a point below the fold is still an ordinary document
@@ -740,15 +765,10 @@ impl DomHandle {
             return JsValue::NULL;
         }
         self.ensure_layout();
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return JsValue::NULL,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return JsValue::NULL;
         };
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let point = viewport_point(&doc, x, y);
-            form_control_caret(&doc, x, y, point)
-                .or_else(|| doc.layout.caret_from_point(&doc.dom, point))
-        }));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| caret_at(&mut doc, x, y)));
         match result {
             Ok(Some((node, offset))) => {
                 let arr = js_sys::Array::new();

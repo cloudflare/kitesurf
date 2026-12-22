@@ -16,6 +16,7 @@ use style::values::computed::{
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::fragment::{Fragment, FragmentTree, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::query::RunText;
 use wave_layout::FragmentId;
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
@@ -1658,11 +1659,10 @@ fn text_node_is_visible_non_empty(
     let Some(full) = doc.text(text_node) else {
         return false;
     };
-    let slice = match range {
-        Some((start, end)) => full.get(start..end).unwrap_or(full),
-        None => full,
-    };
-    text_is_non_empty_for_empty_cells(slice, collapse)
+    let text = range.and_then(|_| RunText::of_node(doc, text_node));
+    let part = text.as_ref().zip(range);
+    let part = part.and_then(|(text, (start, end))| text.text().get(start..end));
+    text_is_non_empty_for_empty_cells(part.unwrap_or(full), collapse)
 }
 
 fn element_visibility_visible(doc: &Document, node: NodeId) -> bool {

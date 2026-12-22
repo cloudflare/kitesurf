@@ -138,6 +138,25 @@ fn pdf_glyph_runs_carry_the_text_they_were_shaped_from() {
 }
 
 #[test]
+fn pdf_text_has_the_letters_of_indented_markup() {
+    let texts = print_glyph_texts(
+        "<!DOCTYPE html><style>body{margin:0;font:20px 'Noto Sans'}b{font-weight:400}\
+         i{font-style:normal;text-transform:uppercase}</style>\
+         <p>\n        one\n        two <b>\n        three</b>\n        four</p>\
+         <p>\n        <i>\n        a\u{df}b\n        c</i></p>",
+    );
+    let shown: Vec<String> = texts
+        .runs
+        .iter()
+        .zip(&texts.ranges)
+        .map(|((_, text), ranges)| logical_text(text.as_ref().expect("text"), ranges))
+        .collect();
+    let all = shown.concat();
+    assert!(all.contains("one two three four"), "got {shown:?}");
+    assert!(all.contains("a\u{df}b c"), "got {shown:?}");
+}
+
+#[test]
 fn screenshots_record_no_glyph_text() {
     let dom = DomHandle::new("<p>office fine</p>", "https://test.example/");
     dom.set_viewport(300, 100);

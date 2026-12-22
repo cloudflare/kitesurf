@@ -109,6 +109,7 @@ mod scroll_size_fixes;
 mod scroll_table_client_box;
 mod select_label;
 mod select_listbox;
+mod selected_text;
 mod shared_svgs;
 mod sticky_reset;
 mod sticky_table;

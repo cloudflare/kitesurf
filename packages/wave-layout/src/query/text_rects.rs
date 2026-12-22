@@ -21,9 +21,9 @@ use super::{
     union_rects,
 };
 use crate::fc::inline::run_font_box;
-use crate::fragment::{FragmentGlyph, LineBox, LineItem};
+use crate::fragment::{FragmentGlyph, FragmentTree, LineBox, LineItem};
 use crate::geometry::PhysicalRect;
-use crate::style_extract::{extract_box_style, BoxStyle};
+use crate::style_extract::{extract_box_style, text_white_space, BoxStyle};
 use crate::{BoxId, LayoutEngine};
 
 #[cfg(test)]
@@ -31,7 +31,7 @@ mod tests;
 
 /// The text of a node with its white space collapsed, which is what text runs count in, and the
 /// byte of the node that each byte of it comes from.
-pub(crate) struct RunText<'a> {
+pub struct RunText<'a> {
     raw: &'a str,
     text: String,
     source_map: Vec<u32>,
@@ -48,10 +48,32 @@ impl<'a> RunText<'a> {
         }
     }
 
-    pub(crate) fn of_node(doc: &'a Document, node: NodeId) -> Option<Self> {
+    pub fn of_node(doc: &'a Document, node: NodeId) -> Option<Self> {
         let raw = doc.text(node)?;
-        let white_space = text_style(doc, node)?.white_space;
+        let white_space = doc.with_computed_style(flat_parent(doc, node)?, text_white_space)?;
         Some(Self::new(raw, white_space))
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// How far the letters in `range` of the runs reach along one of them, from its left or top.
+    /// A highlight gets the same ends as the rects of a DOM range over the same text.
+    pub fn span_in_run(
+        &self,
+        tree: &FragmentTree,
+        item: &LineItem,
+        range: &Range<usize>,
+    ) -> Option<Range<f32>> {
+        let run = Run::new(tree.glyphs(), item)?;
+        let start = range.start.max(run.source.start);
+        let end = range.end.min(run.source.end);
+        if start >= end {
+            return None;
+        }
+        let (from, length) = run.extent(&self.text, &(start..end));
+        Some(from..from + length)
     }
 
     fn run_offset(&self, byte: usize) -> usize {
@@ -61,7 +83,7 @@ impl<'a> RunText<'a> {
 
     /// The offsets in the runs for UTF-16 offsets in the node. A range that begins or ends inside
     /// a surrogate pair covers all of it, as half a character has no width.
-    fn run_range(&self, offsets: Range<usize>) -> Range<usize> {
+    pub fn run_range(&self, offsets: Range<usize>) -> Range<usize> {
         let start = utf16_to_utf8_offset(self.raw, offsets.start);
         if offsets.end <= offsets.start {
             let start = self.run_offset(start);
@@ -103,7 +125,7 @@ pub(crate) struct Run<'a> {
     font_size: f32,
     styled_by: Option<BoxId>,
     pub(crate) x: f32,
-    y: f32,
+    pub(crate) y: f32,
     pub(crate) width: f32,
     is_rtl: bool,
 }
@@ -245,13 +267,31 @@ impl<'a> Run<'a> {
         }
         carets
     }
+
+    /// How far `place` is from the run, both from the left or top of it. Where the direction of
+    /// the text changes, two runs have an end at one place, and the nearest run says which counts.
+    pub(crate) fn distance_to(&self, place: f32) -> f32 {
+        (-place).max(place - self.width).max(0.0)
+    }
+
+    /// The offset of the caret nearest to `place`. A click in a field and one on the page both
+    /// come here, so they agree on what is between two letters.
+    pub(crate) fn caret_near(&self, text: &str, place: f32) -> usize {
+        let distance = |(_, at): &(usize, f32)| (at - place).abs();
+        let carets = self.carets(text).into_iter();
+        let nearest = carets.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        nearest.map_or(self.source.start, |(offset, _)| offset)
+    }
 }
 
 fn share_before(text: &str, cluster: Range<usize>, offset: usize, round_up: bool) -> f32 {
     if offset <= cluster.start {
         return 0.0;
     }
-    let letters = grapheme_boundaries(text.get(cluster.clone()).unwrap_or_default());
+    // A soft hyphen that is not shown has no glyph, so it seems to be part of the letter before it.
+    // It must not take half of the width of that letter.
+    let text = text.get(cluster.clone()).unwrap_or_default();
+    let letters = grapheme_boundaries(text.trim_end_matches('\u{ad}'));
     let offset = offset - cluster.start;
     let before = if round_up {
         letters.partition_point(|&letter| (letter as usize) < offset)

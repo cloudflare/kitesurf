@@ -12,7 +12,7 @@ use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
     collect_stacking, fragment_to_viewport, mat_apply, mat_invert, origin,
     point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, scroll_metrics,
-    sticky_offset, transform_local_rect, union_rects, HitTestResult, RunText, ScrollState,
+    sticky_offset, transform_local_rect, union_rects, HitTestResult, Run, RunText, ScrollState,
     IDENTITY,
 };
 use crate::FragmentId;
@@ -296,141 +296,59 @@ pub(crate) fn hit_candidates<'a>(
         .flat_map(|(inline, base)| inline.into_iter().chain([base]))
 }
 
-fn glyph_groups(
-    tree: &FragmentTree,
-    glyph_start: u32,
-    glyph_len: u32,
-    run_x: f32,
-) -> Vec<(usize, f32, f32)> {
-    let start = glyph_start as usize;
-    let Some(end) = start.checked_add(glyph_len as usize) else {
-        return Vec::new();
-    };
-    let Some(glyphs) = tree.glyphs().get(start..end) else {
-        return Vec::new();
-    };
-    let mut groups: Vec<(usize, f32, f32)> = Vec::new();
-    let mut cursor = run_x;
-    for glyph in glyphs {
-        let advance = glyph.advance.max(0.0);
-        let x0 = cursor;
-        let x1 = cursor + advance;
-        cursor = x1;
-        let cluster = glyph.cluster as usize;
-        match groups.iter_mut().find(|group| group.0 == cluster) {
-            Some(group) => {
-                group.1 = group.1.min(x0);
-                group.2 = group.2.max(x1);
-            }
-            None => groups.push((cluster, x0, x1)),
-        }
-    }
-    groups.sort_by_key(|group| group.0);
-    groups
+fn has_vertical_lines(tree: &FragmentTree, fragment: &Fragment) -> bool {
+    let lines = tree.lines_for(fragment).iter();
+    let mut items = lines.flat_map(|line| tree.line_items(line));
+    let first = items.find_map(|item| match item {
+        LineItem::TextRun { is_vertical, .. } => Some(*is_vertical),
+        _ => None,
+    });
+    first == Some(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn offset_in_run(
-    tree: &FragmentTree,
-    glyph_start: u32,
-    glyph_len: u32,
-    run_x: f32,
-    run_width: f32,
-    source_start: usize,
-    source_end: usize,
-    is_rtl: bool,
-    local_x: f32,
-) -> usize {
-    let groups = glyph_groups(tree, glyph_start, glyph_len, run_x);
-    if groups.is_empty() {
-        let span = source_end.saturating_sub(source_start);
-        let ratio = if run_width > 0.0 {
-            ((local_x - run_x) / run_width).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        return source_start + (span as f32 * ratio).round() as usize;
-    }
-    let mut best_offset = source_start;
-    let mut best_dist = f32::INFINITY;
-    let mut consider = |x: f32, offset: usize| {
-        let dist = (x - local_x).abs();
-        if dist < best_dist {
-            best_dist = dist;
-            best_offset = offset;
-        }
-    };
-    for (cluster, x0, x1) in &groups {
-        if is_rtl {
-            consider(*x1, *cluster);
-        } else {
-            consider(*x0, *cluster);
-        }
-    }
-    let final_x = if is_rtl {
-        groups.last().map_or(run_x, |group| group.1)
-    } else {
-        groups.last().map_or(run_x + run_width, |group| group.2)
-    };
-    consider(final_x, source_end);
-    best_offset
-}
-
+/// A caret in `fragment`, and how far away the point is along the line. Boxes side by side have
+/// lines at the same height, so only that tells which of them the point is in.
 fn caret_in_fragment(
     tree: &FragmentTree,
     doc: &wave_dom::Document,
     fragment: &Fragment,
     lx: f32,
     ly: f32,
-) -> Option<(NodeId, usize)> {
-    let line = tree
-        .lines_for(fragment)
-        .iter()
-        .find(|line| ly >= line.rect.y && ly < line.rect.y + line.rect.height)?;
-    let mut best: Option<(f32, NodeId, usize)> = None;
-    for item in tree.line_items(line) {
+) -> Option<(f32, (NodeId, usize))> {
+    let is_vertical = has_vertical_lines(tree, fragment);
+    let line = tree.lines_for(fragment).iter().find(|line| {
+        let (at, start, size) = if is_vertical {
+            (lx, line.rect.x, line.rect.width)
+        } else {
+            (ly, line.rect.y, line.rect.height)
+        };
+        at >= start && at < start + size
+    })?;
+    let (along, box_length) = if is_vertical {
+        (ly, fragment.border_rect.height)
+    } else {
+        (lx, fragment.border_rect.width)
+    };
+    // A `<br>` leaves an empty run at the end of its line too, but it has no offsets, so the caret
+    // has to stay in the text beside it.
+    let runs = tree.line_items(line).iter().filter_map(|item| {
         let LineItem::TextRun {
             node_id: Some(node),
-            glyph_start,
-            glyph_len,
-            source_start,
-            source_end,
-            x,
-            width,
-            is_rtl,
             ..
         } = item
         else {
-            continue;
+            return None;
         };
-        // A `<br>` leaves an empty run at the end of its line too, but it has no offsets, so the
-        // caret has to stay in the text beside it.
-        if doc.text(*node).is_none() {
-            continue;
-        }
-        let clamped_x = lx.clamp(*x, *x + width);
-        let dist = (lx - clamped_x).abs();
-        let offset = offset_in_run(
-            tree,
-            *glyph_start,
-            *glyph_len,
-            *x,
-            *width,
-            *source_start as usize,
-            *source_end as usize,
-            *is_rtl,
-            clamped_x,
-        );
-        if best
-            .as_ref()
-            .is_none_or(|(best_dist, ..)| dist < *best_dist)
-        {
-            best = Some((dist, *node, offset));
-        }
-    }
-    let (_, node, offset) = best?;
+        doc.text(*node)?;
+        Some((*node, Run::new(tree.glyphs(), item)?))
+    });
+    let place = |run: &Run<'_>| along - if is_vertical { run.y } else { run.x };
+    let distance = |run: &Run<'_>| run.distance_to(place(run));
+    let (node, run) = runs.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))?;
     let text = RunText::of_node(doc, node)?;
-    Some((node, text.caret_offset(offset)))
+    let caret = text.caret_offset(run.caret_near(text.text(), place(&run)));
+    let from_box = (along - along.clamp(0.0, box_length.max(0.0))).abs();
+    Some((distance(&run).min(from_box), (node, caret)))
 }
 
 fn caret_in_letter_beside(
@@ -453,7 +371,8 @@ fn caret_in_letter_beside(
     if !rect_contains(bounds, crate::query::point(x, y)) {
         return None;
     }
-    caret_in_fragment(tree, doc, letter, x, y)
+    let (_, caret) = caret_in_fragment(tree, doc, letter, x, y)?;
+    Some(caret)
 }
 
 /// Locate the text node and UTF-16 caret offset under a viewport point.
@@ -466,6 +385,7 @@ pub fn caret_from_point(
     let root = tree.root()?;
     let mut order = Vec::new();
     collect_stacking(tree, root, &mut order);
+    let mut nearest: Option<(f32, (NodeId, usize))> = None;
     for &frag_id in order.iter().rev() {
         let Some(fragment) = tree.get(frag_id) else {
             continue;
@@ -486,12 +406,19 @@ pub fn caret_from_point(
             continue;
         };
         let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
-        if let Some(caret) = caret_in_fragment(tree, doc, fragment, lx, ly) {
-            let in_letter = caret_in_letter_beside(tree, doc, fragment, hit_point, scroll);
-            return in_letter.or(Some(caret));
+        let Some((away, caret)) = caret_in_fragment(tree, doc, fragment, lx, ly) else {
+            continue;
+        };
+        if nearest.is_some_and(|(least, _)| least <= away) {
+            continue;
+        }
+        let in_letter = caret_in_letter_beside(tree, doc, fragment, hit_point, scroll);
+        nearest = Some((away, in_letter.unwrap_or(caret)));
+        if away == 0.0 {
+            break;
         }
     }
-    None
+    nearest.map(|(_, caret)| caret)
 }
 
 fn text_run_rects_for_line(

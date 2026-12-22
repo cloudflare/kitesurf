@@ -1356,6 +1356,54 @@ function selTextStateAt(node: BoundaryNode | null) {
   return { selectable, mode, hidden: false };
 }
 
+function nodeText(node: NodeBase | null): string {
+  return node && typeof node.data === "string" ? node.data : "";
+}
+
+// The text node beside another one on its line. A line ends at a <br> and at the edge of a block,
+// and text that is not rendered is no part of it.
+function selTextBeside(node: NodeBase, forward: boolean): NodeBase | null {
+  let cur = node;
+  for (;;) {
+    let next: NodeBase | null = forward ? cur.nextSibling : cur.previousSibling;
+    if (!next) {
+      const parent: BoundaryNode | null = cur.parentNode;
+      if (!isElementNode(parent) || selIsBlockDisplay(selDisplayOf(parent))) return null;
+      cur = parent;
+      continue;
+    }
+    while (isElementNode(next)) {
+      const display = selDisplayOf(next);
+      if (next.tagName === "BR" || selIsBlockDisplay(display)) return null;
+      const child: NodeBase | null = forward ? next.firstChild : next.lastChild;
+      if (display === "none" || !child) break;
+      next = child;
+    }
+    if (isTextNode(next)) return next;
+    cur = next;
+  }
+}
+
+// Whether the line goes on beside a space at the edge of a range, so that the space is rendered.
+// One that follows another space collapses into it, and one at either end of a line is dropped.
+function selLineGoesOn(from: NodeBase, offset: number, forward: boolean): boolean {
+  let node: NodeBase | null = from;
+  let text = forward ? nodeText(from).slice(offset) : nodeText(from).slice(0, offset);
+  while (node) {
+    const { mode } = selTextStateAt(node.parentNode);
+    if (forward && mode === SEL_WHITESPACE_COLLAPSE) text = text.replace(/^[ \t\n\f\r]+/, "");
+    if (forward && mode === SEL_WHITESPACE_PRESERVE_BREAKS) text = text.replace(/^[ \t]+/, "");
+    if (text) {
+      const beside = text.charAt(forward ? 0 : text.length - 1);
+      const isKept = mode === SEL_WHITESPACE_PRESERVE && beside !== "\n";
+      return isKept || !/[ \t\n\f\r]/.test(beside);
+    }
+    node = selTextBeside(node, forward);
+    text = nodeText(node);
+  }
+  return false;
+}
+
 function selRenderedRangeText(range: AbstractRangeImpl): string {
   const sN = rangeBounds(range).startContainer;
   const sO = rangeBounds(range).startOffset;
@@ -1370,6 +1418,9 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
   let pendingSpace = false;
   let atLineStart = true;
   let pendingBreaks = 0;
+  let afterBr = false;
+  let firstSpace: [NodeBase, number] | null = null;
+  let lastText: [NodeBase, number] | null = null;
 
   const flushBreaks = () => {
     if (pendingBreaks > 0) {
@@ -1378,8 +1429,16 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     }
     pendingBreaks = 0;
   };
+  // Before the first character only the text in front of the range tells whether a line starts,
+  // and with it whether the space is rendered.
+  const startsLine = () =>
+    out ? atLineStart : !firstSpace || !selLineGoesOn(firstSpace[0], firstSpace[1], false);
+  const holdSpace = (node: NodeBase, offset: number) => {
+    if (!pendingSpace) firstSpace = [node, offset];
+    pendingSpace = true;
+  };
   const flushSpace = () => {
-    if (pendingSpace && !atLineStart) out += " ";
+    if (pendingSpace && !startsLine()) out += " ";
     pendingSpace = false;
   };
   const pushChar = (ch: string) => {
@@ -1387,12 +1446,14 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     flushSpace();
     out += ch;
     atLineStart = false;
+    afterBr = false;
   };
   const newline = () => {
     pendingSpace = false;
     flushBreaks();
     out += "\n";
     atLineStart = true;
+    afterBr = false;
   };
   // Adjacent blocks share one boundary, but a selection emits no newline
   // before its first character (selection/addRange.htm,
@@ -1402,9 +1463,19 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     const hadSpace = pendingSpace;
     pendingSpace = false;
     if (out.length === 0 && !hadSpace) return;
-    pendingBreaks = Math.max(pendingBreaks, count);
+    // A <br> at the end of a block already ended its last line, so the block adds only what
+    // separates it from the next one.
+    pendingBreaks = Math.max(pendingBreaks, afterBr ? count - 1 : count);
   };
-  const emitText = (data: string, mode: number, selectable: boolean) => {
+  const emitText = (
+    node: NodeBase,
+    from: number,
+    to: number,
+    mode: number,
+    selectable: boolean,
+  ) => {
+    const data = nodeText(node).slice(from, to);
+    lastText = [node, from + data.length];
     if (!selectable) {
       // A deferred space belongs before the excluded subtree, not after it.
       flushSpace();
@@ -1417,11 +1488,11 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
         ch = "\n";
       }
       if (mode === SEL_WHITESPACE_COLLAPSE) {
-        if (ch === " " || ch === "\t" || ch === "\n" || ch === "\f") pendingSpace = true;
+        if (ch === " " || ch === "\t" || ch === "\n" || ch === "\f") holdSpace(node, from + i);
         else pushChar(ch);
       } else if (mode === SEL_WHITESPACE_PRESERVE_BREAKS) {
         if (ch === "\n") newline();
-        else if (ch === " " || ch === "\t") pendingSpace = true;
+        else if (ch === " " || ch === "\t") holdSpace(node, from + i);
         else pushChar(ch);
       } else if (ch === "\n") {
         newline();
@@ -1431,12 +1502,17 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     }
   };
 
+  const finish = () => {
+    const ends = pendingSpace && pendingBreaks === 0 ? lastText : null;
+    if (ends && selLineGoesOn(ends[0], ends[1], true)) flushSpace();
+    return out;
+  };
+
   if (isTextNode(ca)) {
     const state = selTextStateAt(ca.parentNode);
     if (state.hidden) return "";
-    const data = typeof ca.data === "string" ? ca.data : "";
-    emitText(data.slice(sO, eO), state.mode, state.selectable);
-    return out;
+    emitText(ca, sO, eO, state.mode, state.selectable);
+    return finish();
   }
 
   const rootState = isElementNode(ca)
@@ -1462,8 +1538,8 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
       if (isStart) collecting = true;
       if (isEnd) done = true;
       if (collecting) {
-        const data = typeof node.data === "string" ? node.data : "";
-        emitText(data.slice(isStart ? sO : 0, isEnd ? eO : data.length), mode, selectable);
+        const to = isEnd ? eO : nodeText(node).length;
+        emitText(node, isStart ? sO : 0, to, mode, selectable);
       }
       return;
     }
@@ -1475,6 +1551,10 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     const el = node;
     const display = selDisplayOf(el);
     if (display === "none" || selStyleValue(el, "content-visibility") === "hidden") return;
+    if (collecting && selectable && el.tagName === "BR") {
+      newline();
+      afterBr = true;
+    }
     const userSelect = selUserSelectOf(el);
     const childSelectable =
       userSelect === "none"
@@ -1499,7 +1579,7 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
   for (let i = 0; kids && i < kids.length && !done; i++) {
     walk(kids[i], rootState.selectable, rootState.mode);
   }
-  return out;
+  return finish();
 }
 
 // Selection.modify walks a DOM-derived text stream because this shim has no line boxes.

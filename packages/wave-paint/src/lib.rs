@@ -13,6 +13,7 @@ pub mod effects_replaced;
 pub mod fieldset;
 pub mod ksc0_sink;
 mod reference_filter;
+mod selected_text;
 pub mod stacking;
 pub mod style_extract;
 mod text_field;
@@ -447,6 +448,13 @@ pub trait PaintSink {
     fn draw_image_node(&mut self, _node: NodeId, _rect: PhysicalRect, _src: &str) -> bool {
         false
     }
+    /// Whether the sink writes the text of runs, as a PDF does. Finding it means collapsing the
+    /// white space of a whole node, which no picture needs.
+    fn wants_text_run_hint(&self) -> bool {
+        false
+    }
+    /// The text that the source offsets of the next run count in.
+    /// It is the text of a node with its white space collapsed.
     fn begin_text_run_hint(&mut self, _text: &str) {}
     fn end_text_run_hint(&mut self) {}
     /// How far the baseline of a control's label sits below the middle of its line, when the font
@@ -4022,6 +4030,15 @@ mod tests {
              <td class='v'>&nbsp;</td>\
              </tr></table></body></html>",
             viewport(),
+        );
+        let indented = paint_html(
+            "<!doctype html><style>table{border-collapse:separate;empty-cells:hide}\
+             td{background:rgb(0,128,0)}</style><table><tr><td>\n        x</td></tr></table>",
+            viewport(),
+        );
+        assert!(
+            indented.fills.iter().any(|(_, c)| *c == green),
+            "a cell with indented text is not empty"
         );
         assert!(
             !sink.fills.iter().any(|(_, c)| *c == red),

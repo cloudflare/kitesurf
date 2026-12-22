@@ -1618,6 +1618,10 @@ impl PaintSink for WaveRecordingSink<'_> {
         false
     }
 
+    fn wants_text_run_hint(&self) -> bool {
+        self.scene.wants_glyph_text()
+    }
+
     fn begin_text_run_hint(&mut self, text: &str) {
         self.text_hint = Some(text.to_owned());
     }

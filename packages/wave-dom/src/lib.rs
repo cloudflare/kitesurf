@@ -337,7 +337,8 @@ pub struct PiData {
     pub data: String,
 }
 
-/// A DOM selection anchored at two node/offset boundary points.
+/// A DOM selection anchored at two node/offset boundary points. Offsets in text count UTF-16 code
+/// units, as those of a range do, so nobody has to know where one came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextSelection {
     pub anchor: NodeId,

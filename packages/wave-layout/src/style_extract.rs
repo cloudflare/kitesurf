@@ -2407,7 +2407,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if justify_self_flags.contains(AlignFlags::SAFE) {
         flags |= FLAG_SAFE_JUSTIFY_SELF;
     }
-    let white_space_value = white_space_mode(text.white_space_collapse, text.text_wrap_mode);
+    let white_space_value = text_white_space(cv);
     if text.text_transform.contains(TextTransform::UPPERCASE) {
         flags |= FLAG_TEXT_TRANSFORM_UPPERCASE;
     } else if text.text_transform.contains(TextTransform::LOWERCASE) {
@@ -4373,6 +4373,13 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
 }
 
 map_fn!(grid_line(value: &StyloGridLine) -> GridLine; _ if value.is_auto() => GridLine::Auto, _ if value.is_span => GridLine::Span(value.line_num.clamp(0, u16::MAX as i32) as u16), _ if value.line_num != 0 => GridLine::Line(value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16), _ => GridLine::Auto);
+
+/// How the text of an element treats its white space. This is all that maps between the text of a
+/// node and its runs, and far cheaper to read than a whole `BoxStyle`.
+pub(crate) fn text_white_space(cv: &ComputedValues) -> WhiteSpaceMode {
+    let text = cv.get_inherited_text();
+    white_space_mode(text.white_space_collapse, text.text_wrap_mode)
+}
 
 fn white_space_mode(collapse: WhiteSpaceCollapse, wrap: TextWrapMode) -> WhiteSpaceMode {
     match (collapse, wrap) {
