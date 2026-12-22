@@ -7,6 +7,7 @@
 mod arena;
 pub use arena::{ChunkArena, ChunkMark};
 pub(crate) use arena::trim_list;
+mod constants;
 mod source_text;
 
 use crate::atom::Atom;
