@@ -634,8 +634,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         Some(content_i),
         None,
         gap_c,
-    )
-    .max(area_extent(style, Axis::Columns));
+    );
+    let nc = if inherited_c.is_some() {
+        nc
+    } else {
+        nc.max(area_extent(style, Axis::Columns))
+    };
     let nr = track_count(
         &style.grid_template_rows,
         space.subgrid_rows.as_ref(),
@@ -643,8 +647,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         row_max_basis,
         row_min_basis,
         gap_r,
-    )
-    .max(area_extent(style, Axis::Rows));
+    );
+    let nr = if inherited_r.is_some() {
+        nr
+    } else {
+        nr.max(area_extent(style, Axis::Rows))
+    };
     let mut col_defs = expanded_tracks(
         &style.grid_template_columns,
         Some(content_i),
@@ -662,12 +670,20 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
     let row_auto = auto_repeat_iterations(style, Axis::Rows, row_defs.len());
     let mut col_names = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
-        subgrid_line_names(style, Axis::Columns, nc)
+        if inherited_c.is_some() {
+            subgrid_line_names(style, Axis::Columns, nc)
+        } else {
+            vec![Vec::new(); nc.saturating_add(1)]
+        }
     } else {
         axis_line_names(style, Axis::Columns, col_defs.len(), col_auto)
     };
     let mut row_names = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
-        subgrid_line_names(style, Axis::Rows, nr)
+        if inherited_r.is_some() {
+            subgrid_line_names(style, Axis::Rows, nr)
+        } else {
+            vec![Vec::new(); nr.saturating_add(1)]
+        }
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
@@ -1708,8 +1724,8 @@ fn contribution(
             && effective(s.align_self, align_items, false) == AlignValue::Stretch
             && auto_count(m.block_start, m.block_end) == 0
     });
-    if let Some(area) = stretched {
-        let height = (area - mb - pb.block_start - pb.block_end).max(0.0);
+    let stretched_b = stretched.map(|area| (area - mb - pb.block_start - pb.block_end).max(0.0));
+    if let Some(height) = stretched_b {
         measure_space.pct_block = Some(height);
         measure_space.definite_block = true;
     }
@@ -1809,7 +1825,7 @@ fn contribution(
         .resolve(block_basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset_b));
-    if let (Some(r), true, Some(b)) = (ratio, width_auto, preferred_b) {
+    if let (Some(r), true, Some(b)) = (ratio, width_auto, preferred_b.or(stretched_b)) {
         let transferred = inline_from_block(b, r, mode).max(0.0);
         minc = minc.max(transferred).min(max_i);
         maxc = maxc.max(transferred).max(minc).min(max_i);

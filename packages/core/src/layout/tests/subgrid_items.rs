@@ -884,3 +884,202 @@ fn subgrid_min_content_width_resolves_percentage_columns_against_basis() {
     assert_close(r[2][2], 25.0);
     assert_close(r[2][0] - r[0][0], 25.0);
 }
+
+fn aspect_html() -> &'static str {
+    "\
+        <style>\
+        body{margin:0}\
+        .grid{display:inline-grid;grid-template-columns:auto;\
+        grid-template-rows:100px;justify-content:start;margin-right:4px}\
+        .grid.auto{grid-template-rows:auto}\
+        .sg{display:grid;grid-template-columns:subgrid;grid-template-rows:subgrid}\
+        .st{aspect-ratio:1/1;align-self:stretch}\
+        .pc{aspect-ratio:1/1;height:100%}\
+        .two{grid-template-columns:auto auto}\
+        .rs{grid-column:2;width:10px;height:100px}\
+        </style>\
+        <div class=\"grid\" id=\"g1\"><div class=\"sg\" id=\"s1\">\
+        <div class=\"st\" id=\"c1\"></div></div></div>\
+        <div class=\"grid\" id=\"g2\"><div class=\"sg\" id=\"s2\">\
+        <div class=\"pc\" id=\"c2\"></div></div></div>\
+        <div class=\"grid two auto\" id=\"g3\"><div class=\"sg\" id=\"s3\">\
+        <div class=\"st\" id=\"c3\"></div><div class=\"rs\" id=\"r3\"></div>\
+        </div></div>\
+        <div class=\"grid two\" id=\"g4\"><div id=\"c4\" class=\"st\"></div>\
+        <div class=\"rs\" id=\"r4\"></div></div>"
+}
+
+#[test]
+fn subgrid_stretched_aspect_ratio_transfers_row_size() {
+    let html = aspect_html();
+    let r = rects(html, "#g1, #s1, #c1");
+    for item in &r {
+        assert_close(item[2], 100.0);
+        assert_close(item[3], 100.0);
+    }
+    let r = rects(html, "#g4, #c4");
+    assert_close(r[0][2], 110.0);
+    assert_close(r[0][3], 100.0);
+    assert_close(r[1][2], 100.0);
+    assert_close(r[1][3], 100.0);
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .grid{display:inline-grid;grid-template-columns:auto;\
+        grid-template-rows:100px;justify-content:start;margin-right:4px}\
+        .grid.h50{grid-template-rows:50px}\
+        .sg{display:grid;grid-template-columns:subgrid;grid-template-rows:subgrid}\
+        .st{aspect-ratio:1/1;align-self:stretch}\
+        .sp{aspect-ratio:1/1;align-self:start}\
+        .hh{aspect-ratio:1/1;height:40px}\
+        .ww{aspect-ratio:1/1;width:40px}\
+        </style>\
+        <div class=\"grid\" id=\"g1\"><div class=\"sg\" id=\"s1\">\
+        <div class=\"sp\" id=\"c1\"></div></div></div>\
+        <div class=\"grid\" id=\"g2\"><div class=\"sg\" id=\"s2\">\
+        <div class=\"hh\" id=\"c2\"></div></div></div>\
+        <div class=\"grid h50\" id=\"g3\"><div class=\"sg\" id=\"s3\">\
+        <div class=\"st\" id=\"c3\"></div></div></div>\
+        <div class=\"grid\" id=\"g4\"><div class=\"sg\" id=\"s4\">\
+        <div class=\"ww\" id=\"c4\"></div></div></div>";
+    let r = rects(html, "#g3, #s3, #c3");
+    for item in &r {
+        assert_close(item[2], 50.0);
+        assert_close(item[3], 50.0);
+    }
+    let r = rects(html, "#g1");
+    assert_close(r[0][2], 0.0);
+}
+
+#[test]
+fn subgrid_areas_do_not_extend_inherited_tracks() {
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .g{display:grid;grid-template-columns:50px 50px 50px 50px 50px 50px;\
+        grid-template-rows:20px;margin-bottom:4px}\
+        .s{display:grid;grid:auto/subgrid;background:#ddd}\
+        .i{height:10px;background:red}\
+        </style>\
+        <div class=\"g\" id=\"g1\"><div class=\"s\" id=\"s1\"\
+        style=\"grid-column:2/span 1;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c1\" style=\"grid-column:a-end\"></div></div></div>\
+        <div class=\"g\" id=\"g2\"><div class=\"s\" id=\"s2\"\
+        style=\"grid-column:2/span 2;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c2\" style=\"grid-column:a-end\"></div></div></div>\
+        <div class=\"g\" id=\"g3\"><div class=\"s\" id=\"s3\"\
+        style=\"grid-column:2/span 3;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c3\" style=\"grid-column:a-end\"></div></div></div>\
+        <div class=\"g\" id=\"g4\"><div class=\"s\" id=\"s4\"\
+        style=\"grid-column:2/span 4;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c4\" style=\"grid-column:a-end\"></div></div></div>\
+        <div class=\"g\" id=\"g5\"><div class=\"s\" id=\"s5\"\
+        style=\"grid-column:1/span 2;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c5\" style=\"grid-column:a-end\"></div></div></div>\
+        <div class=\"g\" id=\"g6\"><div class=\"s\" id=\"s6\"\
+        style=\"grid-column:2/span 2;grid-template-areas:'. a a a a'\">\
+        <div class=\"i\" id=\"c6\" style=\"grid-column:a-start\"></div></div></div>";
+    let r = rects(html, "#c1, #c2, #c3, #c4, #c5, #c6");
+    let want = [
+        [50.0, 0.0, 50.0, 10.0],
+        [100.0, 24.0, 50.0, 10.0],
+        [150.0, 48.0, 50.0, 10.0],
+        [200.0, 72.0, 50.0, 10.0],
+        [50.0, 96.0, 50.0, 10.0],
+        [100.0, 120.0, 50.0, 10.0],
+    ];
+    for (got, expected) in r.iter().zip(want) {
+        for (actual, expected) in got.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn subgrid_line_names_ignore_non_subgrid_axes() {
+    let html = "\
+        <style>\
+        html,body{font:12px/1 monospace!important;padding:0;margin:0!important}\
+        i{grid-row:1;counter-increment:i}\
+        i::before{content:counter(i,decimal)}\
+        x{background:silver}\
+        </style>\
+        <div id=\"d1\" style=\"display:grid; grid-template-columns: subgrid [a] [b] [c] [d];\">\
+        <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>\
+        <x id=\"x1\" style=\"grid-column: a / d\">x</x>\
+        </div>";
+    let r = rects(html, "#x1");
+    assert_close(r[0][0], 79.27);
+    assert_close(r[0][1], 12.0);
+    assert_close(r[0][2], 79.27);
+    assert_close(r[0][3], 12.0);
+}
+
+fn page_rects(html: &str, selector: &str) -> Vec<[f32; 4]> {
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let ids = dom.query_selector_all(selector).expect("valid selector");
+    ids.iter()
+        .map(|id| {
+            let node = dom.resolve_node_id(*id as u32).expect("live element");
+            let doc = dom.doc_for_test();
+            let rect = crate::layout::geometry::bounding_rect_for_node(&doc.borrow(), node);
+            [rect.x, rect.y, rect.width, rect.height]
+        })
+        .collect()
+}
+
+#[test]
+fn nested_subgrid_gap_deltas_reach_descendants() {
+    let html = r#"<!DOCTYPE HTML>
+<html><head>
+<meta charset="utf-8">
+<style>
+.wrapper {
+  width: 100px;
+  height: 100px;
+  background: red;
+}
+.grid {
+  display: inline-grid;
+  grid: repeat(2, auto) / repeat(4, auto);
+  background: red;
+}
+.subgrid {
+  display: grid;
+  grid-template: subgrid / subgrid;
+  background: green;
+  padding: 11px 3px 9px 7px;
+}
+</style>
+</head>
+<body>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<div class="wrapper">
+  <div class="grid">
+    <div class="subgrid" id="outer" style="grid-column: span 4; grid-row: span 2; gap: 20px 10px">
+      <div class="subgrid" id="inner" style="grid-column: span 2; grid-row: span 2">
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+      </div>
+      <div class="subgrid" style="grid-column: span 2; grid-row: span 2">
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+        <div class="subgrid"></div>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>"#;
+    let r = page_rects(html, "#outer, #inner");
+    for (actual, expected) in r[0].iter().zip([8.0, 54.0, 100.0, 100.0]) {
+        assert_close(*actual, expected);
+    }
+    for (actual, expected) in r[1].iter().zip([15.0, 65.0, 40.0, 80.0]) {
+        assert_close(*actual, expected);
+    }
+}

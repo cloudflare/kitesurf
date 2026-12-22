@@ -82,8 +82,8 @@ struct SubgridFrame {
     align_items: AlignValue,
     gap_c: f32,
     gap_r: f32,
-    col_gap_normal: bool,
-    row_gap_normal: bool,
+    extra_c: f32,
+    extra_b: f32,
     subgrid_cols: bool,
     subgrid_rows: bool,
     col_edge: Option<EdgeInset>,
@@ -159,6 +159,14 @@ pub(super) fn synthetic_id() -> BoxId {
     BoxId::from_index(u32::MAX - 1).expect("box")
 }
 
+fn gap_delta(gap: f32, normal: bool, parent_gap: f32) -> f32 {
+    if normal {
+        0.0
+    } else {
+        (gap - parent_gap) * 0.5
+    }
+}
+
 fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
     let mut contribution = Contribution::default();
     let (skip_cols, skip_rows) = if map.root == Axis::Columns {
@@ -206,13 +214,41 @@ fn push_edge_insets(
     map: AxisMap,
     ancestors: &[EdgeInset],
     own: Option<EdgeInset>,
+    extra: f32,
+    root_total: usize,
 ) {
     let Some(edge) = own else {
         return;
     };
     let id = synthetic_id();
+    let low = map.start;
+    let high = map.start + map.span.max(1);
+    let start_internal = if map.reversed {
+        high < root_total
+    } else {
+        low > 0
+    };
+    let end_internal = if map.reversed {
+        low > 0
+    } else {
+        high < root_total
+    };
     for track in [edge.start_track, edge.end_track] {
-        let inset = item_inset(ancestors, own, track, 1);
+        let mut inset = item_inset(ancestors, own, track, 1);
+        if edge.start_track == edge.end_track {
+            if start_internal {
+                inset += extra;
+            }
+            if end_internal {
+                inset += extra;
+            }
+        } else if track == edge.start_track {
+            if start_internal {
+                inset += extra;
+            }
+        } else if track == edge.end_track && end_internal {
+            inset += extra;
+        }
         if inset != 0.0 {
             out.push(edge_item(id, map, track, inset));
         }
@@ -238,11 +274,30 @@ fn frame_insets(style: &BoxStyle, mode: WritingMode, dir: Direction) -> ((f32, f
     (inline, block)
 }
 
-fn add_frame_insets(frame: &SubgridFrame, out: &mut Vec<Item>) {
+fn add_frame_insets(frame: &SubgridFrame, out: &mut Vec<Item>, root_cols: usize, root_rows: usize) {
     for map in [frame.map_c, frame.map_r].into_iter().flatten() {
+        let extra = if frame.map_c.is_some_and(|m| m.root == map.root) {
+            frame.extra_c
+        } else {
+            frame.extra_b
+        };
         match map.root {
-            Axis::Columns => push_edge_insets(out, map, &frame.ancestors, frame.col_edge),
-            Axis::Rows => push_edge_insets(out, map, &frame.ancestors_r, frame.row_edge),
+            Axis::Columns => push_edge_insets(
+                out,
+                map,
+                &frame.ancestors,
+                frame.col_edge,
+                extra,
+                root_cols.max(1),
+            ),
+            Axis::Rows => push_edge_insets(
+                out,
+                map,
+                &frame.ancestors_r,
+                frame.row_edge,
+                extra,
+                root_rows.max(1),
+            ),
         }
     }
 }
@@ -419,6 +474,16 @@ fn build_child_frame(
     let dir = child_style.direction;
     let gap_c = child_style.column_gap.resolve(0.0).max(0.0);
     let gap_r = child_style.row_gap.resolve(0.0).max(0.0);
+    let effective_gap_c = if child_style.column_gap_normal() {
+        parent.gap_c
+    } else {
+        gap_c
+    };
+    let effective_gap_r = if child_style.row_gap_normal() {
+        parent.gap_r
+    } else {
+        gap_r
+    };
     let subgrid_cols = axes.child_sub_c;
     let subgrid_rows = axes.child_sub_r;
     let col_parent_names = if axes.pc == Axis::Columns {
@@ -519,10 +584,10 @@ fn build_child_frame(
         mode,
         dir,
         align_items: child_style.align_items,
-        gap_c,
-        gap_r,
-        col_gap_normal: child_style.column_gap_normal(),
-        row_gap_normal: child_style.row_gap_normal(),
+        gap_c: effective_gap_c,
+        gap_r: effective_gap_r,
+        extra_c: parent.extra_c + gap_delta(gap_c, child_style.column_gap_normal(), parent.gap_c),
+        extra_b: parent.extra_b + gap_delta(gap_r, child_style.row_gap_normal(), parent.gap_r),
         subgrid_cols,
         subgrid_rows,
         col_edge,
@@ -636,20 +701,10 @@ fn build_contribution_item(
         } else {
             (c.min_b, c.max_b, c.zero_min_b, c.block_auto)
         };
-        let (frame_gap, frame_gap_normal) = if parent_axis == Axis::Columns {
-            (frame.gap_c, frame.col_gap_normal)
+        let extra = if parent_axis == Axis::Columns {
+            frame.extra_c
         } else {
-            (frame.gap_r, frame.row_gap_normal)
-        };
-        let root_gap = if map.root == Axis::Columns {
-            root.gap_c
-        } else {
-            root.gap_r
-        };
-        let extra = if frame_gap_normal {
-            0.0
-        } else {
-            (frame_gap - root_gap) * 0.5
+            frame.extra_b
         };
         let mut add = 0.0;
         if extra != 0.0 {
@@ -867,8 +922,8 @@ pub(super) fn collect_subgrid_items(
         align_items: root.style.align_items,
         gap_c: root.tracks.gap_c,
         gap_r: root.tracks.gap_r,
-        col_gap_normal: root.style.column_gap_normal(),
-        row_gap_normal: root.style.row_gap_normal(),
+        extra_c: 0.0,
+        extra_b: 0.0,
         subgrid_cols: matches!(root.style.grid_template_columns, GridTrackList::Subgrid),
         subgrid_rows: matches!(root.style.grid_template_rows, GridTrackList::Subgrid),
         col_edge: None,
@@ -885,7 +940,7 @@ pub(super) fn collect_subgrid_items(
             continue;
         };
         let frame_style = boxes.style_by_id(frame_node.style_id);
-        add_frame_insets(&frame, &mut out);
+        add_frame_insets(&frame, &mut out, root.cols.max(1), root.rows.max(1));
         let mut child_items = collect_frame_items(&frame, frame_style, boxes);
         let (ro, co) = offsets(&child_items);
         let _ = place(&mut child_items, frame_style, frame.nr, frame.nc, ro, co);
