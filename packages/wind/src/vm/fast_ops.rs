@@ -73,6 +73,16 @@ pub(super) fn append_array_element(
     Some(true)
 }
 
+/// Scanners read text one character at a time. Every ASCII character has a permanent string,
+/// so such a read only looks it up, and the rest takes the full path.
+#[inline(never)]
+pub(super) fn string_char(vm: &Vm, text: Value, key: Value) -> Option<Value> {
+    let id = text.as_string()?;
+    let index = super::ic::element_value_to_index(vm, key)?;
+    let id = vm.heap.strings.ascii_char(id, index)?;
+    Some(Value::from_string(id))
+}
+
 /// Compares with `==` when neither operand needs a conversion.
 #[inline(always)]
 pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> {

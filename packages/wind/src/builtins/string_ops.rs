@@ -9,14 +9,15 @@ use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed}
 use icu_properties::props::{CaseIgnorable, Cased};
 use icu_properties::CodePointSetData;
 use memchr::memmem;
+use smallvec::SmallVec;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
-use crate::string::{StringArena, StringKind};
-use crate::value::StringId;
+use crate::string::Text;
+use crate::value::{StringId, Value};
 
 type JsResult<T> = Result<T, JsError>;
 type Bounds = Option<(u32, u32)>;
-type Spans = Vec<(u32, u32)>;
+type Starts = SmallVec<[u32; 16]>;
 type Find<T> = fn(&[T], &[T]) -> Option<usize>;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 const LOW_SEVEN: u64 = 0x7F7F_7F7F_7F7F_7F7F;
@@ -27,16 +28,6 @@ const REPLACEMENT: u16 = 0xFFFD;
 const MAX_STRING_UNITS: u64 = crate::string::MAX_STRING_UNITS as u64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const SIMD_BYTES: usize = 16;
-
-const ASCII_TABLE: [u8; 128] = {
-    let mut table = [0u8; 128];
-    let mut index = 0usize;
-    while index < 128 {
-        table[index] = index as u8;
-        index += 1;
-    }
-    table
-};
 
 pub const fn is_whitespace(unit: u16) -> bool {
     matches!(
@@ -186,20 +177,6 @@ fn rfind_units(hay: &[u16], needle: &[u16]) -> Option<usize> {
         _ => hay.windows(needle.len()).rposition(|w| w == needle),
     }
 }
-fn latin1_ref(arena: &StringArena, id: StringId) -> Option<&[u8]> {
-    if !id.is_gc_managed() {
-        return match id.0 {
-            0 => Some(&[]),
-            1..=128 => Some(&ASCII_TABLE[(id.0 - 1) as usize..id.0 as usize]),
-            _ => None,
-        };
-    }
-    match arena.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => Some(text.as_bytes()),
-        Some(StringKind::Latin1(bytes)) => Some(bytes),
-        _ => None,
-    }
-}
 fn pair_op<T>(
     heap: &mut Heap,
     left: StringId,
@@ -207,36 +184,9 @@ fn pair_op<T>(
     on_bytes: impl FnOnce(&[u8], &[u8]) -> T,
     on_units: impl FnOnce(&[u16], &[u16]) -> T,
 ) -> T {
-    heap.strings.flatten(left);
-    heap.strings.flatten(right);
-    if let (Some(a), Some(b)) = (
-        latin1_ref(&heap.strings, left),
-        latin1_ref(&heap.strings, right),
-    ) {
-        return on_bytes(a, b);
-    }
-    let a = heap.strings.code_units(left);
-    let b = heap.strings.code_units(right);
-    on_units(&a, &b)
-}
-fn pair_latin1<T>(
-    heap: &mut Heap,
-    left: StringId,
-    right: StringId,
-    run: impl FnOnce(&[u8], &[u8]) -> T,
-) -> Option<T> {
-    heap.strings.flatten(left);
-    heap.strings.flatten(right);
-    Some(run(
-        latin1_ref(&heap.strings, left)?,
-        latin1_ref(&heap.strings, right)?,
-    ))
-}
-fn all_units(heap: &mut Heap, id: StringId) -> Vec<u16> {
-    heap.strings.flatten(id);
-    match latin1_ref(&heap.strings, id) {
-        Some(bytes) => bytes.iter().map(|&byte| u16::from(byte)).collect(),
-        None => heap.strings.code_units(id),
+    match heap.strings.read_pair(left, right) {
+        (Text::Latin1(a), Text::Latin1(b)) => on_bytes(a, b),
+        (a, b) => on_units(&a.units(), &b.units()),
     }
 }
 fn dec(units: &[u16], index: usize) -> (Option<char>, usize) {
@@ -440,12 +390,9 @@ fn trim_bounds<T: Copy>(slice: &[T], unit: impl Fn(T) -> u16, head: bool, tail: 
     (start != 0 || end != slice.len()).then_some((start as u32, end as u32))
 }
 fn trim_impl(heap: &mut Heap, id: StringId, trim_start: bool, trim_end: bool) -> StringId {
-    heap.strings.flatten(id);
-    let bounds = if let Some(bytes) = latin1_ref(&heap.strings, id) {
-        trim_bounds(bytes, u16::from, trim_start, trim_end)
-    } else {
-        let units = heap.strings.code_units(id);
-        trim_bounds(&units, |unit| unit, trim_start, trim_end)
+    let bounds = match heap.strings.read(id) {
+        Text::Latin1(bytes) => trim_bounds(bytes, u16::from, trim_start, trim_end),
+        Text::Utf16(units) => trim_bounds(units, |unit| unit, trim_start, trim_end),
     };
     match bounds {
         None => id,
@@ -462,19 +409,18 @@ pub fn trim_end(heap: &mut Heap, id: StringId) -> StringId {
     trim_impl(heap, id, false, true)
 }
 fn case_impl(heap: &mut Heap, id: StringId, to_upper: bool) -> StringId {
-    heap.strings.flatten(id);
-    let ascii = latin1_ref(&heap.strings, id).and_then(|bytes| ascii_case_scan(bytes, to_upper));
-    if ascii == Some(false) {
-        return id;
-    }
-    if ascii == Some(true) {
-        let mapped = latin1_ref(&heap.strings, id).map(|bytes| ascii_case_map(bytes, to_upper));
-        if let Some(bytes) = mapped {
-            return heap.strings.intern_latin1(&bytes);
+    let text = heap.strings.read(id);
+    if let Text::Latin1(bytes) = text
+        && let Some(changed) = ascii_case_scan(bytes, to_upper)
+    {
+        if !changed {
+            return id;
         }
+        let mapped = ascii_case_map(bytes, to_upper);
+        return heap.strings.adopt_latin1(mapped);
     }
-    let units = all_units(heap, id);
-    heap.strings.intern_utf16(&unicode_case(&units, to_upper))
+    let mapped = unicode_case(&text.units(), to_upper);
+    heap.strings.intern_utf16(&mapped)
 }
 pub fn to_lower_case(heap: &mut Heap, id: StringId) -> StringId {
     case_impl(heap, id, false)
@@ -529,16 +475,13 @@ fn normalize_units(units: &[u16], form: NormalizationForm) -> Vec<u16> {
     out
 }
 pub fn normalize(heap: &mut Heap, id: StringId, form: NormalizationForm) -> StringId {
-    heap.strings.flatten(id);
-    if latin1_ref(&heap.strings, id).is_some_and(|bytes| bytes.iter().all(u8::is_ascii)) {
+    let text = heap.strings.read(id);
+    if matches!(text, Text::Latin1(bytes) if bytes.is_ascii()) {
         return id;
     }
-    let units = all_units(heap, id);
-    if units.is_empty() {
-        return id;
-    }
+    let units = text.units();
     let normalized = normalize_units(&units, form);
-    if normalized == units {
+    if normalized[..] == units[..] {
         return id;
     }
     heap.strings.intern_utf16(&normalized)
@@ -633,18 +576,14 @@ fn pad_impl(
         return Ok(id);
     }
     let need = target - len;
-    let built = pair_latin1(heap, id, pad, |text, fill| {
+    let (text, fill) = heap.strings.read_pair(id, pad);
+    if let (Text::Latin1(text), Text::Latin1(fill)) = (text, fill) {
         let mut out = reserve::<u8>(target)?;
         place_padded(&mut out, text, fill, need, at_start);
-        Ok(out)
-    });
-    if let Some(bytes) = built {
-        return Ok(heap.strings.intern_latin1(&bytes?));
+        return Ok(heap.strings.adopt_latin1(out));
     }
-    let text = heap.strings.code_units(id);
-    let fill = heap.strings.code_units(pad);
     let mut out = reserve::<u16>(target)?;
-    place_padded(&mut out, &text, &fill, need, at_start);
+    place_padded(&mut out, &text.units(), &fill.units(), need, at_start);
     Ok(heap.strings.intern_utf16(&out))
 }
 pub fn pad_start(heap: &mut Heap, id: StringId, target: i64, pad: StringId) -> JsResult<StringId> {
@@ -697,55 +636,68 @@ pub fn substr(heap: &mut Heap, id: StringId, start: i64, length: Option<i64>) ->
     let take = length.unwrap_or(i64::MAX).clamp(0, remaining) as usize;
     slice_units(heap, id, start, start + take)
 }
-fn split_spans<T: Copy + Eq>(hay: &[T], sep: &[T], lim: usize, find: Find<T>) -> Spans {
-    let mut spans = Vec::new();
-    let mut start = 0usize;
-    while spans.len() < lim {
-        let Some(rel) = find(&hay[start..], sep) else {
+fn scan<T>(hay: &[T], needle: &[T], limit: usize, find: Find<T>) -> Starts {
+    let mut starts = Starts::new();
+    let mut from = 0;
+    while starts.len() < limit {
+        let Some(at) = find(&hay[from..], needle) else {
             break;
         };
-        let at = start + rel;
-        spans.push((start as u32, (at - start) as u32));
-        start = at + sep.len();
+        starts.push((from + at) as u32);
+        from += at + needle.len();
     }
-    if spans.len() < lim {
-        spans.push((start as u32, (hay.len() - start) as u32));
-    }
-    spans
+    starts
 }
-pub fn split_str(
-    heap: &mut Heap,
-    id: StringId,
-    sep: Option<StringId>,
-    limit: usize,
-) -> Vec<StringId> {
+/// Finds `needle` from left to right, without overlaps and at most `limit` times.
+/// An empty needle is found before every unit and at the end.
+pub fn match_starts(heap: &mut Heap, hay: StringId, needle: StringId, limit: usize) -> Starts {
+    const PREPARED_SEARCH: usize = 64;
+    pair_op(
+        heap,
+        hay,
+        needle,
+        |hay, pat| match pat.len() {
+            0 => (0..=hay.len() as u32).take(limit).collect(),
+            // Preparing a search pays off over a long text, and only when it is done once for
+            // all matches.
+            2.. if hay.len() >= PREPARED_SEARCH => {
+                let found = memmem::find_iter(hay, pat).take(limit);
+                found.map(|at| at as u32).collect()
+            }
+            _ => scan(hay, pat, limit, find_bytes),
+        },
+        |hay, pat| match pat.len() {
+            0 => (0..=hay.len() as u32).take(limit).collect(),
+            _ => scan(hay, pat, limit, find_units),
+        },
+    )
+}
+fn piece(heap: &mut Heap, id: StringId, start: u32, len: u32) -> Value {
+    Value::from_string(heap.strings.slice(id, start, len))
+}
+pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: usize) -> Vec<Value> {
     if limit == 0 {
         return Vec::new();
     }
     let Some(separator) = sep else {
-        return vec![id];
+        return vec![Value::from_string(id)];
     };
-    if heap.strings.len(separator) == 0 {
-        let pieces = (heap.strings.len(id) as usize).min(limit);
-        return (0..pieces)
-            .map(|index| heap.strings.slice(id, index as u32, 1))
-            .collect();
+    let (len, step) = (heap.strings.len(id), heap.strings.len(separator));
+    if step == 0 {
+        let pieces = (len as usize).min(limit) as u32;
+        return (0..pieces).map(|at| piece(heap, id, at, 1)).collect();
     }
-    let spans = pair_latin1(heap, id, separator, |hay, sep| {
-        split_spans(hay, sep, limit, find_bytes)
-    });
-    let spans = match spans {
-        Some(spans) => spans,
-        None => {
-            let hay = heap.strings.code_units(id);
-            let sep = heap.strings.code_units(separator);
-            split_spans(&hay, &sep, limit, find_units)
-        }
-    };
-    spans
-        .into_iter()
-        .map(|(start, len)| heap.strings.slice(id, start, len))
-        .collect()
+    let starts = match_starts(heap, id, separator, limit);
+    let mut parts = Vec::with_capacity(limit.min(starts.len() + 1));
+    let mut from = 0;
+    for start in starts {
+        parts.push(piece(heap, id, from, start - from));
+        from = start + step;
+    }
+    if parts.len() < limit {
+        parts.push(piece(heap, id, from, len - from));
+    }
+    parts
 }
 
 #[cfg(test)]

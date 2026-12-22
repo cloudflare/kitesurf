@@ -1026,8 +1026,7 @@ fn run_ext(
             }
         }
         ExtOp::TemplateConcat => {
-            let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
-            match iter::template_concat_values(vm, host, values) {
+            match iter::template_concat_window(vm, host, base, args.b0(), args.b1()) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue
