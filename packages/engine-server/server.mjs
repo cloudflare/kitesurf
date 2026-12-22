@@ -9,6 +9,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { Miniflare, compileModuleRules, convertV4MiniflareOptions, testRegExps } from "miniflare";
 
+/** What an `outboundService` function has to return. */
+export { Response } from "miniflare";
+
 /** The Miniflare worker options that `prepare` writes beside the bundle. */
 export const OPTIONS_FILE = "engine-mf.json";
 
@@ -18,7 +21,9 @@ const ENGINE_RULES = [
   { type: "Data", include: ["**/*.woff2", "**/*.bin"] },
 ];
 
-/** @typedef {{dist: string, port: number, assets?: string, vars?: Record<string, string>} & Pick<
+/** `outboundService` answers the requests that leave the engine.
+ * @typedef {{dist: string, port: number, assets?: string, vars?: Record<string, string>,
+ * outboundService?: (request: Request) => Promise<Response>} & Pick<
  * import("miniflare").V4SharedOptions, "host"|"inspectorPort"|"handleStructuredLogs">} Options */
 
 function distModules(root, entry, compiledRules) {
@@ -68,6 +73,7 @@ export async function startEngine(options) {
     compatibilityFlags,
     bindings,
     assets,
+    ...(options.outboundService && { outboundService: options.outboundService }),
   };
   const miniflare = new Miniflare(
     convertV4MiniflareOptions({

@@ -83,3 +83,6 @@ packages/engine/test/e2e/.fixtures-dist/
 # The build that packages/wind-bench/bench.mjs --save-baseline keeps for comparisons.
 /packages/wind-bench/baseline/
 /packages/wind-bench/baseline-engine/
+
+# The public pages that //packages/wind-bench:web profiles.
+/packages/wind-bench/web-sites.json

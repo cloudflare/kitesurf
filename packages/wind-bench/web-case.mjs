@@ -1,0 +1,29 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// The Bazel test that profiles public pages, one shard of web-sites.json at a time. A page that
+// does not load is a result, not a failure of the test.
+
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const PAGE_TIMEOUT_MS = 150_000;
+const here = import.meta.dirname;
+const { TEST_SHARD_INDEX = "0", TEST_TOTAL_SHARDS = "1", TEST_SHARD_STATUS_FILE } = process.env;
+if (TEST_SHARD_STATUS_FILE) writeFileSync(TEST_SHARD_STATUS_FILE, "");
+
+const sites = JSON.parse(readFileSync(resolve(here, "web-sites.json"), "utf8"));
+const mine = sites.filter((_, index) => index % Number(TEST_TOTAL_SHARDS) === Number(TEST_SHARD_INDEX));
+for (const origin of mine) {
+  const child = spawnSync(
+    process.execPath,
+    [resolve(here, "web-run.mjs"), resolve(here, "../engine/dist"), origin],
+    { encoding: "utf8", maxBuffer: 1 << 28, timeout: PAGE_TIMEOUT_MS, killSignal: "SIGKILL" },
+  );
+  const line = child.stdout.split("\n").find((text) => text.startsWith("{"));
+  const reason = child.error?.code ?? child.stderr.match(/^\w*Error: .*/m)?.[0] ?? child.signal;
+  const result = line ?? JSON.stringify({ origin, failed: String(reason).slice(0, 300) });
+  console.log(`WEB_RESULT:${result}`);
+}

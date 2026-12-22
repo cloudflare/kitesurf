@@ -6,6 +6,7 @@
 // the engine. page-run.mjs records, bench.mjs prints.
 
 const SAMPLE_US = 500;
+const JOIN_MS = 5;
 
 // The innermost frame that matches decides, so library code counts for the part that called it.
 const AREAS = [
@@ -22,21 +23,40 @@ const AREAS = [
 const IDLE = /^\((idle|program|root)\)$/;
 
 /** Starts a CPU profile of every isolate. @param {URL} inspector @param {Function} connect
+ * @param {{follow?: boolean}} [options] `follow` also joins isolates that start later; the first
+ * milliseconds of those are missing
  * @returns {Promise<() => Promise<object>>} stops the profiles and returns their summary */
-export async function startProfile(inspector, connect) {
-  const list = await (await fetch(`http://${inspector.host}/json`)).json();
-  const clients = [];
-  for (const { webSocketDebuggerUrl } of list) {
-    const client = await connect(webSocketDebuggerUrl);
-    await client.call("Profiler.enable");
-    await client.call("Profiler.setSamplingInterval", { interval: SAMPLE_US });
-    await client.call("Profiler.start");
-    clients.push(client);
+export async function startProfile(inspector, connect, { follow = false } = {}) {
+  const clients = new Map();
+  async function join() {
+    const list = await (await fetch(`http://${inspector.host}/json`)).json();
+    for (const { webSocketDebuggerUrl: url } of list) {
+      if (clients.has(url)) continue;
+      const client = await connect(url);
+      clients.set(url, client);
+      await client.call("Profiler.enable");
+      await client.call("Profiler.setSamplingInterval", { interval: SAMPLE_US });
+      await client.call("Profiler.start");
+    }
   }
+  await join();
+  let following = follow;
+  const joined = (async () => {
+    while (following) {
+      // An isolate can end while its profile starts.
+      await join().catch(() => {});
+      await new Promise((done) => setTimeout(done, JOIN_MS));
+    }
+  })();
   return async () => {
-    const summary = { total: 0, areas: {}, self: {}, inclusive: {} };
-    for (const client of clients) {
-      const { profile } = await client.call("Profiler.stop");
+    following = false;
+    await joined;
+    const summary = { total: 0, isolates: 0, areas: {}, self: {}, inclusive: {} };
+    for (const client of clients.values()) {
+      const stopped = client.call("Profiler.stop");
+      const { profile } = follow ? await stopped.catch(() => ({})) : await stopped;
+      if (!profile) continue;
+      summary.isolates++;
       addProfile(summary, profile);
       client.close();
     }

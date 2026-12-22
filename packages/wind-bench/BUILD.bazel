@@ -128,6 +128,7 @@ genrule(
             name,
         ],
         data = [
+            "cdp.mjs",
             "page-profile.mjs",
             "page-run.mjs",
             "pages.mjs",
@@ -153,6 +154,30 @@ genrule(
     )
     for name in PAGES
 ]
+
+# Profiles public pages from the network. The list is not in the repository.
+js_test(
+    name = "web",
+    size = "large",
+    data = [
+        "cdp.mjs",
+        "page-profile.mjs",
+        "recording.mjs",
+        "web-run.mjs",
+        "//packages/engine:assets",
+        "//packages/engine:dist",
+        "//packages/engine-server:pkg",
+    ] + glob(
+        ["web-sites.json"],
+        allow_empty = True,
+    ),
+    entry_point = "web-case.mjs",
+    shard_count = 50,
+    tags = [
+        "manual",
+        "no-cache",
+    ],
+)
 
 js_test(
     name = "plan_test",

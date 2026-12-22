@@ -8,6 +8,7 @@
 
 import { readFileSync, readdirSync } from "node:fs";
 import { startEngine } from "../engine-server/server.mjs";
+import { connect } from "./cdp.mjs";
 import { startProfile } from "./page-profile.mjs";
 import { PAGES, servePages } from "./pages.mjs";
 
@@ -37,31 +38,6 @@ function cpuMs() {
 }
 
 const wasmBytes = (stats) => stats.bridge?.swapAlloc?.peakLiveBytes ?? 0;
-
-async function connect(url) {
-  const socket = new WebSocket(url);
-  await new Promise((done, fail) => {
-    socket.onopen = done;
-    socket.onerror = () => fail(new Error("cannot connect to " + url));
-  });
-  const pending = new Map();
-  const events = [];
-  let id = 0;
-  socket.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    if (!message.id) return void events.push(message);
-    const { done, fail } = pending.get(message.id);
-    pending.delete(message.id);
-    if (message.error) fail(new Error(message.error.message));
-    else done(message.result);
-  };
-  const call = (method, params = {}) =>
-    new Promise((done, fail) => {
-      pending.set(++id, { done, fail });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-  return { call, events, close: () => socket.close() };
-}
 
 async function evaluate(client, expression) {
   const reply = await client.call("Runtime.evaluate", { expression, returnByValue: true });
