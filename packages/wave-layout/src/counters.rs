@@ -193,16 +193,14 @@ impl CounterResolver {
         }
     }
 
-    /// Exit a pseudo-element, keeping its counters visible to following siblings.
+    /// Exit a pseudo-element.
     pub fn exit_pseudo(&mut self) {
-        let Some(frame) = self.frames.pop() else {
-            return;
-        };
-        self.counters.retain(|counter| counter.depth <= frame.depth);
+        if let Some(frame) = self.frames.pop() {
+            self.close_scopes(frame.depth);
+        }
     }
 
-    /// Exit an element. Descendant scopes go, and the element's own scope goes when an outer
-    /// counter of the same name is still in scope, so following siblings continue that one.
+    /// Exit an element.
     pub fn exit_element(&mut self, node: NodeId) {
         let Some(position) = self
             .frames
@@ -213,6 +211,13 @@ impl CounterResolver {
         };
         let depth = self.frames[position].depth;
         self.frames.truncate(position);
+        self.close_scopes(depth);
+    }
+
+    /// Close the scopes of an element or pseudo-element at `depth`. Descendant scopes go, and its
+    /// own scope goes when an outer counter of the same name is still in scope, so following
+    /// siblings continue that one.
+    fn close_scopes(&mut self, depth: usize) {
         let mut index = 0;
         while index < self.counters.len() {
             let counter = &self.counters[index];

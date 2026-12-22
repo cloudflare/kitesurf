@@ -61,7 +61,7 @@ fn reset_without_an_ancestor_scope_lives_for_following_siblings() {
 }
 
 #[test]
-fn before_reset_is_visible_to_children_not_siblings() {
+fn before_reset_inside_an_outer_scope_ends_with_the_pseudo() {
     let dom = setup(
         r#"<!DOCTYPE html><html><head><style>
           .parent { counter-reset: c 1; }
@@ -72,10 +72,24 @@ fn before_reset_is_visible_to_children_not_siblings() {
           <span class="c"></span>
         </div></body></html>"#,
     );
-    // CSS Lists 3 §4.2 (WPT counters-scope-001): ::before is the element's
-    // first child, so its reset (9) is inherited by the element's children
-    // and popped before the element's following sibling (1).
-    assert_eq!(counter_values(&dom), vec![9, 9, 1]);
+    assert_eq!(counter_values(&dom), vec![9, 1, 1]);
+}
+
+#[test]
+fn an_increment_after_a_closed_pseudo_scope_reaches_the_outer_counter() {
+    let dom = setup(
+        r#"<!DOCTYPE html><html><head><style>
+          .outer { counter-reset: c 2; }
+          .own::before { counter-reset: c 5; content: "[" counter(c) "]"; }
+          .show::before { content: "[" counter(c) "]"; }
+          .next::before { counter-increment: c; content: "[" counter(c) "]"; }
+        </style></head><body>
+          <div class="outer">
+            <div class="own"><i class="show"></i><i class="next"></i></div><i class="next"></i>
+          </div>
+        </body></html>"#,
+    );
+    assert_eq!(counter_values(&dom), vec![5, 2, 3, 4]);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 use style::counter_style::CounterStyle;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
-use style::values::computed::{Content, Display as StyloDisplay, Image, Quotes};
+use style::values::computed::{Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
     format_marker, AuthorCounterStyles, CounterOp, CounterResolver, CounterStyleKind, MarkerStyle,
 };
@@ -1464,14 +1464,6 @@ impl Builder<'_> {
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
             return;
         }
-        let mut ops = computed
-            .as_deref()
-            .map(|marker| marker_counter_ops(self.doc, marker))
-            .unwrap_or_default();
-        if !ops.is_empty() {
-            self.resolve_reversed_starts(node, &mut ops);
-            self.counters.enter_pseudo(&ops);
-        }
         let content = computed
             .as_deref()
             .zip(marker_pseudo.as_ref())
@@ -1488,9 +1480,6 @@ impl Builder<'_> {
         let ordinal = self.counters.value("list-item");
         let styles = &mut self.counter_styles;
         let text = content.or_else(|| format_marker(&marker_style, ordinal, styles));
-        if !ops.is_empty() {
-            self.counters.exit_pseudo();
-        }
         if let Some(marker) = self.alloc_marker_box(
             node,
             style,
@@ -2355,20 +2344,14 @@ fn scan_pseudo_decls(
     name: &str,
     scan: &mut ReversedScan,
 ) {
-    let ops = if pseudo.is_marker() {
-        doc.probe_pseudo_style(node, pseudo)
-            .map(|cv| marker_counter_ops(doc, &cv))
-            .unwrap_or_default()
-    } else {
-        let Some(el) = doc.element(node) else {
-            return;
-        };
-        let data = el.stylo_data.borrow();
-        let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-            return;
-        };
-        counter_ops_from_computed(cv)
+    let Some(el) = doc.element(node) else {
+        return;
     };
+    let data = el.stylo_data.borrow();
+    let Some(cv) = data.styles.pseudos.get(&pseudo) else {
+        return;
+    };
+    let ops = counter_ops_from_computed(cv);
     for op in &ops {
         match op {
             CounterOp::Increment { name: n, delta } if n == name => scan.increment(*delta),
@@ -2425,9 +2408,6 @@ fn scan_element_decls(
         scan.set(value, incremented);
     }
     scan_pseudo_decls(doc, node, PseudoElement::Before, name, scan);
-    if is_list_item {
-        scan_pseudo_decls(doc, node, PseudoElement::Marker, name, scan);
-    }
 }
 
 fn scan_reversed(
@@ -2563,23 +2543,6 @@ fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Ve
         });
     }
     ops
-}
-
-/// Counter operations of a `::marker` style, empty when the marker is not generated:
-/// `content: none`, or `content: normal` with no `list-style-type` or image to render.
-fn marker_counter_ops(doc: &Document, marker: &ComputedValues) -> Vec<CounterOp> {
-    let generated = match marker.get_content() {
-        Content::None => false,
-        Content::Normal => {
-            !matches!(marker.get_list().list_style_type.0, CounterStyle::None)
-                || marker_image_size(doc, marker).is_some()
-        }
-        Content::Items(_) => true,
-    };
-    if !generated {
-        return Vec::new();
-    }
-    counter_ops_from_computed(marker)
 }
 
 fn element_quotes(doc: &Document, node: NodeId) -> Quotes {
@@ -3809,35 +3772,22 @@ mod tests {
     }
 
     #[test]
-    fn marker_counters_count_only_images_that_have_loaded() {
-        let rules = "ol{counter-reset:reversed(n)} li::marker{counter-increment:n -1}\
-                     li::after{content:counter(n)}";
-        let numbers = |is_loaded: bool| {
-            let (doc, tree) = image_list(rules, is_loaded);
-            ["a", "b", "c"].map(|id| subtree_text(&tree, &doc, id).replace('x', ""))
-        };
-        assert_eq!(numbers(true), ["3", "2", "1"]);
-        let [a, b, c] = numbers(false);
-        assert!(a == b && b == c, "no marker counts: {a} {b} {c}");
-    }
-
-    #[test]
-    fn marker_counter_properties_scope_like_a_first_child() {
+    fn counter_properties_do_not_apply_to_markers() {
         let doc = parse_resolved(
-            "<style>ol{counter-reset:n}\
+            "<style>ol{counter-reset:n 3}\
              ::marker{counter-increment:n;content:\"[\" counters(n, \":\") \"] \"}\
              .set::marker{counter-set:n 10} .reset::marker{counter-reset:n}\
              .reset::after{counter-increment:n;content:\" (\" counters(n, \":\") \")\"}</style>\
-             <ol><li id=\"a\">a</li><li id=\"b\">b</li><li id=\"c\" class=\"set\">c</li>\
-             <li id=\"d\">d</li><li id=\"e\" class=\"reset\">e</li><li id=\"f\">f</li></ol>",
+             <ol><li id=\"a\">a</li><li id=\"b\" class=\"set\">b</li>\
+             <li id=\"c\" class=\"reset\">c</li><li id=\"d\">d</li></ol>",
         );
         let tree = build_box_tree(&doc);
         assert_eq!(
-            marker_texts(&tree, &doc, &["a", "b", "c", "d", "e", "f"]),
-            ["[1] ", "[2] ", "[10] ", "[11] ", "[11:1] ", "[12] "]
+            marker_texts(&tree, &doc, &["a", "b", "c", "d"]),
+            ["[3] ", "[3] ", "[3] ", "[4] "]
         );
-        let reset = subtree_text(&tree, &doc, "e");
-        assert!(reset.contains(" (11:2)"), "{reset}");
+        let reset = subtree_text(&tree, &doc, "c");
+        assert!(reset.contains(" (4)"), "{reset}");
     }
 
     #[test]
@@ -3871,10 +3821,9 @@ mod tests {
     #[test]
     fn marker_cascade_drops_malformed_declarations() {
         let doc = parse_resolved(
-            "<style>ol{counter-reset:n} li{font-size:10px}\
-             #m::marker{font-size:2em;counter-increment:n 5 6;content:\"x\" bogus}\
-             #t::marker{content:attr(data-m)} li::marker{counter-increment:n 2}\
-             #m::after{content:\"(\" counter(n) \")\"}</style>\
+            "<style>li{font-size:10px}\
+             #m::marker{font-size:2em;content:\"x\" bogus}\
+             #t::marker{content:attr(data-m)}</style>\
              <ol><li id=\"m\">m</li><li id=\"t\" data-m=\"* \">t</li></ol>",
         );
         let tree = build_box_tree(&doc);
@@ -3885,22 +3834,6 @@ mod tests {
             .find(|&id| tree.get(id).is_some_and(|b| b.kind == BoxKind::Text))
             .expect("marker text box");
         assert_eq!(tree.style(marker).expect("marker style").font_size, 20.0);
-        let after = subtree_text(&tree, &doc, "m");
-        assert!(after.contains("(2)"), "{after}");
-    }
-
-    #[test]
-    fn reversed_counters_count_marker_increments() {
-        let doc = parse_resolved(
-            "<style>ol{counter-reset:reversed(n)}\
-             li::marker{counter-increment:n -1;content:counter(n) \". \"}</style>\
-             <ol><li id=\"a\">a</li><li id=\"b\">b</li><li id=\"c\">c</li></ol>",
-        );
-        let tree = build_box_tree(&doc);
-        assert_eq!(
-            marker_texts(&tree, &doc, &["a", "b", "c"]),
-            ["3. ", "2. ", "1. "]
-        );
     }
 
     #[test]
