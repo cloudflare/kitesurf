@@ -199,8 +199,8 @@ pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, at
         _ => clear_global_identifier(vm, atom),
     }
 }
-/// Keeps a binding for a written global, except when the value went to the page's window. It can
-/// change there without a write that Wind sees.
+/// Keeps a binding for a written global, except when the value went to the page's window or to a
+/// setter. A read then has to ask again, because either can answer with something else.
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     let on_window = vm
         .global_object
@@ -536,6 +536,14 @@ mod tests {
             eval_fresh("Object.defineProperty(globalThis, 'g', { get() { return 7; } }); g")
                 .expect("global getter"),
             "7"
+        );
+        assert_eq!(
+            eval_fresh(
+                "Object.defineProperty(globalThis, 'g', { get() { return 7 }, set() {} }); \
+                 g = 1; globalThis.g = 2; [g, globalThis.g].join()"
+            )
+            .expect("write to a global setter"),
+            "7,7"
         );
     }
 
