@@ -191,7 +191,8 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
-    if header.kind == ObjectKind::Array && is_length_atom(vm, atom) {
+    if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && is_length_atom(vm, atom)
+    {
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));
     }

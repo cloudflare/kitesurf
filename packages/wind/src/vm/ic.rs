@@ -16,6 +16,8 @@ mod proto_cache;
 #[cfg(test)]
 mod addition_tests;
 #[cfg(test)]
+mod length_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use proto_cache::{ProtoCache, answered_by_kind, creates_on_first_use, describe, lookup};
@@ -268,7 +270,7 @@ fn view_array_length(view: RawView, vm: &Vm, cache: InlineCache, id: ObjectId) -
     // shrink; header words lie inside the object's cell.
     unsafe {
         let shape_word = *view.cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 {
+        if (shape_word as u32) != cache.shape.0 || cache.shape == ShapeId::DICT {
             return None;
         }
         let word3 = *view.cells.add((base + 3) as usize);
@@ -359,7 +361,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) ->
             }
             kind if kind == IcKind::Dictionary as u32 => return lookup(vm, id, cache.atom),
             kind if kind == IcKind::ArrayLength as u32 => {
-                if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
+                if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
                 }
                 let length = ElementsId::from_raw(word1 as u32)
