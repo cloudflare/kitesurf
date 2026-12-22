@@ -14,6 +14,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::NewClosure,
     ExtOp::CloseUpvals,
     ExtOp::NewArray,
+    ExtOp::TemplateConcat,
 ]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
@@ -44,6 +45,11 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let (first, count) = (payload as u8, (payload >> 8) as u8);
     let result = if op == ExtOp::NewArray as u8 {
         iter::array_from_window(vm, base, first, count)
+    } else if op == ExtOp::TemplateConcat as u8 {
+        match iter::short_template(vm, base, first, count) {
+            Some(text) => text,
+            None => return false,
+        }
     } else {
         let source = vm.regs.get(base + usize::from(first)).copied();
         ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED))

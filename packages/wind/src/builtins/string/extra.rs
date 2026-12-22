@@ -22,7 +22,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
-use super::replace::{Replacement, replace};
+use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
 use super::SYMBOL_ITERATOR;
 use crate::builtins::{
@@ -358,6 +358,15 @@ fn do_replace(
         search.as_string(),
         replace_value.as_string(),
     ) {
+        let short = if all {
+            None
+        } else {
+            replace_first(&mut vm.heap.strings, [input, pattern, template])
+        };
+        if let Some((result, work)) = short {
+            vm.charge_work(work)?;
+            return Ok(sv(result));
+        }
         let replacement = Replacement::template(&mut vm.heap.strings, template);
         return replace(vm, host, input, pattern, &replacement, all).map(sv);
     }

@@ -21,6 +21,9 @@ const SHORT_CONCAT: u32 = 12;
 /// copy more than `+` before one rope for each piece would be cheaper.
 const SHORT_TEMPLATE: usize = 256;
 
+/// Up to here, one byte after the other is faster than a bulk copy.
+const FEW: usize = 8;
+
 enum Units {
     Latin1(SmallVec<[u8; 64]>),
     Utf16(Vec<u16>),
@@ -62,9 +65,14 @@ impl TextBuilder {
             self.units = Units::Utf16(wide);
         }
         match (&mut self.units, text) {
-            // Separators and digits are single bytes, and a bulk copy in Wasm leaves the compiled
-            // code even for one byte.
+            // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
+            // Wasm leaves the compiled code even for one.
             (Units::Latin1(out), Text::Latin1(&[byte])) => out.push(byte),
+            (Units::Latin1(out), Text::Latin1(bytes)) if bytes.len() <= FEW => {
+                for &byte in bytes {
+                    out.push(byte);
+                }
+            }
             (Units::Latin1(out), Text::Latin1(bytes)) => out.extend_from_slice(bytes),
             (Units::Utf16(out), Text::Latin1(bytes)) => {
                 out.extend(bytes.iter().map(|&byte| u16::from(byte)));
