@@ -108,7 +108,7 @@ impl FragmentTree {
             backup.forget(id);
         }
         self.alloc_order.retain(|id| !replaced.contains_key(id));
-        self.inline_log = Vec::new();
+        self.drop_undo_log();
         self.move_rare_together();
         self.move_lines_together(backup);
         replaced.into_keys().collect()
@@ -163,13 +163,20 @@ impl FragmentTree {
         let used = ids.filter_map(|&id| Some((self.get(id)?.rare_idx, id)));
         let mut used: Vec<_> = used.filter(|&(slot, _)| slot != NO_RARE).collect();
         used.sort_unstable_by_key(|&(slot, _)| slot);
-        for (slot, &(old, id)) in used.iter().enumerate() {
-            self.rare[slot] = self.rare[old as usize];
+        // Fragments with the same data share a record, and have to share it afterwards too. Whoever
+        // owned a recent record can be gone, so new fragments start with records of their own.
+        let (mut len, mut last) = (0, None);
+        for &(old, id) in &used {
+            if last.replace(old) != Some(old) {
+                self.rare[len] = self.rare[old as usize];
+                len += 1;
+            }
             if let Some(fragment) = self.get_mut(id) {
-                fragment.rare_idx = slot as u32;
+                fragment.rare_idx = len as u32 - 1;
             }
         }
-        self.rare.truncate(used.len());
+        self.rare.truncate(len);
+        self.recent_rare.clear();
     }
 
     /// Few lines are left when this runs, so a copy of them is small, and the old lists give back

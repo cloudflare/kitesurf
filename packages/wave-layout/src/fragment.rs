@@ -4,6 +4,8 @@
 
 //! Immutable LayoutNG-style fragment tree and chunk-pooled layout cache.
 
+#[cfg(test)]
+mod cold_data_tests;
 mod compact;
 
 use std::num::NonZeroU32;
@@ -165,6 +167,7 @@ const FLAG_ANCHOR_ZERO_X: u32 = 1 << 17;
 const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const FLAG_BASELINE_IN_CHILDREN: u32 = 1 << 19;
 const FLAG_CONTENT_MOVED: u32 = 1 << 20;
+const FLAG_OWNS_RARE: u32 = 1 << 21;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -198,7 +201,7 @@ pub struct FragmentPerspective {
 }
 
 /// Cold fragment fields stored out of line so `Fragment` fits one cache line.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FragmentRare {
     pub padding: PhysicalEdges,
     pub border: PhysicalEdges,
@@ -784,6 +787,18 @@ pub(crate) struct EvictedLayout {
     pub(crate) shift: (f32, f32),
 }
 
+/// A record of cold data that new fragments are compared with. Its owner may still change it, until
+/// another fragment shares it.
+#[derive(Clone, Copy, Debug)]
+struct RecentRare {
+    slot: u32,
+    owner: Option<FragmentId>,
+}
+
+/// The boxes in a row of a list mostly have a few styles that take turns, so this many records are
+/// enough to find nearly all that are the same.
+const RECENT_RARE: usize = 8;
+
 /// Spaces that new text is compared with. The cells of a table take turns with one for each
 /// column, so comparing with the last one alone would share nothing there.
 const RECENT_SPACES: usize = 32;
@@ -792,6 +807,7 @@ const RECENT_SPACES: usize = 32;
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
     rare: Vec<FragmentRare>,
+    recent_rare: Vec<RecentRare>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<FragmentGlyph>,
@@ -892,20 +908,62 @@ impl FragmentTree {
             || init.z_index.is_some()
             || custom_ink
             || custom_scroll;
+        let id = self.push_fragment(fragment);
         if needs_rare {
-            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
-            assert!(slot != NO_RARE, "fragment rare storage exhausted");
-            self.rare.push(FragmentRare {
+            // An overflow that is only the size of the box would make every record a different one.
+            // Nothing reads it, as the flags say that the box has none of its own.
+            let rare = FragmentRare {
                 padding: init.padding,
                 border: init.border,
                 margin: init.margin,
-                ink_overflow: ink,
-                scroll_overflow: scroll,
+                ink_overflow: custom_ink.then_some(ink).unwrap_or_default(),
+                scroll_overflow: custom_scroll.then_some(scroll).unwrap_or_default(),
                 z_index: init.z_index,
-            });
+            };
+            self.put_rare(id, rare);
+        }
+        id
+    }
+    /// Give a new fragment its cold data. Boxes of one style mostly have the same, and then they
+    /// share the record, which nothing may change from there on.
+    fn put_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+        let mut recent = self.recent_rare.iter_mut().rev();
+        let same = recent.find(|recent| self.rare.get(recent.slot as usize) == Some(&rare));
+        let Some((slot, owner)) = same.map(|same| (same.slot, same.owner.take())) else {
+            self.push_rare(id, rare);
+            return;
+        };
+        if let Some(owner) = owner.and_then(|owner| self.get_mut(owner)) {
+            owner.set_flag(FLAG_OWNS_RARE, false);
+        }
+        if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
         }
-        self.push_fragment(fragment)
+    }
+    fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+        let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
+        assert!(slot != NO_RARE, "fragment rare storage exhausted");
+        self.rare.push(rare);
+        if self.recent_rare.len() == RECENT_RARE {
+            self.recent_rare.remove(0);
+        }
+        let owner = Some(id);
+        self.recent_rare.push(RecentRare { slot, owner });
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.rare_idx = slot;
+            fragment.set_flag(FLAG_OWNS_RARE, true);
+        }
+    }
+    /// The cold data of a fragment to write to. A record that others have too stays as it is, and
+    /// the fragment gets one of its own.
+    fn own_rare(&mut self, id: FragmentId) -> Option<&mut FragmentRare> {
+        let fragment = self.get(id)?;
+        if fragment.flags & FLAG_OWNS_RARE == 0 {
+            let rare = fragment.rare(self).copied().unwrap_or_default();
+            self.push_rare(id, rare);
+        }
+        let slot = self.get(id)?.rare_idx;
+        self.rare.get_mut(slot as usize)
     }
     fn push_fragment(&mut self, fragment: Fragment) -> FragmentId {
         let node_id = fragment.node_id;
@@ -953,70 +1011,37 @@ impl FragmentTree {
         }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if padding == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.padding = padding;
-            }
+        if self.get(id).map(|fragment| fragment.padding(self)) == Some(padding) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.padding = padding;
         }
     }
 
     pub fn set_border(&mut self, id: FragmentId, border: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if border == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.border = border;
-            }
+        if self.get(id).map(|fragment| fragment.border(self)) == Some(border) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.border = border;
         }
     }
 
     pub fn set_margin(&mut self, id: FragmentId, margin: PhysicalEdges) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if margin == PhysicalEdges::default() {
-            if let Some(rare) = self.rare.get_mut(rare_idx as usize) {
-                rare.margin = margin;
-            }
+        if self.get(id).map(|fragment| fragment.margin(self)) == Some(margin) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.margin = margin;
         }
     }
 
     pub fn set_z_index(&mut self, id: FragmentId, z_index: Option<i32>) {
-        let Some(rare_idx) = self.get(id).map(|fragment| fragment.rare_idx) else {
-            return;
-        };
-        if rare_idx == NO_RARE && z_index.is_none() {
+        if self.get(id).map(|fragment| fragment.z_index(self)) == Some(z_index) {
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
-            return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        if let Some(rare) = self.own_rare(id) {
             rare.z_index = z_index;
         }
     }
@@ -1446,6 +1471,12 @@ impl FragmentTree {
         }
     }
 
+    /// Release what only a rollback needs. No mark outlives its layout, and the log has an entry
+    /// for every inline element and every text of the page.
+    pub(crate) fn drop_undo_log(&mut self) {
+        self.inline_log = Vec::new();
+    }
+
     pub fn rollback(&mut self, mark: FragmentMark) {
         // Undoing each registration, and not only dropping those of freed fragments, keeps a node
         // that was laid out before the probe findable without a search through the whole tree.
@@ -1472,6 +1503,8 @@ impl FragmentTree {
             }
         }
         self.rare.truncate(mark.rare);
+        self.recent_rare
+            .retain(|recent| (recent.slot as usize) < mark.rare);
         self.lines.truncate(mark.lines);
         self.line_items.truncate(mark.line_items);
         self.shaped_glyphs.truncate(mark.glyphs);
@@ -1665,6 +1698,7 @@ impl FragmentTree {
         fragment.first_child = None;
         fragment.last_child = None;
         fragment.rare_idx = NO_RARE;
+        fragment.set_flag(FLAG_OWNS_RARE, false);
         fragment.set_payload(FragmentPayload::None);
         let new_id = self.push_fragment(fragment);
         if let Some(transform) = src.transforms.get(&src_id).copied() {
@@ -1680,12 +1714,7 @@ impl FragmentTree {
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
         if let Some(rare) = rare {
-            let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
-            assert!(slot != NO_RARE, "fragment rare storage exhausted");
-            self.rare.push(rare);
-            if let Some(slot_frag) = self.get_mut(new_id) {
-                slot_frag.rare_idx = slot;
-            }
+            self.put_rare(new_id, rare);
         }
         let mut child = source.first_child;
         while let Some(child_id) = child {
@@ -2021,10 +2050,10 @@ impl FragmentTree {
             }
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
+        if self.get(id).map(|fragment| fragment.ink_overflow(self)) == Some(rect) {
             return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        }
+        if let Some(rare) = self.own_rare(id) {
             rare.ink_overflow = rect;
         }
         if let Some(fragment) = self.fragments.get_mut(id.index()) {
@@ -2042,43 +2071,15 @@ impl FragmentTree {
             }
             return;
         }
-        let Some(index) = self.ensure_rare_index(id) else {
+        if self.get(id).map(|fragment| fragment.scroll_overflow(self)) == Some(size) {
             return;
-        };
-        if let Some(rare) = self.rare.get_mut(index) {
+        }
+        if let Some(rare) = self.own_rare(id) {
             rare.scroll_overflow = size;
         }
         if let Some(fragment) = self.fragments.get_mut(id.index()) {
             fragment.set_flag(FLAG_CUSTOM_SCROLL, true);
         }
-    }
-
-    fn ensure_rare_index(&mut self, id: FragmentId) -> Option<usize> {
-        let (rare_idx, border_local, border_size) = {
-            let fragment = self.get(id)?;
-            (
-                fragment.rare_idx,
-                fragment.border_local(),
-                fragment.border_size(),
-            )
-        };
-        if rare_idx != NO_RARE {
-            return usize::try_from(rare_idx).ok();
-        }
-        let index = self.rare.len();
-        let slot = u32::try_from(index).ok().filter(|&slot| slot != NO_RARE)?;
-        self.rare.push(FragmentRare {
-            padding: PhysicalEdges::default(),
-            border: PhysicalEdges::default(),
-            margin: PhysicalEdges::default(),
-            ink_overflow: border_local,
-            scroll_overflow: border_size,
-            z_index: None,
-        });
-        if let Some(fragment) = self.get_mut(id) {
-            fragment.rare_idx = slot;
-        }
-        Some(index)
     }
 
     pub fn append_child(&mut self, parent: FragmentId, child: FragmentId) {
