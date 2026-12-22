@@ -98,15 +98,16 @@ fn last_index(vm: &mut Vm, id: Oid) -> Option<f64> {
 fn store_last_index(vm: &mut Vm, host: H<'_>, rx: V, direct: bool, index: u32) -> R<()> {
     let atom = last_index_atom(vm);
     let id = rx.as_object().filter(|_| direct);
-    let entry = id.and_then(|id| {
+    if let Some(id) = id {
         let raw = vm.heap.header(id).aux;
-        vm.heap.dicts.get_raw_mut(raw)?.get_mut(atom)
-    });
-    let Some(entry) = entry else {
-        return set_li(vm, host, rx, index);
-    };
-    entry.value = num(index);
-    Ok(())
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
+            && let Some(entry) = dict.get_mut(atom)
+        {
+            entry.value = num(index);
+            return Ok(());
+        }
+    }
+    set_li(vm, host, rx, index)
 }
 
 /// Recognizes a RegExp on which a whole operation can run in Rust: nothing shadows the built-in

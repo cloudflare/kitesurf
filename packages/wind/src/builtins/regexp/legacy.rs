@@ -240,7 +240,10 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
         return;
     };
-    let Some(ElementsKind::PackedValues(slots)) = vm.heap.elements.get_mut(elements) else {
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return;
+    };
+    let ElementsKind::PackedValues(slots) = &mut *kind else {
         return;
     };
     let Some(slots) = slots.get_mut(..SLOT_COUNT) else {
@@ -300,7 +303,7 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
     let canonical = regexp_flags_to_string(bits);
     let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
     let raw = vm.heap.header(id).payload as u32;
-    if let Some(data) = vm.heap.regexps.get_raw_mut(raw) {
+    if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
         *data = RegExpData::new(source, canonical_id, bits.0);
     }
     set_last_index(vm, host, this, V0)?;

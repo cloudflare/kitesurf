@@ -205,7 +205,7 @@ pub fn compile_object(
     }
     let (handle, compiled) = find_or_compile(&mut vm.heap, data.source, flags)?;
     let raw = vm.heap.header(regexp).payload as u32;
-    if let Some(data) = vm.heap.regexps.get_raw_mut(raw) {
+    if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
         data.compiled = handle;
     }
     Ok(compiled)
