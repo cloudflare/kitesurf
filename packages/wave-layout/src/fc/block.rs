@@ -1072,7 +1072,7 @@ mod inner {
                 let margins = margin_inline_start + margin_inline_end;
                 let band_top = self.bfc_block_offset + provisional_border_top;
                 let mut band = self.exclusions.available_band(band_top, 1.0, self.bfc_container_inline);
-                // A taller child only narrows its band, so equal ends mean its height is not needed.
+                // A taller child only narrows its band, so equal bands need no height.
                 if band != self.exclusions.available_band(band_top, f32::INFINITY, self.bfc_container_inline) {
                     let full = (self.content_inline - margins).max(0.0);
                     let block = self.probe_block_at(child, &space, full, inline_style.is_auto()).max(1.0);
