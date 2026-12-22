@@ -15,6 +15,7 @@ const current = vi.hoisted(() => ({
   scroll: { x: 0, y: 0 },
   changes: [] as unknown[][],
   events: [] as unknown[],
+  listener: null as (() => void) | null,
 }));
 
 vi.mock("../src/state.js", async (importOriginal) => ({
@@ -40,6 +41,7 @@ vi.mock("../src/events/dispatch.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/events/dispatch.js")>()),
   dispatchTrustedOnKey: (_key: unknown, event: unknown) => {
     current.events.push(event);
+    current.listener?.();
     return true;
   },
 }));
@@ -53,6 +55,7 @@ beforeEach(() => {
   current.scroll = { x: 0, y: 0 };
   current.changes = [];
   current.events = [];
+  current.listener = null;
   history = installWindow(new DocumentImpl()).windowObj.history;
 });
 
@@ -217,4 +220,50 @@ it("traversal restores the scroll position unless the page took it over", () => 
   history.scrollRestoration = "manual";
   history.back();
   expect(current.scroll.y).toBe(900);
+});
+
+it("the scroll position is restored again between popstate and hashchange", () => {
+  current.scroll = { x: 0, y: 420 };
+  location.hash = "#a";
+  takeEvents();
+  const seen: number[] = [];
+  current.listener = () => {
+    seen.push(current.scroll.y);
+    current.scroll = { x: 0, y: 7 };
+    history.replaceState({ rendered: true }, "");
+  };
+  history.back();
+  expect(takeEvents().map(([type]) => type)).toEqual(["popstate", "hashchange"]);
+  expect(seen).toEqual([420, 420]);
+});
+
+it("a popstate listener that adds an entry keeps the scroll position it set", () => {
+  current.scroll = { x: 0, y: 420 };
+  history.pushState({ step: 1 }, "", "/route");
+  current.listener = () => {
+    history.pushState({ step: 2 }, "", "/next");
+    current.scroll = { x: 0, y: 7 };
+  };
+  history.back();
+  expect(takeEvents()).toEqual([["popstate", null]]);
+  expect(current.scroll.y).toBe(7);
+});
+
+it("the engine moves the page only to an entry it holds, named by distance and URL", () => {
+  const route = "https://app.example/route";
+  history.pushState({ step: 1 }, "", "#a");
+  history.pushState({ step: 2 }, "", route);
+  current.changes = [];
+  const move = (delta: number, url: string) => ksInternals.traverseHistory?.(delta, url);
+  const refused = [move(-3, PAGE), move(-1, PAGE), move(1, route), move(0, route)];
+  expect(refused).toEqual([false, false, false, false]);
+  expect([current.changes, takeEvents()]).toEqual([[], []]);
+
+  expect(move(-1, `${PAGE}#a`)).toBe(true);
+  expect(current.changes).toEqual([[`${PAGE}#a`, "traverse", -1]]);
+  expect(history.state).toEqual({ step: 1 });
+  expect(takeEvents()).toEqual([
+    ["popstate", { step: 1 }],
+    ["hashchange", route, `${PAGE}#a`],
+  ]);
 });

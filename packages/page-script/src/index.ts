@@ -6513,6 +6513,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           contentHeight: content.height,
         } satisfies QueryDomResult<"layoutMetrics">;
       }
+      case "traverseHistory":
+        return await queryDomTraverseHistory(queryArgs);
       case "describeNode":
       case "resolveNode":
       case "getAttributes":
@@ -8895,6 +8897,18 @@ function queryDomWebMcpRead(
       } satisfies QueryDomResult<"webmcpCancelTool">;
     }
   }
+}
+
+// The reply waits for popstate and hashchange, a task each, so what a client reads next is the
+// page after its listeners ran.
+async function queryDomTraverseHistory(
+  queryArgs: Record<string, unknown>,
+): Promise<QueryDomResult<"traverseHistory">> {
+  const { delta, url } = queryArgs;
+  if (typeof delta !== "number" || typeof url !== "string") return { moved: false };
+  const moved = ksInternals.traverseHistory?.(delta, url) === true;
+  if (moved) await yieldToDuePageTasks(2);
+  return { moved };
 }
 
 async function queryDomWebMcpCall(

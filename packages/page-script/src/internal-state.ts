@@ -284,6 +284,9 @@ export interface KitesurfInternals {
   // Record a fragment navigation in the page's session history and queue its events. Call it
   // before the URL and the scroll position change: the entry being left keeps both.
   enterFragment?: (url: string, replace: boolean) => void;
+  // Move `delta` entries as history.go does, for a client's back and forward. False when this
+  // document has no entry with `url` there: another document's entry has to be loaded.
+  traverseHistory?: (delta: number, url: string) => boolean;
   // Report a style change that no DOM mutation caused, such as a moved `:target`: cached
   // computed styles are dropped, waiting frame loops wake and transition events are watched.
   noteStyleChange?: () => void;

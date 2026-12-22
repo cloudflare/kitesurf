@@ -471,11 +471,20 @@ function buildWindow(document: DocumentImpl) {
     historyIndex = historyStack.length - 1;
   };
 
-  const queueWindowEvent = (create: () => KsHashChangeEvent | KsPopStateEvent): void => {
+  const restoreScroll = (entry: HistoryEntry): void => {
+    if (historyStack[historyIndex] !== entry || scrollRestoration === "manual") return;
+    windowObj.scrollTo(entry.scrollX, entry.scrollY);
+  };
+
+  const queueWindowEvent = (
+    create: () => KsHashChangeEvent | KsPopStateEvent,
+    afterwards?: () => void,
+  ): void => {
     const dispatch = () => {
       try {
         dispatchTrustedOnKey(WINDOW_KEY, create());
       } catch {}
+      afterwards?.();
     };
     try {
       ksGlobal.setTimeout(dispatch, 0);
@@ -486,11 +495,11 @@ function buildWindow(document: DocumentImpl) {
 
   // popstate first, then hashchange, both for the entry that is current now: a listener may
   // navigate again. https://html.spec.whatwg.org/#update-document-for-history-step-application
-  const queueHistoryEvents = (oldURL: string): void => {
+  const queueHistoryEvents = (oldURL: string, afterPopstate?: () => void): void => {
     const entry = historyStack[historyIndex];
     if (!entry) return;
     const { url: newURL, state } = entry;
-    queueWindowEvent(() => new KsPopStateEvent("popstate", { state }));
+    queueWindowEvent(() => new KsPopStateEvent("popstate", { state }), afterPopstate);
     if (fragmentOf(oldURL) === fragmentOf(newURL)) return;
     queueWindowEvent(() => new KsHashChangeEvent("hashchange", { oldURL, newURL }));
   };
@@ -502,6 +511,27 @@ function buildWindow(document: DocumentImpl) {
     if (replace) historyStack[historyIndex] = { url, state: null, scrollX: 0, scrollY: 0 };
     else pushEntry(url, null);
     queueHistoryEvents(oldURL);
+  };
+
+  // A popstate listener can render the route the saved position belongs to, so the scroll is
+  // restored again after it. https://html.spec.whatwg.org/#restore-persisted-state
+  const traverse = (delta: number): void => {
+    const entry = historyStack[historyIndex + delta];
+    if (!entry) return;
+    rememberScroll();
+    const oldURL = getDocumentUrl();
+    historyIndex += delta;
+    if (setCurrentUrl) setCurrentUrl(entry.url, "traverse", delta);
+    restoreScroll(entry);
+    queueHistoryEvents(oldURL, () => restoreScroll(entry));
+  };
+
+  // The page may have pushed since the engine worked out the distance, so the URL must match:
+  // the distance alone could then name another entry.
+  ksInternals.traverseHistory = (delta, url) => {
+    if (delta === 0 || historyStack[historyIndex + delta]?.url !== url) return false;
+    traverse(delta);
+    return true;
   };
 
   const history = {
@@ -527,25 +557,12 @@ function buildWindow(document: DocumentImpl) {
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "replaceState");
-      const current = historyStack[historyIndex];
-      historyStack[historyIndex] = {
-        url: target,
-        state: state ?? null,
-        scrollX: current?.scrollX ?? 0,
-        scrollY: current?.scrollY ?? 0,
-      };
+      Object.assign(historyStack[historyIndex], { url: target, state: state ?? null });
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
     go(n?: number) {
       const delta = n == null ? 0 : Number(n) | 0;
-      const entry = delta === 0 ? undefined : historyStack[historyIndex + delta];
-      if (!entry) return;
-      rememberScroll();
-      const oldURL = getDocumentUrl();
-      historyIndex += delta;
-      if (setCurrentUrl) setCurrentUrl(entry.url, "traverse", delta);
-      if (scrollRestoration !== "manual") windowObj.scrollTo(entry.scrollX, entry.scrollY);
-      queueHistoryEvents(oldURL);
+      if (delta !== 0) traverse(delta);
     },
     back() {
       history.go(-1);
