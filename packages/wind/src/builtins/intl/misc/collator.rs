@@ -179,6 +179,9 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
     }
 }
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let proto = proto_for_call(vm, this, collator_ctor, "Collator")?;
+    with_roots(vm, |vm| {
+    vm.root_temp(Value::from_object(proto));
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
     let usage = get_option_enum(vm, host, options, "usage", &["sort", "search"])?
@@ -278,8 +281,8 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         language,
         case_first.unwrap_or_default(),
     ]);
-    let proto = proto_for_call(vm, this, collator_ctor, "Collator")?;
     alloc_intl_instance(vm, proto, BRAND_COLLATOR, &state)
+    })
 }
 fn collator_compare_call(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, this, BRAND_COLLATOR)?;

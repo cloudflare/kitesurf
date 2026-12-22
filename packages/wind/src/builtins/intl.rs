@@ -80,8 +80,8 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     false
 }
 #[rustfmt::skip] pub(super) fn receiver_for_call(vm: &mut Vm, this: Value, func: NativeFnPtr, ctor: &str, legacy: bool) -> R<Receiver> {
+    if is_construct_call(vm, this, func) { return Ok(Receiver::New(proto_for_call(vm, this, func, ctor)?)) }
     let proto = default_proto(vm, ctor)?;
-    if is_construct_call(vm, this, func) { return Ok(Receiver::New(proto)) }
     if let Some(id) = this.as_object() {
         let in_construct = vm.frames.last().is_some_and(|frame| frame.has_flag(crate::vm::FRAME_IS_CONSTRUCT));
         if in_construct && hidden_value(vm, id, BRAND_SLOT).is_none() && inherits_proto(vm, id, proto) {
@@ -632,16 +632,19 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
 
 #[rustfmt::skip] fn locale_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, locale_ctor) { return Err(err(ErrorKind::TypeError, "Intl.Locale requires new")) }
-    let tag_value = arg(args, 0);
-    let raw = if let Some(tag) = locale_object_tag(vm, tag_value) { tag }
-        else if tag_value.is_string() || tag_value.is_object() { to_text(vm, tag_value)? }
-        else { return Err(err(ErrorKind::TypeError, "locale tag must be a string or object")) };
-    let mut loc = canonicalize_id(parse_tag_parts(&raw, true).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?);
-    let options = options_object(vm, arg(args, 1))?;
-    apply_locale_options(vm, host, &mut loc, options)?;
-    let loc = canonicalize_id(loc);
     let proto = proto_for_call(vm, this, locale_ctor, "Locale")?;
-    alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_object(proto));
+        let tag_value = arg(args, 0);
+        let raw = if let Some(tag) = locale_object_tag(vm, tag_value) { tag }
+            else if tag_value.is_string() || tag_value.is_object() { to_text(vm, tag_value)? }
+            else { return Err(err(ErrorKind::TypeError, "locale tag must be a string or object")) };
+        let mut loc = canonicalize_id(parse_tag_parts(&raw, true).ok_or_else(|| err(ErrorKind::RangeError, "invalid language tag"))?);
+        let options = options_object(vm, arg(args, 1))?;
+        apply_locale_options(vm, host, &mut loc, options)?;
+        let loc = canonicalize_id(loc);
+        alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
+    })
 }
 #[rustfmt::skip] fn apply_locale_options(vm: &mut Vm, host: Host<'_>, loc: &mut LocaleId, options: Option<Value>) -> R<()> {
     if let Some(language) = get_option_string(vm, host, options, "language")? {

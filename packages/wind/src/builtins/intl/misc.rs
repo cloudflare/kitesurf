@@ -377,4 +377,41 @@ mod tests {
             assert_eq!(eval(source), *expected, "{source}");
         }
     }
+
+    #[test]
+    fn intl_constructors_read_new_target_prototype_first() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Intl.NumberFormat.prototype;}}); Reflect.construct(Intl.NumberFormat,['en',{get style(){log.push('style'); return 'decimal';}}],nt); log.join()",
+                "proto,style",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Intl.Locale.prototype;}}); Reflect.construct(Intl.Locale,[{toString:function(){log.push('tag'); return 'en';}},{get language(){log.push('opt'); return 'fr';}}],nt); log.join()",
+                "proto,tag,opt",
+            ),
+            (
+                "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Intl.Collator.prototype;}}); Reflect.construct(Intl.Collator,['en',{get usage(){log.push('opt'); return 'sort';}}],nt); log.join()",
+                "proto,opt",
+            ),
+            (
+                "var custom=new Proxy(new Function(),{get:function(t,k){if(k==='prototype') throw new Error('boom'); return t[k];}}); try{Reflect.construct(Intl.DisplayNames,[],custom); 'no'}catch(e){e.message}",
+                "boom",
+            ),
+            (
+                "new Intl.NumberFormat('en') instanceof Intl.NumberFormat",
+                "true",
+            ),
+            (
+                "Intl.NumberFormat('en') instanceof Intl.NumberFormat",
+                "true",
+            ),
+            (
+                "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(Intl.NumberFormat,['en'],nt))===Array.prototype",
+                "true",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
 }

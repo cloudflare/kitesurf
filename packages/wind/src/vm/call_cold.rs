@@ -964,3 +964,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "call_cold_new_target_tests.rs"]
+mod new_target_tests;
