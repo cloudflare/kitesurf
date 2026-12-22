@@ -306,6 +306,11 @@ impl<'a> LayoutCtx<'a> {
             self.layout_outside_marker(box_id, frag_id, space);
         }
         self.apply_style_flags(box_id, frag_id);
+        let payload = self.fragments.get(frag_id).map(Fragment::payload);
+        let is_columns = matches!(payload, Some(FragmentPayload::Columns(_)));
+        if is_columns && self.fragments.has_evicted() {
+            self.fragments.keep_evicted_layout(frag_id, space, 0.0);
+        }
         let added_uncontained_floats = exclusions.len() > exclusions_before;
         if self.cache_enabled
             && !self.suppress_cache

@@ -311,10 +311,9 @@ fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
 /// The evicted text that `node` is in, or else the nearest element around it. An element can be in
 /// several, because blocks in an inline element split it.
 fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    // The text of a sticky box is in a child that no node leads to. An element inside has the
-    // boxes of its lines without it, but nothing else places a part of the text.
-    let is_text = doc.text(node).is_some();
-    let holder = |id| tree.text_fragment(id).filter(|_| is_text).unwrap_or(id);
+    // The text of a sticky box is in a child that no node leads to.
+    // Without it a read would find no evicted text around `node`.
+    let holder = |id| tree.text_fragment(id).unwrap_or(id);
     let mut current = Some(node);
     let mut seen = HashSet::new();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {

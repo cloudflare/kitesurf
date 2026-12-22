@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+mod containers;
+
+use std::rc::Rc;
+
 use crate::fragment::FragmentPayload;
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::{lookup_steps, FragmentId, LayoutEngine};
@@ -111,6 +115,26 @@ fn shaping_each_paragraph_in_turn_costs_its_own_depth() {
         large <= small * 5,
         "4x the paragraphs took {small} -> {large} steps"
     );
+}
+
+#[test]
+fn evicted_text_shares_the_space_it_was_laid_out_in() {
+    let row = "<tr><td>one</td><td>two three</td></tr>";
+    let body = format!("{}<table>{}</table>", PARAGRAPH.repeat(9), row.repeat(9));
+    let page = Page::new(&body, true);
+    let space = |node: NodeId| {
+        let layout = page.engine.fragments().evicted_layout(page.fragment(node));
+        Rc::clone(&layout.expect("evicted text").space)
+    };
+    let paragraphs = page.select("p").into_iter().map(space);
+    let paragraphs: Vec<_> = paragraphs.collect();
+    assert!(paragraphs.iter().all(|p| Rc::ptr_eq(p, &paragraphs[0])));
+    let cells: Vec<_> = page.select("td").into_iter().map(space).collect();
+    let columns = cells.chunks(2).map(|row| (&row[0], &row[1]));
+    for (first, second) in columns {
+        assert!(Rc::ptr_eq(first, &cells[0]) && Rc::ptr_eq(second, &cells[1]));
+        assert!(!Rc::ptr_eq(first, second), "columns differ in width");
+    }
 }
 
 #[test]

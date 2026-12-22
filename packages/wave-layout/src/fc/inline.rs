@@ -1279,6 +1279,11 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .clips_overflow(style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible || style.clips_paint_contain())
             .payload(payload),
     );
+    if !retain_lines {
+        let ends = s.plans.iter().filter(|plan| plan.visible).map(|plan| plan.block + plan.height);
+        let lines_end = edges.logical.block_start + ends.fold(0.0, f32::max);
+        ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
+    }
     for &child in &s.children { ctx.fragments.append_child(fragment, child); }
     for &piece in &evicted_pieces {
         if let Some(piece_fragment) = ctx.fragments.get_mut(piece) {
@@ -2435,7 +2440,7 @@ fn shape_text(
         } else {
             visible_end
         };
-        let part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
+        let mut part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
         let shaped_glyphs_mark = shaped.glyphs.len();
         let shaped_runs_mark = shaped.runs.len();
         let mut trailing = 0.0;
@@ -2494,9 +2499,19 @@ fn shape_text(
         }
         let segment_chars = source[start..visible_end].chars().count();
         let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
+        // Spaces before a kept newline hang when they do not fit, so they neither split the word
+        // before them nor move to a line of their own.
+        let mut word_end = visible_end;
+        let mut hanging = 0.0f32;
+        if br.mandatory && style.white_space == WhiteSpaceMode::PreWrap && style.overflow_wrap != OverflowWrap::Normal {
+            word_end = start + trim_end_ws_len(&source[start..visible_end]);
+            let spaces = shaped.glyphs[shaped_glyphs_mark..].iter().filter(|glyph| glyph.cluster as usize >= word_end);
+            hanging = spaces.map(|glyph| if is_vertical { glyph.y_advance } else { glyph.x_advance }).sum();
+        }
+        let word_advance = total_advance - hanging;
         let split_overflow = match style.overflow_wrap {
-            OverflowWrap::Anywhere => available.map_or(advance_only, |avail| total_advance > avail),
-            OverflowWrap::BreakWord => available.is_some_and(|avail| total_advance > avail),
+            OverflowWrap::Anywhere => available.is_none_or(|avail| word_advance > avail),
+            OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
@@ -2515,7 +2530,7 @@ fn shape_text(
             shaped.glyphs.truncate(shaped_glyphs_mark);
             shaped.runs.truncate(shaped_runs_mark);
             let mut run_idx = 0usize;
-            let boundaries = grapheme_boundaries(&source[start..visible_end]);
+            let boundaries = grapheme_boundaries(&source[start..word_end]);
             for window in boundaries.windows(2) {
                 let char_start = start + window[0] as usize;
                 let char_end = start + window[1] as usize;
@@ -2534,12 +2549,13 @@ fn shape_text(
                 }
                 let piece_len = u16::try_from(parts_pool.len() - piece_start as usize).unwrap_or(u16::MAX);
                 let visible = content(&source[char_start..char_end], style.white_space);
+                let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
                 items.push(Item::Text(TextAtom {
                     part_start: piece_start,
                     part_len: piece_len,
                     trailing_width: piece_trailing,
                     visible,
-                    break_after: style.white_space.allows_wrap() && !br.mandatory && (!is_sentinel || char_end < visible_end || boundary_break),
+                    break_after: style.white_space.allows_wrap() && (char_end < word_end || breaks_after_word),
                     mandatory: false,
                     forced_break: false,
                     conditional_hyphen: false,
@@ -2548,8 +2564,21 @@ fn shape_text(
                     newline: None,
                 }));
             }
-            start = end;
-            continue;
+            if !br.mandatory {
+                start = end;
+                continue;
+            }
+            // The newline after the word still needs its own item. Without one the text behind it
+            // would go on in the same line.
+            start = word_end;
+            part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
+            trailing = 0.0;
+            if word_end < visible_end {
+                let level = single_level.unwrap_or_else(|| run_level_at(bidi, &mut run_idx, word_end, source.len(), base_level));
+                let mut input = make_input!(level);
+                input.trim = word_end;
+                shape_range_with_bidi(&mut input, word_end, visible_end);
+            }
         }
         if text.symbol_marker {
             let advance = symbol_marker_advance(style_font_box(fonts, style).0, style.font_size);

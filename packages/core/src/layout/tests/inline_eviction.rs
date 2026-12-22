@@ -273,6 +273,32 @@ fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
 }
 
 #[test]
+fn rebuilt_cells_and_sticky_boxes_match_live_layout() {
+    let html = "<!DOCTYPE html><style>body { margin: 0; font: 16px/20px serif }\
+        td { height: 90px; border: 1px solid } #pin { position: sticky; top: 0; padding: 5px 60px }\
+        th { position: sticky; top: 0 } p { overflow-wrap: break-word; white-space: pre-wrap }\
+        </style><div style='height: 5000px'></div><table style='width: 500px'><tr>\
+        <th id=head>a sticky <u>head</u> cell<th>b<tr><td id=cell>some words in a <u>cell</u>\
+        <td style='width: 400px'>c</table><div id=pin style='width: 200px'>text in a padded \
+        <u>sticky</u> box</div><p id=words style='width: 60px'>incomprehensible\nwords</p>\
+        <div style='height: 900px'></div>";
+    let keep = setup_with(html, None);
+    let evict = setup_with(html, Some(2.0));
+    assert!(is_evicted(&evict, "cell") && is_evicted(&evict, "words"));
+    assert_scenes_match(&keep, &evict, &[4990, 5200]);
+    assert_eq!(evicted_root_count(&evict), 0);
+    for selector in [
+        "#head", "#head u", "#cell", "#cell u", "#pin", "#pin u", "#words",
+    ] {
+        let rects = [&keep, &evict].map(|dom| {
+            let node = dom.query_selector(selector).expect("selector parses");
+            dom.test_client_rects(node as u32)
+        });
+        assert_eq!(rects[0], rects[1], "{selector}");
+    }
+}
+
+#[test]
 fn rebuilt_layouts_reproduce_their_lines_and_glyphs() {
     let keep = setup_with(&page(24), None);
     let evict = setup_with(&page(24), Some(2.0));
