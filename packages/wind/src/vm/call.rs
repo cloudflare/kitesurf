@@ -4,6 +4,7 @@
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod enter;
 mod forward;
+mod super_call;
 mod wide;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
@@ -152,6 +153,7 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
     }
 }
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
+pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };
@@ -311,6 +313,12 @@ fn push_js_frame(
         return fail_kind(vm, instr_pc, ErrorKind::InternalError, "no caller frame");
     };
     caller_frame.pc = resume_pc;
+    if construct
+        && is_default_derived_ctor(vm, callee, chunk)
+        && super_call::push_inherited(vm, callee, site)
+    {
+        return CallOutcome::Pushed;
+    }
     if construct {
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
