@@ -10,7 +10,7 @@ use crate::compiler::bytecode::{Opcode, encode_abx};
 use crate::realm::Realm;
 use crate::value::{CANON_NAN, ObjectId, Value};
 use crate::vm::call::push_entry_frame;
-use crate::vm::dispatch_cold::{Pin, fast_get_elem, fast_set_elem};
+use crate::vm::dispatch_cold::{fast_get_elem, fast_set_elem};
 use crate::vm::property::{typed_array_get, typed_array_set_numeric};
 
 struct Fixture {
@@ -40,16 +40,14 @@ impl Fixture {
 
     fn fast_get(&mut self, index: i32) -> Option<Value> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm).expect("pin");
         let target = Value::from_object(self.floats);
-        fast_get_elem(&pin, vm, target, Value::from_i32(index))
+        fast_get_elem(vm, target, Value::from_i32(index))
     }
 
     fn fast_set(&mut self, index: i32, value: Value) -> Option<bool> {
         let vm = &mut self.realm.vm;
-        let pin = Pin::new(vm).expect("pin");
         let target = Value::from_object(self.floats);
-        fast_set_elem(&pin, vm, target, Value::from_i32(index), value)
+        fast_set_elem(vm, target, Value::from_i32(index), value)
     }
 
     fn slow_set(&mut self, target: ObjectId, index: f64, value: Value) {
