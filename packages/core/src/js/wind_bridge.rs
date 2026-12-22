@@ -948,6 +948,8 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     fn before_gc(&mut self, vm: &mut Vm) {
         // A collection has no caller to give an error to, and the page's own write had returned.
         let _ = self.flush_dirty_leases(vm);
+        // Cached values are no roots, so the collection can free the objects they name.
+        self.leases.forget_objects();
     }
 
     fn on_host_object_swept(&mut self, h: HostHandle) {
