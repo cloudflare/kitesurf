@@ -107,6 +107,8 @@ struct ChildAxes {
     box_map_r: Option<AxisMap>,
     child_sub_c: bool,
     child_sub_r: bool,
+    rev_c: bool,
+    rev_r: bool,
     child_map_c: Option<AxisMap>,
     child_map_r: Option<AxisMap>,
     skip_cols: bool,
@@ -193,6 +195,7 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
         skip_rows,
         overflow_line: None,
         inset_i: 0.0,
+        extra_b: 0.0,
     }
 }
 
@@ -358,6 +361,8 @@ fn map_child_axes(frame: &SubgridFrame, child_style: &BoxStyle, area: Area) -> C
         box_map_r,
         child_sub_c,
         child_sub_r,
+        rev_c,
+        rev_r,
         child_map_c,
         child_map_r,
         skip_cols,
@@ -367,16 +372,28 @@ fn map_child_axes(frame: &SubgridFrame, child_style: &BoxStyle, area: Area) -> C
 
 fn child_names(
     style: &BoxStyle,
+    parent_style: &BoxStyle,
     axis: Axis,
+    parent_axis: Axis,
     subgrid: bool,
     parent_names: &[Vec<String>],
     parent_start: usize,
     parent_span: usize,
+    reversed: bool,
     gap: f32,
 ) -> Vec<Vec<String>> {
     if subgrid {
-        let inherited = slice_line_names(parent_names, parent_start, parent_span);
-        merge_subgrid_names(inherited, &axis_line_names(style, axis, 0, 0))
+        let mut inherited = slice_line_names(
+            parent_names,
+            parent_style,
+            parent_axis,
+            parent_start,
+            parent_span,
+        );
+        if reversed {
+            inherited.reverse();
+        }
+        merge_subgrid_names(inherited, &subgrid_line_names(style, axis, parent_span))
     } else {
         let list = match axis {
             Axis::Columns => &style.grid_template_columns,
@@ -391,6 +408,7 @@ fn child_names(
 fn build_child_frame(
     child_id: BoxId,
     child_style: &BoxStyle,
+    parent_style: &BoxStyle,
     parent: &SubgridFrame,
     axes: &ChildAxes,
 ) -> Option<SubgridFrame> {
@@ -415,20 +433,26 @@ fn build_child_frame(
     };
     let col_names = child_names(
         child_style,
+        parent_style,
         Axis::Columns,
+        axes.pc,
         subgrid_cols,
         col_parent_names,
         axes.pc_start,
         axes.pc_span,
+        axes.rev_c,
         gap_c,
     );
     let row_names = child_names(
         child_style,
+        parent_style,
         Axis::Rows,
+        axes.pr,
         subgrid_rows,
         row_parent_names,
         axes.pr_start,
         axes.pr_span,
+        axes.rev_r,
         gap_r,
     );
     let nc = if subgrid_cols {
@@ -571,6 +595,7 @@ fn build_contribution_item(
     let mut root_row_span = frame.root_row_range.map_or(1, |(_, span)| span);
     let mut has_col = false;
     let mut has_row = false;
+    let mut extra_b = 0.0;
     for axis in [Axis::Columns, Axis::Rows] {
         let (parent_axis, parent_map, local_start, local_span, child_is_sub) =
             if axis == Axis::Columns {
@@ -624,8 +649,8 @@ fn build_contribution_item(
         } else {
             (frame_gap - root_gap) * 0.5
         };
+        let mut add = 0.0;
         if extra != 0.0 {
-            let mut add = 0.0;
             if local_start > 0 {
                 add += extra;
             }
@@ -648,6 +673,7 @@ fn build_contribution_item(
             contribution.zero_min_b = zero;
             contribution.block_auto = auto;
             has_row = true;
+            extra_b += add;
         }
     }
     if !has_col && !has_row {
@@ -664,6 +690,7 @@ fn build_contribution_item(
         contribution.min_b += inset_b;
         contribution.max_b += inset_b;
         contribution.zero_min_b = contribution.zero_min_b.map(|v| v + inset_b);
+        extra_b += inset_b;
     }
     Some(Item {
         id: child_id,
@@ -682,6 +709,7 @@ fn build_contribution_item(
         skip_rows: !has_row,
         overflow_line: None,
         inset_i,
+        extra_b,
     })
 }
 
@@ -751,6 +779,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
                 skip_rows: false,
                 overflow_line,
                 inset_i: 0.0,
+                extra_b: 0.0,
             },
         ));
     }
@@ -761,6 +790,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
 fn handle_direct_items(
     items: &mut [Item],
     boxes: &BoxTree,
+    parent_style: &BoxStyle,
     root_frame: &SubgridFrame,
     frames: &mut Vec<SubgridFrame>,
 ) {
@@ -784,7 +814,9 @@ fn handle_direct_items(
             row_span: item.row.span,
         };
         let axes = map_child_axes(root_frame, child_style, area);
-        if let Some(child_frame) = build_child_frame(item.id, child_style, root_frame, &axes) {
+        if let Some(child_frame) =
+            build_child_frame(item.id, child_style, parent_style, root_frame, &axes)
+        {
             frames.push(child_frame);
         }
         item.skip_cols |= axes.skip_cols;
@@ -844,7 +876,7 @@ pub(super) fn collect_subgrid_items(
         root_col_range: Some((0, root.cols.max(1))),
         root_row_range: Some((0, root.rows.max(1))),
     };
-    handle_direct_items(items, boxes, &root_frame, &mut frames);
+    handle_direct_items(items, boxes, root.style, &root_frame, &mut frames);
     while let Some(frame) = frames.pop() {
         let boxes = ctx.boxes;
         let Some(frame_node) = boxes.get(frame.id) else {
@@ -867,7 +899,9 @@ pub(super) fn collect_subgrid_items(
                 row_span: child.row.span,
             };
             let axes = map_child_axes(&frame, child_style, area);
-            if let Some(child_frame) = build_child_frame(child.id, child_style, &frame, &axes) {
+            if let Some(child_frame) =
+                build_child_frame(child.id, child_style, frame_style, &frame, &axes)
+            {
                 frames.push(child_frame);
             }
             if let Some(item) = build_contribution_item(

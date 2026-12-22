@@ -27,7 +27,8 @@ use crate::box_tree::{
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
     extract_box_style, BorderCollapse, BoxStyle, ContentPiece, DisplayMode, FlexDirection,
-    FloatSide, LengthPct, LengthPctAuto, ListStyleType, PositionKind, TextAlign, VerticalAlign,
+    FloatSide, GridLine, GridTrackList, LengthPct, LengthPctAuto, ListStyleType, PositionKind,
+    TextAlign, TrackSize, VerticalAlign,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -177,6 +178,14 @@ impl Builder<'_> {
         cloned.max_width = LengthPctAuto::Auto;
         cloned.max_height = LengthPctAuto::Auto;
         cloned.aspect_ratio = None;
+        cloned.grid_template_columns = GridTrackList::Tracks(Vec::new());
+        cloned.grid_template_rows = GridTrackList::Tracks(Vec::new());
+        cloned.grid_auto_columns = TrackSize::Auto;
+        cloned.grid_auto_rows = TrackSize::Auto;
+        cloned.grid_auto_flow_column = false;
+        cloned.grid_auto_flow_dense = false;
+        cloned.grid_column = (GridLine::Auto, GridLine::Auto);
+        cloned.grid_row = (GridLine::Auto, GridLine::Auto);
         let id = self.tree.push_style(cloned);
         self.display_override_cache
             .insert((base, DisplayMode::Inline), id);

@@ -332,6 +332,75 @@ fn subgrid_auto_placement_clamps_to_inherited_columns() {
     }
 }
 
+#[test]
+fn anonymous_text_item_in_subgrid_is_not_a_subgrid() {
+    let fixed = "\
+        <style>\
+        .grid{display:grid;grid-template-columns:50px 50px;\
+        grid-template-rows:40px 40px;width:100px;font:10px/1 monospace}\
+        .subgrid{display:grid;grid-row:1/-1;grid-column:1/-1;\
+        grid-template:subgrid/subgrid}\
+        </style>\
+        <div class=grid id=g><div class=subgrid id=s>X XXXX XX XXX</div></div>";
+    let r = rects(fixed, "#g, #s");
+    assert_close(r[1][2], 100.0);
+    assert_close(r[1][3], 80.0);
+    let dom = document(fixed);
+    let s = dom.query_selector("#s").expect("subgrid") as u32;
+    let text = dom.child_ids(s)[0];
+    let (tx, ty, tw, th) = dom.test_bounding_rect(text);
+    assert_close(tx, 0.0);
+    assert_close(ty, 0.0);
+    assert!(tw > 0.0 && tw <= 50.0, "text width {tw}");
+    assert!(th > 0.0 && th <= 40.0, "text height {th}");
+    let shrink = "\
+        <style>\
+        .grid{display:grid;width:min-content;font:25px/1 monospace}\
+        .subgrid{display:grid;grid-row:1/-1;grid-column:1/-1;\
+        grid-template:subgrid/subgrid}\
+        </style>\
+        <div class=grid id=g><div class=subgrid id=s>X XXXX XX XXX</div></div>";
+    let r = rects(shrink, "#g, #s");
+    assert!(r[0][2] > 0.0, "grid width {}", r[0][2]);
+    assert_close(r[0][3], 100.0);
+    assert_close(r[1][3], 100.0);
+}
+
+#[test]
+fn independent_formatting_context_disables_subgrid() {
+    let html = "\
+        <style>\
+        .grid{display:inline-grid;grid-template-rows:0px 100px;width:100px;margin-right:5px;\
+        vertical-align:top}\
+        .s{display:grid;grid-template-rows:subgrid;grid-row:1/3;width:100px;height:100px}\
+        .first{grid-row:1}\
+        </style>\
+        <div class=grid><div class=s><div class=first id=c0></div></div></div>\
+        <div class=grid><div class=s style='position:absolute'><div class=first id=c1></div></div></div>\
+        <div class=grid><div class=s style='container-type:size'><div class=first id=c2></div></div></div>\
+        <div class=grid><div class=s style='container-type:inline-size'><div class=first id=c3></div></div></div>\
+        <div class=grid><div class=s style='contain:layout'><div class=first id=c4></div></div></div>\
+        <div class=grid><div class=s style='contain:paint'><div class=first id=c5></div></div></div>\
+        <div class=grid><div class=s style='contain:strict'><div class=first id=c6></div></div></div>\
+        <div class=grid><div class=s style='contain:content'><div class=first id=c7></div></div></div>\
+        <div class=grid><div class=s style='contain:none'><div class=first id=c8></div></div></div>\
+        <div class=grid><div class=s style='contain:size'><div class=first id=c9></div></div></div>\
+        <div class=grid><div class=s style='contain:style'><div class=first id=c10></div></div></div>\
+        <div class=grid><div class=s style='overflow:hidden'><div class=first id=c11></div></div></div>\
+        <div class=grid><div class=s style='overflow:auto'><div class=first id=c12></div></div></div>\
+        <div class=grid><div class=s style='overflow:clip'><div class=first id=c13></div></div></div>\
+        <div class=grid><div class=s style='container-type:normal'><div class=first id=c14></div></div></div>";
+    let r = rects(
+        html,
+        "#c0, #c1, #c2, #c3, #c4, #c5, #c6, #c7, #c8, #c9, #c10, #c11, #c12, #c13, #c14",
+    );
+    for (index, item) in r.iter().enumerate() {
+        let expected = if (1..=7).contains(&index) { 100.0 } else { 0.0 };
+        assert_close(item[2], 100.0);
+        assert_close(item[3], expected);
+    }
+}
+
 /// The edges of a subgrid without items hold the insets of every subgrid around it.
 #[test]
 fn nested_subgrids_without_items_add_up_their_insets() {
@@ -352,4 +421,466 @@ fn nested_subgrids_without_items_add_up_their_insets() {
             assert_close(*actual, expected);
         }
     }
+}
+
+#[test]
+fn subgrid_own_line_names_expand_to_span() {
+    let html = "\
+        <style>body{margin:0}.i{display:block;height:10px}</style>\
+        <div style='display:grid;grid-template-columns:repeat(6,20px)'>\
+        <div style='display:grid;grid-column:2/span 4;\
+        grid-template-columns:subgrid [x] repeat(auto-fill,[y]) [z][z][z];\
+        grid-auto-rows:10px'>\
+        <div class=i id=a style='grid-column:x / y'></div>\
+        <div class=i id=b style='grid-column:y / z 2'></div>\
+        <div class=i id=c style='grid-column:z 2 / z 3'></div>\
+        </div></div>\
+        <div style='display:grid;grid-template-columns:repeat(6,20px)'>\
+        <div style='display:grid;grid-column:2/span 4;\
+        grid-template-columns:subgrid repeat(auto-fill,[y]) [z];grid-auto-rows:10px'>\
+        <div class=i id=d style='grid-column:y 2 / z'></div>\
+        </div></div>";
+    let r = rects(html, "#a, #b, #c, #d");
+    for (item, expected) in r.iter().zip([
+        [20.0, 0.0, 20.0, 10.0],
+        [40.0, 0.0, 40.0, 10.0],
+        [80.0, 0.0, 20.0, 10.0],
+        [40.0, 10.0, 60.0, 10.0],
+    ]) {
+        for (actual, expected) in item.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn subgrid_area_name_resolves_each_side() {
+    let html = "\
+        <style>body{margin:0}.i{display:block;height:10px}</style>\
+        <div style='display:grid;grid-template-columns:repeat(6,20px);\
+        grid-template-areas:\". . . . a a\"'>\
+        <div style='display:grid;grid-column:2/span 4;grid-template-columns:subgrid'>\
+        <div class=i id=a style='grid-column:a'></div>\
+        </div></div>\
+        <div style='display:grid;grid-template-columns:repeat(6,20px);\
+        grid-template-areas:\". a a a a .\"'>\
+        <div style='display:grid;grid-column:2/span 4;grid-template-columns:subgrid'>\
+        <div class=i id=b style='grid-column:a'></div>\
+        </div></div>";
+    let r = rects(html, "#a, #b");
+    for (item, expected) in r
+        .iter()
+        .zip([[80.0, 0.0, 20.0, 10.0], [20.0, 10.0, 80.0, 10.0]])
+    {
+        for (actual, expected) in item.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn subgrid_parent_area_names_clamp_to_span() {
+    let html = "\
+        <style>body{margin:0}.i{display:block;height:10px}</style>\
+        <div style='display:grid;grid-template-columns:repeat(9,20px);\
+        grid-template-areas:\"a a a . . . . . .\"'>\
+        <div style='display:grid;grid-column:3/7;grid-template-columns:subgrid'>\
+        <div class=i id=u style='grid-column:a'></div>\
+        <div class=i id=v style='grid-column:a-end'></div>\
+        </div></div>\
+        <div style='display:grid;grid-template-columns:repeat(9,20px);\
+        grid-template-areas:\"a a a . . . . . .\"'>\
+        <div style='display:grid;grid-column:5/9;grid-template-columns:subgrid'>\
+        <div class=i id=w style='grid-column:a-start'></div>\
+        </div></div>";
+    let r = rects(html, "#u, #v, #w");
+    for (item, expected) in r.iter().zip([
+        [40.0, 0.0, 20.0, 10.0],
+        [60.0, 0.0, 20.0, 10.0],
+        [140.0, 10.0, 20.0, 10.0],
+    ]) {
+        for (actual, expected) in item.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn subgrid_inherited_line_names_reverse_for_rtl() {
+    let html = "\
+        <style>body{margin:0}.i{display:block;height:10px}</style>\
+        <div style='display:grid;\
+        grid-template-columns:[a] 20px [b] 20px [c] 20px [d]'>\
+        <div style='display:grid;grid-column:1/4;grid-template-columns:subgrid;\
+        direction:rtl'>\
+        <div class=i id=p style='grid-row:1;grid-column:b / span 1'></div>\
+        <div class=i id=q style='grid-row:1;grid-column:c / span 1'></div>\
+        </div></div>\
+        <div style='display:grid;\
+        grid-template-columns:[a] 20px [b] 20px [c] 20px [d]'>\
+        <div style='display:grid;grid-column:1/4;grid-template-columns:subgrid'>\
+        <div class=i id=r style='grid-row:1;grid-column:b / span 1'></div>\
+        <div class=i id=s style='grid-row:1;grid-column:c / span 1'></div>\
+        </div></div>";
+    let r = rects(html, "#p, #q, #r, #s");
+    for (item, expected) in r.iter().zip([
+        [0.0, 0.0, 20.0, 10.0],
+        [20.0, 0.0, 20.0, 10.0],
+        [20.0, 10.0, 20.0, 10.0],
+        [40.0, 10.0, 20.0, 10.0],
+    ]) {
+        for (actual, expected) in item.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn static_position_starts_at_the_padding_edge_of_a_containing_grid() {
+    let style = "<style>body{margin:0}\n\
+        .g{display:grid;width:100px;height:60px;grid-template:20px 20px/30px 30px;\
+        padding:7px 9px;border:1px solid}\
+        #c{position:absolute;width:10px;height:6px}.r{position:relative}</style>";
+    let cases: [(&str, &str, &str, [f32; 2]); 8] = [
+        ("g", "", "", [10.0, 8.0]),
+        ("g r", "", "", [1.0, 1.0]),
+        ("g r", "", "grid-column:2", [40.0, 1.0]),
+        ("g r", "", "grid-row:2", [1.0, 28.0]),
+        ("g r", "", "grid-area:2/2", [40.0, 28.0]),
+        ("g", "", "grid-area:2/2", [10.0, 8.0]),
+        (
+            "g r",
+            "align-items:end;justify-items:end",
+            "",
+            [109.0, 69.0],
+        ),
+        ("g", "align-items:end;justify-items:end", "", [100.0, 62.0]),
+    ];
+    for (class, grid_style, child_style, expected) in cases {
+        let html = format!(
+            "{style}<div class='{class}' style='{grid_style}' id=g>\
+             <div id=c style='{child_style}'></div></div>"
+        );
+        let r = rects(&html, "#g, #c");
+        assert_close(r[1][0] - r[0][0], expected[0]);
+        assert_close(r[1][1] - r[0][1], expected[1]);
+    }
+}
+
+/// The measured page had a 4px inline space; the test body font gives 6px, so word-spacing
+/// restores the measured grid positions.
+#[test]
+fn subgrid_larger_and_smaller_gutter_adds_to_auto_row_height() {
+    let html = "\
+        <style>\
+        body{margin:0;word-spacing:-2px}\
+        .g{display:inline-grid;grid-template-rows:100px auto;gap:20px;border:3px solid;\
+        vertical-align:top;margin-right:10px}\
+        .s{display:grid;grid-template-rows:subgrid;grid-row:span 2}\
+        .auto{display:block;width:10px;line-height:0;font-size:0}\
+        i{display:inline-block;width:10px;height:16px;vertical-align:top}\
+        </style>\
+        <div class=\"g\" id=\"g1\"><div class=\"s\" id=\"s1\" style=\"gap:100px\">\
+        <div class=\"auto\" id=\"a1\"><i></i></div>\
+        <div class=\"auto\" id=\"b1\"><i></i></div></div></div>\n\
+        <div class=\"g\" id=\"g2\"><div class=\"s\" id=\"s2\" style=\"gap:0px\">\
+        <div class=\"auto\" id=\"a2\"><i></i></div>\
+        <div class=\"auto\" id=\"b2\"><i></i></div></div></div>\n\
+        <div class=\"g\" id=\"g3\"><div class=\"s\" id=\"s3\" style=\"gap:20px\">\
+        <div class=\"auto\" id=\"a3\"><i></i></div>\
+        <div class=\"auto\" id=\"b3\"><i></i></div></div></div>\n\
+        <div class=\"g\" id=\"g5\"><div class=\"s\" id=\"s5\" style=\"border-bottom:40px solid\">\
+        <div class=\"auto\" id=\"a5\"><i></i></div>\
+        <div class=\"auto\" id=\"b5\"><i></i></div></div></div>\n\
+        <div class=\"g\" id=\"g6\"><div class=\"s\" id=\"s6\" style=\"gap:100px\">\
+        <div class=\"auto\" id=\"a6\"><i></i></div>\
+        <div class=\"auto\" id=\"b6\" style=\"margin-top:5px\"><i></i></div></div></div>";
+    let r = rects(html, "#g1, #b1, #g2, #b2, #g3, #b3, #g5, #b5, #g6, #b6");
+    let expected = [
+        (182.0, [3.0, 163.0, 10.0, 16.0]),
+        (132.0, [33.0, 113.0, 10.0, 16.0]),
+        (142.0, [63.0, 123.0, 10.0, 16.0]),
+        (182.0, [93.0, 123.0, 10.0, 16.0]),
+        (187.0, [123.0, 168.0, 10.0, 16.0]),
+    ];
+    for (pair, (height, item)) in r.chunks(2).zip(expected) {
+        assert_close(pair[0][3], height);
+        for (actual, expected) in pair[1].iter().zip(item) {
+            assert_close(*actual, expected);
+        }
+    }
+}
+
+#[test]
+fn subgrid_row_insets_add_to_content_sized_item() {
+    let html = "\
+        <div style='display:grid'>\
+        <div style='display:grid;grid-template:subgrid/subgrid;padding:10px 0'>\
+        <div id=l><div style='width:10px;height:20px'></div></div>\
+        </div></div>";
+    let r = rects(html, "#l");
+    assert_close(r[0][1], 10.0);
+    assert_close(r[0][3], 20.0);
+    let dom = document(html);
+    let g = dom.query_selector("body > div").expect("grid");
+    let node = dom.resolve_node_id(g as u32).expect("node");
+    let rect = crate::layout::geometry::bounding_rect_for_node(&dom.doc_for_test().borrow(), node);
+    assert_close(rect.height, 40.0);
+}
+
+#[test]
+fn subgrid_ignores_own_size_and_alignment_in_subgridded_axis() {
+    let html = "\
+        <style>\
+        body{margin:0;font:10px/10px monospace}\
+        .g{display:inline-grid;grid-template-columns:100px;grid-template-rows:100px;\
+        vertical-align:top}\
+        .s{display:grid}\
+        .rows{grid-template-rows:subgrid}\
+        .cols{grid-template-columns:subgrid}\
+        .m{margin:10px;border:5px solid;padding:5px}\
+        .item{width:20px;height:20px;display:block}\
+        </style>\
+        <div class=\"g\" id=\"g1\"><div class=\"s rows\" id=\"s1\" style=\"height:50px\">\
+        <div class=\"item\" id=\"i1\"></div></div></div>\
+        <div class=\"g\" id=\"g3\"><div class=\"s rows\" id=\"s3\" style=\"min-height:150px\">\
+        <div class=\"item\" id=\"i3\"></div></div></div>\
+        <div class=\"g\" id=\"g5\"><div class=\"s cols\" id=\"s5\" style=\"width:50px\">\
+        <div class=\"item\" id=\"i5\"></div></div></div>\
+        <div class=\"g\" id=\"g6\"><div class=\"s rows m\" id=\"s6\" style=\"height:50px\">\
+        <div class=\"item\" id=\"i6\"></div></div></div>\
+        <div class=\"g\" id=\"g7\"><div class=\"s\" id=\"s7\" style=\"width:50px;height:40px\">\
+        <div class=\"item\" id=\"i7\"></div></div></div>\
+        <div class=\"g\" id=\"g9\"><div class=\"s cols\" id=\"s9\" style=\"justify-self:center\">\
+        <div class=\"item\" id=\"i9\"></div></div></div>";
+    let r = rects(
+        html,
+        "#g1, #s1, #g3, #s3, #g5, #s5, #g6, #s6, #i6, #g7, #s7, #g9, #s9",
+    );
+    for index in [1, 3, 5] {
+        assert_close(r[index][2], 100.0);
+        assert_close(r[index][3], 100.0);
+    }
+    assert_close(r[7][2], 80.0);
+    assert_close(r[7][3], 80.0);
+    assert_close(r[7][0] - r[6][0], 10.0);
+    assert_close(r[7][1] - r[6][1], 10.0);
+    assert_close(r[8][0] - r[6][0], 20.0);
+    assert_close(r[8][1] - r[6][1], 20.0);
+    assert_close(r[10][2], 50.0);
+    assert_close(r[10][3], 40.0);
+    assert_close(r[12][2], 100.0);
+    assert_close(r[12][3], 100.0);
+    assert_close(r[12][0] - r[11][0], 0.0);
+}
+
+#[test]
+fn subgridded_axis_inherits_parent_distribution() {
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .grid{position:relative;display:grid;grid-template-columns:100px 100px 100px;\
+        grid-auto-rows:20px;gap:10px;margin-bottom:4px}\
+        .subgrid{display:grid;grid-template-columns:subgrid;grid-column:1/-1}\
+        </style>\
+        <div class='grid' style='width:400px;justify-content:space-between'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid'><div class='subitem'></div><div class='subitem'></div>\
+        <div class='subitem'></div></div></div>\
+        <div class='grid' style='width:410px;justify-content:space-around'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid'><div class='subitem'></div><div class='subitem'></div>\
+        <div class='subitem'></div></div></div>\
+        <div class='grid' style='width:400px;justify-content:space-evenly'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid'><div class='subitem'></div><div class='subitem'></div>\
+        <div class='subitem'></div></div></div>\
+        <div class='grid' style='width:400px;justify-content:center'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid'><div class='subitem'></div><div class='subitem'></div>\
+        <div class='subitem'></div></div></div>\
+        <div class='grid' style='width:400px;justify-content:space-between'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid' style='grid-column:2/-1'><div class='subitem'></div>\
+        <div class='subitem'></div></div></div>\
+        <div class='grid' style='width:400px;justify-content:space-between'>\
+        <div class='item'></div><div class='item'></div><div class='item'></div>\
+        <div class='subgrid' style='justify-content:center'><div class='subitem'></div>\
+        <div class='subitem'></div><div class='subitem'></div></div></div>";
+    let r = rects(html, ".subitem");
+    let expected = [
+        0.0, 150.0, 300.0, 15.0, 155.0, 295.0, 20.0, 150.0, 280.0, 40.0, 150.0, 260.0, 150.0,
+        300.0, 0.0, 150.0, 300.0,
+    ];
+    assert_eq!(r.len(), expected.len());
+    for (item, expected) in r.iter().zip(expected) {
+        assert_close(item[0], expected);
+        assert_close(item[2], 100.0);
+    }
+}
+
+#[test]
+fn subgrid_gap_difference_keeps_item_natural_size() {
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .item{width:40px;box-sizing:border-box;border:solid 5px hotpink;line-height:0;\
+        margin-top:3px;margin-bottom:5px}\
+        .item i{display:inline-block;width:20px;height:20px;vertical-align:top}\
+        .g{display:grid;grid-template-columns:100px 100px 100px 100px;\
+        grid-template-rows:150px 150px 150px}\
+        .outer{display:grid;grid-template:subgrid/subgrid;grid-column:1/span 2;\
+        grid-row:1/span 3;margin-top:5px;margin-bottom:10px;border:solid black 5px;\
+        padding-top:10px;padding-bottom:20px}\
+        .inner{display:grid;gap:20px;grid-template:subgrid/subgrid;grid-column:1/span 2;\
+        grid-row:1/span 2;margin-top:3px;margin-bottom:7px;border:solid black 5px;\
+        padding-top:5px;padding-bottom:10px}\
+        .first{align-self:baseline}\
+        .last{align-self:last baseline}\
+        </style>\
+        <div class=\"g\"><div class=\"outer\"><div class=\"inner\">\
+        <div class=\"item first\" id=\"i1\"><i></i><br><i></i></div>\
+        <div class=\"item last\" id=\"i2\"><i></i><br><i></i></div>\
+        </div>\
+        <div class=\"item first\" id=\"i3\"><i></i><br><i></i></div>\
+        <div class=\"item last\" id=\"i4\"><i></i><br><i></i></div>\
+        </div></div>";
+    let r = rects(html, "#i1, #i2, #i3, #i4");
+    for item in &r {
+        assert_close(item[2], 40.0);
+        assert_close(item[3], 50.0);
+    }
+    assert_close(r[0][1], 36.0);
+}
+
+/// The measured pages had a 4px inline space; the test body font gives 6px, so word-spacing
+/// restores the measured grid positions.
+#[test]
+fn subgrid_percentage_row_gap_uses_content_height() {
+    let html = "\
+        <style>\
+        body{margin:0;word-spacing:-2px}\
+        .g{display:inline-grid;vertical-align:top;margin-right:10px;border:1px solid}\
+        .s{display:grid;grid-template-rows:subgrid;grid-row:span 2}\
+        .i{display:block;width:20px;height:15px}\
+        </style>\
+        <div class=\"g\" id=\"g1\"><div class=\"s\" id=\"s1\"\
+        style=\"row-gap:20%;border-bottom:40px solid\">\
+        <div class=\"i\" id=\"a1\"></div><div class=\"i\" id=\"b1\"></div></div></div>\n\
+        <div class=\"g\" id=\"g2\"><div class=\"s\" id=\"s2\" style=\"row-gap:20%\">\
+        <div class=\"i\" id=\"a2\"></div><div class=\"i\" id=\"b2\"></div></div></div>\n\
+        <div class=\"g\" id=\"g3\"><div class=\"s\" id=\"s3\" style=\"row-gap:20px\">\
+        <div class=\"i\" id=\"a3\"></div><div class=\"i\" id=\"b3\"></div></div></div>\n\
+        <div class=\"g\" id=\"g4\" style=\"height:100px\"><div class=\"s\" id=\"s4\"\
+        style=\"row-gap:20%;height:100px\">\
+        <div class=\"i\" id=\"a4\"></div><div class=\"i\" id=\"b4\"></div></div></div>";
+    let r = rects(html, "#g1, #b1, #g3, #b3, #g4, #b4");
+    for (index, expected) in [
+        (1usize, [1.0, 19.0, 20.0, 15.0]),
+        (3, [73.0, 36.0, 20.0, 15.0]),
+        (5, [109.0, 61.0, 20.0, 15.0]),
+    ] {
+        for (actual, expected) in r[index].iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+    let html = "\
+        <style>\
+        body{margin:0;word-spacing:-2px}\
+        .g{display:inline-grid;vertical-align:top;margin-right:10px;border:1px solid}\
+        .s{display:grid}\
+        .i{display:block;width:20px;height:15px}\
+        </style>\
+        <div class=\"g\" id=\"g1\"><div class=\"s\" id=\"s1\"\
+        style=\"grid-template-columns:subgrid;grid-column:span 2;column-gap:20%\">\
+        <div class=\"i\" id=\"a1\"></div><div class=\"i\" id=\"b1\"></div></div></div>\n\
+        <div class=\"g\" id=\"g2\"><div class=\"s\" id=\"s2\"\
+        style=\"grid-template-rows:subgrid;grid-row:span 2;row-gap:20%;height:100px\">\
+        <div class=\"i\" id=\"a2\"></div><div class=\"i\" id=\"b2\"></div></div></div>\n\
+        <div class=\"g\" id=\"g3\" style=\"row-gap:20px\"><div class=\"s\" id=\"s3\"\
+        style=\"grid-template-rows:subgrid;grid-row:span 2;row-gap:20%\">\
+        <div class=\"i\" id=\"a3\"></div><div class=\"i\" id=\"b3\"></div></div></div>";
+    let r = rects(html, "#g3, #b3");
+    for (actual, expected) in r[1].iter().zip([93.0, 19.0, 20.0, 15.0]) {
+        assert_close(*actual, expected);
+    }
+}
+
+#[test]
+fn subgrid_column_flow_uses_inherited_row_count() {
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .grid{display:inline-grid;vertical-align:top;margin-right:10px}\
+        .s{display:grid;min-width:min-content}\
+        .w{height:50px;width:100px}\
+        </style>\
+        <div class=\"grid\"><div class=\"s\" id=\"s1\"\
+        style=\"grid-row:span 2;grid-auto-flow:column;grid-template-rows:subgrid\">\
+        <div class=\"w\" id=\"a1\"></div><div class=\"w\" id=\"b1\"></div></div></div>\n\
+        <div class=\"grid\"><div class=\"s\" id=\"s2\"\
+        style=\"grid-row:span 3;grid-auto-flow:column;grid-template-rows:subgrid\">\
+        <div class=\"w\" id=\"a2\"></div><div class=\"w\" id=\"b2\"></div>\
+        <div class=\"w\" id=\"c2\"></div></div></div>\n\
+        <div class=\"grid\"><div class=\"s\" id=\"s3\"\
+        style=\"grid-row:span 2;grid-template-rows:subgrid\">\
+        <div class=\"w\" id=\"a3\"></div><div class=\"w\" id=\"b3\"></div></div></div>\n\
+        <div class=\"grid\"><div class=\"s\" id=\"s4\"\
+        style=\"grid-row:span 1;grid-auto-flow:column;grid-template-rows:subgrid\">\
+        <div class=\"w\" id=\"a4\"></div><div class=\"w\" id=\"b4\"></div></div></div>\n\
+        <div class=\"grid\"><div class=\"s\" id=\"s5\"\
+        style=\"grid-row:span 2;grid-auto-flow:column;grid-template-rows:subgrid\">\
+        <div class=\"w\" id=\"a5\"></div><div class=\"w\" id=\"b5\"></div>\
+        <div class=\"w\" id=\"c5\"></div></div></div>";
+    let r = rects(html, "#s1, #b1, #s2, #s4, #s5, #c5");
+    assert_close(r[0][2], 100.0);
+    assert_close(r[0][3], 100.0);
+    assert_close(r[1][0] - r[0][0], 0.0);
+    assert_close(r[1][1] - r[0][1], 50.0);
+    assert_close(r[2][2], 100.0);
+    assert_close(r[2][3], 150.0);
+    assert_close(r[3][2], 200.0);
+    assert_close(r[3][3], 50.0);
+    assert_close(r[4][2], 200.0);
+    assert_close(r[4][3], 100.0);
+    assert_close(r[5][0] - r[4][0], 100.0);
+    assert_close(r[5][1] - r[4][1], 0.0);
+}
+
+#[test]
+fn subgrid_min_content_width_resolves_percentage_columns_against_basis() {
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .grid{display:grid;grid-template-rows:100px;width:800px}\
+        .subgrid{display:grid;width:min-content;grid-template:subgrid / 20% 30%}\
+        .w{width:100px;height:10px}\
+        </style>\
+        <div class=\"grid\"><div class=\"subgrid\" id=\"s\">\
+        <div id=\"a\"><div class=\"w\"></div></div>\
+        <div id=\"b\"><div class=\"w\"></div></div></div></div>";
+    let r = rects(html, "#s, #a, #b");
+    assert_close(r[0][2], 100.0);
+    for (actual, expected) in r[1].iter().zip([0.0, 0.0, 40.0, 100.0]) {
+        assert_close(*actual, expected);
+    }
+    for (actual, expected) in r[2].iter().zip([40.0, 0.0, 60.0, 100.0]) {
+        assert_close(*actual, expected);
+    }
+    let html = "\
+        <style>\
+        body{margin:0}\
+        .grid{display:grid;width:800px;margin-bottom:5px}\
+        .subgrid{display:grid;grid-template-rows:subgrid}\
+        .fix{width:10px;height:10px}\
+        </style>\
+        <div class=\"grid\"><div class=\"subgrid\" id=\"s5\"\
+        style=\"width:min-content;grid-template-columns:50% auto\">\
+        <div id=\"a5\"><div style=\"width:40px;height:10px\"></div></div>\
+        <div id=\"b5\"><div class=\"fix\"></div></div></div></div>";
+    let r = rects(html, "#s5, #a5, #b5");
+    assert_close(r[0][2], 50.0);
+    assert_close(r[1][2], 25.0);
+    assert_close(r[2][2], 25.0);
+    assert_close(r[2][0] - r[0][0], 25.0);
 }

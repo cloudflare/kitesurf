@@ -365,6 +365,7 @@ pub struct GridArea {
 pub struct GridLineNameList {
     pub auto_repeat: bool,
     pub auto_fit: bool,
+    pub subgrid: bool,
     pub before: Vec<Vec<String>>,
     pub repeated: Vec<Vec<String>>,
     pub after: Vec<Vec<String>>,
@@ -1559,6 +1560,7 @@ impl StyleHasher {
     fn line_names(&mut self, value: &GridLineNameList) {
         self.bool(value.auto_repeat);
         self.bool(value.auto_fit);
+        self.bool(value.subgrid);
         self.name_groups(&value.before);
         self.name_groups(&value.repeated);
         self.name_groups(&value.after);
@@ -1922,6 +1924,24 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         });
     }
 
+    let subgrid_allowed = !matches!(
+        position_kind(box_style.position),
+        PositionKind::Absolute | PositionKind::Fixed
+    ) && !(box_style.contain.contains(Contain::LAYOUT)
+        || box_style.contain.contains(Contain::PAINT)
+        || box_style.contain.contains(Contain::STRICT)
+        || box_style.contain.contains(Contain::CONTENT))
+        && !box_style.get_container_type().is_size_container_type();
+    let grid_template_columns = if subgrid_allowed {
+        grid_track_list(&pos.grid_template_columns)
+    } else {
+        GridTrackList::Tracks(Vec::new())
+    };
+    let grid_template_rows = if subgrid_allowed {
+        grid_track_list(&pos.grid_template_rows)
+    } else {
+        GridTrackList::Tracks(Vec::new())
+    };
     BoxStyle {
         display: display_mode(box_style.display),
         position: position_kind(box_style.position),
@@ -1966,8 +1986,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         justify_self: align_value(justify_self_flags),
         row_gap: gap_length(&pos.row_gap),
         column_gap: gap_length(&pos.column_gap),
-        grid_template_columns: grid_track_list(&pos.grid_template_columns),
-        grid_template_rows: grid_track_list(&pos.grid_template_rows),
+        grid_template_columns,
+        grid_template_rows,
         grid_auto_columns: auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
         grid_auto_rows: auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
         grid_auto_flow_column: !pos.grid_auto_flow.contains(GridAutoFlow::ROW),
@@ -2986,6 +3006,71 @@ fn append_repeat_names(
 }
 
 #[cold]
+fn append_name_groups(
+    target: &mut Vec<Vec<String>>,
+    groups: &OwnedSlice<OwnedSlice<CustomIdent>>,
+    count: usize,
+) {
+    'outer: for _ in 0..count {
+        for names in groups.iter() {
+            if target.len() >= MAX_EXPANDED_TRACKS {
+                break 'outer;
+            }
+            target.push(names_to_strings(names));
+        }
+    }
+}
+
+#[cold]
+fn flatten_subgrid_line_names(
+    list: &style::values::generics::grid::LineNameList<style::values::computed::Integer>,
+) -> GridLineNameList {
+    use style::values::generics::grid::LineNameListValue;
+    let mut out = GridLineNameList {
+        subgrid: true,
+        ..GridLineNameList::default()
+    };
+    let mut after = Vec::new();
+    let mut after_mode = false;
+    for value in list.line_names.iter() {
+        match value {
+            LineNameListValue::LineNames(names) => {
+                let group = names_to_strings(names);
+                if after_mode {
+                    after.push(group);
+                } else {
+                    out.before.push(group);
+                }
+            }
+            LineNameListValue::Repeat(repeat) => match repeat.count {
+                RepeatCount::Number(count) => {
+                    let count = count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize;
+                    let target = if after_mode {
+                        &mut after
+                    } else {
+                        &mut out.before
+                    };
+                    append_name_groups(target, &repeat.line_names, count);
+                }
+                RepeatCount::AutoFill | RepeatCount::AutoFit => {
+                    if !out.auto_repeat {
+                        out.auto_repeat = true;
+                        out.repeated = repeat.line_names.iter().map(names_to_strings).collect();
+                        after_mode = true;
+                    } else {
+                        append_name_groups(&mut after, &repeat.line_names, 1);
+                    }
+                }
+            },
+        }
+    }
+    if after_mode {
+        out.after = after;
+    }
+    out
+}
+
+#[cold]
 fn flatten_line_names(list: &StyloTrackList) -> GridLineNameList {
     let mut out = GridLineNameList::default();
     let mut current = vec![Vec::new()];
@@ -3082,10 +3167,12 @@ fn build_grid_rare(
 ) -> Option<Box<GridRareStyle>> {
     let col_names = match columns {
         GridTemplateComponent::TrackList(list) => flatten_line_names(list),
+        GridTemplateComponent::Subgrid(list) => flatten_subgrid_line_names(list),
         _ => GridLineNameList::default(),
     };
     let row_names = match rows {
         GridTemplateComponent::TrackList(list) => flatten_line_names(list),
+        GridTemplateComponent::Subgrid(list) => flatten_subgrid_line_names(list),
         _ => GridLineNameList::default(),
     };
     let area_list = match areas {

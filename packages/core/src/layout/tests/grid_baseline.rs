@@ -412,7 +412,7 @@ fn abspos_non_replaced_in_a_small_grid_area_resolves_percentages() {
 }
 
 #[test]
-fn abspos_grid_children_keep_the_static_area_on_an_auto_axis() {
+fn abspos_grid_children_start_at_the_padding_edge_on_an_unplaced_axis() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><style>
           body { margin: 0 }
@@ -429,6 +429,6 @@ fn abspos_grid_children_keep_the_static_area_on_an_auto_axis() {
 
     let (column_x, column_y, _, _) = border_box(&dom, "#column");
     let (row_x, row_y, _, _) = border_box(&dom, "#row");
-    assert_eq!((column_x, column_y), (46.0, 11.0));
-    assert_eq!((row_x, row_y), (6.0, 51.0));
+    assert_eq!((column_x, column_y), (46.0, 5.0));
+    assert_eq!((row_x, row_y), (4.0, 51.0));
 }
