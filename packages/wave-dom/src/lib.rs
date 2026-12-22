@@ -2337,25 +2337,45 @@ impl Document {
             || references.is_some_and(|references| references.may_name(local))
     }
 
-    // Layout hides a closed details' content whatever its display, so toggling `open` must
-    // rebuild boxes even when the restyle changes no computed display.
+    /// Whether layout reads the attribute itself. No computed style changes along with it, so the
+    /// cascade would find nothing to lay out and drop the damage.
     fn attr_changes_boxes(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        let local: &str = local;
         if ns != NamespaceId::None {
             return false;
         }
-        if *local == local_name!("contenteditable")
-            || (*local == local_name!("open") && self.is_html_tag(node, "details"))
-        {
+        if matches!(local, "contenteditable" | "lang") {
             return true;
         }
-        if !self.is_html_tag(node, "img") {
+        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
             return false;
+        };
+        match &*el.local_name {
+            "details" => local == "open",
+            "img" => {
+                matches!(local, "src" | "srcset" | "sizes")
+                    || (matches!(local, "alt" | "title") && self.image_without_picture(node))
+            }
+            "td" | "th" => matches!(local, "colspan" | "rowspan"),
+            "select" => matches!(local, "size" | "multiple"),
+            "optgroup" => local == "label",
+            "input" => {
+                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(node))
+            }
+            "object" => matches!(local, "data" | "type"),
+            "canvas" => matches!(local, "width" | "height"),
+            "legend" => local == "align",
+            _ => false,
         }
-        if matches!(&**local, "src" | "srcset" | "sizes") {
-            return true;
-        }
-        (*local == local_name!("alt") || *local == local_name!("title"))
-            && self.image_without_picture(node)
+    }
+
+    /// Whether an `<input>` is as wide as the label that its attributes give it.
+    fn is_button_input(&self, node: NodeId) -> bool {
+        self.attr(node, &local_name!("type")).is_some_and(|kind| {
+            ["button", "image", "reset", "submit"]
+                .iter()
+                .any(|name| kind.eq_ignore_ascii_case(name))
+        })
     }
 
     /// Layout reads some attributes itself, such as spans and labels, so a restyle without any
