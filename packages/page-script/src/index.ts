@@ -118,7 +118,6 @@ import {
   getStylesheetDeliverySeq,
   inflightStartedAt,
   externalSheetRulesForNode,
-  resourceCacheStyles,
   blockingInflightCount,
   imageInflightUrls,
   reevaluateDeferredUrls,
@@ -130,6 +129,7 @@ import {
   snapshotFetchStats,
   stylesheetCors,
 } from "./resource-fetch.ts";
+import { sheetText } from "./sheet-texts.ts";
 import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.ts";
 import {
   drainWrittenScripts,
@@ -6913,7 +6913,7 @@ function appendLinkedStyleSheets(
         continue;
       }
     }
-    const cached = resourceCacheStyles.get(resolvedUrl) ?? "";
+    const cached = sheetText(resolvedUrl) ?? "";
     sheets.push({
       ownerNodeId: id,
       text: cached,
