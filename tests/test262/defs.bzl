@@ -23,7 +23,7 @@ def _impl(ctx):
         ctx.actions.run(
             executable = python.interpreter,
             inputs = depset([driver, runner, shared, shard], transitive = [python.files]),
-            arguments = ["-I", driver.path, "run", revision, runner.path, shared.path, shard.path, out.path],
+            arguments = ["-I", driver.path, "run", revision, runner.path, shared.path, shard.path, out.path] + ctx.attr.flags,
             outputs = [out],
             mnemonic = "Test262Run",
             progress_message = "Test262 shard %d/%d" % (i + 1, len(shards)),
@@ -35,6 +35,7 @@ def _impl(ctx):
 test262_results = rule(
     implementation = _impl,
     attrs = {
+        "flags": attr.string_list(doc = "Passed to the runner."),
         "shards": attr.int(mandatory = True),
         "revision": attr.string(mandatory = True),
         "_driver": attr.label(default = ":test262.py", allow_single_file = True),
