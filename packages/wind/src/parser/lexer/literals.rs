@@ -259,16 +259,15 @@ fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsErro
         }
         i += 1;
     }
-    if matches!(bytes.get(i), Some(b'.' | b'e' | b'E' | b'n')) {
-        return Err(JsError::syntax(
-            "Invalid number",
-            Span::new(start as u32, (i + 1) as u32),
-        ));
+    let octal = bytes[start..i].iter().all(|b| (b'0'..=b'7').contains(b));
+    if !octal {
+        // An 8 or a 9 makes the literal decimal, so it can have a fraction and an exponent.
+        // Behind an octal one, a dot starts a property access.
+        i = lex_decimal(lexer, start)?;
     }
     check_numeric_follow(lexer.source, i, start)?;
     lexer.pos = i as u32;
     let digits = &bytes[start..i];
-    let octal = digits.iter().all(|b| (b'0'..=b'7').contains(b));
     if octal {
         let mut bits = RadixBits::new();
         for &b in digits {
