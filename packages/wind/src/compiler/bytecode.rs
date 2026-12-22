@@ -196,7 +196,7 @@ impl ExtOp {
             37 => Self::GetSuperProp,
             38 => Self::SetHomeObject,
             39 => Self::SuperConstruct,
-            40 => Self::GetPrivate,
+            40 => Self::GetFieldInit,
             43 => Self::CallSpread,
             44 => Self::ConstructSpread,
             45 => Self::CallDirectEval,
@@ -355,7 +355,8 @@ pub enum ExtOp {
     GetSuperProp = 37,
     SetHomeObject = 38,
     SuperConstruct = 39,
-    GetPrivate = 40,
+    /// Reads the field initializer of the class whose constructor is running.
+    GetFieldInit = 40,
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,

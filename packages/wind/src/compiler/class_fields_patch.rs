@@ -25,7 +25,7 @@ pub(super) fn push_chunk_atom(body: &mut ChunkBody, atom: Atom) -> Result<u16, J
 
 pub(super) fn hidden_field_load(dst: u8, atom_idx: u16) -> [u32; 2] {
     [
-        encode_abx(Opcode::Ext, ExtOp::GetPrivate as u8, u16::from(dst)),
+        encode_abx(Opcode::Ext, ExtOp::GetFieldInit as u8, u16::from(dst)),
         (atom_idx as u32) << 8,
     ]
 }

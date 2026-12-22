@@ -11,7 +11,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, SymbolId, Value};
+use crate::value::{ChunkId, Value};
 
 use super::frame::FRAME_HAS_COLD;
 use super::{
@@ -20,6 +20,7 @@ use super::{
 };
 
 mod call_spread;
+mod define;
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
@@ -30,17 +31,13 @@ mod global_declarations;
 #[path = "with_env.rs"]
 mod with_env;
 
+use define::{define_accessor_prop, define_computed_prop, define_data_prop};
+
 pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
     tdz_error,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
-
-const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-
-fn private_atom(atom: Atom) -> Atom {
-    Atom::from_symbol(SymbolId(atom.0 | PRIVATE_SYMBOL_BIT))
-}
 
 #[derive(Clone, Copy)]
 struct ExtArgs {
@@ -171,128 +168,6 @@ fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     next.flags &= !crate::heap::FLAG_EXTENSIBLE;
     next.flags |= crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN;
     vm.heap.set_header(id, &next);
-}
-
-fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Closure || header.flags & FLAG_IS_PROTO != 0 {
-        PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)
-    } else {
-        PropertyFlags::DEFAULT
-    }
-}
-
-fn define_data_prop(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let Some(chunk) = top_chunk(vm) else {
-        return ExtOutcome::Unhandled;
-    };
-    let value = read_reg(vm, base, args.b1());
-    let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let Some(id) = read_reg(vm, base, args.b0()).as_object() else {
-        return error_outcome(vm, instr_pc, property::type_error("not an object"));
-    };
-    let result = if args.arg0 == DEFINE_FUNCTION_NAME {
-        upvalue::name_function(vm, id, atom, value)
-    } else {
-        property::define_data_property(vm, host, id, atom, value, member_flags(vm, id))
-    };
-    match result {
-        Ok(false) if args.arg0 == DEFINE_FUNCTION_NAME => {
-            error_outcome(vm, instr_pc, property::type_error("cannot define name"))
-        }
-        Ok(_) => ExtOutcome::Continue,
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
-}
-
-fn define_accessor_prop(
-    vm: &mut Vm,
-    base: usize,
-    args: ExtArgs,
-    getter: bool,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let chunk = match top_chunk(vm) {
-        Some(chunk) => chunk,
-        None => return ExtOutcome::Unhandled,
-    };
-    let target = read_reg(vm, base, args.b0());
-    let accessor = read_reg(vm, base, args.b1());
-    let atom = match chunk_atom(vm, chunk, args.atom_hi16()) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let Some(id) = target.as_object() else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::TypeError, "not an object"),
-        );
-    };
-    let (get, set) = if getter {
-        (accessor, Value::UNDEFINED)
-    } else {
-        (Value::UNDEFINED, accessor)
-    };
-    match property::define_accessor_property(vm, id, atom, get, set) {
-        Ok(_) => ExtOutcome::Continue,
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
-}
-
-fn define_computed_prop(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    instr_pc: u32,
-) -> ExtOutcome {
-    let target = read_reg(vm, base, args.b0());
-    let key = read_reg(vm, base, args.b1());
-    let value = read_reg(vm, base, args.b2());
-    if args.b3() & crate::compiler::bytecode::DEFINE_OWN != 0 {
-        return match super::reflect_api::define_member(vm, host, target, key, value, args.b3()) {
-            Ok(()) => ExtOutcome::Continue,
-            Err(error) => error_outcome(vm, instr_pc, error),
-        };
-    }
-    let Some(id) = target.as_object() else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            JsError::new(ErrorKind::TypeError, "not an object"),
-        );
-    };
-    let atom = match ops::value_to_atom(vm, host, key) {
-        Ok(atom) => atom,
-        Err(error) => return error_outcome(vm, instr_pc, error),
-    };
-    let result = match args.b3() {
-        0 => {
-            let flags = member_flags(vm, id);
-            property::define_data_property(vm, host, id, atom, value, flags)
-        }
-        1 => property::define_accessor_property(vm, id, atom, value, Value::UNDEFINED),
-        2 => property::define_accessor_property(vm, id, atom, Value::UNDEFINED, value),
-        3 => property::define_data_property(vm, host, id, atom, value, PropertyFlags::NONE),
-        _ => Err(JsError::new(
-            ErrorKind::InternalError,
-            "invalid computed property kind",
-        )),
-    };
-    match result {
-        Ok(_) => ExtOutcome::Continue,
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
 }
 
 #[rustfmt::skip]
@@ -850,7 +725,7 @@ fn run_ext(
             } else {
                 iter::collect_window_values(vm, base, args.b0(), args.b1())
             };
-            match super::call_cold::super_construct(vm, host, frame.closure, &values) {
+            match super::super_construct::super_construct(vm, host, frame.closure, &values) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue
@@ -858,23 +733,14 @@ fn run_ext(
                 Err(error) => error_outcome(vm, instr_pc, error),
             }
         }
-        ExtOp::GetPrivate => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
+        ExtOp::GetFieldInit => {
+            let closure = vm.frames.last().map(|frame| frame.closure);
+            let Some(init) = closure.and_then(|id| super::super_construct::field_init(vm, id))
+            else {
+                return ExtOutcome::Unhandled;
             };
-            let target = read_reg(vm, base, args.b0());
-            let atom = match chunk_atom(vm, chunk, (payload >> 8) as u16) {
-                Ok(atom) => private_atom(atom),
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            match property::get_property(vm, host, target, atom) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            set_dest(vm, base + usize::from(args.reg0()), init);
+            ExtOutcome::Continue
         }
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             let value = read_reg(vm, base, args.b0());

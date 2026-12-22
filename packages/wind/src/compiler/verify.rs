@@ -307,7 +307,7 @@ fn verify_ext(
             }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
-        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetPrivate => {
+        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetFieldInit => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
         }

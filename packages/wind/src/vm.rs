@@ -39,6 +39,7 @@ pub(crate) use property_cold::make_iter_result;
 mod reclaim;
 mod reflect_api;
 mod stack_guard;
+mod super_construct;
 pub(crate) use stack_guard::NativeCallGuard;
 mod upvalue;
 mod wide_ops;

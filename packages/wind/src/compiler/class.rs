@@ -28,7 +28,7 @@ use class_fields::{FieldKey, InstanceField, PrivateMethodInit, StaticEntry};
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
-pub(super) fn private_atom(atom: Atom) -> Atom {
+pub(crate) fn private_atom(atom: Atom) -> Atom {
     Atom::from_symbol(crate::value::SymbolId(atom.0 | PRIVATE_SYMBOL_BIT))
 }
 
@@ -198,8 +198,7 @@ impl<'a> Compiler<'a> {
             {
                 None
             } else {
-                let atom = self.atoms.intern(&format!("\u{0}ks_fields_{}", class_id.0));
-                Some(private_atom(atom))
+                Some(private_atom(self.atoms.intern("\0ks_fields")))
             };
             let field_chunk = if hidden_fields.is_some() {
                 Some(self.compile_instance_fields_chunk(

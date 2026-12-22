@@ -422,7 +422,7 @@ pub(super) fn direct_eval(
     }
     let result = (|| -> Result<Value, JsError> {
         let frame_index = vm.frames.len() - 1;
-        let eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
+        let mut eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
         let new_target = vm.atoms.intern("new.target");
         let private_names: Vec<String> = eval_scope
             .bindings
@@ -435,8 +435,10 @@ pub(super) fn direct_eval(
             .map(|name| vm.atoms.intern(&name))
             .collect();
         let class_init = args.b1() & 1 != 0;
+        eval_scope.super_call = args.b1() & 4 != 0;
         let rules = crate::parser::EvalRules {
             allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
+            allow_super_call: eval_scope.super_call,
             allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
             class_init,
             privates,

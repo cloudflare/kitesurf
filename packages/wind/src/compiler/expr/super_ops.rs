@@ -108,17 +108,16 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let id = super::unwrap_paren(self.arena, expr);
-        let name = match &self.arena.expr(id).kind {
+        match &self.arena.expr(id).kind {
             ExprKind::Class(class) => {
                 let named = self.arena.classes[class.0 as usize].name;
-                if named.is_none() && !self.is_anonymous_function_definition(expr) {
+                if named.is_some() || !self.is_anonymous_function_definition(expr) {
                     return Ok(());
                 }
-                named
             }
             _ => return Ok(()),
-        };
-        let atom = name.unwrap_or_else(|| self.atoms.intern(""));
+        }
+        let atom = self.atoms.intern("");
         self.emit_define_function_name(dst, atom, span)
     }
 

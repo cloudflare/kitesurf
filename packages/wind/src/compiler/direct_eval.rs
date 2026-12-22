@@ -178,6 +178,7 @@ impl Program {
         }
         c.push_func(None, false, false, Atom::INVALID);
         c.ctx_mut().class_init = class_init;
+        c.ctx_mut().super_call = scope.super_call;
         let bindings = &scope.bindings;
         let mut groups: Vec<(u8, bool, usize, usize)> = Vec::new();
         let mut start = 0usize;

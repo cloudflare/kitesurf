@@ -70,6 +70,8 @@ pub(crate) struct EvalBinding {
 pub(crate) struct EvalScope {
     pub script: bool,
     pub in_params: bool,
+    /// The calling code may use `super()`.
+    pub super_call: bool,
     pub total: u8,
     pub bindings: Vec<EvalBinding>,
 }
@@ -126,6 +128,7 @@ pub(super) fn parse_eval_scope(vm: &mut Vm, chunk: ChunkId, const_index: u16) ->
     EvalScope {
         script,
         in_params,
+        super_call: false,
         total,
         bindings,
     }

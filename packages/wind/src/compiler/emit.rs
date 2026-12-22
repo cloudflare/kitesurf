@@ -107,6 +107,8 @@ pub(crate) struct FuncCtx {
     pub const_scan_done: bool,
     /// Compiles a class field initializer or static block, or an arrow inside one.
     pub class_init: bool,
+    /// Compiles a derived constructor, or an arrow or direct eval inside one.
+    pub super_call: bool,
     /// True when reading `this` must check that a derived constructor called `super()`.
     pub checks_uninitialized_this: bool,
     /// Compile-time proof that the current frame's `this` is already initialized.
@@ -162,6 +164,7 @@ impl FuncCtx {
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,
+            super_call: false,
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
@@ -264,7 +267,10 @@ impl<'a> Compiler<'a> {
     ) {
         let index = self.funcs.len();
         let mut ctx = FuncCtx::new(parent, strict, arrow, name);
-        ctx.class_init = arrow && parent.is_some_and(|parent| self.funcs[parent].class_init);
+        if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
+            ctx.class_init = outer.class_init;
+            ctx.super_call = outer.super_call;
+        }
         self.funcs.push(ctx);
         self.cur = index;
     }

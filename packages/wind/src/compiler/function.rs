@@ -571,6 +571,7 @@ impl<'a> Compiler<'a> {
         let checks_uninitialized_this = flags & ChunkFlags::DERIVED_CTOR != 0 || parent_checks;
         let inherited_initialized = parent_checks && self.funcs[parent].this_initialized;
         self.ctx_mut().checks_uninitialized_this = checks_uninitialized_this;
+        self.ctx_mut().super_call |= flags & ChunkFlags::DERIVED_CTOR != 0;
         self.ctx_mut().this_initialized = inherited_initialized;
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;

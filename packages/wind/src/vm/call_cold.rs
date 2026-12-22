@@ -32,7 +32,7 @@ const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type R<T> = Result<T, JsError>;
 type PF = PropertyFlags;
-fn fail<T>(message: &str) -> Result<T, JsError> {
+pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
 pub(crate) fn private_raw_atom(atom: Atom) -> Option<Atom> {
@@ -374,75 +374,6 @@ pub(crate) fn create_class(
     }
     Ok(())
 }
-pub(crate) fn super_construct(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    frame_closure: ObjectId,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let mut frame_index = vm.frames.len().saturating_sub(1);
-    let mut ctor_closure = frame_closure;
-    if let Some(frame) = vm.frames.get(frame_index).copied()
-        && !frame.has_flag(FRAME_IS_CONSTRUCT)
-    {
-        for index in (0..vm.frames.len()).rev() {
-            let candidate = vm.frames[index];
-            if candidate.has_flag(FRAME_IS_CONSTRUCT) {
-                frame_index = index;
-                ctor_closure = candidate.closure;
-                break;
-            }
-        }
-    }
-    let Some(parent_id) = vm.heap.header(ctor_closure).proto else {
-        return fail("no super constructor");
-    };
-    let ctor_frame = vm
-        .frames
-        .get(frame_index)
-        .copied()
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no constructor frame"))?;
-    let current_this = vm
-        .regs
-        .get(ctor_frame.reg_base as usize)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    let new_target = vm
-        .cold_frames
-        .get(ctor_frame.cold_idx as usize)
-        .filter(|_| ctor_frame.has_flag(FRAME_HAS_COLD))
-        .map(|cold| cold.new_target)
-        .filter(|value| !value.is_undefined())
-        .unwrap_or(Value::from_object(ctor_closure));
-    let already_initialized = current_this.is_object();
-    let parent = Value::from_object(parent_id);
-    let implicit = vm.heap.header(ctor_closure).aux_u32 == 1;
-    let forwarded: Vec<Value> = if implicit && args.is_empty() && ctor_frame.argc > 0 {
-        let start = ctor_frame.reg_base as usize + 1;
-        vm.regs
-            .get(start..start + usize::from(ctor_frame.argc))
-            .unwrap_or(&[])
-            .to_vec()
-    } else {
-        Vec::new()
-    };
-    let args = if forwarded.is_empty() {
-        args
-    } else {
-        &forwarded
-    };
-    let value = rooted_construct(vm, host, parent, args, new_target, None)?;
-    if already_initialized {
-        return Err(JsError::new(
-            ErrorKind::ReferenceError,
-            "Super constructor may only be called once",
-        ));
-    }
-    if let Some(slot) = vm.regs.get_mut(ctor_frame.reg_base as usize) {
-        *slot = value;
-    }
-    Ok(value)
-}
 /// Constructs a value from Rust with flattened arguments.
 pub(crate) fn construct_value(
     vm: &mut Vm,
@@ -479,7 +410,7 @@ impl Vm {
         construct_value_with_target(self, host, callee, args, new_target)
     }
 }
-fn rooted_construct(
+pub(super) fn rooted_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,

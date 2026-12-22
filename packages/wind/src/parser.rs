@@ -252,6 +252,7 @@ pub fn parse_script_with_proposals(
 #[derive(Clone, Default)]
 pub(crate) struct EvalRules {
     pub(crate) allow_super: bool,
+    pub(crate) allow_super_call: bool,
     pub(crate) allow_new_target: bool,
     pub(crate) class_init: bool,
     pub(crate) privates: Vec<Atom>,
@@ -277,6 +278,7 @@ fn parse_script_inner(
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, strict, false)?;
     parser.ctx.allow_super = rules.allow_super;
+    parser.ctx.allow_super_call = rules.allow_super_call;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
     parser.ctx.class_init = rules.class_init;
     parser.eval_privates = rules.privates;
