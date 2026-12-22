@@ -398,17 +398,9 @@ impl Validator<'_> {
         }
     }
 
-    fn visit_stmt_list(&mut self, range: Range) -> Result<(), JsError> {
+    fn visit_stmt_list(&mut self, range: Range, kind: ScopeKind) -> Result<(), JsError> {
         let stmts = self.arena.stmt_items(range);
-        check_scope_list(
-            self.arena,
-            self.atoms,
-            stmts,
-            &[],
-            &[],
-            self.strict,
-            ScopeKind::Block,
-        )?;
+        check_scope_list(self.arena, self.atoms, stmts, &[], &[], self.strict, kind)?;
         for &stmt in stmts {
             self.visit_stmt(stmt)?;
         }
@@ -419,7 +411,7 @@ impl Validator<'_> {
         let _guard = crate::nesting::guard()?;
         let node = self.arena.stmt(stmt);
         match &node.kind {
-            StmtKind::Block { body } => self.visit_stmt_list(*body),
+            StmtKind::Block { body } => self.visit_stmt_list(*body, ScopeKind::Block),
             StmtKind::Empty
             | StmtKind::Break { .. }
             | StmtKind::Continue { .. }
@@ -598,6 +590,19 @@ impl Validator<'_> {
             }
         }
         self.visit_pat_defaults(param)?;
+        let simple = param.is_none() || matches!(self.arena.pat(param).kind, PatKind::Ident(_));
+        let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
+        if !simple {
+            collect_var_stmt(self.arena, body, &mut vars);
+        }
+        // Annex B lets a `var` in the block have the name of a plain parameter, which old pages
+        // do. The names of a pattern are not part of that exception.
+        if names.iter().any(|name| vars.contains(name)) {
+            return Err(JsError::syntax(
+                "Identifier has already been declared",
+                self.arena.pat(param).span,
+            ));
+        }
         if let StmtKind::Block { body: stmts } = &self.arena.stmt(body).kind {
             let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
             collect_direct_lexical(self.arena, self.arena.stmt_items(*stmts), &mut lexical);
@@ -755,7 +760,11 @@ impl Validator<'_> {
                         self.visit_expr(*value, false)?;
                     }
                 }
-                ClassElementAst::StaticBlock { body, .. } => self.visit_stmt_list(*body)?,
+                // The functions of a static block are variables, as in the body of a function.
+                // Two of one name are fine, and so is a `var` beside one.
+                ClassElementAst::StaticBlock { body, .. } => {
+                    self.visit_stmt_list(*body, ScopeKind::TopLevel)?;
+                }
             }
         }
         Ok(())
