@@ -40,7 +40,26 @@ pub(super) fn append_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    append(vm, id, Some(index), |kind| kind.set(index, value)).map(|_| true)
+    let added = append(vm, id, Some(index), |kind| kind.set(index, value));
+    added
+        .map(|_| true)
+        .or_else(|| fill_array_element(vm, id, index, value))
+}
+
+/// Writes an element below the length of an array, also where there is a hole, as filling
+/// `new Array(n)` does. Only for a hole can an index of a prototype matter.
+fn fill_array_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> Option<bool> {
+    let header = vm.heap.header(id);
+    let elements = header.elements?;
+    if !is_plain_array(header) || index >= vm.heap.elements.len(elements) {
+        return None;
+    }
+    let current = vm.heap.elements.get_elem(elements, index);
+    let exists = current.is_some_and(|value| !value.is_empty());
+    if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
+        return None;
+    }
+    Some(vm.heap.elements.set_elem(elements, index, value))
 }
 
 /// Does what `push` does with one value, and returns the new length. Everything that is not a
