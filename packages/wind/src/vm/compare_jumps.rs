@@ -186,22 +186,21 @@ pub(super) fn compare_slow(
     }
 }
 
-/// Turns the verdict of a slow comparison into its result. An operand can have a `valueOf`, so
-/// the registers may have moved and the loop may have to continue at a handler.
-macro_rules! settle_verdict {
-    ($vm:expr, $pin:expr, $pc:expr, $verdict:expr) => {
-        match $verdict {
-            CompareVerdict::Bool(result) => {
-                $pin.regs = Pin::registers($vm);
-                result
-            }
-            CompareVerdict::Caught => {
-                resume_top!($vm, $pin, $pc);
-                continue;
-            }
-            CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
+/// Compares what `compare_values` leaves alone. An operand can have a `valueOf`, so the registers
+/// may move and the loop may have to continue at a handler.
+macro_rules! compared_slowly {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $left:expr, $right:expr, $ipc:expr) => {{
+        let ipc = $pin.index($ipc);
+        match with_registers!(
+            $vm,
+            $pin,
+            compare_slow($vm, $host, $test, $left, $right, ipc)
+        ) {
+            CompareVerdict::Bool(result) => result,
+            CompareVerdict::Caught => return None,
+            CompareVerdict::Unhandled => return ENDED,
         }
-    };
+    }};
 }
 
 macro_rules! fused_cmp_arm {
@@ -211,11 +210,7 @@ macro_rules! fused_cmp_arm {
         let right = $pin.reg(usize::from(decode_b($word)));
         let result = match compare_values($vm, $test, left, right) {
             Some(result) => result,
-            None => {
-                let ipc = $pin.index($ipc);
-                let verdict = compare_slow($vm, $host, $test, left, right, ipc);
-                settle_verdict!($vm, $pin, $pc, verdict)
-            }
+            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
         };
         if !result {
             let delta = i32::from(decode_imm8($word));
@@ -233,11 +228,7 @@ macro_rules! imm_cmp_arm {
         $pc = $ipc.wrapping_add(2);
         let result = match compare_values($vm, $test, left, right) {
             Some(result) => result,
-            None => {
-                let ipc = $pin.index($ipc);
-                let verdict = compare_slow($vm, $host, $test, left, right, ipc);
-                settle_verdict!($vm, $pin, $pc, verdict)
-            }
+            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
         };
         if !result {
             jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
@@ -254,11 +245,7 @@ macro_rules! test_jump_arm {
         $pc = $ipc.wrapping_add(2);
         let result = match compare_values($vm, test, left, $right) {
             Some(result) => result,
-            None => {
-                let ipc = $pin.index($ipc);
-                let verdict = compare_slow($vm, $host, test, left, $right, ipc);
-                settle_verdict!($vm, $pin, $pc, verdict)
-            }
+            None => compared_slowly!($vm, $host, $pin, test, left, $right, $ipc),
         };
         if result == (payload & JUMP_WHEN_TRUE != 0) {
             let delta = super::sign_extend_24(payload) as i32;

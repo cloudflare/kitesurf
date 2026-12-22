@@ -161,8 +161,9 @@ fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option
     })
 }
 
-/// Reads `object[key]`, or returns `None` with nothing changed.
-#[inline(never)]
+/// Reads `object[key]`, or returns `None` with nothing changed. It is a part of its only caller,
+/// because the result would otherwise go through memory.
+#[inline(always)]
 pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Option<Value> {
     match find(vm, object, key)? {
         Found::Value(value) => Some(value),

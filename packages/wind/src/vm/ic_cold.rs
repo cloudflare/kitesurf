@@ -583,6 +583,27 @@ pub(crate) fn get_prop_ic(
     }
 }
 
+/// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
+/// read to `get_elem_slow`. An `Option` or a result would go through memory.
+#[inline(never)]
+pub(super) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
+    let found = match object.as_object() {
+        Some(id) => super::keyed::read(vm, id, key),
+        None => super::fast_ops::string_char(vm, object, key),
+    };
+    found.unwrap_or(Value::EMPTY)
+}
+
+/// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
+/// false and has changed nothing. A write to the global object also has to reach its binding.
+#[inline(never)]
+pub(super) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
+    let id = object
+        .as_object()
+        .filter(|&id| vm.global_object != Some(id));
+    id.is_some_and(|id| super::keyed::write(vm, id, key, value))
+}
+
 #[inline(never)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
@@ -593,15 +614,6 @@ pub(crate) fn get_elem_slow(
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
-    // The main loop does not try either itself, as even an unused check there slows down code
-    // that only reads arrays.
-    let found = match obj.as_object() {
-        Some(id) => super::keyed::read(vm, id, key),
-        None => super::fast_ops::string_char(vm, obj, key),
-    };
-    if let Some(value) = found {
-        return OpResult::Value(value);
-    }
     if let Some(slot) = key_slot
         && key.is_object()
         && !obj.is_nullish()
@@ -696,11 +708,6 @@ pub(crate) fn set_elem_slow(
             }
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
-    }
-    if let Some(id) = target.as_object()
-        && super::keyed::write(vm, id, key, value)
-    {
-        return OpResult::Value(Value::TRUE);
     }
     write_element(vm, host, target, key, value, strict, instr_pc)
 }

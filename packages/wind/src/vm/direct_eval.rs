@@ -14,7 +14,7 @@ use crate::value::{ChunkId, SymbolId, Value};
 use crate::parser::ast::Program;
 use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
 use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
-use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
+use crate::vm::{call, iter, property, property_cold, upvalue, ExtOutcome, Vm};
 
 use super::global_declarations;
 use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
@@ -482,13 +482,7 @@ pub(super) fn direct_eval(
                 Err(error) => error_outcome(vm, instr_pc, error),
             };
         }
-        let outcome = call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2);
-        return match outcome {
-            CallOutcome::Pushed => ExtOutcome::Pushed,
-            CallOutcome::Value(_) => ExtOutcome::Continue,
-            CallOutcome::Caught => ExtOutcome::Caught,
-            CallOutcome::Unhandled => ExtOutcome::Unhandled,
-        };
+        return call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into();
     }
     let window = usize::from(args.reg0());
     let source_reg = (args.arg0 >> 8) as u8;
