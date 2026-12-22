@@ -1128,12 +1128,13 @@ impl Builder<'_> {
         if kind.is_none() && style.display != DisplayMode::Contents {
             return;
         }
-        let is_list_item =
-            style.display == DisplayMode::ListItem || style.is_inline_list_item();
+        let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let mut ops = self.pseudo_counter_ops(node, pseudo);
         self.resolve_reversed_starts(node, &mut ops);
         if is_list_item
-            && !ops.iter().any(|op| matches!(op, CounterOp::Increment { name, .. } if name == "list-item"))
+            && !ops
+                .iter()
+                .any(|op| matches!(op, CounterOp::Increment { name, .. } if name == "list-item"))
         {
             let at = ops
                 .iter()
@@ -1574,7 +1575,7 @@ fn box_kind_for_element(
     listbox: bool,
 ) -> Option<BoxKind> {
     if !listbox && is_replaced_tag(el) {
-        if &*el.local_name == "object" && !object_is_replaced_box(doc, node) {
+        if &*el.local_name == "object" && object_natural_size(doc, node).is_none() {
             return BoxKind::from_display(display);
         }
         return Some(BoxKind::Replaced);
@@ -1590,27 +1591,25 @@ fn is_replaced_tag(el: &ElementData) -> bool {
     )
 }
 
-/// Whether an `<object>` is the 300x150 replaced box rather than its fallback content.
-fn object_is_replaced_box(doc: &Document, node: NodeId) -> bool {
-    let data = doc.attr(node, &LocalName::from("data"));
-    if data.is_some_and(|value| value.starts_with("data:")) {
-        return true;
+/// The natural size of an `<object>` that is a replaced box, or `None` when its fallback content
+/// shows. One that names an image type but no image has nothing to show.
+fn object_natural_size(doc: &Document, node: NodeId) -> Option<(f32, f32)> {
+    const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
+    if let Some(data) = doc.attr(node, &LocalName::from("data")) {
+        return data.starts_with("data:").then_some(DEFAULT_SIZE);
     }
-    if data.is_some() {
-        return false;
+    if !light_children(doc, node).all(|child| object_child_shows_nothing(doc, child)) {
+        return None;
     }
-    let kind = doc.attr(node, &LocalName::from("type")).unwrap_or("");
-    if kind
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-    {
-        return false;
-    }
-    light_children(doc, node).all(|child| object_child_is_fallback(doc, child))
+    let is_image = doc
+        .attr(node, &LocalName::from("type"))
+        .and_then(|kind| kind.get(..6))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"));
+    Some(if is_image { (0.0, 0.0) } else { DEFAULT_SIZE })
 }
 
-/// Fallback content of an `<object>` is only whitespace text, `<param>` and comments.
-fn object_child_is_fallback(doc: &Document, child: NodeId) -> bool {
+/// Whether `child` of an `<object>` shows nothing: whitespace, `<param>` or a comment.
+fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
     let Some(links) = doc.links(child) else {
         return false;
     };
@@ -1756,9 +1755,9 @@ fn populate_replaced_metadata(
             true
         }
         None if &*el.local_name == "object" => {
-            if object_is_replaced_box(doc, node) {
-                meta.natural_width = Some(300.0);
-                meta.natural_height = Some(150.0);
+            if let Some((width, height)) = object_natural_size(doc, node) {
+                meta.natural_width = Some(width);
+                meta.natural_height = Some(height);
                 true
             } else {
                 false

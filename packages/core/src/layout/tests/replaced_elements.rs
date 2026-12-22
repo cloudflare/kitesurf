@@ -45,17 +45,20 @@ fn object_uses_default_replaced_size() {
             "{id}: {got:?}, want {want:?}"
         );
     }
-    for id in ["#d", "#f"] {
-        let got = rect(&dom, id);
-        assert!(
-            got[2].abs() < 0.1 && got[3].abs() < 0.1,
-            "{id}: {got:?}, want 0x0"
-        );
-    }
+    let image = rect(&dom, "#d");
+    assert!(
+        image[2].abs() < 0.1 && image[3].abs() < 0.1,
+        "#d: {image:?}, want 0x0"
+    );
     let text = rect(&dom, "#e");
     assert!(
         text[2] < 300.0 && text[3] < 150.0,
         "#e keeps its fallback text box: {text:?}"
+    );
+    let empty = rect(&dom, "#f");
+    assert!(
+        empty[2].abs() < 0.1 && (empty[3] - text[3]).abs() < 0.1,
+        "#f is an empty inline as high as its font: {empty:?}"
     );
 }
 
