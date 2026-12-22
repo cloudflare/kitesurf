@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use super::Ctx;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals, has_annex_b_function};
+use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -42,37 +42,6 @@ impl Compiler<'_> {
                 }
             }
             self.free_temps(mark);
-        }
-        Ok(())
-    }
-
-    /// Restores the arguments object when a block function named `arguments` hoisted.
-    pub(super) fn ensure_annex_b_arguments(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
-        let done = ChunkFlags::ARROW | ChunkFlags::NEEDS_ARGUMENTS;
-        if self.ctx().strict || self.ctx().flags & done != 0 {
-            return Ok(());
-        }
-        let atom = self.atom_arguments;
-        if !has_annex_b_function(self.arena, stmts, atom) {
-            return Ok(());
-        }
-        let Some((reg, wide)) = self.retype_root_var_as_arguments() else {
-            return Ok(());
-        };
-        self.ctx_mut().flags |= ChunkFlags::NEEDS_ARGUMENTS;
-        let span = stmts
-            .first()
-            .map(|&stmt| self.arena.stmt(stmt).span)
-            .unwrap_or_default();
-        match wide {
-            Some(slot) => {
-                let mark = self.temp_mark();
-                let tmp = self.alloc_temp(span)?;
-                self.emit_ext(ExtOp::CreateArguments, u16::from(tmp), 0, span);
-                self.emit_set_wide_local(tmp, slot, span);
-                self.free_temps(mark);
-            }
-            None => self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span),
         }
         Ok(())
     }

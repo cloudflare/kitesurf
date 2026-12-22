@@ -687,13 +687,6 @@ pub(crate) fn collect_function_vars(
     out
 }
 
-/// Returns true when an Annex B function candidate with `atom` is present.
-pub(crate) fn has_annex_b_function(arena: &AstArena, stmts: &[StmtId], atom: Atom) -> bool {
-    collect_function_vars(arena, stmts, true)
-        .iter()
-        .any(|&(name, kind)| name == atom && kind == BindingKind::Var)
-}
-
 impl<'a> crate::compiler::emit::Compiler<'a> {
     pub(crate) fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(Binding, usize)> {
         let ctx = self.funcs.get(func_idx)?;
@@ -857,23 +850,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             init_pos: binding.init_pos,
             needs_tdz: binding.needs_tdz,
         })
-    }
-
-    /// Retypes a hoisted root `var arguments` binding as the arguments object.
-    pub(crate) fn retype_root_var_as_arguments(&mut self) -> Option<(u8, Option<u16>)> {
-        let atom = self.atom_arguments;
-        let ctx = self.funcs.get_mut(self.cur)?;
-        let scope = ctx.func_scope;
-        let frame = ctx.scopes.get_mut(scope)?;
-        let binding = frame
-            .bindings
-            .iter_mut()
-            .find(|binding| binding.atom == atom)?;
-        if binding.global || binding.kind != BindingKind::Var {
-            return None;
-        }
-        binding.kind = BindingKind::Arguments;
-        Some((binding.reg, binding.wide_slot))
     }
 
     /// Marks the current scope frame as a catch clause with a simple parameter.

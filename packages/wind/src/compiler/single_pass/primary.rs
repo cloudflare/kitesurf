@@ -375,9 +375,6 @@ impl SinglePass<'_> {
             }
             Tk::Ident(atom) => {
                 self.bump()?;
-                if atom == self.atom_eval || atom == self.atom_arguments {
-                    return Err(());
-                }
                 self.identifier_ev(atom, span)
             }
             Tk::Keyword(Kw::New) => self.parse_new(span),
@@ -407,6 +404,9 @@ impl SinglePass<'_> {
     }
 
     pub(super) fn identifier_ev(&mut self, atom: Atom, span: Span) -> R<Ev> {
+        if atom == self.atom_eval || atom == self.atom_arguments {
+            return Err(());
+        }
         match self.resolve_name_parts(atom, span.start)? {
             (Resolved::Local { reg, kind, .. }, captured, id) => {
                 if let Some(cv) = self.const_values.get(&id) {

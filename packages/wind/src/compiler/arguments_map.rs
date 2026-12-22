@@ -341,11 +341,7 @@ impl Scan<'_> {
         }
         let arena = self.arena;
         match &arena.pat(pat).kind {
-            PatKind::Ident(atom) => {
-                if self.is_param(*atom) {
-                    self.mapped = true;
-                }
-            }
+            PatKind::Ident(atom) => self.note_write(*atom, visible),
             PatKind::Default { pat, init } => {
                 let (inner, init) = (*pat, *init);
                 self.pattern_writes(inner, visible);
@@ -372,9 +368,7 @@ impl Scan<'_> {
                         }
                         PatProp::Shorthand { name, init } => {
                             let (name, init) = (*name, *init);
-                            if self.is_param(name) {
-                                self.mapped = true;
-                            }
+                            self.note_write(name, visible);
                             if !init.is_none() {
                                 self.expr(init, visible, false);
                             }
@@ -761,6 +755,9 @@ impl Scan<'_> {
             }
             StmtKind::FunctionDecl { func } => {
                 let func = *func;
+                if let Some(name) = arena.functions[func.0 as usize].name {
+                    self.note_write(name, visible);
+                }
                 self.nested_function(func, visible);
             }
             StmtKind::ClassDecl { class } => {
