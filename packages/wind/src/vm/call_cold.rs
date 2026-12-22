@@ -50,69 +50,46 @@ pub(crate) fn is_private_atom(atom: Atom) -> bool {
     atom.symbol_id()
         .is_some_and(|symbol| symbol.0 & PRIVATE_SYMBOL_BIT != 0)
 }
-fn hidden_private(vm: &Vm, atom: Atom) -> bool {
+pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
     private_raw_atom(atom)
         .is_some_and(|raw| vm.atoms.resolve(raw).is_some_and(|t| t.starts_with('\0')))
 }
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
 }
-fn private_owner(vm: &Vm, target: Value, atom: Atom, no_brand: &str) -> R<(ObjectId, Entry)> {
-    let id = target.as_object().ok_or_else(|| {
-        if target.is_empty() {
-            super::known_error::missing_super()
-        } else {
-            property::type_error(no_brand)
-        }
-    })?;
-    let owner = find_private(vm, id, atom).ok_or_else(|| property::type_error(no_brand))?;
+pub(crate) enum PrivateFault {
+    NoBrand,
+    NoGetter,
+    NoSetter,
+    NotWritable,
+}
+pub(crate) enum PrivateFailure {
+    MissingSuper,
+    Fault(PrivateFault),
+    Thrown(JsError),
+}
+pub(super) fn private_owner(
+    vm: &Vm,
+    target: Value,
+    atom: Atom,
+) -> Result<(ObjectId, Entry), PrivateFailure> {
+    if target.is_empty() {
+        return Err(PrivateFailure::MissingSuper);
+    }
+    let id = target
+        .as_object()
+        .ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
+    let owner = find_private(vm, id, atom).ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
     Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
 }
 pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
-    if hidden_private(vm, atom) {
-        return property_cold::get_hidden_private(vm, host, recv, atom);
-    }
-    let no_brand = "Cannot read private member from an object whose class did not declare it";
-    let (_, (flags, value, _)) = private_owner(vm, recv, atom, no_brand)?;
-    if flags.is_accessor() {
-        if !property::is_callable(vm, value) {
-            return fail("Cannot read private member which has no getter");
-        }
-        return vm.call_value(value, recv, &[], host);
-    }
-    Ok(value)
+    super::private_ops::get_private_member(vm, host, recv, atom)
 }
 pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
-    let no_brand = "Cannot write private member to an object whose class did not declare it";
-    let (owner, (flags, _, setter)) = private_owner(vm, t, a, no_brand)?;
-    if flags.is_accessor() {
-        if !property::is_callable(vm, setter) {
-            return fail("Cannot write private member which has no setter");
-        }
-        vm.call_value(setter, t, &[v], host)?;
-        return Ok(true);
-    }
-    if !flags.is_writable() {
-        return fail("Cannot write to readonly private member");
-    }
-    let header = vm.heap.header(owner);
-    if header.shape == ShapeId::DICT {
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)
-            && let Some(slot) = dict.get_mut(a)
-        {
-            slot.value = v;
-        }
-    } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, a) {
-        property::write_own_slot(vm, owner, slot.offset, v)?;
-    }
-    property::bump_proto_if_needed(vm, owner);
-    Ok(true)
+    super::private_ops::set_private_member(vm, host, t, a, v)
 }
 pub(crate) fn has_private(vm: &Vm, value: Value, atom: Atom) -> R<bool> {
-    let id = value
-        .as_object()
-        .ok_or_else(|| property::type_error("private in"))?;
-    Ok(find_private(vm, id, atom).is_some())
+    super::private_ops::has_private_member(vm, value, atom)
 }
 pub(crate) fn def_private(vm: &mut Vm, id: ObjectId, a: Atom, v: Value, f: PF) -> R<bool> {
     if !vm.heap.header(id).is_extensible() {
