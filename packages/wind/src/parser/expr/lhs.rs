@@ -44,6 +44,9 @@ impl Parser<'_> {
                             self.cur.span,
                         ));
                     }
+                    if is_super_call && self.ctx.in_arrow {
+                        self.note_new_target();
+                    }
                     let (args, end) = self.parse_call_arguments()?;
                     expr = self.make_call(expr, args, false, end);
                     super_access = true;
@@ -277,14 +280,20 @@ impl Parser<'_> {
                 span,
             ));
         }
-        self.mentions_new_target = true;
+        self.note_new_target();
         let meta = self.intern_text("new");
         let property = self.intern_text("target");
-        let atom = self.intern_text("new.target");
-        self.note_lazy_ref(atom);
         Ok(self
             .arena
             .push_expr(ExprKind::MetaProperty { meta, property }, span))
+    }
+
+    /// Makes the enclosing function keep `new.target` for this code. An arrow needs it for
+    /// `super()` too, because it can run after the constructor has returned.
+    fn note_new_target(&mut self) {
+        self.mentions_new_target = true;
+        let atom = self.intern_text("new.target");
+        self.note_lazy_ref(atom);
     }
 
     fn parse_member_expression_for_new(&mut self) -> Result<ExprId, JsError> {

@@ -343,6 +343,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_set_proto(vm: &mut Vm, h: HostHandle, proto: Option<crate::value::ObjectId>) -> Res<bool>;
         host_is_extensible(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         host_is_array(vm: &mut Vm, h: HostHandle) -> Res<bool>;
+        host_is_array_constructor(vm: &mut Vm, h: HostHandle) -> bool;
         random_f64() -> f64;
         queue_microtask(vm: &mut Vm, job: Job) -> Option<()>;
         host_buffer_len(vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)>;

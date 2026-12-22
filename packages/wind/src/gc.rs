@@ -478,8 +478,14 @@ fn is_marked_value(marks: &Marks, value: Value) -> bool {
     false
 }
 
+/// An object like `document.all` has a second value. Either one can reach it after a weak map
+/// has been read, so the entry waits for the usual one.
+fn waiting_key(key: Value) -> u64 {
+    key.as_object().map_or(key, Value::from_object).to_bits()
+}
+
 fn wake_waiters(context: &mut MarkWork, work: &mut Vec<Value>, key: Value) {
-    if let Some(values) = context.waiting.remove(&key.to_bits()) {
+    if let Some(values) = context.waiting.remove(&waiting_key(key)) {
         for value in values {
             if value.is_gc_managed() {
                 work.push(value);
@@ -525,7 +531,7 @@ fn mark_ephemeron_map(
         } else {
             context
                 .waiting
-                .entry(key.to_bits())
+                .entry(waiting_key(key))
                 .or_default()
                 .push(value);
         }

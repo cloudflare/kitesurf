@@ -59,6 +59,8 @@ mod stack_limit_tests;
 mod collect_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undetectable_tests;
 
 pub use frame::{
     CallFrame, CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
@@ -310,6 +312,8 @@ pub struct Vm {
     pub(crate) next_private_key: u32,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
+    /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
+    pub can_block: bool,
 }
 
 impl Default for Vm {
@@ -377,6 +381,7 @@ impl Vm {
             type_names: [None; ops::TYPE_NAMES.len()],
             next_private_key: 1,
             proposals: false,
+            can_block: true,
         }
     }
 

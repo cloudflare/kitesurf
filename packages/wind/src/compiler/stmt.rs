@@ -439,9 +439,10 @@ impl<'a> Compiler<'a> {
                 return self.compile_named_initializer(init, reg, name, span);
             }
             let mark = self.temp_mark();
+            let scope = self.find_target_scope(atom, span)?;
             let tmp = self.alloc_temp(span)?;
             self.compile_named_initializer(init, tmp, name, span)?;
-            self.store_name(atom, tmp, span)?;
+            self.store_in_scope(atom, scope, tmp, span)?;
             self.free_temps(mark);
             return Ok(());
         }
