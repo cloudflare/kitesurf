@@ -313,8 +313,6 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     vm.declare_global(async_fn_atom, async_fn_run, true);
     helpers::install_iterator_natives(vm, &mut host, iterator, proto, meta_fn)
         .expect("iterator native helpers");
-    vm.install_generator_methods(&mut host, generator_proto)
-        .expect("generator prototype methods");
     vm.exit_roots(base);
 }
 

@@ -27,6 +27,7 @@ mod ic;
 mod ic_cold;
 mod inherited_set;
 mod iter;
+pub(crate) use iter::{GenOp, generator_method};
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;

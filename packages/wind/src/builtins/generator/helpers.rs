@@ -13,7 +13,7 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::{GenOp, NativeFnPtr, Vm, generator_method};
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -57,6 +57,19 @@ macro_rules! impl_wrapper {
     };
 }
 
+macro_rules! generator_wrapper {
+    ($fn_name:ident, $op:expr) => {
+        fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            generator_method(vm, host, this, args, $op)
+        }
+    };
+}
+
 impl_wrapper!(map, "__ks_iter_impl_map");
 impl_wrapper!(filter, "__ks_iter_impl_filter");
 impl_wrapper!(take, "__ks_iter_impl_take");
@@ -78,9 +91,9 @@ impl_wrapper!(zip, "__ks_iter_impl_zip");
 impl_wrapper!(zip_keyed, "__ks_iter_impl_zipKeyed");
 impl_wrapper!(symbol_iterator, "__ks_iter_impl_symbol_iterator");
 impl_wrapper!(symbol_dispose, "__ks_iter_impl_symbol_dispose");
-impl_wrapper!(gen_next, "__ks_iter_impl_gen_next");
-impl_wrapper!(gen_return, "__ks_iter_impl_gen_return");
-impl_wrapper!(gen_throw, "__ks_iter_impl_gen_throw");
+generator_wrapper!(gen_next, GenOp::Next);
+generator_wrapper!(gen_return, GenOp::Return);
+generator_wrapper!(gen_throw, GenOp::Throw);
 impl_wrapper!(async_gen_next, "__ks_iter_impl_async_gen_next");
 impl_wrapper!(async_gen_return, "__ks_iter_impl_async_gen_return");
 impl_wrapper!(async_gen_throw, "__ks_iter_impl_async_gen_throw");
@@ -335,17 +348,15 @@ pub(super) fn install_iterator_natives(
         let generator_proto = crate::builtins::object::get_global(vm, "__ksGeneratorProto")
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator proto missing"))?;
         vm.root_temp(generator_proto);
-        install_group(
-            vm,
-            host,
-            generator_proto,
-            "gen_",
-            &[
-                ("next", gen_next, 1),
-                ("return", gen_return, 1),
-                ("throw", gen_throw, 1),
-            ],
-        )?;
+        let methods: [(&str, NativeFnPtr); 3] = [
+            ("next", gen_next),
+            ("return", gen_return),
+            ("throw", gen_throw),
+        ];
+        for (name, method) in methods {
+            let key = vm.atoms.intern(name);
+            define_method(vm, generator_proto, key, "", name, method, 1)?;
+        }
         let async_gen_proto = crate::builtins::object::get_global(vm, "__ks_async_gen_proto")
             .ok_or_else(|| {
                 JsError::new(ErrorKind::InternalError, "async generator proto missing")
