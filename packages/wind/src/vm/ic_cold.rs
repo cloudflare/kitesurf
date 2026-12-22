@@ -526,6 +526,11 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    // The main loop does not try this itself, as even an unused check there slows down code
+    // that only reads arrays.
+    if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
+        return OpResult::Value(value);
+    }
     if let Some(slot) = key_slot
         && key.is_object()
         && !obj.is_nullish()

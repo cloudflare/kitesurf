@@ -1,0 +1,288 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! New text put together from pieces. Every piece goes straight into its place, because most
+//! results are so short that one temporary string costs more than all the copying.
+
+use smallvec::{SmallVec, smallvec};
+
+use super::text::Text;
+use super::{Pending, Piece, StringArena, StringKind};
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::error::JsError;
+use crate::value::{StringId, Value};
+
+/// Longest result that `+` copies. Such short text is nearly always read, as a property name or in
+/// a comparison. Copying longer text costs a `malloc`, for results that are often only joined on.
+const SHORT_CONCAT: u32 = 12;
+
+/// Longest template result that is copied. A template joins several pieces at once, so it can
+/// copy more than `+` before one rope for each piece would be cheaper.
+const SHORT_TEMPLATE: usize = 256;
+
+enum Units {
+    Latin1(SmallVec<[u8; 64]>),
+    Utf16(Vec<u16>),
+}
+
+/// Text in JS code units, one byte each until a unit above U+00FF arrives. Nothing goes through
+/// UTF-8, so lone surrogates survive.
+pub(crate) struct TextBuilder {
+    units: Units,
+}
+
+impl Default for TextBuilder {
+    fn default() -> Self {
+        Self {
+            units: Units::Latin1(SmallVec::new()),
+        }
+    }
+}
+
+impl TextBuilder {
+    pub(crate) fn len(&self) -> usize {
+        match &self.units {
+            Units::Latin1(bytes) => bytes.len(),
+            Units::Utf16(units) => units.len(),
+        }
+    }
+
+    pub(crate) fn as_text(&self) -> Text<'_> {
+        match &self.units {
+            Units::Latin1(bytes) => Text::Latin1(bytes),
+            Units::Utf16(units) => Text::Utf16(units),
+        }
+    }
+
+    pub(crate) fn push_text(&mut self, text: Text<'_>) {
+        if let (Units::Latin1(bytes), Text::Utf16(units)) = (&self.units, text) {
+            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + units.len()));
+            wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            self.units = Units::Utf16(wide);
+        }
+        match (&mut self.units, text) {
+            // Separators and digits are single bytes, and a bulk copy in Wasm leaves the compiled
+            // code even for one byte.
+            (Units::Latin1(out), Text::Latin1(&[byte])) => out.push(byte),
+            (Units::Latin1(out), Text::Latin1(bytes)) => out.extend_from_slice(bytes),
+            (Units::Utf16(out), Text::Latin1(bytes)) => {
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            }
+            (Units::Utf16(out), Text::Utf16(units)) => out.extend_from_slice(units),
+            (Units::Latin1(_), Text::Utf16(_)) => {}
+        }
+    }
+
+    pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
+        if let Some(text) = strings.text(id) {
+            return self.push_text(text);
+        }
+        let mut pending: SmallVec<[StringId; 16]> = smallvec![id];
+        while let Some(id) = pending.pop() {
+            if let Pending::Rope(left, right) = strings.pending_of(id) {
+                pending.push(right);
+                pending.push(left);
+            } else if let Some(text) = strings.text(id) {
+                self.push_text(text);
+            }
+        }
+    }
+
+    pub(crate) fn push_range(&mut self, strings: &StringArena, id: StringId, from: u32, len: u32) {
+        match strings.text(id) {
+            Some(text) => self.push_text(text.part(from, len)),
+            None => self.push_text(Text::Utf16(&strings.code_units(id)).part(from, len)),
+        }
+    }
+
+    /// Appends the result of `ToString` when that neither runs code of the page nor throws.
+    /// Holes, objects, symbols and BigInts return false and write nothing.
+    pub(crate) fn push_primitive(&mut self, strings: &StringArena, value: Value) -> bool {
+        if let Some(id) = value.as_string() {
+            self.push_string(strings, id);
+            return true;
+        }
+        with_primitive_text(value, |text| self.push_text(Text::Latin1(text))).is_some()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match &mut self.units {
+            Units::Latin1(bytes) => bytes.truncate(len),
+            Units::Utf16(units) => units.truncate(len),
+        }
+    }
+
+    pub(crate) fn finish(self, strings: &mut StringArena) -> StringId {
+        match self.units {
+            Units::Latin1(bytes) if bytes.spilled() => strings.adopt_latin1(bytes.into_vec()),
+            Units::Latin1(bytes) => strings.intern_latin1(&bytes),
+            Units::Utf16(units) => strings.intern_utf16(&units),
+        }
+    }
+
+    pub(crate) fn into_lossy_string(self) -> String {
+        match self.units {
+            Units::Latin1(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+            Units::Utf16(units) => String::from_utf16_lossy(&units),
+        }
+    }
+}
+
+/// Formats numbers, booleans, `undefined` and `null` on the stack. All of them are ASCII, and
+/// most of these texts become a part of something longer right away.
+fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    if let Some(int) = value.as_i32() {
+        return Some(read(int_digits(int, 10, &mut [0; INT_DIGITS])));
+    }
+    if value.is_f64() {
+        let mut buffer = ryu_js::Buffer::new();
+        return Some(read(buffer.format(value.as_f64_unchecked()).as_bytes()));
+    }
+    let text: &[u8] = match value.as_bool() {
+        Some(true) => b"true",
+        Some(false) => b"false",
+        None if value.is_undefined() => b"undefined",
+        None if value.is_null() => b"null",
+        None => return None,
+    };
+    Some(read(text))
+}
+
+/// Bytes above 0x7F are characters of their own here, even where they look like UTF-8, so only
+/// ASCII may be stored as Rust text.
+pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
+    if !bytes.is_ascii() {
+        return StringKind::Latin1(bytes.into_boxed_slice());
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => StringKind::Ascii(text.into_boxed_str()),
+        Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
+    }
+}
+
+impl StringArena {
+    pub(super) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StringId {
+        let kind = latin1_kind(bytes);
+        let ascii = matches!(kind, StringKind::Ascii(_));
+        self.alloc_with_ascii(kind, ascii)
+    }
+
+    /// Like `intern_latin1`, but the string takes over the buffer.
+    /// A caller that built it with the right capacity pays for one allocation instead of two.
+    pub(crate) fn adopt_latin1(&mut self, bytes: Vec<u8>) -> StringId {
+        if bytes.len() < 2 {
+            return self.intern_latin1(&bytes);
+        }
+        self.alloc_latin1(bytes)
+    }
+
+    pub(crate) fn unit_text(&mut self, unit: u16) -> StringId {
+        match u8::try_from(unit) {
+            Ok(byte) => self.intern_latin1(&[byte]),
+            Err(_) => self.intern_utf16(&[unit]),
+        }
+    }
+
+    /// Returns `ToString` of a value when that neither runs code of the page nor throws.
+    /// Objects, symbols and BigInts are left to the caller.
+    pub(crate) fn primitive_text(&mut self, value: Value) -> Option<StringId> {
+        if let Some(id) = value.as_string() {
+            return Some(id);
+        }
+        with_primitive_text(value, |text| self.intern_latin1(text))
+    }
+
+    pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
+        let (left_len, right_len) = (self.len(left), self.len(right));
+        if left_len == 0 || right_len == 0 || left_len.saturating_add(right_len) > SHORT_CONCAT {
+            return self.try_rope(left, right);
+        }
+        let mut out = TextBuilder::default();
+        out.push_string(self, left);
+        out.push_string(self, right);
+        Ok(out.finish(self))
+    }
+
+    /// Computes `left + right` when one side is a string and the other one is a primitive that
+    /// always converts. `None` leaves the operands untouched for the complete algorithm.
+    pub(crate) fn add_primitives(
+        &mut self,
+        left: Value,
+        right: Value,
+    ) -> Option<Result<StringId, JsError>> {
+        if let (Some(left), Some(right)) = (left.as_string(), right.as_string()) {
+            return Some(self.concat(left, right));
+        }
+        let text = left.as_string().or(right.as_string())?;
+        if self.len(text) > SHORT_CONCAT {
+            let left = self.primitive_text(left)?;
+            let right = self.primitive_text(right)?;
+            return Some(self.concat(left, right));
+        }
+        let mut out = TextBuilder::default();
+        let known = out.push_primitive(self, left) && out.push_primitive(self, right);
+        known.then(|| Ok(out.finish(self)))
+    }
+
+    /// Joins the parts of a template. `None` means that a part needs a conversion that can run
+    /// code of the page, or that the result is too long to be copied.
+    pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
+        let mut out = TextBuilder::default();
+        for &part in parts {
+            let long = |id| self.len(id) as usize > SHORT_TEMPLATE;
+            if part.as_string().is_some_and(long) || !out.push_primitive(self, part) {
+                return None;
+            }
+            if out.len() > SHORT_TEMPLATE {
+                return None;
+            }
+        }
+        Some(out.finish(self))
+    }
+
+    /// The text of a slice or rope as a string of its own. The common case holds one byte for
+    /// each character and is written once, without a detour through UTF-16.
+    pub(super) fn flat_kind(&self, id: StringId) -> StringKind {
+        match self.latin1_bytes(id) {
+            Some(bytes) => latin1_kind(bytes),
+            None => super::kind_from_units(&self.code_units(id)),
+        }
+    }
+
+    /// Returns `None` for text that is stored as UTF-16.
+    /// Equal halves are copied once: doubling a string can stack thousands of them.
+    pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
+        if self.is_utf16(id) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.len(id) as usize);
+        let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
+        while let Some(piece) = stack.pop() {
+            let current = match piece {
+                Piece::Text(current) => current,
+                Piece::Repeat(start) => {
+                    out.extend_from_within(start..);
+                    continue;
+                }
+            };
+            match (self.text(current), self.pending_of(current)) {
+                (Some(Text::Latin1(bytes)), _) => out.extend_from_slice(bytes),
+                (None, Pending::Rope(left, right)) => {
+                    stack.push(if left == right {
+                        Piece::Repeat(out.len())
+                    } else {
+                        Piece::Text(right)
+                    });
+                    stack.push(Piece::Text(left));
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+#[path = "build_tests.rs"]
+mod tests;

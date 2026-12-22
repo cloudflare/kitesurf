@@ -31,7 +31,10 @@ fn norm(heap: &mut Heap, id: StringId, form: NormalizationForm) -> String {
 }
 fn st(heap: &mut Heap, id: StringId, sep: Option<StringId>, lim: usize) -> Vec<String> {
     let parts = split_str(heap, id, sep, lim);
-    parts.iter().map(|&part| t(heap, part)).collect()
+    parts.iter().map(|&part| t(heap, text_id(part))).collect()
+}
+fn text_id(value: Value) -> StringId {
+    value.as_string().expect("a string")
 }
 fn is_range<T>(result: Result<T, JsError>) -> bool {
     matches!(result, Err(err) if err.kind == ErrorKind::RangeError)
@@ -256,8 +259,8 @@ fn slicing_and_split_follow_ecmascript_rules() {
     assert_eq!(split_str(&mut heap, list, Some(EMPTY), 10).len(), 5);
     assert!(split_str(&mut heap, EMPTY, Some(EMPTY), 10).is_empty());
     let halves = split_str(&mut heap, face, Some(EMPTY), 10);
-    assert_eq!(u(&heap, halves[0]), vec![0xD83D]);
-    assert_eq!(u(&heap, halves[1]), vec![0xDE00]);
+    assert_eq!(u(&heap, text_id(halves[0])), vec![0xD83D]);
+    assert_eq!(u(&heap, text_id(halves[1])), vec![0xDE00]);
     assert_eq!(
         st(&mut heap, trailing, Some(dashes), 10),
         vec!["a", "b", ""]
