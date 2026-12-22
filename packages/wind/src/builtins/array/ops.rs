@@ -4,9 +4,8 @@
 
 //! Join formatting, splice and sort, searching, ES2023 copies, and iterators.
 
-use core::cmp::Ordering;
-
 use super::array_ops::IndexEqMode;
+use super::sort_host::{sort_defined_values, sort_generic};
 use super::*;
 use super::join::{self, COMMA, JoinText, Sep};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
@@ -383,108 +382,6 @@ pub(super) fn sort(
     })
 }
 
-fn sort_generic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    comparator: Value,
-) -> R<()> {
-    with_roots(vm, |vm| {
-        vm.root_temp(target);
-        let len = length_of(vm, host, target)?;
-        let mut values: Vec<Value> = Vec::new();
-        for index in 0..len {
-            if has_at(vm, host, target, index)? {
-                let value = get_at(vm, host, target, index)?;
-                vm.root_temp(value);
-                values.push(value);
-            }
-        }
-        if comparator.is_undefined() {
-            default_sort_values(vm, host, &mut values)?;
-        } else {
-            array_ops::sort_values_with(&mut values, |left, right| {
-                compare_sort(vm, host, comparator, left, right)
-            })?;
-        }
-        write_sorted_values(vm, host, target, len, &values)?;
-        Ok(())
-    })
-}
-
-fn default_sort_values(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    values: &mut Vec<Value>,
-) -> R<()> {
-    if values.len() < 2 {
-        return Ok(());
-    }
-    let mut entries: Vec<(u8, Vec<u16>, Value)> = Vec::with_capacity(values.len());
-    for &value in values.iter() {
-        if value.is_undefined() {
-            entries.push((1, Vec::new(), value));
-        } else {
-            let text = to_rust_string(vm, host, value)?;
-            entries.push((0, text.encode_utf16().collect(), value));
-        }
-    }
-    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    values.clear();
-    for (_, _, value) in entries {
-        values.push(value);
-    }
-    Ok(())
-}
-
-fn compare_sort(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    comparator: Value,
-    left: Value,
-    right: Value,
-) -> R<Ordering> {
-    vm.charge_work(ELEMENT_ACCESS_WORK)?;
-    let this_arg = coerce_callback_this(vm, host, comparator, Value::UNDEFINED)?;
-    let result = vm.call_value(comparator, this_arg, &[left, right], host)?;
-    let number = to_num(vm, host, result)?;
-    if number.is_nan() || number == 0.0 {
-        return Ok(Ordering::Equal);
-    }
-    Ok(if number < 0.0 {
-        Ordering::Less
-    } else {
-        Ordering::Greater
-    })
-}
-
-fn write_sorted_values(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    len: u64,
-    values: &[Value],
-) -> R<()> {
-    if let Some(id) = target
-        .as_object()
-        .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
-        && let Ok(len32) = u32::try_from(len)
-    {
-        let mut full: Vec<Value> = Vec::with_capacity(len32.min(4096) as usize);
-        full.extend_from_slice(values);
-        full.resize(len32.min(MAX_DENSE_ARRAY_LEN) as usize, Value::EMPTY);
-        crate::builtins::set_array_values(vm, id, &full);
-        return Ok(());
-    }
-    for (index, &value) in values.iter().enumerate() {
-        put_at(vm, host, target, index as u64, value)?;
-    }
-    for index in values.len() as u64..len {
-        delete_at(vm, host, target, index)?;
-    }
-    Ok(())
-}
-
 pub(super) fn slice_to_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -755,18 +652,18 @@ pub(super) fn sorted(
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
         let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+        let mut undefined_count: u64 = 0;
         for index in 0..len {
             let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            values.push(value);
+            if value.is_undefined() {
+                undefined_count += 1;
+            } else {
+                vm.root_temp(value);
+                values.push(value);
+            }
         }
-        if comparator.is_undefined() {
-            default_sort_values(vm, host, &mut values)?;
-        } else {
-            array_ops::sort_values_with(&mut values, |left, right| {
-                compare_sort(vm, host, comparator, left, right)
-            })?;
-        }
+        sort_defined_values(vm, host, &mut values, comparator)?;
+        values.resize(values.len() + undefined_count as usize, Value::UNDEFINED);
         make_array_owned(vm, values)
     })
 }

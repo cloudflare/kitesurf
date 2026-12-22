@@ -12,6 +12,7 @@ mod generic;
 mod iter_slots;
 mod join;
 mod ops;
+mod sort_host;
 #[cfg(test)]
 mod extra_tests;
 #[cfg(test)]

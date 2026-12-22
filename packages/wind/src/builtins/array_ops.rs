@@ -20,17 +20,7 @@ pub enum IndexEqMode {
     StrictEq,
 }
 
-/// Stable fallible sort: `undefined` sorts after defined values, holes last, errors propagate.
-pub fn sort_values_with<F>(values: &mut [Value], mut compare: F) -> Result<(), JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
-    stable_sort_by(values, |left, right| {
-        compare_sort_values(left, right, &mut compare)
-    })
-}
-
-/// Default lexicographic sort; `Ok(false)` means an object needs the generic `ToString` path.
+/// Default lexicographic sort; `Ok(false)` means that an object or symbol needs the generic path.
 pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<bool, JsError> {
     match elements {
         ElementsKind::Empty => Ok(true),
@@ -319,31 +309,6 @@ fn take_first<T: Copy>(data: &mut Vec<T>) -> Option<T> {
     }
 }
 
-fn compare_sort_values<F>(left: Value, right: Value, compare: &mut F) -> Result<Ordering, JsError>
-where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
-{
-    let left_rank = value_sort_rank(left);
-    let right_rank = value_sort_rank(right);
-    if left_rank != right_rank {
-        return Ok(left_rank.cmp(&right_rank));
-    }
-    if left_rank != 0 {
-        return Ok(Ordering::Equal);
-    }
-    compare(left, right)
-}
-
-fn value_sort_rank(value: Value) -> u8 {
-    if value.is_empty() {
-        2
-    } else if value.is_undefined() {
-        1
-    } else {
-        0
-    }
-}
-
 const INSERTION_SORT_THRESHOLD: usize = 24;
 
 fn stable_sort_by<T: Copy, F>(items: &mut [T], mut compare: F) -> Result<(), JsError>
@@ -525,12 +490,6 @@ fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
         };
         return Ok(Some(SortKey::Owned(big.to_string())));
     }
-    if value.is_symbol() {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "Cannot convert a Symbol value to a string",
-        ));
-    }
     Ok(None)
 }
 
@@ -573,6 +532,11 @@ fn compare_views(left: StrView<'_>, right: StrView<'_>) -> Ordering {
         (StrView::Latin1(a), StrView::Utf16(b)) => compare_latin1_utf16(a, b),
         (StrView::Utf16(a), StrView::Latin1(b)) => compare_latin1_utf16(b, a).reverse(),
     }
+}
+
+/// Compares flattened string handles by UTF-16 code units, matching JS `<`.
+pub(crate) fn str_cmp(strings: &StringArena, left: StringId, right: StringId) -> Ordering {
+    compare_views(string_view(strings, left), string_view(strings, right))
 }
 
 fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {
@@ -723,70 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn sort_values_with_is_stable_across_merge_passes() {
-        let mut input: Vec<Value> = (1..=60u32)
-            .map(|raw| Value::from_object(ObjectId::from_raw(raw).unwrap()))
-            .collect();
-        sort_values_with(&mut input, |left, right| {
-            let a = left.as_object().unwrap().raw() % 5;
-            let b = right.as_object().unwrap().raw() % 5;
-            Ok::<Ordering, JsError>(a.cmp(&b))
-        })
-        .unwrap();
-        let mut last_key = 0;
-        let mut last_raw = [0u32; 5];
-        for value in input {
-            let raw = value.as_object().unwrap().raw();
-            let key = (raw % 5) as usize;
-            assert!(key >= last_key && raw > last_raw[key]);
-            last_raw[key] = raw;
-            last_key = key;
-        }
-    }
-
-    #[test]
-    fn sort_values_with_ranks_undefined_before_holes_and_skips_them() {
-        let mut input = vec![Value::UNDEFINED, Value::from_i32(3), Value::EMPTY];
-        input.extend(i32_values(&[1]));
-        input.push(Value::UNDEFINED);
-        input.push(Value::from_i32(2));
-        let mut calls = 0;
-        sort_values_with(&mut input, |left, right| {
-            calls += 1;
-            assert!(!left.is_empty() && !right.is_empty());
-            assert!(!left.is_undefined() && !right.is_undefined());
-            let a = left.as_i32().unwrap();
-            let b = right.as_i32().unwrap();
-            Ok::<Ordering, JsError>(a.cmp(&b))
-        })
-        .unwrap();
-        assert!(calls > 0);
-        let mut expected = i32_values(&[1, 2, 3]);
-        expected.extend([Value::UNDEFINED, Value::UNDEFINED, Value::EMPTY]);
-        assert_eq!(input, expected);
-    }
-
-    #[test]
-    fn sort_values_with_propagates_errors_and_tolerates_inconsistent_comparators() {
-        let mut input = i32_values(&[2, 1, 3]);
-        let error = sort_values_with(&mut input, |_, _| {
-            Err(JsError::new(ErrorKind::RangeError, "boom"))
-        })
-        .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::RangeError);
-        assert_eq!(error.message, "boom");
-        let mut input = i32_values(&[1, 2, 3, 4, 5]);
-        sort_values_with(&mut input, |left, right| {
-            let a = left.as_i32().unwrap() % 3;
-            let b = right.as_i32().unwrap() % 3;
-            Ok::<Ordering, JsError>(a.cmp(&b))
-        })
-        .unwrap();
-        input.sort_by_key(|value| value.as_i32().unwrap());
-        assert_eq!(input, i32_values(&[1, 2, 3, 4, 5]));
-    }
-
-    #[test]
     fn sort_default_lex_numbers_match_number_to_string() {
         let mut heap = Heap::new();
         let mut int_data = ints(&[10, 2, -1, 0, 100, -20, i32::MIN, i32::MAX]);
@@ -846,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_default_lex_falls_back_on_objects_and_errors_on_symbols() {
+    fn sort_default_lex_leaves_objects_and_symbols_to_the_generic_path() {
         let mut heap = Heap::new();
         let object = Value::from_object(ObjectId::from_raw(1).unwrap());
         let mut elements = packed(&[Value::from_i32(2), object, Value::from_i32(1)]);
@@ -854,8 +754,7 @@ mod tests {
         assert_values(&elements, &[Value::from_i32(2), object, Value::from_i32(1)]);
         let symbol = Value::from_symbol(SymbolId(40));
         let mut with_symbol = packed(&[symbol, Value::from_i32(1)]);
-        let error = sort_default_lex(&mut with_symbol, &mut heap).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::TypeError);
+        assert!(!sort_default_lex(&mut with_symbol, &mut heap).unwrap());
         assert!(!sort_default_lex(&mut sparse(), &mut heap).unwrap());
         assert!(sort_default_lex(&mut ElementsKind::Empty, &mut heap).unwrap());
     }

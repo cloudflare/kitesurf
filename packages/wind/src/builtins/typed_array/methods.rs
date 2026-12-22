@@ -20,7 +20,6 @@ use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
 use crate::builtins::to_num;
-use crate::error::JsError;
 use crate::heap::{FLAG_CALLABLE, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -646,40 +645,20 @@ pub(super) fn ta_copyin(
 fn sort_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    buf: ObjectId,
     values: &mut [Value],
     comparator: Value,
 ) -> R<()> {
-    let mut error: Option<JsError> = None;
-    let mut stop = false;
-    values.sort_by(|left, right| {
-        if error.is_some() || stop {
-            return Ordering::Equal;
+    crate::builtins::sort::merge_sort_values(values, |left, right| {
+        let result = vm.call_value(comparator, Value::UNDEFINED, &[left, right], host)?;
+        let number = to_num(vm, host, result)?;
+        if number.is_nan() || number == 0.0 {
+            Ok(Ordering::Equal)
+        } else if number < 0.0 {
+            Ok(Ordering::Less)
+        } else {
+            Ok(Ordering::Greater)
         }
-        let result = vm.call_value(comparator, Value::UNDEFINED, &[*left, *right], host);
-        let Ok(value) = result else {
-            error = result.err();
-            return Ordering::Equal;
-        };
-        let ordering = match to_num(vm, host, value) {
-            Ok(number) if number < 0.0 => Ordering::Less,
-            Ok(number) if number > 0.0 => Ordering::Greater,
-            Ok(_) => Ordering::Equal,
-            Err(failure) => {
-                error = Some(failure);
-                Ordering::Equal
-            }
-        };
-        if buffer_ref(vm, buf).is_ok_and(|data| data.detached) {
-            stop = true;
-            return Ordering::Equal;
-        }
-        ordering
-    });
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    })
 }
 
 pub(super) fn convert_values(
@@ -714,7 +693,7 @@ pub(super) fn ta_sort(
         vm.root_temp(this);
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, parts.buf, &mut values, comparator)?;
+        sort_values(vm, host, &mut values, comparator)?;
         let out = convert_values(vm, host, parts.kind, &values)?;
         for (index, &element) in out.iter().enumerate() {
             store_current(vm, this, index as u32, element)?;
@@ -745,7 +724,7 @@ pub(super) fn ta_to_sorted(
         vm.root_temp(this);
         vm.root_temp(comparator);
         let mut values = read_values(vm, &parts)?;
-        sort_values(vm, host, parts.buf, &mut values, comparator)?;
+        sort_values(vm, host, &mut values, comparator)?;
         let out = convert_values(vm, host, parts.kind, &values)?;
         alloc_ta_filled(vm, parts.kind, parts.proto, &out)
     })
