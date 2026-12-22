@@ -10,6 +10,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod spread;
+#[cfg(test)]
+mod assignment_tests;
 use super::inherited_set::{Inherited, set_on_proto};
 use super::property_cold::{atom_index, get_on_object, get_primitive_property, try_set_own};
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};

@@ -47,7 +47,7 @@ fn set_on_host_proto(
             return if strict {
                 Err(type_error("property has no setter"))
             } else {
-                Ok(Some(Inherited::Handled))
+                Ok(Some(Inherited::Refused))
             };
         }
         if !desc.writable.unwrap_or(true) {
@@ -61,10 +61,12 @@ fn set_on_host_proto(
     }
     if vm.global_object == Some(id) && vm.heap.header(id).proto == Some(proto) {
         let ok = host.host_set_prop(vm, handle, Value::from_object(proto), atom, value)?;
-        return if !ok && strict {
+        return if ok {
+            Ok(Some(Inherited::Handled))
+        } else if strict {
             Err(type_error("cannot set property on host object"))
         } else {
-            Ok(Some(Inherited::Handled))
+            Ok(Some(Inherited::Refused))
         };
     }
     Ok(None)
@@ -97,7 +99,11 @@ pub(super) fn set_on_proto(
             if !allowed && strict {
                 return Err(type_error("proxy set trap returned false"));
             }
-            return Ok(Inherited::Handled);
+            return Ok(if allowed {
+                Inherited::Handled
+            } else {
+                Inherited::Refused
+            });
         }
         if header.kind == ObjectKind::TypedArray
             && is_integer_indexed(vm, proto)
@@ -141,10 +147,13 @@ fn invoke_proto_setter(
     if entry.flags.is_accessor() {
         if is_callable(vm, entry.setter) {
             vm.call_value(entry.setter, recv, &[value], host)?;
-        } else if strict {
-            return Err(type_error("property has no setter"));
+            return Ok(Inherited::Handled);
         }
-        return Ok(Inherited::Handled);
+        return if strict {
+            Err(type_error("property has no setter"))
+        } else {
+            Ok(Inherited::Refused)
+        };
     }
     if !entry.flags.is_writable() {
         if strict {
