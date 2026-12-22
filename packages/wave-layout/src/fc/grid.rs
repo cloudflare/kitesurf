@@ -4,6 +4,7 @@
 
 //! CSS Grid track sizing, placement, and fragment construction.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -24,7 +25,7 @@ use crate::geometry::{
 };
 use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine, GridLineNameList, GridRareStyle,
-    GridTrackList, LengthPct, LengthPctAuto, NamedGridLine, PositionKind, TrackSize,
+    GridTrackList, LengthPct, LengthPctAuto, NamedGridLine, OverflowMode, PositionKind, TrackSize,
 };
 use crate::{BoxId, FragmentId};
 
@@ -35,11 +36,13 @@ static AUTO_TRACK: TrackSize = TrackSize::Auto;
 const MAX_PROBE_DEPTH: u8 = 64;
 type E4 = [f32; 4];
 
+mod lent_names;
 mod subgrid_items;
 mod ratio_items;
 #[cfg(test)]
 mod subgrid_gaps;
 pub(crate) mod shared_baselines;
+use lent_names::{lend_names, placed_tracks, unsized_tracks, Lines, ParentLines, ParentTracks};
 use ratio_items::{rowless_inline_size, stretches_explicitly, RatioItem, RowlessInline};
 use shared_baselines::{
     apply_shared, collect_shared, grow_columns_for_baselines, has_inline_baseline,
@@ -114,6 +117,9 @@ struct Contribution {
     block_auto: bool,
     zero_min_i: Option<f32>,
     zero_min_b: Option<f32>,
+    /// The least size the item needs on each axis when that does not depend on its content.
+    floor_i: Option<f32>,
+    floor_b: Option<f32>,
     /// Column size the item's inline baseline group needs. It widens the column, not the item.
     baseline_i: f32,
 }
@@ -366,16 +372,17 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     .max(area_extent(style, Axis::Rows));
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
     let row_auto = auto_repeat_iterations(style, Axis::Rows, row_defs.len());
-    let col_names = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+    let mut col_names = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
         subgrid_line_names(style, Axis::Columns, nc)
     } else {
         axis_line_names(style, Axis::Columns, col_defs.len(), col_auto)
     };
-    let row_names = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+    let mut row_names = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
         subgrid_line_names(style, Axis::Rows, nr)
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
+    merge_inherited_names(id, style, &mut col_names, &mut row_names);
     let fixed_rows = item_row_tracks(&row_defs, nr, row_gap, container_block_basis);
     let fixed_cols = fixed_row_tracks(&col_defs, space.pct_inline);
     let (mut items, _) = collect(
@@ -500,6 +507,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         return ctx.layout_child(id, space, &mut ExclusionSpace::new());
     };
     let style = ctx.boxes.style_by_id(container.style_id);
+    let content_sized = space.content_sized_box(id, style);
+    let (style, space) = content_sized
+        .as_deref()
+        .map_or((style, space), |own| (&own.0, &own.1));
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
     let (padding, border, mut margin) = edges(style, basis);
@@ -523,7 +534,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let subgridded_rows =
         matches!(style.grid_template_rows, GridTrackList::Subgrid) && space.subgrid_rows.is_some();
     let width_value = axis_value(style, mode, Axis::Columns);
-    let orthogonal_auto_inline = space.orthogonal && width_value.is_auto();
+    let orthogonal_auto_inline = width_value.is_auto()
+        && (space.orthogonal || crate::fc::block::fits_content(ctx, id, space));
     let intrinsic_inline = (!subgridded_cols
         && (matches!(
             width_value,
@@ -565,10 +577,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             (avail_i - margin_i).max(inset_i),
         )
     };
-    if axis_value(style, mode, Axis::Columns)
-        .resolve(basis)
-        .is_some()
-        && space.used_inline.is_none()
+    if space.used_inline.is_none()
         && (margins.inline_start.is_none() || margins.inline_end.is_none())
     {
         let free = avail_i
@@ -733,16 +742,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
-    if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
-        if let Some(names) = SUBGRID_NAMES.with(|map| map.borrow().get(&(id, false)).cloned()) {
-            col_names = merge_subgrid_names(names, &col_names);
-        }
-    }
-    if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
-        if let Some(names) = SUBGRID_NAMES.with(|map| map.borrow().get(&(id, true)).cloned()) {
-            row_names = merge_subgrid_names(names, &row_names);
-        }
-    }
+    merge_inherited_names(id, style, &mut col_names, &mut row_names);
     let fixed_rows = item_row_tracks(&row_defs, nr, gap_r, definite_b);
     let fixed_cols = fixed_row_tracks(&col_defs, Some(content_i));
     let mut item_space = space.clone();
@@ -933,7 +933,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             dst.contribution = src.contribution;
         }
     }
-    let row_avail = definite_b.or_else(|| (min_b > 0.0).then_some(min_b));
+    let row_avail = definite_b;
     let rows = size_tracks(
         rtracks.clone(),
         ItemSet {
@@ -947,6 +947,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         style.align_content,
     );
     let rows_have_flex = rtracks.iter().any(is_flexible);
+    let rows_stretch = matches!(
+        style.align_content,
+        AlignValue::Normal | AlignValue::Stretch
+    );
     let rows_used = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
     let bound = if rows_used < min_b {
         Some(min_b)
@@ -956,7 +960,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         None
     };
     let rows = match bound {
-        Some(available) if rows_have_flex => size_tracks(
+        Some(available) if rows_have_flex || (rows_used < min_b && rows_stretch) => size_tracks(
             rtracks.clone(),
             ItemSet {
                 items: &items,
@@ -1080,6 +1084,18 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let mut cols = cols;
     let mut needs_col_reresolve = false;
     let boxes = ctx.boxes;
+    let lines = ParentLines {
+        style,
+        mode,
+        dir,
+        cols: &col_names,
+        rows: &row_names,
+    };
+    let tracks = ParentTracks {
+        cols: &cols,
+        rows: &rows,
+        gaps: (gap_c, final_gap_r),
+    };
     for item in &mut items {
         let Some(node) = boxes.get(item.id) else {
             continue;
@@ -1096,14 +1112,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         if !row_dep && basis == row_span_basis(&fixed_rows, item.y, item.row.span, gap_r) {
             continue;
         }
-        let measure_space = row_subgrid_space(
-            child_style,
-            &item_space,
-            item.y,
-            item.row.span,
-            &rows,
-            final_gap_r,
-        );
+        let covered = Lines {
+            col: (item.x, item.col.span),
+            row: (item.y, item.row.span),
+        };
+        let _names = lend_names(item.id, child_style, lines, covered);
+        let measure_space = placed_tracks(child_style, lines, covered, tracks, &item_space);
         let Contribution {
             min_i: old_min_i,
             max_i: old_max_i,
@@ -1117,7 +1131,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             ctx,
             item.id,
             child_style,
-            measure_space.as_ref().unwrap_or(&item_space),
+            &measure_space,
             mode,
             dir,
             style.align_items,
@@ -1792,6 +1806,18 @@ fn collect(
         let contribution = if oof {
             Contribution::default()
         } else {
+            let lines = ParentLines {
+                style: parent_style,
+                mode,
+                dir,
+                cols: col_names,
+                rows: row_names,
+            };
+            let covered = Lines {
+                col: (col_start, col.span),
+                row: (row_start, row.span),
+            };
+            let _names = lend_names(child_id, child_style, lines, covered);
             contribution(
                 ctx,
                 child_id,
@@ -1894,10 +1920,27 @@ fn probe_orthogonal_block(
     cs.used_block = None;
     cs.definite_block = false;
     cs.is_new_bfc = true;
-    cs.subgrid_cols = None;
-    cs.subgrid_rows = None;
-    cs.subgrid_gaps = None;
     ctx.probe(id, &cs).block_size(s.writing_mode)
+}
+
+/// Add the line names that a subgrid takes from its parent.
+fn merge_inherited_names(
+    id: BoxId,
+    style: &BoxStyle,
+    col_names: &mut Vec<Vec<String>>,
+    row_names: &mut Vec<Vec<String>>,
+) {
+    let inherited = |rows: bool| SUBGRID_NAMES.with(|map| map.borrow().get(&(id, rows)).cloned());
+    if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+        if let Some(names) = inherited(false) {
+            *col_names = merge_subgrid_names(names, col_names);
+        }
+    }
+    if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+        if let Some(names) = inherited(true) {
+            *row_names = merge_subgrid_names(names, row_names);
+        }
+    }
 }
 
 fn parent_tracks(space: &ConstraintSpace, axis: Axis, gap_c: f32, gap_r: f32) -> (&[f32], f32) {
@@ -2006,8 +2049,7 @@ fn contribution(
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
         measure_space.annotation_space = 0.0;
-        let size =
-            crate::fc::replaced_oof::resolve_replaced_size(s, ctx.boxes.meta(id), &measure_space);
+        let size = crate::fc::replaced_oof::natural_size_in(s, ctx.boxes.meta(id), &measure_space);
         let logical_size = PhysicalSize {
             width: size.width,
             height: size.height,
@@ -2051,6 +2093,8 @@ fn contribution(
             inline_auto: width_auto,
             block_auto: height_auto,
             zero_min_i: None,
+            floor_i: None,
+            floor_b: None,
             baseline_i: 0.0,
             zero_min_b: None,
         };
@@ -2209,7 +2253,14 @@ fn contribution(
     maxb = clamp(maxb.max(minb), min_b, max_b);
     let edges_i = pb.inline_start + pb.inline_end + mi;
     let edges_b = pb.block_start + pb.block_end + mb;
+    let scrolls = matches!(
+        s.overflow_x,
+        OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
+    );
+    let has_floor = |axis: Axis| scrolls || !axis_min(s, mode, axis).is_auto();
     Contribution {
+        floor_i: (width_auto && has_floor(Axis::Columns)).then_some(min_i + edges_i),
+        floor_b: (height_auto && has_floor(Axis::Rows)).then_some(min_b + edges_b),
         min_i: minc + edges_i,
         max_i: maxc + edges_i,
         min_b: minb + edges_b,
@@ -2684,9 +2735,8 @@ fn auto_repeat_count(
         .iter()
         .map(|t| auto_repeat_px(t, basis).unwrap_or(0.0))
         .sum();
-    if repeat_sum <= 0.0 {
-        return 1;
-    }
+    // Every repeated track counts as at least one pixel wide.
+    let repeat_sum = repeat_sum.max(repeated.len() as f32);
     let fixed_non_repeat = fixed(before) + fixed(after);
     let fixed_count = before.len() + after.len();
     let gap = gap.max(0.0);
@@ -3370,7 +3420,7 @@ fn size_tracks(
     {
         let start = start_of(i, axis);
         if let Some(t) = tracks.get_mut(start) {
-            update_single(t, i, axis, intrinsic_max);
+            update_single(t, i, axis, intrinsic_max, available.is_some());
         }
     }
     let max_span = items
@@ -3412,10 +3462,11 @@ fn size_tracks(
                 min = min.min(maxima + gaps).max(edges);
             }
             let zero = automatic_minimum(i, axis);
-            let min_contrib = if has_flex && available.is_some() {
-                zero.unwrap_or(min)
-            } else {
-                min
+            let floor = item_floor(i, axis, &tracks[start..end]);
+            let min_contrib = match floor {
+                Some(floor) if available.is_some() => floor.min(min),
+                _ if has_flex && available.is_some() => zero.unwrap_or(min),
+                _ => min,
             };
             spans.push((
                 start,
@@ -3502,14 +3553,33 @@ fn size_tracks(
     }
     tracks.into_iter().map(|t| t.base).collect()
 }
+/// The item's least size over tracks that all take an automatic minimum.
+fn item_floor(item: &Item, axis: Axis, tracks: &[Track]) -> Option<f32> {
+    let automatic = tracks
+        .iter()
+        .all(|t| matches!(t.min, Sizing::Auto | Sizing::Fixed(_)));
+    let floor = match axis {
+        Axis::Columns => item.contribution.floor_i,
+        Axis::Rows => item.contribution.floor_b,
+    };
+    floor.filter(|_| automatic)
+}
 fn automatic_minimum(item: &Item, axis: Axis) -> Option<f32> {
     match axis {
         Axis::Columns => item.contribution.zero_min_i,
         Axis::Rows => item.contribution.zero_min_b,
     }
 }
-fn update_single(t: &mut Track, item: &Item, axis: Axis, intrinsic_max: bool) {
+fn update_single(t: &mut Track, item: &Item, axis: Axis, intrinsic_max: bool, definite: bool) {
     let (mut min, max) = contribution_of(item, axis);
+    if let (true, Some(floor)) = (definite, item_floor(item, axis, std::slice::from_ref(t))) {
+        let group = if axis == Axis::Columns {
+            item.contribution.baseline_i
+        } else {
+            0.0
+        };
+        min = min.min(floor.max(group));
+    }
     // A fixed maximum limits an automatic minimum, but not below the item's own edges.
     if let (Some(edges), Sizing::Auto, Sizing::Fixed(limit)) =
         (automatic_minimum(item, axis), &t.min, &t.max)
@@ -4032,6 +4102,10 @@ fn measure_auto_row_heights(
         let (height, baseline, last_baseline, probed_inline) = if replaced && !auto_inline_stretches
         {
             let area = ConstraintSpace {
+                available: crate::geometry::LogicalSize {
+                    inline: ai,
+                    block: space.available.block,
+                },
                 pct_inline: Some(ai),
                 pct_block: None,
                 used_inline: None,
@@ -4073,7 +4147,6 @@ fn measure_auto_row_heights(
             .map(|v| content_size(s, v.max(0.0), inset_b))
             .unwrap_or(f32::INFINITY)
             .max(min_b);
-        let outer = content_h.max(min_b).min(max_b) + inset_b + mb + item.extra_b;
         let from_ratio = ratio.zip(probed_inline).map(|(ratio, inline)| {
             let inset_i = pb.inline_start + pb.inline_end;
             let inline = (inline - inset_i).max(0.0);
@@ -4087,6 +4160,20 @@ fn measure_auto_row_heights(
                 border_box,
             )
         });
+        // A table or flex container does not apply its ratio when its height is a percentage.
+        let content_h = match from_ratio {
+            Some(block)
+                if !explicit_block
+                    && matches!(
+                        node.kind,
+                        BoxKind::Table | BoxKind::AnonymousTableWrapper | BoxKind::Flex
+                    ) =>
+            {
+                content_h.max(block)
+            }
+            _ => content_h,
+        };
+        let outer = content_h.max(min_b).min(max_b) + inset_b + mb + item.extra_b;
         // Only content that is taller than the ratio makes the box taller.
         let follows_ratio = from_ratio.is_some_and(|block| content_h <= block + EPSILON);
         item.contribution.natural_b = Some(if follows_ratio {
@@ -4332,7 +4419,11 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
                     .then(|| subgridded_rows || stretches_explicitly(s.align_self, al)),
             ),
             content: (
-                fit_content_inline(i, ii, own_i, ia),
+                if replaced && crate::fc::replaced_oof::fills_available(s, ctx.boxes.meta(i.id)) {
+                    ia
+                } else {
+                    fit_content_inline(i, ii, own_i, ia)
+                },
                 if replaced {
                     0.0
                 } else {
@@ -4517,32 +4608,18 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     cs.subgrid_rows = sub_r;
     cs.subgrid_gaps = subgrid_gaps;
     cs.abs_block_y = parent.abs_block_y + y;
-    let subgrid_col = s.grid_template_columns == GridTrackList::Subgrid;
-    let subgrid_row = s.grid_template_rows == GridTrackList::Subgrid;
-    if subgrid_col {
-        let (axis, reversed) = map_axis(mode, dir, s.writing_mode, s.direction, Axis::Columns);
-        let (names, start, span) = match axis {
-            Axis::Columns => (col_names, i.x, i.col.span),
-            Axis::Rows => (row_names, i.y, i.row.span),
-        };
-        let mut sliced = slice_line_names(names, parent_style, axis, start, span);
-        if reversed {
-            sliced.reverse();
-        }
-        SUBGRID_NAMES.with(|map| map.borrow_mut().insert((i.id, false), sliced));
-    }
-    if subgrid_row {
-        let (axis, reversed) = map_axis(mode, dir, s.writing_mode, s.direction, Axis::Rows);
-        let (names, start, span) = match axis {
-            Axis::Columns => (col_names, i.x, i.col.span),
-            Axis::Rows => (row_names, i.y, i.row.span),
-        };
-        let mut sliced = slice_line_names(names, parent_style, axis, start, span);
-        if reversed {
-            sliced.reverse();
-        }
-        SUBGRID_NAMES.with(|map| map.borrow_mut().insert((i.id, true), sliced));
-    }
+    let lines = ParentLines {
+        style: parent_style,
+        mode,
+        dir,
+        cols: col_names,
+        rows: row_names,
+    };
+    let covered = Lines {
+        col: (i.x, i.col.span),
+        row: (i.y, i.row.span),
+    };
+    let names = lend_names(i.id, s, lines, covered);
     let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
     let grid_size = ctx
         .boxes
@@ -4558,12 +4635,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             })
         })
         .flatten();
-    if subgrid_col {
-        SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(i.id, false)));
-    }
-    if subgrid_row {
-        SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(i.id, true)));
-    }
+    drop(names);
     let block = hb + ib;
     let fallback = if central_baseline {
         block * 0.5

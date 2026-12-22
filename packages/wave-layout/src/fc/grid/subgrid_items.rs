@@ -679,6 +679,7 @@ fn build_contribution_item(
     ctx: &mut LayoutCtx<'_>,
     child_id: BoxId,
     child_style: &BoxStyle,
+    parent_style: &BoxStyle,
     frame: &SubgridFrame,
     axes: &ChildAxes,
     area: Area,
@@ -702,17 +703,32 @@ fn build_contribution_item(
         }),
     };
     let measure_block = axes.parent_map_r.is_some_and(|m| m.root == Axis::Columns);
+    let lines = ParentLines {
+        style: parent_style,
+        mode: frame.mode,
+        dir: frame.dir,
+        cols: &frame.col_names,
+        rows: &frame.row_names,
+    };
+    let covered = Lines {
+        col: (area.x, area.col_span),
+        row: (area.y, area.row_span),
+    };
+    let gaps = (frame.gap_c, frame.gap_r);
+    let names = lend_names(child_id, child_style, lines, covered);
+    let space = unsized_tracks(child_style, lines, covered, gaps, root.space);
     let c = contribution(
         ctx,
         child_id,
         child_style,
-        root.space,
+        &space,
         frame.mode,
         frame.dir,
         frame.align_items,
         block_basis,
         measure_block,
     );
+    drop(names);
     let mut contribution = Contribution::default();
     let mut root_x = frame.root_col_range.map_or(0, |(start, _)| start);
     let mut root_col_span = frame.root_col_range.map_or(1, |(_, span)| span);
@@ -1009,6 +1025,7 @@ pub(super) fn collect_subgrid_items(
                 ctx,
                 child.id,
                 child_style,
+                frame_style,
                 &frame,
                 &axes,
                 area,
