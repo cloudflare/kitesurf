@@ -288,6 +288,8 @@ impl<'a> Compiler<'a> {
         &mut self.funcs[self.cur]
     }
 
+    /// Stays out of line, because the new state would take stack in every nested class.
+    #[inline(never)]
     pub(crate) fn push_func(
         &mut self,
         parent: Option<usize>,
