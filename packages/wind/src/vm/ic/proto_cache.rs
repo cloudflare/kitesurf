@@ -6,6 +6,7 @@
 //! shape. All sites share this table, keyed by prototype and name, instead of growing their own.
 
 use crate::atom::Atom;
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::compiler::bytecode::IcKind;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropSlot;
@@ -171,8 +172,22 @@ pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
     let Some(start) = start else {
         return true;
     };
-    // Built-ins write elements without bumping an epoch, so those are looked at every time.
-    // Names that are indices always go through a definition, which does bump it.
+    !stores_indices(vm, start) && names_no_index(vm, start)
+}
+
+/// The same for one index. This has an answer also right after a collection or a change of any
+/// prototype, when reading all names again is not worth it yet, so appending never has to wait.
+pub(crate) fn inherits_no_index_at(vm: &mut Vm, start: Option<ObjectId>, index: u32) -> bool {
+    let Some(start) = start else {
+        return true;
+    };
+    !stores_indices(vm, start) && (names_no_index(vm, start) || !names_index(vm, start, index))
+}
+
+/// Built-ins write elements without bumping an epoch, so those are looked at every time.
+/// Names that are indices always go through a definition, which does bump it.
+#[inline]
+fn stores_indices(vm: &Vm, start: ObjectId) -> bool {
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
@@ -183,11 +198,36 @@ pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
             .elements
             .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
         if own || computes_properties(header) {
-            return false;
+            return true;
         }
         current = header.proto;
     }
-    names_no_index(vm, start)
+    false
+}
+
+#[inline(never)]
+fn names_index(vm: &Vm, start: ObjectId, index: u32) -> bool {
+    let Ok(number) = i32::try_from(index) else {
+        return true;
+    };
+    let mut buffer = [0; INT_DIGITS];
+    let digits = int_digits(number, 10, &mut buffer);
+    let Ok(text) = core::str::from_utf8(digits) else {
+        return true;
+    };
+    // No object has a name that was never stored, and that is true of nearly every index.
+    // Storing it here would keep one more name for each length that an array ever had.
+    let Some(atom) = vm.atoms.find(text) else {
+        return false;
+    };
+    let mut current = Some(start);
+    while let Some(id) = current {
+        if own_private(vm, id, atom).is_some() {
+            return true;
+        }
+        current = vm.heap.proto_of(id);
+    }
+    false
 }
 
 fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {

@@ -5,10 +5,10 @@
 //! The part of `Array.prototype.join` that appends runs of primitive dense elements without
 //! the property protocol or temporary heap strings.
 
-use crate::heap::Heap;
+use crate::heap::{Heap, ObjectKind};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ObjectId, Value};
-use crate::vm::ELEMENT_ACCESS_WORK;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 
 /// Work a dense run does before returning to be charged, so a join overruns its fuel by at
 /// most this much plus one element instead of the one element its per-element charge allowed.
@@ -49,6 +49,36 @@ pub(super) fn push_dense_run(
         index += 1;
     }
     (index, work)
+}
+
+/// Longer arrays take so long to join that the call makes no difference, and starting over at an
+/// object near their end would cost more than the shortcut saves.
+const SHORT_ARRAY: u32 = 64;
+
+/// Joins a short array of strings and numbers, which needs no roots because it creates nothing
+/// but the result. `None` has done nothing, and leaves the rest to the complete function.
+#[inline(never)]
+pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
+    let id = array.as_object()?;
+    let header = vm.heap.header(id);
+    let len = vm.heap.elements.len(header.elements?);
+    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY || len > SHORT_ARRAY
+    {
+        return None;
+    }
+    let separator = if separator.is_undefined() {
+        COMMA
+    } else {
+        vm.heap.strings.text(separator.as_string()?)?
+    };
+    let len = u64::from(len);
+    let mut out = TextBuilder::default();
+    let (end, work) = push_dense_run(&vm.heap, id, 0, len, separator, &mut out);
+    if end != len {
+        return None;
+    }
+    vm.charge_work(work).ok()?;
+    Some(Value::from_string(out.finish(&mut vm.heap.strings)))
 }
 
 #[cfg(test)]

@@ -284,7 +284,7 @@ fn weak_set_key_error() -> crate::error::JsError {
     err(ErrorKind::TypeError, "Invalid value used in weak set")
 }
 
-pub(super) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
+pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     if let Some(mut data) = vm.heap.weak_maps.get_raw_mut(payload) {
         data.entries.insert(key, value);
     }

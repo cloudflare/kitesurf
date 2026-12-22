@@ -52,7 +52,7 @@ pub(super) fn canonical_key(key: Value) -> Value {
     }
 }
 
-pub(super) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<E> {
+pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<E> {
     let at = locate::<E>(&mut vm.heap, payload, key)?.at?;
     E::arena(&vm.heap).get_raw(payload)?.get(at)
 }
@@ -85,11 +85,11 @@ fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     }
 }
 
-pub(super) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
+pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     store(vm, payload, (canonical_key(key), value));
 }
 
-pub(super) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
+pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     store(vm, payload, canonical_key(value));
 }
 
