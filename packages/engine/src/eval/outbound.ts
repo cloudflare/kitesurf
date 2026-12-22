@@ -828,6 +828,51 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       });
     }
 
+    let isRedirect = false;
+    let emptyLocationRedirect = false;
+    let corsVerdict: "clean" | "opaque" | null = null;
+
+    // A data: response is basic-tainted in either mode: SRI applies to a data: script, and a data:
+    // stylesheet's rules are readable, with or without crossorigin.
+    const computeCorsVerdict = (source: Headers): "clean" | "opaque" | null =>
+      resourceType === "Stylesheet"
+        ? !crossOriginNow ||
+          isCorsExemptUrl(target) ||
+          (stylesheetCorsMode === "cors" &&
+            corsCheck(source, pageOrigin || "null", credentialsInclude) === null)
+          ? "clean"
+          : "opaque"
+        : resourceType === "Script"
+          ? !crossOriginNow || scriptCorsMode === "cors" || isCorsExemptUrl(target)
+            ? "clean"
+            : "opaque"
+          : null;
+
+    const exposeHeaders = (h: Headers): Headers => {
+      if (!needsCorsCheck || isRedirect) return h;
+      const filtered = scrubKitesurfNamespace(filterCorsResponseHeaders(h, credentialsInclude));
+      if (emptyLocationRedirect) filtered.set("location", "");
+      stampScriptSecurity(h, filtered);
+      return filtered;
+    };
+
+    function stampScriptSecurity(source: Headers, out: Headers): void {
+      if (resourceType !== "Script") return;
+      const nosniff = source.get("x-content-type-options");
+      if (nosniff) out.set(KITESURF_NOSNIFF_HEADER, nosniff);
+      if (corsVerdict !== null) {
+        out.set(KITESURF_CORS_VERDICT_HEADER, corsVerdict);
+      }
+    }
+
+    const stampSheetCors = (h: Headers): Headers => {
+      if (corsVerdict === null) return h;
+      const out = scrubKitesurfNamespace(h);
+      out.set(KITESURF_CORS_VERDICT_HEADER, corsVerdict);
+      stampScriptSecurity(h, out);
+      return out;
+    };
+
     const interceptConn = sealed
       ? props.interceptConnectionId || connectionId
       : (request.headers.get("x-kitesurf-intercept-connection") ?? connectionId);
@@ -864,10 +909,11 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         throw new Error(msg);
       }
       if (action.kind === "fulfill") {
-        const fulfillHeaders = new Headers();
+        const rawHeaders = new Headers();
         for (const h of action.responseHeaders ?? []) {
-          fulfillHeaders.append(h.name, h.value);
+          rawHeaders.append(h.name, h.value);
         }
+        const fulfillHeaders = scrubKitesurfNamespace(rawHeaders);
         const bodyBytes = action.body
           ? Uint8Array.from(atob(action.body), (c) => c.charCodeAt(0))
           : new Uint8Array(0);
@@ -890,14 +936,24 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           statusText: action.responsePhrase ?? "",
           headers: fulfillHeaders,
         });
-        if (needsCorsCheck && fulfilled.headers.has("access-control-allow-origin")) {
+        if (needsCorsCheck) {
           const corsFailure = checkCorsResponse(fulfilled, pageOrigin, target, credentialsInclude);
           if (corsFailure) {
             failTrackedRequest(tracker, requestId, corsFailure.reason);
             return blockedForClient(corsFailure.reason, forwardRequest.url, corsFailure.message);
           }
         }
-        return fulfilled;
+        isRedirect =
+          REDIRECT_STATUSES.has(fulfilled.status) &&
+          (fulfilled.headers.get("location") ?? "") !== "";
+        emptyLocationRedirect =
+          REDIRECT_STATUSES.has(fulfilled.status) && fulfilled.headers.get("location") === "";
+        if (opaqueNoCors && !isRedirect) return opaqueResponse();
+        corsVerdict = computeCorsVerdict(fulfilled.headers);
+        const outHeaders = needsCorsCheck
+          ? exposeHeaders(fulfilled.headers)
+          : stampSheetCors(fulfilled.headers);
+        return corsFilteredResponse(fulfilled, fulfilled.body, outHeaders);
       }
       if (
         action.url !== undefined ||
@@ -1144,10 +1200,11 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
     }
 
-    const isRedirect =
+    isRedirect =
       REDIRECT_STATUSES.has(resp.status) && (resp.headers.get("location") ?? "") !== "";
-    const emptyLocationRedirect =
+    emptyLocationRedirect =
       REDIRECT_STATUSES.has(resp.status) && resp.headers.get("location") === "";
+    corsVerdict = computeCorsVerdict(resp.headers);
     const sheetMime =
       resourceType === "Stylesheet" ? mimeEssence(resp.headers.get("content-type")) : "";
     if (
@@ -1284,47 +1341,6 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         [IMAGE_HEIGHT_HEADER]: String(dims.height),
       });
     };
-    const exposeHeaders = (h: Headers): Headers => {
-      if (!needsCorsCheck || isRedirect) return h;
-      const filtered = scrubKitesurfNamespace(filterCorsResponseHeaders(h, credentialsInclude));
-      if (emptyLocationRedirect) filtered.set("location", "");
-      stampScriptSecurity(h, filtered);
-      return filtered;
-    };
-
-    function stampScriptSecurity(source: Headers, out: Headers): void {
-      if (resourceType !== "Script") return;
-      const nosniff = source.get("x-content-type-options");
-      if (nosniff) out.set(KITESURF_NOSNIFF_HEADER, nosniff);
-      if (corsVerdict !== null) {
-        out.set(KITESURF_CORS_VERDICT_HEADER, corsVerdict);
-      }
-    }
-
-    // A data: response is basic-tainted in either mode: SRI applies to a data: script, and a data:
-    // stylesheet's rules are readable, with or without crossorigin.
-    const corsVerdict: "clean" | "opaque" | null =
-      resourceType === "Stylesheet"
-        ? !crossOriginNow ||
-          isCorsExemptUrl(target) ||
-          (stylesheetCorsMode === "cors" &&
-            corsCheck(resp.headers, pageOrigin || "null", credentialsInclude) === null)
-          ? "clean"
-          : "opaque"
-        : resourceType === "Script"
-          ? !crossOriginNow || scriptCorsMode === "cors" || isCorsExemptUrl(target)
-            ? "clean"
-            : "opaque"
-          : null;
-
-    const stampSheetCors = (h: Headers): Headers => {
-      if (corsVerdict === null) return h;
-      const out = scrubKitesurfNamespace(h);
-      out.set(KITESURF_CORS_VERDICT_HEADER, corsVerdict);
-      stampScriptSecurity(h, out);
-      return out;
-    };
-
     const responseForCapturedBody = (
       out: Response,
       body: ArrayBuffer,
