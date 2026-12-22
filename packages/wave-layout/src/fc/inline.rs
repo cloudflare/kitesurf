@@ -176,6 +176,7 @@ pub struct InlineScratch {
     bidi: Vec<BidiRun>,
     para_bidi: Vec<BidiRun>,
     bidi_tmp: Vec<BidiRun>,
+    para_base: Vec<(u32, bool)>,
     bidi_open: Vec<&'static str>,
     breaks: Vec<BreakOpportunity>,
     plans: Vec<Plan>,
@@ -222,6 +223,7 @@ impl InlineScratch {
         self.bidi.clear();
         self.para_bidi.clear();
         self.bidi_tmp.clear();
+        self.para_base.clear();
         self.bidi_open.clear();
         self.breaks.clear();
         self.plans.clear();
@@ -468,7 +470,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
 #[derive(Clone, Copy)]
-struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, truncated: bool }
+struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, visible: bool, wrapped: bool, truncated: bool, base_rtl: bool }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]
@@ -529,6 +531,7 @@ struct PlanInput<'a> {
     first_line_style: Option<&'a BoxStyle>,
     wrap: bool,
     quirks: bool,
+    para_base: &'a [(u32, bool)],
 }
 struct LineRenderInput<'a> {
     plan: Plan,
@@ -832,6 +835,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 first_line_style: None,
                 wrap: style.white_space.allows_wrap(),
                 quirks: strut_quirks,
+                para_base: &s.para_base,
             },
             &mut s.floats,
             &mut measuring_exclusions,
@@ -978,6 +982,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             first_line_style: first_line_style.as_ref(),
             wrap: style.white_space.allows_wrap(),
             quirks: strut_quirks,
+            para_base: &s.para_base,
         },
         &mut s.floats,
         exclusions,
@@ -1213,6 +1218,30 @@ fn inline_bidi_wrap(doc: Option<&wave_dom::Document>, node: Option<NodeId>, dire
 }
 
 fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
+    let style_id = ctx.boxes.get(root).map(|box_node| box_node.style_id);
+    let (open, close) = root_bidi_wrap(ctx, root);
+    if let Some(style_id) = style_id {
+        push_bidi_open(s, open, style_id);
+    }
+    collect_root(ctx, root, space, relative_block, s);
+    if let Some(style_id) = style_id {
+        push_bidi_close(s, close, style_id);
+    }
+}
+
+// The paragraph root's own override wraps its whole inline content. Isolate adds nothing to a
+// paragraph that is already its own, and plaintext picks a base direction per paragraph instead.
+fn root_bidi_wrap(ctx: &LayoutCtx<'_>, root: BoxId) -> (&'static str, &'static str) {
+    let Some(node) = ctx.boxes.get(root).and_then(|box_node| box_node.node_id) else { return ("", "") };
+    let Some(style) = ctx.boxes.style(root) else { return ("", "") };
+    let ub = computed_unicode_bidi(ctx.doc, Some(node));
+    if !matches!(ub, UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride | UnicodeBidi::Embed) {
+        return ("", "");
+    }
+    bidi_wrap_chars(ub, style.direction == Direction::Rtl)
+}
+
+fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
     if let (Some(root_box), Some(doc)) = (ctx.boxes.get(root), ctx.doc) {
         if root_box.is_inline_dom_direct() {
             if let Some(root_node) = root_box.node_id {
@@ -1659,7 +1688,7 @@ fn first_strong_is_rtl(text: &str) -> Option<bool> {
     None
 }
 
-fn resolve_bidi_paragraph(text: &str, base: u32, tmp: &mut Vec<BidiRun>, out: &mut Vec<BidiRun>) {
+fn resolve_bidi_paragraph(text: &str, base: u32, tmp: &mut Vec<BidiRun>, out: &mut Vec<BidiRun>) -> bool {
     let rtl = first_strong_is_rtl(text).unwrap_or(false);
     resolve_bidi_runs_known_ascii(text, rtl, text.is_ascii(), tmp);
     for run in tmp.iter().copied() {
@@ -1669,13 +1698,18 @@ fn resolve_bidi_paragraph(text: &str, base: u32, tmp: &mut Vec<BidiRun>, out: &m
             level: run.level,
         });
     }
+    rtl
 }
 
+// A plaintext paragraph's base direction also decides where `text-align: start` puts its lines,
+// so each paragraph's start offset and direction are kept for the line plans.
 fn resolve_paragraph_bidi(s: &mut InlineScratch, plaintext: bool, base_rtl: bool) {
-    let InlineScratch { collapsed_buf, para_bidi, bidi_tmp, .. } = s;
+    let InlineScratch { collapsed_buf, para_bidi, bidi_tmp, para_base, .. } = s;
     para_bidi.clear();
+    para_base.clear();
     if collapsed_buf.is_empty() { return; }
     if !plaintext {
+        para_base.push((0, base_rtl));
         resolve_bidi_runs_known_ascii(collapsed_buf.as_str(), base_rtl, collapsed_buf.is_ascii(), para_bidi);
         return;
     }
@@ -1685,11 +1719,15 @@ fn resolve_paragraph_bidi(s: &mut InlineScratch, plaintext: bool, base_rtl: bool
         index += ch.len_utf8();
         if !is_bidi_paragraph_sep(ch) { continue; }
         if ch == '\r' && collapsed_buf[index..].starts_with('\n') { index += 1; }
-        resolve_bidi_paragraph(&collapsed_buf[start..index], u32::try_from(start).unwrap_or(u32::MAX), bidi_tmp, para_bidi);
+        let base = u32::try_from(start).unwrap_or(u32::MAX);
+        let rtl = resolve_bidi_paragraph(&collapsed_buf[start..index], base, bidi_tmp, para_bidi);
+        para_base.push((base, rtl));
         start = index;
     }
     if start < collapsed_buf.len() {
-        resolve_bidi_paragraph(&collapsed_buf[start..], u32::try_from(start).unwrap_or(u32::MAX), bidi_tmp, para_bidi);
+        let base = u32::try_from(start).unwrap_or(u32::MAX);
+        let rtl = resolve_bidi_paragraph(&collapsed_buf[start..], base, bidi_tmp, para_bidi);
+        para_base.push((base, rtl));
     }
 }
 
@@ -2774,8 +2812,22 @@ fn after_end_edges(items: &[Item], pool: &[Part], from: usize) -> (usize, f32) {
     (index, width)
 }
 
+/// The collapsed-buffer offset of the first glyph an item carries.
+fn item_bidi_offset(item: &Item, pool: &[Part]) -> Option<u32> {
+    match item {
+        Item::Text(text) => text.parts(pool).first().map(|part| part.text_base.saturating_add(part.run.source_start)),
+        Item::Atomic(atom) => Some(atom.bidi_offset),
+        _ => None,
+    }
+}
+
+fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
+    let index = para_base.partition_point(|(start, _)| *start <= offset);
+    para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
+}
+
 fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks, para_base } = input;
     plans.clear();
     let container_bfc = exclusion_container_inline.max(inline);
     let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
@@ -2890,7 +2942,8 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             used += items[index - 1].hyphen_width(first_indent + used, parts_pool);
         }
         let visible = shown || forced;
-        let mut plan = Plan { start, end: index, block, height: plan_height, ascent: 0.0, descent: 0.0, band, indent: first_indent, used, trailing: tail, visible, wrapped, truncated: false };
+        let base_rtl = items[start..index].iter().find_map(|item| item_bidi_offset(item, parts_pool)).map_or(style.direction == Direction::Rtl, |offset| para_base_rtl(para_base, offset));
+        let mut plan = Plan { start, end: index, block, height: plan_height, ascent: 0.0, descent: 0.0, band, indent: first_indent, used, trailing: tail, visible, wrapped, truncated: false, base_rtl };
         let (ascent, descent) = line_metrics(fonts, items, parts_pool, plan, style, strut_style, plan_height, quirks);
         plan.height = (ascent + descent).max(plan_height);
         plan.ascent = ascent;
@@ -3003,6 +3056,7 @@ fn render_line(
 ) -> Option<LineBox> {
     let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines, offset } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
+    let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
     let block = edges.logical.block_start + plan.block + offset.1;
     let (ascent, descent) = (plan.ascent, plan.descent);
     let line_height = (ascent + descent).max(height);
@@ -3016,7 +3070,7 @@ fn render_line(
         (0, 0)
     };
     if !plan.visible { return None; }
-    let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, line_height, container, style.writing_mode, style.direction);
+    let rect = logical_rect(edges.logical.inline_start + plan.band.0, block, plan.band.1 - plan.band.0, line_height, container, style.writing_mode, line_direction);
     let baseline = if style.writing_mode.is_vertical() && !style.writing_mode.over_is_right() { descent } else { ascent };
     Some(LineBox { rect, baseline, ascent, descent, item_start, item_len, truncated_by_line_clamp: plan.truncated, central_baseline: style.uses_central_baseline() })
 }
@@ -3025,7 +3079,8 @@ fn extend_scroll_for_plan(scroll: &mut PhysicalSize, plan: Plan, style: &BoxStyl
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan);
     let block = edges.logical.block_start + plan.block;
     let used = (plan.used - plan.trailing).max(0.0);
-    let rect = logical_rect(origin, block, used, line_height, container, style.writing_mode, style.direction);
+    let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+    let rect = logical_rect(origin, block, used, line_height, container, style.writing_mode, line_direction);
     scroll.width = scroll.width.max(rect.x + rect.width);
     scroll.height = scroll.height.max(rect.y + rect.height);
 }
@@ -4068,11 +4123,15 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
 }
 fn align(style: &BoxStyle, plan: Plan) -> f32 {
     let free = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0);
+    let rtl = plan.base_rtl;
+    let vertical = style.writing_mode.is_vertical();
+    let container_rtl = style.direction == Direction::Rtl;
     match style.text_align {
         TextAlign::Center => free * 0.5,
-        TextAlign::End => free,
-        TextAlign::Left if style.direction == Direction::Rtl && !style.writing_mode.is_vertical() => free,
-        TextAlign::Right if style.direction == Direction::Ltr && !style.writing_mode.is_vertical() => free,
+        TextAlign::End if vertical || rtl == container_rtl => free,
+        TextAlign::Start if !vertical && rtl != container_rtl => free,
+        TextAlign::Left if container_rtl && !vertical => free,
+        TextAlign::Right if !container_rtl && !vertical => free,
         _ => 0.0
     }
 }
@@ -4980,6 +5039,11 @@ mod tests {
         let (x, want) = (atoms[0], base + text_ratio * text);
         assert!((x - want).abs() < 1e-2, "{container}: {content}: x={x} want={want} text={text}");
     }
+    fn assert_atom_x_from_end(container: &str, content: &str, text_ratio: f32) {
+        let (atoms, _, text) = bidi_line(container, content);
+        let want = 400.0 - 20.0 - text + text_ratio * text;
+        assert!((atoms[0] - want).abs() < 1e-2, "{container}: {content}: x={} want={want} text={text}", atoms[0]);
+    }
     #[test] fn rtl_paragraph_resolves_atomic_level_from_its_text() {
         for (content, text_on_right) in [
             ("<b></b>item", 0.0),
@@ -5021,6 +5085,61 @@ mod tests {
         assert_atom_x("", "<span style='direction:rtl;unicode-bidi:bidi-override'>a<b></b>bcd</span>", 0.0, 0.75);
         assert_atom_x("unicode-bidi:plaintext;text-align:left", "<b></b>\u{05D0}\u{05D1}", 0.0, 1.0);
         assert_atom_x("unicode-bidi:plaintext;text-align:left", "\u{05D0}\u{05D1}<br><b></b>cd", 0.0, 0.0);
+    }
+    #[test] fn root_bidi_override_orders_its_own_content() {
+        assert_atom_x("unicode-bidi:bidi-override;direction:ltr", "&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", 0.0, 0.75);
+        assert_atom_x("unicode-bidi:isolate-override;direction:ltr", "&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", 0.0, 0.75);
+        assert_atom_x("unicode-bidi:bidi-override;direction:ltr", "a<b></b>&#x5D0;bc", 0.0, 0.25);
+        assert_atom_x_from_end("unicode-bidi:isolate-override;direction:rtl", "abcde<b></b>f", 1.0 / 6.0);
+        assert_atom_x_from_end("unicode-bidi:bidi-override;direction:rtl", "abc<b></b>&#x5D0;", 0.25);
+        assert_atom_x("direction:ltr", "&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", 0.0, 0.25);
+    }
+    #[test] fn plaintext_paragraph_direction_drives_start_alignment() {
+        assert_atom_x_from_end("unicode-bidi:plaintext;text-align:start", "&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", 0.25);
+        assert_atom_x("unicode-bidi:plaintext;text-align:start", "abcde<b></b>f", 0.0, 5.0 / 6.0);
+        assert_atom_x_from_end("unicode-bidi:plaintext;direction:rtl;text-align:end", "abcde<b></b>f", 5.0 / 6.0);
+        assert_atom_x("unicode-bidi:plaintext;text-align:left", "&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", 0.0, 0.25);
+    }
+    #[test] fn block_isolate_and_embed_keep_normal_boxes() {
+        for container in ["unicode-bidi:isolate", "unicode-bidi:embed"] {
+            for content in ["&#x5D0;&#x5D1;&#x5D2;<b></b>&#x5D3;", "abc<b></b>def"] {
+                assert_eq!(bidi_line(container, content), bidi_line("", content), "{container}: {content}");
+            }
+        }
+    }
+    #[test] fn plaintext_aligns_each_paragraph_by_its_own_direction() {
+        let (doc, engine) = layout_document("<!doctype html><html><head><style>#root{width:400px;font:16px monospace}</style></head><body><div id='root' style='unicode-bidi:plaintext;text-align:start'>abc<br>&#x5D0;&#x5D1;&#x5D2;</div></body></html>");
+        let frags = engine.fragments();
+        let root = frags.fragments_for_node(query(&doc, "#root")).first().and_then(|id| frags.get(*id)).expect("root fragment");
+        let runs: Vec<(f32, f32)> = frags.lines_for(root).iter().flat_map(|line| frags.line_items(line)).filter_map(|item| match item {
+            LineItem::TextRun { x, width, .. } => Some((*x, *width)),
+            _ => None,
+        }).collect();
+        assert_eq!(runs.len(), 2, "runs={runs:?}");
+        assert!(runs[0].0.abs() < 1e-2, "first paragraph x={}", runs[0].0);
+        let right = runs[1].0 + runs[1].1;
+        assert!((right - 400.0).abs() < 1e-2, "second paragraph right={right}");
+    }
+    #[test] fn plain_latin_paragraph_keeps_one_text_run() {
+        let (doc, engine) = layout_document("<!doctype html><html><head><style>#root{width:400px;font:16px monospace}</style></head><body><div id='root'>abcdef</div></body></html>");
+        let frags = engine.fragments();
+        let root = frags.fragments_for_node(query(&doc, "#root")).first().and_then(|id| frags.get(*id)).expect("root fragment");
+        let runs: Vec<(u32, u32)> = frags.lines_for(root).iter().flat_map(|line| frags.line_items(line)).filter_map(|item| match item {
+            LineItem::TextRun { source_start, source_end, .. } => Some((*source_start, *source_end)),
+            _ => None,
+        }).collect();
+        assert_eq!(runs, [(0, 6)], "runs={runs:?}");
+    }
+    #[test] fn root_override_markers_keep_text_source_offsets() {
+        let (doc, engine) = layout_document("<!doctype html><html><head><style>#root{width:400px;font:16px monospace}</style></head><body><div id='root' style='unicode-bidi:bidi-override;direction:ltr'>&#x5D1;-&#x5D0;</div></body></html>");
+        let frags = engine.fragments();
+        let root = frags.fragments_for_node(query(&doc, "#root")).first().and_then(|id| frags.get(*id)).expect("root fragment");
+        let runs: Vec<(u32, u32)> = frags.lines_for(root).iter().flat_map(|line| frags.line_items(line)).filter_map(|item| match item {
+            LineItem::TextRun { source_start, source_end, .. } => Some((*source_start, *source_end)),
+            _ => None,
+        }).collect();
+        assert_eq!(runs.first().map(|run| run.0), Some(0), "runs={runs:?}");
+        assert_eq!(runs.iter().map(|run| run.1).max(), Some(5), "runs={runs:?}");
     }
     #[test] fn forced_breaks_bound_bidi_paragraphs_and_keep_overrides() {
         assert_atom_x("direction:rtl", "item<b></b><br>item", 380.0, -0.5);
