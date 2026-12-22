@@ -466,7 +466,7 @@ impl Item {
     fn trailing(&self) -> f32 { if let Self::Text(text) = self { text.trailing_width } else { 0.0 } }
     /// A line break without text of its own leaves the space before it at the end of the line.
     #[inline]
-    fn keeps_trailing(&self, width: f32) -> bool { width == 0.0 && self.is_forced_break() }
+    fn keeps_trailing(&self, width: f32) -> bool { width == 0.0 && self.mandatory() }
     #[inline]
     fn visible(&self) -> bool {
         match self { Self::Text(text) => text.visible, Self::Edge(edge) => edge.width != 0.0, Self::Atomic(_) | Self::Pending(..) => true, Self::Oof(..) | Self::OofBlock(..) | Self::PendingFloat(..) | Self::Float(_) => false }
@@ -3339,7 +3339,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             // A space before an end edge hangs, so that edge never starts a line. It is only
             // measured when nothing comes after it.
             let hangs = tail > 0.0 && matches!(item, Item::Edge(edge) if !edge.start);
-            let trailing_break = if hangs { tail } else { item.trailing() };
+            let trailing_break = if hangs || item.keeps_trailing(width) { tail } else { item.trailing() };
             let over = !item.is_forced_break()
                 && !(hangs && after_end_edges(items, parts_pool, index).0 < items.len())
                 && used + width - trailing_break > band_width - first_indent + FIT_SLACK;
@@ -3373,7 +3373,10 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
                 if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) && !item.keeps_trailing(width) {
                     tail = item.trailing();
                 }
-                prev_break_after = item.break_after(wrap);
+                // After the last space only end edges may follow, and none of them starts a line.
+                let last = after_end_edges(items, parts_pool, index + 1).0;
+                let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                prev_break_after = item.break_after(wrap) && !closes;
                 if prev_break_after && !item.mandatory() {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
                 }

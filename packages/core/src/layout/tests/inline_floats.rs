@@ -209,3 +209,42 @@ fn floats_sit_beside_the_line_that_reaches_them() {
         assert_rects(&Page::new(content).bounds("b, i, s, .d"), expected, case);
     }
 }
+
+#[test]
+fn a_shrink_to_fit_box_is_wide_enough_for_its_floats_and_what_follows() {
+    let float = "<b style='float:left;width:16px;height:16px'></b>";
+    let right = float.replace("left", "right");
+    let text = "<s style='float:none;display:inline-block;width:40px;height:9px'></s>";
+    let block = |style: &str| format!("<div style='{style}'>{text}</div>");
+    for (html, want) in [
+        (format!("{float}{text}"), 56.0),
+        (format!("{right}{text}"), 56.0),
+        (format!("{float}{right}{text}"), 72.0),
+        (format!("{float}{}", block("")), 40.0),
+        (format!("{float}{}{text}", block("")), 40.0),
+        (format!("{float}{text}{}", block("")), 56.0),
+        (format!("{float}{}", block("overflow:hidden")), 56.0),
+        (
+            format!("{float}{}", block("overflow:hidden;margin-left:10px")),
+            56.0,
+        ),
+        (
+            format!("{float}{}", block("overflow:hidden;margin-left:20px")),
+            60.0,
+        ),
+        (
+            format!("{float}{}", block("overflow:hidden;clear:left")),
+            40.0,
+        ),
+        (format!("{float}{}", block("padding-left:7px")), 47.0),
+        (format!("{float}{}", block("margin-left:10px")), 50.0),
+    ] {
+        let page = format!("<!DOCTYPE html><i id=i style='display:inline-block'>{html}</i>");
+        let dom = crate::DomHandle::new(&page, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let id = dom.query_selector("#i").expect("valid selector");
+        let got = dom.test_get_inline_aware_rect(id as u32).2;
+        assert!((got - want).abs() < 0.05, "{html}: got {got}, want {want}");
+    }
+}

@@ -149,11 +149,11 @@ fn a_button_centres_its_content_in_the_block_axis() {
         ("display:grid", "height:10px", 0.0),
     ] {
         let body = format!(
-            "<button style='{line};{style}'><span id=s style='width:8px;{content}'></span></button>"
+            "<button id=b style='{line};{style}'><span id=s style='width:8px;{content}'></span></button>"
         );
-        let got = rects(&body, &["#s"])[0];
+        let got = rects(&body, &["#b", "#s"]);
         assert!(
-            (got.1 - want).abs() < 0.05,
+            (got[1].1 - got[0].1 - want).abs() < 0.05,
             "{style:?} {content:?}: {got:?}"
         );
     }

@@ -168,20 +168,52 @@ mod inner {
     const FIT_SLACK: f32 = 1e-3;
 
     #[derive(Clone, Copy, Debug, Default)]
-    struct IntrinsicAccum { min: f32, max: f32, float_run: f32 }
+    struct IntrinsicAccum { min: f32, max: f32, floats: [f32; 2] }
 
     impl IntrinsicAccum {
-        fn add(&mut self, style: &BoxStyle, outer_min: f32, outer_max: f32) {
-            if style.clear != ClearSide::None { self.max = self.max.max(self.float_run); self.float_run = 0.0; }
-            let floated = matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style);
-            if floated {
-                self.float_run += outer_max;
-                self.max = self.max.max(self.float_run);
-                self.min = self.min.max(outer_min);
+        /// Add a child whose content and edges are `min` and `max` wide between its `margins`.
+        fn add(&mut self, style: &BoxStyle, margins: [f32; 2], min: f32, max: f32, beside: BesideFloats, dir: Direction) {
+            let outer = margins[0] + margins[1];
+            self.min = self.min.max(min + outer);
+            if style.clear != ClearSide::None { self.clear(style.clear); }
+            let side = match style.float {
+                FloatSide::None => None,
+                FloatSide::Left => Some(0),
+                FloatSide::Right => Some(1),
+            }.filter(|_| !is_oof(style));
+            if let Some(side) = side {
+                self.floats[side] += max + outer;
+                self.max = self.max.max(self.floats[0] + self.floats[1]);
                 return;
             }
-            self.max = self.max.max(outer_max);
-            self.min = self.min.max(outer_min);
+            let [left, right] = self.floats;
+            let [start, end] = if dir == Direction::Rtl { [right, left] } else { [left, right] };
+            let width = match beside {
+                BesideFloats::Line => start + end + max,
+                BesideFloats::Context => margins[0].max(start) + margins[1].max(end) + max,
+                BesideFloats::Overlap => max + outer,
+            };
+            self.max = self.max.max(width);
+            self.floats = [0.0; 2];
+        }
+
+        fn clear(&mut self, side: ClearSide) {
+            self.max = self.max.max(self.floats[0] + self.floats[1]);
+            if side != ClearSide::Right { self.floats[0] = 0.0; }
+            if side != ClearSide::Left { self.floats[1] = 0.0; }
+        }
+    }
+
+    /// How a child of a block sits next to the floats before it: its lines follow them, its own
+    /// formatting context keeps clear of them, or its box runs under them.
+    #[derive(Clone, Copy)]
+    enum BesideFloats { Line, Context, Overlap }
+
+    fn beside_floats(kind: BoxKind, style: &BoxStyle) -> BesideFloats {
+        match kind {
+            BoxKind::AnonymousBlock => BesideFloats::Line,
+            BoxKind::Block if !establishes_bfc(style, style.is_multicol()) => BesideFloats::Overlap,
+            _ => BesideFloats::Context,
         }
     }
 
@@ -238,18 +270,19 @@ mod inner {
                 if is_oof(child_style) { continue; }
                 let child_edges = resolve_edges(child_style, basis, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
-                let outer_m = child_edges.logical.margin.inline_start.unwrap_or(0.0) + child_edges.logical.margin.inline_end.unwrap_or(0.0);
+                let margin = child_edges.logical.margin;
+                let margins = [margin.inline_start.unwrap_or(0.0), margin.inline_end.unwrap_or(0.0)];
                 let (min, max) = if child_style.writing_mode.is_vertical() != mode.is_vertical() {
-                    let block = orthogonal_inline_contribution(ctx, child, child_style, &child_space) + outer_m;
+                    let block = orthogonal_inline_contribution(ctx, child, child_style, &child_space);
                     (block, block)
                 } else {
                     let intrinsic = measure_box(ctx, child, &child_space);
                     (
-                        intrinsic.min_content.max(0.0) + outer_pb + outer_m,
-                        intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m,
+                        intrinsic.min_content.max(0.0) + outer_pb,
+                        intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb,
                     )
                 };
-                accum.add(child_style, min, max);
+                accum.add(child_style, margins, min, max, beside_floats(child_node.kind, child_style), dir);
             }
         }
         let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
@@ -649,8 +682,8 @@ mod inner {
         let align_shift = if multicol_spec.is_some() {
             0.0
         } else {
-            let align_extent = cursor.max(0.0).max(if establishes { exclusions.max_float_block_end() } else { 0.0 });
-            align_content_shift(style, content_block, border_block, pb_block, align_extent)
+            let align_extent = auto_content.max(if establishes { exclusions.max_float_block_end() } else { 0.0 });
+            align_content_shift(style, content_block - align_extent)
         };
         if align_shift != 0.0 {
             let (dx, dy) = physical_shift(align_shift, mode);
@@ -978,10 +1011,10 @@ mod inner {
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
             }
-            let outer_m = margins.inline_start.unwrap_or(0.0) + margins.inline_end.unwrap_or(0.0);
-            let cmin = intrinsic.min_content.max(0.0) + pb_inline + outer_m;
-            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline + outer_m;
-            self.intrinsic.add(style, cmin, cmax);
+            let outer_m = [margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0)];
+            let cmin = intrinsic.min_content.max(0.0) + pb_inline;
+            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline;
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
             self.include_child(fragment, physical_margin, (rel_x, rel_y));
         }
 
@@ -1375,10 +1408,10 @@ mod inner {
             let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
             self.include_child(fragment, scroll_margin, (rel_x, rel_y));
             let outer_pb = logical_inline_extent(edges);
-            let outer_m = margin_logical.inline_start.unwrap_or(0.0) + margin_logical.inline_end.unwrap_or(0.0);
-            let cmin = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
-            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
-            self.intrinsic.add(style, cmin, cmax);
+            let outer_m = [margin_logical.inline_start.unwrap_or(0.0), margin_logical.inline_end.unwrap_or(0.0)];
+            let cmin = intrinsic.min_content.max(0.0) + outer_pb;
+            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb;
+            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(kind, style), self.dir);
         }
 
         /// How far a child moves so that the line of this item's marker, which shares the child's
@@ -1665,10 +1698,8 @@ mod inner {
         }
     }
 
-    fn align_content_shift(style: &BoxStyle, content_block: f32, border_block: f32, pb_block: f32, cursor: f32) -> f32 {
-        let free = border_block - pb_block - cursor;
+    fn align_content_shift(style: &BoxStyle, free: f32) -> f32 {
         let free = if style.align_content_unsafe() { free } else { free.max(0.0) };
-        let _ = content_block;
         match style.align_content {
             AlignValue::Center | AlignValue::SpaceAround | AlignValue::SpaceEvenly => free * 0.5,
             AlignValue::End | AlignValue::FlexEnd | AlignValue::SelfEnd => free,
