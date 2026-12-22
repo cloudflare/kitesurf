@@ -34,4 +34,37 @@ function __ks_bridge_classify(proxies, intrinsics, handles, value) {
   if (id !== undefined) return 12 * 4294967296 + id;
   return typeof value === "function" ? 9 : 8;
 }
+const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
+let __ksReadFlags = 0;
+function __ks_bridge_own_flags(target, key) {
+  try {
+    const desc = __ksOwnDescriptor(target, key);
+    if (desc === undefined) return 0;
+    return (
+      1 |
+      (typeof desc.get === "function" || typeof desc.set === "function" ? 2 : 0) |
+      (desc.writable === true ? 4 : 0) |
+      (desc.enumerable === true ? 8 : 0) |
+      (desc.configurable === true ? 16 : 0)
+    );
+  } catch {
+    return 0;
+  }
+}
+function __ks_bridge_get(target, key, receiver, hasReceiver, wantsFlags) {
+  // A getter can come back here, so the flags are stored after the read.
+  const flags = wantsFlags ? __ks_bridge_own_flags(target, key) : 0;
+  try {
+    return hasReceiver ? __ksReflectGet(target, key, receiver) : target[key];
+  } finally {
+    __ksReadFlags = flags;
+  }
+}
+function __ks_bridge_read_flags() {
+  return __ksReadFlags;
+}
+function __ks_bridge_call(method, receiver, count, a, b, c) {
+  const args = count === 0 ? [] : count === 1 ? [a] : count === 2 ? [a, b] : [a, b, c];
+  return __ksCapturedApply(method, receiver, args);
+}
 `;

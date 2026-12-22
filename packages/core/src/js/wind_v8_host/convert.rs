@@ -338,9 +338,19 @@ fn v8_string_to_wind(vm: &mut Vm, value: &JsValue) -> Value {
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
+    let kind = shared.borrow().classify(value);
+    v8_kind_to_wind(vm, shared, value, kind)
+}
+
+pub(super) fn v8_kind_to_wind(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: &JsValue,
+    kind: V8Kind,
+) -> Value {
     super::handles::drain_pending_proxy_drops(vm, shared);
     let _guard = super::buffers::BinaryCrossing::enter(shared, false);
-    v8_to_wind_in(vm, &mut DefaultHost, shared, value, 0)
+    classified_to_wind(vm, &mut DefaultHost, shared, value, kind)
 }
 
 pub(super) fn v8_to_wind_in(
@@ -351,6 +361,16 @@ pub(super) fn v8_to_wind_in(
     _depth: u32,
 ) -> Value {
     let kind = shared.borrow().classify(value);
+    classified_to_wind(vm, host, shared, value, kind)
+}
+
+fn classified_to_wind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shared: &SharedRef,
+    value: &JsValue,
+    kind: V8Kind,
+) -> Value {
     let known = match kind {
         V8Kind::Undefined => return Value::UNDEFINED,
         V8Kind::Null => return Value::NULL,

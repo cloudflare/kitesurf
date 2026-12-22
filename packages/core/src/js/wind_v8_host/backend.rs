@@ -7,6 +7,7 @@
 use std::thread::LocalKey;
 
 use js_sys::{Array, Function, Object, Reflect};
+use smallvec::SmallVec;
 use wasm_bindgen::{JsCast, JsValue};
 use wind::builtins::promise::Job;
 use wind::error::{ErrorKind, JsError};
@@ -14,7 +15,10 @@ use wind::host::{BufferViewSpec, HostHandle, PropDesc, RejectionOp};
 use wind::value::{ObjectId, StringId, Value};
 use wind::vm::Vm;
 
-use super::convert::{host_object_for_slot, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host};
+use super::convert::{
+    host_object_for_slot, v8_kind_to_wind, v8_to_wind, wind_to_v8, wind_to_v8_in, with_nested_host,
+};
+use super::glue::{self, V8Kind};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
 use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
@@ -62,16 +66,18 @@ impl V8Host {
         key: &str,
         value: &JsValue,
     ) -> Value {
-        if value.is_function() && !self.is_global(slot) {
-            if let Some(original) = self.shared.borrow().proxy_wind_value(value) {
-                return original;
-            }
-            if should_bind_method(vm, &self.shared, slot, key, value) {
-                let raw = self.shared.borrow_mut().intern_method(receiver, value);
-                return host_object_for_slot(vm, &self.shared, raw, true);
-            }
+        let kind = self.shared.borrow().classify(value);
+        // The bridge translates its own proxies and the intrinsics, and binds other functions.
+        let is_page_function = match kind {
+            V8Kind::Function => true,
+            V8Kind::Handle(_) => value.is_function(),
+            _ => false,
+        };
+        if is_page_function && !self.is_global(slot) && should_bind_method(slot, key) {
+            let raw = self.shared.borrow_mut().intern_method(receiver, value);
+            return host_object_for_slot(vm, &self.shared, raw, true);
         }
-        v8_to_wind(vm, &self.shared, value)
+        v8_kind_to_wind(vm, &self.shared, value, kind)
     }
 
     fn receiver_v8(&self, vm: &mut Vm, slot: u32, recv: Value) -> Option<JsValue> {
@@ -96,13 +102,13 @@ impl V8Host {
         this: &JsValue,
         args: &[Value],
     ) -> Result<Value, JsError> {
-        let array = Array::new();
-        for &arg in args {
-            array.push(&wind_to_v8(vm, &self.shared, arg));
-        }
+        let args: SmallVec<[JsValue; 4]> = args
+            .iter()
+            .map(|&arg| wind_to_v8(vm, &self.shared, arg))
+            .collect();
         let result = {
             let _swap = enter_crossing(vm, &self.shared)?;
-            Reflect::apply(function, this, &array)
+            glue::call(function, this, &args)
         };
         crate::js::wind_dom_fastpath::arm_v8_ran();
         match result {
@@ -131,20 +137,14 @@ impl V8Host {
     }
 }
 
-fn should_bind_method(
-    vm: &mut Vm,
-    shared: &SharedRef,
-    slot: u32,
-    key: &str,
-    value: &JsValue,
-) -> bool {
+fn should_bind_method(slot: u32, key: &str) -> bool {
     if matches!(key, "constructor" | "DOMException") {
         return false;
     }
     let fast_dom_method = crate::js::wind_dom_fastpath::is_fast_key(key)
         && crate::js::wind_dom_fastpath::brand_verdict(HostHandle::new(slot))
             .is_some_and(|nid| nid >= 0);
-    !fast_dom_method && super::convert::v8_intrinsic_proto(vm, shared, value).is_none()
+    !fast_dom_method
 }
 
 fn error_kind(name: &str) -> ErrorKind {
@@ -236,58 +236,30 @@ fn own_descriptor(target: &JsValue, key: &JsValue) -> Option<JsValue> {
         .filter(JsValue::is_object)
 }
 
-fn prop_info(descriptor: &Option<JsValue>) -> HostPropInfo {
-    let mut info = HostPropInfo::default();
-    let Some(desc) = descriptor else {
-        info.ran_js = true;
-        return info;
-    };
-    let getter = field_js(desc, &FIELD_GET).is_some_and(|v| v.is_function());
-    let setter = field_js(desc, &FIELD_SET).is_some_and(|v| v.is_function());
-    info.writable = field_bool(desc, &FIELD_WRITABLE).unwrap_or(false);
-    info.enumerable = field_bool(desc, &FIELD_ENUMERABLE).unwrap_or(false);
-    info.configurable = field_bool(desc, &FIELD_CONFIGURABLE).unwrap_or(false);
-    info.ran_js = getter || setter;
-    info.leaseable = !info.ran_js;
-    info
-}
-
-fn reflect_get(
-    target: &JsValue,
-    key: &JsValue,
-    receiver: Option<&JsValue>,
-) -> Result<JsValue, JsValue> {
-    let Some(receiver) = receiver else {
-        return Reflect::get(target, key);
-    };
-    let global = js_sys::global();
-    let reflect = Reflect::get(&global, &JsValue::from_str("Reflect"))?;
-    let get_fn = Reflect::get(&reflect, &JsValue::from_str("get"))?;
-    let get_fn: Function = get_fn.dyn_into()?;
-    let args = Array::of3(target, key, receiver);
-    Reflect::apply(&get_fn, &reflect, &args)
-}
-
 fn get_v8_property(
     vm: &mut Vm,
     shared: &SharedRef,
     target: &JsValue,
     key: &JsValue,
     receiver: Option<&JsValue>,
-) -> Result<(JsValue, Option<JsValue>), JsError> {
-    let (desc, value) = {
+) -> Result<JsValue, JsError> {
+    let value = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-        (
-            own_descriptor(target, key),
-            reflect_get(target, key, receiver),
-        )
+        glue::get(target, key, receiver)
     };
+    read_result(vm, shared, value)
+}
+
+fn read_result(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: Result<JsValue, JsValue>,
+) -> Result<JsValue, JsError> {
     match value {
-        Ok(value) => Ok((value, desc)),
-        Err(_) if !crate::js::wind_wasm_exports::boa_strict_enabled() => {
-            Ok((JsValue::UNDEFINED, desc))
+        Err(error) if crate::js::wind_wasm_exports::boa_strict_enabled() => {
+            Err(v8_error_to_wind(vm, shared, &error))
         }
-        Err(error) => Err(v8_error_to_wind(vm, shared, &error)),
+        value => Ok(value.unwrap_or(JsValue::UNDEFINED)),
     }
 }
 
@@ -331,16 +303,20 @@ impl V8HostCallbacks for V8Host {
             return Ok((Value::UNDEFINED, HostPropInfo::default()));
         };
         let recv_js = self.receiver_v8(vm, slot, recv);
-        let key_js = JsValue::from_str(&key);
-        let shared = self.shared.clone();
-        let (value_js, desc) = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
-        let mut info = prop_info(&desc);
+        let Some(key_js) = self.shared.borrow_mut().key_string(key_id) else {
+            return Ok((Value::UNDEFINED, HostPropInfo::default()));
+        };
+        let (value_js, mut info) = {
+            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            glue::get_with_info(&target, &key_js, recv_js.as_ref())
+        };
+        let value_js = read_result(vm, &self.shared, value_js)?;
         if info.ran_js {
             crate::js::wind_dom_fastpath::arm_v8_ran();
         }
         let receiver = recv_js.as_ref().unwrap_or(&target);
         let value = self.property_value(vm, slot, receiver, &key, &value_js);
-        if value_js.is_function() {
+        if wind::vm::is_callable(vm, value) {
             info.leaseable = false;
             if let Some(id) = value.as_object() {
                 let header = vm.heap.header(id);
@@ -367,7 +343,7 @@ impl V8HostCallbacks for V8Host {
         let recv_js = self.receiver_v8(vm, slot, recv);
         let key_js = wind_key_value(vm, &self.shared, key);
         let shared = self.shared.clone();
-        let (value_js, _) = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
+        let value_js = get_v8_property(vm, &shared, &target, &key_js, recv_js.as_ref())?;
         let receiver = recv_js.as_ref().unwrap_or(&target);
         let name = key_js.as_string().unwrap_or_default();
         Ok(self.property_value(vm, slot, receiver, &name, &value_js))
@@ -380,10 +356,9 @@ impl V8HostCallbacks for V8Host {
         key_id: u32,
         value: Value,
     ) -> Result<bool, JsError> {
-        let Some(key) = self.shared.borrow().key_text(key_id) else {
+        let Some(key_js) = self.shared.borrow_mut().key_string(key_id) else {
             return Ok(false);
         };
-        let key_js = JsValue::from_str(&key);
         self.set_v8_property(vm, slot, &key_js, value)
     }
 
@@ -404,7 +379,7 @@ impl V8HostCallbacks for V8Host {
         };
         let key = JsValue::from_f64(f64::from(idx));
         let shared = self.shared.clone();
-        let (value_js, _) = get_v8_property(vm, &shared, &target, &key, None)?;
+        let value_js = get_v8_property(vm, &shared, &target, &key, None)?;
         Ok(v8_to_wind(vm, &shared, &value_js))
     }
 
