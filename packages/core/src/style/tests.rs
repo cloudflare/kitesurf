@@ -23,6 +23,7 @@ mod has_invalidation;
 mod insertion_invalidation;
 mod lazy_css_parse;
 mod link_style_sharing;
+mod linked_sheet_edits;
 mod linked_sheet_media;
 mod pending_style_sheets;
 mod resolved_transform;

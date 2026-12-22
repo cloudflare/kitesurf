@@ -51,8 +51,6 @@ const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 const MAX_BOX_DEPTH: usize = 256;
-const MAX_FALLBACK_RULES: usize = 256;
-const MAX_RULE_MATCHES: usize = 4096;
 const PRESCAN_BUDGET: usize = 100_000;
 
 /// Build a CSS box tree for `doc`, applying CSS anonymous box fixups.
@@ -70,19 +68,11 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
         display: DisplayMode::Block,
         ..BoxStyle::default()
     });
-    let style_css = collect_style_text(doc);
-    let style_css_lower = if style_css.is_empty() {
-        String::new()
-    } else {
-        style_css.to_ascii_lowercase()
-    };
-    let counter_rules = parse_counter_rules(doc, &style_css, &style_css_lower);
     let counter_styles = AuthorCounterStyles::new(doc);
     let mut builder = Builder {
         doc,
         fonts,
         tree,
-        counter_rules,
         counter_styles,
         display_override_cache: FxHashMap::default(),
         alt_text_style_cache: FxHashMap::default(),
@@ -143,7 +133,6 @@ struct Builder<'a> {
     doc: &'a Document,
     fonts: Option<&'a FontRegistry>,
     tree: BoxTree,
-    counter_rules: Vec<CounterRule>,
     counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
     alt_text_style_cache: FxHashMap<StyleId, StyleId>,
@@ -470,8 +459,7 @@ impl Builder<'_> {
                 ordinal: None,
             };
         }
-        let raw = raw_element_counter_ops(doc, &self.counter_rules, node);
-        let (mut resets, increments, sets) = partition_counter_ops(raw);
+        let (mut resets, increments, sets) = partition_counter_ops(style_counter_ops(doc, node));
         let inline_resets_list_item = inline_counter_ops(doc, node)
             .iter()
             .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
@@ -2346,21 +2334,6 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
     MarkerStyle::BuiltIn(kind)
 }
 
-fn raw_element_counter_ops(doc: &Document, rules: &[CounterRule], node: NodeId) -> Vec<CounterOp> {
-    let mut ops = style_counter_ops(doc, node);
-    if ops.is_empty() {
-        ops = inline_counter_ops(doc, node);
-    }
-    if ops.is_empty() {
-        for rule in rules {
-            if rule.nodes.contains(&node) {
-                ops.extend(rule.ops.iter().cloned());
-            }
-        }
-    }
-    ops
-}
-
 fn partition_counter_ops(ops: Vec<CounterOp>) -> (Vec<CounterOp>, Vec<CounterOp>, Vec<CounterOp>) {
     let mut resets = Vec::new();
     let mut increments = Vec::new();
@@ -2495,60 +2468,6 @@ fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
         .unwrap_or_default()
 }
 
-struct CounterRule {
-    nodes: FxHashSet<NodeId>,
-    ops: Vec<CounterOp>,
-}
-
-fn parse_counter_rules(doc: &Document, css: &str, lower: &str) -> Vec<CounterRule> {
-    if !lower.contains("counter-reset")
-        && !lower.contains("counter-increment")
-        && !lower.contains("counter-set")
-    {
-        return Vec::new();
-    }
-    parse_css_counter_rules(doc, css)
-}
-
-fn parse_css_counter_rules(doc: &Document, css: &str) -> Vec<CounterRule> {
-    let mut rules = Vec::new();
-    let mut rest = css;
-    'outer: while let Some(open) = rest.find('{') {
-        let selector_text = rest[..open].trim();
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let body = &after[..close];
-        rest = &after[close + 1..];
-        if selector_text.starts_with('@') {
-            continue;
-        }
-        let ops = counter_declaration_ops(body);
-        if ops.is_empty() {
-            continue;
-        }
-        for selector in selector_text.split(',') {
-            if rules.len() >= MAX_FALLBACK_RULES {
-                break 'outer;
-            }
-            let selector = selector.trim();
-            if selector.contains(':') {
-                continue;
-            }
-            let base = if selector.is_empty() { "*" } else { selector };
-            let Ok(nodes) = doc.query_selector_all(doc.root(), base) else {
-                continue;
-            };
-            rules.push(CounterRule {
-                nodes: nodes.into_iter().take(MAX_RULE_MATCHES).collect(),
-                ops: ops.clone(),
-            });
-        }
-    }
-    rules
-}
-
 fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     let Some(style) = doc.attr(node, &LocalName::from("style")) else {
         return Vec::new();
@@ -2622,28 +2541,6 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
         };
         ops.push(op);
     }
-}
-
-fn collect_style_text(doc: &Document) -> String {
-    let mut out = String::new();
-    if !doc.has_author_stylesheets() {
-        return out;
-    }
-    let mut stack = vec![doc.root()];
-    while let Some(node) = stack.pop() {
-        if doc
-            .element(node)
-            .is_some_and(|el| &*el.local_name == "style")
-        {
-            out.push_str(&doc.text_content(node));
-            out.push('\n');
-            continue;
-        }
-        let start = stack.len();
-        for_each_flat_child(doc, node, |child| stack.push(child));
-        stack[start..].reverse();
-    }
-    out
 }
 
 /// Refresh styles of layout-dirty boxes in place for incremental layout.
@@ -3596,28 +3493,27 @@ mod tests {
     }
 
     #[test]
-    fn counter_rules_and_matches_are_bounded() {
-        let mut html = String::from("<style>");
-        for _ in 0..4_000 {
-            html.push_str("div{counter-increment:n 1}\n");
+    fn only_counter_properties_that_win_the_cascade_count() {
+        let cases = [
+            ("p{counter-increment:n}", "1"),
+            ("p{counter-increment:n} p{counter-increment:none}", "0"),
+            ("p{counter-increment:n!important}", "1"),
+            ("@media print{i{} p{counter-increment:n}}", "0"),
+            ("@media screen{i{} p{counter-increment:n}}", "1"),
+            ("@media screen{i{color:red}} p{counter-increment:n}", "1"),
+            ("@media print{i{color:red}} p{counter-increment:n}", "1"),
+            ("p{& i{counter-increment:n} color:red}", "0"),
+            ("/* p{counter-increment:n} */", "0"),
+        ];
+        for (rules, expected) in cases {
+            let doc = parse_resolved(&format!(
+                "<style>body{{counter-reset:n}} p::before{{content:counter(n)}} {rules}</style>\
+                 <p id=p>text"
+            ));
+            let tree = build_box_tree(&doc);
+            let shown = pseudo_text(&tree, &doc, "p");
+            assert_eq!(shown.as_deref(), Some(expected), "{rules}");
         }
-        html.push_str("</style>");
-        for _ in 0..5_000 {
-            html.push_str("<div></div>");
-        }
-        let doc = parse_doc(&html);
-        let css = collect_style_text(&doc);
-        let lower = css.to_ascii_lowercase();
-        let rules = parse_counter_rules(&doc, &css, &lower);
-        assert!(rules.len() <= MAX_FALLBACK_RULES, "rules={}", rules.len());
-        assert!(
-            rules
-                .iter()
-                .all(|rule| rule.nodes.len() <= MAX_RULE_MATCHES),
-            "rule match cap exceeded"
-        );
-        let tree = build_box_tree(&doc);
-        assert!(tree.len() >= 5_000, "boxes={}", tree.len());
     }
 
     #[test]

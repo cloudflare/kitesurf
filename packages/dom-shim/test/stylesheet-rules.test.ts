@@ -66,7 +66,37 @@ class SheetDom extends FakeDom {
   }
 }
 
+// A page whose link, the first node of the markup, has a loaded sheet. `held` lists the rules that
+// the engine keeps of it: none until an edit hands them over, and none after a new load.
+class LinkDom extends SheetDom {
+  load = 1;
+  held: string[] | null = null;
+  handovers = 0;
+  disabled: boolean[] = [];
+  linkedSheetLoad(): number {
+    return this.load;
+  }
+  setLinkedRules(_id: number, rules: string[]): boolean {
+    this.handovers++;
+    this.held = rules;
+    return this.load > 0;
+  }
+  spliceLinkedRule(_id: number, index: number, removed: number, rule?: string): boolean {
+    if (!this.held) return false;
+    this.texts.push(rule ?? "");
+    this.held.splice(index, removed, ...(rule === undefined ? [] : [rule]));
+    return true;
+  }
+  setStyleSheetDisabled(_id: number, disabled: boolean): boolean {
+    this.disabled.push(disabled);
+    return true;
+  }
+}
+
+type LinkedText = { state: "clean"; text: string } | { state: "denied" } | { state: "pending" };
+
 let page: SheetDom;
+let linked: LinkedText = { state: "pending" };
 let stores = { made: 0, open: 0, bases: [] as string[] };
 
 // A parsed declaration block. Its canonical text has ": " and a final semicolon, which the author
@@ -116,6 +146,20 @@ function openStore(_context: string, cssText: string, baseUrl: string): RuleStyl
 
 function openSheet(css: string): CSSStyleSheetCtor {
   page = new SheetDom(`<style>${css}</style>`);
+  return openPage();
+}
+
+function openLink(css: string): { sheet: CSSStyleSheetCtor; link: LinkDom } {
+  const link = new LinkDom("<link></link>");
+  link.nodes[FIRST_ID].attributes = ["rel", "stylesheet", "href", "a.css"];
+  linked = { state: "clean", text: css };
+  page = link;
+  return { sheet: openPage(), link };
+}
+
+// The sheet of the first node in the markup, a style element or a link. The page is built for
+// each test, so no rule or store of an earlier one is left.
+function openPage(): CSSStyleSheetCtor {
   stores = { made: 0, open: 0, bases: [] };
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
   const handle = page as unknown as Parameters<typeof buildDocument>[0];
@@ -124,10 +168,11 @@ function openSheet(css: string): CSSStyleSheetCtor {
     initialCookieString: "",
     createRuleStyleDeclaration: openStore,
     canonicalizePageSelectors: (prelude) => prelude,
+    getExternalSheetRules: () => linked,
   });
-  const style = nodeFor(STYLE_ID);
-  const sheet = style instanceof Element ? style.sheet : null;
-  if (!(sheet instanceof CSSStyleSheetCtor)) throw new Error("the style element has no sheet");
+  const owner = nodeFor(FIRST_ID);
+  const sheet = owner instanceof Element ? owner.sheet : null;
+  if (!(sheet instanceof CSSStyleSheetCtor)) throw new Error("the element has no sheet");
   return sheet;
 }
 
@@ -506,4 +551,102 @@ it("a constructed sheet keeps its rules but no parsed block", () => {
     "@media print {\n  .b { top: 0; }\n}",
   ]);
   expect(stores.open).toBe(0);
+});
+
+it("a linked sheet hands its rules over with the first edit, and then one rule per edit", () => {
+  const { sheet, link } = openLink(numbered(1000));
+  expect(Array.from(sheet.cssRules, (rule) => rule.cssText)).toHaveLength(1000);
+  expect(link.handovers).toBe(0);
+
+  sheet.insertRule(".x{top:1px}", 1);
+  expect(link.handovers).toBe(1);
+  expect(link.held).toHaveLength(1001);
+  expect(link.held?.slice(0, 2)).toEqual([".c0 { color:red }", ".x { top:1px }"]);
+
+  for (let i = 1000; i > 2; i--) sheet.deleteRule(i);
+  styleOf(sheet.cssRules[2]).setProperty("color", "lime");
+  sheet.insertRule(".y{top:2px}", 3);
+  expect(link.handovers).toBe(1);
+  expect(link.held).toEqual([
+    ".c0 { color:red }",
+    ".x { top:1px }",
+    ".c1 { color: lime; }",
+    ".y { top:2px }",
+  ]);
+  expect(link.texts.filter(Boolean)).toEqual([".c1 { color: lime; }", ".y { top:2px }"]);
+});
+
+it("an edit inside a rule of a linked sheet sends the rule of the sheet around it", () => {
+  const { sheet, link } = openLink(
+    ".a{color:red}@media print{.b{color:red}@supports (top:0){.c{top:0}}}.d{top:0}",
+  );
+  const [plain, media] = sheet.cssRules;
+  const [inner, supports] = childRules(media);
+  Reflect.set(plain, "selectorText", ".z");
+  Reflect.set(media, "media", "screen");
+  styleOf(inner).setProperty("color", "lime");
+  call(supports, "insertRule", ".e{top:1px}", 1);
+  expect(link.handovers).toBe(1);
+  expect(link.held?.[0]).toBe(".z { color:red }");
+  expect(link.held?.[1]).toContain("@media screen {");
+  expect(link.held?.[1]).toContain(".b { color: lime; }");
+  expect(link.held?.[1]).toContain(".e { top:1px }");
+  expect(link.held?.[2]).toBe(".d { top:0 }");
+
+  sheet.deleteRule(1);
+  const sent = link.texts.length;
+  styleOf(inner).setProperty("color", "blue");
+  expect(link.texts).toHaveLength(sent);
+  expect(link.held).toEqual([".z { color:red }", ".d { top:0 }"]);
+});
+
+it("rules of an earlier load never replace those of a later one", () => {
+  const { sheet, link } = openLink(".a{color:red}");
+  const rules = sheet.cssRules;
+  const [old] = rules;
+  sheet.insertRule(".x{top:1px}", 1);
+  link.held = null;
+  link.load = 0;
+  expect(selectors(sheet.cssRules)).toEqual([".a", ".x"]);
+
+  link.load = 2;
+  linked = { state: "pending" };
+  styleOf(old).setProperty("color", "lime");
+  sheet.insertRule(".y{top:2px}", 0);
+  expect(link.held).toBeNull();
+
+  linked = { state: "clean", text: ".b{color:red}" };
+  expect(sheet.cssRules).toBe(rules);
+  expect(selectors(rules)).toEqual([".b"]);
+  styleOf(old).setProperty("color", "blue");
+  expect(link.held).toBeNull();
+  sheet.insertRule(".y{top:2px}", 1);
+  expect(link.held).toEqual([".b { color:red }", ".y { top:2px }"]);
+});
+
+it("a cross-origin sheet stays closed to edits but can be disabled", () => {
+  const { sheet, link } = openLink("");
+  linked = { state: "denied" };
+  expect(sheet.cssRules).toHaveLength(0);
+  expect(() => sheet.insertRule(".a{top:0}", 0)).toThrow(/cross-origin/);
+  expect(() => sheet.deleteRule(0)).toThrow(/cross-origin/);
+  expect(link.handovers).toBe(0);
+  sheet.disabled = true;
+  sheet.disabled = true;
+  sheet.disabled = false;
+  expect(link.disabled).toEqual([true, false]);
+});
+
+it("a disabled style element stays disabled through its edits", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  page = link;
+  const sheet = openPage();
+  sheet.disabled = true;
+  sheet.insertRule(".b{top:0}", 0);
+  sheet.insertRule(".c{top:0}", 2);
+  sheet.deleteRule(0);
+  expect(link.disabled).toEqual([true, true, true, true]);
+  sheet.disabled = false;
+  sheet.deleteRule(0);
+  expect(link.disabled).toEqual([true, true, true, true, false]);
 });

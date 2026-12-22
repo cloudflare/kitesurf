@@ -11,7 +11,7 @@ use crate::test_support::query_selector_id;
 use crate::wave_doc::{BOX_STYLE_COMPARISONS, LAYOUT_PASSES};
 use crate::DomHandle;
 
-const SIZE: u32 = 480;
+pub(super) const SIZE: u32 = 480;
 pub(super) const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin:0}\
     #stack{position:relative;z-index:1;background:#eee}\
     #inner{position:absolute;z-index:2;left:60px;top:5px;width:50px;height:20px;background:#fc0}\

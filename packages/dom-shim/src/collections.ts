@@ -1458,12 +1458,14 @@ type RuleList = ItemList<AnyCssRule>;
 
 type RuleStyleContext = "style" | "keyframe" | "font-face" | "page";
 
+type RuleListener = (changed: CSSRuleInterface) => void;
+
 // What a rule takes from where it was parsed. The base URL has to be the one of that moment: the
 // page can read the rule much later, after a `<base>` changed.
 interface RuleOwner {
   parentRule: CSSRuleInterface | null;
   parentSheet: CSSStyleSheetCtor | null;
-  onMutate: (() => void) | null;
+  onMutate: RuleListener | null;
   baseUrl: string;
 }
 
@@ -1804,7 +1806,7 @@ class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule
     const rule = constructRule(parsed, ruleOwner(s.parentSheet, this, s.onMutate));
     if (!rule) throw ruleSyntaxError(text);
     rules.splice(i, 0, rule);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
     return i;
   }
   deleteRule(index: number) {
@@ -1820,7 +1822,7 @@ class CSSGroupingRuleCls extends CSSRuleInterface implements Idl.CSSGroupingRule
       throw new DOMException("Index out of bounds", "IndexSizeError");
     }
     rules.splice(i, 1);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
 }
 
@@ -1933,7 +1935,7 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
     if (canon === null) return;
     const s = rs(this);
     s.selectorText = canon;
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
     return ruleStyleOf(this);
@@ -1973,7 +1975,7 @@ class CSSPageRuleCls extends CSSGroupingRuleCls implements Idl.CSSPageRule {
     const owner = ruleOwner(s.parentSheet, this, s.onMutate);
     const rule = constructMarginRule(split[0], name, owner);
     rules.splice(i, 0, rule);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
     return i;
   }
 }
@@ -2018,7 +2020,7 @@ class CSSStyleRuleCls extends CSSGroupingRuleCls implements Idl.CSSStyleRule {
     if (canon === null) return;
     const s = rs(this);
     s.selectorText = canon;
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
     return ruleStyleOf(this);
@@ -2089,7 +2091,7 @@ class CSSFontFeatureValuesRuleCls extends CSSRuleInterface {
   set fontFamily(v: string) {
     const s = rs(this);
     s.name = String(v == null ? "" : v);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get annotation(): FeatureValuesMap {
     return rs<"features">(this).features.annotation;
@@ -2125,7 +2127,7 @@ class CSSKeyframeRuleCls extends CSSRuleInterface implements Idl.CSSKeyframeRule
   set keyText(v: string) {
     const s = rs(this);
     s.keyText = String(v == null ? "" : v);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get style() {
     return ruleStyleOf(this);
@@ -2141,7 +2143,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
   set name(v: string) {
     const s = rs(this);
     s.name = String(v == null ? "" : v);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   get cssRules(): RuleList {
     return rs<"childRules">(this).childRules;
@@ -2160,7 +2162,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     if (!parsed.selectorText) return;
     s.childRules.push(constructKeyframe(parsed, ruleOwner(s.parentSheet, this, s.onMutate)));
     syncKeyframeIndexes(this, s.childRules);
-    if (s.onMutate) s.onMutate();
+    if (s.onMutate) s.onMutate(this);
   }
   deleteRule(select: string) {
     const s = rs<"childRules">(this);
@@ -2168,7 +2170,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     if (i >= 0) {
       s.childRules.splice(i, 1);
       syncKeyframeIndexes(this, s.childRules);
-      if (s.onMutate) s.onMutate();
+      if (s.onMutate) s.onMutate(this);
     }
   }
   findRule(select: string) {
@@ -2277,7 +2279,7 @@ defineCounterStyleAttribute(
     const parsed = parseCounterStyle(st.serialize(), "name", String(v));
     if (!parsed) return;
     st.name = parsed.name;
-    if (st.onMutate) st.onMutate();
+    if (st.onMutate) st.onMutate(self);
   },
 );
 for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
@@ -2301,7 +2303,7 @@ for (const idlName of Object.keys(COUNTER_STYLE_IDL_TO_DESC)) {
       for (const descriptor of parsed.descriptors) {
         descriptors.set(descriptor.name, descriptor.value);
       }
-      if (st.onMutate) st.onMutate();
+      if (st.onMutate) st.onMutate(self);
     },
   );
 }
@@ -2457,7 +2459,7 @@ function pagePreludeOf(parsed: ParsedRuleChunk): string {
 // Rule declarations use PageScript's wasm store when available, otherwise a
 // plain camel-case bag. Hooks connect writes to parentRule and cascade text.
 interface RuleStyleHooks {
-  onChange: (() => void) | null;
+  onChange: RuleListener | null;
   parentRule: CSSRuleInterface | null;
   cascadeText(): string;
 }
@@ -2474,7 +2476,7 @@ function ruleStyleHooksOf(style: RuleStyleDecl): RuleStyleHooks {
 function attachRuleStyle(
   style: RuleStyleDecl,
   rule: CSSRuleInterface,
-  onChange: (() => void) | null,
+  onChange: RuleListener | null,
 ): void {
   const hooks = ruleStyleHooksOf(style);
   hooks.parentRule = rule;
@@ -2528,7 +2530,7 @@ function makeRuleStyleDeclaration(
     },
   };
   function notify() {
-    if (hooks.onChange) hooks.onChange();
+    if (hooks.onChange && hooks.parentRule) hooks.onChange(hooks.parentRule);
   }
   const backend: StyleDeclarationBackend = {
     cssText: () => storeFor()?.cssText() ?? serializeStyleData(data),
@@ -2815,7 +2817,7 @@ function ruleStyleBaseUrl(parentSheet: CSSStyleSheetCtor | null): string {
 function ruleOwner(
   parentSheet: CSSStyleSheetCtor | null,
   parentRule: CSSRuleInterface | null,
-  onMutate: (() => void) | null,
+  onMutate: RuleListener | null,
 ): RuleOwner {
   return { parentRule, parentSheet, onMutate, baseUrl: ruleStyleBaseUrl(parentSheet) };
 }
@@ -3034,7 +3036,8 @@ function serializeGroupRuleForCascade(this: RuleState): string {
 
 function buildGroupRule(rule: CSSRuleInterface, s: RuleState): void {
   const prelude = s.conditionText || "";
-  if (s.kind === "media") s.media = makeMediaList(prelude, s.onMutate);
+  const { parentSheet, onMutate, baseUrl } = s;
+  if (s.kind === "media") s.media = makeMediaList(prelude, onMutate && (() => onMutate(rule)));
   if (s.kind === "container") {
     // An optional container name precedes the query, which starts with "(". Without a name, the
     // whole prelude is the query.
@@ -3042,7 +3045,6 @@ function buildGroupRule(rule: CSSRuleInterface, s: RuleState): void {
     s.containerName = named ? named[1] : "";
     s.containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
   }
-  const { parentSheet, onMutate, baseUrl } = s;
   s.childRules = parseChildRules(s.declText, { parentRule: rule, parentSheet, onMutate, baseUrl });
   s.declText = undefined;
 }
@@ -3186,8 +3188,8 @@ function constructRule(parsed: ParsedRuleChunk, owner: RuleOwner): AnyCssRule | 
         m[1] ?? m[2] ?? (m[3] !== undefined ? m[3].trim() : undefined) ?? m[4] ?? m[5] ?? "";
       const layerName = m[6] ? (m[7] !== undefined ? m[7].trim() : "") : null;
       const supportsText = sup.supportsText ?? (m[8] !== undefined ? m[8].trim() : null);
-      const media = makeMediaList((m[9] || "").trim(), onMutate);
       const rule = mk(CSSImportRuleCls);
+      const media = makeMediaList((m[9] || "").trim(), onMutate && (() => onMutate(rule)));
       // An @import rule's styleSheet is not constructable: replace() and
       // replaceSync() must reject with NotAllowedError even though the sheet
       // can still be inspected and mutated through insertRule.
@@ -3297,7 +3299,7 @@ function constructRule(parsed: ParsedRuleChunk, owner: RuleOwner): AnyCssRule | 
         if (name && nums.length) target.set(name, nums);
       }
     }
-    onMutateRef.fn = onMutate || null;
+    onMutateRef.fn = onMutate && (() => onMutate(rule));
     const st: RuleState = {
       ...base,
       typeNum: 14,
@@ -3560,6 +3562,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       lastStyleEpoch = readStyleEpoch();
       bumpMutationSeq();
     } catch {}
+    keepDisabled();
   }
   function writeMirrorText(text: string) {
     // Reuse the unwrapped mirror node to avoid leaving detached nodes in Blitz's slab.
@@ -3587,10 +3590,55 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       dom.appendChildNode(id, mirrorTextId);
     }
   }
+  function writeDisabled(disabled: boolean) {
+    if (id < 0 || typeof dom.setStyleSheetDisabled !== "function") return;
+    try {
+      if (dom.setStyleSheetDisabled(id, disabled)) bumpMutationSeq("style");
+    } catch {}
+  }
+  // To the engine a new text is a new sheet, which starts out enabled. An edit through the CSSOM
+  // changes this one.
+  function keepDisabled() {
+    if (styleSheetFields(sheet).disabled) writeDisabled(true);
+  }
+  let linkLoad = -1;
+  function readLinkLoad() {
+    return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
+  }
+  // The page has no text of a linked sheet to write to, so the engine gets the one rule that
+  // changed. It asks for all rules on the first edit, because it keeps none until then.
+  function sendLinkedEdit(index: number, removed: number, rule: AnyCssRule | null) {
+    // The list is out of date after another load, and empty if the text is no longer cached. Both
+    // would replace the rules that the sheet has.
+    if (readLinkLoad() !== linkLoad) return;
+    const text = rule ? ruleTextForMirror(rule, null) : undefined;
+    let isSent = false;
+    try {
+      isSent = dom.spliceLinkedRule(id, index, removed, text);
+    } catch {}
+    if (!isSent) {
+      const texts = rules.map((each) => ruleTextForMirror(each, null));
+      try {
+        isSent = dom.setLinkedRules(id, texts);
+      } catch {}
+    }
+    if (isSent) bumpMutationSeq("style");
+  }
+  function linkedRuleChanged(changed: CSSRuleInterface) {
+    let top = changed;
+    let parent = unbuiltRuleState(top).parentRule;
+    while (parent) {
+      top = parent;
+      parent = unbuiltRuleState(top).parentRule;
+    }
+    const index = rules.indexOf(top);
+    if (index >= 0) sendLinkedEdit(index, 1, top);
+  }
+  const onRuleChange: RuleListener = isLinkEl ? linkedRuleChanged : mirrorRules;
   function reparseFromText(text: string) {
     rules.length = 0;
     mirrorTextId = -1;
-    const owner = ruleOwner(sheet, null, mirrorRules);
+    const owner = ruleOwner(sheet, null, onRuleChange);
     for (const p of splitStylesheetRules(text)) {
       if (!isConstructibleRuleKind(classifyRuleKind(p))) continue;
       const rule = constructRule(p, owner);
@@ -3598,9 +3646,12 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     lastParsedText = text;
   }
-  let linkRulesLoaded = false;
   function syncFromLink(strict: boolean) {
-    if (linkRulesLoaded || id < 0 || !getExternalSheetRules) return;
+    if (id < 0 || !getExternalSheetRules) return;
+    // A sheet that left the page has no load any more and keeps its rules, as scripts may hold it.
+    // Only another load brings other rules.
+    const load = readLinkLoad();
+    if (linkLoad >= 0 && (load === 0 || load === linkLoad)) return;
     let res;
     try {
       res = getExternalSheetRules(id);
@@ -3609,6 +3660,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     if (!res) return;
     if (res.state === "denied") {
+      rules.length = 0;
       if (strict) {
         throw securityError(
           "Failed to access rules of 'CSSStyleSheet': the stylesheet is " +
@@ -3619,7 +3671,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     if (res.state !== "clean") return;
     reparseFromText(String(res.text || ""));
-    linkRulesLoaded = true;
+    linkLoad = load;
   }
   function syncFromDom(strict = false) {
     if (isLinkEl) return syncFromLink(strict);
@@ -3649,9 +3701,8 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       return raw;
     }
   })();
-  // Mutators mirror all rules into `<style>` text; `<link>` remains network-backed.
-  // Sync first to see direct style-text edits and preserve SecurityError for
-  // opaque linked sheets.
+  // Mutators write all rules to the text of a `<style>`, and send the changed one of a `<link>`.
+  // They sync first, to see direct text edits and to keep the SecurityError of opaque sheets.
   const backend: CSSStyleSheetBackend = {
     cssRules() {
       syncFromDom();
@@ -3667,10 +3718,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       }
       const parsed = parseSingleRuleOrThrow(text);
       assertRuleOrder(rules, i, classifyRuleKind(parsed), false);
-      const rule = constructRule(parsed, ruleOwner(sheet, null, mirrorRules));
+      const rule = constructRule(parsed, ruleOwner(sheet, null, onRuleChange));
       if (!rule) throw ruleSyntaxError(text);
       const isAppend = i === rules.length;
       rules.splice(i, 0, rule);
+      if (isLinkEl) {
+        sendLinkedEdit(i, 0, rule);
+        return i;
+      }
       if (
         isAppend &&
         isStyleEl &&
@@ -3686,6 +3741,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
             lastParsedText = null;
             lastStyleEpoch = readStyleEpoch();
             bumpMutationSeq();
+            keepDisabled();
             return i;
           }
         } catch {}
@@ -3700,7 +3756,11 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         throw new DOMException("Index out of bounds", "IndexSizeError");
       }
       rules.splice(i, 1);
-      mirrorRules();
+      if (isLinkEl) sendLinkedEdit(i, 1, null);
+      else mirrorRules();
+    },
+    disabledChanged() {
+      writeDisabled(styleSheetFields(sheet).disabled);
     },
     // CSSOM: replaceSync() and replace() are only allowed on constructed stylesheets.
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
