@@ -42,6 +42,29 @@ impl<'a> Compiler<'a> {
         self.compile_named_class_into(class_id, dst, None, span)
     }
 
+    /// Compiles an initializer, passing a NamedEvaluation name into an anonymous class before its
+    /// static elements run. Other expressions keep the runtime name definition.
+    pub(crate) fn compile_named_initializer(
+        &mut self,
+        expr: ExprId,
+        dst: u8,
+        name: Option<Atom>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let inner = super::expr::unwrap_paren(self.arena, expr);
+        if let Some(atom) = name
+            && let ExprKind::Class(class) = self.arena.expr(inner).kind
+        {
+            let class_span = self.arena.expr(inner).span;
+            return self.compile_named_class_into(class, dst, Some(atom), class_span);
+        }
+        self.compile_expr_to(expr, dst)?;
+        if let Some(atom) = name {
+            self.emit_define_function_name(dst, atom, span)?;
+        }
+        Ok(())
+    }
+
     // NamedEvaluation names an anonymous class before its static elements run, so a static
     // `name` member still overrides `fn_name` and static initializers already observe it.
     pub(crate) fn compile_named_class_into(

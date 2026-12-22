@@ -674,7 +674,7 @@ impl<'a> Compiler<'a> {
             // In `let x = (x = 1)`, dst is the binding that the check must still see.
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(value, tmp)?;
+            self.compile_named_initializer(value, tmp, name, span)?;
             if unready {
                 self.emit_check_tdz(reg, span);
             }
@@ -685,9 +685,6 @@ impl<'a> Compiler<'a> {
             } else if kind == BindingKind::FunctionName {
                 self.emit_mov(dst, tmp, span);
             } else {
-                if let Some(name) = name {
-                    self.emit_define_function_name(tmp, name, span)?;
-                }
                 self.emit_mov(reg, tmp, span);
                 self.emit_mov(dst, tmp, span);
             }
@@ -835,10 +832,7 @@ impl<'a> Compiler<'a> {
                 }
                 _ => None,
             };
-            self.compile_expr_to(value, dst)?;
-            if let Some(name) = name {
-                self.emit_define_function_name(dst, name, span)?;
-            }
+            self.compile_named_initializer(value, dst, name, span)?;
             let result = match scope {
                 Some(scope) => self.emit_scope_branch(
                     scope,
@@ -854,11 +848,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let inert = self.is_inert(value)?;
         let lv = self.prepare_lvalue(target, span, inert)?;
-        let result = self.compile_expr_to(value, dst);
+        let result = self.compile_named_initializer(value, dst, name, span);
         if result.is_ok() {
-            if let Some(name) = name {
-                self.emit_define_function_name(dst, name, span)?;
-            }
             self.store_lvalue(&lv, dst, span)?;
         }
         self.free_temps(mark);

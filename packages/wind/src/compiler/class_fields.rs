@@ -180,7 +180,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    fn define_function_prop_reg(
+    pub(super) fn define_function_prop_reg(
         &mut self,
         func_reg: u8,
         value_reg: u8,
@@ -188,6 +188,22 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let key_atom = self.atoms.intern("name");
         self.define_function_prop(func_reg, key_atom, value_reg, span)
+    }
+
+    pub(crate) fn apply_computed_member_name(
+        &mut self,
+        value_reg: u8,
+        key_reg: u8,
+        kind: MethodKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let name_reg = self.alloc_temp(span)?;
+        let result = self
+            .emit_key_name(key_reg, name_reg, kind, span)
+            .and_then(|_| self.define_function_prop_reg(value_reg, name_reg, span));
+        self.free_temps(mark);
+        result
     }
 
     pub(super) fn apply_length(

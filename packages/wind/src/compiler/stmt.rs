@@ -418,18 +418,11 @@ impl<'a> Compiler<'a> {
                 if kind == VarKind::Var || needs_tdz {
                     return self.compile_local_store(init, reg, name, span);
                 }
-                self.compile_expr_to(init, reg)?;
-                return match name {
-                    Some(name) => self.emit_define_function_name(reg, name, span),
-                    None => Ok(()),
-                };
+                return self.compile_named_initializer(init, reg, name, span);
             }
             let mark = self.temp_mark();
             let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(init, tmp)?;
-            if let Some(name) = name {
-                self.emit_define_function_name(tmp, name, span)?;
-            }
+            self.compile_named_initializer(init, tmp, name, span)?;
             self.store_name(atom, tmp, span)?;
             self.free_temps(mark);
             return Ok(());

@@ -7,6 +7,8 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::error::Span;
+use crate::parser::ast::MethodKind;
+use crate::shape::PropertyFlags;
 
 use super::expr::Ev;
 use super::lexer::{P, Tk};
@@ -199,7 +201,13 @@ impl SinglePass<'_> {
                     prop_span,
                 );
                 let value = self.alloc_temp()?;
+                let value_start = self.cur.start;
                 self.parse_assignment_into(value)?;
+                if self.last_closure == Some((value_start, self.cur.start)) {
+                    self.apply_computed_member_name(value, key, MethodKind::Method, prop_span)?;
+                    self.last_closure = None;
+                    self.last_closure_chunk = None;
+                }
                 let payload = res as u32 | ((key as u32) << 8) | ((value as u32) << 16);
                 self.emit_ext(ExtOp::DefineComputedProp, 0, payload, prop_span);
             } else {
@@ -209,6 +217,11 @@ impl SinglePass<'_> {
                 }
                 if self.at_p(P::Colon) {
                     self.bump()?;
+                    let is_proto = self.atoms.resolve(atom) == Some("__proto__");
+                    if is_proto && proto_seen {
+                        return Err(());
+                    }
+                    proto_seen |= is_proto;
                     let simple = if matches!(
                         self.cur.kind,
                         Tk::Ident(_) | Tk::Keyword(super::lexer::Kw::This)
@@ -223,14 +236,11 @@ impl SinglePass<'_> {
                         self.value_reg(ev, prop_span)?
                     } else {
                         let value = self.alloc_temp()?;
+                        let value_start = self.cur.start;
                         self.parse_assignment_into(value)?;
+                        self.name_literal_closure(atom, is_proto, value_start)?;
                         value
                     };
-                    let is_proto = self.atoms.resolve(atom) == Some("__proto__");
-                    if is_proto && proto_seen {
-                        return Err(());
-                    }
-                    proto_seen |= is_proto;
                     if is_proto {
                         let scratch = self.alloc_temp()?;
                         let payload = u32::from(res) | (u32::from(value) << 8);
@@ -252,6 +262,101 @@ impl SinglePass<'_> {
         }
         self.expect_p(P::RBrace)?;
         Ok(Ev::Temp(res))
+    }
+
+    fn name_literal_closure(&mut self, atom: Atom, is_proto: bool, value_start: u32) -> R<()> {
+        if is_proto
+            || self.last_closure != Some((value_start, self.cur.start))
+            || !self.name_last_closure(atom)
+        {
+            return Ok(());
+        }
+        self.last_closure = None;
+        self.last_closure_chunk = None;
+        Ok(())
+    }
+
+    fn apply_computed_member_name(
+        &mut self,
+        value_reg: u8,
+        key_reg: u8,
+        kind: MethodKind,
+        span: Span,
+    ) -> R<()> {
+        let mark = self.temp_mark();
+        let name_reg = self.alloc_temp()?;
+        self.emit_key_name(key_reg, name_reg, kind, span)?;
+        let key_atom = self.atoms.intern("name");
+        let key_reg = self.alloc_temp()?;
+        self.emit_atom_key_const(key_atom, key_reg, span)?;
+        let attributes = DEFINE_OWN | PropertyFlags::CONFIGURABLE.0;
+        let payload = u32::from(value_reg)
+            | (u32::from(key_reg) << 8)
+            | (u32::from(name_reg) << 16)
+            | (u32::from(attributes) << 24);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_key_name(&mut self, key_reg: u8, dst: u8, kind: MethodKind, span: Span) -> R<()> {
+        let mark = self.temp_mark();
+        let type_str = self.alloc_temp()?;
+        let sym_atom = self.atoms.intern("symbol");
+        let sym_str = self.alloc_temp()?;
+        let cmp = self.alloc_temp()?;
+        self.emit_ext(ExtOp::TypeOf, type_str as u16, key_reg as u32, span);
+        self.emit_atom_key_const(sym_atom, sym_str, span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, type_str, sym_str, span);
+        let non_symbol = self.new_label();
+        let end = self.new_label();
+        self.emit_jmp_if_false_label(cmp, non_symbol, span);
+        let open_atom = self.atoms.intern("[");
+        let open = self.alloc_temp()?;
+        self.emit_atom_key_const(open_atom, open, span)?;
+        let empty_atom = self.atoms.intern("");
+        let empty = self.alloc_temp()?;
+        self.emit_atom_key_const(empty_atom, empty, span)?;
+        let close_atom = self.atoms.intern("]");
+        let close = self.alloc_temp()?;
+        self.emit_atom_key_const(close_atom, close, span)?;
+        let desc_atom = self.atoms.intern("description");
+        let desc_key = self.alloc_temp()?;
+        self.emit_atom_key_const(desc_atom, desc_key, span)?;
+        let desc = self.alloc_temp()?;
+        self.emit_abc(Opcode::GetElem, desc, key_reg, desc_key, span);
+        let undef = self.alloc_temp()?;
+        self.emit_undefined(undef, span);
+        self.emit_abc(Opcode::StrictEq, cmp, desc, undef, span);
+        let no_desc = self.new_label();
+        let join = self.new_label();
+        self.emit_jmp_if_true_label(cmp, no_desc, span);
+        let bracket = self.alloc_temp()?;
+        self.emit_abc(Opcode::Add, bracket, open, desc, span);
+        self.emit_abc(Opcode::Add, dst, bracket, close, span);
+        self.emit_jmp_label(join, span);
+        self.bind_label(no_desc);
+        self.emit_mov(dst, empty, span);
+        self.bind_label(join);
+        self.emit_jmp_label(end, span);
+        self.bind_label(non_symbol);
+        self.emit_mov(dst, key_reg, span);
+        self.bind_label(end);
+        if kind == MethodKind::Get || kind == MethodKind::Set {
+            let prefix = if kind == MethodKind::Get {
+                "get "
+            } else {
+                "set "
+            };
+            let prefix_atom = self.atoms.intern(prefix);
+            let prefix_reg = self.alloc_temp()?;
+            self.emit_atom_key_const(prefix_atom, prefix_reg, span)?;
+            let out = self.alloc_temp()?;
+            self.emit_abc(Opcode::Add, out, prefix_reg, dst, span);
+            self.emit_mov(dst, out, span);
+        }
+        self.free_temps(mark);
+        Ok(())
     }
 
     fn define_literal_data(&mut self, obj: u8, atom: Atom, value: u8, span: Span) -> R<()> {

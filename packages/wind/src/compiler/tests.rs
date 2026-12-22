@@ -13,6 +13,7 @@ mod dynamic_scope;
 mod eval_scope;
 mod eval_slots;
 mod features;
+mod function_names;
 mod new_target;
 mod private_names;
 mod register_reuse;

@@ -620,6 +620,46 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Compiles a closure child chunk with a compile-time name, then creates the closure in `dst`.
+    fn compile_named_closure(
+        &mut self,
+        func: FnId,
+        dst: u8,
+        extra_flags: u16,
+        name: Option<Atom>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let parent = self.cur;
+        let child = self.compile_child_function(func, parent, extra_flags)?;
+        if let Some(atom) = name
+            && let Some(body) = self
+                .chunks
+                .get_mut(child)
+                .and_then(|entry| entry.as_resident_mut())
+        {
+            body.name = atom;
+        }
+        let idx = self.push_child_chunk(child)?;
+        self.emit_ext(ExtOp::NewClosure, dst as u16, idx as u32, span);
+        Ok(())
+    }
+
+    fn method_name_atom(
+        &mut self,
+        key: PropKey,
+        kind: MethodKind,
+    ) -> Result<Option<Atom>, JsError> {
+        let Some(atom) = self.prop_key_atom(key)? else {
+            return Ok(None);
+        };
+        let name = match kind {
+            MethodKind::Get => format!("get {}", self.atoms.resolve(atom).unwrap_or("")),
+            MethodKind::Set => format!("set {}", self.atoms.resolve(atom).unwrap_or("")),
+            _ => return Ok(Some(atom)),
+        };
+        Ok(Some(self.atoms.intern(&name)))
+    }
+
     fn emit_object_prop(&mut self, obj: u8, prop_id: PropId, span: Span) -> Result<(), JsError> {
         let prop = &self.arena.props[prop_id.0 as usize];
         match prop {
@@ -631,7 +671,8 @@ impl<'a> Compiler<'a> {
             PropAst::Method { key, kind, func } => {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
-                self.compile_closure_flags(*func, value_reg, ChunkFlags::METHOD, span)?;
+                let name = self.method_name_atom(*key, *kind)?;
+                self.compile_named_closure(*func, value_reg, ChunkFlags::METHOD, name, span)?;
                 self.emit_ext(ExtOp::SetHomeObject, value_reg as u16, obj as u32, span);
                 let result = self.emit_method_define(obj, *key, *kind, value_reg, span);
                 self.free_temps(mark);
@@ -703,6 +744,9 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(key_expr, key_reg)?;
             self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
             self.compile_expr_to(value, value_reg)?;
+            if self.is_anonymous_function_definition(value) {
+                self.apply_computed_member_name(value_reg, key_reg, MethodKind::Method, span)?;
+            }
             let payload = obj as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
             self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
             self.free_temps(mark);
@@ -712,15 +756,36 @@ impl<'a> Compiler<'a> {
             .prop_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
         let mark = self.temp_mark();
-        let value_reg = match self.try_direct_local(value)? {
-            Some(reg) => reg,
-            None => {
-                let tmp = self.alloc_temp(span)?;
+        let is_proto = !shorthand && self.atoms.resolve(atom) == Some("__proto__");
+        let value_reg = if !shorthand && !is_proto && self.is_anonymous_function_definition(value) {
+            let id = unwrap_paren(self.arena, value);
+            let node = self.arena.expr(id);
+            let node_span = node.span;
+            let class_kind = match &node.kind {
+                ExprKind::Class(class) => Some(*class),
+                _ => None,
+            };
+            let func_kind = match &node.kind {
+                ExprKind::Function(func) | ExprKind::Arrow(func) => Some(*func),
+                _ => None,
+            };
+            let tmp = self.alloc_temp(span)?;
+            if let Some(class) = class_kind {
+                self.compile_named_class_into(class, tmp, Some(atom), node_span)?;
+            } else if let Some(func) = func_kind {
+                self.compile_named_closure(func, tmp, 0, Some(atom), span)?;
+            } else {
                 self.compile_expr_to(value, tmp)?;
-                tmp
             }
+            tmp
+        } else if let Some(reg) = self.try_direct_local(value)? {
+            reg
+        } else {
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(value, tmp)?;
+            tmp
         };
-        let result = if !shorthand && self.atoms.resolve(atom) == Some("__proto__") {
+        let result = if is_proto {
             let scratch = self.alloc_temp(span)?;
             let payload = u32::from(obj) | (u32::from(value_reg) << 8);
             self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, span);
@@ -744,6 +809,8 @@ impl<'a> Compiler<'a> {
             let mark = self.temp_mark();
             let key_reg = self.alloc_temp(span)?;
             self.compile_expr_to(key_expr, key_reg)?;
+            self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
+            self.apply_computed_member_name(value_reg, key_reg, kind, span)?;
             let result = if matches!(kind, MethodKind::Get | MethodKind::Set) {
                 self.emit_accessor(obj, key_reg, kind, value_reg, true, span)
             } else {

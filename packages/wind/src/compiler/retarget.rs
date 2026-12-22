@@ -148,10 +148,7 @@ impl Compiler<'_> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         let start = self.ctx().code.len();
-        self.compile_expr_to(value, tmp)?;
-        if let Some(name) = name {
-            self.emit_define_function_name(tmp, name, span)?;
-        }
+        self.compile_named_initializer(value, tmp, name, span)?;
         if !self.ctx_mut().retarget_last(start, tmp, reg) {
             self.emit_mov(reg, tmp, span);
         }

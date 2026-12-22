@@ -329,11 +329,26 @@ impl<'a> SinglePass<'a> {
     ) -> R<()> {
         let idx = self.push_child_chunk(parent, child)?;
         self.last_closure = Some((span.start, self.cur.start));
+        self.last_closure_chunk = Some(child);
         let saved = self.cur_func;
         self.cur_func = parent;
         self.emit_ext(ExtOp::NewClosure, u16::from(dst), u32::from(idx), span);
         self.cur_func = saved;
         Ok(())
+    }
+
+    pub(super) fn name_last_closure(&mut self, name: Atom) -> bool {
+        let Some(child) = self.last_closure_chunk else {
+            return false;
+        };
+        let Some(index) = child.0.get().checked_sub(self.base_chunk + 1) else {
+            return false;
+        };
+        let Some(body) = self.built.get_mut(index as usize) else {
+            return false;
+        };
+        body.name = name;
+        true
     }
 
     // The chunk cannot carry an inferred name: a page may pick "eval" or "script", which

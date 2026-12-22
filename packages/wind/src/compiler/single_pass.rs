@@ -100,6 +100,7 @@ pub(super) struct SinglePass<'a> {
     hoisted: root::Hoisted,
     depth: u16,
     last_closure: Option<(u32, u32)>,
+    last_closure_chunk: Option<ChunkId>,
 }
 
 impl<'a> SinglePass<'a> {
@@ -154,6 +155,7 @@ impl<'a> SinglePass<'a> {
             hoisted: root::Hoisted::default(),
             depth: 0,
             last_closure: None,
+            last_closure_chunk: None,
         })
     }
 
