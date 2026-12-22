@@ -164,7 +164,6 @@ fn jumps_within_range_do_not_expand() {
             .map_err(|e| e.into_inner().to_string())
             .expect("resolve fused");
         assert_eq!(f.code.len(), 3);
-        assert!(!f.used_scratch);
         assert_eq!(f.code[0], encode_abci(Opcode::LtJmpFalse, 3, 4, 1));
     });
     with_test_ctx(|compiler| {

@@ -7,6 +7,7 @@
 
 use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
 use super::{OpResult, Vm, exception, ops};
+use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH};
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -50,7 +51,50 @@ pub(super) fn compare_values(
         CompareTest::Le => compare_fast(Opcode::Le, left, right),
         CompareTest::Gt => compare_fast(Opcode::Lt, right, left),
         CompareTest::Ge => compare_fast(Opcode::Le, right, left),
+        CompareTest::Below
+        | CompareTest::BelowOrEqual
+        | CompareTest::Above
+        | CompareTest::AboveOrEqual => compare_unsigned(test, left, right),
     }
+}
+
+/// As four more cases in `compare_values`, these doubled the size of the `CmpJmp` arm. All
+/// arguments and the result of this call fit in machine registers.
+#[inline(never)]
+fn compare_unsigned(test: CompareTest, left: Value, right: Value) -> Option<bool> {
+    let (left, right) = if Value::both_i32(left, right) {
+        (left.as_i32_unchecked(), right.as_i32_unchecked())
+    } else {
+        (to_int32(left.as_f64()?), to_int32(right.as_f64()?))
+    };
+    let (left, right) = (left as u32, right as u32);
+    Some(match test {
+        CompareTest::Below => left < right,
+        CompareTest::BelowOrEqual => left <= right,
+        CompareTest::Above => left > right,
+        CompareTest::AboveOrEqual => left >= right,
+        _ => return None,
+    })
+}
+
+/// Converts both operands with `>>> 0`, the left one first, and compares the results.
+/// Only operands that are not numbers get here.
+fn unsigned_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    test: CompareTest,
+    operands: [Value; 2],
+    pc: u32,
+) -> OpResult {
+    let mut numbers = operands;
+    for number in &mut numbers {
+        match ops::bitwise_slow(vm, host, Opcode::Ushr, *number, Value::from_i32(0), pc) {
+            OpResult::Value(value) => *number = value,
+            other => return other,
+        }
+    }
+    let result = compare_unsigned(test, numbers[0], numbers[1]) == Some(true);
+    OpResult::Value(super::dispatch::bool_value(result))
 }
 
 #[cold]
@@ -75,6 +119,16 @@ pub(super) fn compare_slow(
         CompareTest::Le => ops::le_slow(vm, host, left, right, pc),
         CompareTest::Gt => ops::gt_slow(vm, host, left, right, pc),
         CompareTest::Ge => ops::ge_slow(vm, host, left, right, pc),
+        CompareTest::Below
+        | CompareTest::BelowOrEqual
+        | CompareTest::Above
+        | CompareTest::AboveOrEqual => {
+            let roots = vm.enter_roots();
+            vm.root_temp(right);
+            let result = unsigned_slow(vm, host, test, [left, right], pc);
+            vm.exit_roots(roots);
+            result
+        }
     };
     match result {
         OpResult::Value(value) => CompareVerdict::Bool(ops::to_boolean(vm, value)),

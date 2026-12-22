@@ -5,7 +5,7 @@
 //! Shared expression operand and operator helpers.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::Opcode;
+use crate::compiler::bytecode::{ElemIndex, Opcode};
 use crate::parser::ast::*;
 
 pub(super) fn fused_jump_op(op: BinaryOp, flipped: bool) -> Option<Opcode> {
@@ -43,6 +43,7 @@ pub(crate) enum LValue {
     Dynamic { scope: u8, atom: Atom, fallback: Box<LValue> },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },
+    ElemAt { obj: u8, key: u8, index: ElemIndex },
     Private { obj: u8, atom: Atom },
     Super { recv: u8, base: u8, key: u8 },
 }

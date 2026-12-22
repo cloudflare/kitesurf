@@ -32,6 +32,8 @@ mod limits;
 mod loop_lexical;
 mod new_class_expr;
 mod new_target;
+mod numeric_code;
+mod ordinary_code;
 mod optional_calls;
 mod private_names;
 mod register_reuse;
@@ -40,6 +42,7 @@ mod super_home;
 mod tagged_template;
 mod typeof_parens;
 mod undefined_vars;
+mod unwritten_registers;
 mod updates;
 mod wide_local_calls;
 

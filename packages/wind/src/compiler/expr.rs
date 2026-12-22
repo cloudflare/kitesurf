@@ -13,14 +13,17 @@ use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
+use crate::tuning;
 use crate::value::Value;
 
 mod branches;
 mod call;
 mod chains;
+mod numeric;
 mod ops;
 mod optional;
 
+pub(crate) use numeric::TargetUse;
 pub(crate) use ops::{ImmutableAssign, LValue, compound_binary, unwrap_paren};
 pub(crate) mod super_ops;
 
@@ -62,6 +65,11 @@ fn binary_const_op(op: BinaryOp) -> Option<BinaryConstOp> {
         BinaryOp::StrictEq => BinaryConstOp::StrictEq,
         BinaryOp::Lt => BinaryConstOp::Lt,
         BinaryOp::Le => BinaryConstOp::Le,
+        BinaryOp::Gt if tuning::COMPARISONS => BinaryConstOp::Gt,
+        BinaryOp::Ge if tuning::COMPARISONS => BinaryConstOp::Ge,
+        BinaryOp::Eq if tuning::COMPARISONS => BinaryConstOp::Eq,
+        BinaryOp::Neq if tuning::COMPARISONS => BinaryConstOp::NotEq,
+        BinaryOp::StrictNeq if tuning::COMPARISONS => BinaryConstOp::StrictNotEq,
         _ => return None,
     })
 }
@@ -419,6 +427,12 @@ impl<'a> Compiler<'a> {
                 if self.emit_update_discard_maybe(*op, *arg, span)? {
                     return Ok(());
                 }
+                // Without a use for the old value, `x++` is `++x` and converts it only once.
+                let mark = self.temp_mark();
+                let dst = self.alloc_temp(span)?;
+                self.emit_update_ast(dst, *op, true, *arg, span)?;
+                self.free_temps(mark);
+                return Ok(());
             }
             ExprKind::Assign { op, target, value } => {
                 return self.emit_discard_assign(*target, *op, *value, span);
@@ -677,6 +691,33 @@ impl<'a> Compiler<'a> {
                     _ => Ok(None),
                 }
             }
+            // The value of these is what the local holds afterwards.
+            ExprKind::Update {
+                op,
+                prefix: true,
+                arg,
+            } => {
+                let reg = self.writable_local(unwrap_paren(self.arena, arg))?;
+                if let Some(reg) = reg {
+                    let imm = if op == UpdateOp::Increment { 1 } else { -1 };
+                    self.emit_abci(Opcode::UpdateNumeric, reg, reg, imm, node.span);
+                }
+                Ok(reg)
+            }
+            ExprKind::Assign { op, target, value }
+                if op == AssignOp::Assign || compound_binary(op).is_some() =>
+            {
+                let reg = self.writable_local(unwrap_paren(self.arena, target))?;
+                if reg.is_some() {
+                    self.emit_discard_assign(target, op, value, node.span)?;
+                }
+                Ok(reg)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::BitOr,
+                left,
+                right,
+            } if self.is_int_already(left, right) => self.try_direct_local(left),
             _ => Ok(None),
         }
     }
@@ -699,6 +740,9 @@ impl<'a> Compiler<'a> {
                 .and_then(|_| self.emit_private_has(dst, obj, atom, span));
             self.free_temps(mark);
             return result;
+        }
+        if self.emit_cut(dst, (op, left, right), span)? {
+            return Ok(());
         }
         if let Some(imm) = self.add_imm(op, right) {
             let mark = self.temp_mark();
@@ -782,7 +826,7 @@ impl<'a> Compiler<'a> {
 
     // Subtraction cannot use addition of a negated immediate: the left operand
     // may concatenate strings under + or observe a different coercion hint.
-    pub(super) fn add_imm(&mut self, op: BinaryOp, right: ExprId) -> Option<i8> {
+    pub(crate) fn add_imm(&mut self, op: BinaryOp, right: ExprId) -> Option<i8> {
         if op != BinaryOp::Add {
             return None;
         }
@@ -868,16 +912,7 @@ impl<'a> Compiler<'a> {
                 self.emit_private_get(dst, obj, atom, span)
             }
             MemberProp::Expr(key_expr) => {
-                let mark = self.temp_mark();
-                let obj = self.binary_left_operand(object, key_expr, dst, span)?;
-                let key = if obj == dst {
-                    self.operand_reg(key_expr)?.0
-                } else {
-                    self.operand_reg_or_scratch(key_expr, dst)?
-                };
-                self.emit_abc(Opcode::GetElem, dst, obj, key, span);
-                self.free_temps(mark);
-                Ok(())
+                self.emit_element(dst, (object, key_expr), false, span, span)
             }
         }
     }

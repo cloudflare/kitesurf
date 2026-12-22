@@ -38,10 +38,16 @@ impl Compiler<'_> {
             return self.emit_update_local(dst, reg, imm, prefix, span);
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, None)?;
-        let old = self.alloc_temp(span)?;
+        let lv = self.prepare_lvalue(target, span, self.update_use(ExprId::NONE))?;
+        let old = match self.is_scratch_reg(dst) && !prefix {
+            true => dst,
+            false => self.alloc_temp(span)?,
+        };
         self.load_lvalue(&lv, old, span)?;
-        let new_reg = self.alloc_temp(span)?;
+        let new_reg = match self.is_scratch_reg(dst) && prefix {
+            true => dst,
+            false => self.alloc_temp(span)?,
+        };
         self.emit_update_step(new_reg, old, op, prefix, span)?;
         self.store_lvalue(&lv, new_reg, span)?;
         self.emit_mov(dst, if prefix { new_reg } else { old }, span);
