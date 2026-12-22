@@ -17,16 +17,12 @@ const CACHED_NAMES: usize = 256;
 #[derive(Clone)]
 pub(crate) struct GlobalCache {
     slots: Box<[u32; CACHED_NAMES]>,
-    // Eval can add scopes between a function and the globals. Until one exists, no frame has
-    // to be searched, which matters most when recursion is deep.
-    pub(super) eval_scopes: bool,
 }
 
 impl Default for GlobalCache {
     fn default() -> Self {
         Self {
             slots: Box::new([u32::MAX; CACHED_NAMES]),
-            eval_scopes: false,
         }
     }
 }
@@ -38,9 +34,6 @@ impl Vm {
     pub(super) fn cached_global(&self, chunk: ChunkId, atom_index: u16) -> Option<Value> {
         let body = self.chunks.get(chunk)?.as_resident()?;
         let atom = *body.atoms.get(usize::from(atom_index))?;
-        if self.global_cache.eval_scopes {
-            return None;
-        }
         let slot = self.global_cache.slots[atom.0 as usize % CACHED_NAMES];
         let binding = self.globals.get(slot as usize)?;
         (binding.atom == atom && binding.defined).then_some(binding.value)

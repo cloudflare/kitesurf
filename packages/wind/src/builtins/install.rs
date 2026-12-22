@@ -29,7 +29,7 @@ pub(super) fn global_eval(
     };
     let (source, decode_surrogates) =
         crate::parser::parser_source(&vm.heap.strings.code_units(string));
-    evaluate_script_source_with_placeholders(vm, host, &source, decode_surrogates)
+    crate::vm::cold_ops::indirect_eval(vm, host, &source, decode_surrogates)
 }
 
 /// Compiles and runs a script while caller frames may still be active.
@@ -38,32 +38,16 @@ pub(super) fn evaluate_script_source(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> R<Value> {
-    evaluate_script_source_with_placeholders(vm, host, source, false)
-}
-
-fn evaluate_script_source_with_placeholders(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    source: &str,
-    decode_surrogates: bool,
-) -> R<Value> {
-    let chunk = if let Some(result) =
-        crate::compiler::single_pass::try_compile_script_single_pass_with_placeholders(
-            source,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            decode_surrogates,
-        ) {
+    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
+        source,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+    ) {
         result?
     } else {
-        let program = crate::parser::parse_script_with_placeholders(
-            source,
-            &mut vm.atoms,
-            false,
-            decode_surrogates,
-            vm.proposals,
-        )?;
+        let program =
+            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
         crate::compiler::compile_script(
             &program,
             &mut vm.heap,
@@ -82,7 +66,7 @@ fn evaluate_script_source_with_placeholders(
     })
 }
 
-fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
+pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;

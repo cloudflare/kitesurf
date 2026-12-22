@@ -248,22 +248,6 @@ pub fn parse_script_with_proposals(
     parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
-/// Parses a script whose parser input may carry lone-surrogate placeholders.
-pub(crate) fn parse_script_with_placeholders(
-    source: &str,
-    atoms: &mut AtomTable,
-    strict: bool,
-    decode_surrogates: bool,
-    proposals: bool,
-) -> Result<Program, JsError> {
-    let rules = EvalRules {
-        decode_surrogates,
-        proposals,
-        ..EvalRules::default()
-    };
-    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
-}
-
 /// What direct eval source may name, taken from the code that calls it.
 #[derive(Clone, Default)]
 pub(crate) struct EvalRules {

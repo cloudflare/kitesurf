@@ -1,0 +1,201 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Checks what a script or a global eval declares before any of it takes effect.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
+use crate::error::{ErrorKind, JsError};
+use crate::host::{HostHooks, PropDesc};
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, ObjectId, Value};
+
+use crate::vm::{Vm, property, property_cold};
+
+use super::direct_eval::{already_declared, clear_global_identifier, is_lexical_global};
+
+#[derive(Default)]
+pub(super) struct Declarations {
+    pub lexicals: Vec<Atom>,
+    pub functions: Vec<Atom>,
+    pub vars: Vec<Atom>,
+}
+
+fn declaration_at(code: &[u32], pc: usize) -> Option<(ExtOp, bool, u16)> {
+    let word = *code.get(pc)?;
+    if decode_op(word) != Opcode::Ext {
+        return None;
+    }
+    let op = ExtOp::from_byte(decode_a(word))?;
+    matches!(op, ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex)
+        .then(|| (op, decode_bx(word) == 1, code[pc + 1] as u16))
+}
+
+/// Checks all declarations of the running script when `pc` is the first of them.
+pub(super) fn check_script(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    pc: usize,
+) -> Result<(), JsError> {
+    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        return Ok(());
+    };
+    // Linking has already created the bindings of a module, under names of their own.
+    let module = vm.atoms.resolve(body.name) == Some("module");
+    if module || (pc >= 2 && declaration_at(&body.code, pc - 2).is_some()) {
+        return Ok(());
+    }
+    let mut names = Declarations::default();
+    let mut next = pc;
+    while let Some((op, function, atom)) = declaration_at(&body.code, next) {
+        next += 2;
+        let Some(&atom) = body.atoms.get(usize::from(atom)) else {
+            continue;
+        };
+        if op == ExtOp::DeclareGlobalLex {
+            names.lexicals.push(atom);
+        } else if function {
+            names.functions.push(atom);
+        } else {
+            names.vars.push(atom);
+        }
+    }
+    check(vm, host, &names)
+}
+
+pub(super) fn check(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    names: &Declarations,
+) -> Result<(), JsError> {
+    let Some(global) = vm.global_object.filter(|_| !vm.installing_builtins) else {
+        return Ok(());
+    };
+    for &atom in &names.lexicals {
+        let own = own_descriptor(vm, host, global, atom)?;
+        let fixed = own.is_some_and(|desc| desc.configurable == Some(false));
+        if fixed || is_lexical_global(vm, atom) {
+            return Err(already_declared(vm, atom));
+        }
+    }
+    for &atom in names.functions.iter().chain(&names.vars) {
+        if is_lexical_global(vm, atom) {
+            return Err(already_declared(vm, atom));
+        }
+    }
+    let extensible = vm.heap.header(global).is_extensible();
+    for &atom in &names.functions {
+        let allowed = match own_descriptor(vm, host, global, atom)? {
+            None => extensible,
+            Some(desc) if desc.configurable == Some(true) => true,
+            Some(desc) => desc.writable == Some(true) && desc.enumerable == Some(true),
+        };
+        if !allowed {
+            return Err(cannot_declare(vm, "function", atom));
+        }
+    }
+    for &atom in &names.vars {
+        if !extensible && own_descriptor(vm, host, global, atom)?.is_none() {
+            return Err(cannot_declare(vm, "variable", atom));
+        }
+    }
+    Ok(())
+}
+
+/// Creates the property of a global function. It replaces a getter or an attribute of a property
+/// that may be redefined, unlike a `var`, which leaves an existing property alone.
+pub(super) fn define_function(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    global: ObjectId,
+    atom: Atom,
+    flags: PropertyFlags,
+) -> Result<(), JsError> {
+    let own = own_descriptor(vm, host, global, atom)?;
+    if own.is_none_or(|desc| desc.configurable == Some(true)) {
+        let value = Value::UNDEFINED;
+        property_cold::define_data_property(vm, host, global, atom, value, flags)?;
+        clear_global_identifier(vm, atom);
+    }
+    Ok(())
+}
+
+fn own_descriptor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    global: ObjectId,
+    atom: Atom,
+) -> Result<Option<PropDesc>, JsError> {
+    let key = property::atom_key_value(vm, atom);
+    property::get_own_property_desc(vm, host, Value::from_object(global), key)
+}
+
+fn cannot_declare(vm: &Vm, what: &str, atom: Atom) -> JsError {
+    let name = vm.atoms.resolve(atom).unwrap_or_default();
+    JsError::new(
+        ErrorKind::TypeError,
+        format!("Cannot declare global {what} '{name}'"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    #[test]
+    fn indirect_eval_keeps_its_own_bindings_alive() {
+        let source = "var out = [], run = eval, get, get2, bump; \
+            out.push(run('let a = 4; (function () { return a; })')()); \
+            out.push(run('const b = { v: 1 }; () => b.v')()); \
+            out.push(run('\"use strict\"; var c = 5; (function () { return c; })')()); \
+            run('let n = 1; bump = () => ++n'); bump(); out.push(bump()); \
+            run('let d = 1; get = () => d'); run('let d = 2; get2 = () => d'); \
+            out.push(get(), get2(), typeof a, typeof c); \
+            run('var e = 1; function f() { return e; }'); e = 3; out.push(f(), delete globalThis.e); \
+            out.join()";
+        let expected = "4,1,5,3,1,2,undefined,undefined,3,true";
+        assert_eq!(eval_fresh(source).expect("eval"), expected);
+    }
+
+    #[test]
+    fn indirect_eval_sees_the_global_this() {
+        let source = "function f() { return [(0, eval)('this;'), (0, eval)('(() => this)()'), \
+                (0, eval)('\"use strict\"; let a = 1; this'), eval('this')]; } \
+            f.call('own').map((v) => v === globalThis).join()";
+        assert_eq!(eval_fresh(source).expect("this"), "true,true,true,false");
+    }
+
+    #[test]
+    fn conflicting_declarations_change_nothing() {
+        let source = "let x = 1; var y = 2; var out = []; \
+            for (const code of ['var q; var x;', 'var q; function x() {}']) \
+                try { (0, eval)(code); } catch (e) { out.push(e.name, typeof q); } \
+            out.push(x); out.join()";
+        let expected = "SyntaxError,undefined,SyntaxError,undefined,1";
+        assert_eq!(eval_fresh(source).expect("conflict"), expected);
+    }
+
+    #[test]
+    fn later_scripts_respect_earlier_declarations() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.eval_value("let x = 1; var y = 2; Object.defineProperty(this, 'g', { get() { return 1; }, configurable: true })").expect("first");
+        for source in ["var x", "let x", "let y", "function x() {}", "let q = 1, y"] {
+            let error = engine.eval_value(source).expect_err(source);
+            assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError, "{source}");
+        }
+        let kinds = engine.eval_value("var y; function g() {} typeof q + typeof g + y");
+        let text = kinds.expect("second").as_string().expect("text");
+        let text = engine.realm.vm.heap.strings.to_rust_string_lossy(text);
+        assert_eq!(text, "undefinedfunction2");
+    }
+
+    #[test]
+    fn inherited_setters_do_not_create_globals() {
+        let source = "var log = []; \
+            Object.defineProperty(Object.prototype, 'p', { set(v) { log.push(v); }, get() { return 7; }, configurable: true }); \
+            p = 1; log.push(p, globalThis.hasOwnProperty('p')); log.join()";
+        assert_eq!(eval_fresh(source).expect("setter"), "1,7,false");
+    }
+}

@@ -854,7 +854,7 @@ mod tests {
                 "object,true",
             ),
             (
-                "class C{async *m(){}}; [typeof C.prototype.m.prototype, Object.getPrototypeOf(C.prototype.m.prototype)===Object.getPrototypeOf(async function*(){}.prototype)].join()",
+                "class D{async *m(){}}; [typeof D.prototype.m.prototype, Object.getPrototypeOf(D.prototype.m.prototype)===Object.getPrototypeOf(async function*(){}.prototype)].join()",
                 "object,true",
             ),
             (

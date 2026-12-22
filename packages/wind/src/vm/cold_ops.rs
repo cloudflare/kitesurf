@@ -24,6 +24,9 @@ mod call_spread;
 #[path = "direct_eval.rs"]
 mod direct_eval;
 
+#[path = "global_declarations.rs"]
+mod global_declarations;
+
 #[path = "with_env.rs"]
 mod with_env;
 
@@ -31,7 +34,7 @@ pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
     tdz_error,
 };
-pub(crate) use direct_eval::sync_global_definition;
+pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
@@ -614,15 +617,18 @@ fn run_ext(
                 Ok(atom) => atom,
                 Err(error) => return error_outcome(vm, instr_pc, error),
             };
-            let declared = if op == ExtOp::DeclareGlobalLex {
-                direct_eval::declare_global_lexical(vm, host, atom)
-            } else {
+            let checked = global_declarations::check_script(vm, host, chunk, instr_pc as usize);
+            let declared = checked.and_then(|()| {
+                if op == ExtOp::DeclareGlobalLex {
+                    direct_eval::declare_global_lexical(vm, atom);
+                    return Ok(());
+                }
                 direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
-            };
-            if let Err(error) = declared {
-                return error_outcome(vm, instr_pc, error);
+            });
+            match declared {
+                Ok(()) => ExtOutcome::Continue,
+                Err(error) => error_outcome(vm, instr_pc, error),
             }
-            ExtOutcome::Continue
         }
         ExtOp::NewClosure => {
             let frame_index = vm.frames.len().saturating_sub(1);

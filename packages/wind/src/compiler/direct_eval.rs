@@ -220,6 +220,10 @@ impl Program {
         let eval_frame = c.push_scope_frame(0);
         c.ctx_mut().func_scope = eval_frame;
         let span = Span::default();
+        // Only an indirect eval has no caller whose `this` it sees. It is called with its own.
+        if !bindings.iter().any(|binding| binding.atom == c.atom_this) {
+            c.bind_local(c.atom_this, BindingKind::Param, 0, 0, false, false)?;
+        }
         let all = collect_function_vars(arena, stmts, sloppy);
         let real = collect_function_vars(arena, stmts, false);
         if strict {

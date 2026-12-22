@@ -8,20 +8,17 @@ use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
-use crate::shape::{DictObject, PropertyFlags};
-use crate::value::{ChunkId, ShapeId, SymbolId, Value};
+use crate::shape::PropertyFlags;
+use crate::value::{ChunkId, SymbolId, Value};
 
-use crate::vm::eval_scope::parse_eval_scope;
-use crate::vm::frame::{CallFrame, FRAME_IS_INVOKE, FRAME_IS_STRICT};
+use crate::parser::ast::Program;
+use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
+use crate::vm::frame::FRAME_IS_STRICT;
 use crate::vm::{call, iter, property, property_cold, upvalue, CallOutcome, ExtOutcome, Vm};
 
+use super::global_declarations;
 use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
 
-const EVAL_LEX_SCOPE_PREFIX: &str = "\u{1}ks-eval-lex-scope|";
-const EVAL_STATE_PREFIX: &str = "\u{1}ks-eval-state|";
-
-#[rustfmt::skip]
-fn last_chunk(vm: &Vm) -> Option<ChunkId> { vm.frames.last().map(|f| f.chunk) }
 #[rustfmt::skip]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| vm.atoms.resolve(b.name) == Some(name))
@@ -30,70 +27,6 @@ fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
 fn is_eval_chunk(vm: &mut Vm) -> bool {
     vm.frames.last().copied().is_some_and(|f| chunk_named(vm, f.chunk, "eval"))
 }
-#[rustfmt::skip]
-fn is_indirect_eval_frame(vm: &Vm, frame: CallFrame) -> bool {
-    if !frame.has_flag(FRAME_IS_INVOKE) || !chunk_named(vm, frame.chunk, "script") { return false; }
-    vm.global_object.is_none_or(|g| vm.regs.get(frame.reg_base as usize).copied().and_then(Value::as_object) == Some(g))
-}
-#[rustfmt::skip]
-fn is_indirect_eval_script(vm: &Vm) -> bool {
-    vm.frames.len() > 1 && vm.frames.last().copied().is_some_and(|f| is_indirect_eval_frame(vm, f))
-}
-#[rustfmt::skip]
-fn scope_object_id(vm: &mut Vm, key: Atom) -> Option<crate::value::ObjectId> {
-    vm.global_binding(key).and_then(|b| b.value.as_object())
-}
-#[rustfmt::skip]
-fn alloc_scope_object(vm: &mut Vm) -> Option<crate::value::ObjectId> {
-    let raw = vm.heap.alloc_dict(DictObject::new());
-    let mut h = ObjHeader::new(ObjectKind::Ordinary);
-    h.shape = ShapeId::DICT; h.aux = raw.raw(); h.proto = None;
-    Some(vm.rooted_alloc_object(SlabClass::Class3, h))
-}
-#[rustfmt::skip]
-fn eval_key(vm: &mut Vm, prefix: &str, chunk: ChunkId) -> Atom {
-    vm.atoms.intern(&format!("{prefix}{}", chunk.0.get()))
-}
-#[rustfmt::skip]
-fn eval_lex_scope(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId> {
-    let key = eval_key(vm, EVAL_LEX_SCOPE_PREFIX, chunk);
-    scope_object_id(vm, key)
-}
-#[rustfmt::skip]
-fn ensure_eval_lex_scope(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId> {
-    if let Some(id) = eval_lex_scope(vm, chunk) { return Some(id); }
-    vm.global_cache.eval_scopes = true;
-    let value = Value::from_object(alloc_scope_object(vm)?);
-    let key = eval_key(vm, EVAL_LEX_SCOPE_PREFIX, chunk);
-    vm.declare_global(key, value, true);
-    value.as_object()
-}
-#[rustfmt::skip]
-fn scope_get(vm: &Vm, id: crate::value::ObjectId, atom: Atom) -> Option<Value> {
-    let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT { return None; }
-    vm.heap.dicts.get_raw(h.aux)?.get(atom).map(|e| e.value)
-}
-#[rustfmt::skip]
-fn scope_set(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom, value: Value) -> bool {
-    let h = vm.heap.header(id);
-    if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT { return false; }
-    let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) else { return false; };
-    dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
-    true
-}
-#[rustfmt::skip]
-fn ephemeral_binding(vm: &mut Vm, atom: Atom) -> Option<(crate::value::ObjectId, Value)> {
-    if !vm.global_cache.eval_scopes { return None; }
-    for index in (0..vm.frames.len()).rev() {
-        let frame = vm.frames[index];
-        if !is_indirect_eval_frame(vm, frame) { continue; }
-        let Some(scope) = eval_lex_scope(vm, frame.chunk) else { continue; };
-        if let Some(value) = scope_get(vm, scope, atom) { return Some((scope, value)); }
-    }
-    None
-}
-
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
 
@@ -140,13 +73,6 @@ pub(crate) fn lookup_global(
         let value = property::get_property(vm, host, namespace, prop_atom)?;
         return Ok(GlobalLookup::Value(value));
     }
-    if let Some((_, value)) = ephemeral_binding(vm, atom) {
-        return Ok(if value.is_empty() {
-            GlobalLookup::Tdz
-        } else {
-            GlobalLookup::Value(value)
-        });
-    }
     if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
         && let Some(binding) = vm.global_binding(atom)
     {
@@ -171,121 +97,67 @@ pub(crate) fn is_global_object(vm: &Vm, value: Value) -> bool {
     matches!((value.as_object(), vm.global_object), (Some(id), Some(global)) if id == global)
 }
 
-#[rustfmt::skip]
-fn eval_state_scope(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId> {
-    let key = eval_key(vm, EVAL_STATE_PREFIX, chunk);
-    scope_object_id(vm, key)
+pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
+    let name = global_name(vm, atom);
+    JsError::new(
+        ErrorKind::SyntaxError,
+        format!("Identifier '{name}' has already been declared"),
+    )
 }
-#[rustfmt::skip]
-fn eval_state_scope_init(vm: &mut Vm, chunk: ChunkId) -> Option<crate::value::ObjectId> {
-    if let Some(id) = eval_state_scope(vm, chunk) { return Some(id); }
-    let value = Value::from_object(alloc_scope_object(vm)?);
-    let key = eval_key(vm, EVAL_STATE_PREFIX, chunk);
-    vm.declare_global(key, value, true);
-    value.as_object()
-}
-#[rustfmt::skip]
-fn record_eval_created(vm: &mut Vm, atom: Atom) {
-    let Some(frame) = vm.frames.last().copied() else { return; };
-    let Some(state) = eval_state_scope_init(vm, frame.chunk) else { return; };
-    scope_set(vm, state, atom, Value::TRUE);
-}
-#[rustfmt::skip]
-fn rollback_eval_created(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let Some(frame) = vm.frames.last().copied() else { return; };
-    let Some(state) = eval_state_scope(vm, frame.chunk) else { return; };
-    let Some(global) = vm.global_object else { return; };
-    let aux = vm.heap.header(state).aux;
-    let atoms: Vec<Atom> = vm.heap.dicts.get_raw(aux).map(|d| d.iter().map(|e| e.atom).collect()).unwrap_or_default();
-    for atom in atoms {
-        let _ = property::delete_property(vm, host, Value::from_object(global), atom);
-        clear_global_identifier(vm, atom);
-    }
-}
-#[rustfmt::skip]
-pub(crate) fn declare_global_lexical(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom) -> Result<(), JsError> {
-    if is_indirect_eval_script(vm) {
-        let Some(chunk) = last_chunk(vm) else { return Ok(()); };
-        let Some(scope) = ensure_eval_lex_scope(vm, chunk) else { return Ok(()); };
-        if scope_get(vm, scope, atom).is_none() { scope_set(vm, scope, atom, Value::EMPTY); }
-        return Ok(());
-    }
-    if let Some(global) = vm.global_object {
-        let key = property::atom_key_value(vm, atom);
-        if let Some(desc) = property::get_own_property_desc(vm, host, Value::from_object(global), key)?
-            && desc.configurable == Some(false) {
-            let name = global_name(vm, atom);
-            return Err(JsError::new(ErrorKind::SyntaxError, format!("Identifier '{name}' has already been declared")));
-        }
-    }
+/// Creates a global lexical binding. `global_declarations::check` has found no conflict.
+pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom) {
     let marker = lexical_marker(atom);
-    if vm.global_binding(marker).is_none() { vm.declare_global(marker, Value::UNDEFINED, true); }
-    if !vm.global_binding(atom).is_some_and(|b| b.defined) { vm.declare_global(atom, Value::EMPTY, false); }
-    Ok(())
+    if vm.global_binding(marker).is_none() {
+        vm.declare_global(marker, Value::UNDEFINED, true);
+    }
+    if !vm.global_binding(atom).is_some_and(|b| b.defined) {
+        vm.declare_global(atom, Value::EMPTY, false);
+    }
 }
-#[rustfmt::skip]
-pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, function: bool) -> Result<(), JsError> {
-    let indirect = is_indirect_eval_script(vm);
-    let eval_ctx = indirect || is_eval_chunk(vm);
-    if indirect && vm.frames.last().is_some_and(|f| f.has_flag(FRAME_IS_STRICT)) {
-        let Some(chunk) = last_chunk(vm) else { return Ok(()); };
-        let Some(scope) = ensure_eval_lex_scope(vm, chunk) else { return Ok(()); };
-        if scope_get(vm, scope, atom).is_none() { scope_set(vm, scope, atom, Value::UNDEFINED); }
-        return Ok(());
-    }
-    if eval_ctx && is_lexical_global(vm, atom) {
-        let name = global_name(vm, atom);
-        rollback_eval_created(vm, host);
-        return Err(JsError::new(ErrorKind::SyntaxError, format!("Identifier '{name}' has already been declared")));
-    }
-    // A function replaces a property it cannot write to. A var leaves every existing one alone.
-    if eval_ctx && function && let Some(global) = vm.global_object {
-        let key = property::atom_key_value(vm, atom);
-        let desc = property::get_own_property_desc(vm, host, Value::from_object(global), key)?;
-        if let Some(desc) = desc && desc.writable != Some(true) {
-            if desc.configurable == Some(false) {
-                rollback_eval_created(vm, host);
-                return Err(JsError::new(ErrorKind::TypeError, "cannot declare restricted global property"));
-            }
-            let _ = property_cold::define_data_property(vm, host, global, atom, Value::UNDEFINED, PropertyFlags::DEFAULT)?;
-            clear_global_identifier(vm, atom);
-        }
-    }
+
+/// Creates a global `var` or function that `global_declarations::check` has allowed.
+pub(crate) fn declare_global_var(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    atom: Atom,
+    function: bool,
+) -> Result<(), JsError> {
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
         if vm.global_binding(atom).is_none_or(|b| !b.defined) {
             vm.declare_hidden(atom, Value::UNDEFINED);
         }
         return Ok(());
     }
-    if vm.global_binding(atom).is_some_and(|b| b.defined) { return Ok(()); }
+    let flags = if is_eval_chunk(vm) {
+        PropertyFlags::DEFAULT
+    } else {
+        GLOBAL_VAR_FLAGS
+    };
+    if function && let Some(global) = vm.global_object {
+        global_declarations::define_function(vm, host, global, atom, flags)?;
+    }
+    if vm.global_binding(atom).is_some_and(|b| b.defined) {
+        return Ok(());
+    }
     let mut value = Value::UNDEFINED;
     if let Some(global) = vm.global_object {
         let key = property::atom_key_value(vm, atom);
-        if let Some(desc) = property::get_own_property_desc(vm, host, Value::from_object(global), key)? {
+        let target = Value::from_object(global);
+        if let Some(desc) = property::get_own_property_desc(vm, host, target, key)? {
             // Every read of a getter has to call it, so its value must not be kept.
-            if desc.get.is_some() || desc.set.is_some() { return Ok(()); }
+            if desc.get.is_some() || desc.set.is_some() {
+                return Ok(());
+            }
             value = desc.value.unwrap_or(Value::UNDEFINED);
-        } else {
-            if !vm.heap.header(global).is_extensible() {
-                rollback_eval_created(vm, host);
-                return Err(JsError::new(ErrorKind::TypeError, "cannot define global property"));
-            }
-            let flags = if eval_ctx { PropertyFlags::DEFAULT } else { GLOBAL_VAR_FLAGS };
-            if !property_cold::define_data_property(vm, host, global, atom, Value::UNDEFINED, flags)? {
-                rollback_eval_created(vm, host);
-                return Err(JsError::new(ErrorKind::TypeError, "cannot define global property"));
-            }
-            if eval_ctx { record_eval_created(vm, atom); }
+        } else if !property_cold::define_data_property(vm, host, global, atom, value, flags)? {
+            return Err(property::type_error("cannot define global property"));
         }
-    } else if eval_ctx {
-        record_eval_created(vm, atom);
     }
     vm.declare_global(atom, value, true);
     Ok(())
 }
 #[rustfmt::skip]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
-    if let Some((scope, _)) = ephemeral_binding(vm, atom) { return Ok(scope_set(vm, scope, atom, value)); }
     if is_lexical_global(vm, atom) { vm.declare_global(atom, value, true); return Ok(true); }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
         vm.declare_hidden(atom, value);
@@ -333,7 +205,12 @@ fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     let on_window = vm
         .global_object
         .is_some_and(|global| property::is_window_backed(vm, global, atom));
-    if on_window {
+    // A write can also end in a setter that the global inherits, and then creates no property.
+    let elsewhere = vm.global_object.is_some_and(|global| {
+        vm.heap.kind_of(global) == ObjectKind::Ordinary
+            && property::own_private(vm, global, atom).is_none_or(|(flags, ..)| flags.is_accessor())
+    });
+    if on_window || elsewhere {
         clear_global_identifier(vm, atom);
     } else {
         vm.declare_global(atom, value, true);
@@ -364,8 +241,68 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some("eval"))
 }
 
+/// Checks the names that sloppy eval code adds to the globals and creates its functions.
+fn declare_eval_functions(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    program: &Program,
+) -> Result<(), JsError> {
+    if program.strict {
+        return Ok(());
+    }
+    let functions = top_function_names(program);
+    let mut vars = program.eval_declared_names();
+    vars.retain(|name| !functions.contains(name));
+    let names = global_declarations::Declarations {
+        lexicals: Vec::new(),
+        functions,
+        vars: vars.to_vec(),
+    };
+    global_declarations::check(vm, host, &names)?;
+    if let Some(global) = vm.global_object {
+        for &atom in &names.functions {
+            let flags = PropertyFlags::DEFAULT;
+            global_declarations::define_function(vm, host, global, atom, flags)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
+/// belong to the code itself, and only sloppy `var` and functions become globals.
+pub(crate) fn indirect_eval(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: &str,
+    decode_surrogates: bool,
+) -> Result<Value, JsError> {
+    let rules = crate::parser::EvalRules {
+        decode_surrogates,
+        proposals: vm.proposals,
+        ..Default::default()
+    };
+    let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
+    declare_eval_functions(vm, host, &program)?;
+    let scope = EvalScope {
+        script: true,
+        ..EvalScope::default()
+    };
+    let chunk = program
+        .compile_direct_eval(&mut vm.heap, &mut vm.atoms, &mut vm.chunks, &scope, false)
+        .map_err(crate::parser::PError::into_inner)?;
+    let base = vm.enter_roots();
+    let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
+    vm.root_temp(closure);
+    let this = vm
+        .global_object
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let result = vm.call_value(closure, this, &[], host);
+    vm.exit_roots(base);
+    result
+}
+
 #[rustfmt::skip]
-fn top_function_names(program: &crate::parser::ast::Program) -> Vec<Atom> {
+fn top_function_names(program: &Program) -> Vec<Atom> {
     use crate::parser::ast::StmtKind;
     let arena = &program.arena;
     let mut out = Vec::new();
@@ -507,51 +444,8 @@ pub(super) fn direct_eval(
             proposals: vm.proposals,
         };
         let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, strict, rules)?;
-        if !program.strict && eval_scope.script {
-            let declared = program.eval_declared_names();
-            for &atom in &declared {
-                if is_lexical_global(vm, atom) {
-                    let name = global_name(vm, atom);
-                    return Err(JsError::new(
-                        ErrorKind::SyntaxError,
-                        format!("Identifier '{name}' has already been declared"),
-                    ));
-                }
-                let Some(global) = vm.global_object else {
-                    break;
-                };
-                let key = property::atom_key_value(vm, atom);
-                if let Ok(Some(desc)) =
-                    property::get_own_property_desc(vm, host, Value::from_object(global), key)
-                    && desc.configurable == Some(false)
-                    && desc.writable != Some(true)
-                {
-                    return Err(JsError::new(
-                        ErrorKind::TypeError,
-                        "cannot declare restricted global property",
-                    ));
-                }
-            }
-            for atom in top_function_names(&program) {
-                let Some(global) = vm.global_object else {
-                    break;
-                };
-                let key = property::atom_key_value(vm, atom);
-                if let Ok(Some(desc)) =
-                    property::get_own_property_desc(vm, host, Value::from_object(global), key)
-                    && desc.configurable == Some(true)
-                    && (desc.writable != Some(true) || desc.enumerable != Some(true))
-                {
-                    let _ = property_cold::define_data_property(
-                        vm,
-                        host,
-                        global,
-                        atom,
-                        desc.value.unwrap_or(Value::UNDEFINED),
-                        PropertyFlags::DEFAULT,
-                    );
-                }
-            }
+        if eval_scope.script {
+            declare_eval_functions(vm, host, &program)?;
         }
         let chunk = program
             .compile_direct_eval(
