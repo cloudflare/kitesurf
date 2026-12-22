@@ -67,11 +67,7 @@ pub(crate) fn atom_text_is(vm: &Vm, atom: Atom, name: &str) -> bool {
     vm.atoms.resolve(atom).is_some_and(|text| text == name)
 }
 pub(crate) fn atom_key(vm: &mut Vm, atom: Atom) -> Value {
-    if let Some(symbol) = atom.symbol_id() {
-        return Value::from_symbol(symbol);
-    }
-    let text = vm.atoms.resolve(atom).unwrap_or("").to_owned();
-    sval(vm, &text)
+    crate::vm::atom_key_value(vm, atom)
 }
 pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);

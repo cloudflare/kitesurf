@@ -25,6 +25,7 @@ pub(crate) use ordered::{Entry, MapData, SetData};
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
 
+use crate::atom::Atom;
 use crate::gc::RootStack;
 use crate::host::{HostHandle, HostHooks};
 use crate::shape::{DictObject, ShapeTable};
@@ -299,6 +300,8 @@ pub struct Heap {
     pub(crate) bump_end: [u32; 4],
     pub(crate) allocs_since_gc: [u32; 4],
     pub(crate) strings: StringArena,
+    /// Strings made from property names. A collection may free them, so it empties this.
+    pub(crate) key_strings: FxHashMap<Atom, StringId>,
     pub shapes: ShapeTable,
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) bigints: Arena<BigInt>,
@@ -348,6 +351,7 @@ impl Heap {
             bump_end: [0; 4],
             allocs_since_gc: [0; 4],
             strings: StringArena::new(),
+            key_strings: FxHashMap::default(),
             shapes: ShapeTable::new(),
             symbols: Arena::new(),
             bigints: Arena::new(),

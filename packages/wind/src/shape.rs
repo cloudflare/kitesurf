@@ -593,7 +593,7 @@ impl DictObject {
     }
 
     /// Iterates live entries in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = &DictEntry> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DictEntry> {
         self.entries
             .iter()
             .filter(|entry| entry.atom != REMOVED_ATOM)
