@@ -702,7 +702,9 @@ pub(super) fn split_fragment(
         };
         let child_top = frag_flow + axis.child_offset(old_extent, child.border_rect);
         let child_bottom = overflow.bottom_of(child_id, child_top + axis.extent(child.border_rect));
-        let at_break = cut.forced && continues_after(tree, child_id, child_top, cut_flow, axis);
+        let at_break = cut.forced
+            && (child_top >= cut_flow - EPS
+                || continues_after(tree, child_id, child_top, cut_flow, axis));
         if child_bottom <= cut_flow + EPS && !at_break {
             top_children.push(child_id);
         } else if child_top >= cut_flow - EPS {
