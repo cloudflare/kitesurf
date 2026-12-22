@@ -266,6 +266,7 @@ const frameBitmapDeliveryGate = createFrameBitmapDeliveryGate(applyFrameBitmap);
 function withNavigationCookies(message: UpstreamMessage): UpstreamMessage {
   const navigates =
     message.event === "kitesurf.formSubmitNavigate" ||
+    message.event === "kitesurf.traverseHistory" ||
     (message.event === "kitesurf.navigatedWithinDocument" && message.params.kind === "navigate");
   if (!navigates) return message;
   const cookieWrites = state.drainCookieWrites();
@@ -4285,7 +4286,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         // History and origin checks use the committed document URL, not the
         // page URL a cross-document navigation may already have advanced.
         getDocumentUrl: () => state.documentUrl || state.pageUrl,
-        setCurrentUrl: (newUrl, kind, historyDelta) => {
+        history: navigateOptions?.history,
+        // The document asked for can replace this one, so ask after the running script, as for
+        // a navigation below.
+        traverseHistory: (delta) => {
+          const request = { event: "kitesurf.traverseHistory", params: { delta } } as const;
+          nativeSetTimeout(() => runAfterPendingReply(() => sendUpstreamEvent(request)), 0);
+        },
+        setCurrentUrl: (newUrl, kind, history) => {
           if (typeof newUrl !== "string" || newUrl.length === 0) return;
           const previous = state.pageUrl;
           if (startupCdpDebug) {
@@ -4314,25 +4322,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           // traversal, even between entries that share a URL.
           const movesHistory = kind === "pushState" || kind === "traverse";
           if (previous !== newUrl || kind === "navigate" || movesHistory) {
-            const samePage = previous.split("#")[0] === newUrl.split("#")[0];
             const navigationType =
-              kind === "hash" || kind === "hashReplace" || (kind === "traverse" && samePage)
+              kind === "hash" || kind === "hashReplace" || kind === "traverse"
                 ? "fragment"
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
                   : "other";
             const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
               try {
-                sendUpstreamEvent({
-                  event: "kitesurf.navigatedWithinDocument",
-                  params: {
-                    url: nav.url,
-                    navigationType: nav.navigationType,
-                    kind: nav.kind,
-                    previousUrl: nav.previousUrl,
-                    ...(nav.historyDelta ? { historyDelta: nav.historyDelta } : {}),
-                  },
-                });
+                sendUpstreamEvent({ event: "kitesurf.navigatedWithinDocument", params: nav });
               } catch {}
             };
             const navEvent: SameDocumentNavigationEvent = {
@@ -4340,7 +4338,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               navigationType,
               kind,
               previousUrl: previous,
-              ...(historyDelta ? { historyDelta } : {}),
+              ...(typeof history === "number" ? { historyDelta: history } : {}),
+              ...(typeof history === "string" ? { historyHandling: history } : {}),
             };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.
@@ -4481,6 +4480,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     installGlobals(state.document, state.window, built, {
       resourceTimings,
       crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
+      navigationType: navigateOptions?.navigationType,
     });
     startParserStylePreloads(startupScan.preloadLinks);
     preinstallStaticIframes(startupScan.iframes);
@@ -4887,7 +4887,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
-    scrollToFragment(state.pageUrl);
+    const historyEntry = navigateOptions?.history?.entries[navigateOptions.history.index];
+    if (historyEntry?.scrollRestoration !== "manual") scrollToFragment(state.pageUrl);
     markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
@@ -6493,6 +6494,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           contentHeight: content.height,
         } satisfies QueryDomResult<"layoutMetrics">;
       }
+      case "historyEntries":
+        return ksInternals.historyEntries?.() ?? {};
       case "traverseHistory":
         return await queryDomTraverseHistory(queryArgs);
       case "describeNode":

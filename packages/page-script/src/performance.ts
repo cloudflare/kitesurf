@@ -64,6 +64,7 @@ export interface PerformanceTimelineHost {
   domException: new (message: string, name: string) => Error;
   /** Document URL backing the navigation entry name. */
   navigationUrl: string;
+  navigationType?: "reload" | "back_forward"; // absent for "navigate"
   /** Page EventTarget constructor, so `performance` is a real EventTarget in the page realm. */
   EventTarget: new () => PerformanceEventTarget;
 }
@@ -210,7 +211,7 @@ export function installPerformanceTimeline(
   }
 
   class PerformanceNavigationTiming extends PerformanceEntry {
-    readonly type: string = "navigate";
+    readonly type: string;
     readonly redirectCount: number = 0;
     readonly initiatorType: string = "navigation";
     readonly nextHopProtocol: string = "";
@@ -237,8 +238,9 @@ export function installPerformanceTimeline(
     readonly domComplete: number = 0;
     readonly loadEventStart: number = 0;
     readonly loadEventEnd: number = 0;
-    constructor(name: string) {
+    constructor(name: string, type = "navigate") {
       super(name, "navigation", 0, 0);
+      this.type = type;
     }
     toJSON(): EntryJSON {
       return {
@@ -428,7 +430,11 @@ export function installPerformanceTimeline(
     unloadEventEnd: 0,
     unloadEventStart: 0,
   };
-  const navigation = { type: 0, redirectCount: 0 };
+  const legacyType = { reload: 1, back_forward: 2 };
+  const navigation = {
+    type: host.navigationType ? legacyType[host.navigationType] : 0,
+    redirectCount: 0,
+  };
   // The legacy timing/navigation objects are still serialized by performance.toJSON().
   Object.defineProperty(timing, "toJSON", {
     value: (): Record<string, number> => ({ ...timing }),
@@ -1017,7 +1023,8 @@ export function installPerformanceTimeline(
   };
 
   try {
-    appendEntry(pageTimeline, new PerformanceNavigationTiming(host.navigationUrl));
+    const entry = new PerformanceNavigationTiming(host.navigationUrl, host.navigationType);
+    appendEntry(pageTimeline, entry);
   } catch {}
   for (const resourceTiming of resourceTimings) {
     const startTime =

@@ -6,6 +6,7 @@
 
 import type {
   ConsoleEntry,
+  DocumentHistory,
   ExceptionEntry,
   JsWindowDrain,
   PackedException,
@@ -93,6 +94,10 @@ export interface NavigateOptions {
   // The tab's sessionStorage area for the document's origin (engine target.ts), absent whenever
   // localStorage is: its storage then stays in the isolate too.
   sessionStorage?: Array<[string, string]>;
+  // What this document may know of the tab's session history. Absent for a child frame, which
+  // keeps a list of its own and cannot move the tab.
+  history?: DocumentHistory;
+  navigationType?: "reload" | "back_forward"; // absent for any other navigation
   // The effective iframe sandbox restrictions for this document, already intersected with its
   // ancestors. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
@@ -142,12 +147,17 @@ export interface ModuleLoadError {
   readonly message: string;
 }
 
+export type HistoryHandling = "replace" | "reload";
+
 export interface SameDocumentNavigationEvent {
   url: string;
   navigationType: "fragment" | "historyApi" | "other";
   kind: string;
   previousUrl: string;
   historyDelta?: number; // how many entries a traversal (kind "traverse") moved
+  // What a cross-document navigation (kind "navigate") does to the current entry. It adds an
+  // entry when absent.
+  historyHandling?: HistoryHandling;
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -486,6 +496,9 @@ export interface UpstreamEvents {
   "kitesurf.navigatedWithinDocument": SameDocumentNavigationEvent & {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
+  // A script's history.go to an entry of another document, which only the engine can load.
+  // `cookieWrites` as for a navigation.
+  "kitesurf.traverseHistory": { delta: number; cookieWrites?: string[] };
   "kitesurf.paintDirty": Record<never, never>;
   // The scene NavigateOptions.earlyScene asks for. The engine streams it as the document's first
   // frame, since the navigation does not return until the document's scripts have run.

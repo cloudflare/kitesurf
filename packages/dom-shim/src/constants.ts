@@ -37,6 +37,9 @@ export const MAX_SCROLL_CHAIN_HOPS = 64;
 // The engine's list behind Page.getNavigationHistory has the same limit (cdp/page.ts). Change both
 // together, or the engine drops an entry that the page can still go back to.
 export const MAX_SESSION_HISTORY_ENTRIES = 50;
+// The history states a document hands the engine, in code units; the oldest ones past it are
+// left out. The engine keeps no more than this for a whole tab (cdp/session-history.ts).
+export const MAX_HISTORY_STATE_UNITS = 4 * 1024 * 1024;
 
 export const DOCUMENT_POSITION_DISCONNECTED = 0x01;
 export const DOCUMENT_POSITION_PRECEDING = 0x02;

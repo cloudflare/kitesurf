@@ -38,7 +38,7 @@ test("history-shim-probe", async ({ page }) => {
 })`);
   expect(initial.hasHistory, "window.history exists").toBe(true);
   expect(initial.state, "initial state is null").toBeNull();
-  expect(initial.length, "initial length is 1").toBe(1);
+  expect(initial.length, "the tab's about:blank entry counts").toBe(2);
   expect(initial.scrollRestoration, "scrollRestoration default").toBe("auto");
 
   const afterPush = await evalIt(`(function() {
@@ -51,7 +51,7 @@ test("history-shim-probe", async ({ page }) => {
   };
 })()`);
   expect(afterPush.state, "state after pushState").toEqual({ page: 1 });
-  expect(afterPush.length, "length after pushState").toBe(2);
+  expect(afterPush.length, "length after pushState").toBe(3);
   expect(afterPush.pathname, "pathname after pushState").toBe("/active");
   expect(
     afterPush.href.endsWith("/active"),
@@ -67,7 +67,7 @@ test("history-shim-probe", async ({ page }) => {
   };
 })()`);
   expect(afterReplace.state, "state after replaceState").toEqual({ page: 2 });
-  expect(afterReplace.length, "length unchanged after replaceState").toBe(2);
+  expect(afterReplace.length, "length unchanged after replaceState").toBe(3);
   expect(afterReplace.pathname, "pathname after replaceState").toBe("/completed");
 
   const afterBack = await evalIt(`(async function() {

@@ -18,7 +18,7 @@ import {
   emitInputNavigationStarted,
   formPostContentType,
   initiatorOriginOf,
-  recordNavigationHistory,
+  recordDocumentEntry,
 } from "./page.ts";
 import { applyCookieWrites } from "./runtime.ts";
 import { terminalSceneWheelQueue } from "./scene-stream.ts";
@@ -753,7 +753,7 @@ async function maybeFollowAnchor(
   if (typeof hashNavigateTo === "string" && hashNavigateTo.length > 0) {
     const target = pickTarget(ctx, sessionId);
     if (!target || !isFragmentChange(target, hashNavigateTo)) return;
-    if (target.url !== hashNavigateTo) recordNavigationHistory(target, hashNavigateTo, "link");
+    if (target.url !== hashNavigateTo) recordDocumentEntry(target, hashNavigateTo);
     target.url = hashNavigateTo;
     const main = target.frames.get(target.frameId);
     if (main) {

@@ -552,6 +552,7 @@ export interface InstallGlobalsOptions {
   resourceTimings?: readonly ResourceTimingSeed[];
   /** Whether this navigation's COOP/COEP headers made the document cross-origin isolated. */
   crossOriginIsolated?: boolean;
+  navigationType?: "reload" | "back_forward"; // absent for any other navigation
 }
 
 export function installGlobals(
@@ -2127,6 +2128,7 @@ export function installGlobals(
           domException: ksGlobal.DOMException ?? TypeError,
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
+          navigationType: options.navigationType,
           EventTarget: ksGlobal.EventTarget,
         },
         options.resourceTimings ?? [],

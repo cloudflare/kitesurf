@@ -114,7 +114,7 @@ for (const [name, move] of Object.entries(MOVERS)) {
     const reported: string[] = [];
     cdp.on("Page.navigatedWithinDocument", (e: Protocol.Page.NavigatedWithinDocumentEvent) => {
       const { pathname, hash } = new URL(e.url);
-      reported.push(pathname + hash);
+      reported.push(`${e.navigationType} ${pathname}${hash}`);
     });
     cdp.on("Page.frameNavigated", (e: Protocol.Page.FrameNavigatedEvent) => {
       reported.push(`loaded ${e.frame.url}`);
@@ -124,11 +124,11 @@ for (const [name, move] of Object.entries(MOVERS)) {
     for (const { delta, lands, events } of MOVES) {
       const from = logged;
       await move(page, cdp, delta);
-      await expect.poll(() => read(page, from)).toEqual({ ...lands, length: 4, events });
+      await expect.poll(() => read(page, from)).toEqual({ ...lands, length: 5, events });
       await expect.poll(() => currentEntry(cdp)).toBe(lands.at);
       logged = from + events.length;
     }
-    expect(reported).toEqual(MOVES.map(({ lands }) => lands.at));
+    expect(reported).toEqual(MOVES.map(({ lands }) => `fragment ${lands.at}`));
   });
 }
 
@@ -163,23 +163,179 @@ test("back leaves the scroll position to a page that took it over", async ({ pag
   await expect.poll(() => page.evaluate(() => [location.pathname, scrollY])).toEqual([LOADED, 50]);
 });
 
-test("back loads an entry of another document, or one from before a reload", async ({ page }) => {
-  const mark = () =>
-    page.evaluate(() => {
-      (globalThis as HistoryPage).__log = [];
-    });
-  const seen = () =>
-    page.evaluate(() => [location.href, (globalThis as HistoryPage).__log !== undefined]);
-
+test("a reload keeps the entries, and back moves inside the new document", async ({ page }) => {
   await page.goto(PAGE, LOAD);
-  await page.evaluate(() => history.pushState(null, "", "#pushed"));
-  await page.goto(OTHER, LOAD);
-  await mark();
-  await page.goBack(LOAD);
-  expect(await seen()).toEqual([`${PAGE}#pushed`, false]);
-
+  await page.evaluate(() => {
+    document.body.innerHTML = '<div style="height:3000px"></div>';
+    history.scrollRestoration = "manual";
+    history.replaceState({ n: 0, at: new Date(0) }, "");
+    history.pushState({ n: 1 }, "", "#1");
+    history.scrollRestoration = "auto";
+  });
   await page.reload(LOAD);
-  await mark();
-  await page.goBack(LOAD);
-  expect(await seen()).toEqual([PAGE, false]);
+  const seen = await page.evaluate(async () => {
+    const entry = () => [location.hash, history.state?.n, history.scrollRestoration];
+    const before = [history.length, ...entry()];
+    const popped = new Promise<unknown>((resolve) => {
+      addEventListener("popstate", (event) => resolve(event.state), { once: true });
+    });
+    history.back();
+    const state = (await popped) as { n: number; at: Date };
+    const [navigation] = performance.getEntriesByType("navigation");
+    return {
+      before,
+      after: [history.length, ...entry()],
+      popped: [state.n, state.at instanceof Date && state.at.getTime()],
+      type: (navigation as PerformanceNavigationTiming).type,
+    };
+  });
+  expect(seen).toEqual({
+    before: [3, "#1", 1, "auto"],
+    after: [3, "", 0, "manual"],
+    popped: [0, 0],
+    type: "reload",
+  });
+});
+
+const doc = (body: string, origin = "https://ks.invalid") =>
+  `${origin}/__fixtures/policy-doc.html?body=${encodeURIComponent(body)}`;
+
+// Notes what happens to a document in the tab's sessionStorage, which outlives it. The tall
+// element lets the page scroll.
+const noting = (name: string) =>
+  doc(`<div style="height:3000px"></div><script>
+    document.title = "${name}";
+    const note = (what) => {
+      sessionStorage.log = (sessionStorage.log ?? "") + "${name}:" + what + " ";
+    };
+    note("load");
+    for (const type of ["beforeunload", "pagehide", "popstate"]) {
+      addEventListener(type, () => note(type));
+    }
+  </script>`);
+
+const describePage = (page: Page) =>
+  page
+    .evaluate(() => {
+      const [navigation] = performance.getEntriesByType("navigation");
+      return {
+        title: document.title,
+        state: history.state,
+        length: history.length,
+        scroll: scrollY,
+        type: (navigation as PerformanceNavigationTiming).type,
+      };
+    })
+    .catch(() => null);
+
+const lands = (page: Page) => expect.poll(() => describePage(page), { timeout: 15_000 });
+
+async function openTwoDocuments(page: Page): Promise<void> {
+  await page.goto(noting("a"), LOAD);
+  await page.evaluate(() => {
+    history.replaceState({ s: 1 }, "");
+    scrollTo(0, 500);
+  });
+  await page.goto(noting("b"), LOAD);
+  await page.evaluate(() => (sessionStorage.log = ""));
+}
+
+test("history.back() loads the entry of another document with its state and scroll", async ({
+  page,
+  cdpSession: cdp,
+}) => {
+  await openTwoDocuments(page);
+  await cdp.send("Page.enable");
+  const reported: string[] = [];
+  cdp.on("Page.frameStartedNavigating", (e) => reported.push(e.navigationType));
+  cdp.on("Page.frameNavigated", () => reported.push("navigated"));
+
+  const atOnce = await page.evaluate(() => {
+    const { length } = history;
+    history.back();
+    return [length, document.title, history.length];
+  });
+  expect(atOnce).toEqual([3, "b", 3]);
+  await lands(page).toEqual({
+    title: "a",
+    state: { s: 1 },
+    length: 3,
+    scroll: 500,
+    type: "back_forward",
+  });
+  expect(await page.evaluate(() => sessionStorage.log)).toBe("b:beforeunload b:pagehide a:load ");
+  expect(reported).toEqual(["historyDifferentDocument", "navigated"]);
+
+  await page.evaluate(() => history.forward());
+  await lands(page).toMatchObject({ title: "b", state: null, length: 3, type: "back_forward" });
+});
+
+test("history.go reloads for 0 and ignores a step past the ends", async ({ page }) => {
+  await openTwoDocuments(page);
+  await page.evaluate(() => {
+    (globalThis as HistoryPage).__log = [];
+    history.go(-99);
+    history.go(1);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(await page.evaluate(() => (globalThis as HistoryPage).__log)).toEqual([]);
+
+  await page.evaluate(() => history.go(0));
+  await lands(page).toMatchObject({ title: "b", length: 3, type: "reload" });
+});
+
+test("two history.back() calls in one task go back once", async ({ page }) => {
+  await openTwoDocuments(page);
+  await page.evaluate(() => {
+    history.back();
+    history.back();
+  });
+  await lands(page).toMatchObject({ title: "a", length: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await lands(page).toMatchObject({ title: "a", length: 3 });
+});
+
+test("a document that another replaced is no entry to go back to", async ({ page }) => {
+  await page.goto(noting("a"), LOAD);
+  await page.goto(noting("b"), LOAD);
+  await page.evaluate((url: string) => location.replace(url), noting("c"));
+  await lands(page).toMatchObject({ title: "c", length: 3 });
+  await page.evaluate(() => history.back());
+  await lands(page).toMatchObject({ title: "a", length: 3 });
+});
+
+// The second entry holds a state of the first origin, but loading it again ends at the other one:
+// its URL redirects there.
+test("a document sees no URL or state of another origin's entries", async ({ page }) => {
+  const other = OTHER.replace("ks.invalid", "ks-other.invalid");
+  const redirected = `${other}?redirected`;
+  await page.goto(PAGE, LOAD);
+  await page.evaluate((url: string) => {
+    history.replaceState({ secret: 1 }, "");
+    const redirect = `/__fixtures/cors-redirect?to=${encodeURIComponent(url)}`;
+    history.pushState({ secret: 2 }, "", redirect);
+  }, redirected);
+  const seen = () =>
+    page.evaluate(() => [location.href, history.length, history.state]).catch(() => null);
+
+  await page.goto(other, LOAD);
+  expect(await seen()).toEqual([other, 4, null]);
+  await page.evaluate(() => history.back());
+  await expect.poll(seen, { timeout: 15_000 }).toEqual([redirected, 4, null]);
+  await page.evaluate(() => history.go(-1));
+  await expect.poll(seen, { timeout: 15_000 }).toEqual([PAGE, 4, { secret: 1 }]);
+});
+
+test("a child frame's history.back() leaves the tab where it is", async ({ page }) => {
+  const child = doc(
+    '<script>history.back(); setTimeout(() => parent.postMessage("asked", "*"), 500)</script>',
+    "https://ks-other.invalid",
+  );
+  await page.goto(noting("a"), LOAD);
+  const parent = doc(`<script>
+    document.title = "parent";
+    addEventListener("message", (event) => (document.title = event.data));
+  </script><iframe src="${child}"></iframe>`);
+  await page.goto(parent, LOAD);
+  await lands(page).toMatchObject({ title: "asked", length: 3 });
 });

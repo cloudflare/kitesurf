@@ -101,3 +101,22 @@ export interface JsWindowDrain {
   cookieWrites: string[];
   cdpMutations: CdpMutation[];
 }
+
+/** One session history entry of a document. The engine stores `state` and never reads it: it is
+ * the text dom-shim's history-state.ts writes, null when the entry has none. */
+export interface HistoryEntryRecord {
+  url: string;
+  state: string | null;
+  scrollX: number;
+  scrollY: number;
+  scrollRestoration: "auto" | "manual";
+}
+
+/** A tab's session history as one document may see it: its own entries, and only the number of
+ * entries before and after them, which belong to other documents. */
+export interface DocumentHistory {
+  entries: HistoryEntryRecord[];
+  index: number;
+  before: number;
+  after: number;
+}
