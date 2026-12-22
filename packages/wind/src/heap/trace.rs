@@ -406,12 +406,12 @@ impl Heap {
             generators,
             arguments,
             stack_traces,
-            buffers: _, // `trace_cell` reads these with their owners.
+            buffers, // `trace_cell` reads these with their owners.
             page_class: _,
             free_heads: _,
             bump_next: _,
             bump_end: _,
-            pages: _,
+            pages,
             allocs_since_gc: _,
             key_strings: _,
             shapes: _,
@@ -422,7 +422,7 @@ impl Heap {
             roots: _,
             keep_during_job: _,
             pending_finalizations: _,
-            live_bytes: _,
+            live_bytes,
             alloc_count: _,
             freed_count: _,
             gc_count: _,
@@ -456,6 +456,7 @@ impl Heap {
         // These lost their flag to a write and get it back if they are alive.
         // None of them is new.
         *became_old = -(objects.len() as i64);
+        pages.needed = pages.needed.max(*live_bytes + buffers.bytes);
         if full {
             marks.clear();
             return Vec::new();
