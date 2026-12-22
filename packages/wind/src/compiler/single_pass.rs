@@ -374,6 +374,19 @@ impl<'a> SinglePass<'a> {
         }
     }
 
+    /// Records a `var` name in every open block of its function so a later lexical
+    /// declaration there rejects it. The function scope holds the binding itself.
+    pub(super) fn note_var_scope(&mut self, atom: Atom) {
+        let first_block = self.ctx().func_scope + 1;
+        if let Some(scopes) = self.unresolved.get_mut(self.cur_func) {
+            for list in scopes.iter_mut().skip(first_block) {
+                if !list.contains(&atom) {
+                    list.push(atom);
+                }
+            }
+        }
+    }
+
     pub(super) fn check_decl_conflict(
         &self,
         func_idx: usize,

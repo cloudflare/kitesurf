@@ -699,3 +699,35 @@ fn block_vars_stay_in_single_pass_until_read_outside_the_block() {
         assert!(run_single(source).is_none(), "{source}");
     }
 }
+
+#[test]
+fn block_let_conflicts_with_var_from_a_nested_block() {
+    for source in [
+        "{ { var q; } let q = 1; }",
+        "{ { var q; } const q = 1; }",
+        "{ { var q; } let q; }",
+        "{ var q; } let q = 1;",
+        "function f(){ { var q; } let q = 1; }",
+        "{ let q = 1; { var q; } }",
+        "{ { var q; } } let q = 1;",
+        "{ var q; { var q; } let q = 1; }",
+        "function f(){ { var q; } q; let q = 1; }",
+    ] {
+        assert!(run_single(source).is_none(), "{source}");
+        let error = run_ast(source).unwrap_err();
+        assert!(error.starts_with("SyntaxError:"), "{source}: {error}");
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.kind, crate::ErrorKind::SyntaxError, "{source}");
+    }
+    for source in [
+        "{ var q; { let q = 1; } }",
+        "{ var q; } { let q = 1; }",
+        "{ var q = 1; { let q = 2; } }",
+        "{ { var q; } } { let q = 1; }",
+    ] {
+        let script = format!("{source} 'ok'");
+        assert_eq!(run_single(&script), Some(Ok("sok".to_string())), "{source}");
+        assert_eq!(run_ast(&script).as_deref(), Ok("sok"), "{source}");
+        assert_eq!(crate::eval_fresh(&script).as_deref(), Ok("ok"), "{source}");
+    }
+}

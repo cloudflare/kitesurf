@@ -28,6 +28,7 @@ impl SinglePass<'_> {
     /// body of an `if` or a loop, so it always runs before the rest of its block.
     pub(super) fn parse_var_binding(&mut self, atom: Atom, span: Span, in_list: bool) -> R<()> {
         let (reg, fresh) = self.resolve_var_decl(atom, span, in_list)?;
+        self.note_var_scope(atom);
         let has_init = self.at_p(P::Assign);
         if has_init {
             self.bump()?;
