@@ -185,7 +185,7 @@ fn groups_of_equal_keys(heap: &mut Heap) -> Vec<Vec<Value>> {
         strings_reading_cafe(heap),
     ];
     let source = latin1(heap, b"xyx");
-    let sliced = heap.strings.slice(source, 0, 1);
+    let sliced = heap.strings.slice_view(source, 0, 1);
     let single = latin1(heap, b"x");
     assert!(sliced.is_gc_managed() && !single.is_gc_managed());
     groups.push(vec![Value::from_string(single), Value::from_string(sliced)]);

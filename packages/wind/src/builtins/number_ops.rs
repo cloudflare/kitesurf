@@ -9,6 +9,9 @@ use num_bigint::{BigInt, BigUint};
 use super::bigint_ops::to_f64;
 use crate::error::{ErrorKind, JsError};
 
+mod digits;
+pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+
 const MAX_DIGITS: u32 = 100;
 
 fn range_error(message: &'static str) -> JsError {
@@ -296,8 +299,26 @@ pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    let mut buffer = ryu_js::Buffer::new();
-    Ok(buffer.format_to_fixed(value, digits as u8).to_owned())
+    if !value.is_finite() || value.abs() >= 1e21 {
+        return Ok(number_to_string(value, 10));
+    }
+    let (mantissa, exponent) = decode_positive(value.abs());
+    let scaled = BigUint::from(mantissa) * pow10(digits);
+    let shift = exponent.unsigned_abs();
+    let rounded = if exponent < 0 {
+        (scaled + (BigUint::from(1u8) << (shift - 1))) >> shift
+    } else {
+        scaled << shift
+    };
+    let places = digits as usize;
+    let mut text = format!("{:0>1$}", rounded.to_str_radix(10), places + 1);
+    if places > 0 {
+        text.insert(text.len() - places, '.');
+    }
+    if value < 0.0 {
+        text.insert(0, '-');
+    }
+    Ok(text)
 }
 
 /// Formats `Number.prototype.toExponential(fractionDigits)`.
@@ -742,6 +763,13 @@ mod tests {
     #[test]
     fn to_fixed_cases_and_range_errors() {
         assert_eq!(to_fixed(0.0, 0).unwrap(), "0");
+        assert_eq!(to_fixed(2.949029909160572e-18, 9).unwrap(), "0.000000000");
+        assert_eq!(
+            to_fixed(-2.949029909160572e-18, 20).unwrap(),
+            "-0.00000000000000000295"
+        );
+        assert_eq!(to_fixed(5e-324, 100).unwrap(), format!("0.{}", "0".repeat(100)));
+        assert_eq!(to_fixed(999999999999999900000.0, 1).unwrap(), "999999999999999868928.0");
         assert_eq!(to_fixed(-0.0, 2).unwrap(), "0.00");
         assert_eq!(to_fixed(1.35, 1).unwrap(), "1.4");
         assert_eq!(to_fixed(1.25, 1).unwrap(), "1.3");
