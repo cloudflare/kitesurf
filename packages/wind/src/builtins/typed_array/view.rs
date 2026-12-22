@@ -16,7 +16,7 @@ use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
+use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
@@ -33,15 +33,19 @@ pub(super) const TAG_SAB: u64 = 0x202;
 /// NativeFn payload tag for the DataView constructor.
 pub(super) const TAG_DV: u64 = 0x203;
 
-const AB_RESIZABLE: u16 = 1 << 8;
-const AB_SHARED: u16 = 1 << 9;
-const AB_GROWABLE: u16 = 1 << 10;
-const VIEW_TRACKING: u16 = 1 << 11;
-const VIEW_OOB: u16 = 1 << 12;
+pub(super) const AB_RESIZABLE: u16 = 1 << 8;
+pub(super) const AB_SHARED: u16 = 1 << 9;
+pub(super) const AB_GROWABLE: u16 = 1 << 10;
+pub(super) const VIEW_TRACKING: u16 = 1 << 11;
+pub(super) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 
+pub use super::external::*;
+pub(super) use super::external::{external_buffer_call, external_typed_call};
+pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
+
 /// Resolved receiver metadata for a TypedArray prototype method.
-pub(super) struct ViewParts {
+pub(super) struct ResolvedView {
     pub buf: ObjectId,
     pub view: TypedArrayData,
     pub kind: Kind,
@@ -198,7 +202,7 @@ pub(super) fn alloc_view(
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, 0)
 }
 
-fn alloc_view_flags(
+pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
     byte_offset: u32,
@@ -218,7 +222,9 @@ fn alloc_view_flags(
     header.payload = u64::from(raw);
     header.aux_u32 = length;
     header.flags |= extra_flags;
-    vm.rooted_alloc_object(SlabClass::Class0, header)
+    let view = vm.rooted_alloc_object(SlabClass::Class0, header);
+    super::external::register_buffer_view(vm, buf, view);
+    view
 }
 
 /// Allocates a length-tracking TypedArray view over a resizable buffer.
@@ -235,81 +241,7 @@ pub(super) fn alloc_view_tracked(
 
 /// Updates `view.length` and bounds flags for every view of `buf`.
 pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
-    let (buffer_len, detached) = {
-        let Ok(data) = buffer_ref(vm, buf) else {
-            return;
-        };
-        (data.bytes.len() as u32, data.detached)
-    };
-    let mut targets = Vec::new();
-    let cells_len = vm.heap.cells.len() as u32;
-    for page in 0..vm.heap.page_class.len() {
-        let Some(class) = SlabClass::from_u8(vm.heap.page_class[page]) else {
-            continue;
-        };
-        let base = page as u32 * PAGE_GRANULES;
-        let stride = class.granules_per_cell();
-        let mut offset = 0u32;
-        while offset < PAGE_GRANULES {
-            let granule = base + offset;
-            offset += stride;
-            if granule >= cells_len {
-                break;
-            }
-            let Some(id) = ObjectId::from_raw(granule) else {
-                continue;
-            };
-            if vm.heap.kind_of(id) != ObjectKind::TypedArray {
-                continue;
-            }
-            let header = vm.heap.header(id);
-            let payload = header.payload as u32;
-            let Some(view) = vm.heap.typed_arrays.get_raw(payload).copied() else {
-                continue;
-            };
-            if view.buffer != Some(buf) || view.kind == VIEW_KIND {
-                continue;
-            }
-            let tracking = header.flags & VIEW_TRACKING != 0;
-            targets.push((id, payload, header.aux_u32, tracking, view));
-        }
-    }
-    for (id, payload, declared, tracking, view) in targets {
-        let Some(kind) = Kind::from_code(view.kind) else {
-            continue;
-        };
-        let size = kind.elem_size();
-        let oob = detached
-            || if tracking {
-                view.byte_offset > buffer_len
-            } else {
-                u64::from(view.byte_offset) + u64::from(declared) * u64::from(size)
-                    > u64::from(buffer_len)
-            };
-        let length = if detached {
-            0
-        } else if tracking {
-            if view.byte_offset > buffer_len {
-                0
-            } else {
-                (buffer_len - view.byte_offset) / size
-            }
-        } else if oob {
-            0
-        } else {
-            declared
-        };
-        if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-            slot.length = length;
-        }
-        let mut header = vm.heap.header(id);
-        if oob {
-            header.flags |= VIEW_OOB;
-        } else {
-            header.flags &= !VIEW_OOB;
-        }
-        vm.heap.set_header(id, &header);
-    }
+    super::external::sync_buffer_views(vm, buf);
 }
 /// Creates a prototype object whose properties live in dictionary storage.
 pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
@@ -408,7 +340,7 @@ fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>)> {
     Ok((view, header.proto))
 }
 /// Resolves a TypedArray receiver for prototype methods.
-pub(super) fn resolve_ta(vm: &Vm, this: Value) -> R<ViewParts> {
+pub(super) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
     let bad = || te("TypedArray method receiver is invalid");
     let (view, proto) = typed_parts(vm, this)?;
     let kind = Kind::from_code(view.kind).ok_or_else(bad)?;
@@ -417,7 +349,7 @@ pub(super) fn resolve_ta(vm: &Vm, this: Value) -> R<ViewParts> {
         .as_object()
         .map(|id| vm.heap.header(id).flags)
         .unwrap_or(0);
-    Ok(ViewParts {
+    Ok(ResolvedView {
         buf,
         view,
         kind,
@@ -506,7 +438,7 @@ pub(super) fn dv_bounds(
     if data.detached {
         return Err(te("detached ArrayBuffer"));
     }
-    let total = data.bytes.len();
+    let total = buffer_byte_len(vm, buf);
     let offset = view.byte_offset as usize;
     if tracking {
         let Some(remaining) = total.checked_sub(offset) else {
@@ -670,7 +602,12 @@ pub(super) fn element_to_value(vm: &mut Vm, kind: Kind, element: TypedElement) -
     }
 }
 /// Copies a range of elements out of a typed array.
-pub(super) fn ta_elems(vm: &Vm, parts: &ViewParts, start: u32, count: u32) -> R<Vec<TypedElement>> {
+pub(super) fn ta_elems(
+    vm: &Vm,
+    parts: &ResolvedView,
+    start: u32,
+    count: u32,
+) -> R<Vec<TypedElement>> {
     let data = buffer_ref(vm, parts.buf)?;
     let mut out = Vec::with_capacity(count as usize);
     for index in start..start + count {
@@ -683,7 +620,7 @@ pub(super) fn ta_elems(vm: &Vm, parts: &ViewParts, start: u32, count: u32) -> R<
 /// Writes a slice of elements into a typed array.
 pub(super) fn ta_store(
     vm: &mut Vm,
-    parts: &ViewParts,
+    parts: &ResolvedView,
     start: u32,
     elements: &[TypedElement],
 ) -> R<()> {
@@ -739,7 +676,7 @@ pub(super) fn convert_elems(
     Ok(elements)
 }
 /// Reads all elements of a typed array as rooted JS values.
-pub(super) fn read_values(vm: &mut Vm, parts: &ViewParts) -> R<Vec<Value>> {
+pub(super) fn read_values(vm: &mut Vm, parts: &ResolvedView) -> R<Vec<Value>> {
     let elems = ta_elems(vm, parts, 0, parts.view.length)?;
     let mut values = Vec::with_capacity(elems.len());
     for element in elems {
@@ -753,9 +690,10 @@ pub(super) fn read_values(vm: &mut Vm, parts: &ViewParts) -> R<Vec<Value>> {
 use super::buffer::{dv_buffer, dv_byte_length, dv_byte_offset, dv_ctor, register_dv_methods};
 
 macro_rules! value_getter {
-    ($name:ident, |$vm:ident, $this:ident| $body:expr) => {
-        pub(super) fn $name(v: &mut Vm, _: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
+    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
+        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
             let $vm = v;
+            let $host = h;
             let $this = t;
             $body
         }
@@ -781,7 +719,7 @@ pub(super) fn install_data_view(
     proto
 }
 
-pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ViewParts> {
+pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.detached {
@@ -794,7 +732,7 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ViewParts> {
     Ok(parts)
 }
 
-pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ViewParts> {
+pub(super) fn ta_checked_write(vm: &Vm, this: Value) -> R<ResolvedView> {
     let parts = ta_checked(vm, this)?;
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
@@ -820,14 +758,16 @@ pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     Ok(Some(u64::from(ta_checked(vm, value)?.view.length)))
 }
 
-value_getter!(ta_buffer, |vm, this| {
+value_getter!(ta_buffer, |vm, _host, this| {
     Ok(Value::from_object(resolve_ta(vm, this)?.buf))
 });
-fn ta_in_bounds(vm: &Vm, parts: &ViewParts) -> R<bool> {
+fn ta_in_bounds(vm: &Vm, parts: &ResolvedView) -> R<bool> {
     let data = buffer_ref(vm, parts.buf)?;
     Ok(!data.detached && !parts.oob)
 }
-value_getter!(ta_byte_length, |vm, this| {
+value_getter!(ta_byte_length, |vm, host, this| {
+    let parts = resolve_ta(vm, this)?;
+    sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let size = parts.kind.elem_size();
     let len = if ta_in_bounds(vm, &parts)? {
@@ -837,7 +777,9 @@ value_getter!(ta_byte_length, |vm, this| {
     };
     Ok(Value::from_number(f64::from(len)))
 });
-value_getter!(ta_byte_offset, |vm, this| {
+value_getter!(ta_byte_offset, |vm, host, this| {
+    let parts = resolve_ta(vm, this)?;
+    sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let offset = if ta_in_bounds(vm, &parts)? {
         parts.view.byte_offset
@@ -846,7 +788,9 @@ value_getter!(ta_byte_offset, |vm, this| {
     };
     Ok(Value::from_number(f64::from(offset)))
 });
-value_getter!(ta_length, |vm, this| {
+value_getter!(ta_length, |vm, host, this| {
+    let parts = resolve_ta(vm, this)?;
+    sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let len = if ta_in_bounds(vm, &parts)? {
         parts.view.length

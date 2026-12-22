@@ -619,6 +619,7 @@ impl Vm {
             self.intrinsics.regexp_proto,
             self.intrinsics.bigint_proto,
             self.intrinsics.array_buffer_proto,
+            self.intrinsics.shared_array_buffer_proto,
             self.intrinsics.typed_array_proto,
             self.intrinsics.uint8_array_proto,
             self.intrinsics.uint32_array_proto,
@@ -627,6 +628,7 @@ impl Vm {
             self.intrinsics.data_view_proto,
         ]
         .into_iter()
+        .chain(self.intrinsics.typed_array_protos.into_iter())
         .chain(self.intrinsics.host_classes.into_iter().flatten())
         .flatten()
         {

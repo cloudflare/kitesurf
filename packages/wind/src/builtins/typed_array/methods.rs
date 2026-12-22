@@ -9,10 +9,10 @@ use core::cmp::Ordering;
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
 use super::view::{
-    TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_is_immutable, buffer_meta,
-    buffer_mut, buffer_ref, convert_elems, ctor_id, element_to_value, from_end, from_start,
-    norm_rel, re, read_values, resolve_ta, ta_checked, ta_checked_write, ta_elems, ta_store, te,
-    to_index, to_length, value_to_element,
+    TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
+    buffer_meta, buffer_mut, buffer_ref, convert_elems, ctor_id, element_to_value, from_end,
+    from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer, ta_checked,
+    ta_checked_write, ta_elems, ta_store, te, to_index, to_length, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -52,12 +52,13 @@ pub(super) fn ta_from_buffer(
     } else {
         None
     };
+    sync_external_buffer(vm, host, buf);
     if buffer_ref(vm, buf)?.detached {
         return Err(te(DETACHED));
     }
     let (resizable, _, growable, _) = buffer_meta(vm, buf);
     let tracking = explicit_length.is_none() && (resizable || growable);
-    let total = buffer_ref(vm, buf)?.bytes.len() as u32;
+    let total = buffer_byte_len(vm, buf) as u32;
     let length = match explicit_length {
         Some(length) => {
             let span = length

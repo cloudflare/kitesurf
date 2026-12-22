@@ -5,7 +5,7 @@
 //! ES2025 Uint8Array base64 and hex encoding builtins.
 
 use super::{
-    ViewParts, alloc_buffer_parts, alloc_view, buffer_is_immutable, buffer_mut, buffer_ref, re,
+    ResolvedView, alloc_buffer_parts, alloc_view, buffer_is_immutable, buffer_mut, buffer_ref, re,
     resolve_ta, te,
 };
 use crate::builtins::object::define_data;
@@ -369,7 +369,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn uint8_kind(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
+fn uint8_kind(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
     let parts = resolve_ta(vm, this)?;
     if parts.kind != Kind::Uint8 {
         return Err(te("receiver is not a Uint8Array"));
@@ -377,7 +377,7 @@ fn uint8_kind(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
     Ok(parts)
 }
 
-fn uint8_attached(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
+fn uint8_attached(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
     let parts = uint8_kind(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.detached {
@@ -394,7 +394,7 @@ fn uint8_attached(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
     Ok(parts)
 }
 
-fn uint8_writable(vm: &Vm, this: Value) -> crate::builtins::R<ViewParts> {
+fn uint8_writable(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
     let parts = uint8_attached(vm, this)?;
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
@@ -414,7 +414,7 @@ fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> crate::builtins::R<Value> {
     })
 }
 
-fn write_uint8(vm: &mut Vm, parts: &ViewParts, bytes: &[u8]) -> crate::builtins::R<()> {
+fn write_uint8(vm: &mut Vm, parts: &ResolvedView, bytes: &[u8]) -> crate::builtins::R<()> {
     let start = parts.view.byte_offset as usize;
     let mut data = buffer_mut(vm, parts.buf)?;
     let end = start + bytes.len();

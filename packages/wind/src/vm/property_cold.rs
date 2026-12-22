@@ -13,7 +13,7 @@ use super::Vm;
 use super::property::{
     MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
     canonical_numeric_index, find_hidden, get_property, is_callable, is_integer_indexed,
-    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
+    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get_with_host,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(super) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -446,8 +446,8 @@ pub(super) fn get_on_object(
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)
     {
-        let value = if typed_numeric_index_valid(vm, id, index) {
-            typed_array_get(vm, id, index as u32).unwrap_or(Value::UNDEFINED)
+        let value = if typed_numeric_index_valid(vm, host, id, index) {
+            typed_array_get_with_host(vm, host, id, index as u32).unwrap_or(Value::UNDEFINED)
         } else {
             Value::UNDEFINED
         };
@@ -478,10 +478,10 @@ pub(super) fn get_on_object(
     }
     if header.kind == ObjectKind::TypedArray
         && atom == Atom::LENGTH
-        && let Some(view) = typed_view(vm, id)
-        && view.kind != crate::realm::TYPED_DATA_VIEW
+        && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
     {
-        let length = view.length;
+        crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
+        let length = typed_view(vm, id).map_or(0, |view| view.length);
         return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     Ok(Some((None, header.proto)))
@@ -624,7 +624,12 @@ fn named_own_configurable(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<bool
         Some(slot.flags.contains(PropertyFlags::CONFIGURABLE))
     }
 }
-fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError> {
+fn delete_own_key(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    atom: Atom,
+) -> Result<bool, JsError> {
     let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         return Ok(false);
@@ -633,7 +638,7 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)
     {
-        return Ok(!typed_numeric_index_valid(vm, id, index));
+        return Ok(!typed_numeric_index_valid(vm, host, id, index));
     }
     if header.kind == ObjectKind::Arguments
         && let Some(index) = atom_index(vm, atom)
@@ -708,7 +713,7 @@ fn delete_property_raw(
         normalize_proxy(vm, id, header);
         return proxy::proxy_delete_property(vm, host, id, atom);
     }
-    delete_own_key(vm, id, atom)
+    delete_own_key(vm, host, id, atom)
 }
 /// Implements `[[Delete]]` for a string key, throwing in strict mode on failure.
 pub fn delete_property(
@@ -781,9 +786,10 @@ pub fn own_enumerable_keys(
     let mut keys: Vec<Value> = Vec::new();
     // Typed array elements live outside the element storage walked below, and an index past
     // a shrunken or detached buffer no longer names a property.
+    crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     let typed_length = typed_view(vm, id).map_or(0, |view| view.length);
     for index in 0..typed_length {
-        if is_integer_indexed(vm, id) && typed_numeric_index_valid(vm, id, f64::from(index)) {
+        if is_integer_indexed(vm, id) && typed_numeric_index_valid(vm, host, id, f64::from(index)) {
             let text = vm.heap.strings.intern_latin1(index.to_string().as_bytes());
             keys.push(Value::from_string(text));
         }
@@ -897,7 +903,7 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
     }
     let atom = super::ops::value_to_atom(vm, host, key)?; let header = super::observe_closure_meta(vm, id, header, atom);
     if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) && let Some(index) = canonical_numeric_index(vm, atom) {
-        let value = if typed_numeric_index_valid(vm, id, index) { typed_array_get(vm, id, index as u32) } else { None };
+        let value = if typed_numeric_index_valid(vm, host, id, index) { typed_array_get_with_host(vm, host, id, index as u32) } else { None };
         return Ok(value.map(|value| PropDesc::data(value, true, true, true)));
     }
     if header.kind == ObjectKind::Arguments && let Some(index) = atom_index(vm, atom) && let Some((flags, value)) = super::arguments::mapped_props(vm, id, index) {
@@ -962,7 +968,7 @@ pub(crate) fn has_property_full(
             && is_integer_indexed(vm, current)
             && let Some(index) = canonical_numeric_index(vm, atom)
         {
-            return Ok(typed_numeric_index_valid(vm, current, index));
+            return Ok(typed_numeric_index_valid(vm, host, current, index));
         }
         if header.kind == ObjectKind::Arguments
             && let Some(index) = atom_index(vm, atom)

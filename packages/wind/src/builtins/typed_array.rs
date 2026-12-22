@@ -8,6 +8,7 @@ pub mod view;
 
 mod buffer;
 mod construct;
+mod external;
 mod methods;
 use buffer::*;
 use methods::*;
@@ -465,6 +466,57 @@ fn install_ta_ctor(
     proto
 }
 
+macro_rules! external_guards {
+    ($($wrap:ident, $orig:ident, $name:literal;)+) => {
+        $(
+            fn $wrap(
+                vm: &mut Vm,
+                host: &mut dyn HostHooks<Vm>,
+                this: Value,
+                args: &[Value],
+            ) -> R<Value> {
+                if let Some(result) = view::external_typed_call(vm, host, this, $name, args) {
+                    return result;
+                }
+                $orig(vm, host, this, args)
+            }
+        )+
+    };
+}
+
+external_guards! {
+    ta_at_x, ta_at, "at";
+    ta_set_x, ta_set, "set";
+    ta_subarray_x, ta_subarray, "subarray";
+    ta_slice_x, ta_slice, "slice";
+    ta_fill_x, ta_fill, "fill";
+    ta_copyin_x, ta_copyin, "copyWithin";
+    ta_reverse_x, ta_reverse, "reverse";
+    ta_sort_x, ta_sort, "sort";
+    ta_index_of_x, ta_index_of, "indexOf";
+    ta_rindex_x, ta_rindex, "lastIndexOf";
+    ta_includes_x, ta_includes, "includes";
+    ta_join_x, ta_join, "join";
+    ta_to_locale_string_x, ta_to_locale_string, "toLocaleString";
+    ta_map_x, ta_map, "map";
+    ta_filter_x, ta_filter, "filter";
+    ta_reduce_x, ta_reduce, "reduce";
+    ta_reduce_right_x, ta_reduce_right, "reduceRight";
+    ta_for_each_x, ta_for_each, "forEach";
+    ta_every_x, ta_every, "every";
+    ta_some_x, ta_some, "some";
+    ta_find_x, ta_find, "find";
+    ta_find_index_x, ta_find_index, "findIndex";
+    ta_find_last_x, ta_find_last, "findLast";
+    ta_find_last_index_x, ta_find_last_index, "findLastIndex";
+    ta_reversed_x, ta_reversed, "toReversed";
+    ta_to_sorted_x, ta_to_sorted, "toSorted";
+    ta_with_x, ta_with, "with";
+    ta_keys_x, ta_keys, "keys";
+    ta_values_x, ta_values, "values";
+    ta_entries_x, ta_entries, "entries";
+}
+
 /// Installs ArrayBuffer, SharedArrayBuffer, DataView, and all TypedArrays.
 pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
@@ -556,36 +608,36 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         ta_to_string_tag,
     );
     let methods: [(&str, NativeFnPtr); 30] = [
-        ("at", ta_at),
-        ("set", ta_set),
-        ("subarray", ta_subarray),
-        ("slice", ta_slice),
-        ("fill", ta_fill),
-        ("copyWithin", ta_copyin),
-        ("reverse", ta_reverse),
-        ("sort", ta_sort),
-        ("indexOf", ta_index_of),
-        ("lastIndexOf", ta_rindex),
-        ("includes", ta_includes),
-        ("join", ta_join),
-        ("toLocaleString", ta_to_locale_string),
-        ("map", ta_map),
-        ("filter", ta_filter),
-        ("reduce", ta_reduce),
-        ("reduceRight", ta_reduce_right),
-        ("forEach", ta_for_each),
-        ("every", ta_every),
-        ("some", ta_some),
-        ("find", ta_find),
-        ("findIndex", ta_find_index),
-        ("findLast", ta_find_last),
-        ("findLastIndex", ta_find_last_index),
-        ("toReversed", ta_reversed),
-        ("toSorted", ta_to_sorted),
-        ("with", ta_with),
-        ("keys", ta_keys),
-        ("values", ta_values),
-        ("entries", ta_entries),
+        ("at", ta_at_x),
+        ("set", ta_set_x),
+        ("subarray", ta_subarray_x),
+        ("slice", ta_slice_x),
+        ("fill", ta_fill_x),
+        ("copyWithin", ta_copyin_x),
+        ("reverse", ta_reverse_x),
+        ("sort", ta_sort_x),
+        ("indexOf", ta_index_of_x),
+        ("lastIndexOf", ta_rindex_x),
+        ("includes", ta_includes_x),
+        ("join", ta_join_x),
+        ("toLocaleString", ta_to_locale_string_x),
+        ("map", ta_map_x),
+        ("filter", ta_filter_x),
+        ("reduce", ta_reduce_x),
+        ("reduceRight", ta_reduce_right_x),
+        ("forEach", ta_for_each_x),
+        ("every", ta_every_x),
+        ("some", ta_some_x),
+        ("find", ta_find_x),
+        ("findIndex", ta_find_index_x),
+        ("findLast", ta_find_last_x),
+        ("findLastIndex", ta_find_last_index_x),
+        ("toReversed", ta_reversed_x),
+        ("toSorted", ta_to_sorted_x),
+        ("with", ta_with_x),
+        ("keys", ta_keys_x),
+        ("values", ta_values_x),
+        ("entries", ta_entries_x),
     ];
     for (name, func) in methods {
         method(vm, &mut host, ta_value, name, func);
@@ -654,7 +706,9 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let dv_proto = install_data_view(vm, &mut host, object_proto);
     tag_proto(vm, dv_proto, "DataView");
     intrinsics.array_buffer_proto = Some(ab_proto);
+    intrinsics.shared_array_buffer_proto = Some(sab_proto);
     intrinsics.typed_array_proto = Some(ta_proto);
+    intrinsics.typed_array_protos = protos;
     intrinsics.uint8_array_proto = protos[Kind::Uint8.code() as usize];
     intrinsics.uint32_array_proto = protos[Kind::Uint32.code() as usize];
     intrinsics.int32_array_proto = protos[Kind::Int32.code() as usize];

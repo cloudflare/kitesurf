@@ -569,6 +569,7 @@ pub(crate) fn object_own_keys(
             .map(|(atom, _, _)| atom)
             .collect()
     };
+    crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     let typed_count = reflect_ta::own_index_count(vm, id);
     let slots = typed_count.map_or_else(|| element_slots(vm, header), u64::from);
     // A typed array's keys cost fuel before its index list or key strings are allocated.

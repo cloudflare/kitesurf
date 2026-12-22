@@ -532,6 +532,7 @@ fn own_key_list(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<KeyKind>> {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host { return host_keys(vm, host, id); }
     if is_proxy_header(header) { return proxy_keys(vm, host, id); }
+    crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     Ok(own_keys(vm, id))
 }
 fn filter_symbol_keys(keys: Vec<KeyKind>, symbols: bool) -> Vec<KeyKind> {

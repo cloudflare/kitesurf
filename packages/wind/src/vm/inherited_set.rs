@@ -115,7 +115,7 @@ pub(super) fn set_on_proto(
             && is_integer_indexed(vm, proto)
             && let Some(index) = canonical_numeric_index(vm, atom)
         {
-            return Ok(if typed_numeric_index_valid(vm, proto, index) {
+            return Ok(if typed_numeric_index_valid(vm, host, proto, index) {
                 Inherited::Absent
             } else {
                 Inherited::Handled

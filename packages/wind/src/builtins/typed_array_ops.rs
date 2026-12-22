@@ -184,6 +184,30 @@ fn write_le(bytes: &mut [u8], mut raw: u64) {
     }
 }
 
+/// Decodes an element from little-endian bytes of `kind`.
+pub(crate) fn read_element_bytes(kind_code: u8, bytes: &[u8]) -> Option<TypedElement> {
+    let kind = TypedArrayKind::from_code(kind_code)?;
+    if bytes.len() != kind.elem_size() as usize {
+        return None;
+    }
+    Some(element_from_bits(kind, read_le(bytes)))
+}
+
+/// Encodes an element into little-endian bytes of `kind`.
+pub(crate) fn write_element_bytes(kind_code: u8, element: TypedElement, out: &mut [u8]) -> bool {
+    let Some(kind) = TypedArrayKind::from_code(kind_code) else {
+        return false;
+    };
+    if out.len() != kind.elem_size() as usize {
+        return false;
+    }
+    let Ok(raw) = element_to_bits(kind, element) else {
+        return false;
+    };
+    write_le(out, raw);
+    true
+}
+
 /// Reads an in-bounds element from a view; out-of-range indices yield `None`.
 pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElement>> {
     let (kind, offset, _) = checked_view(buffer, view)?;

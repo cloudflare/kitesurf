@@ -290,6 +290,19 @@ impl ObjHeader {
     }
 }
 
+/// V8 handle, cached byte length, and view ids for an external ArrayBuffer.
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalBuffer {
+    pub handle: HostHandle,
+    pub len: u32,
+    pub views: Vec<ObjectId>,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExternalView {
+    pub handle: HostHandle,
+    pub object: ObjectId,
+    pub buffer: ObjectId,
+}
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
 #[derive(Clone)]
 pub struct Heap {
@@ -325,6 +338,8 @@ pub struct Heap {
     pub(crate) arguments: Arena<ArgumentsData>,
     pub(crate) stack_traces: Arena<StackTraceData>,
     pub(crate) stack_trace_objects: FxHashMap<ObjectId, u32>,
+    pub(crate) external_buffers: FxHashMap<u32, ExternalBuffer>,
+    pub(crate) external_views: FxHashMap<u32, ExternalView>,
     pub(crate) roots: RootStack,
     pub(crate) keep_during_job: Vec<Value>,
     pub(crate) pending_finalizations: Vec<Value>,
@@ -375,6 +390,8 @@ impl Heap {
             arguments: Arena::new(),
             stack_traces: Arena::new(),
             stack_trace_objects: FxHashMap::default(),
+            external_buffers: FxHashMap::default(),
+            external_views: FxHashMap::default(),
             roots: RootStack::new(),
             keep_during_job: Vec::new(),
             pending_finalizations: Vec::new(),

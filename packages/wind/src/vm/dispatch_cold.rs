@@ -266,7 +266,9 @@ pub(super) fn fast_set_elem(
     }
     let mut proto = vm.heap.header(id).proto;
     while let Some(next) = proto {
-        if is_integer_indexed(vm, next) && !typed_numeric_index_valid(vm, next, f64::from(index)) {
+        if is_integer_indexed(vm, next)
+            && !typed_numeric_index_valid(vm, &mut crate::DefaultHost, next, f64::from(index))
+        {
             return None;
         }
         proto = vm.heap.header(next).proto;
@@ -351,7 +353,7 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
     let value = if kind == crate::realm::TYPED_UINT8 || kind == crate::realm::TYPED_UINT8_CLAMPED {
         match bytes.get(offset + index as usize) {
             Some(&b) => Value::from_i32(i32::from(b)),
-            None => Value::UNDEFINED,
+            None => return None,
         }
     } else if crate::realm::typed_elem_size(kind) == 4 {
         let start = offset + index as usize * 4;
@@ -366,7 +368,7 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
                     Value::from_f64(f64::from(raw))
                 }
             }
-            None => Value::UNDEFINED,
+            None => return None,
         }
     } else if kind == crate::realm::TYPED_FLOAT64 {
         let start = offset + index as usize * 8;
@@ -374,12 +376,12 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
             Some(slice) => Value::from_f64(f64::from_le_bytes([
                 slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
             ])),
-            None => Value::UNDEFINED,
+            None => return None,
         }
     } else if kind == crate::realm::TYPED_INT8 {
         match bytes.get(offset + index as usize) {
             Some(&b) => Value::from_i32(i32::from(b as i8)),
-            None => Value::UNDEFINED,
+            None => return None,
         }
     } else if kind == crate::realm::TYPED_INT16 || kind == crate::realm::TYPED_UINT16 {
         let start = offset + index as usize * 2;
@@ -392,10 +394,10 @@ fn typed_get_fast(pin: &Pin, vm: &Vm, payload: u32, index: u32) -> Option<Value>
                     i32::from(raw)
                 })
             }
-            None => Value::UNDEFINED,
+            None => return None,
         }
     } else {
-        Value::UNDEFINED
+        return None;
     };
     Some(value)
 }
@@ -442,7 +444,7 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     let int = value.as_i32().unwrap_or(0);
     let start = view.byte_offset as usize + index as usize * size;
     let Some(dst) = data.bytes.get_mut(start..start + size) else {
-        return Some(true);
+        return None;
     };
     if kind == crate::realm::TYPED_UINT8 {
         dst[0] = int as u8;

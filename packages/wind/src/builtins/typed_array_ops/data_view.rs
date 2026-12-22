@@ -154,6 +154,27 @@ fn check_offset(offset: u32, size: usize, length: usize) -> Res<usize> {
     Ok(offset as usize)
 }
 
+/// Decodes a DataView scalar from bytes in the requested byte order.
+pub(crate) fn get_value_bytes(
+    kind: TypedArrayKind,
+    bytes: &[u8],
+    little_endian: bool,
+) -> TypedElement {
+    element_from_bits(kind, read_ordered(bytes, little_endian))
+}
+
+/// Encodes a DataView scalar into bytes in the requested byte order.
+pub(crate) fn set_value_bytes(
+    kind: TypedArrayKind,
+    element: TypedElement,
+    out: &mut [u8],
+    little_endian: bool,
+) -> Res<()> {
+    let raw = element_to_bits(kind, element)?;
+    write_ordered(out, raw, little_endian);
+    Ok(())
+}
+
 /// Reads a DataView scalar using the requested byte order.
 pub fn get_value(
     buffer: &Buf,

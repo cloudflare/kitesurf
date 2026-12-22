@@ -6,9 +6,10 @@
 
 use super::view::{
     TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, alloc_buffer_parts, alloc_immutable_buffer_parts,
-    alloc_view, alloc_view_tracked, buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut,
-    buffer_ref, ctor_or_super_proto, dv_bounds, element_to_value, install_method_with_length,
-    new_buffer, norm_rel, re, require_ctor_context, sync_buffer_views, te, to_index,
+    alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable, buffer_is_shared,
+    buffer_meta, buffer_mut, buffer_ref, ctor_or_super_proto, dv_bounds, element_to_value,
+    external_buffer_call, external_buffer_handle, install_method_with_length, new_buffer, norm_rel,
+    re, require_ctor_context, sync_buffer_views, sync_external_buffer, te, to_index,
     value_to_element,
 };
 use crate::atom::Atom;
@@ -39,6 +40,7 @@ pub(super) fn dv_ctor(
     else {
         return Err(te("DataView requires an ArrayBuffer"));
     };
+    sync_external_buffer(vm, host, buf);
     with_roots(vm, |vm| {
         vm.root_temp(source);
         let offset = if args.len() > 1 {
@@ -48,7 +50,7 @@ pub(super) fn dv_ctor(
         };
         let (total, detached) = {
             let data = buffer_ref(vm, buf)?;
-            (data.bytes.len(), data.detached)
+            (buffer_byte_len(vm, buf), data.detached)
         };
         if detached {
             return Err(te("detached ArrayBuffer"));
@@ -73,7 +75,7 @@ pub(super) fn dv_ctor(
             if data.detached {
                 return Err(te("detached ArrayBuffer"));
             }
-            data.bytes.len() as u32
+            buffer_byte_len(vm, buf) as u32
         };
         if tracking && offset > current {
             return Err(re("DataView bounds out of range"));
@@ -103,22 +105,26 @@ pub(super) fn dv_buffer(
 
 pub(super) fn dv_byte_length(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _: &[Value],
 ) -> R<Value> {
-    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.length)))
 }
 
 pub(super) fn dv_byte_offset(
     vm: &mut Vm,
-    _: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _: &[Value],
 ) -> R<Value> {
-    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.byte_offset)))
 }
@@ -138,29 +144,65 @@ fn dv_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
 }
 
 fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
-    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
     let offset = dv_index(vm, host, arg(args, 0))?;
     let little = args.len() > 1 && to_bool(vm, arg(args, 1));
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
-    let data = buffer_ref(vm, buf)?;
     if offset > f64::from(u32::MAX) {
         return Err(re("offset is outside the bounds of the DataView"));
     }
+    if let Some(handle) = external_buffer_handle(vm, buf) {
+        let size = kind.elem_size() as usize;
+        let start = view.byte_offset as usize + offset as usize;
+        if start
+            .checked_add(size)
+            .map_or(true, |end| end > buffer_byte_len(vm, buf))
+        {
+            return Err(re("offset is outside the bounds of the DataView"));
+        }
+        let mut bytes = [0u8; 8];
+        if !host.host_buffer_read(vm, handle, start as u32, &mut bytes[..size]) {
+            return Err(re("offset is outside the bounds of the DataView"));
+        }
+        let element = data_view::get_value_bytes(kind, &bytes[..size], little);
+        return element_to_value(vm, kind, element);
+    }
+    let data = buffer_ref(vm, buf)?;
     let element = data_view::get_value(data, &view, offset as u32, kind, little)?;
     element_to_value(vm, kind, element)
 }
 
 fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kind) -> R<Value> {
-    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
     if buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
     }
     let offset = dv_index(vm, host, arg(args, 0))?;
     let little = args.len() > 2 && to_bool(vm, arg(args, 2));
     let element = value_to_element(vm, host, kind, arg(args, 1))?;
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
     if offset > f64::from(u32::MAX) {
         return Err(re("offset is outside the bounds of the DataView"));
+    }
+    if let Some(handle) = external_buffer_handle(vm, buf) {
+        let size = kind.elem_size() as usize;
+        let start = view.byte_offset as usize + offset as usize;
+        if start
+            .checked_add(size)
+            .map_or(true, |end| end > buffer_byte_len(vm, buf))
+        {
+            return Err(re("offset is outside the bounds of the DataView"));
+        }
+        let mut bytes = [0u8; 8];
+        data_view::set_value_bytes(kind, element, &mut bytes[..size], little)?;
+        if !host.host_buffer_write(vm, handle, start as u32, &bytes[..size]) {
+            return Err(re("offset is outside the bounds of the DataView"));
+        }
+        return Ok(Value::UNDEFINED);
     }
     let mut data = buffer_mut(vm, buf)?;
     data_view::set_value(&mut data, &view, offset as u32, kind, little, element)?;
@@ -306,42 +348,50 @@ pub(super) fn sab_ctor(
     Ok(Value::from_object(id))
 }
 
-fn buffer_info(vm: &Vm, this: Value, shared: bool) -> R<(usize, bool, bool, bool, u32)> {
+fn buffer_info(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    shared: bool,
+) -> R<(usize, bool, bool, bool, u32)> {
     let id = buffer_receiver(vm, this, shared)?;
+    sync_external_buffer(vm, host, id);
     let data = buffer_ref(vm, id)?;
+    let detached = data.detached;
     let (resizable, _, growable, max) = buffer_meta(vm, id);
-    Ok((data.bytes.len(), data.detached, resizable, growable, max))
+    Ok((buffer_byte_len(vm, id), detached, resizable, growable, max))
 }
 
 macro_rules! value_getter {
-    ($name:ident, |$vm:ident, $this:ident| $body:expr) => {
-        pub(super) fn $name(v: &mut Vm, _: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
+    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
+        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
             let $vm = v;
+            let $host = h;
             let $this = t;
             $body
         }
     };
 }
 
-value_getter!(ab_byte_length, |vm, this| {
-    let (len, detached, ..) = buffer_info(vm, this, false)?;
+value_getter!(ab_byte_length, |vm, host, this| {
+    let (len, detached, ..) = buffer_info(vm, host, this, false)?;
     Ok(Value::from_number(if detached { 0.0 } else { len as f64 }))
 });
-value_getter!(ab_max_byte_length, |vm, this| {
-    let (len, detached, resizable, _, max) = buffer_info(vm, this, false)?;
+value_getter!(ab_max_byte_length, |vm, host, this| {
+    let (len, detached, resizable, _, max) = buffer_info(vm, host, this, false)?;
     let max = if resizable { max } else { len as u32 };
     let max = if detached { 0 } else { max };
     Ok(Value::from_number(f64::from(max)))
 });
-value_getter!(ab_resizable, |vm, this| {
-    let (_, _, resizable, _, _) = buffer_info(vm, this, false)?;
+value_getter!(ab_resizable, |vm, host, this| {
+    let (_, _, resizable, _, _) = buffer_info(vm, host, this, false)?;
     Ok(if resizable { TRUE } else { FALSE })
 });
-value_getter!(ab_detached, |vm, this| {
-    let (_, detached, _, _, _) = buffer_info(vm, this, false)?;
+value_getter!(ab_detached, |vm, host, this| {
+    let (_, detached, _, _, _) = buffer_info(vm, host, this, false)?;
     Ok(if detached { TRUE } else { FALSE })
 });
-value_getter!(ab_immutable, |vm, this| {
+value_getter!(ab_immutable, |vm, _host, this| {
     let id = buffer_receiver(vm, this, false)?;
     Ok(if buffer_is_immutable(vm, id) {
         TRUE
@@ -349,17 +399,17 @@ value_getter!(ab_immutable, |vm, this| {
         FALSE
     })
 });
-value_getter!(sab_byte_length, |vm, this| {
-    let (len, _, _, _, _) = buffer_info(vm, this, true)?;
+value_getter!(sab_byte_length, |vm, host, this| {
+    let (len, _, _, _, _) = buffer_info(vm, host, this, true)?;
     Ok(Value::from_number(len as f64))
 });
-value_getter!(sab_max_byte_length, |vm, this| {
-    let (len, _, _, growable, max) = buffer_info(vm, this, true)?;
+value_getter!(sab_max_byte_length, |vm, host, this| {
+    let (len, _, _, growable, max) = buffer_info(vm, host, this, true)?;
     let max = if growable { max } else { len as u32 };
     Ok(Value::from_number(f64::from(max)))
 });
-value_getter!(sab_growable, |vm, this| {
-    let (_, _, _, growable, _) = buffer_info(vm, this, true)?;
+value_getter!(sab_growable, |vm, host, this| {
+    let (_, _, _, growable, _) = buffer_info(vm, host, this, true)?;
     Ok(if growable { TRUE } else { FALSE })
 });
 
@@ -370,9 +420,13 @@ pub(super) fn ab_slice(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "slice", args) {
+        return result;
+    }
+    sync_external_buffer(vm, host, id);
     let (detached, total) = {
         let data = buffer_ref(vm, id)?;
-        (data.detached, data.bytes.len() as u32)
+        (data.detached, buffer_byte_len(vm, id) as u32)
     };
     if detached {
         return Err(te("detached ArrayBuffer"));
@@ -514,6 +568,9 @@ pub(super) fn ab_resize(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
+        return result;
+    }
     let (resizable, _, _, max) = buffer_meta(vm, id);
     if !resizable {
         return Err(te("ArrayBuffer is not resizable"));
@@ -553,6 +610,18 @@ fn transfer_builtin(
     args: &[Value],
     keep_resizable: bool,
 ) -> R<Value> {
+    if let Ok(id) = buffer_receiver(vm, this, false)
+        && external_buffer_handle(vm, id).is_some()
+    {
+        let method = if keep_resizable {
+            "transfer"
+        } else {
+            "transferToFixedLength"
+        };
+        if let Some(result) = external_buffer_call(vm, host, this, method, args) {
+            return result;
+        }
+    }
     let (id, new_len) = transfer_state(vm, host, this, args)?;
     let (resizable, _, _, max) = buffer_meta(vm, id);
     let keep = keep_resizable && resizable;
@@ -615,7 +684,11 @@ pub(super) fn sab_slice(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
-    let total = buffer_ref(vm, id)?.bytes.len() as u32;
+    if let Some(result) = external_buffer_call(vm, host, this, "slice", args) {
+        return result;
+    }
+    sync_external_buffer(vm, host, id);
+    let total = buffer_byte_len(vm, id) as u32;
     let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), total, total)?.max(start);
     let new_len = end - start;
@@ -660,12 +733,15 @@ pub(super) fn sab_grow(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
+        return result;
+    }
     let (_, _, growable, max) = buffer_meta(vm, id);
     if !growable {
         return Err(te("SharedArrayBuffer is not growable"));
     }
     let new_len = to_index(vm, host, arg(args, 0))?;
-    let current = buffer_ref(vm, id)?.bytes.len() as u32;
+    let current = buffer_byte_len(vm, id) as u32;
     if new_len < current || new_len > max {
         return Err(re("invalid SharedArrayBuffer length"));
     }

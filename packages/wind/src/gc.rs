@@ -615,12 +615,46 @@ fn sweep_cell<V>(
         return;
     };
     let header = heap.header(id);
+    let index = payload_index(&header);
+    match header.kind {
+        ObjectKind::ArrayBuffer => {
+            if let Some(ext) = heap.external_buffers.remove(&index) {
+                host.on_external_object_swept(ext.handle);
+            }
+        }
+        ObjectKind::TypedArray => {
+            let view_buffer = heap
+                .typed_arrays
+                .get_raw(index)
+                .and_then(|view| view.buffer);
+            if let Some(buffer) = view_buffer {
+                remove_buffer_view(heap, buffer, id);
+            }
+            if let Some(entry) = heap.external_views.remove(&index) {
+                if view_buffer != Some(entry.buffer) {
+                    remove_buffer_view(heap, entry.buffer, entry.object);
+                }
+                host.on_external_object_swept(entry.handle);
+            }
+        }
+        _ => {}
+    }
     free_owned_resources(heap, id, &header);
     if header.kind == ObjectKind::Host {
         host.on_host_object_swept(header.host_handle());
     }
     if heap.release_object(id, poison) {
         stats.objects_freed += 1;
+    }
+}
+
+fn remove_buffer_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
+    if heap.kind_of(buffer) != ObjectKind::ArrayBuffer {
+        return;
+    }
+    let payload = heap.header(buffer).payload as u32;
+    if let Some(ext) = heap.external_buffers.get_mut(&payload) {
+        ext.views.retain(|&id| id != view);
     }
 }
 

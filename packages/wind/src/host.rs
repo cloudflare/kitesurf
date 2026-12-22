@@ -84,6 +84,21 @@ impl PropDesc {
     }
 }
 
+/// View metadata for a host-backed ArrayBuffer element or method operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct BufferViewSpec {
+    /// TypedArray kind code 0..11, or `u8::MAX` for DataView.
+    pub kind: u8,
+    /// Byte offset from the start of the buffer.
+    pub byte_offset: u32,
+    /// Element count for TypedArray, or byte length for DataView.
+    pub length: u32,
+    /// Wind object id of the view, for V8 wrapper identity.
+    pub wind_id: u32,
+    /// Whether the view tracks the buffer length when it resizes.
+    pub tracking: bool,
+}
+
 /// Promise rejection tracking operation reported to the host.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RejectionOp {
@@ -276,8 +291,60 @@ pub trait HostHooks<V = ()> {
     /// Runs before each collection, while every host object that is about to be freed still exists.
     fn before_gc(&mut self, _vm: &mut V) {}
 
+    /// Returns the live byte length and detached state of an external ArrayBuffer.
+    fn host_buffer_len(&mut self, _vm: &mut V, _h: HostHandle) -> Option<(u32, bool)> {
+        None
+    }
+
+    /// Returns the live `(length, byteOffset)` of an external TypedArray or DataView.
+    fn host_view_len(
+        &mut self,
+        _vm: &mut V,
+        _h: HostHandle,
+        _is_data_view: bool,
+    ) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Reads bytes from an external ArrayBuffer.
+    fn host_buffer_read(
+        &mut self,
+        _vm: &mut V,
+        _h: HostHandle,
+        _offset: u32,
+        _out: &mut [u8],
+    ) -> bool {
+        false
+    }
+
+    /// Writes bytes to an external ArrayBuffer.
+    fn host_buffer_write(
+        &mut self,
+        _vm: &mut V,
+        _h: HostHandle,
+        _offset: u32,
+        _src: &[u8],
+    ) -> bool {
+        false
+    }
+
+    /// Runs a V8 ArrayBuffer, TypedArray, or DataView method on an external buffer.
+    fn host_buffer_op(
+        &mut self,
+        _vm: &mut V,
+        _h: HostHandle,
+        _view: Option<BufferViewSpec>,
+        _method: &str,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
+
     /// Notifies the host that a native host object was swept by the GC.
     fn on_host_object_swept(&mut self, _h: HostHandle) {}
+
+    /// Notifies the host that a Wind external buffer or view was swept by the GC.
+    fn on_external_object_swept(&mut self, _h: HostHandle) {}
 
     /// Notifies the host of a promise rejection state change.
     fn on_promise_rejection(&mut self, _vm: &mut V, _promise: ObjectId, _op: RejectionOp) {}
