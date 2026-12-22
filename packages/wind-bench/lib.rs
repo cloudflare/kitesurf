@@ -1,0 +1,110 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Wind alone in Wasm, for benchmarks: one realm that runs the scripts of a workload in order.
+
+use wasm_bindgen::prelude::*;
+use wind::error::JsError as WindError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{NativeFnPtr, Vm};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn now() -> f64;
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn print(text: &str);
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn read_text(path: &str) -> String;
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn read_bytes(path: &str) -> Vec<u8>;
+}
+
+struct Host;
+
+impl HostHooks<Vm> for Host {
+    fn now_ms(&self) -> f64 {
+        now()
+    }
+}
+
+type Native = Result<Value, WindError>;
+
+fn text(vm: &Vm, value: Option<&Value>) -> String {
+    let id = value.and_then(|value| value.as_string());
+    id.map(|id| String::from_utf16_lossy(&vm.heap.string_code_units(id)))
+        .unwrap_or_default()
+}
+
+fn native_print(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    print(&text(vm, args.first()));
+    Ok(Value::UNDEFINED)
+}
+
+fn native_now(_: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> Native {
+    Ok(Value::from_number(now()))
+}
+
+fn native_read_text(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    let content = read_text(&text(vm, args.first()));
+    let id = if content.is_ascii() {
+        vm.heap.alloc_latin1(content.as_bytes())
+    } else {
+        let units: Vec<u16> = content.encode_utf16().collect();
+        vm.heap.alloc_utf16(&units)
+    };
+    Ok(Value::from_string(id))
+}
+
+/// One character per byte, which the workload turns into a typed array.
+fn native_read_bytes(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    let content = read_bytes(&text(vm, args.first()));
+    Ok(Value::from_string(vm.heap.alloc_latin1(&content)))
+}
+
+#[wasm_bindgen]
+pub struct Session {
+    engine: wind::Engine,
+}
+
+#[wasm_bindgen]
+impl Session {
+    #[allow(clippy::new_without_default)]
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        let mut engine = wind::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let natives: [(&str, NativeFnPtr); 4] = [
+            ("__print", native_print),
+            ("__now", native_now),
+            ("__readText", native_read_text),
+            ("__readBytes", native_read_bytes),
+        ];
+        for (name, function) in natives {
+            let atom = vm.atoms.intern(name);
+            let function = vm.register_native(atom, function);
+            vm.declare_global(atom, function, true);
+        }
+        // Pages run with a finite budget, which adds work to every loop back edge. Without
+        // one the benchmark would report a speed that no page gets.
+        vm.reset_fuel(1 << 60);
+        Self { engine }
+    }
+
+    /// Runs a script and its promise jobs. Returns the error of an uncaught exception.
+    pub fn eval(&mut self, source: &str, url: &str) -> Option<String> {
+        let vm = &mut self.engine.realm_mut().vm;
+        let result = vm
+            .eval_source_named(&mut Host, source, Some(url))
+            .and_then(|value| wind::finish_job(vm, &mut Host, value, usize::MAX));
+        let error = result.err()?;
+        let stack = error.stack.as_deref().unwrap_or("").to_owned();
+        Some(format!("{error}\n{stack}"))
+    }
+
+    pub fn collections(&mut self) -> f64 {
+        self.engine.realm_mut().vm.heap.gc_count() as f64
+    }
+}

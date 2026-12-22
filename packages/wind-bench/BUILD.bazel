@@ -1,0 +1,146 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("//bazel:executors.bzl", "RUST", "RUST_LTO")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+load(":workloads.bzl", "WORKLOADS")
+
+[
+    rust_shared_library(
+        name = name,
+        srcs = ["lib.rs"],
+        crate_name = "wind_bench",
+        crate_root = "lib.rs",
+        edition = "2024",
+        exec_properties = exec_properties,
+        platform = platform,
+        rustc_flags = rustc_flags,
+        tags = ["manual"],
+        deps = [
+            "//packages/wind",
+            "@crates//:wasm-bindgen",
+        ],
+    )
+    for name, platform, rustc_flags, exec_properties in [
+        ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO),
+        ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}),
+    ]
+]
+
+_BINDGEN = "$(execpath //bazel:wasm_bindgen) $< --out-name wind_bench --target web --out-dir "
+
+# The flags of scripts/build-wasm.mjs, so that the code is optimized as in the shipped core.
+_WASM_OPT = " ".join([
+    "$(execpath //bazel:wasm_opt) -O3 -g --one-caller-inline-max-function-size=150",
+    "--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int",
+    "--enable-sign-ext --enable-exception-handling",
+])
+
+genrule(
+    name = "pkg",
+    srcs = [":wind_bench"],
+    outs = [
+        "pkg/wind_bench.js",
+        "pkg/wind_bench_bg.wasm",
+    ],
+    cmd = " && ".join([
+        _BINDGEN + "$(RULEDIR)/pkg",
+        _WASM_OPT + " $(RULEDIR)/pkg/wind_bench_bg.wasm -o $(RULEDIR)/pkg/opt.wasm",
+        "mv $(RULEDIR)/pkg/opt.wasm $(RULEDIR)/pkg/wind_bench_bg.wasm",
+    ]),
+    exec_properties = RUST,
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_bindgen",
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+    ],
+)
+
+# Reports every allocation to memory.mjs. It is slow, so it never provides timings.
+genrule(
+    name = "memory_pkg",
+    srcs = [":wind_bench_memory"],
+    outs = [
+        "memory_pkg/wind_bench.js",
+        "memory_pkg/wind_bench_bg.wasm",
+    ],
+    cmd = " && ".join([
+        _BINDGEN + "$(RULEDIR)/memory_pkg",
+        "$(execpath //scripts/memprof-rewriter) $(RULEDIR)/memory_pkg/wind_bench_bg.wasm $(RULEDIR)/memory_pkg/hooked.wasm",
+        "mv $(RULEDIR)/memory_pkg/hooked.wasm $(RULEDIR)/memory_pkg/wind_bench_bg.wasm",
+    ]),
+    exec_properties = RUST,
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_bindgen",
+        "//scripts/memprof-rewriter",
+    ],
+)
+
+# One executor runs both sides of a comparison. Different workloads can run at the same time.
+[
+    js_test(
+        name = name,
+        size = "large",
+        args = [
+            "$(rootpath @jetstream//:JetStreamDriver.js)",
+            "$(rootpath pkg/wind_bench_bg.wasm)",
+            "$(rootpath memory_pkg/wind_bench_bg.wasm)",
+            name,
+        ],
+        data = [
+            "memory.mjs",
+            "plan.mjs",
+            "prelude.js",
+            "profile.mjs",
+            "run.mjs",
+            "memory_pkg/wind_bench.js",
+            "memory_pkg/wind_bench_bg.wasm",
+            "pkg/wind_bench.js",
+            "pkg/wind_bench_bg.wasm",
+            "//scripts/hotpath:compare_source",
+            "@jetstream//:JetStreamDriver.js",
+            "@jetstream//:files",
+        ] + glob(
+            ["baseline/*"],
+            allow_empty = True,
+        ),
+        entry_point = "case.mjs",
+        no_copy_to_bin = [
+            "@jetstream//:JetStreamDriver.js",
+            "@jetstream//:files",
+        ],
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
+    for name in WORKLOADS
+]
+
+js_test(
+    name = "plan_test",
+    size = "small",
+    args = ["$(rootpath @jetstream//:JetStreamDriver.js)"],
+    data = [
+        "plan.mjs",
+        "workloads.bzl",
+        "@jetstream//:JetStreamDriver.js",
+    ],
+    entry_point = "plan.test.mjs",
+    no_copy_to_bin = ["@jetstream//:JetStreamDriver.js"],
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = ["lib.rs"],
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = ["lib.rs"],
+)
+
+rust_lint_tests(
+    targets = ["wind_bench"],
+)

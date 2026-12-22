@@ -19,6 +19,12 @@ js_library(
     visibility = ["//scripts:__pkg__"],
 )
 
+js_library(
+    name = "compare_source",
+    srcs = ["compare.mjs"],
+    visibility = ["//packages/wind-bench:__pkg__"],
+)
+
 bool_flag(
     name = "wasm",
     build_setting_default = False,
