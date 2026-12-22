@@ -193,3 +193,17 @@ fn a_percentage_width_table_flex_item_shrinks() {
     let table = rects(html, "#t")[0];
     assert_eq!((table[0], table[2]), (100.0, 100.0));
 }
+
+/// A row inside a row is a table of its own in an anonymous cell: it does not fill the column.
+#[test]
+fn a_row_inside_a_row_keeps_its_own_width() {
+    let got = items(
+        "<style>i,b,div{display:block}.r{display:table-row}.c{display:table-cell}</style>\
+         <div style='display:table;line-height:0'><div class=r>\
+         <div class=c><b style='width:100px;height:10px'></b></div>\
+         <i class=r><div class=c><b style='width:100px;height:10px'></b></div></i></div>\
+         <div class=r><div class=c></div>\
+         <div class=c><b style='width:200px;height:10px'></b></div></div></div>",
+    );
+    assert_eq!(got, [[100.0, 0.0, 100.0, 10.0]]);
+}

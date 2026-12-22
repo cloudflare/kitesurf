@@ -381,7 +381,7 @@ impl Builder<'_> {
             kind
         };
         let scope = self.enter_letter_scope(Some(node), kind, style);
-        self.build_element_box(node, el, style, kind, parent_kind, is_list_item);
+        self.build_element_box(node, el, style, kind, is_list_item);
         self.leave_letter_scope(scope);
     }
 
@@ -391,7 +391,6 @@ impl Builder<'_> {
         el: &ElementData,
         style: StyleId,
         kind: BoxKind,
-        parent_kind: BoxKind,
         is_list_item: bool,
     ) {
         let extra_idx = self.element_meta_idx(node, el, kind, style);
@@ -412,9 +411,7 @@ impl Builder<'_> {
         }
         self.build_children(node, style, kind);
         self.push_pseudo(node, PseudoElement::After);
-        if !(kind == BoxKind::TableRow && parent_kind == BoxKind::TableRow) {
-            self.normalize_children(kind, mark, style);
-        }
+        self.normalize_children(kind, mark, style);
         if kind == BoxKind::Inline {
             self.push_inline_element(node, style, mark);
             return;
@@ -690,8 +687,8 @@ impl Builder<'_> {
             for &child in run {
                 self.inline_invalid_replaced(child);
             }
-            let mut normalized = self.wrap_mixed_children(run.to_vec(), style);
-            for next in normalized.drain(..) {
+            let children = self.wrap_orphan_table_children(run.to_vec(), style, BoxKind::TableCell);
+            for next in self.wrap_mixed_children(children, style) {
                 self.tree.append_child(cell, next);
             }
             out.push(cell);
@@ -845,8 +842,8 @@ impl Builder<'_> {
             for &child in run {
                 self.inline_invalid_replaced(child);
             }
-            let mut normalized = self.wrap_mixed_children(run.to_vec(), style);
-            for next in normalized.drain(..) {
+            let children = self.wrap_orphan_table_children(run.to_vec(), style, BoxKind::TableCell);
+            for next in self.wrap_mixed_children(children, style) {
                 self.tree.append_child(cell, next);
             }
             self.tree.append_child(row, cell);
@@ -2731,10 +2728,7 @@ mod tests {
         let host = box_for(&tree, &doc, "host");
         let inner = box_for(&tree, &doc, "inner");
         let split = tree.get(inner).and_then(|b| b.parent).expect("split block");
-        assert_eq!(
-            tree.split_block_node(split),
-            Some(find_by_id(&doc, "link"))
-        );
+        assert_eq!(tree.split_block_node(split), Some(find_by_id(&doc, "link")));
         assert_eq!(tree.get(split).and_then(|b| b.parent), Some(host));
         // The empty piece before the block has no box; the one after it shares a line.
         assert_eq!(

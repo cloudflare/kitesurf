@@ -371,8 +371,8 @@ fn consecutive_inline_siblings_share_one_anonymous_cell() {
     );
     assert_eq!(
         boxes_of_kind(&dom, "#t", BoxKind::TableCell).len(),
-        3,
-        "the two leading spans make one cell, not two"
+        4,
+        "one cell for the two leading spans, and one more inside the nested row's own table"
     );
 }
 
