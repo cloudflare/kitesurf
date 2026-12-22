@@ -44,6 +44,31 @@ impl<'a> Compiler<'a> {
         self.bind_local(atom, BindingKind::Param, slot, 0, false, false)
     }
 
+    /// Binds a parameter name to a fast or wide slot; duplicate sloppy parameters share the last.
+    pub(super) fn bind_param_name_slot(
+        &mut self,
+        atom: Atom,
+        reg: u8,
+        wide_slot: Option<u16>,
+    ) -> Result<(), JsError> {
+        let cur = self.cur;
+        let scope_idx = self.funcs[cur].func_scope;
+        let frame = self
+            .funcs
+            .get_mut(cur)
+            .and_then(|ctx| ctx.scopes.get_mut(scope_idx));
+        if let Some(binding) = frame
+            .into_iter()
+            .flat_map(|frame| frame.bindings.iter_mut())
+            .find(|binding| binding.atom == atom)
+        {
+            binding.reg = reg;
+            binding.wide_slot = wide_slot;
+            return Ok(());
+        }
+        self.bind_local_slot(atom, BindingKind::Param, reg, wide_slot, 0, false, false)
+    }
+
     /// Binds the register for the arguments object unless a parameter or declaration owns
     /// the name; the caller emits `CreateArguments` into the returned register.
     pub(super) fn bind_arguments_object(

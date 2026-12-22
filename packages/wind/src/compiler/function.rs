@@ -837,7 +837,12 @@ impl<'a> Compiler<'a> {
             self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
         let param_count = param_pats.len() as u16;
-        if param_count > 254 {
+        let simple_params = param_pats
+            .iter()
+            .all(|&pat| matches!(arena.pat(pat).kind, PatKind::Ident(_)));
+        let spill_params =
+            simple_params && param_count > 63 && !func_mentions_arguments && !func_has_direct_eval;
+        if param_count > 254 && !spill_params {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "too many function parameters",
@@ -845,17 +850,66 @@ impl<'a> Compiler<'a> {
         }
         self.ctx_mut().param_count = param_count;
         let mut plans: SmallVec<[ParamPlan; 8]> = SmallVec::with_capacity(param_pats.len());
-        for &pat_id in param_pats {
-            let slot = self.alloc_hidden_local(span)?;
-            plans.push(ParamPlan {
-                slot,
-                pat: pat_id,
-                kind: ParamKind::Simple,
-            });
+        if spill_params {
+            if param_count > 254 {
+                let start_slot = param_count + 1;
+                let f = self.ctx_mut();
+                if f.wide_locals_next < start_slot {
+                    f.wide_locals_next = start_slot;
+                }
+            }
+            let mut copies: SmallVec<[(u8, u16); 256]> = SmallVec::new();
+            for (index, &pat_id) in param_pats.iter().enumerate() {
+                let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
+                    return Err(JsError::new(
+                        ErrorKind::InternalError,
+                        "too many function parameters",
+                    ));
+                };
+                if index >= 255 {
+                    let slot = (1 + index) as u16;
+                    let f = self.ctx_mut();
+                    if slot + 1 > f.max_regs {
+                        f.max_regs = slot + 1;
+                    }
+                    self.bind_param_name_slot(atom, 0, Some(slot))?;
+                    plans.push(ParamPlan {
+                        slot: 0,
+                        pat: pat_id,
+                        kind: ParamKind::Simple,
+                    });
+                    continue;
+                }
+                let (reg, wide) = self.alloc_local_slot(span)?;
+                if let Some(slot) = wide {
+                    copies.push(((1 + index) as u8, slot));
+                }
+                self.bind_param_name_slot(atom, reg, wide)?;
+                plans.push(ParamPlan {
+                    slot: reg,
+                    pat: pat_id,
+                    kind: ParamKind::Simple,
+                });
+            }
+            for &(src, slot) in &copies {
+                self.emit_set_wide_local(src, slot, span);
+            }
+        } else {
+            for &pat_id in param_pats {
+                let slot = self.alloc_hidden_local(span)?;
+                plans.push(ParamPlan {
+                    slot,
+                    pat: pat_id,
+                    kind: ParamKind::Simple,
+                });
+            }
         }
         for (index, plan) in plans.iter_mut().enumerate() {
             let pat = plan.pat;
             let node = self.arena.pat(pat);
+            if spill_params && matches!(node.kind, PatKind::Ident(_)) {
+                continue;
+            }
             match &node.kind {
                 PatKind::Ident(atom) => {
                     plan.kind = ParamKind::Simple;

@@ -645,6 +645,98 @@ fn large_argument_lists_use_array_spread_path() {
     }
 }
 
+fn params_names(n: usize) -> String {
+    (0..n)
+        .map(|index| format!("a{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn row49_sixty_four_plus_parameters() {
+    let source = format!(
+        "(function(){{ function f({}){{return a69;}} return f({}); }})()",
+        params_names(70),
+        args(70)
+    );
+    assert_eq!(eval(&source), "69");
+}
+
+#[test]
+fn row50_three_hundred_parameters() {
+    let source = format!(
+        "(function(){{ function f({}){{return a0+'|'+a150+'|'+a299;}} return f({}); }})()",
+        params_names(300),
+        args(300)
+    );
+    assert_eq!(eval(&source), "0|150|299");
+}
+
+#[test]
+fn row51_three_hundred_parameters_captured() {
+    let source = format!(
+        "(function(){{ function f({}){{return ()=>a299;}} return f({})(); }})()",
+        params_names(300),
+        args(300)
+    );
+    assert_eq!(eval(&source), "299");
+}
+
+#[test]
+fn row52_arguments_path_unchanged() {
+    let source = format!(
+        "(function(){{ function f({}){{var g=()=>a69; return arguments.length+':'+arguments[0]+':'+arguments[69]+':'+g();}} return f({}); }})()",
+        params_names(70),
+        args(70)
+    );
+    assert_eq!(eval(&source), "70:0:69:69");
+}
+
+#[test]
+fn row53_complex_parameters_unchanged() {
+    let source = "(function(){ function f({a=1}={},b=2){return a+b;} return f(); })()";
+    assert_eq!(eval(source), "3");
+}
+
+#[test]
+fn spilled_parameters_bind_wide_slots() {
+    let source = format!("function f({}){{return a299;}}", params_names(300));
+    let (chunks, atoms, _root) = compile_source(&source).expect("compile");
+    let mut found = None;
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = crate::value::ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
+            && atoms.resolve(body.name) == Some("f")
+        {
+            found = Some((id, body));
+            break;
+        }
+    }
+    let (id, body) = found.expect("function f chunk");
+    let mut get_wide = 0;
+    let mut set_wide = 0;
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            let sub = decode_a(word);
+            if sub == ExtOp::GetWideLocal as u8 {
+                get_wide += 1;
+            }
+            if sub == ExtOp::SetWideLocal as u8 {
+                set_wide += 1;
+            }
+            pc += 2;
+        } else {
+            pc += 1;
+        }
+    }
+    assert!(get_wide > 0);
+    assert!(set_wide > 0);
+    let _ = chunks.fast_regs(id);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;
