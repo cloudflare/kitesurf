@@ -278,8 +278,9 @@ impl ChunkArena {
     }
 
     /// Assigns `url` to every chunk that was added after `mark`.
-    pub fn set_source_url(&mut self, mark: ChunkMark, url: &str) {
-        self.update_since(mark, |chunk| chunk.source_url = Some(url.to_owned()));
+    pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
+        let url = url.into();
+        self.update_since(mark, |chunk| chunk.source_url = Some(Arc::clone(&url)));
     }
 
     /// Returns the fast-register high-water mark for chunk `id`, when known.

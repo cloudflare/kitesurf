@@ -823,7 +823,9 @@ pub struct Chunk {
     /// Whether a frame has checked that the code cannot run past its end. It is not part of the
     /// body, so code that comes back from storage is checked again.
     pub(crate) checked: bool,
-    pub source_url: Option<String>,
+    /// All functions of a script share it.
+    /// A bundle has tens of thousands of them.
+    pub source_url: Option<std::sync::Arc<str>>,
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,

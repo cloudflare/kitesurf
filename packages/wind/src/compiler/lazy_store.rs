@@ -610,7 +610,7 @@ pub(crate) fn compile_lazy_at(
                 .saturating_sub(entry.span.source_start),
         ));
         if let Some(url) = url {
-            vm.chunks.set_source_url(first_new, &url);
+            vm.chunks.set_source_url(first_new, url);
         }
         vm.chunks.set_source_text(first_new, &source);
         store.free_entry(lazy_id);
