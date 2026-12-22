@@ -239,6 +239,15 @@ pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     Value::from_object(object)
 }
 
+/// Joins the parts of a template that are all text or numbers and short, as most are.
+pub(crate) fn short_template(vm: &mut Vm, base: usize, start: u8, count: u8) -> Option<Value> {
+    let first = base + usize::from(start);
+    let parts = vm.regs.get(first..first + usize::from(count))?;
+    let text = vm.heap.strings.short_template(parts)?;
+    Some(Value::from_string(text))
+}
+
+/// Joins all other templates. The interpreter loop has tried `short_template` before this.
 pub(crate) fn template_concat_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -246,12 +255,6 @@ pub(crate) fn template_concat_window(
     start: u8,
     count: u8,
 ) -> Result<Value, JsError> {
-    let first = base + usize::from(start);
-    if let Some(parts) = vm.regs.get(first..first + usize::from(count))
-        && let Some(text) = vm.heap.strings.short_template(parts)
-    {
-        return Ok(Value::from_string(text));
-    }
     let values = collect_window_values(vm, base, start, count);
     let mut result: Option<StringId> = None;
     for value in values {

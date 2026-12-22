@@ -79,6 +79,34 @@ fn push_literal(pieces: &mut SmallVec<[Piece; 4]>, from: usize, end: usize) {
     }
 }
 
+/// Longer results leave the buffer that lies on the stack.
+const SHORT_RESULT: usize = 64;
+
+/// Replaces the first match when all texts are short and `$` has no part in it, which needs
+/// neither a list of matches nor a template. Also returns the work that this was.
+pub(super) fn replace_first(
+    strings: &mut StringArena,
+    [input_id, search, template]: [StringId; 3],
+) -> Option<(StringId, u64)> {
+    let text = |id| match strings.text(id)? {
+        Text::Latin1(bytes) => Some(bytes),
+        Text::Utf16(_) => None,
+    };
+    let (input, search, with) = (text(input_id)?, text(search)?, text(template)?);
+    if input.len() + with.len() > SHORT_RESULT || with.contains(&(DOLLAR as u8)) {
+        return None;
+    }
+    let Some(at) = string_ops::find_bytes(input, search) else {
+        return Some((input_id, input.len() as u64));
+    };
+    let work = (input.len() + at + with.len()) as u64;
+    let mut out = TextBuilder::default();
+    for part in [&input[..at], with, &input[at + search.len()..]] {
+        out.push_text(Text::Latin1(part));
+    }
+    Some((out.finish(strings), work))
+}
+
 struct Job {
     input: StringId,
     input_len: u32,

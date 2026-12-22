@@ -297,7 +297,8 @@ pub(crate) fn iter_next_register(
 mod iter_gen;
 pub(crate) use iter_gen::{
     array_from_registers, array_from_spread, array_from_values, array_from_window,
-    collect_window_values, new_array, object_with, spread_arguments, template_concat_window,
+    collect_window_values, new_array, object_with, short_template, spread_arguments,
+    template_concat_window,
 };
 
 #[rustfmt::skip] mod gen_impl {
