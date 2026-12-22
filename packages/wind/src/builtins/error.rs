@@ -19,8 +19,8 @@ use super::object::{
     add_accessor, add_method, define_data, get_global, is_callable, own_entry, set_function_meta,
 };
 use super::{
-    FALSE, R, TRUE, alloc_proto, arg, array_get, array_len, ctor, err, fresh_object,
-    make_array_owned, sval, to_num, to_str, to_text, with_roots,
+    FALSE, R, TRUE, alloc_proto, arg, ctor, err, fresh_object, make_array_owned, sval, to_str,
+    to_text, with_roots,
 };
 
 #[rustfmt::skip]
@@ -261,27 +261,49 @@ fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     if value.is_nullish() {
         return Err(err(ErrorKind::TypeError, "AggregateError errors is not iterable"));
     }
-    let Some(id) = value.as_object() else {
+    let iterator_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_ITERATOR);
+    let method = get_property(vm, host, value, iterator_atom)?;
+    vm.root_temp(method);
+    if method.is_nullish() || !is_callable(vm, method) {
         return Err(err(ErrorKind::TypeError, "AggregateError errors is not iterable"));
-    };
+    }
+    let iterator = vm.call_value(method, value, &[], host)?;
+    if !iterator.is_object() {
+        return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+    }
+    vm.root_temp(iterator);
+    let next_atom = atom(vm, "next");
+    let next = get_property(vm, host, iterator, next_atom)?;
+    vm.root_temp(next);
+    if !is_callable(vm, next) {
+        return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+    }
+    let done_atom = atom(vm, "done");
+    let value_atom = atom(vm, "value");
     let mut values = Vec::new();
-    if vm.heap.kind_of(id) == ObjectKind::Array {
-        let len = array_len(vm, id);
-        for index in 0..len {
-            values.push(array_get(vm, id, index));
-        }
-    } else {
-        let len_atom = atom(vm, "length");
-        let len_value = get_property(vm, host, value, len_atom)?;
-        if len_value.is_undefined() {
-            return Err(err(ErrorKind::TypeError, "AggregateError errors is not iterable"));
-        }
-        let n = to_num(vm, len_value)?;
-        let len = if n.is_nan() || n <= 0.0 { 0 } else { n.trunc().min(f64::from(u32::MAX)) as u32 };
-        for index in 0..len {
-            let item = crate::vm::get_element(vm, host, value, Value::from_i32(index as i32))?;
+    loop {
+        let base = vm.enter_roots();
+        let step = (|| -> R<Option<Value>> {
+            let result = vm.call_value(next, iterator, &[], host)?;
+            if !result.is_object() {
+                return Err(err(ErrorKind::TypeError, "iterator result is not an object"));
+            }
+            vm.root_temp(result);
+            let done = get_property(vm, host, result, done_atom)?;
+            if crate::builtins::to_bool(vm, done) {
+                return Ok(None);
+            }
+            let item = get_property(vm, host, result, value_atom)?;
             vm.root_temp(item);
-            values.push(item);
+            Ok(Some(item))
+        })();
+        vm.exit_roots(base);
+        match step? {
+            Some(item) => {
+                vm.root_temp(item);
+                values.push(item);
+            }
+            None => break,
         }
     }
     make_array_owned(vm, values)
@@ -606,5 +628,45 @@ mod tests {
         assert_eq!(run("(function(){}) instanceof Function"), "true");
         assert_eq!(run("var f = function(){}; var x = {}; Function.prototype[Symbol.hasInstance].call(f, x)"), "false");
         assert_eq!(run("typeof (function() { return 1; }).toString()"), "string");
+    }
+    #[test]
+    fn aggregate_error_uses_iterable_to_list() {
+        let rows = [
+            (
+                "(function(){var seq=[];var msg={toString:function(){seq.push(1);return 'm'}};var errors={[Symbol.iterator]:function(){seq.push(2);return {next:function(){seq.push(3);return {done:true}}}}};var e=new AggregateError(errors,msg);return seq.join(',')+'|'+e.message+'|'+e.errors.length})()",
+                "1,2,3|m|0",
+            ),
+            (
+                "(function(){var count=0,values=[];var it={[Symbol.iterator]:function(){return {next:function(){count++;return {done:count===3,get value(){values.push(count)}}}}}};var e=new AggregateError(it);return [count,values.join(','),e.errors.length,0 in e.errors].join('|')})()",
+                "3|1,2|2|true",
+            ),
+            (
+                "(function(){var out=[];for(var v of [undefined,null,5,'x',{}]){try{new AggregateError(v);out.push('none')}catch(e){out.push(e.name)}}return out.join('|')})()",
+                "TypeError|TypeError|TypeError|none|TypeError",
+            ),
+            (
+                "(function(){var out=[];var cases=[{[Symbol.iterator]:1},{[Symbol.iterator]:function(){return 5}},{[Symbol.iterator]:function(){return {next:5}}},{[Symbol.iterator]:function(){return {next:function(){return 5}}}}];for(var c of cases){try{new AggregateError(c);out.push('none')}catch(e){out.push(e.name)}}return out.join('|')})()",
+                "TypeError|TypeError|TypeError|TypeError",
+            ),
+            (
+                "(function(){var e=new AggregateError(new Set([1,2]),'x');return [e.errors.join(','),e.message,Object.keys(e.errors).join(',')].join('|')})()",
+                "1,2|x|0,1",
+            ),
+            (
+                "(function(){var d=Object.getOwnPropertyDescriptor(new AggregateError([1]),'errors');return [d.writable,d.enumerable,d.configurable,Array.isArray(d.value)].join('|')})()",
+                "true|false|true|true",
+            ),
+            (
+                "(function(){var closed=0;var it={[Symbol.iterator]:function(){return {next:function(){throw new RangeError('x')},return:function(){closed++;return {}}}}};try{new AggregateError(it)}catch(e){return e.name+'|'+closed}})()",
+                "RangeError|0",
+            ),
+            (
+                "(function(){var seq=[];var errors={get [Symbol.iterator](){seq.push('get');throw new RangeError('boom')}};try{new AggregateError(errors,{toString:function(){seq.push('msg');return 'm'}})}catch(e){return seq.join(',')+'|'+e.name}})()",
+                "msg,get|RangeError",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(run(source), *expected, "{source}");
+        }
     }
 }
