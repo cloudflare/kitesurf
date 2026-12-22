@@ -115,7 +115,7 @@ fn percentage_rows_and_gap_use_the_auto_height() {
     assert_eq!(rects(&html, "#g")[0][3], 60.0);
     let all = items(&html);
     assert_eq!(all[0][3], 15.0);
-    assert_eq!(all[1][3], 20.0);
+    assert_eq!(all[1][3], 39.0);
     assert_eq!(all[1][1], 21.0);
 }
 

@@ -781,7 +781,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             final_gap_r,
             basis,
             false,
-            AlignValue::Start,
+            style.align_content,
         )
     } else {
         rows
@@ -2334,7 +2334,10 @@ impl Track {
         Self {
             base,
             limit,
-            open_limit: matches!(max, Sizing::Auto | Sizing::MinContent | Sizing::MaxContent),
+            open_limit: matches!(
+                max,
+                Sizing::Auto | Sizing::MinContent | Sizing::MaxContent | Sizing::FitContent(_)
+            ),
             min,
             max,
             fr,
@@ -2531,30 +2534,51 @@ fn base_room(t: &Track) -> f32 {
         (t.limit - t.base).max(0.0)
     }
 }
-fn grow_base(ts: &mut [Track], required: f32) {
+/// Room past the growth limit once every track is full. A fixed maximum caps the contribution
+/// of an automatic minimum only.
+fn unfreeze_room(t: &Track) -> f32 {
+    match (&t.min, &t.max) {
+        (Sizing::Auto, Sizing::Fixed(v)) => (v - t.base).max(0.0),
+        _ => f32::INFINITY,
+    }
+}
+fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool) {
     let mut extra = required - ts.iter().map(|t| t.base).sum::<f32>();
     for _ in 0..ts.len() {
         if extra <= EPSILON {
             return;
         }
-        let n = ts
+        let mut n = ts
             .iter()
-            .filter(|t| !matches!(t.min, Sizing::Fixed(_)) && base_room(t) > EPSILON)
+            .filter(|t| eligible(t) && base_room(t) > EPSILON)
             .count();
+        let unfreeze = n == 0;
+        if unfreeze {
+            n = ts
+                .iter()
+                .filter(|t| eligible(t) && unfreeze_room(t) > EPSILON)
+                .count();
+        }
         if n == 0 {
             return;
         }
         let share = extra / n as f32;
         let mut distributed = 0.0;
-        for t in ts
-            .iter_mut()
-            .filter(|t| !matches!(t.min, Sizing::Fixed(_)) && base_room(t) > EPSILON)
-        {
-            let amount = share.min(base_room(t));
-            t.base += amount;
-            if !t.open_limit {
-                t.limit = t.limit.max(t.base);
+        for t in ts.iter_mut() {
+            if !eligible(t) {
+                continue;
             }
+            let room = if unfreeze {
+                unfreeze_room(t)
+            } else {
+                base_room(t)
+            };
+            if room <= EPSILON {
+                continue;
+            }
+            let amount = share.min(room);
+            t.base += amount;
+            t.limit = t.limit.max(t.base);
             distributed += amount;
         }
         if distributed <= EPSILON {
@@ -2577,25 +2601,46 @@ fn span_update(
         }
         return;
     }
-    grow_base(ts, required_min);
-    grow_limit(ts, required_max, intrinsic_max);
+    grow_base(ts, required_min, |t| !matches!(t.min, Sizing::Fixed(_)));
+    grow_base(ts, required_max, |t| matches!(t.min, Sizing::MaxContent));
+    grow_limit(ts, required_min, intrinsic_max, |t| {
+        matches!(
+            t.max,
+            Sizing::MinContent | Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
+        )
+    });
+    grow_limit(ts, required_max, intrinsic_max, |t| {
+        matches!(
+            t.max,
+            Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
+        )
+    });
 }
-fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
-    let eligible = |t: &Track| !is_flexible(t) || intrinsic;
+fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl Fn(&Track) -> bool) {
     let used = ts
         .iter()
         .map(|t| if t.open_limit { t.base } else { t.limit })
         .sum::<f32>();
     let mut extra = required - used;
     if extra > EPSILON {
-        let open = ts.iter().filter(|t| eligible(t) && t.open_limit).count();
+        let open = ts
+            .iter()
+            .filter(|t| eligible(t) && t.open_limit && growth_cap(t, intrinsic) > t.base)
+            .count();
         if open > 0 {
             let share = extra / open as f32;
-            for t in ts.iter_mut().filter(|t| eligible(t) && t.open_limit) {
-                t.limit = t.base + share;
+            let mut distributed = 0.0;
+            for t in ts.iter_mut() {
+                if !(eligible(t) && t.open_limit && growth_cap(t, intrinsic) > t.base) {
+                    continue;
+                }
+                let cap = growth_cap(t, intrinsic);
+                let amount = share.min((cap - t.base).max(0.0));
+                t.limit = t.base + amount;
                 t.open_limit = false;
+                distributed += amount;
             }
-            extra = 0.0;
+            extra = (extra - distributed).max(0.0);
         }
     }
     for _ in 0..ts.len() {
@@ -2611,11 +2656,15 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool) {
         }
         let share = extra / n as f32;
         let mut distributed = 0.0;
-        for t in ts
-            .iter_mut()
-            .filter(|t| eligible(t) && growth_cap(t, intrinsic) > t.limit)
-        {
-            let amount = share.min((growth_cap(t, intrinsic) - t.limit).max(0.0));
+        for t in ts.iter_mut() {
+            if !eligible(t) {
+                continue;
+            }
+            let cap = growth_cap(t, intrinsic);
+            if cap <= t.limit {
+                continue;
+            }
+            let amount = share.min((cap - t.limit).max(0.0));
             t.limit += amount;
             distributed += amount;
         }

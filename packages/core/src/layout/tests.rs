@@ -30,6 +30,7 @@ mod grid_form_stretch;
 mod grid_item_sizes;
 mod grid_minmax;
 mod grid_placement;
+mod grid_span_sizing;
 mod grid_svg_stretch;
 mod grid_track_sizes;
 mod hit_test_block_axis;
