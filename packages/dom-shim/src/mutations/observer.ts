@@ -6,7 +6,7 @@
 
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom, nodeFor } from "../state.js";
-import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
+import { hostIdToDoc, moPendingObservers, linkLoadFired, parsedHandle } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { runAsOwnOperation } from "../custom-element-reactions.js";
 import { KsEvent } from "../events/event.js";
@@ -222,6 +222,27 @@ function scheduleMoDelivery() {
 }
 
 const mutationObservers: ObserverRegistration[] = [];
+
+// A node of a parsed document has no page id, and its id there can be another node's here. No
+// change of such a document is recorded; adoption gives the node an id, and its observers with it.
+const NO_PAGE_NODE = -1;
+const parsedTargets = new WeakMap<object, ObserverRegistration[]>();
+
+// The registrations of a parsed document's node, or undefined for every other target.
+// A parsed document counts as one of its nodes.
+function parsedRegistrations(target: object): ObserverRegistration[] | undefined {
+  const handle = parsedHandle(target);
+  if (handle === undefined || handle === dom) return undefined;
+  let registrations = parsedTargets.get(target);
+  if (!registrations) parsedTargets.set(target, (registrations = []));
+  return registrations;
+}
+
+export function moveObservers(adopted: object, nodeId: number): void {
+  if (mutationObservers.length === 0) return;
+  for (const entry of parsedTargets.get(adopted) ?? []) entry.targetId = nodeId;
+  parsedTargets.delete(adopted);
+}
 const transientSourcesByTarget = new Map<number, Set<ObserverRegistration>>();
 const transientTargetsBySource = new Map<ObserverRegistration, Set<number>>();
 
@@ -277,7 +298,7 @@ function targetMatchesRegistration(
   subtree: boolean,
 ): boolean {
   if (registeredTargetId === targetId) return true;
-  if (!subtree) return false;
+  if (!subtree || registeredTargetId === NO_PAGE_NODE) return false;
   let cur = targetId;
   let safety = 0;
   while (safety < OBSERVER_ANCESTOR_HOP_LIMIT) {
@@ -747,8 +768,9 @@ export class MutationObserverImpl implements Idl.MutationObserver {
    * Old-value and filter options infer the matching observation flag.
    */
   observe(target: Idl.Node, options?: Idl.MutationObserverInit) {
-    const observed = observableTarget(target);
-    if (!observed) {
+    const parsed = parsedRegistrations(target);
+    const targetId = parsed ? NO_PAGE_NODE : observableTarget(target)?._id;
+    if (targetId === undefined) {
       throw new TypeError("MutationObserver.observe: invalid target");
     }
     const opts = options || {};
@@ -808,17 +830,16 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     // An existing registration for this target only gets new options.
     for (let i = 0; i < mutationObservers.length; i++) {
       const e = mutationObservers[i];
-      if (e.observer === this && e.targetId === observed._id) {
+      const isSameTarget = parsed ? parsed.includes(e) : e.targetId === targetId;
+      if (e.observer === this && isSameTarget) {
         clearTransientSource(e);
         e.options = normalized;
         return;
       }
     }
-    mutationObservers.push({
-      observer: this,
-      targetId: observed._id,
-      options: normalized,
-    });
+    const registration = { observer: this, targetId, options: normalized };
+    mutationObservers.push(registration);
+    parsed?.push(registration);
   }
   disconnect() {
     clearTransientObservers(this);

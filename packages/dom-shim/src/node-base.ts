@@ -121,6 +121,7 @@ import {
   hasChildListObserver,
   hasSubtreeObserver,
   registerTransientObservers,
+  moveObservers,
 } from "./mutations/observer.js";
 import { addListener, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
@@ -567,6 +568,7 @@ function rebindWrapper(
   }
   wrapper._id = newId;
   nodeListCache.delete(wrapper);
+  if (dest.handle === dom) moveObservers(wrapper, newId);
   if (dest.handle === dom && becomesLive(source.handle)) {
     becomeLiveWrapper(wrapper, newId);
     if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
