@@ -31,6 +31,7 @@ pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
     tdz_error,
 };
+pub(crate) use direct_eval::sync_global_definition;
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 

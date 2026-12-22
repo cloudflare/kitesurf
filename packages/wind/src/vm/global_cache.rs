@@ -108,4 +108,55 @@ mod tests {
             [read(), read()].join()";
         assert_eq!(eval(source), "179700,179700");
     }
+
+    #[test]
+    fn a_name_follows_a_redefinition_of_its_global_property() {
+        for (source, expected) in [
+            (
+                "const read = () => parseInt; read(); read(); \
+                 Object.defineProperty(globalThis, 'parseInt', \
+                    { value: 'x', configurable: true, writable: true }); [parseInt, read()].join()",
+                "x,x",
+            ),
+            (
+                "var v = 1; const read = () => v; read(); read(); \
+                 Reflect.defineProperty(globalThis, 'v', { value: 2 }); [v, read()].join()",
+                "2,2",
+            ),
+            (
+                "globalThis.n = 0; const read = () => n; read(); read(); let calls = 0; \
+                 Object.defineProperties(globalThis, { n: { get: () => ++calls } }); \
+                 [read(), read(), n].join()",
+                "1,2,3",
+            ),
+            (
+                "globalThis.n = 0; const read = () => n; read(); read(); \
+                 globalThis.__defineGetter__('n', () => 7); const first = read(); \
+                 Object.defineProperty(globalThis, 'n', { value: 8 }); [first, read()].join()",
+                "7,8",
+            ),
+            (
+                "globalThis.n = 1; const read = () => n; read(); read(); \
+                 Object.defineProperty(globalThis, 'n', { writable: false }); n = 2; read()",
+                "1",
+            ),
+            (
+                "let y = 1; const read = () => y; read(); read(); \
+                 Object.defineProperty(globalThis, 'y', { value: 2, configurable: true }); \
+                 [read(), globalThis.y].join()",
+                "1,2",
+            ),
+        ] {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_redefinition_leaves_the_name_alone() {
+        let source = "Object.defineProperty(globalThis, 'fixed', { value: 1 }); \
+            const read = () => fixed; read(); read(); let failed = false; \
+            try { Object.defineProperty(globalThis, 'fixed', { value: 2 }) } \
+            catch (e) { failed = e instanceof TypeError } [failed, read(), fixed].join()";
+        assert_eq!(eval(source), "true,1,1");
+    }
 }
