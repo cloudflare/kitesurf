@@ -19,6 +19,7 @@ use crate::realm::Intrinsics;
 use crate::value::{ChunkId, ObjectId, Value};
 use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
 
+mod call_sites;
 mod position;
 
 type Frames = SmallVec<[StackFrame; 4]>;
@@ -376,7 +377,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     let name = header_part(vm, host, error, "name", "Error")?;
     let message = header_part(vm, host, error, "message", "")?;
     let frames = match trace_of(vm, id) {
-        Some(StackTraceData::Frames(frames)) => frames,
+        Some(StackTraceData::Frames(frames)) => frames.clone(),
         Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
         Some(&StackTraceData::Override(value)) => return Ok(value),
         None => return Ok(Value::UNDEFINED),
@@ -388,7 +389,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         text.push_str(&message);
     }
     if with_frames {
-        append_frames(vm, frames, &mut text);
+        append_frames(vm, &frames, &mut text);
     }
     let value = sval(vm, &text);
     if let Some(slot) = trace_slot(vm, id)
@@ -397,7 +398,14 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     {
         *trace = StackTraceData::Text(text);
     }
-    Ok(value)
+    if vm.proposals {
+        return Ok(value);
+    }
+    let Some(result) = call_sites::prepare(vm, host, error, &frames)? else {
+        return Ok(value);
+    };
+    store_override(vm, id, result);
+    Ok(result)
 }
 
 fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
@@ -427,26 +435,48 @@ fn header_part(
     to_text(vm, host, value)
 }
 
-/// Writes the frames as V8 does, because pages and error reporters parse this text.
-fn append_frames(vm: &Vm, frames: &[StackFrame], text: &mut String) {
+/// One frame's name, URL, position and constructor mark, shared by stack text and call sites.
+struct FrameInfo {
+    name: Option<String>,
+    url: Option<String>,
+    line: usize,
+    column: usize,
+    construct: bool,
+    offset: u32,
+}
+
+fn frame_infos<'a>(vm: &'a Vm, frames: &'a [StackFrame]) -> impl Iterator<Item = FrameInfo> + 'a {
     let mut lines = position::Lines::default();
-    for frame in frames {
-        let Some(chunk) = vm.chunks.get(frame.chunk) else {
-            continue;
-        };
+    frames.iter().filter_map(move |frame| {
+        let chunk = vm.chunks.get(frame.chunk)?;
         let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
         let named = !matches!(name, "" | "script" | "module");
-        let url = chunk.source_url.as_deref().unwrap_or("<anonymous>");
+        let url = chunk.source_url.clone();
         let source = chunk.text.as_ref().map(|(source, _)| &**source);
         let (line, column) = lines.locate(source.unwrap_or(""), frame.offset);
+        Some(FrameInfo {
+            name: named.then(|| name.to_owned()),
+            url,
+            line,
+            column,
+            construct: frame.construct,
+            offset: frame.offset,
+        })
+    })
+}
+
+/// Writes the frames as V8 does, because pages and error reporters parse this text.
+fn append_frames(vm: &Vm, frames: &[StackFrame], text: &mut String) {
+    for frame in frame_infos(vm, frames) {
+        let url = frame.url.as_deref().unwrap_or("<anonymous>");
         text.push_str("\n    at ");
-        if named {
+        if let Some(name) = &frame.name {
             text.push_str(if frame.construct { "new " } else { "" });
             text.push_str(name);
             text.push_str(" (");
         }
-        let _ = write!(text, "{url}:{line}:{column}");
-        if named {
+        let _ = write!(text, "{url}:{}:{}", frame.line, frame.column);
+        if frame.name.is_some() {
             text.push(')');
         }
     }
