@@ -328,9 +328,8 @@ fn lease_flags(info: HostPropInfo) -> u8 {
     flags
 }
 
-/// Host bridge holding V8 key ids and the property lease table.
-pub struct WindBridgeHost<B: V8HostCallbacks> {
-    backend: B,
+/// Bridge caches that outlive one host and move between hosts of a realm.
+pub struct BridgeCaches {
     leases: PropLeaseTable,
     epoch: u32,
     key_ids: Vec<u32>,
@@ -345,11 +344,10 @@ pub struct WindBridgeHost<B: V8HostCallbacks> {
     active_leases: bool,
 }
 
-impl<B: V8HostCallbacks> WindBridgeHost<B> {
-    /// Builds a bridge over `backend`.
-    pub fn new(backend: B) -> Self {
+impl BridgeCaches {
+    /// Builds empty bridge caches.
+    pub fn new() -> Self {
         Self {
-            backend,
             leases: PropLeaseTable::new(),
             epoch: 1,
             key_ids: Vec::new(),
@@ -364,6 +362,32 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             active_leases: false,
         }
     }
+
+    /// Clears entry-scoped state while keeping the allocations, ready for a park.
+    pub fn clear_parked(&mut self) {
+        self.index_backoff.clear();
+    }
+}
+
+/// Host bridge holding V8 key ids and the property lease table.
+pub struct WindBridgeHost<B: V8HostCallbacks> {
+    backend: B,
+    caches: BridgeCaches,
+}
+
+impl<B: V8HostCallbacks> WindBridgeHost<B> {
+    /// Builds a bridge over `backend` with fresh caches.
+    pub fn new(backend: B) -> Self {
+        Self::with_caches(backend, BridgeCaches::new())
+    }
+    /// Builds a bridge over `backend` using existing `caches`.
+    pub fn with_caches(backend: B, caches: BridgeCaches) -> Self {
+        Self { backend, caches }
+    }
+    /// Returns the caches for another host to reuse.
+    pub fn into_caches(self) -> BridgeCaches {
+        self.caches
+    }
     /// Returns the backend for host-side conversion or test inspection.
     pub fn backend(&self) -> &B {
         &self.backend
@@ -375,7 +399,9 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     /// Invalidates leases and flushes dirty writes when V8 code may have run.
     pub fn v8_entry(&mut self, vm: &mut Vm) -> Result<(), JsError> {
         self.backend.buffer_entry();
-        let pending = self.dirty_leases || self.active_leases || self.index_leases.is_used();
+        let pending = self.caches.dirty_leases
+            || self.caches.active_leases
+            || self.caches.index_leases.is_used();
         if !pending {
             return Ok(());
         }
@@ -398,22 +424,22 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             return None;
         }
         let gen = vm.atoms.reclaims();
-        if gen != self.key_ids_reclaim_gen {
-            self.key_ids.clear();
-            self.key_ids_reclaim_gen = gen;
+        if gen != self.caches.key_ids_reclaim_gen {
+            self.caches.key_ids.clear();
+            self.caches.key_ids_reclaim_gen = gen;
         }
         let raw = atom.as_u32() as usize;
-        if let Some(&id) = self.key_ids.get(raw) {
+        if let Some(&id) = self.caches.key_ids.get(raw) {
             if id != 0 {
                 return Some(id);
             }
         }
         let text = vm.atoms.resolve(atom)?.to_owned();
         let id = self.backend.intern_key(&text);
-        if self.key_ids.len() <= raw {
-            self.key_ids.resize(raw + 1, 0);
+        if self.caches.key_ids.len() <= raw {
+            self.caches.key_ids.resize(raw + 1, 0);
         }
-        self.key_ids[raw] = id;
+        self.caches.key_ids[raw] = id;
         Some(id)
     }
 
@@ -484,11 +510,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
 
     fn flush_dirty_leases(&mut self, vm: &mut Vm) -> Result<(), JsError> {
-        if !self.dirty_leases && !self.index_leases.is_used() {
+        if !self.caches.dirty_leases && !self.caches.index_leases.is_used() {
             return Ok(());
         }
-        self.dirty_leases = false;
-        let dirty = self.leases.take_dirty();
+        self.caches.dirty_leases = false;
+        let dirty = self.caches.leases.take_dirty();
         // A write can run a setter of the page and collect the values that are still to write.
         let objects: Vec<Value> = dirty
             .iter()
@@ -497,9 +523,9 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             .collect();
         vm.with_rooted(objects, |vm| self.write_dirty_props(vm, dirty))?;
         let mut dirty_slots = [0u32; 64];
-        let count = self.index_leases.drain_dirty(&mut dirty_slots);
+        let count = self.caches.index_leases.drain_dirty(&mut dirty_slots);
         for &slot in &dirty_slots[..count] {
-            if let Some(lease) = self.index_leases.get(slot) {
+            if let Some(lease) = self.caches.index_leases.get(slot) {
                 self.backend
                     .index_flush(vm, slot, lease.kind, &lease.values)?;
             }
@@ -522,26 +548,26 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
     }
 
     fn invalidate_leases(&mut self) {
-        self.leases.clear_recorded();
-        self.index_leases.clear();
-        self.active_leases = false;
+        self.caches.leases.clear_recorded();
+        self.caches.index_leases.clear();
+        self.caches.active_leases = false;
         self.advance_epoch();
     }
 
     fn advance_epoch(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.caches.epoch = self.caches.epoch.wrapping_add(1).max(1);
     }
 
     fn sync_reflection_job(&mut self, vm: &Vm) {
-        if self.reflection_job != vm.job_epoch() {
-            self.own_keys.clear();
-            self.own_desc.clear();
-            self.reflection_job = vm.job_epoch();
+        if self.caches.reflection_job != vm.job_epoch() {
+            self.caches.own_keys.clear();
+            self.caches.own_desc.clear();
+            self.caches.reflection_job = vm.job_epoch();
         }
     }
 
     fn index_lease_value(&self, slot: u32, idx: u32) -> Option<f64> {
-        let lease = self.index_leases.get(slot)?;
+        let lease = self.caches.index_leases.get(slot)?;
         lease.values.get(idx as usize).copied()
     }
 
@@ -549,7 +575,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         let Some(num) = number_of(val) else {
             return false;
         };
-        let Some(lease) = self.index_leases.get_mut(slot) else {
+        let Some(lease) = self.caches.index_leases.get_mut(slot) else {
             return false;
         };
         let index = idx as usize;
@@ -558,12 +584,12 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         }
         lease.values[index] = normalize_element(lease.kind, num);
         lease.dirty = true;
-        self.dirty_leases = true;
+        self.caches.dirty_leases = true;
         true
     }
 
     fn seed_index_lease(&mut self, vm: &mut Vm, slot: u32) -> Result<bool, JsError> {
-        if let Some(skip) = self.index_backoff.get_mut(&slot) {
+        if let Some(skip) = self.caches.index_backoff.get_mut(&slot) {
             if *skip > 0 {
                 *skip -= 1;
                 return Ok(false);
@@ -572,11 +598,11 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
         if let Some(snapshot) = self.backend.index_snapshot(vm, slot) {
             let values = snapshot.values;
             if values.is_empty() || values.len() > INDEX_LEASE_MAX {
-                self.index_backoff.insert(slot, 64);
+                self.caches.index_backoff.insert(slot, 64);
                 return Ok(false);
             }
-            self.index_backoff.remove(&slot);
-            self.index_leases.insert(
+            self.caches.index_backoff.remove(&slot);
+            self.caches.index_leases.insert(
                 slot,
                 IndexLease {
                     kind: snapshot.kind,
@@ -586,7 +612,7 @@ impl<B: V8HostCallbacks> WindBridgeHost<B> {
             );
             return Ok(true);
         }
-        self.index_backoff.insert(slot, 64);
+        self.caches.index_backoff.insert(slot, 64);
         Ok(false)
     }
 
@@ -627,12 +653,12 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         if let Some(fast) = self.backend.dom_fast_get(vm, slot, key_id) {
             return Ok(fast);
         }
-        let epoch = self.epoch;
-        if let Some(hit) = self.leases.lookup(slot, key_id, epoch) {
+        let epoch = self.caches.epoch;
+        if let Some(hit) = self.caches.leases.lookup(slot, key_id, epoch) {
             if let Some(value) = self.lease_val_to_wind(vm, hit.val) {
                 return Ok(value);
             }
-            self.leases.remove(slot, key_id, epoch);
+            self.caches.leases.remove(slot, key_id, epoch);
         }
         self.flush_dirty_leases(vm)?;
         let result = self.backend.get_prop(vm, slot, recv, key_id);
@@ -642,12 +668,15 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         }
         if info.leaseable && !info.ran_js {
             if info.is_fn && info.fn_slot != 0 {
-                self.dom.record(slot, key_id, self.epoch, info.fn_slot);
+                self.caches
+                    .dom
+                    .record(slot, key_id, self.caches.epoch, info.fn_slot);
             } else if let Some(val) = self.lease_val_from(value, info) {
                 let flags = lease_flags(info);
-                self.active_leases = true;
-                self.leases
-                    .record(slot, key_id, flags, val, self.epoch, 0, 0, slot);
+                self.caches.active_leases = true;
+                self.caches
+                    .leases
+                    .record(slot, key_id, flags, val, self.caches.epoch, 0, 0, slot);
             }
         }
         Ok(value)
@@ -673,14 +702,15 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         };
         let slot = h.raw();
         if let Some(lease) = self.lease_val_from(val, HostPropInfo::default()) {
-            let epoch = self.epoch;
+            let epoch = self.caches.epoch;
             match self
+                .caches
                 .leases
                 .try_set_scalar(slot, key_id, lease, epoch, || false)
             {
                 Some(0) => return Ok(false),
                 Some(1) => {
-                    self.dirty_leases = true;
+                    self.caches.dirty_leases = true;
                     return Ok(true);
                 }
                 _ => {}
@@ -717,13 +747,13 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         if self.store_index_lease(slot, idx, val) {
             return Ok(true);
         }
-        self.index_leases.remove(slot);
+        self.caches.index_leases.remove(slot);
         self.flush_dirty_leases(vm)?;
         if self.seed_index_lease(vm, slot)? {
             if self.store_index_lease(slot, idx, val) {
                 return Ok(true);
             }
-            self.index_leases.remove(slot);
+            self.caches.index_leases.remove(slot);
         }
         let result = self.backend.set_elem(vm, slot, idx, val);
         self.finish_v8(vm, result)
@@ -756,7 +786,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         if let Some(fast) = self.backend.dom_fast_call(vm, key_id, recv, args) {
             return Some(self.finish_v8(vm, Ok(MethodCall::Returned(fast))));
         }
-        let result = match self.dom.lookup(h.raw(), key_id, self.epoch) {
+        let result = match self.caches.dom.lookup(h.raw(), key_id, self.caches.epoch) {
             Some(fn_slot) => self.backend.call(vm, fn_slot, recv, args),
             None => match self.backend.get_prop(vm, h.raw(), recv, key_id) {
                 Err(error) => return Some(self.finish_v8(vm, Err(error))),
@@ -845,7 +875,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     fn host_own_keys(&mut self, vm: &mut Vm, h: HostHandle) -> Result<Vec<Value>, JsError> {
         let slot = h.raw();
         self.sync_reflection_job(vm);
-        if let Some(keys) = self.own_keys.lookup(slot, self.epoch) {
+        if let Some(keys) = self.caches.own_keys.lookup(slot, self.caches.epoch) {
             return Ok(keys);
         }
         self.flush_dirty_leases(vm)?;
@@ -858,7 +888,9 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                     for &key in &keys.keys {
                         vm.keep_for_job(key);
                     }
-                    self.own_keys.insert(slot, self.epoch, keys.keys.clone());
+                    self.caches
+                        .own_keys
+                        .insert(slot, self.caches.epoch, keys.keys.clone());
                 }
                 Ok(keys.keys)
             }
@@ -878,7 +910,11 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         let slot = h.raw();
         let key_bits = key.to_bits();
         self.sync_reflection_job(vm);
-        if let Some(desc) = self.own_desc.lookup(slot, key_bits, self.epoch) {
+        if let Some(desc) = self
+            .caches
+            .own_desc
+            .lookup(slot, key_bits, self.caches.epoch)
+        {
             return Ok(desc);
         }
         self.flush_dirty_leases(vm)?;
@@ -894,7 +930,9 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
                             vm.keep_for_job(value);
                         }
                     }
-                    self.own_desc.insert(slot, key_bits, self.epoch, desc.desc);
+                    self.caches
+                        .own_desc
+                        .insert(slot, key_bits, self.caches.epoch, desc.desc);
                 }
                 Ok(desc.desc)
             }
@@ -953,8 +991,8 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
     fn on_host_object_swept(&mut self, h: HostHandle) {
         // The next object to cross can get this handle, and every cache is keyed by it.
         self.advance_epoch();
-        self.index_leases.remove(h.raw());
-        self.index_backoff.remove(&h.raw());
+        self.caches.index_leases.remove(h.raw());
+        self.caches.index_backoff.remove(&h.raw());
         self.backend.on_swept(h.raw());
     }
     fn host_buffer_len(&mut self, vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
