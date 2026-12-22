@@ -2574,6 +2574,89 @@ mod tests {
         close(f.height, 10.0);
     }
 
+    const FLEX_CANVAS: &str = "<canvas id='replaced' width='600' height='300'></canvas>";
+    const FLEX_IMAGE: &str = "<img id='replaced'>";
+
+    /// The width of a flex item with a 5px border, then the size of the 600x300 element in it,
+    /// whose height is 100%. The flex container is in a block that is 200px high.
+    fn percentage_height_sizes(
+        element: &str,
+        container: &str,
+        item: &str,
+        display: &str,
+    ) -> [f32; 3] {
+        let mut doc = Document::from_html(&format!(
+            "<!doctype html><html><head><style>body{{margin:0}} #flex{{display:flex;{container}}}\
+             #item{{border:5px solid;{item}}} #replaced{{height:100%;display:{display}}}</style>\
+             </head><body><div style='height:200px'><div id='flex'><div id='item'>{element}</div>\
+             </div></div></body></html>"
+        ));
+        if element == FLEX_IMAGE {
+            let image = node_id(&doc, "replaced");
+            doc.element_mut(image)
+                .expect("img element")
+                .ensure_rare()
+                .replaced = Some(Box::new(ReplacedData::Image(ImageResourceState {
+                src: String::new(),
+                natural_width: 600,
+                natural_height: 300,
+                loaded: true,
+                dims_only: false,
+                request_id: 0,
+                failed: false,
+            })));
+        }
+        doc.resolve_styles();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut TextContext::new());
+        let replaced = rect_of(&doc, &engine, "replaced");
+        let item = rect_of(&doc, &engine, "item");
+        [item.width, replaced.width, replaced.height]
+    }
+
+    fn check_percentage_height(container: &str, item: &str, display: &str, expected: [f32; 3]) {
+        for element in [FLEX_CANVAS, FLEX_IMAGE] {
+            for basis in ["0", "auto"] {
+                let item = format!("flex-basis:{basis};{item}");
+                let sizes = percentage_height_sizes(element, container, &item, display);
+                assert_eq!(sizes, expected, "{element} {container} {item} {display}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretched_row_item_is_as_wide_as_its_content_at_the_stretched_height() {
+        for display in ["inline", "block"] {
+            let check = |item: &str, expected: [f32; 3]| {
+                check_percentage_height("height:100%", item, display, expected);
+            };
+            check("", [390.0, 380.0, 190.0]);
+            check("box-sizing:border-box", [390.0, 380.0, 190.0]);
+            check("margin:10px", [350.0, 340.0, 170.0]);
+            check("max-height:100px", [210.0, 200.0, 100.0]);
+        }
+    }
+
+    #[test]
+    fn content_of_a_flex_item_without_a_definite_height_keeps_its_natural_size() {
+        let check = |container: &str, display: &str| {
+            check_percentage_height(container, "", display, [610.0, 600.0, 300.0]);
+        };
+        check("", "block");
+        for display in ["inline", "block"] {
+            check("height:100%;align-items:start", display);
+            check(
+                "display:inline-flex;height:200px;align-items:start",
+                display,
+            );
+        }
+        check("flex-direction:column;align-items:start", "block");
+        check(
+            "flex-direction:column;align-items:start;height:100%",
+            "block",
+        );
+    }
+
     #[test]
     fn select_listboxes_lay_out_option_rows_and_separators() {
         let (doc, engine) = layout_html(
