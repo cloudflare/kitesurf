@@ -1185,6 +1185,51 @@ export function installGlobals(
           }
           return false;
         };
+        // Native structuredClone refuses the proxy of a built-in of Wind, so it gets a real one.
+        const materializeBuiltin = (
+          value: object,
+          seen: WeakMap<object, unknown>,
+        ): object | undefined => {
+          if (value instanceof Map) {
+            const out = new Map<unknown, unknown>();
+            seen.set(value, out);
+            for (const [key, item] of Array.from(value)) {
+              out.set(materialize(key, seen), materialize(item, seen));
+            }
+            return out;
+          }
+          if (value instanceof Set) {
+            const out = new Set<unknown>();
+            seen.set(value, out);
+            for (const item of Array.from(value)) out.add(materialize(item, seen));
+            return out;
+          }
+          if (value instanceof RegExp) {
+            const out = new RegExp(value.source, value.flags);
+            seen.set(value, out);
+            return out;
+          }
+          if (value instanceof Error) {
+            const constructors = [EvalError, RangeError, ReferenceError, SyntaxError, TypeError];
+            const { name } = value;
+            const Constructor =
+              [...constructors, URIError].find((candidate) => candidate.name === name) ?? Error;
+            const out = Object.hasOwn(value, "message")
+              ? new Constructor(String(value.message))
+              : new Constructor();
+            seen.set(value, out);
+            out.stack = value.stack;
+            if (Object.hasOwn(value, "cause")) {
+              Object.defineProperty(out, "cause", {
+                value: materialize(value.cause, seen),
+                writable: true,
+                configurable: true,
+              });
+            }
+            return out;
+          }
+          return undefined;
+        };
         const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
           if (value === null || typeof value !== "object") return value;
           const objectValue = value as Record<string, unknown>;
@@ -1197,6 +1242,8 @@ export function installGlobals(
             }
             return out;
           }
+          const builtin = isBridged(objectValue) ? materializeBuiltin(objectValue, seen) : undefined;
+          if (builtin !== undefined) return builtin;
           const proto: object | null = Object.getPrototypeOf(objectValue);
           if (
             proto === Object.prototype ||

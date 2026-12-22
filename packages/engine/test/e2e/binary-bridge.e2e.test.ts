@@ -493,3 +493,28 @@ test("buffers and ordinary objects from V8 keep their kind", async ({ page }) =>
   })()`)}))`);
   expect(JSON.parse(String(result))).toEqual([1, "red,4,3,object,object", "TypeError", true]);
 });
+
+test("structuredClone copies the built-in objects of a script in Wind", async ({ page }) => {
+  const source = `(() => {
+    const refuses = (value) => {
+      try { structuredClone(value); return "no error"; } catch (e) { return e.name; }
+    };
+    const shared = { n: 1 };
+    const loop = new Map([[1, 2], [shared, new Set(["a", shared])]]);
+    loop.set("self", loop);
+    const map = structuredClone({ m: loop }).m;
+    const key = [...map.keys()][1];
+    const re = structuredClone([/a+/gi])[0];
+    const error = structuredClone(new RangeError("far", { cause: new Map([[1, 2]]) }));
+    return [
+      map instanceof Map, map !== loop, map.size, map.get(1), map.get("self") === map,
+      key !== shared, key.n, map.get(key).has("a"), map.get(key).has(key),
+      re instanceof RegExp, String(re), re.lastIndex,
+      error instanceof RangeError, error.message, error.cause.get(1),
+      Object.keys(structuredClone(new (class A { x = 1 })())).join(),
+      refuses(new WeakMap()), refuses(new Map([[1, () => 1]])),
+    ];
+  })()`;
+  const result = await compareWithV8(page, source);
+  expect(result).toHaveLength(18);
+});
