@@ -10,6 +10,8 @@ use crate::counters::{Event, total};
 
 mod accessors;
 mod invalidation;
+mod missing;
+mod outside;
 mod receivers;
 
 #[derive(Debug, PartialEq, Eq)]

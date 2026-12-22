@@ -88,6 +88,12 @@ pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
 pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let text = vm.atoms.resolve(atom)?;
+    // Every name used on a typed array gets here, and converting it to a number and back takes
+    // longer than the access. No other text comes back the same: `Infinity` and `NaN` do.
+    let numeric = |first: char| first.is_ascii_digit() || matches!(first, '-' | 'I' | 'N');
+    if !text.starts_with(numeric) {
+        return None;
+    }
     if text == "-0" {
         return Some(-0.0);
     }
@@ -191,8 +197,9 @@ pub(crate) fn write_own_slot(
     let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
     let mut header = header;
     let vec_handle = if header.aux == 0 {
-        super::call::instance::outgrown(vm, id, offset + 1);
-        let mut values = Vec::with_capacity(overflow_index + 1);
+        let expected = super::call::instance::outgrown(vm, id, offset + 1);
+        let room = expected.saturating_sub(u16::from(header.inline_cap));
+        let mut values = Vec::with_capacity(usize::from(room).max(overflow_index + 1));
         values.resize(overflow_index + 1, Value::UNDEFINED);
         let overflow = vm.heap.alloc_overflow(values);
         header.aux = overflow.raw();

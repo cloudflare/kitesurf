@@ -31,6 +31,29 @@ fn array_and_typed_array_lengths_ignore_an_inherited_length() {
 }
 
 #[test]
+fn typed_array_lengths_stay_fast() {
+    super::assert_fast(
+        "var bytes = new Uint8Array(4), mixed = [bytes, [1], new Float64Array(2)];",
+        "bytes.length; for (let j = 0; j < mixed.length; j++) mixed[j].length",
+    );
+}
+
+#[test]
+fn typed_array_lengths_are_current_and_can_be_hidden() {
+    assert_eq!(
+        eval(
+            "(() => { const len = (o) => o.length, bytes = new Uint8Array(3); len(bytes); len(bytes); \
+             const own = Object.defineProperty(new Uint8Array(2), 'length', { value: 'own' }); \
+             const buffer = new ArrayBuffer(8, { maxByteLength: 16 }), view = new Uint8Array(buffer); \
+             class Sub extends Int16Array {} const out = [len(bytes), len(own), len(new Sub(5)), \
+                 len(new DataView(buffer)), len({}), len(view)]; \
+             buffer.resize(12); out.push(len(view), len(bytes)); return out.join() })()"
+        ),
+        "3,own,5,,,8,12,3"
+    );
+}
+
+#[test]
 fn prototypes_of_one_shape_are_read_by_their_own_inline_capacity() {
     let source = "(() => { 'use strict'; const make = [() => ({ p: 1, q: 2 }), \
             () => ({ ...{ p: 1, q: 2 } }), () => { const o = {}; o.p = 1; o.q = 2; return o }, \

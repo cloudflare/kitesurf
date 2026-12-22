@@ -78,16 +78,17 @@ fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) 
 }
 
 /// Called when an object needs a second allocation for its properties. Properties added after
-/// the constructor returned only show up here, and later instances should have room for them.
-#[cold]
-pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) {
+/// the constructor returned only show up here. Returns how many properties to make room for.
+pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> u16 {
     let instance = vm.heap.header(id);
     if instance.kind == ObjectKind::Ordinary
         && let Some(proto) = instance.proto
-        && let Some((header, _)) = record(vm, proto)
+        && let Some((header, word)) = record(vm, proto)
     {
         keep_need(vm, proto, header, u32::from(count));
+        return count.max(((word >> NEED_SHIFT) & 0xFF) as u16);
     }
+    count
 }
 
 #[cfg(test)]
@@ -150,6 +151,21 @@ mod tests {
                 .expect("warm up");
             assert_eq!(room(&mut engine, "make()"), expected, "{constructor}");
         }
+    }
+
+    #[test]
+    fn a_large_instance_allocates_the_rest_of_its_properties_once() {
+        let mut engine = Engine::new().expect("engine");
+        let writes: String = (0..20).map(|i| format!("this.p{i} = {i};")).collect();
+        let setup = format!("var Big = function () {{ {writes} }}; new Big; new Big; 0");
+        engine.eval_script(&setup).expect("setup");
+        assert_eq!(room(&mut engine, "new Big"), 8);
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern("probe");
+        let object = vm.global_binding(atom).expect("probe").value;
+        let outside = vm.heap.header(object.as_object().expect("object")).aux;
+        let values = vm.heap.overflows.get_raw(outside).expect("values");
+        assert_eq!((values.len(), values.capacity()), (12, 12));
     }
 
     #[test]
