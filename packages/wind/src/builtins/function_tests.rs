@@ -465,5 +465,5 @@ fn binding_a_new_function_creates_only_the_bound_one() {
     };
     let base = objects("make(); 0");
     assert_eq!(objects("make().bind(null); 0") - base, 1);
-    assert_eq!(objects("make().bind(null, 1); 0") - base, 2);
+    assert_eq!(objects("make().bind(null, 1); 0") - base, 1);
 }

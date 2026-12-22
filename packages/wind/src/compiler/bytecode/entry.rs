@@ -38,6 +38,8 @@ impl Entry {
     /// The frame can go on after it was suspended: a generator in the loop that asks for its next
     /// value, an async function in a job. Async generators do more, and go another way.
     pub(crate) const RESUMES: u64 = 1 << 39;
+    /// Stands for another function. Its own code only runs for `new`.
+    pub(crate) const BINDS: u64 = 1 << 40;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
@@ -66,6 +68,7 @@ impl Entry {
             ),
             (!body.upvalues.is_empty(), Self::CAPTURES),
             (resumes, Self::RESUMES),
+            (flags.has(ChunkFlags::BOUND), Self::BINDS),
         ] {
             word |= if applies { bit } else { 0 };
         }
@@ -161,6 +164,7 @@ mod tests {
             const SUSPENDS: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
             let resumes = !matches!(flags & SUSPENDS, 0 | SUSPENDS);
             assert_eq!(entry.has(Entry::RESUMES), resumes, "{flags:#x}");
+            assert_eq!(entry.has(Entry::BINDS), flags == ChunkFlags::BOUND);
         }
         assert!(entry(0).has(Entry::CONVERTS_THIS));
         assert!(!entry(ChunkFlags::ARROW).has(Entry::CONVERTS_THIS));

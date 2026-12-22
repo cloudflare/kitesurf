@@ -8,22 +8,24 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::builtins::function::BOUND_CELLS;
 use crate::builtins::proxy::copy_elements;
+use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
-use super::super::call_cold::BOUND_CHUNK_FLAG;
 use super::super::frame::CallFrame;
 use super::super::iter::array_from_registers;
 use super::super::property::is_callable;
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, arguments, plain_object};
 use super::enter::push_call;
-use super::{CallSite, body_of, call_known, current_site, fail_call, settle};
+use super::start::closure_parts;
+use super::{CallSite, call_known, current_site, fail_call, settle};
 
-type Args = SmallVec<[Value; 8]>;
+pub(crate) type Args = SmallVec<[Value; 8]>;
 
 fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
     let register = site.window() + 2 + usize::from(index);
@@ -66,7 +68,6 @@ fn forwarded_otherwise(
 ) -> Option<(ObjectId, CallSite)> {
     let window = site.window();
     let given = window + 2;
-    let argc = usize::from(site.argc);
     if Some(callee) == vm.intrinsics.function_apply {
         let (this, list) = (argument(vm, site, 0), argument(vm, site, 1));
         let target = target_of(vm, *vm.regs.get(window + 1)?)?;
@@ -80,21 +81,43 @@ fn forwarded_otherwise(
         put(&mut vm.regs[given..], &items);
         return Some(enter(vm, target, site, items.len()));
     }
-    let Some(bound) = bound_function(vm, callee) else {
-        return match vm.heap.kind_of(callee) {
-            ObjectKind::Proxy => through_proxy(vm, callee, site),
-            _ => None,
-        };
-    };
-    let target = target_of(vm, bound.target)?;
-    let count = bound.args.len();
-    if count > 0 {
-        make_room(vm, site, count + argc)?;
-        vm.regs.copy_within(given..given + argc, given + count);
-        put(&mut vm.regs[given..], &bound.args);
+    if vm.heap.kind_of(callee) == ObjectKind::Proxy {
+        return through_proxy(vm, callee, site);
     }
-    vm.regs[window + 1] = bound.this;
-    Some(enter(vm, target, site, count + argc))
+    forward_bound(vm, callee, site)
+}
+
+/// Most bound functions have a receiver and no arguments, so only two registers change.
+fn forward_bound(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId, CallSite)> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |at: usize| Some(vm.heap.upvalues.get_raw(cells.get(at)?.raw())?.value);
+    let (target, this) = (read(0)?, read(1)?);
+    let own = cells.len().checked_sub(BOUND_CELLS)?;
+    let target = target_of(vm, target)?;
+    if own > 0 {
+        insert_arguments(vm, index, site, own)?;
+    }
+    vm.regs[site.window() + 1] = this;
+    Some(enter(vm, target, site, own + usize::from(site.argc)))
+}
+
+/// Puts the arguments that `bind` was given in front of those of the call.
+fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Option<()> {
+    let given = site.window() + 2;
+    let argc = usize::from(site.argc);
+    make_room(vm, site, own + argc)?;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+    }
+    Some(())
 }
 
 /// Copies the arguments of a call. A bulk copy in Wasm leaves the compiled code, which takes longer
@@ -223,10 +246,10 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     callable.then_some(id)
 }
 
-pub(super) struct BoundFunction {
-    pub(super) target: Value,
-    pub(super) this: Value,
-    pub(super) args: Args,
+pub(crate) struct BoundFunction {
+    pub(crate) target: Value,
+    pub(crate) this: Value,
+    pub(crate) args: Args,
 }
 
 /// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
@@ -247,21 +270,19 @@ pub(super) fn invoke_bound(
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
-pub(super) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
-    let header = vm.heap.header(callee);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    if body_of(vm, data.chunk?).ok()?.flags.0 & BOUND_CHUNK_FLAG == 0 {
-        return None;
-    }
-    let cell = |id: &UpvalId| Some(vm.heap.upvalues.get_raw(id.raw())?.value);
-    let [target, this, list] = [0, 1, 2].map(|index| data.upvalues.get(index).and_then(cell));
+pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
+    let (index, chunk, _) = closure_parts(vm, callee)?;
+    vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
+    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
     Some(BoundFunction {
-        target: target?,
-        this: this?,
-        args: copy_elements(vm, list?)?,
+        target: read(cells.first()?)?,
+        this: read(cells.get(1)?)?,
+        args: cells
+            .iter()
+            .skip(BOUND_CELLS)
+            .map(read)
+            .collect::<Option<_>>()?,
     })
 }
 
