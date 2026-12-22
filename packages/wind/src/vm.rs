@@ -27,7 +27,7 @@ mod iter;
 pub(crate) mod ops;
 pub(crate) mod arguments;
 mod private_ops;
-mod property;
+pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;

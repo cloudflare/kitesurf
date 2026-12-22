@@ -167,14 +167,19 @@ pub(crate) fn ordinary_own_descriptor(
     if let Some(index) = atom_index(vm, atom)
         && let Some(value) = dense_element(vm, header, index)
     {
-        return Ok(Some(PropDesc::data(value, true, true, true)));
+        let flags = crate::vm::property_cold::element_flags(header);
+        let configurable = flags.contains(PropertyFlags::CONFIGURABLE);
+        return Ok(Some(PropDesc::data(
+            value,
+            flags.is_writable(),
+            true,
+            configurable,
+        )));
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-        let length = header
-            .elements
-            .map_or(0, |elements| vm.heap.elements.len(elements));
-        let value = Value::from_number(f64::from(length));
-        return Ok(Some(PropDesc::data(value, true, false, false)));
+        let value = crate::vm::property::current_array_length(vm, id, header, atom);
+        let writable = super::object::array_length::array_length_writable(vm, id, atom);
+        return Ok(Some(PropDesc::data(value, writable, false, false)));
     }
     if header.shape == ShapeId::DICT {
         let Some(entry) = vm

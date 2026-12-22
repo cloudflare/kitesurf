@@ -514,8 +514,7 @@ fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Opt
             });
         }
         if header.kind == ObjectKind::Array && let KeyKind::Atom(atom) = key && vm.atoms.resolve(atom).is_some_and(|t| t == "length") {
-            let stored = if header.shape == ShapeId::DICT { vm.heap.dicts.get_raw(header.aux).and_then(|d| d.get(atom)).copied() } else { None };
-            let value = stored.map_or_else(|| Value::from_number(f64::from(super::array_len(vm, id))), |e| e.value);
+            let value = crate::vm::property::current_array_length(vm, id, header, atom);
             let flags = if crate::builtins::object::array_length::array_length_writable(vm, id, atom) { WRITE } else { PropertyFlags::NONE };
             return Ok(Some(OwnEntry { flags, value, setter: Value::UNDEFINED }));
         }

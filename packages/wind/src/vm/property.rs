@@ -377,6 +377,15 @@ pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
         .map(|elements| vm.heap.elements.len(elements))
         .unwrap_or(0)
 }
+/// The length of an array. Very long arrays keep it only in the dictionary, and an element written
+/// past the end updates only the elements, so the larger one is current.
+pub(crate) fn current_array_length(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Value {
+    let dict = (header.shape == ShapeId::DICT).then_some(header.aux);
+    let stored = dict
+        .and_then(|raw| vm.heap.dicts.get_raw(raw)?.get(atom)?.value.as_f64())
+        .unwrap_or(0.0);
+    Value::from_number(f64::from(array_length(vm, id)).max(stored))
+}
 /// Implements `[[Get]]` for a runtime key value.
 pub fn get_element(
     vm: &mut Vm,

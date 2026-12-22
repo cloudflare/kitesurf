@@ -57,7 +57,7 @@ fn shrink_stop(vm: &Vm, id: ObjectId, h: ObjHeader, new_len: u32) -> Option<u32>
     stop
 }
 #[rustfmt::skip]
-pub(super) fn array_length_writable(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
+pub(crate) fn array_length_writable(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let h = vm.heap.header(id);
     if h.flags & FLAG_FROZEN != 0 { return false; }
     if h.shape == ShapeId::DICT && let Some(entry) = vm.heap.dicts.get_raw(h.aux).and_then(|d| d.get(atom)) { return entry.flags.is_writable(); }

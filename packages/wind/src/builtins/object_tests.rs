@@ -925,3 +925,21 @@ fn dictionary_delete_and_array_length_keep_order() {
         );
     }
 }
+
+#[test]
+fn array_descriptors_agree_with_the_array() {
+    let source = "var out = [], show = (d) => [d.value, d.writable, d.configurable].join('/'); \
+         function check(a) { for (let key of ['length', '0']) { \
+           let all = [Object.getOwnPropertyDescriptor(a, key), \
+             Reflect.getOwnPropertyDescriptor(a, key), Object.getOwnPropertyDescriptors(a)[key], \
+             Reflect.getOwnPropertyDescriptor(new Proxy(a, {}), key)].map(show); \
+           out.push(new Set(all).size === 1 ? all[0] : all.join(' ')); } } \
+         var grown = [1, 2]; Object.defineProperty(grown, 'g', { configurable: true }); \
+         grown[9] = 1; check(grown); check(Object.freeze([1, 2])); check(Object.seal([1, 2])); \
+         check(Object.defineProperty([1, 2], 'length', { writable: false })); out.join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("descriptors"),
+        "10/true/false,1/true/true,2/false/false,1/false/false,\
+         2/true/false,1/true/false,2/false/false,1/true/true"
+    );
+}

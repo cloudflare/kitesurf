@@ -12,8 +12,8 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property::{
     MISSING, array_length, atom_key_value, atom_text_is, bump_proto_if_needed,
-    canonical_numeric_index, find_hidden, get_property, is_callable, is_integer_indexed,
-    own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
+    current_array_length, canonical_numeric_index, find_hidden, get_property, is_callable,
+    is_integer_indexed, own_private, read_own_slot, shape_has_prop, type_error, typed_array_get,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(super) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -40,7 +40,7 @@ pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     let index = text.parse::<u32>().ok()?;
     (index != u32::MAX).then_some(index)
 }
-fn element_flags(header: ObjHeader) -> PropertyFlags {
+pub(crate) fn element_flags(header: ObjHeader) -> PropertyFlags {
     let mut flags = PropertyFlags::ENUMERABLE;
     if header.flags & FLAG_FROZEN == 0 {
         flags = flags.union(PropertyFlags::WRITABLE);
@@ -463,14 +463,10 @@ pub(super) fn get_on_object(
         return Ok(Some((Some(value), None)));
     }
     if header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-        // Very long arrays keep their length only in the dictionary, and an element written
-        // past the end updates only the elements, so the larger one is current.
-        let dict = (header.shape == ShapeId::DICT).then_some(header.aux);
-        let stored = dict
-            .and_then(|raw| vm.heap.dicts.get_raw(raw)?.get(atom)?.value.as_f64())
-            .unwrap_or(0.0);
-        let length = f64::from(array_length(vm, id)).max(stored);
-        return Ok(Some((Some(Value::from_number(length)), None)));
+        return Ok(Some((
+            Some(current_array_length(vm, id, header, atom)),
+            None,
+        )));
     }
     if header.shape == ShapeId::DICT {
         if let Some(value) = get_dict_property(vm, host, header.aux, recv, atom)? {
@@ -912,7 +908,8 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
         if let Some(dict) = vm.heap.dicts.get_raw(header.aux) && let Some(entry) = dict.get(atom) {
             let flags = entry.flags;
             if flags.is_accessor() { return Ok(Some(PropDesc::accessor(entry.value, entry.setter, flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE)))); }
-            return Ok(Some(PropDesc::data(entry.value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE))));
+            let is_length = header.kind == ObjectKind::Array && atom_text_is(vm, atom, "length"); let value = if is_length { current_array_length(vm, id, header, atom) } else { entry.value };
+            return Ok(Some(PropDesc::data(value, flags.is_writable(), flags.contains(PropertyFlags::ENUMERABLE), flags.contains(PropertyFlags::CONFIGURABLE))));
         } return synthetic_own_desc(vm, host, id, header, atom);
     }
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) { let value = read_own_slot(vm, id, header, slot.offset); return Ok(Some(PropDesc::data(value, slot.flags.is_writable(), slot.flags.contains(PropertyFlags::ENUMERABLE), slot.flags.contains(PropertyFlags::CONFIGURABLE)))); }
