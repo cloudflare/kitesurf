@@ -438,13 +438,7 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     true
 }
 
-fn define_closure_meta(
-    vm: &mut Vm,
-    id: ObjectId,
-    atom: Atom,
-    value: Value,
-    flags: PropertyFlags,
-) {
+fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) {
     if own_entry(vm, id, atom).is_some() {
         return;
     }
