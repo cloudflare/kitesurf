@@ -294,16 +294,6 @@ js_test(
     entry_point = "diagnostics.test.mjs",
 )
 
-js_test(
-    name = "boa_bench",
-    size = "medium",
-    args = ["$(rootpath :workerd_bench)"],
-    data = _BENCH_DATA + ["bench.mjs", "boa-bench.mjs"],
-    entry_point = "boa-bench.mjs",
-    env = {"HOTPATH_METRICS_SERVER_OFF": "1"},
-    tags = ["manual"],
-)
-
 rust_nesting_test(
     name = "nesting_test",
     srcs = glob(["src/*.rs"]),

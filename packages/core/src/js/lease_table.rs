@@ -15,7 +15,6 @@ pub(crate) const LV_NUM: u8 = 4;
 pub(crate) const LV_STR: u8 = 5;
 pub(crate) const LV_OBJ: u8 = 6;
 pub(crate) const LV_V8_FN: u8 = 7;
-pub(crate) const LV_BOA_STR: u8 = 8;
 pub(crate) const PROP_FLAG_WRITABLE: u8 = 1;
 pub(crate) const PROP_FLAG_ENUMERABLE: u8 = 2;
 pub(crate) const PROP_FLAG_CONFIGURABLE: u8 = 4;
@@ -995,47 +994,6 @@ impl PropLeaseTable {
         ScalarUpdate::Updated
     }
 
-    // Marks dirty only if `replace` succeeds, so a failed string swap leaves the lease clean.
-    #[inline]
-    pub(crate) fn try_boa_str_replace_slot(
-        &self,
-        slot: u32,
-        key_id: u32,
-        epoch: u32,
-        replace: impl FnOnce(u32) -> bool,
-    ) -> Option<u32> {
-        let base = Self::base(slot, key_id);
-        let idx = Self::find(&self.entries, base, slot, key_id, epoch)?;
-        let e = &self.entries[idx];
-        let attrs = e.aux_attrs.get();
-        let flags = (attrs >> ATTRS_FLAGS_SHIFT) as u8;
-        if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0
-            || flags & PROP_FLAG_WRITABLE == 0
-            || e.value_tag() != LV_BOA_STR
-        {
-            return None;
-        }
-        let aux = e.aux();
-        if !replace(aux) {
-            return None;
-        }
-        let (flags_out, listed_new) = if flags & PROP_FLAG_DIRTY == 0 {
-            (
-                flags | PROP_FLAG_DIRTY | PROP_FLAG_LISTED,
-                flags & PROP_FLAG_LISTED == 0,
-            )
-        } else {
-            (flags, false)
-        };
-        e.aux_attrs
-            .set((attrs & !ATTRS_FLAGS_MASK) | (u64::from(flags_out) << ATTRS_FLAGS_SHIFT));
-        e.bits.set(0);
-        if listed_new {
-            self.dirty.borrow_mut().push(idx as u16);
-        }
-        Some(aux)
-    }
-
     #[inline]
     pub(crate) fn create_scalar(
         &self,
@@ -1160,11 +1118,7 @@ impl PropLeaseTable {
     }
 
     // Small dirty writes take the stack batch; non-batchable values use take_dirty.
-    pub(crate) fn take_dirty_batch(
-        &self,
-        out: &mut [(u32, u32, LeaseVal)],
-        allow_boa_str: bool,
-    ) -> Option<usize> {
+    pub(crate) fn take_dirty_batch(&self, out: &mut [(u32, u32, LeaseVal)]) -> Option<usize> {
         let mut dirty = self.dirty.borrow_mut();
         if dirty.len() > out.len() {
             return None;
@@ -1173,7 +1127,7 @@ impl PropLeaseTable {
             let e = &self.entries[usize::from(idx)];
             let raw = e.raw_flags();
             let tag = e.value_tag();
-            let allowed = tag <= LV_STR || (allow_boa_str && tag == LV_BOA_STR);
+            let allowed = tag <= LV_STR;
             if e.key_id() != 0 && raw & PROP_FLAG_DIRTY != 0 && !allowed {
                 return None;
             }
@@ -1775,13 +1729,14 @@ mod tests {
 
     #[test]
     fn dirty_batch_takes_small_scalars_and_falls_back_for_large_or_special() {
+        const OTHER_TAG: u8 = 8;
         let mut table = PropLeaseTable::new();
         record_plain(&mut table, 1, 1, 0, 1);
         record_plain(&mut table, 2, 2, 0, 1);
         assert_eq!(table.update(1, 1, num(10), 1), Some(true));
         assert_eq!(table.update(2, 2, num(20), 1), Some(true));
         let mut out = [(0, 0, num(0)); 8];
-        assert_eq!(table.take_dirty_batch(&mut out, false), Some(2));
+        assert_eq!(table.take_dirty_batch(&mut out), Some(2));
         assert_eq!(out[0], (1, 1, num(10)));
         assert_eq!(out[1], (2, 2, num(20)));
         assert!(table.take_dirty().is_empty());
@@ -1794,7 +1749,7 @@ mod tests {
                 3,
                 3,
                 LeaseVal {
-                    tag: LV_BOA_STR,
+                    tag: OTHER_TAG,
                     aux: 0,
                     bits: 0,
                 },
@@ -1802,9 +1757,9 @@ mod tests {
             ),
             Some(true)
         );
-        assert_eq!(table.take_dirty_batch(&mut out, false), None);
+        assert_eq!(table.take_dirty_batch(&mut out), None);
         assert_eq!(table.take_dirty().len(), 1);
-        assert_eq!(table.take_dirty_batch(&mut out, false), Some(0));
+        assert_eq!(table.take_dirty_batch(&mut out), Some(0));
 
         table.record(4, 4, ALL_FLAGS, num(0), 1, 0, 0, 4);
         assert_eq!(
@@ -1820,7 +1775,7 @@ mod tests {
             ),
             Some(true)
         );
-        assert_eq!(table.take_dirty_batch(&mut out, false), None);
+        assert_eq!(table.take_dirty_batch(&mut out), None);
         assert_eq!(table.take_dirty().len(), 1);
 
         let mut keys = Vec::new();
@@ -1836,76 +1791,9 @@ mod tests {
             record_plain(&mut table, 5, k, 0, 1);
             assert_eq!(table.update(5, k, num(u64::from(k)), 1), Some(true));
         }
-        assert_eq!(table.take_dirty_batch(&mut out, false), None);
+        assert_eq!(table.take_dirty_batch(&mut out), None);
         assert_eq!(table.take_dirty().len(), 9);
-        assert_eq!(table.take_dirty_batch(&mut out, false), Some(0));
-    }
-
-    #[test]
-    fn dirty_batch_accepts_boa_str_up_to_24_entries_when_enabled() {
-        let table = PropLeaseTable::new();
-        let mut keys = Vec::new();
-        let mut bases = std::collections::HashSet::new();
-        let mut key = 1u32;
-        while keys.len() < 24 {
-            if bases.insert(PropLeaseTable::set_base(6, key)) {
-                keys.push(key);
-            }
-            key += 1;
-        }
-        for (i, &k) in keys.iter().enumerate() {
-            let val = if i == 0 {
-                LeaseVal {
-                    tag: LV_BOA_STR,
-                    aux: 7,
-                    bits: 0,
-                }
-            } else {
-                num(i as u64)
-            };
-            table.record(6, k, ALL_FLAGS, num(0), 1, 0, 0, 6);
-            assert_eq!(table.update(6, k, val, 1), Some(true));
-        }
-        let mut small = [(0, 0, num(0)); 8];
-        assert_eq!(table.take_dirty_batch(&mut small, true), None);
-        assert_eq!(table.take_dirty().len(), 24);
-        assert_eq!(table.take_dirty_batch(&mut small, true), Some(0));
-
-        for (i, &k) in keys.iter().enumerate() {
-            let val = if i == 0 {
-                LeaseVal {
-                    tag: LV_BOA_STR,
-                    aux: 7,
-                    bits: 0,
-                }
-            } else {
-                num(i as u64)
-            };
-            assert_eq!(table.update(6, k, val, 1), Some(true));
-        }
-        let mut out = [(0, 0, num(0)); 24];
-        assert_eq!(table.take_dirty_batch(&mut out, true), Some(24));
-        assert_eq!(out[0].2.tag, LV_BOA_STR);
-        assert_eq!(out[0].2.aux, 7);
-        assert_eq!(out[23], (6, keys[23], num(23)));
-        assert!(table.take_dirty().is_empty());
-
-        table.record(7, 1, ALL_FLAGS, num(0), 1, 0, 0, 7);
-        assert_eq!(
-            table.update(
-                7,
-                1,
-                LeaseVal {
-                    tag: LV_OBJ,
-                    aux: 1,
-                    bits: 2,
-                },
-                1,
-            ),
-            Some(true)
-        );
-        assert_eq!(table.take_dirty_batch(&mut out, true), None);
-        assert_eq!(table.take_dirty().len(), 1);
+        assert_eq!(table.take_dirty_batch(&mut out), Some(0));
     }
 
     #[test]
@@ -1963,63 +1851,5 @@ mod tests {
         assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 2);
         table.clear_slot(wrapped);
         assert_eq!(table.lookup_negative_state(wrapped, 2, 1), 0);
-    }
-
-    #[test]
-    fn boa_str_replace_slot_updates_writable_own_entries_only() {
-        let boa_str = |aux| LeaseVal {
-            tag: LV_BOA_STR,
-            aux,
-            bits: 0,
-        };
-        let table = PropLeaseTable::new();
-        table.record(1, 1, ALL_FLAGS, boa_str(5), 1, 0, 0, 1);
-        let mut seen = Vec::new();
-        assert_eq!(
-            table.try_boa_str_replace_slot(1, 1, 1, |aux| {
-                seen.push(aux);
-                true
-            }),
-            Some(5)
-        );
-        assert_eq!(seen, vec![5]);
-        assert_eq!(table.take_dirty().len(), 1);
-        assert_eq!(table.try_boa_str_replace_slot(1, 1, 1, |_| true), Some(5));
-        assert_eq!(table.take_dirty().len(), 1);
-        assert!(table.take_dirty().is_empty());
-        assert_eq!(table.try_boa_str_replace_slot(1, 1, 1, |_| false), None);
-        assert!(table.take_dirty().is_empty());
-        assert_eq!(table.try_boa_str_replace_slot(1, 1, 2, |_| true), None);
-        assert_eq!(table.try_boa_str_replace_slot(2, 1, 1, |_| true), None);
-
-        let read_only = PropLeaseTable::new();
-        read_only.record(1, 2, PROP_FLAG_ENUMERABLE, boa_str(6), 1, 0, 0, 1);
-        assert_eq!(read_only.try_boa_str_replace_slot(1, 2, 1, |_| true), None);
-        assert!(read_only.take_dirty().is_empty());
-
-        let virtual_entry = PropLeaseTable::new();
-        virtual_entry.record(1, 3, ALL_FLAGS | PROP_FLAG_VIRTUAL, boa_str(7), 1, 0, 0, 1);
-        assert_eq!(
-            virtual_entry.try_boa_str_replace_slot(1, 3, 1, |_| true),
-            None
-        );
-
-        let inherited = PropLeaseTable::new();
-        inherited.record(
-            1,
-            4,
-            ALL_FLAGS | PROP_FLAG_INHERITED,
-            boa_str(8),
-            1,
-            7,
-            11,
-            9,
-        );
-        assert_eq!(inherited.try_boa_str_replace_slot(1, 4, 1, |_| true), None);
-
-        let numeric = PropLeaseTable::new();
-        numeric.record(1, 5, ALL_FLAGS, num(9), 1, 0, 0, 1);
-        assert_eq!(numeric.try_boa_str_replace_slot(1, 5, 1, |_| true), None);
-        assert!(numeric.take_dirty().is_empty());
     }
 }

@@ -11159,7 +11159,6 @@ console.log("[build-wasm] post-pass: flush Boa leases at wasm entries");
       "ks_run_page_jobs",
       "ks_import",
       "ks_release_frame_realm",
-      "ks_spike_boa_await",
       "ks_boa_",
       "ks_cycle_",
     ];

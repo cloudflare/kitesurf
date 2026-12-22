@@ -8,7 +8,6 @@ use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
 use wind::DefaultHost;
 use wind::builtins::json_codec::json_stringify_value;
 use wind::builtins::promise::drain_microtasks;
@@ -19,22 +18,6 @@ use crate::DomHandle;
 use crate::js::wind_v8_host;
 use crate::js::wind_v8_host::error_to_js;
 use crate::js::wind_wasm_exports::{by_value_envelope, push_json_string};
-
-#[wasm_bindgen]
-pub async fn ks_spike_await(promise: js_sys::Promise) -> Result<JsValue, JsValue> {
-    let value = JsFuture::from(promise).await?;
-    let number = value.as_f64().unwrap_or(f64::NAN);
-    Ok(JsValue::from_f64(number + 1.0))
-}
-
-#[wasm_bindgen]
-pub fn ks_spike_boa_await(promise: js_sys::Promise) -> js_sys::Promise {
-    wasm_bindgen_futures::future_to_promise(AssertUnwindSafe(async move {
-        let value = JsFuture::from(promise).await?;
-        let number = value.as_f64().unwrap_or(f64::NAN);
-        Ok(JsValue::from_f64(number + 1.0))
-    }))
-}
 
 #[wasm_bindgen]
 pub fn ks_code_stats() -> String {
