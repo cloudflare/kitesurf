@@ -32,7 +32,9 @@ use style::context::{
 use style::data::{ElementDataMut, ElementDataRef, ElementStyles};
 use style::device::servo::{FontMetricsProvider, MediaData};
 use style::device::Device;
-use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
+use style::dom::{
+    FastSharingPrep, LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot,
+};
 use style::dom_apis::{
     element_closest, element_matches, query_selector as stylo_query_selector, MayUseInvalidation,
     QueryAll, QueryFirst, QuerySelectorAllResult, SelectorQuery,
@@ -56,6 +58,11 @@ use style::queries::values::{
     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+use style::sharing::{
+    hash_sharing_key, CANDIDATE_HAS_PRES_HINTS, CANDIDATE_HAS_SHADOW_OR_SLOT,
+    CANDIDATE_HAS_STYLE_ATTR, CANDIDATE_IS_LINK, CANDIDATE_MAY_MATCH_ID_RULES,
+    REASONABLE_CLASS_LIST_SIZE,
+};
 use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorParser, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::servo::restyle_damage::ServoRestyleDamage;
@@ -501,6 +508,52 @@ impl<'a> WaveNode<'a> {
     fn hint_css(&self) -> Option<String> {
         crate::presentational_hints::hint_css(self.doc(), self.node_id(), self.element()?)
     }
+
+    #[inline]
+    fn sharing_flags(&self, el: &ElementData, shared: &SharedStyleContext) -> u16 {
+        let mut flags = 0u16;
+        if el.flags & EL_IS_LINK != 0 {
+            flags |= CANDIDATE_IS_LINK;
+        }
+        if el.inline_style().is_some() {
+            flags |= CANDIDATE_HAS_STYLE_ATTR;
+        }
+        if self.may_have_presentational_hints() {
+            flags |= CANDIDATE_HAS_PRES_HINTS;
+        }
+        let doc = self.doc();
+        if let Some(id) = el.id_str(&doc.attr_pool, &doc.strings) {
+            if shared.stylist.may_have_rules_for_id_str(id, *self) {
+                flags |= CANDIDATE_MAY_MATCH_ID_RULES;
+            }
+        }
+        if self.containing_shadow().is_some()
+            || el.shadow_root().is_some()
+            || (!doc.assigned_slot.is_empty() && doc.assigned_slot.contains_key(&self.node_id()))
+        {
+            flags |= CANDIDATE_HAS_SHADOW_OR_SLOT;
+        }
+        flags
+    }
+
+    #[inline]
+    fn sharing_key_and_flags_from(
+        &self,
+        el: &ElementData,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> (u32, u16) {
+        let doc = self.doc();
+        let fast_key = hash_sharing_key(
+            parent_ptr,
+            el.local_name.get_hash() as u32,
+            element_namespace(el).get_hash() as u32,
+            el.state.bits(),
+            el.flags & EL_IS_LINK != 0,
+            el.classes(&doc.attr_pool),
+        );
+        (fast_key, self.sharing_flags(el, shared))
+    }
 }
 
 /// The element `dir` and `lang` inherit from: HTML follows the light tree and steps from a shadow
@@ -924,6 +977,16 @@ fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
     }
 }
 
+#[inline]
+fn element_namespace(el: &ElementData) -> &M5Namespace {
+    if el.ns == NamespaceId::Custom {
+        if let Some(ns) = el.custom_namespace() {
+            return ns;
+        }
+    }
+    namespace_atom(el.ns)
+}
+
 fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
 where
     V: Push<ApplicableDeclarationBlock<'a>>,
@@ -1334,6 +1397,54 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
     }
+    #[inline] fn fast_sharing_flags(&self, shared: &SharedStyleContext) -> Option<u16> {
+        Some(self.element().map_or(0, |el| self.sharing_flags(el, shared)))
+    }
+    #[inline] fn fast_sharing_key_and_flags(
+        &self,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> Option<(u32, u16)> {
+        let el = self.element()?;
+        Some(self.sharing_key_and_flags_from(el, parent_ptr, shared))
+    }
+    #[inline] fn fast_prepare_sharing(
+        &self,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> FastSharingPrep {
+        let Some(el) = self.element() else { return FastSharingPrep::Fallback; };
+        if el.may_have_animations() && self.has_animations(shared) {
+            return FastSharingPrep::Unshareable;
+        }
+        let (key, flags) = self.sharing_key_and_flags_from(el, parent_ptr, shared);
+        FastSharingPrep::Shareable(key, flags)
+    }
+    #[inline] fn fast_same_sharing_basics(&self, other: Self, shared: &SharedStyleContext) -> Option<bool> {
+        let (Some(a), Some(b)) = (self.element(), other.element()) else { return None; };
+        if a.local_name != b.local_name
+            || element_namespace(a) != element_namespace(b)
+            || a.state != b.state
+        {
+            return Some(false);
+        }
+        let doc = self.doc();
+        let classes_a = a.classes(&doc.attr_pool);
+        let classes_b = b.classes(&doc.attr_pool);
+        if classes_a.len() != classes_b.len() {
+            return Some(false);
+        }
+        if b.may_have_animations() && other.has_animations(shared) {
+            return Some(false);
+        }
+        if classes_a == classes_b {
+            return Some(true);
+        }
+        if classes_a.len() <= 1 || classes_a.len() > REASONABLE_CLASS_LIST_SIZE {
+            return Some(false);
+        }
+        None
+    }
     fn animation_rule(&self, context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
         if !self.may_have_animations() { return None; }
         let key = AnimationSetKey::new_for_non_pseudo(self.opaque());
@@ -1581,12 +1692,7 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     #[inline] fn namespace(&self) -> &M5Namespace {
         let el = self.element().expect("namespace on non-element");
-        if el.ns == NamespaceId::Custom {
-            if let Some(ns) = el.custom_namespace() {
-                return ns;
-            }
-        }
-        namespace_atom(el.ns)
+        element_namespace(el)
     }
     fn query_container_size(
         &self,
