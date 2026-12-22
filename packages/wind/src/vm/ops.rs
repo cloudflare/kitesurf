@@ -859,41 +859,60 @@ pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
             || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
             || (header.kind == ObjectKind::Proxy && header.flags & FLAG_CALLABLE != 0);
         if callable {
-            let id = vm.heap.strings.intern_latin1(b"function");
-            return Value::from_string(id);
+            return type_name(vm, FUNCTION_TYPE);
         }
     }
-    let text = type_of(value);
-    let id = vm.heap.strings.intern_latin1(text.as_bytes());
-    Value::from_string(id)
+    type_name(vm, type_index(value))
 }
 
-pub(crate) fn type_of(value: Value) -> &'static str {
-    if value.is_undefined() {
-        return "undefined";
+/// Scripts compare the type of a value far more often than they keep it, so every result is
+/// the same string instead of a new one, and most comparisons see equal ids.
+fn type_name(vm: &mut Vm, index: usize) -> Value {
+    if let Some(value) = vm.type_names[index] {
+        return value;
     }
-    if value.is_null() {
-        return "object";
+    let text = TYPE_NAMES[index].as_bytes();
+    let value = Value::from_string(vm.heap.strings.intern_latin1(text));
+    vm.type_names[index] = Some(value);
+    value
+}
+
+pub(crate) const TYPE_NAMES: [&str; 8] = [
+    "undefined",
+    "object",
+    "boolean",
+    "number",
+    "string",
+    "symbol",
+    "bigint",
+    "function",
+];
+const FUNCTION_TYPE: usize = 7;
+
+pub(crate) fn type_of(value: Value) -> &'static str {
+    TYPE_NAMES[type_index(value)]
+}
+
+fn type_index(value: Value) -> usize {
+    if value.is_undefined() {
+        return 0;
     }
     if value.is_bool() {
-        return "boolean";
+        return 2;
     }
     if value.is_number() {
-        return "number";
+        return 3;
     }
     if value.is_string() {
-        return "string";
+        return 4;
     }
     if value.is_symbol() {
-        return "symbol";
+        return 5;
     }
     if value.is_bigint() {
-        return "bigint";
+        return 6;
     }
-    if value.is_object() {
-        return "object";
-    }
-    "undefined"
+    1
 }
 
 #[cfg(test)]
