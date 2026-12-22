@@ -10,7 +10,6 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::dispatch_cold::Pin;
 use super::Vm;
-use super::property;
 
 mod proto_cache;
 #[cfg(test)]
@@ -22,10 +21,6 @@ mod tests;
 
 pub(crate) use proto_cache::{ProtoCache, answered_by_kind, creates_on_first_use, describe, lookup};
 pub(crate) use super::ic_cold::{get_elem_slow, get_global_ic, get_prop_ic, set_elem_slow, set_prop_ic};
-
-pub(crate) fn is_length_atom(vm: &Vm, atom: crate::atom::Atom) -> bool {
-    property::atom_text_is(vm, atom, "length")
-}
 
 /// Raw pinned pointers used by the out-of-line cache-hit fast path.
 #[derive(Clone, Copy)]

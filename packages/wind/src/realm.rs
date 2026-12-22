@@ -77,6 +77,7 @@ pub struct Intrinsics {
     pub int32_array_proto: Option<ObjectId>,
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
+    pub array_values: Option<ObjectId>,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,

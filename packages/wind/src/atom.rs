@@ -13,7 +13,31 @@ use crate::value::SymbolId;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Atom(pub u32);
 
+/// Names the engine looks up while a page runs. A VM interns them first and in this order,
+/// so each one has a fixed atom and needs no lookup by text.
+const KNOWN_NAMES: [&str; 8] = [
+    "prototype",
+    "length",
+    "name",
+    "constructor",
+    "callee",
+    "next",
+    "done",
+    "value",
+];
+
 impl Atom {
+    /// How many atoms, counted from zero, a VM must never reclaim.
+    pub(crate) const KNOWN_COUNT: u32 = KNOWN_NAMES.len() as u32;
+    pub(crate) const PROTOTYPE: Self = Self(0);
+    pub(crate) const LENGTH: Self = Self(1);
+    pub(crate) const NAME: Self = Self(2);
+    pub(crate) const CONSTRUCTOR: Self = Self(3);
+    pub(crate) const CALLEE: Self = Self(4);
+    pub(crate) const NEXT: Self = Self(5);
+    pub(crate) const DONE: Self = Self(6);
+    pub(crate) const VALUE: Self = Self(7);
+
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
     /// Bit marking a symbol-keyed atom; bit 31 clear means a string atom.
@@ -154,6 +178,15 @@ impl AtomTable {
     /// Creates an empty interning table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates the table of a VM, where the known names have their fixed atoms.
+    pub(crate) fn with_known_names() -> Self {
+        let mut table = Self::new();
+        for name in KNOWN_NAMES {
+            table.intern(name);
+        }
+        table
     }
 
     /// Reserves room for roughly `additional` more atoms before parsing.
@@ -314,6 +347,25 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_names_have_their_fixed_atoms() {
+        let known = [
+            (Atom::PROTOTYPE, "prototype"),
+            (Atom::LENGTH, "length"),
+            (Atom::NAME, "name"),
+            (Atom::CONSTRUCTOR, "constructor"),
+            (Atom::CALLEE, "callee"),
+            (Atom::NEXT, "next"),
+            (Atom::DONE, "done"),
+            (Atom::VALUE, "value"),
+        ];
+        let mut table = AtomTable::with_known_names();
+        assert_eq!(known.len(), KNOWN_NAMES.len());
+        for (atom, name) in known {
+            assert_eq!(table.intern(name), atom, "{name}");
+        }
+    }
 
     #[test]
     fn intern_resolve_and_dedup_roundtrip() {
