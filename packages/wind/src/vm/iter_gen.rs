@@ -104,7 +104,7 @@ fn flatten_iterator(
 
 /// The elements of a plain array that has them all. A missing one may be inherited, and an
 /// array without a shape can have some of them as properties.
-fn complete_elements(vm: &Vm, id: ObjectId) -> Option<&ElementsKind> {
+fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
         return None;
