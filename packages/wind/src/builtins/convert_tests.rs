@@ -199,8 +199,8 @@ fn assert_single_conversion(source: &str, result: ProbeResult, expected: &str) {
     let mut realm =
         Realm::with_options(crate::realm::RealmOptions { proposals: true }).expect("realm");
     let callable = realm.vm.alloc_host_object(HostHandle::new(51), true);
-    let object = realm.vm.alloc_host_object(HostHandle::new(52), false);
     realm.vm.root_temp(callable);
+    let object = realm.vm.alloc_host_object(HostHandle::new(52), false);
     realm.vm.root_temp(object);
     let atom = realm.vm.intern("hostObj");
     realm.vm.declare_global(atom, object, true);

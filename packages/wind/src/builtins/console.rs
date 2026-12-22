@@ -83,6 +83,7 @@ fn define_console_method(vm: &mut Vm, console: crate::value::ObjectId, name: &st
 /// Installs the `console` namespace and the `print` global.
 pub fn install_console_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
+    let base = vm.enter_roots();
     let console_proto = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -90,6 +91,7 @@ pub fn install_console_builtins(vm: &mut Vm) {
         ShapeId::EMPTY,
         vm.intrinsics.object_proto,
     );
+    vm.root_temp(Value::from_object(console_proto));
     let console = fresh_object(
         vm,
         ObjectKind::Ordinary,
@@ -110,4 +112,19 @@ pub fn install_console_builtins(vm: &mut Vm) {
     let atom = vm.atoms.intern("console");
     vm.declare_global(atom, value, true);
     global_fn(vm, "print", print);
+    vm.exit_roots(base);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn console_keeps_its_own_empty_prototype() {
+        let source = "const proto = Object.getPrototypeOf(console); \
+            [Object.getPrototypeOf(proto) === Object.prototype, Reflect.ownKeys(proto).length, \
+            Object.prototype.toString.call(proto)].join()";
+        assert_eq!(
+            crate::eval_fresh(source).expect("console"),
+            "true,0,[object Object]"
+        );
+    }
 }
