@@ -4,7 +4,8 @@
 
 //! Builtin function metadata, property attributes, and install-phase helpers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, ObjectKind};
@@ -27,8 +28,17 @@ const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
 
+/// The atoms of the function metadata properties, interned once per install.
+#[derive(Clone, Copy)]
+struct MetaAtoms {
+    name: Atom,
+    length: Atom,
+    prototype: Atom,
+}
+
 thread_local! {
     static INSTALL_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static META_ATOMS: RefCell<Option<(usize, MetaAtoms)>> = const { RefCell::new(None) };
 }
 
 /// Marks the current thread as installing builtin properties until dropped.
@@ -43,8 +53,40 @@ impl InstallScope {
 
 impl Drop for InstallScope {
     fn drop(&mut self) {
-        INSTALL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        INSTALL_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                META_ATOMS.with(|atoms| *atoms.borrow_mut() = None);
+            }
+        });
     }
+}
+
+fn intern_meta_atoms(vm: &mut Vm) -> MetaAtoms {
+    MetaAtoms {
+        name: vm.atoms.intern("name"),
+        length: vm.atoms.intern("length"),
+        prototype: vm.atoms.intern("prototype"),
+    }
+}
+
+fn meta_atoms(vm: &mut Vm) -> MetaAtoms {
+    if !installing() {
+        return intern_meta_atoms(vm);
+    }
+    let key = vm as *const Vm as usize;
+    META_ATOMS.with(|cell| {
+        let cached = cell
+            .borrow()
+            .and_then(|(owner, atoms)| (owner == key).then_some(atoms));
+        if let Some(atoms) = cached {
+            return atoms;
+        }
+        let atoms = intern_meta_atoms(vm);
+        *cell.borrow_mut() = Some((key, atoms));
+        atoms
+    })
 }
 
 fn installing() -> bool {
@@ -68,20 +110,18 @@ fn mark_non_constructible(vm: &mut Vm, value: Value) {
     set_flags(vm, value, FLAG_NON_CONSTRUCTIBLE);
 }
 
-fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32) {
+fn set_function_metadata(vm: &mut Vm, func: Value, name: &str, length: u32, atoms: MetaAtoms) {
     let Some(id) = func.as_object() else {
         return;
     };
-    let name_atom = vm.atoms.intern("name");
-    let length_atom = vm.atoms.intern("length");
     let _ = with_roots(vm, |vm| {
         let value = sval(vm, name);
         vm.root_temp(value);
-        let _ = define_data(vm, id, name_atom, value, META_FLAGS);
+        let _ = define_data(vm, id, atoms.name, value, META_FLAGS);
         let _ = define_data(
             vm,
             id,
-            length_atom,
+            atoms.length,
             Value::from_i32(length as i32),
             META_FLAGS,
         );
@@ -129,7 +169,8 @@ pub(crate) fn install_method(
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
     let length = method_length(vm, target, name);
-    set_function_metadata(vm, native, name, length);
+    let atoms = meta_atoms(vm);
+    set_function_metadata(vm, native, name, length, atoms);
     mark_non_constructible(vm, native);
     if let Some(id) = target.as_object() {
         let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
@@ -147,20 +188,20 @@ pub(crate) fn install_ctor(
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
     mark_constructible(vm, native);
+    let atoms = meta_atoms(vm);
     if let Some(proto_id) = proto
         && let Some(id) = native.as_object()
     {
-        let proto_atom = vm.atoms.intern("prototype");
         let _ = define_data(
             vm,
             id,
-            proto_atom,
+            atoms.prototype,
             Value::from_object(proto_id),
             METHOD_FLAGS,
         );
     }
     let length = length_by_name(name).unwrap_or(0);
-    set_function_metadata(vm, native, name, length);
+    set_function_metadata(vm, native, name, length, atoms);
     vm.declare_global(atom, native, true);
     native
 }
@@ -170,7 +211,8 @@ pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> V
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
     let length = length_by_name(name).unwrap_or(0);
-    set_function_metadata(vm, native, name, length);
+    let atoms = meta_atoms(vm);
+    set_function_metadata(vm, native, name, length, atoms);
     mark_non_constructible(vm, native);
     vm.declare_global(atom, native, true);
     native
@@ -240,9 +282,16 @@ fn method_length(vm: &mut Vm, target: Value, name: &str) -> u32 {
 }
 
 fn length_by_name(name: &str) -> Option<u32> {
-    NAME_LENGTHS
-        .iter()
-        .find_map(|&(entry, length)| (entry == name).then_some(length))
+    static SORTED: OnceLock<Vec<(&'static str, u32)>> = OnceLock::new();
+    let table = SORTED.get_or_init(|| {
+        let mut entries = NAME_LENGTHS.to_vec();
+        entries.sort_unstable_by_key(|&(entry, _)| entry);
+        entries
+    });
+    table
+        .binary_search_by(|&(entry, _)| entry.cmp(name))
+        .ok()
+        .map(|index| table[index].1)
 }
 
 fn native_name(vm: &Vm, atom: Atom) -> String {
@@ -254,16 +303,14 @@ fn native_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("").to_owned()
 }
 
-fn existing_text(vm: &mut Vm, id: ObjectId, name: &str) -> Option<String> {
-    let atom = vm.atoms.intern(name);
-    let entry = own_entry(vm, id, atom)?;
+fn existing_text(vm: &Vm, id: ObjectId, name_atom: Atom) -> Option<String> {
+    let entry = own_entry(vm, id, name_atom)?;
     let string_id = entry.value.as_string()?;
     Some(vm.heap.strings.to_rust_string_lossy(string_id))
 }
 
-fn existing_length(vm: &mut Vm, id: ObjectId) -> Option<u32> {
-    let atom = vm.atoms.intern("length");
-    let value = own_entry(vm, id, atom)?.value;
+fn existing_length(vm: &Vm, id: ObjectId, length_atom: Atom) -> Option<u32> {
+    let value = own_entry(vm, id, length_atom)?.value;
     if let Some(int) = value.as_i32() {
         return u32::try_from(int).ok();
     }
@@ -272,29 +319,38 @@ fn existing_length(vm: &mut Vm, id: ObjectId) -> Option<u32> {
     valid.then_some(number as u32)
 }
 
-fn is_constructible(vm: &mut Vm, id: ObjectId, name: &str) -> bool {
-    if name == "Symbol" || name == "BigInt" {
-        return false;
+fn is_constructible(vm: &Vm, id: ObjectId, atom: Atom, atoms: MetaAtoms) -> bool {
+    if atom.symbol_id().is_none() {
+        match vm.atoms.resolve(atom) {
+            Some("Symbol" | "BigInt") => return false,
+            Some("Proxy") => return true,
+            _ => {}
+        }
     }
-    if name == "Proxy" {
-        return true;
-    }
-    has_own(vm, id, "prototype")
+    own_entry(vm, id, atoms.prototype).is_some()
 }
 
-fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom) {
-    let name = existing_text(vm, id, "name").unwrap_or_else(|| native_name(vm, atom));
-    let length = existing_length(vm, id).unwrap_or_else(|| length_by_name(&name).unwrap_or(0));
-    if is_constructible(vm, id, &name) {
+fn normalize_native(vm: &mut Vm, id: ObjectId, atom: Atom, atoms: MetaAtoms) {
+    let has_metadata = [atoms.name, atoms.length]
+        .iter()
+        .all(|&key| own_entry(vm, id, key).is_some_and(|entry| !entry.flags.is_accessor()));
+    if is_constructible(vm, id, atom, atoms) {
         mark_constructible(vm, Value::from_object(id));
     } else {
         mark_non_constructible(vm, Value::from_object(id));
     }
-    set_function_metadata(vm, Value::from_object(id), &name, length);
+    if has_metadata {
+        return;
+    }
+    let name = existing_text(vm, id, atoms.name).unwrap_or_else(|| native_name(vm, atom));
+    let length =
+        existing_length(vm, id, atoms.length).unwrap_or_else(|| length_by_name(&name).unwrap_or(0));
+    set_function_metadata(vm, Value::from_object(id), &name, length, atoms);
 }
 
 /// Installs own `name`/`length` and constructor flags on every native function.
 pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) {
+    let atoms = meta_atoms(vm);
     for index in 0..vm.native_objects.len() {
         let Some(value) = vm.native_objects.get(index).copied() else {
             continue;
@@ -309,7 +365,7 @@ pub(crate) fn normalize_native_metadata(vm: &mut Vm, _host: &mut dyn HostHooks<V
         let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
             continue;
         };
-        normalize_native(vm, id, native.name);
+        normalize_native(vm, id, native.name, atoms);
     }
 }
 
@@ -634,3 +690,24 @@ const NAME_LENGTHS: &[(&str, u32)] = &[
     ("[Symbol.dispose]", 0),
     ("[Symbol.asyncDispose]", 0),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn native_metadata_survives_normalization() {
+        let source = r#"
+            var name = Object.getOwnPropertyDescriptor(console.log, 'name');
+            var length = Object.getOwnPropertyDescriptor(console.log, 'length');
+            var ctor = true;
+            try { Reflect.construct(function () {}, [], console.log); } catch (e) { ctor = false; }
+            [console.log.name, console.log.length, name.writable, name.enumerable,
+             name.configurable, length.writable, length.enumerable, length.configurable,
+             ctor, Iterator.prototype.map.name, Iterator.prototype.map.length,
+             Object.getOwnPropertyDescriptor(Iterator.prototype.map, 'name').configurable].join('|')
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("metadata"),
+            "log|0|false|false|true|false|false|true|false|map|1|true"
+        );
+    }
+}
