@@ -110,6 +110,65 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
 }
 
+fn template_object(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    first: usize,
+    count: usize,
+) -> Result<crate::value::ObjectId, JsError> {
+    use crate::builtins::object::define_data;
+    let (cooked, raw_values): (Vec<Value>, Vec<Value>) = {
+        let body = vm
+            .chunks
+            .get(chunk)
+            .and_then(|e| e.as_resident())
+            .ok_or_else(|| {
+                JsError::new(ErrorKind::InternalError, "template chunk is not resident")
+            })?;
+        let mut cooked = Vec::with_capacity(count);
+        let mut raw = Vec::with_capacity(count);
+        for i in 0..count {
+            cooked.push(body.consts[first + 1 + 2 * i]);
+            raw.push(body.consts[first + 2 + 2 * i]);
+        }
+        (cooked, raw)
+    };
+    let raw_value = crate::builtins::make_array_owned(vm, raw_values)?;
+    vm.root_temp(raw_value);
+    let template = crate::builtins::make_array_owned(vm, cooked)?;
+    let template_id = template.as_object().expect("array");
+    vm.root_temp(template);
+    let raw_atom = vm.atoms.intern("raw");
+    if !define_data(vm, template_id, raw_atom, raw_value, PropertyFlags::NONE)? {
+        return Err(JsError::new(ErrorKind::InternalError, "cannot define raw"));
+    }
+    // Freeze both arrays: close the template's dictionary entries and set the frozen flags.
+    freeze_template_array(vm, template_id);
+    let raw_id = raw_value.as_object().expect("array");
+    freeze_template_array(vm, raw_id);
+    Ok(template_id)
+}
+
+fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
+    let header = vm.heap.header(id);
+    if header.shape == crate::value::ShapeId::DICT
+        && let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux)
+    {
+        for entry in dict
+            .iter_mut()
+            .filter(|e| !crate::vm::is_private_atom(e.atom))
+        {
+            let flags =
+                entry.flags.0 & !(PropertyFlags::CONFIGURABLE.0 | PropertyFlags::WRITABLE.0);
+            entry.flags = PropertyFlags(flags);
+        }
+    }
+    let mut next = vm.heap.header(id);
+    next.flags &= !crate::heap::FLAG_EXTENSIBLE;
+    next.flags |= crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN;
+    vm.heap.set_header(id, &next);
+}
+
 fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure || header.flags & FLAG_IS_PROTO != 0 {
@@ -925,6 +984,38 @@ fn run_ext(
             let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
             match iter::template_concat_values(vm, host, values) {
                 Ok(value) => {
+                    set_dest(vm, base + usize::from(args.reg0()), value);
+                    ExtOutcome::Continue
+                }
+                Err(error) => error_outcome(vm, instr_pc, error),
+            }
+        }
+        ExtOp::GetTemplate => {
+            let Some(chunk) = top_chunk(vm) else {
+                return ExtOutcome::Unhandled;
+            };
+            let first = (payload & 0xFFFF) as usize;
+            let count = (payload >> 16) as usize;
+            let cached = vm
+                .chunks
+                .get(chunk)
+                .and_then(|e| e.as_resident())
+                .and_then(|b| b.consts.get(first))
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            if cached.as_object().is_some() {
+                set_dest(vm, base + usize::from(args.reg0()), cached);
+                return ExtOutcome::Continue;
+            }
+            let roots = vm.enter_roots();
+            let built = template_object(vm, chunk, first, count);
+            vm.exit_roots(roots);
+            match built {
+                Ok(id) => {
+                    let value = Value::from_object(id);
+                    if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_resident_mut()) {
+                        body.consts[first] = value;
+                    }
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue
                 }

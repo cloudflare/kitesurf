@@ -422,6 +422,14 @@ fn verify_ext(
                 )));
             }
         }
+        ExtOp::GetTemplate => {
+            check_reg(arg0 as u8, max)?;
+            check_index(payload & 0xFFFF, body.consts.len(), "const")?;
+            let last = (payload & 0xFFFF) as usize + 2 * ((payload >> 16) as usize);
+            if last >= body.consts.len() {
+                return Err(invalid("template const range out of bounds"));
+            }
+        }
     }
     Ok(())
 }

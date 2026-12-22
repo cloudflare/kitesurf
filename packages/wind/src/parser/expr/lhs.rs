@@ -269,6 +269,14 @@ impl Parser<'_> {
                     ));
                 }
                 TokenKind::Keyword(Kw::New) => break,
+                TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
+                    let (parts, tspan) = self.parse_template_literal(true)?;
+                    let start = self.arena.expr(expr).span.start;
+                    expr = self.arena.push_expr(
+                        ExprKind::TaggedTemplate { tag: expr, parts },
+                        Span::new(start, tspan.end),
+                    );
+                }
                 _ => break,
             }
         }

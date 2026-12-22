@@ -4,67 +4,8 @@
 
 //! Inferred function and class names from object literals and initializers.
 
-use crate::DefaultHost;
-use crate::realm::Realm;
-use crate::value::Value;
-
-fn run_with(source: &str, single: bool) -> Option<String> {
-    let mut realm = Realm::new().expect("realm");
-    let vm = &mut realm.vm;
-    let id = if single {
-        match crate::compiler::single_pass::try_compile_script_single_pass(
-            source,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-        ) {
-            None => return None,
-            Some(Ok(id)) => id,
-            Some(Err(error)) => panic!("{source}: {error}"),
-        }
-    } else {
-        let program = crate::parser::parse_script(source, &mut vm.atoms, false)
-            .unwrap_or_else(|error| panic!("{source}: {error}"));
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )
-        .unwrap_or_else(|error| panic!("{source}: {error}"))
-    };
-    for index in 1..=vm.chunks.len() {
-        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
-        if let Some(body) = vm
-            .chunks
-            .get(crate::value::ChunkId::new(raw))
-            .and_then(|chunk| chunk.as_resident())
-        {
-            crate::compiler::verify_chunk(body).unwrap_or_else(|error| panic!("{source}: {error}"));
-        }
-    }
-    let this = vm
-        .global_object
-        .map_or(Value::UNDEFINED, Value::from_object);
-    let mut host = DefaultHost;
-    let value = vm
-        .execute_chunk(id, this, &[], &mut host)
-        .unwrap_or_else(|error| panic!("{source}: {error}"));
-    let text = crate::vm::ops::to_string_value_with_host(vm, &mut host, value)
-        .unwrap_or_else(|error| panic!("{source}: {error}"));
-    let Some(id) = text.as_string() else {
-        panic!("{source}: result is not a string");
-    };
-    Some(vm.heap.strings.to_rust_string_lossy(id))
-}
-
 fn eval(source: &str) -> String {
-    let ast = run_with(source, false).expect("ast result");
-    if let Some(single) = run_with(source, true) {
-        assert_eq!(single, ast, "single-pass vs AST mismatch for {source}");
-    }
-    ast
+    super::eval_both(source)
 }
 
 #[test]

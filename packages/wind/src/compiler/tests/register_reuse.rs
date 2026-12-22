@@ -749,13 +749,13 @@ fn row54_large_tagged_template_spills_to_holder() {
     let source = format!(
         "(function(){{{locals} function tag(s,...v){{return s.length+':'+s.raw.length+':'+v.length+':'+v[0]+':'+v[259]+':'+Object.isFrozen(s);}} return tag`{parts}`; }})()"
     );
-    assert_eq!(eval(&source), "261:261:260:0:259:false");
+    assert_eq!(eval(&source), "261:261:260:0:259:true");
 }
 
 #[test]
 fn row55_small_tagged_template_unchanged() {
     let source = "(function(){ function tag(s,...v){return s.length+':'+v.length+':'+Object.isFrozen(s);} return tag`a${1}b${2}c`; })()";
-    assert_eq!(eval(source), "3:2:false");
+    assert_eq!(eval(source), "3:2:true");
 }
 
 #[test]

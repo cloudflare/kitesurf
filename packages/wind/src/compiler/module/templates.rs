@@ -9,6 +9,7 @@ use crate::compiler::emit::Compiler;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 impl<'a> Compiler<'a> {
     pub(crate) fn emit_template(
@@ -62,12 +63,12 @@ impl<'a> Compiler<'a> {
         parts: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let quasi_ids: Vec<(StrId, StrId)> = self
+        let quasi_ids: Vec<(Option<StrId>, StrId)> = self
             .arena
             .template_parts(parts)
             .iter()
             .filter_map(|p| match p {
-                TemplatePart::Quasi(q) => Some((q.cooked.unwrap_or(q.raw), q.raw)),
+                TemplatePart::Quasi(q) => Some((q.cooked, q.raw)),
                 _ => None,
             })
             .collect();
@@ -95,15 +96,15 @@ impl<'a> Compiler<'a> {
         &mut self,
         dst: u8,
         tag: ExprId,
-        quasi_ids: &[(StrId, StrId)],
+        quasi_ids: &[(Option<StrId>, StrId)],
         exprs: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(2, span)?;
-        self.emit_callee(tag, base, span)?;
+        self.emit_tag_callee(tag, base, span)?;
         let tpl = self.alloc_temp(span)?;
-        self.emit_template_object(tpl, quasi_ids, span)?;
+        self.emit_template_from_cache(tpl, quasi_ids, span)?;
         let holder_mark = self.temp_mark();
         let holder = self.alloc_temp(span)?;
         let start = self.ctx().locals_next + self.ctx().temp_live;
@@ -130,64 +131,71 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_string_array(
+    fn emit_template_from_cache(
         &mut self,
         dst: u8,
-        items: &[(StrId, StrId)],
-        raw: bool,
+        quasi_ids: &[(Option<StrId>, StrId)],
         span: Span,
     ) -> Result<(), JsError> {
-        let count = items.len();
-        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
-        if used + count + 32 <= usize::from(crate::compiler::emit::MAX_LOCAL_REG) {
-            let mark = self.temp_mark();
-            let base = self.alloc_temps(count as u16, span)?;
-            for (i, &(cooked, raw_id)) in items.iter().enumerate() {
-                let units = self.strings.units(if raw { raw_id } else { cooked });
-                self.emit_string_units(base + i as u8, units, span)?;
-            }
-            let payload = u32::from(base) | ((count as u32) << 8);
-            self.emit_ext(ExtOp::NewArray, u16::from(dst), payload, span);
-            self.free_temps(mark);
-            return Ok(());
+        let count = quasi_ids.len() as u16;
+        let first = self.ctx().consts.len();
+        if first + 1 + 2 * usize::from(count) > u16::MAX as usize {
+            return Err(JsError::new(
+                crate::error::ErrorKind::InternalError,
+                "constant pool overflow",
+            ));
         }
-        let mark = self.temp_mark();
-        let start = self.ctx().locals_next + self.ctx().temp_live;
-        self.emit_ext(ExtOp::NewArray, u16::from(dst), u32::from(start), span);
-        let index = self.alloc_temp(span)?;
-        self.emit_number(index, 0.0, span)?;
-        for &(cooked, raw_id) in items.iter() {
-            let elem_mark = self.temp_mark();
-            let value = self.alloc_temp(span)?;
-            let units = self.strings.units(if raw { raw_id } else { cooked });
-            self.emit_string_units(value, units, span)?;
-            self.emit_abc(Opcode::SetElem, dst, index, value, span);
-            self.emit_abci(Opcode::AddIntImm, index, index, 1, span);
-            self.free_temps(elem_mark);
+        self.ctx_mut().consts.push(Value::UNDEFINED);
+        for &(cooked, raw) in quasi_ids {
+            let cooked_value = match cooked {
+                Some(id) => self.string_const_value(self.strings.units(id)),
+                None => Value::UNDEFINED,
+            };
+            let raw_value = self.string_const_value(self.strings.units(raw));
+            self.ctx_mut().consts.push(cooked_value);
+            self.ctx_mut().consts.push(raw_value);
         }
-        self.free_temps(mark);
+        let payload = u32::from(first as u16) | (u32::from(count) << 16);
+        self.emit_ext(ExtOp::GetTemplate, u16::from(dst), payload, span);
         Ok(())
     }
 
-    fn emit_template_object(
-        &mut self,
-        template_reg: u8,
-        quasi_ids: &[(StrId, StrId)],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        self.emit_string_array(template_reg, quasi_ids, false, span)?;
-        let raw_reg = self.alloc_temp(span)?;
-        self.emit_string_array(raw_reg, quasi_ids, true, span)?;
-        let key_reg = self.alloc_temp(span)?;
-        let raw_atom = self.atoms.intern("raw");
-        self.emit_atom_key_const(raw_atom, key_reg, span)?;
-        let raw_prop_payload = template_reg as u32
-            | ((key_reg as u32) << 8)
-            | ((raw_reg as u32) << 16)
-            | (COMPUTED_FROZEN_DATA << 24);
-        self.emit_ext(ExtOp::DefineComputedProp, 0, raw_prop_payload, span);
-        self.free_temps(mark);
+    fn emit_tag_callee(&mut self, tag: ExprId, base: u8, span: Span) -> Result<(), JsError> {
+        let node = self.arena.expr(tag);
+        if let ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = node.kind
+            && !matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            self.compile_expr_to(object, base + 1)?;
+            match property {
+                MemberProp::Ident(atom) => {
+                    if let Some(slot) = self.reusable_ic_slot(atom) {
+                        self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, node.span);
+                    } else {
+                        let inner = self.temp_mark();
+                        let key = self.alloc_temp(node.span)?;
+                        self.emit_atom_key_const(atom, key, node.span)?;
+                        self.emit_abc(Opcode::GetElem, base, base + 1, key, node.span);
+                        self.free_temps(inner);
+                    }
+                }
+                MemberProp::Expr(key_expr) => {
+                    let inner = self.temp_mark();
+                    let key = self.alloc_temp(node.span)?;
+                    self.compile_expr_to(key_expr, key)?;
+                    self.emit_abc(Opcode::GetElem, base, base + 1, key, node.span);
+                    self.free_temps(inner);
+                }
+                MemberProp::Private(atom) => {
+                    self.emit_private_get(base, base + 1, atom, node.span)?
+                }
+            }
+        } else {
+            self.emit_callee(tag, base, span)?;
+        }
         Ok(())
     }
 
@@ -196,14 +204,13 @@ impl<'a> Compiler<'a> {
         base: u8,
         dst: u8,
         tag: ExprId,
-        quasi_ids: &[(StrId, StrId)],
+        quasi_ids: &[(Option<StrId>, StrId)],
         exprs: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
         let argc = 1 + exprs.len();
-        self.emit_callee(tag, base, span)?;
-        let template_reg = base + 2;
-        self.emit_template_object(template_reg, quasi_ids, span)?;
+        self.emit_tag_callee(tag, base, span)?;
+        self.emit_template_from_cache(base + 2, quasi_ids, span)?;
         for (i, expr) in exprs.iter().enumerate() {
             self.compile_expr_to(*expr, base + 3 + i as u8)?;
         }
@@ -212,6 +219,3 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 }
-
-/// High payload byte value selecting a non-writable non-enumerable data property.
-pub(crate) const COMPUTED_FROZEN_DATA: u32 = 3;

@@ -225,6 +225,7 @@ impl ExtOp {
             76 => Self::GlobalDelete,
             77 => Self::VariableScope,
             79 => Self::CheckObject,
+            78 => Self::GetTemplate,
             _ => return None,
         })
     }
@@ -377,6 +378,7 @@ pub enum ExtOp {
     GlobalDelete = 76,
     VariableScope = 77,
     CheckObject = 79,
+    GetTemplate = 78,
 }
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
