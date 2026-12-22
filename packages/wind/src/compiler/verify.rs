@@ -8,9 +8,9 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PrimKind, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE,
-    YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx,
-    decode_sjx,
+    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
@@ -645,7 +645,7 @@ fn verify_instruction(
             if op == Opcode::CmpJmp {
                 check_reg(b, max)?;
             }
-            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH);
+            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH | PRIM_TYPE..=PRIM_TYPE_LAST);
             if CompareTest::from_payload(payload).is_none() || (op == Opcode::CmpPrimJmp && !prim) {
                 return Err(invalid("invalid comparison"));
             }

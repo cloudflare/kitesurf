@@ -261,7 +261,7 @@ pub(crate) fn resume_upvalues(vm: &mut Vm, frame_base: u32, saved: &[(u16, Upval
 
 /// Runs an instruction that is only about captured variables. Loops and callbacks need them so
 /// often that the way through `exec_ext` shows. Returns `false` when it has to go there.
-#[inline(never)]
+#[inline]
 pub(super) fn run_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let reg_base = vm.top_reg_base();
     let reg = decode_bx(word) as u8;

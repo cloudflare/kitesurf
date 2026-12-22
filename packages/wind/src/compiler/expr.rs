@@ -16,7 +16,7 @@ use crate::parser::ast::*;
 use crate::tuning;
 use crate::value::Value;
 
-mod branches;
+pub(crate) mod branches;
 mod call;
 mod chains;
 mod numeric;

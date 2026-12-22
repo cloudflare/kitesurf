@@ -9,7 +9,7 @@ use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
 use super::{OpResult, Vm, exception, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
-    CompareTest, Opcode, PRIM_NULLISH, PrimKind, decode_a, decode_b, decode_c,
+    CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind, decode_a, decode_b, decode_c,
 };
 use crate::compiler::case_table::find_case;
 use crate::host::HostHooks;
@@ -31,15 +31,17 @@ pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
     unsafe { *ipc.add(offset as usize) }
 }
 
-/// Whether `value` is the constant of a `CmpPrimJmp`. Each of them has only one bit pattern.
+/// Whether `value` is the constant of a `CmpPrimJmp`, which has only one bit pattern, or has the
+/// type that the instruction names.
 #[inline(always)]
-pub(super) fn is_prim(value: Value, prim: u16) -> bool {
+pub(super) fn is_prim(vm: &Vm, value: Value, prim: u16) -> bool {
     match prim {
         PRIM_NULLISH => value.is_loosely_nullish(),
         0 => value.is_undefined(),
         1 => value.is_null(),
         2 => value.to_bits() == Value::FALSE.to_bits(),
-        _ => value.to_bits() == Value::TRUE.to_bits(),
+        3 => value.to_bits() == Value::TRUE.to_bits(),
+        _ => ops::has_type(vm, value, prim.wrapping_sub(PRIM_TYPE)),
     }
 }
 

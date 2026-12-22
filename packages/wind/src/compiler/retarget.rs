@@ -15,6 +15,25 @@ use crate::parser::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, Member
 use crate::value::ChunkId;
 
 impl FuncCtx {
+    /// Whether the last instruction puts a type into the temp `dst`, and nothing jumps past it.
+    pub(crate) fn ends_with_typeof(&self, dst: u8) -> bool {
+        let end = self.code.len();
+        let word = encode_abx(Opcode::Ext, ExtOp::TypeOf as u8, u16::from(dst));
+        self.last_label != Some(end)
+            && self
+                .last_op
+                .is_some_and(|pc| pc + 2 == end && self.code[pc] == word)
+    }
+
+    /// Removes that instruction again and returns the register it looks at.
+    pub(crate) fn take_typeof(&mut self) -> Option<u8> {
+        let source = self.code.pop()?;
+        self.code.pop();
+        self.spans.truncate(self.code.len());
+        self.last_op = None;
+        Some(source as u8)
+    }
+
     /// The code of the closure that the last instruction puts into `dst`.
     pub(crate) fn last_closure(&self, dst: u8) -> Option<ChunkId> {
         let end = self.code.len();
