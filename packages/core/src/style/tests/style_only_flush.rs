@@ -191,10 +191,6 @@ fn flat_keyframe_animation_tick_keeps_layout_epoch_and_caches_warm() {
         epoch,
         "a zero-damage animation tick must not bust layout_epoch"
     );
-    assert!(
-        dom.root_scroll_excess.get().is_some(),
-        "root_scroll_excess must stay warm across zero-damage ticks"
-    );
     assert_eq!(
         dom.read_scroll_info(html).unwrap().scroll_height,
         before_scroll.scroll_height

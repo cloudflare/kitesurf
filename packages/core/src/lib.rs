@@ -817,9 +817,6 @@ pub struct DomHandle {
     seen_geometry: RefCell<SeenGeometry>,
     /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
     pinned_candidates_epoch: Cell<u32>,
-    /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
-    /// scroll ticks do not re-walk the DOM tree while layout is unchanged.
-    root_scroll_excess: Cell<Option<(u32, u64, f32, f32)>>,
     /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
     pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Pinned candidates per `pinned_candidates_epoch`: `None` when a node has a fixed
@@ -1057,7 +1054,6 @@ impl DomHandle {
             layout_epoch: Cell::new(0),
             seen_geometry: RefCell::default(),
             pinned_candidates_epoch: Cell::new(0),
-            root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
             pinned_candidates_cache: RefCell::new(None),
             resolve_counts: Cell::new([0, 0]),
@@ -1544,58 +1540,6 @@ impl DomHandle {
                 }
             }
         }
-    }
-
-    fn refresh_root_scroll_excess_cache(&self) {
-        let Ok(doc) = self.doc.try_borrow() else {
-            return;
-        };
-        let epoch = self.layout_epoch.get();
-        let scale = f64::from(doc.viewport().hidpi_scale);
-        let scale_bits = scale.to_bits();
-        if matches!(
-            self.root_scroll_excess.get(),
-            Some((cached_epoch, cached_scale, _, _))
-                if cached_epoch == epoch && cached_scale == scale_bits
-        ) {
-            return;
-        }
-        let Some(root) = crate::layout::scroll::root_element(&doc.dom) else {
-            return;
-        };
-        let tree = doc.layout.fragments();
-        let metrics = wave_layout::query::scroll_metrics(tree, root, doc.layout.scroll());
-        let (width, height) = metrics.map_or((0.0, 0.0), |metrics| {
-            let fragment = tree
-                .fragments_for_node(root)
-                .first()
-                .and_then(|&id| tree.get(id));
-            let (border_w, border_h, border_right, border_bottom) = fragment.map_or(
-                (metrics.client_width, metrics.client_height, 0.0, 0.0),
-                |fragment| {
-                    let border = fragment.border(tree);
-                    (
-                        fragment.border_rect.width,
-                        fragment.border_rect.height,
-                        border.right,
-                        border.bottom,
-                    )
-                },
-            );
-            let excess = |extent: f32, border_box: f32, border_end: f32| {
-                if extent <= border_box {
-                    0.0
-                } else {
-                    (extent - border_box + border_end).max(0.0)
-                }
-            };
-            (
-                excess(metrics.scroll_width, border_w, border_right),
-                excess(metrics.scroll_height, border_h, border_bottom),
-            )
-        });
-        self.root_scroll_excess
-            .set(Some((epoch, scale_bits, width, height)));
     }
 
     /// Count one resolve in the mutation-driven or animation-only slot.
