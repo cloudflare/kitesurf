@@ -55,10 +55,7 @@ pub(super) fn inline_block_baseline(ctx: &LayoutCtx<'_>, mut fragment: FragmentI
             };
             let in_flow = ctx.boxes.style(child.box_id).is_none_or(|style| {
                 style.float == FloatSide::None
-                    && !matches!(
-                        style.position,
-                        PositionKind::Absolute | PositionKind::Fixed
-                    )
+                    && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
             });
             if !in_flow || is_table(ctx, child.box_id) {
                 continue;
