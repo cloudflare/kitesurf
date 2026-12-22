@@ -1138,7 +1138,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     // A floated letter stays shaped wherever it is, as the text beside its exclusion does.
     // Reshaping either one alone would lose the width that the float shrank to.
     let is_floated_letter = s.text_pieces.iter().any(|piece| piece.letter_box == Some(box_id));
-    let retain_lines = space.keeps_inline_block(space.abs_block_y, border_block) || has_float_exclusion || is_floated_letter || !s.floats.is_empty();
+    let needs_float = has_float_exclusion || is_floated_letter || !s.floats.is_empty();
+    let retain_lines = needs_float || space.keeps_inline_block(space.abs_block_y, border_block);
     let synthetic_offset = if root.node_id.is_none() {
         style.rare.as_ref().and_then(|rare| rare.transform).map_or((0.0, 0.0), |m| {
             if m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 { (m[4], m[5]) } else { (0.0, 0.0) }
@@ -1282,9 +1283,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .clips_overflow(style.overflow_x != crate::style_extract::OverflowMode::Visible || style.overflow_y != crate::style_extract::OverflowMode::Visible || style.clips_paint_contain())
             .payload(payload),
     );
-    if !retain_lines {
+    // Text with lines can lose them later, once it is far from the screen. Who asks for all rows
+    // needs the lines wherever they are, and so does text that a float narrows.
+    let can_lose_lines = !needs_float && space.keep_inline_band.0 > f32::NEG_INFINITY;
+    if can_lose_lines {
         let ends = s.plans.iter().filter(|plan| plan.visible).map(|plan| plan.block + plan.height);
-        let lines_end = edges.logical.block_start + ends.fold(0.0, f32::max);
+        let content_end = edges.logical.block_start + ends.fold(0.0, f32::max);
+        let lines_end = if retain_lines { 0.0 } else { content_end };
         ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
     }
     for &child in &s.children { ctx.fragments.append_child(fragment, child); }

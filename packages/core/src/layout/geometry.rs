@@ -349,6 +349,9 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     if !doc.layout.fragments().has_evicted() {
         return;
     }
+    // A script can read all of a long page between two frames. Callers read one node at a time, so
+    // no text that this takes the lines from is still needed.
+    doc.layout.evict_far_text();
     let nearest = node_fragment(doc, node);
     let WaveDoc {
         dom, layout, text, ..

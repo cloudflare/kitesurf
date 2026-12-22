@@ -11,6 +11,7 @@ use crate::layout::geometry::{content_rects, Rect};
 use crate::test_support::query_selector_id;
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
+use wave_layout::far_text::TEXT_BUDGET;
 
 const PARAGRAPHS: usize = 120;
 
@@ -61,6 +62,26 @@ fn reading_a_span_shapes_only_its_paragraph() {
     assert!(is_evicted(&evict, "p56") && is_evicted(&evict, "p65"));
     for i in (1..PARAGRAPHS).step_by(8) {
         assert_same_rect(&keep, &evict, &format!("s{i}"));
+    }
+}
+
+#[test]
+fn reading_every_link_of_a_long_page_keeps_few_lines() {
+    let words = "some words around a link ".repeat(24);
+    let paragraphs = (0..400).map(|i| format!("<p>{words}<a id=a{i}>link</a> {words}</p>"));
+    let html = format!("<!DOCTYPE html><body>{}", paragraphs.collect::<String>());
+    let (keep, evict) = (setup_with(&html, None), setup_with(&html, Some(2.0)));
+    let bytes = |dom: &DomHandle| {
+        let doc = dom.doc_for_test().borrow();
+        doc.layout.fragments().text_bytes()
+    };
+    let all = bytes(&keep);
+    assert!(all > 2 * TEXT_BUDGET, "the page has only {all} bytes");
+    let paragraph = all / 400;
+    for i in 0..400 {
+        assert_same_rect(&keep, &evict, &format!("a{i}"));
+        let kept = bytes(&evict);
+        assert!(kept <= TEXT_BUDGET + 2 * paragraph, "{kept} bytes at {i}");
     }
 }
 

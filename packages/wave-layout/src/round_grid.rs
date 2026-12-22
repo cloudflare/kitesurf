@@ -66,6 +66,33 @@ impl RoundBackup {
         self.cells.clear();
     }
 
+    /// Payload before rounding to a grid of cells. That can move the lines of a fragment, and then
+    /// both the old and the new ones are in use.
+    pub(crate) fn payload(&self, id: FragmentId) -> Option<FragmentPayload> {
+        let cell = self.cells.get(id.index() as usize)?;
+        cell.map(|cell| cell.payload)
+    }
+
+    /// Follow lines that moved or went away. The next pass restores this payload, and would point
+    /// the fragment at the lines of another one.
+    pub(crate) fn set_payload(&mut self, id: FragmentId, payload: FragmentPayload) {
+        if let Some(Some(cell)) = self.cells.get_mut(id.index() as usize) {
+            cell.payload = payload;
+        }
+    }
+
+    /// Drop the state of a freed fragment. Another one gets its id, and without a rect of its own
+    /// the next pass would give it this one.
+    pub(crate) fn forget(&mut self, id: FragmentId) {
+        let index = id.index() as usize;
+        if let Some(rect) = self.rects.get_mut(index) {
+            *rect = None;
+        }
+        if let Some(cell) = self.cells.get_mut(index) {
+            *cell = None;
+        }
+    }
+
     /// Unrounded border rect recorded for `id`, when present.
     pub(crate) fn unrounded_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
         #[cfg(test)]

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 mod containers;
+mod far_text;
 
 use std::rc::Rc;
 
