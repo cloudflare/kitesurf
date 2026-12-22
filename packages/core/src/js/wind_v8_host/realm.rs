@@ -24,16 +24,6 @@ use crate::js::wind_wasm_exports::by_value_envelope;
 const MICROTASK_STEPS: usize = 4096;
 const LAZY_MIN_BYTES: u32 = 512;
 
-fn drop_wind_binding(vm: &mut Vm, atom: wind::atom::Atom) {
-    let Some(slot) = vm.global_index.remove(&atom) else {
-        return;
-    };
-    vm.globals.swap_remove(slot as usize);
-    if let Some(moved) = vm.globals.get(slot as usize) {
-        vm.global_index.insert(moved.atom, slot);
-    }
-}
-
 pub(crate) struct V8Realm {
     pub host: WindBridgeHost<V8Host>,
     pub shared: SharedRef,
@@ -78,7 +68,7 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         let atom = vm.atoms.intern(name);
         wind::vm::delete_property(vm, &mut host, Value::from_object(global), atom)
             .map_err(|error| RuntimeError::from_js(&error, None, None))?;
-        drop_wind_binding(vm, atom);
+        vm.remove_binding(atom);
     }
     if is_frame {
         let value = Value::from_object(global);

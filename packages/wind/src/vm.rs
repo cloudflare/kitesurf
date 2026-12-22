@@ -24,6 +24,7 @@ pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
 mod global_cache;
+pub use global_cache::GlobalBinding;
 mod host_class;
 mod ic;
 mod ic_cold;
@@ -233,14 +234,6 @@ pub(crate) enum ReturnOutcome {
 /// Native function signature registered in the VM native table.
 pub type NativeFnPtr =
     fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
-
-/// One global environment binding.
-#[derive(Clone, Copy, Debug)]
-pub struct GlobalBinding {
-    pub atom: Atom,
-    pub value: Value,
-    pub defined: bool,
-}
 
 /// Owned VM state for one isolate.
 #[derive(Clone)]
@@ -666,27 +659,6 @@ impl Vm {
         crate::gc::collect(&mut self.heap, &roots, host)
     }
 
-    /// Creates or updates a global binding.
-    pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) {
-            self.hidden_globals.insert(atom, value);
-            return;
-        }
-        if let Some(&slot) = self.global_index.get(&atom) {
-            let binding = &mut self.globals[slot as usize];
-            binding.value = value;
-            binding.defined = defined;
-            return;
-        }
-        let slot = self.globals.len() as u32;
-        self.globals.push(GlobalBinding {
-            atom,
-            value,
-            defined,
-        });
-        self.global_index.insert(atom, slot);
-    }
-
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
         if let Some(&slot) = self.global_index.get(&atom)
@@ -694,22 +666,9 @@ impl Vm {
         {
             return Some(*binding);
         }
-        self.hidden_globals.get(&atom).map(|&value| GlobalBinding {
-            atom,
-            value,
-            defined: true,
-        })
-    }
-
-    /// Removes a temporary bootstrap global binding.
-    pub(crate) fn remove_global(&mut self, atom: Atom) {
-        self.hidden_globals.remove(&atom);
-        if let Some(slot) = self.global_index.remove(&atom)
-            && let Some(binding) = self.globals.get_mut(slot as usize)
-        {
-            binding.value = Value::UNDEFINED;
-            binding.defined = false;
-        }
+        self.hidden_globals
+            .get(&atom)
+            .map(|&value| GlobalBinding::new(atom, value, true))
     }
 
     pub(crate) fn is_hidden_global_atom(&self, atom: Atom) -> bool {

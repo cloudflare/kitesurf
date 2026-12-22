@@ -656,7 +656,6 @@ pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> bool {
     };
     !equal
 }
-const CLOSED_UPVAL_SLOT: u32 = u32::MAX;
 #[inline]
 pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value> {
     if index >= pin.upvals_len as usize {
@@ -665,15 +664,15 @@ pub(super) fn fast_read_upval(pin: &Pin, vm: &Vm, index: usize) -> Option<Value>
     // SAFETY: `pin.upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*pin.upvals.add(index)).raw() };
-    if let Some(&slot) = vm.open_by_upval.get(raw as usize)
-        && slot != CLOSED_UPVAL_SLOT
-    {
-        if slot as usize >= vm.regs.len() {
-            return Some(Value::UNDEFINED);
-        }
-        return Some(pin.reg(slot as usize));
+    let cell = vm.heap.upvalues.get_raw(raw)?;
+    if !cell.open {
+        return Some(cell.value);
     }
-    vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
+    let slot = cell.value.as_i32_unchecked() as usize;
+    if slot >= vm.regs.len() {
+        return Some(Value::UNDEFINED);
+    }
+    Some(pin.reg(slot))
 }
 #[inline]
 pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
@@ -683,19 +682,18 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
     // SAFETY: `pin.upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*pin.upvals.add(index)).raw() };
-    if let Some(&slot) = vm.open_by_upval.get(raw as usize)
-        && slot != CLOSED_UPVAL_SLOT
-    {
-        if (slot as usize) < vm.regs.len() {
-            pin.set_reg(slot as usize, value);
-        }
-        return true;
-    }
-    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
+    let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
+        return false;
+    };
+    if !cell.open {
         cell.value = value;
         return true;
     }
-    false
+    let slot = cell.value.as_i32_unchecked() as usize;
+    if slot < vm.regs.len() {
+        pin.set_reg(slot, value);
+    }
+    true
 }
 #[inline(always)]
 pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool> {

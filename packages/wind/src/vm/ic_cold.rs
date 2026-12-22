@@ -518,55 +518,6 @@ pub(crate) fn get_prop_ic(
     }
 }
 
-fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<crate::atom::Atom, JsError> {
-    vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .and_then(|body| body.atoms.get(usize::from(index)).copied())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
-}
-
-fn get_global_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    atom: crate::atom::Atom,
-    instr_pc: u32,
-) -> Result<Value, OpResult> {
-    match super::cold_ops::lookup_global(vm, host, atom) {
-        Ok(super::cold_ops::GlobalLookup::Value(value)) => Ok(value),
-        Ok(super::cold_ops::GlobalLookup::Tdz) => {
-            let error = super::cold_ops::tdz_error(vm, atom);
-            Err(exception::raise_error(vm, instr_pc, error))
-        }
-        Ok(super::cold_ops::GlobalLookup::Missing) => {
-            let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
-            Err(exception::raise_error(
-                vm,
-                instr_pc,
-                JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined")),
-            ))
-        }
-        Err(error) => Err(exception::raise_error(vm, instr_pc, error)),
-    }
-}
-
-pub(crate) fn get_global_ic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
-    atom_index: u16,
-    instr_pc: u32,
-) -> OpResult {
-    let atom = match chunk_atom(vm, chunk, atom_index) {
-        Ok(atom) => atom,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    match get_global_value(vm, host, atom, instr_pc) {
-        Ok(value) => OpResult::Value(value),
-        Err(result) => result,
-    }
-}
-
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

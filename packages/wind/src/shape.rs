@@ -586,6 +586,29 @@ impl DictObject {
         self.entries.get_mut(position)
     }
 
+    /// Returns where the entry for `atom` is. It moves when the dictionary drops the gaps that
+    /// removed entries leave, so `overwrite_at` has to check it.
+    pub(crate) fn position(&self, atom: Atom) -> Option<usize> {
+        self.index.get(&atom).map(|&position| position as usize)
+    }
+
+    /// Writes a value without looking `atom` up, or returns false when `position` does not hold
+    /// a plain writable property of that name.
+    #[inline(always)]
+    pub(crate) fn overwrite_at(&mut self, position: usize, atom: Atom, value: Value) -> bool {
+        match self.entries.get_mut(position) {
+            Some(entry)
+                if entry.atom == atom
+                    && entry.flags.is_writable()
+                    && !entry.flags.is_accessor() =>
+            {
+                entry.value = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` when `atom` is present.
     #[inline]
     pub fn contains_key(&self, atom: Atom) -> bool {
