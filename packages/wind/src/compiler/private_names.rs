@@ -7,10 +7,14 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::BindingKind;
+use crate::compiler::scope::{BindingKind, Resolved};
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::{ClassElementAst, ClassId, MethodKind, PropKey, Range};
 use crate::parser::PError as JsError;
+
+/// The use of a private member that adds nothing to the object. Every other use is one more than
+/// the mode of the addition, and has a cache of its own because a read must not fill that.
+pub(crate) const PRIVATE_ACCESS: u8 = 0;
 
 pub(crate) fn private_member_mode(kind: MethodKind) -> u8 {
     match kind {
@@ -68,22 +72,28 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn load_private_key(
-        &mut self,
-        raw: Atom,
-        dst: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mut found = None;
-        for frame in self.private_scopes.iter().rev() {
-            if let Some(&(_, binding)) = frame.iter().find(|&&(name, _)| name == raw) {
-                found = Some(binding);
-                break;
-            }
-        }
-        let binding = found
-            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "undeclared private name"))?;
+    fn private_binding(&self, raw: Atom) -> Result<Atom, JsError> {
+        let mut frames = self.private_scopes.iter().rev();
+        frames
+            .find_map(|frame| frame.iter().find(|&&(name, _)| name == raw))
+            .map(|&(_, binding)| binding)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "undeclared private name"))
+    }
+
+    fn load_private_key(&mut self, raw: Atom, dst: u8, span: Span) -> Result<(), JsError> {
+        let binding = self.private_binding(raw)?;
         self.load_name_to(binding, dst, span)
+    }
+
+    /// Returns a cache for one use of the private member `raw`. There is none in the function
+    /// that defines the class, which runs once per class and has the key in a register.
+    pub(crate) fn private_slot(&mut self, raw: Atom, usage: u8) -> Result<Option<u8>, JsError> {
+        let binding = self.private_binding(raw)?;
+        let Resolved::Upval { index, .. } = self.resolve_static(binding)? else {
+            return Ok(None);
+        };
+        let place = u32::from(index) | (u32::from(usage) << 16);
+        Ok(self.ctx_mut().private_ic_slot(place))
     }
 
     pub(crate) fn emit_private_get(
@@ -93,6 +103,10 @@ impl<'a> Compiler<'a> {
         raw: Atom,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(slot) = self.private_slot(raw, PRIVATE_ACCESS)? {
+            self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let key = self.alloc_temp(span)?;
         let result = self.load_private_key(raw, key, span).map(|_| {
@@ -110,6 +124,10 @@ impl<'a> Compiler<'a> {
         value: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(slot) = self.private_slot(raw, PRIVATE_ACCESS)? {
+            self.emit_abc(Opcode::SetPropIc, obj, value, slot, span);
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let key = self.alloc_temp(span)?;
         let result = self.load_private_key(raw, key, span).map(|_| {
@@ -127,6 +145,12 @@ impl<'a> Compiler<'a> {
         raw: Atom,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(slot) = self.private_slot(raw, PRIVATE_ACCESS)? {
+            let how = u32::from(HAS_THROUGH_CACHE) << 24;
+            let payload = u32::from(obj) | (u32::from(slot) << 8) | how;
+            self.emit_ext(ExtOp::HasPrivateKey, u16::from(dst), payload, span);
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let key = self.alloc_temp(span)?;
         let result = self.load_private_key(raw, key, span).map(|_| {
@@ -145,6 +169,10 @@ impl<'a> Compiler<'a> {
         mode: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(slot) = self.private_slot(raw, mode + 1)? {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let key = self.alloc_temp(span)?;
         let result = self.load_private_key(raw, key, span).map(|_| {

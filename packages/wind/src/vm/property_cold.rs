@@ -180,7 +180,7 @@ pub(crate) fn define_data_property(
     flags: PropertyFlags,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::def_private(vm, id, atom, value, flags);
+        return super::private_members::def_private(vm, id, atom, value, flags);
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -235,7 +235,7 @@ pub(crate) fn define_accessor_property(
     setter: Value,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::def_accessor(vm, id, atom, getter, setter);
+        return super::private_members::def_accessor(vm, id, atom, getter, setter);
     }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
@@ -929,7 +929,7 @@ pub(crate) fn has_property_full(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if super::call_cold::is_user_private(vm, atom) {
-        return super::call_cold::has_private(vm, value, atom);
+        return super::private_members::has_private(vm, value, atom);
     }
     let Some(mut current) = value.as_object() else {
         if value.is_string() && atom == Atom::LENGTH {

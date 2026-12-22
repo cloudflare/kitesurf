@@ -16,6 +16,7 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
 use super::call::{enter_getter, enter_setter};
+use super::private_ops::{self, PrivateSite};
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -24,12 +25,12 @@ const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
 
-fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
+pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     body.ics.get(index).copied()
 }
 
-fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
+pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
     if let Some(body) = vm
         .chunks
         .get_mut(chunk)
@@ -110,7 +111,12 @@ fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
     existing.shape == entry.shape && entry_kind(existing) == entry_kind(entry)
 }
 
-fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntry) -> InlineCache {
+pub(super) fn add_pic_entry(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    cache: InlineCache,
+    entry: PicEntry,
+) -> InlineCache {
     let current = make_entry(cache.shape, cache.slot_or_pic, cache.aux);
     let single = match cache.kind() {
         // Starting over with a new table would leak one each time the site filled it again.
@@ -169,7 +175,7 @@ fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntr
     next
 }
 
-fn describe_own_get(
+pub(super) fn describe_own_get(
     vm: &Vm,
     id: ObjectId,
     header: ObjHeader,
@@ -465,10 +471,14 @@ pub(crate) fn read_prop_ic(
     instr_pc: u32,
 ) -> OpResult {
     let ic_index = usize::from(decode_c(word));
-    if let Some(cache) = load_ic(vm, chunk, ic_index)
-        && enter_getter(vm, cache, obj, decode_a(word), instr_pc)
-    {
-        return OpResult::Caught;
+    let dest = decode_a(word);
+    if let Some(cache) = load_ic(vm, chunk, ic_index) {
+        if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+            return private_ops::read(vm, host, site, obj, Some(dest));
+        }
+        if enter_getter(vm, cache, obj, dest, instr_pc) {
+            return OpResult::Caught;
+        }
     }
     get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
 }
@@ -481,9 +491,13 @@ pub(crate) fn get_prop_ic(
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let cache = load_ic(vm, chunk, ic_index);
+    if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, instr_pc)) {
+        return private_ops::read(vm, host, site, obj, None);
+    }
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
-    let Some(cache) = load_ic(vm, chunk, ic_index) else {
+    let Some(cache) = cache else {
         return error_outcome(
             vm,
             instr_pc,
@@ -653,8 +667,14 @@ pub(crate) fn set_prop_ic(
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
-    let strict = is_strict_frame(vm);
     let defines = decode_op(word) == Opcode::DefinePropIc;
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+        return match defines {
+            true => private_ops::define(vm, site, target, value),
+            false => private_ops::write(vm, host, site, target, value),
+        };
+    }
+    let strict = is_strict_frame(vm);
     // A definition replaces an accessor, but it can share its cache with an assignment.
     if !defines && enter_setter(vm, cache, target, value, instr_pc) {
         return OpResult::Caught;

@@ -9,7 +9,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
     ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
     is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
@@ -19,8 +19,7 @@ use super::frame::{
     FRAME_IS_SUPER, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
-use super::property::{Entry, MISSING, find_private, own_private};
-use super::{OpResult, ReturnOutcome, exception, property, property_cold, upvalue};
+use super::{OpResult, ReturnOutcome, exception, property, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
@@ -29,9 +28,6 @@ pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
 pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
-type Host<'a> = &'a mut dyn HostHooks<Vm>;
-type R<T> = Result<T, JsError>;
-type PF = PropertyFlags;
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -49,98 +45,12 @@ pub(crate) fn is_private_atom(atom: Atom) -> bool {
     atom.symbol_id()
         .is_some_and(|symbol| symbol.0 & PRIVATE_SYMBOL_BIT != 0)
 }
-fn hidden_private(vm: &Vm, atom: Atom) -> bool {
+pub(super) fn hidden_private(vm: &Vm, atom: Atom) -> bool {
     private_raw_atom(atom)
         .is_some_and(|raw| vm.atoms.resolve(raw).is_some_and(|t| t.starts_with('\0')))
 }
 pub(crate) fn is_user_private(vm: &Vm, atom: Atom) -> bool {
     is_private_key(atom) || (private_raw_atom(atom).is_some() && !hidden_private(vm, atom))
-}
-fn private_owner(vm: &Vm, target: Value, atom: Atom, no_brand: &str) -> R<(ObjectId, Entry)> {
-    let id = target.as_object().ok_or_else(|| {
-        if target.is_empty() {
-            JsError::new(ErrorKind::ReferenceError, "uninitialized this")
-        } else {
-            property::type_error(no_brand)
-        }
-    })?;
-    let owner = find_private(vm, id, atom).ok_or_else(|| property::type_error(no_brand))?;
-    Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
-}
-pub(crate) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
-    if hidden_private(vm, atom) {
-        return property_cold::get_hidden_private(vm, host, recv, atom);
-    }
-    let no_brand = "Cannot read private member from an object whose class did not declare it";
-    let (_, (flags, value, _)) = private_owner(vm, recv, atom, no_brand)?;
-    if flags.is_accessor() {
-        if !property::is_callable(vm, value) {
-            return fail("Cannot read private member which has no getter");
-        }
-        return vm.call_value(value, recv, &[], host);
-    }
-    Ok(value)
-}
-pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
-    let no_brand = "Cannot write private member to an object whose class did not declare it";
-    let (owner, (flags, _, setter)) = private_owner(vm, t, a, no_brand)?;
-    if flags.is_accessor() {
-        if !property::is_callable(vm, setter) {
-            return fail("Cannot write private member which has no setter");
-        }
-        vm.call_value(setter, t, &[v], host)?;
-        return Ok(true);
-    }
-    if !flags.is_writable() {
-        return fail("Cannot write to readonly private member");
-    }
-    let header = vm.heap.header(owner);
-    if header.shape == ShapeId::DICT {
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)
-            && let Some(slot) = dict.get_mut(a)
-        {
-            slot.value = v;
-        }
-    } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, a) {
-        property::write_own_slot(vm, owner, slot.offset, v)?;
-    }
-    property::bump_proto_if_needed(vm, owner);
-    Ok(true)
-}
-pub(crate) fn has_private(vm: &Vm, value: Value, atom: Atom) -> R<bool> {
-    let id = value
-        .as_object()
-        .ok_or_else(|| property::type_error("private in"))?;
-    Ok(find_private(vm, id, atom).is_some())
-}
-pub(crate) fn def_private(vm: &mut Vm, id: ObjectId, a: Atom, v: Value, f: PF) -> R<bool> {
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, f, v, Value::UNDEFINED);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
-}
-pub(crate) fn def_accessor(vm: &mut Vm, id: ObjectId, a: Atom, g: Value, s: Value) -> R<bool> {
-    let pick = |new: Value, old: Value| if new.is_undefined() { old } else { new };
-    if let Some((flags, old_get, old_set)) = own_private(vm, id, a) {
-        if !flags.is_accessor() {
-            return fail("Cannot redefine private member as an accessor");
-        }
-        let twice = |new: Value, old: Value| !new.is_undefined() && !old.is_undefined();
-        if twice(g, old_get) || twice(s, old_set) {
-            return fail("Cannot initialize private member twice on the same object");
-        }
-        let (g, s) = (pick(g, old_get), pick(s, old_set));
-        property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-        return Ok(true);
-    }
-    if !vm.heap.header(id).is_extensible() {
-        return fail("Cannot add private member to a non-extensible object");
-    }
-    property_cold::private_dict_mut(vm, id)?.insert(a, PropertyFlags::ACCESSOR, g, s);
-    property::bump_proto_if_needed(vm, id);
-    Ok(true)
 }
 pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);

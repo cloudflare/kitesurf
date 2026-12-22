@@ -63,6 +63,26 @@ pub(crate) fn enter_setter(
     enter(vm, call).is_some()
 }
 
+/// Does the same for the getter or setter of a private member. The caller has found it in the
+/// object itself, because private members are neither inherited nor looked up by name.
+pub(crate) fn enter_private(
+    vm: &mut Vm,
+    function: Value,
+    this: Value,
+    argument: Option<Value>,
+    dest: Option<u8>,
+    instr_pc: u32,
+) -> bool {
+    let call = Call {
+        function,
+        this,
+        argument,
+        dest: dest.map_or(NO_RESULT, u16::from),
+        resume_pc: instr_pc + 1,
+    };
+    enter(vm, call).is_some()
+}
+
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
 /// the arguments of the constructor stay where they are, however many there are.
 pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc: u32) -> bool {

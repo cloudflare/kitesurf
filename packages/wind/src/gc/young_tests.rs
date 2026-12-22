@@ -248,6 +248,37 @@ fn old_objects_keep_young_values_in_properties() {
     ]);
 }
 
+/// Adds private members to an old object while a collection runs between two of them, and then
+/// overwrites one. The caches are empty in the first round and full in the second.
+#[test]
+fn old_objects_keep_young_values_in_private_members() {
+    for object in [
+        "{ a: 1 }",
+        "[1]",
+        "() => 1",
+        "new Map()",
+        "new Proxy({}, {})",
+        "{ a: 0, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7 }",
+        "(() => { const o = { a: 1, b: 2 }; delete o.a; return o })()",
+    ] {
+        for (rounds, during) in [(0, "young"), (4, "young"), (4, "full")] {
+            let script = format!(
+                "{{ let create = () => 0, during = create;
+                 class Stamp extends (function (o) {{ return o }}) {{
+                     #a = create(); #b = (during(), create()); #c = create();
+                     static all(o) {{ return [o.#a, o.#b, o.#c] }} static set(o) {{ o.#b = link() }} }}
+                 for (let i = 0; i < {rounds}; i++) {{
+                     const other = {object}; new Stamp(other); Stamp.set(other); Stamp.all(other) }}
+                 const o = {object}, check = () => {{ young(); churn(); young(); churn();
+                     return Stamp.all(o).map(read).join('') }};
+                 full(); create = make; during = {during}; new Stamp(o); const added = check();
+                 full(); Stamp.set(o); added + check() }}"
+            );
+            assert_eq!(run(&mut engine(), &script), "777777", "{script}");
+        }
+    }
+}
+
 #[test]
 fn old_arrays_keep_young_values_in_every_representation() {
     assert_kept(&[
