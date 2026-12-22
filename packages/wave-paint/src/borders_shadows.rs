@@ -3030,29 +3030,35 @@ fn collapsed_table_ancestor(doc: &Document, node: NodeId) -> Option<NodeId> {
     None
 }
 
+/// Every cell of the table asks for this, so it goes backwards from the end and stops at the first.
 fn last_visible_table_cell(doc: &Document, table: NodeId) -> Option<NodeId> {
-    let mut last = None;
-    let mut stack: Vec<NodeId> = doc.children(table).into_iter().rev().collect();
-    while let Some(id) = stack.pop() {
-        let Some(cv) = doc.primary_styles(id) else {
-            continue;
-        };
-        let display = *cv.get_box().get_display();
-        if matches!(display, Display::TableCell) {
-            if matches!(cv.get_inherited_box().visibility, Visibility::Visible) {
-                last = Some(id);
+    let mut current = doc.last_child(table)?;
+    loop {
+        let mut inside = None;
+        if let Some(cv) = doc.primary_styles(current) {
+            match *cv.get_box().get_display() {
+                Display::TableCell => {
+                    if matches!(cv.get_inherited_box().visibility, Visibility::Visible) {
+                        return Some(current);
+                    }
+                }
+                Display::None => {}
+                _ => inside = doc.last_child(current),
             }
-            continue;
         }
-        if matches!(display, Display::None) {
-            continue;
-        }
-        let children = doc.children(id);
-        for child in children.into_iter().rev() {
-            stack.push(child);
-        }
+        current = match inside {
+            Some(child) => child,
+            None => loop {
+                if let Some(previous) = doc.prev_sibling(current) {
+                    break previous;
+                }
+                current = doc.links(current)?.parent?;
+                if current == table {
+                    return None;
+                }
+            },
+        };
     }
-    last
 }
 
 fn table_grid_fragment(
