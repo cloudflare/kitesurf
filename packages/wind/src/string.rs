@@ -8,6 +8,9 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
+mod view;
+pub(crate) use view::TextView;
+
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
@@ -107,6 +110,7 @@ enum Piece {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     live_bytes: usize,
+    view: view::ViewCache,
 }
 
 impl StringArena {
@@ -409,18 +413,19 @@ impl StringArena {
     fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {
         if !parent.is_gc_managed() {
             let units = static_units(parent);
-            extend_slice(out, &units, start, len);
+            out.extend_from_slice(clip(&units, start, len));
             return;
         }
         match self.get(parent).map(|data| &data.kind) {
+            // Widening the parent first would make every short capture cost as much as the
+            // whole subject it points into.
             Some(StringKind::Latin1(bytes)) => {
-                let units: Vec<u16> = bytes.iter().map(|&byte| u16::from(byte)).collect();
-                extend_slice(out, &units, start, len);
+                out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
             }
-            Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
+            Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
             _ => {
                 let units = self.code_units(parent);
-                extend_slice(out, &units, start, len);
+                out.extend_from_slice(clip(&units, start, len));
             }
         }
     }
@@ -499,6 +504,7 @@ impl StringArena {
                 .map_or(0, |data| payload_bytes(&data.kind));
             self.live_bytes = self.live_bytes.saturating_sub(bytes);
             self.dynamic.free_raw(raw);
+            self.view.forget(id);
         }
     }
 }
@@ -513,10 +519,10 @@ fn payload_bytes(kind: &StringKind) -> usize {
     }
 }
 
-fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
+fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
     let begin = (start as usize).min(units.len());
     let end = begin.saturating_add(len as usize).min(units.len());
-    out.extend_from_slice(&units[begin..end]);
+    &units[begin..end]
 }
 
 fn kind_from_units(units: &[u16]) -> StringKind {

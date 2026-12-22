@@ -9,9 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::super::regexp_cache::RegExpMatch;
-use crate::heap::Heap;
 use crate::parser::RegExpFlags;
-use crate::value::StringId;
 
 const MAX_REPEAT: u32 = 64;
 const MAX_STEPS: usize = 2_000_000;
@@ -111,18 +109,18 @@ impl OwnRegex {
         })
     }
 
-    /// Matches a heap string, returning UTF-16 indexed spans.
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        let units = heap.strings.code_units(input);
+    /// Matches from `start` and returns UTF-16 indexed spans. Patterns with the unicode or
+    /// ignore-case flags never get here, so every unit is one character.
+    pub fn exec_units(&self, units: &[u16], start: u32) -> Option<RegExpMatch> {
         let start_index = usize::try_from(start).ok()?;
         if start_index > units.len() {
             return None;
         }
         if self.flags.0 & FLAG_STICKY != 0 {
-            return self.run_at(&units, start_index);
+            return self.run_at(units, start_index);
         }
         for candidate in start_index..=units.len() {
-            if let Some(matched) = self.run_at(&units, candidate) {
+            if let Some(matched) = self.run_at(units, candidate) {
                 return Some(matched);
             }
         }

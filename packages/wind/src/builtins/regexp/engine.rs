@@ -13,6 +13,7 @@ use super::super::regexp_cache::{CompiledRegExp, RegExpCache, RegExpMatch};
 use super::backtrack::OwnRegex;
 use crate::heap::Heap;
 use crate::parser::RegExpFlags;
+use crate::string::TextView;
 use crate::value::StringId;
 
 const PATTERN_CACHE_CAPACITY: usize = 64;
@@ -30,12 +31,24 @@ pub struct CompiledPattern {
 }
 
 impl CompiledPattern {
+    fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
+        let Some(own) = &self.own else {
+            return self.regress.exec_view(text, start);
+        };
+        match text {
+            TextView::Ascii(text) => {
+                let units: Vec<u16> = text.bytes().map(u16::from).collect();
+                own.exec_units(&units, start)
+            }
+            TextView::Wide(units) => own.exec_units(units, start),
+        }
+    }
+
     /// Matches a heap string, using UTF-16 code unit offsets.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        if let Some(own) = &self.own {
-            return own.exec_heap(heap, input, start);
-        }
-        self.regress.exec_heap(heap, input, start)
+        let wide = self.regress.needs_units();
+        heap.strings
+            .with_view(input, wide, |text| self.exec_view(text, start))
     }
 }
 
