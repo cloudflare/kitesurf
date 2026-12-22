@@ -206,6 +206,8 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
         inset_i: 0.0,
         extra_b: 0.0,
         frame_b: 0.0,
+        frame_i: 0.0,
+        inherited_rows: false,
     }
 }
 
@@ -673,6 +675,17 @@ fn item_inset_b(frame: &SubgridFrame, root_y: usize, root_row_span: usize) -> f3
     item_inset(&frame.ancestors_r, frame.row_edge, root_y, root_row_span)
 }
 
+fn item_inset_b_start(frame: &SubgridFrame, root_y: usize, root_row_span: usize) -> f32 {
+    let end = root_y.saturating_add(root_row_span);
+    frame
+        .ancestors_r
+        .iter()
+        .chain(frame.row_edge.iter())
+        .filter(|edge| edge.start_track >= root_y && edge.start_track < end)
+        .map(|edge| edge.start)
+        .sum()
+}
+
 fn build_contribution_item(
     ctx: &mut LayoutCtx<'_>,
     child_id: BoxId,
@@ -720,6 +733,7 @@ fn build_contribution_item(
     let mut has_row = false;
     let mut extra_b = 0.0;
     let mut frame_b = 0.0;
+    let mut frame_i = 0.0;
     for axis in [Axis::Columns, Axis::Rows] {
         let (parent_axis, parent_map, local_start, local_span, child_is_sub) =
             if axis == Axis::Columns {
@@ -781,6 +795,7 @@ fn build_contribution_item(
             contribution.zero_min_i = zero;
             contribution.inline_auto = auto;
             has_col = true;
+            frame_i += add;
         } else {
             contribution.min_b = min;
             contribution.max_b = max;
@@ -798,6 +813,7 @@ fn build_contribution_item(
         contribution.min_i += inset_i;
         contribution.max_i += inset_i;
         contribution.zero_min_i = contribution.zero_min_i.map(|v| v + inset_i);
+        frame_i += inset_i;
     }
     let inset_b = item_inset_b(frame, root_y, root_row_span);
     if has_row {
@@ -805,7 +821,7 @@ fn build_contribution_item(
         contribution.max_b += inset_b;
         contribution.zero_min_b = contribution.zero_min_b.map(|v| v + inset_b);
         extra_b += inset_b;
-        frame_b = inset_b;
+        frame_b = item_inset_b_start(frame, root_y, root_row_span);
     }
     Some(Item {
         id: child_id,
@@ -826,6 +842,8 @@ fn build_contribution_item(
         inset_i,
         extra_b,
         frame_b,
+        frame_i,
+        inherited_rows: frame.subgrid_rows,
     })
 }
 
@@ -897,6 +915,8 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
                 inset_i: 0.0,
                 extra_b: 0.0,
                 frame_b: 0.0,
+                frame_i: 0.0,
+                inherited_rows: false,
             },
         ));
     }

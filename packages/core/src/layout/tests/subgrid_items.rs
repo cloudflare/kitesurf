@@ -1083,3 +1083,64 @@ fn nested_subgrid_gap_deltas_reach_descendants() {
         assert_close(*actual, expected);
     }
 }
+
+#[test]
+fn subgrid_end_inset_stays_below_the_baseline() {
+    let html = r#"<!DOCTYPE HTML><meta charset=utf-8><style>
+html,body{margin:0}
+.grid{display:grid;grid-template-columns:auto auto;grid-template-rows:auto auto;max-width:100px;place-items:baseline start}
+.subgrid{display:grid;grid-template-rows:subgrid;grid-row:1/3;grid-column:2;padding-bottom:20px;place-items:inherit}
+.first{height:48px;width:48px;grid-row:2}
+.second{height:32px;width:32px;grid-row:2}
+</style>
+<div class="grid" id="g"><div class="first" id="f"></div><div class="subgrid" id="s"><div class="second" id="t"></div></div></div>"#;
+    let r = page_rects(html, "#g, #s, #t");
+    assert_close(r[0][2], 100.0);
+    assert_close(r[0][3], 68.0);
+    for (actual, expected) in r[1].iter().zip([58.0, 0.0, 32.0, 68.0]) {
+        assert_close(*actual, expected);
+    }
+    for (actual, expected) in r[2].iter().zip([58.0, 16.0, 32.0, 32.0]) {
+        assert_close(*actual, expected);
+    }
+}
+
+#[test]
+fn subgrid_item_keeps_frame_inset_in_inline_contribution() {
+    let html = r#"<!DOCTYPE HTML><meta charset=utf-8><style>
+html,body{margin:0}
+.grid{display:grid;place-content:start}
+.v{writing-mode:vertical-lr;direction:rtl}
+</style>
+<div class="grid" id="g1"><div class="v" id="s1" style="display:grid;grid:subgrid/subgrid;grid-column:1/span 2;grid-row:1/span 2;border:solid 2px"><div id="a1" style="width:10px;height:10px"></div></div></div>"#;
+    let r = page_rects(html, "#s1, #a1");
+    for (actual, expected) in r[0].iter().zip([0.0, 0.0, 14.0, 14.0]) {
+        assert_close(*actual, expected);
+    }
+    for (actual, expected) in r[1].iter().zip([2.0, 2.0, 10.0, 10.0]) {
+        assert_close(*actual, expected);
+    }
+}
+
+#[test]
+fn subgrid_inherited_rows_keep_inline_contribution() {
+    let html = r#"<!DOCTYPE HTML><meta charset=utf-8><style>
+html,body{margin:0}
+.g{display:grid;grid-template-columns:auto auto;grid-template-rows:auto;justify-content:start}
+.sg-both{display:grid;grid-template-columns:subgrid;grid-template-rows:subgrid}
+.sg-col{display:grid;grid-template-columns:subgrid;grid-template-rows:auto}
+.stretched{aspect-ratio:1/1;align-self:stretch}
+.sizer{grid-column:2;width:10px;height:100px}
+</style>
+<div class="g" id="gC"><div class="sg-both" id="sC"><div class="stretched" id="aC"></div></div><div class="sizer" id="zC"></div></div>
+<div class="g" id="gD"><div class="sg-col" id="sD"><div class="stretched" id="aD"></div></div><div class="sizer" id="zD"></div></div>"#;
+    let r = page_rects(html, "#gC, #sC, #aC, #zC, #gD, #sD, #aD, #zD");
+    assert_close(r[1][2], 0.0);
+    assert_close(r[1][3], 100.0);
+    assert_close(r[3][0] - r[0][0], 0.0);
+    assert_close(r[5][2], 100.0);
+    assert_close(r[5][3], 100.0);
+    assert_close(r[6][2], 100.0);
+    assert_close(r[6][3], 100.0);
+    assert_close(r[7][0] - r[4][0], 100.0);
+}

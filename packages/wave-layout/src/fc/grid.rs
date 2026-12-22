@@ -131,6 +131,8 @@ struct Item {
     inset_i: f32,
     extra_b: f32,
     frame_b: f32,
+    frame_i: f32,
+    inherited_rows: bool,
 }
 #[derive(Clone, Copy)]
 struct AutoRowCols<'a> {
@@ -1146,6 +1148,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         if !row_dep {
             continue;
         }
+        if item.inherited_rows {
+            continue;
+        }
         let basis = row_span_size(&rows, item.y, item.row.span, final_gap_r);
         let measure_space = row_subgrid_space(
             child_style,
@@ -1170,6 +1175,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         );
         updated.min_b = updated.min_b.max(item.contribution.min_b);
         updated.max_b = updated.max_b.max(item.contribution.max_b);
+        updated.min_i += item.frame_i;
+        updated.max_i += item.frame_i;
+        updated.natural_b = item.contribution.natural_b;
         needs_col_reresolve |= (updated.min_i - old_min_i).abs() > EPSILON
             || (updated.max_i - old_max_i).abs() > EPSILON;
         item.contribution = updated;
@@ -1794,6 +1802,8 @@ fn collect(
             inset_i: 0.0,
             extra_b: 0.0,
             frame_b: 0.0,
+            frame_i: 0.0,
+            inherited_rows: false,
         };
         all.push((child_style.order, order, oof, item));
     }
@@ -7014,6 +7024,8 @@ mod tests {
                 inset_i: 0.0,
                 extra_b: 0.0,
                 frame_b: 0.0,
+                frame_i: 0.0,
+                inherited_rows: false,
             },
             Item {
                 id: BoxId::from_index(0).expect("box"),
@@ -7037,6 +7049,8 @@ mod tests {
                 inset_i: 0.0,
                 extra_b: 0.0,
                 frame_b: 0.0,
+                frame_i: 0.0,
+                inherited_rows: false,
             },
         ];
         let tracks = vec![Track::new(&TrackSize::Auto, None); 2];

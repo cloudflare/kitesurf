@@ -162,7 +162,7 @@ body{margin:0}\
 #[test]
 fn subgrid_items_reresolve_inline_contribution_after_row_sizing() {
     let (doc, engine) = layout(ASPECT_RATIO_GRID3);
-    assert_box(&doc, &engine, "s3", 0.0, 0.0, 100.0, 100.0);
+    assert_box(&doc, &engine, "s3", 0.0, 0.0, 0.0, 100.0);
     assert_box(&doc, &engine, "c3", 0.0, 0.0, 100.0, 100.0);
 
     let (doc, engine) = layout(ROW_TRANSFER);
