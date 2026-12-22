@@ -6,7 +6,8 @@
 //! A paragraph's own rect needs no text at all.
 
 use super::inline_eviction::{is_evicted, page, setup_with};
-use crate::layout::geometry::content_rects;
+use crate::layout::client_rects::{element_rects, range_rects};
+use crate::layout::geometry::{content_rects, Rect};
 use crate::test_support::query_selector_id;
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
@@ -88,7 +89,12 @@ const PLACES: [&str; 9] = [
 
 type Read = fn(&DomHandle, u32) -> String;
 
-const READS: [(&str, Read); 3] = [
+fn numbers(rects: &[Rect]) -> String {
+    let rects = rects.iter().map(|r| (r.x, r.y, r.width, r.height));
+    format!("{:?}", rects.collect::<Vec<_>>())
+}
+
+const READS: [(&str, Read); 5] = [
     ("intersection", |dom, node| {
         dom.intersection_geometry(node, -1, Vec::new(), Vec::new(), 0.0, 0.0, true)
             .unwrap_or_else(|_| panic!("node {node} has no geometry"))
@@ -99,9 +105,19 @@ const READS: [(&str, Read); 3] = [
     }),
     ("content rects", |dom, node| {
         let node = dom.resolve_node_id(node).expect("live element");
-        let rects = content_rects(&mut dom.doc_for_test().borrow_mut(), node);
-        let rects = rects.iter().map(|r| (r.x, r.y, r.width, r.height));
-        format!("{:?}", rects.collect::<Vec<_>>())
+        let mut doc = dom.doc_for_test().borrow_mut();
+        numbers(&content_rects(&mut doc, node))
+    }),
+    ("client rects", |dom, node| {
+        let node = dom.resolve_node_id(node).expect("live element");
+        let mut doc = dom.doc_for_test().borrow_mut();
+        numbers(&element_rects(&mut doc, node))
+    }),
+    ("range", |dom, node| {
+        let children = dom.child_ids(node).len();
+        let node = dom.resolve_node_id(node).expect("live element");
+        let mut doc = dom.doc_for_test().borrow_mut();
+        numbers(&range_rects(&mut doc, (node, 0), (node, children)))
     }),
 ];
 
@@ -131,6 +147,23 @@ fn a_read_far_below_gives_what_it_gives_once_all_text_is_shaped() {
             assert_eq!(before, read(&keep, node), "{name} of {selector}: kept");
         }
     }
+}
+
+#[test]
+fn a_range_in_an_offscreen_sticky_box_has_the_rects_of_its_text() {
+    let html = "<!DOCTYPE html><style>body { margin: 0; font: 16px/18px serif }\
+        #pin { position: sticky; top: 0; width: 60px }</style><div style='height: 5000px'></div>\
+        <div id=pin>some text that wraps</div>";
+    let [keep, evict] = [None, Some(2.0)].map(|eviction| {
+        let dom = setup_with(html, eviction);
+        let text = dom.child_ids(query_selector_id(&dom, "#pin"))[0];
+        let text = dom.resolve_node_id(text).expect("live text");
+        let mut doc = dom.doc_for_test().borrow_mut();
+        let rects = range_rects(&mut doc, (text, 0), (text, 20));
+        assert!(rects.len() > 1, "one rect for each line");
+        numbers(&rects)
+    });
+    assert_eq!(keep, evict);
 }
 
 #[test]

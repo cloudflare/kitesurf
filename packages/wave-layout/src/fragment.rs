@@ -98,6 +98,22 @@ pub enum LineItem {
         before: f32,
     },
 }
+
+impl LineItem {
+    /// Whether this is the empty run that a `<br>` or a kept newline leaves at the end of its
+    /// line. It exists for its rect alone, and no font drew it.
+    pub fn is_newline(&self) -> bool {
+        matches!(
+            self,
+            Self::TextRun {
+                font_id: u32::MAX,
+                glyph_len: 0,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LineBox {
     pub rect: PhysicalRect,
@@ -1113,7 +1129,7 @@ impl FragmentTree {
 
     /// Whether any fragment since the last layout had its text evicted. It can outlast them, so
     /// only `false` says something about the tree: a search for evicted text finds none.
-    pub(crate) fn has_evicted(&self) -> bool {
+    pub fn has_evicted(&self) -> bool {
         self.has_evicted
     }
 
@@ -1177,7 +1193,7 @@ impl FragmentTree {
 
     /// The fragment with the text of the box of `id`. A sticky box has a constraint in the slot for
     /// lines, so it keeps them in an unnamed child for the same box.
-    pub(crate) fn text_fragment(&self, id: FragmentId) -> Option<FragmentId> {
+    pub fn text_fragment(&self, id: FragmentId) -> Option<FragmentId> {
         let fragment = self.get(id)?;
         if !matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
             return Some(id);

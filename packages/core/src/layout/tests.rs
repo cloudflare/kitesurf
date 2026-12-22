@@ -95,6 +95,7 @@ mod position_inline_cb;
 mod positioned_grids;
 mod quirks_layout;
 mod radar_grid_repro;
+mod range_rects;
 mod ruby;
 mod rehomed_reach;
 mod replaced_elements;

@@ -86,16 +86,19 @@ impl RelativeOwner {
     }
 }
 
-/// A piece of a text node that `::first-letter` split. Pieces shape apart, yet their runs must
-/// count offsets from the start of the node, as one unsplit run would.
+/// A piece of a text node that `::first-letter` split. Pieces shape apart, so each one says which
+/// box styles it and whether it goes on with a word of the piece before it.
 #[derive(Clone, Copy)]
-struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, source_offset: u32, continues_word: bool }
+struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, continues_word: bool }
 
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
     pub(super) collapsed_buf: String,
     text_pieces: Vec<TextPiece>,
+    /// Start in `collapsed_buf` and offset in its node of each text that does not begin its node,
+    /// ascending. Runs must count from the start of the node, or no DOM offset finds them.
+    source_offsets: Vec<(u32, u32)>,
     /// Start in `collapsed_buf` and box of each generated text, ascending. A side table
     /// because DOM text far outnumbers it and need not carry a box in every `Part`.
     pub(super) generated_texts: Vec<(u32, BoxId)>,
@@ -153,6 +156,7 @@ impl InlineScratch {
         self.collapsed_buf.clear();
         self.generated_texts.clear();
         self.text_pieces.clear();
+        self.source_offsets.clear();
         self.raw.clear();
         self.visit_stack.clear();
         self.dom_stack.clear();
@@ -203,6 +207,22 @@ impl InlineScratch {
     // The later piece is then the one that has the text.
     fn text_piece(&self, node: Option<NodeId>, start: u32) -> Option<&TextPiece> {
         self.text_pieces.iter().rev().find(|piece| piece.start == start && Some(piece.node) == node)
+    }
+    fn source_offset(&self, start: u32) -> u32 {
+        let index = self.source_offsets.binary_search_by_key(&start, |&(start, _)| start);
+        index.map_or(0, |index| self.source_offsets[index].1)
+    }
+    pub(super) fn add_source_offset(&mut self, start: u32, offset: u32) {
+        match self.source_offsets.last_mut() {
+            Some((last, sum)) if *last == start => *sum = sum.saturating_add(offset),
+            _ => self.source_offsets.push((start, offset)),
+        }
+    }
+    /// Keep counting in the text after `cut`, where the first line ends in the text at `start`.
+    /// The two halves shape apart, so the second would start again from zero.
+    pub(super) fn cut_source_offset(&mut self, start: u32, cut: u32) {
+        let offset = self.source_offset(start).saturating_add(cut.saturating_sub(start));
+        self.add_source_offset(cut, offset);
     }
     fn generated_text_box(&self, part: &Part) -> Option<BoxId> {
         if part.node_id.is_some() { return self.text_piece(part.node_id, part.text_base)?.letter_box; }
@@ -260,7 +280,7 @@ impl Edge {
 #[derive(Clone, Copy)]
 pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId>, pub(super) symbol_marker: bool }
 #[derive(Clone, Copy)]
-pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Ruby(BoxId, Option<NodeId>, BaselineShift, u32), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), Float(BoxId, f32, f32), Break(StyleId), FirstLineBreak(StyleId) }
+pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Ruby(BoxId, Option<NodeId>, BaselineShift, u32), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), Float(BoxId, f32, f32), Break(StyleId, Option<NodeId>), FirstLineBreak(StyleId) }
 #[derive(Clone, Copy)]
 enum Visit { Enter(BoxId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
@@ -290,7 +310,7 @@ pub(super) struct Part {
     first_line: Option<BoxId>,
 }
 #[derive(Clone, Copy)]
-pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, forced_break: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32) }
+pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32, visible: bool, break_after: bool, mandatory: bool, forced_break: bool, conditional_hyphen: bool, clear: ClearSide, break_metrics: (f32, f32), newline: Option<(NodeId, u32)> }
 #[derive(Clone, Copy)]
 pub(super) struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift, annotation_over: f32, annotation_under: f32 }
 #[derive(Clone, Copy)]
@@ -1397,7 +1417,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
     if let Some(root_node) = ctx.boxes.get(root) {
         if root_node.kind == BoxKind::Text {
             if root_node.is_placeholder_line() {
-                push_break(s, root_node.style_id);
+                push_break(s, root_node.style_id, None);
                 return;
             }
             let original = root_node.style_id;
@@ -1409,8 +1429,8 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             let start = s.collapsed_buf.len();
             let (mut seen, mut prior_space) = (false, false);
             push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line, ctx.boxes.is_symbol_marker_text(root));
-            split_first_line_text(s, original, start);
             note_text_piece(ctx, s, root_node, ctx.box_text(root), start);
+            split_first_line_text(s, original, start);
             return;
         }
     }
@@ -1445,7 +1465,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
         match node.kind {
             BoxKind::Text => {
                 if node.is_placeholder_line() {
-                    push_break(s, node.style_id);
+                    push_break(s, node.style_id, None);
                     seen = false;
                     prior_space = false;
                     continue;
@@ -1458,13 +1478,13 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let first_line = first_line_marker(s, offset);
                 let start = s.collapsed_buf.len();
                 push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), style_id, white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base, first_line, ctx.boxes.is_symbol_marker_text(id));
-                split_first_line_text(s, original, start);
                 note_text_piece(ctx, s, node, ctx.box_text(id), start);
+                split_first_line_text(s, original, start);
             }
             BoxKind::Inline => {
                 if is_br_node(ctx, node.node_id) {
                     first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
-                    push_break(s, node.style_id);
+                    push_break(s, node.style_id, node.node_id);
                     seen = false;
                     prior_space = false;
                     continue;
@@ -1632,25 +1652,35 @@ fn push_ruby(s: &mut InlineScratch, id: BoxId, owner: Option<NodeId>, base: Base
 
 // A forced break ends the bidi paragraph, and with it every open embedding, override and isolate.
 // CSS reopens those after the break, or the rest of the inline box would lose its own direction.
-fn push_break(s: &mut InlineScratch, style_id: StyleId) {
+fn push_break(s: &mut InlineScratch, style_id: StyleId, node: Option<NodeId>) {
     s.collapsed_buf.push('\n');
     for open in &s.bidi_open { s.collapsed_buf.push_str(open); }
-    s.raw.push(Raw::Break(style_id));
+    s.raw.push(Raw::Break(style_id, node));
 }
 
 fn note_text_piece(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, text_box: &BoxNode, raw_text: &str, start: usize) {
     let (Some(node), Some(slice)) = (text_box.node_id, ctx.boxes.text_slice(text_box)) else { return };
     let is_spaced = |text: &str| text.starts_with(|ch: char| ch.is_ascii_whitespace());
     // Text after a floated letter starts its line, so its leading space collapses away there.
-    // The space still counts in the text of the node, and still ends the letter's word.
-    let lost_space = slice.collapsed_start > 0 && is_spaced(raw_text) && !is_spaced(&s.collapsed_buf[start..]);
+    // The space still ends the letter's word.
+    let lost_space = is_spaced(raw_text) && !is_spaced(&s.collapsed_buf[start..]);
+    let is_empty = s.collapsed_buf.len() == start;
+    let start = u32::try_from(start).unwrap_or(u32::MAX);
+    if !is_empty { s.add_source_offset(start, slice.collapsed_start); }
     s.text_pieces.push(TextPiece {
         node,
-        start: u32::try_from(start).unwrap_or(u32::MAX),
+        start,
         letter_box: ctx.boxes.first_letter_box(text_box),
-        source_offset: slice.collapsed_start.saturating_add(u32::from(lost_space)),
         continues_word: slice.continues_word && !lost_space,
     });
+}
+
+/// Whether collapsing `text` after a space, or at the start of a line, drops the space it starts
+/// with. One before a kept newline goes either way.
+fn loses_leading_space(text: &str, white_space: WhiteSpaceMode) -> bool {
+    let is_kept = |ch: char| white_space.preserves_newlines() && matches!(ch, '\n' | '\r');
+    let rest = text.trim_start_matches(|ch: char| is_collapsible_space(ch) && !is_kept(ch));
+    white_space.collapses_spaces() && rest.len() < text.len() && !rest.starts_with(is_kept)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1671,10 +1701,11 @@ fn push_collapsed_text(
     symbol_marker: bool,
 ) {
     let start = s.collapsed_buf.len();
+    let trims = !*seen || *prior_space;
     let (bidi_only, is_ascii) = collapse_whitespace_into_ascii_flag(
         raw_text,
         white_space,
-        !*seen || *prior_space,
+        trims,
         &mut s.collapsed_buf,
     );
     let end = s.collapsed_buf.len();
@@ -1682,6 +1713,9 @@ fn push_collapsed_text(
     if len > 0 {
         *prior_space = white_space.collapses_spaces() && s.collapsed_buf[start..end].ends_with(' ');
         *seen = true;
+        if trims && node_id.is_some() && loses_leading_space(raw_text, white_space) {
+            s.add_source_offset(u32::try_from(start).unwrap_or(u32::MAX), 1);
+        }
     }
     if len > 0 && !bidi_only {
         if let (None, Some(id)) = (node_id, box_id) {
@@ -1758,7 +1792,7 @@ fn collect_direct_dom(
                 let sid = resolve_dom_style(doc, ctx.boxes, s, nid).unwrap_or(parent_style);
                 if doc.element(nid).is_some_and(|el| &*el.local_name == "br") {
                     first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
-                    push_break(s, sid);
+                    push_break(s, sid, Some(nid));
                     seen = false;
                     prior_space = false;
                     continue;
@@ -2013,6 +2047,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     conditional_hyphen: false,
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
+                    newline: None,
                 }));
             }
             Raw::Edge(edge, start) => {
@@ -2026,8 +2061,9 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             Raw::Float(id, offset_x, offset_y) => s.items.push(Item::PendingFloat(id, offset_x, offset_y)),
             Raw::Oof(id, fixed, owner, offset) => s.items.push(Item::Oof(id, fixed, owner, offset)),
             Raw::OofBlock(id, fixed, owner, offset) => s.items.push(Item::OofBlock(id, fixed, owner, offset)),
-            Raw::Break(style_id) | Raw::FirstLineBreak(style_id) => {
+            Raw::Break(style_id, _) | Raw::FirstLineBreak(style_id) => {
                 let forced_break = matches!(s.raw[ri], Raw::FirstLineBreak(_));
+                let node = if let Raw::Break(_, node) = s.raw[ri] { node } else { None };
                 let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
                 let (ba, bd, clear) = {
                     let st = style_by_id(boxes, &s.dom_styles, style_id);
@@ -2045,6 +2081,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     conditional_hyphen: false,
                     clear,
                     break_metrics: (ba, bd),
+                    newline: node.map(|node| (node, 0)),
                 }));
             }
         }
@@ -2343,7 +2380,8 @@ fn shape_text(
     let font_key = style.font_choice_key();
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
+    let source_offset = s.source_offset(text.start);
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2507,6 +2545,7 @@ fn shape_text(
                     conditional_hyphen: false,
                     clear: ClearSide::None,
                     break_metrics: (0.0, 0.0),
+                    newline: None,
                 }));
             }
             start = end;
@@ -2544,6 +2583,7 @@ fn shape_text(
                 conditional_hyphen: false,
                 clear: ClearSide::None,
                 break_metrics,
+                newline: text.node_id.filter(|_| br.mandatory).map(|node| (node, source_offset.saturating_add(u32::try_from(visible_end).unwrap_or(u32::MAX)))),
             }));
         }
         if soft_hyphen {
@@ -2603,6 +2643,7 @@ fn shape_text(
                 conditional_hyphen: true,
                 clear: ClearSide::None,
                 break_metrics: (0.0, 0.0),
+                newline: None,
             }));
         }
         start = end;
@@ -3772,6 +3813,7 @@ fn emit_line_items(
             cursor += shape.advance;
         }
     }
+    let left_edge = cursor;
     let mut previous_extra = 0.0f32;
     for order_index in 0..s.order.len() {
         let visual_index = s.order[order_index];
@@ -3806,6 +3848,11 @@ fn emit_line_items(
         }
         previous_extra = entry.extra;
         cursor += entry.width;
+    }
+    if retain_lines {
+        let direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+        let end = if inline_start_is_high(style.writing_mode, direction) { left_edge } else { cursor };
+        emit_newline(s, plan, end, block, container, style, line_ascent, line_descent, line_height);
     }
     if !high_start {
         if let Some(shape) = ellipsis.as_ref() {
@@ -4247,14 +4294,38 @@ fn emit_text_visual(
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
     if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
     let generated_by = s.generated_text_box(&part).or(part.first_line);
-    if let Some(piece) = s.text_piece(part.node_id, part.text_base) {
-        ctx.fragments.shift_glyph_clusters(glyph_start, glyph_len, piece.source_offset);
-        part.run.source_start = part.run.source_start.saturating_add(piece.source_offset);
-        part.run.source_end = part.run.source_end.saturating_add(piece.source_offset);
+    let source_offset = s.source_offset(part.text_base);
+    if source_offset > 0 {
+        ctx.fragments.shift_glyph_clusters(glyph_start, glyph_len, source_offset);
+        part.run.source_start = part.run.source_start.saturating_add(source_offset);
+        part.run.source_end = part.run.source_end.saturating_add(source_offset);
     }
     if !(can_merge && coalesce_text_run(&mut s.line_items, part, generated_by, glyph_start, glyph_len, rect, entry.width)) {
         s.line_items.push(LineItem::TextRun { node_id: part.node_id, generated_by, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
     }
+}
+/// Leave an empty run where a line ends in a `<br>` or a kept newline. It draws nothing, but both
+/// have a rect there that no glyph could give.
+#[allow(clippy::too_many_arguments)]
+fn emit_newline(
+    s: &mut InlineScratch,
+    plan: Plan,
+    end: f32,
+    block: f32,
+    container: PhysicalSize,
+    style: &BoxStyle,
+    line_ascent: f32,
+    line_descent: f32,
+    line_height: f32,
+) {
+    let last = plan.end.checked_sub(1).and_then(|last| s.items.get(last)).copied();
+    let Some(Item::Text(TextAtom { newline: Some((node_id, source)), break_metrics: (over, under), .. })) = last else { return };
+    let mode = style.writing_mode;
+    let (over, under) = if style.uses_central_baseline() { central_split(over, under) } else { (over, under) };
+    let item_block = block + block_baseline(mode, line_ascent, line_descent) - block_baseline(mode, over, under);
+    let rect = physical_inline_rect(end, item_block, 0.0, line_height, container, mode, style.direction);
+    mark_seen(s, node_id);
+    s.line_items.push(LineItem::TextRun { node_id: Some(node_id), generated_by: None, font_id: u32::MAX, font_size_px: 0.0, glyph_start: 0, glyph_len: 0, source_start: source, source_end: source.saturating_add(1), x: rect.x, y: rect.y, width: 0.0, is_rtl: false, is_vertical: mode.is_vertical() });
 }
 fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, mode: WritingMode) {
     let vertical = mode.is_vertical();
@@ -4724,6 +4795,20 @@ pub(crate) fn style_em_box(fonts: &wave_text::fonts::FontRegistry, style: &BoxSt
 pub(crate) fn style_font_box(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f32, f32) {
     let metrics = style_font_metrics(fonts, style);
     (metrics.ascent, metrics.descent)
+}
+/// Where the font box of a run is across its line: how far from the block-start edge of the run,
+/// which has the line's height, and how large. `font` drew the run, or `None` if nothing did.
+pub(crate) fn run_font_box(fonts: &wave_text::fonts::FontRegistry, font: Option<u32>, style: &BoxStyle, central: bool) -> (f32, f32) {
+    let (over, under, _) = match font {
+        Some(font) => part_metrics(fonts, FontId::from_index(font), style),
+        None => style_metrics(fonts, style),
+    };
+    let (ascent, descent) = style_font_box(fonts, style);
+    let edge = |over: f32, under: f32| {
+        let (over, under) = if central { central_split(over, under) } else { (over, under) };
+        block_baseline(style.writing_mode, over, under)
+    };
+    (edge(over, under) - edge(ascent, descent), ascent + descent)
 }
 /// Font metrics with a whole-pixel ascent and descent, for all line layout.
 fn rounded_metrics(fonts: &wave_text::fonts::FontRegistry, font: Option<FontId>, font_size: f32) -> wave_text::fonts::FontMetrics {
@@ -5737,6 +5822,7 @@ mod tests {
         let atoms = doc.query_selector_all(doc.root(), "b").expect("selector").into_iter().map(|node| atom_x(node).expect("atomic item")).collect();
         let (mut rtl_runs, mut text) = (Vec::new(), 0.0f32);
         for item in &items {
+            if item.is_newline() { continue; }
             if let LineItem::TextRun { width, is_rtl, .. } = item { rtl_runs.push(*is_rtl); text += *width; }
         }
         (atoms, rtl_runs, text)
@@ -5818,7 +5904,7 @@ mod tests {
         let (doc, engine) = layout_document("<!doctype html><html><head><style>#root{width:400px;font:16px monospace}</style></head><body><div id='root' style='unicode-bidi:plaintext;text-align:start'>abc<br>&#x5D0;&#x5D1;&#x5D2;</div></body></html>");
         let frags = engine.fragments();
         let root = frags.fragments_for_node(query(&doc, "#root")).first().and_then(|id| frags.get(*id)).expect("root fragment");
-        let runs: Vec<(f32, f32)> = frags.lines_for(root).iter().flat_map(|line| frags.line_items(line)).filter_map(|item| match item {
+        let runs: Vec<(f32, f32)> = frags.lines_for(root).iter().flat_map(|line| frags.line_items(line)).filter(|item| !item.is_newline()).filter_map(|item| match item {
             LineItem::TextRun { x, width, .. } => Some((*x, *width)),
             _ => None,
         }).collect();
@@ -5973,7 +6059,7 @@ mod tests {
 }
 pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
-    control_text_size, has_native_look, style_em_box, style_font_box, style_font_metrics,
-    style_metrics, file_button_metrics, text_field_metrics,
+    control_text_size, has_native_look, run_font_box, style_em_box, style_font_box,
+    style_font_metrics, style_metrics, file_button_metrics, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_inline, InlineScratch};

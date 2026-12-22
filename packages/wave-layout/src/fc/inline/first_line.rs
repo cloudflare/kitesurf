@@ -417,6 +417,7 @@ pub(super) fn split_first_line_text(
         s.generated_texts.push((right.start, box_id));
         s.generated_texts.sort_by_key(|&(at, _)| at);
     }
+    s.cut_source_offset(text.start, right.start);
     if let Some(last) = s.raw.last_mut() {
         *last = Raw::Text(left);
     }
