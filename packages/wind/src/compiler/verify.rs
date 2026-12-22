@@ -29,7 +29,8 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => 2,
+        | Opcode::CmpPrimJmp
+        | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
 }
@@ -557,6 +558,15 @@ fn verify_instruction(
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
+        }
+        Opcode::GetGlobalSlot => check_reg(a, max)?,
+        Opcode::SetGlobalSlot => {
+            let Some(&name) = body.code.get(pc + 1) else {
+                return Err(invalid("truncated SetGlobalSlot instruction"));
+            };
+            check_reg(a, max)?;
+            check_index(name & 0xFFFF, body.atoms.len(), "atom")?;
+            return Ok(pc + 2);
         }
         Opcode::GetUpval | Opcode::SetUpval => {
             check_reg(a, max)?;

@@ -37,7 +37,8 @@ pub struct ClosureData {
 /// Closed upvalue cell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UpvalueCell {
-    /// Captured value.
+    /// Captured value, or the number of the register that has it while the cell is open. That
+    /// leaves one place to look at, whichever of the two a read finds.
     pub value: Value,
     /// The cell still aliases a live register. The VM hands it to the next closure that
     /// captures the register, so it has to outlive the closures that hold it now.

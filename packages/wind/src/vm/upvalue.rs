@@ -39,7 +39,9 @@ fn mark_closed(vm: &mut Vm, raw: u32) {
     if let Some(slot) = vm.open_by_upval.get_mut(raw as usize) {
         *slot = CLOSED_SLOT;
     }
-    set_cell_open(vm, raw, false);
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
+        cell.open = false;
+    }
 }
 
 fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
@@ -48,12 +50,9 @@ fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
         vm.open_by_upval.resize(index + 1, CLOSED_SLOT);
     }
     vm.open_by_upval[index] = slot;
-    set_cell_open(vm, raw, true);
-}
-
-fn set_cell_open(vm: &mut Vm, raw: u32, open: bool) {
     if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
-        cell.open = open;
+        cell.open = true;
+        cell.value = Value::from_i32(slot as i32);
     }
 }
 
@@ -438,13 +437,7 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     true
 }
 
-fn define_closure_meta(
-    vm: &mut Vm,
-    id: ObjectId,
-    atom: Atom,
-    value: Value,
-    flags: PropertyFlags,
-) {
+fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) {
     if own_entry(vm, id, atom).is_some() {
         return;
     }

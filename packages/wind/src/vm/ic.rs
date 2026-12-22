@@ -19,10 +19,8 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use proto_cache::{
-    ProtoCache, answered_by_kind, describe, inherits_no_index, lookup,
-};
-pub(crate) use super::ic_cold::{get_elem_slow, get_global_ic, get_prop_ic, set_elem_slow, set_prop_ic};
+pub(crate) use proto_cache::{ProtoCache, answered_by_kind, describe, inherits_no_index, lookup};
+pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, set_elem_slow, set_prop_ic};
 
 /// Raw pinned pointers used by the out-of-line cache-hit fast path.
 #[derive(Clone, Copy)]

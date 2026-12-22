@@ -83,7 +83,7 @@ fn scope_set(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom, value: Value) 
     true
 }
 #[rustfmt::skip]
-fn ephemeral_binding(vm: &mut Vm, atom: Atom) -> Option<(crate::value::ObjectId, Value)> {
+pub(super) fn ephemeral_binding(vm: &mut Vm, atom: Atom) -> Option<(crate::value::ObjectId, Value)> {
     if !vm.global_cache.eval_scopes { return None; }
     for index in (0..vm.frames.len()).rev() {
         let frame = vm.frames[index];
@@ -150,7 +150,6 @@ pub(crate) fn lookup_global(
     if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
         && let Some(binding) = vm.global_binding(atom)
     {
-        vm.remember_global(atom);
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
         } else {
@@ -344,14 +343,7 @@ fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
 #[rustfmt::skip]
 pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
     if is_lexical_global(vm, atom) { return; }
-    let Some(slot) = vm.global_index.remove(&atom) else { return; };
-    let index = slot as usize;
-    if index >= vm.globals.len() { return; }
-    vm.globals.swap_remove(index);
-    if index < vm.globals.len() {
-        let moved = vm.globals[index].atom;
-        vm.global_index.insert(moved, slot);
-    }
+    vm.remove_binding(atom);
 }
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {

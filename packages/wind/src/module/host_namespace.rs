@@ -50,6 +50,6 @@ pub(crate) fn register_live_exports(
     for (_, atom) in exports {
         let global = mangle_atom(vm, seed, id, *atom);
         vm.live_globals.insert(global, (ns_global, *atom));
+        vm.shadow_global(global);
     }
-    vm.forget_globals();
 }
