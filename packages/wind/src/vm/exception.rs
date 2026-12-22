@@ -173,7 +173,13 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         });
     }
     vm.pending_thrown_error = Some(error.clone());
-    vm.pending_throw = Some(make_error_value(vm, &error));
+    let value = make_error_value(vm, &error);
+    vm.pending_throw = Some(value);
+    if error.span.is_none()
+        && let Some(frame) = vm.frames.last()
+    {
+        crate::stored::raised(vm, value, frame.chunk, instruction_pc);
+    }
     propagate(vm, instruction_pc)
 }
 
@@ -289,6 +295,9 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
             .unwrap_or_default();
         let mut error = JsError::new(kind, message);
         error.span = recorded.as_ref().and_then(|recorded| recorded.span);
+        if error.span.is_none() && recorded.is_some() {
+            error.span = crate::stored::position_of(vm, value);
+        }
         if error.span.is_none() {
             error.stack =
                 error_text_property(vm, host, value, "stack").filter(|text| !text.is_empty());

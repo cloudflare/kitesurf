@@ -18,4 +18,4 @@ pub use format::{BUILD, Source, SourceHash};
 pub use load::{Refused, StoredCounts};
 pub use write::{WriteOptions, write};
 
-pub(crate) use load::{StoredScripts, ensure_loaded, is_stub, load_function};
+pub(crate) use load::{StoredScripts, ensure_loaded, is_stub, load_function, position_of, raised};

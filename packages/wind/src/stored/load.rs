@@ -27,7 +27,7 @@ use super::format::{
     LITERAL_WORDS, Layout, NAME_INDEX, NAME_LITERAL, NAME_PRIVATE, NO_NAME, RECORD_EAGER,
     RECORD_SPANS, RECORD_WORDS, Record, Source,
 };
-use super::write::{WriteOptions, write};
+use super::write::{WriteOptions, positions, write};
 
 /// Operand of a `CompileLazy` that stands for a stored function. The other operand is the script,
 /// and the payload is the number of the function.
@@ -54,7 +54,8 @@ pub struct StoredCounts {
     pub scripts: u32,
     /// Functions copied out of files, with the top levels.
     pub functions: u32,
-    /// Scripts compiled after all, for a function that was not in the file.
+    /// Scripts compiled after all, for a function that was not in the file or for the position
+    /// of an error.
     pub compiled: u32,
 }
 
@@ -75,12 +76,28 @@ struct Script {
     names: Vec<Atom>,
     /// The same for strings and bigints. `Value::EMPTY` marks those not made yet.
     literals: Vec<Value>,
+    /// The spans of all functions, once an error needed one.
+    positions: Option<Arc<[Vec<Span>]>>,
+}
+
+/// The stubs of functions next to each other were made together and are next to each other too.
+#[derive(Clone, Copy, Debug)]
+struct Family {
+    first_chunk: u32,
+    first_function: u32,
+    count: u32,
+    script: u32,
 }
 
 /// The stored scripts of one VM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StoredScripts {
     scripts: Vec<Script>,
+    /// Sorted, because chunk ids only grow.
+    families: Vec<Family>,
+    /// The last error that the engine raised in code without spans, and where. The value is only
+    /// compared, so it may be gone.
+    raised: Option<(Value, ChunkId, u32)>,
     counts: StoredCounts,
 }
 
@@ -97,6 +114,7 @@ impl Script {
             literal_bytes: file.read(layout.literal_bytes, counts.literal_bytes as usize),
             names: vec![Atom::INVALID; counts.names as usize],
             literals: vec![Value::EMPTY; counts.literals as usize],
+            positions: None,
             file,
             layout,
             text,
@@ -318,6 +336,12 @@ fn load_children(vm: &mut Vm, script_id: u32, parent: &Record) -> Vec<ChunkId> {
     let Some(first) = records.first() else {
         return Vec::new();
     };
+    vm.stored.families.push(Family {
+        first_chunk: vm.chunks.len() as u32 + 1,
+        first_function: parent.first_child,
+        count: parent.children,
+        script: script_id,
+    });
     let count: u32 = records.iter().map(|record| record.upvalues).sum();
     let at = script.layout.upvalues + first.upvalues_at as usize * 4;
     let upvalues: Vec<u32> = script.file.read(at, count as usize);
@@ -353,6 +377,37 @@ fn compile_again(text: &Arc<str>, proposals: bool) -> Result<Script, JsError> {
     };
     let file = StoredFile::from_bytes(write(&source, options)?);
     Ok(Script::open(file, Arc::clone(text)).expect("`write` returns a stored script"))
+}
+
+/// Remembers where the engine raised `value`, if that code came without spans.
+pub(crate) fn raised(vm: &mut Vm, value: Value, chunk: ChunkId, pc: u32) {
+    vm.stored.raised = Some((value, chunk, pc));
+}
+
+/// Finds the source span of an error that leaves the engine. Files have no spans, so this
+/// compiles the script the first time. Errors that something catches never get here.
+#[cold]
+pub(crate) fn position_of(vm: &mut Vm, value: Value) -> Option<Span> {
+    let (_, chunk, pc) = vm.stored.raised.filter(|&(raised, ..)| raised == value)?;
+    if !vm.frames.is_empty() {
+        return None;
+    }
+    let id = chunk.0.get();
+    let families = &vm.stored.families;
+    let next = families.partition_point(|family| family.first_chunk <= id);
+    let family = *families.get(next.checked_sub(1)?)?;
+    let offset = id - family.first_chunk;
+    if offset >= family.count {
+        return None;
+    }
+    let script = &mut vm.stored.scripts[family.script as usize];
+    if script.positions.is_none() {
+        script.positions = Some(positions(&script.text, vm.proposals).ok()?.into());
+        vm.stored.counts.compiled += 1;
+    }
+    let spans = script.positions.as_ref()?;
+    let function = spans.get((family.first_function + offset) as usize)?;
+    function.get(pc as usize).copied()
 }
 
 impl Vm {
@@ -403,6 +458,12 @@ impl Vm {
     }
 
     fn load_root(&mut self, mut script: Script, script_id: u32) -> Result<ChunkId, JsError> {
+        self.stored.families.push(Family {
+            first_chunk: self.chunks.len() as u32 + 1,
+            first_function: 0,
+            count: 1,
+            script: script_id,
+        });
         let record = script.records(0, 1)[0];
         let root = script.make_stub(
             &record,

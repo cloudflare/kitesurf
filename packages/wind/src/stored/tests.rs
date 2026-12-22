@@ -376,6 +376,45 @@ fn functions_names_and_strings_arrive_at_the_first_call() {
 }
 
 #[test]
+fn errors_that_nothing_catches_have_their_positions() {
+    for text in [
+        "null.x",
+        "function f(o) {\n  return 1 + o.x.y }\n f({})",
+        "'é'; function f() { return [1].map(() => { null.z }) } f()",
+        "function* g(a = 1) { yield a; undefinedName }\n for (const x of g()) ;",
+        "class A { x = null.y }\n new A",
+        "try { null.a } catch {} function f() { try { null.b } finally { 1 } } \
+         try { f() } catch {} let a = 1; a();",
+        "function f() { throw new Error('thrown by the page') } f()",
+    ] {
+        let usual = run_usual(text).expect_err("throws");
+        assert_eq!(run_stored(text).expect_err("throws"), usual, "{text}");
+        let part = run(&mut fresh_vm(), top_level_only(text), text);
+        assert_eq!(part.expect_err("throws"), usual, "{text}");
+    }
+}
+
+/// Compiling for a position costs as much as a whole script, so it has to be rare.
+#[test]
+fn only_errors_that_leave_the_engine_cost_a_compilation() {
+    let text = "function f() { null.x } var caught = 0; \
+                for (var i = 0; i < 9; i++) try { [1].map(f) } catch { caught++ } \
+                function g() { f() } caught";
+    let mut vm = fresh_vm();
+    assert_eq!(run(&mut vm, stored(text), text).expect("run"), "9");
+    assert_eq!(vm.stored_counts().compiled, 0);
+    let g = vm.intern("g");
+    let g = vm.global_binding(g).expect("g").value;
+    for _ in 0..3 {
+        let result = vm.call_value(g, Value::UNDEFINED, &[], &mut DefaultHost);
+        let start = text.find("null.x").expect("place") as u32;
+        let span = result.expect_err("throws").span.expect("position");
+        assert_eq!(span, Span::new(start, start + 6));
+        assert_eq!(vm.stored_counts().compiled, 1);
+    }
+}
+
+#[test]
 fn stacks_name_the_functions_and_the_url() {
     let source = "function a() { return function b() { return (() => new Error('m'))() } } \
                   a()().stack";

@@ -51,6 +51,16 @@ pub fn write(source: &Source<'_>, options: WriteOptions<'_>) -> Result<Vec<u8>, 
     Ok(writer.finish(source, options.proposals))
 }
 
+/// The spans of all functions, in the order in which a file has the functions.
+pub(super) fn positions(text: &str, proposals: bool) -> Result<Vec<Vec<Span>>, JsError> {
+    let (mut vm, order) = compile(text, proposals)?;
+    let mut spans = |id| {
+        let body = vm.chunks.get_mut(id)?.as_resident_mut()?;
+        Some(core::mem::take(&mut body.spans))
+    };
+    Ok(order.into_iter().filter_map(&mut spans).collect())
+}
+
 /// Compiles without deferring anything, in a VM of its own that never runs the code. Returns the
 /// chunks breadth first, so that siblings are neighbors.
 fn compile(text: &str, proposals: bool) -> Result<(Vm, Vec<ChunkId>), JsError> {
