@@ -680,14 +680,12 @@ fn invoke_closure_frame(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(bound) = forward::bound_function(vm, callee) {
-        let mut all = bound.args;
-        all.extend_from_slice(args);
-        return vm.call_value(bound.target, bound.this, &all, host);
-    }
     let Some(chunk) = closure_chunk(vm, callee) else {
         return Err(JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK));
     };
+    if body_of(vm, chunk)?.flags.0 & super::call_cold::BOUND_CHUNK_FLAG != 0 {
+        return forward::invoke_bound(vm, host, callee, args);
+    }
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return Err(JsError::new(
             ErrorKind::TypeError,

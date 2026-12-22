@@ -8,7 +8,9 @@
 use smallvec::SmallVec;
 
 use crate::builtins::proxy::copy_elements;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::host::HostHooks;
 use crate::value::{ObjectId, UpvalId, Value};
 
 use super::super::call_cold::BOUND_CHUNK_FLAG;
@@ -100,14 +102,31 @@ fn target_of(vm: &Vm, value: Value) -> Option<ObjectId> {
     (!class && is_callable(vm, value)).then_some(id)
 }
 
-pub(super) struct BoundFunction {
-    pub(super) target: Value,
-    pub(super) this: Value,
-    pub(super) args: Args,
+struct BoundFunction {
+    target: Value,
+    this: Value,
+    args: Args,
+}
+
+/// Calls a bound function from native code. Kept apart from its caller, whose stack frame is
+/// repeated for every nested callback and would otherwise have to hold the arguments.
+#[inline(never)]
+pub(super) fn invoke_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(bound) = bound_function(vm, callee) else {
+        return Err(JsError::new(ErrorKind::InternalError, super::ERR_NO_CHUNK));
+    };
+    let mut all = bound.args;
+    all.extend_from_slice(args);
+    vm.call_value(bound.target, bound.this, &all, host)
 }
 
 /// Reads what `bind` stored in `callee`, or `None` when it is not a bound function.
-pub(super) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
+fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
     let header = vm.heap.header(callee);
     if header.kind != ObjectKind::Closure {
         return None;
