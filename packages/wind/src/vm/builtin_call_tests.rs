@@ -107,6 +107,23 @@ fn appends_respect_the_array_itself() {
 }
 
 #[test]
+fn filling_a_hole_asks_the_prototypes() {
+    for source in [
+        "const f = (a) => { for (let i = 0; i < 4; i++) a[i] = i * 2; return a.join() };
+            return f(new Array(4)) === '0,2,4,6' && f(new Array(5000)).startsWith('0,2,4,6,,') && f([, , 1, , 2]) === '0,2,4,6,2'",
+        "const log = [], fill = (a) => { a[1] = 7; return Object.hasOwn(a, 1) }; fill([0, , 2]);
+            Object.defineProperty(Array.prototype, 1, { configurable: true, set(v) { log.push(v) }, get() { return 5 } });
+            const own = fill([0, , 2]); delete Array.prototype[1];
+            return !own && log.join() === '7' && fill([0, , 2])",
+        "const a = new Array(3); Object.preventExtensions(a); a[1] = 1;
+            const b = Object.setPrototypeOf(new Array(3), [9, 9]); b[0] = 1; b[2] = 1;
+            return !(1 in a) && b.join() === '1,9,1'",
+    ] {
+        check(&format!("(() => {{ {source} }})()"));
+    }
+}
+
+#[test]
 fn own_property_checks_accept_every_kind_of_key() {
     check(
         "(() => { const o = { a: 1, 'é': 2, '取': 3, 7: 4, '07': 5, ab: 6, [Symbol.iterator]: 7 };
