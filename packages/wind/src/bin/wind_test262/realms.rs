@@ -467,7 +467,14 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
     let id = REALMS.with(|c| { let mut t = c.borrow_mut(); let id = t.realms.len(); t.realms.push(state); id });
     install_realm(vm, saved);
     let previous = switch_to(vm, id);
-    let setup = (|| -> Result<(), JsError> { install_native(vm, "__ks_wrap_value", wrap_value_native); vm.with_harness_globals(|vm| eval_script_value(vm, host, TRAVERSE_SCRIPT))?; sync_global_bindings(vm, host, id) })();
+    let setup = (|| -> Result<(), JsError> { 
+        install_native(vm, "__ks_wrap_value", wrap_value_native);
+        // Tests need this realm's own Proxy and Symbol, but the script wraps every global.
+        let own = ["Proxy", "Symbol"].map(|name| { let atom = vm.atoms.intern(name); vm.global_binding(atom) });
+        vm.with_harness_globals(|vm| eval_script_value(vm, host, TRAVERSE_SCRIPT))?;
+        for binding in own.into_iter().flatten() { vm.declare_global(binding.atom, binding.value, binding.defined); }
+        sync_global_bindings(vm, host, id)
+    })();
     restore_realm(vm, previous); setup?; Ok(id)
 }
 #[rustfmt::skip]

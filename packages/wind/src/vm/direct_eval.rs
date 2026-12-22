@@ -224,7 +224,7 @@ pub(crate) fn declare_global_lexical(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, 
     Ok(())
 }
 #[rustfmt::skip]
-pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom) -> Result<(), JsError> {
+pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, function: bool) -> Result<(), JsError> {
     let indirect = is_indirect_eval_script(vm);
     let eval_ctx = indirect || is_eval_chunk(vm);
     if indirect && vm.frames.last().is_some_and(|f| f.has_flag(FRAME_IS_STRICT)) {
@@ -238,12 +238,17 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
         rollback_eval_created(vm, host);
         return Err(JsError::new(ErrorKind::SyntaxError, format!("Identifier '{name}' has already been declared")));
     }
-    if eval_ctx && let Some(global) = vm.global_object {
+    // A function replaces a property it cannot write to. A var leaves every existing one alone.
+    if eval_ctx && function && let Some(global) = vm.global_object {
         let key = property::atom_key_value(vm, atom);
-        if let Some(desc) = property::get_own_property_desc(vm, host, Value::from_object(global), key)?
-            && desc.configurable == Some(false) && desc.writable != Some(true) {
-            rollback_eval_created(vm, host);
-            return Err(JsError::new(ErrorKind::TypeError, "cannot declare restricted global property"));
+        let desc = property::get_own_property_desc(vm, host, Value::from_object(global), key)?;
+        if let Some(desc) = desc && desc.writable != Some(true) {
+            if desc.configurable == Some(false) {
+                rollback_eval_created(vm, host);
+                return Err(JsError::new(ErrorKind::TypeError, "cannot declare restricted global property"));
+            }
+            let _ = property_cold::define_data_property(vm, host, global, atom, Value::UNDEFINED, PropertyFlags::DEFAULT)?;
+            clear_global_identifier(vm, atom);
         }
     }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
@@ -257,10 +262,9 @@ pub(crate) fn declare_global_var(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom
     if let Some(global) = vm.global_object {
         let key = property::atom_key_value(vm, atom);
         if let Some(desc) = property::get_own_property_desc(vm, host, Value::from_object(global), key)? {
+            // Every read of a getter has to call it, so its value must not be kept.
+            if desc.get.is_some() || desc.set.is_some() { return Ok(()); }
             value = desc.value.unwrap_or(Value::UNDEFINED);
-            if eval_ctx && desc.configurable == Some(true) && desc.writable != Some(true) {
-                let _ = property_cold::define_data_property(vm, host, global, atom, Value::UNDEFINED, PropertyFlags::DEFAULT)?;
-            }
         } else {
             if !vm.heap.header(global).is_extensible() {
                 rollback_eval_created(vm, host);
@@ -313,7 +317,8 @@ pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
 /// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
 /// also turn the property into a getter, which every read of the name has to call.
 pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
-    let global = vm.global_object == Some(id);
+    // A proxy decides for itself what a definition does, and it has no properties to read back.
+    let global = vm.global_object == Some(id) && vm.heap.kind_of(id) != ObjectKind::Proxy;
     if !global || vm.is_hidden_global_atom(atom) || is_lexical_global(vm, atom) {
         return;
     }

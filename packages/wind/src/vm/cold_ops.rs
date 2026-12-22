@@ -617,7 +617,7 @@ fn run_ext(
             let declared = if op == ExtOp::DeclareGlobalLex {
                 direct_eval::declare_global_lexical(vm, host, atom)
             } else {
-                direct_eval::declare_global_var(vm, host, atom)
+                direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
             };
             if let Err(error) = declared {
                 return error_outcome(vm, instr_pc, error);

@@ -159,4 +159,28 @@ mod tests {
             catch (e) { failed = e instanceof TypeError } [failed, read(), fixed].join()";
         assert_eq!(eval(source), "true,1,1");
     }
+
+    #[test]
+    fn declarations_in_eval_replace_or_keep_a_defined_global() {
+        let state = "const d = Object.getOwnPropertyDescriptor(globalThis, 'g'); \
+            [typeof g, typeof globalThis.g, d.writable, d.enumerable].join()";
+        for (property, declaration, expected) in [
+            ("value: 1", "function g() {}", "function,function,true,true"),
+            (
+                "get: () => 7",
+                "function g() {}",
+                "function,function,true,true",
+            ),
+            ("value: 1", "var g", "number,number,false,false"),
+            ("value: 1", "var g = 'x'", "number,number,false,false"),
+            ("get: () => 7", "var g", "number,number,,false"),
+        ] {
+            let source = format!(
+                "Object.defineProperty(globalThis, 'g', {{ configurable: true, {property} }}); \
+                 (0, eval)(\"{declaration}\"); {state}"
+            );
+            assert_eq!(eval(&source), expected, "{property}: {declaration}");
+        }
+        assert_eq!(eval("(0, eval)('var NaN'); String(NaN)"), "NaN");
+    }
 }

@@ -1002,7 +1002,8 @@ impl<'a> Compiler<'a> {
             }
             self.bind_local(atom, kind, 0, 0, false, true)?;
             let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(ExtOp::DeclareGlobalVar, 0, idx as u32, span);
+            let function = u16::from(kind == BindingKind::Function);
+            self.emit_ext(ExtOp::DeclareGlobalVar, function, idx as u32, span);
         }
         let lexicals = collect_block_lexicals(arena, stmts);
         for decl in lexicals {

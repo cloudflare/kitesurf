@@ -79,7 +79,13 @@ impl SinglePass<'_> {
         let start = self.ctx().code.len();
         let hoisted = std::mem::take(&mut self.hoisted);
         for (idx, span) in hoisted.vars {
-            self.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
+            let function = hoisted.functions.iter().any(|&(_, name, _)| name == idx);
+            self.emit_ext(
+                ExtOp::DeclareGlobalVar,
+                u16::from(function),
+                u32::from(idx),
+                span,
+            );
         }
         for (idx, span) in hoisted.lexicals {
             self.emit_ext(ExtOp::DeclareGlobalLex, 0, u32::from(idx), span);

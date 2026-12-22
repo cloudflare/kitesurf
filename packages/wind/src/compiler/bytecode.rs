@@ -317,6 +317,7 @@ pub enum ExtOp {
     DeleteProp = 13,
     DeleteElem = 14,
     SetGlobalIc = 15,
+    /// `arg0` is 1 when the name is that of a function.
     DeclareGlobalVar = 16,
     DeclareGlobalLex = 17,
     NewClosure = 18,
