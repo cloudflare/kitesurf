@@ -168,6 +168,7 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
             self.free_temps(mark);
         }
+        let slot = self.load_method_before(base, slot, arg_ids, span)?;
         let argc = arg_ids.len() as u16;
         for (offset, &arg) in arg_ids.iter().enumerate() {
             let reg = self.alloc_temp(span)?;
@@ -179,6 +180,27 @@ impl<'a> Compiler<'a> {
             None => self.emit_abc(Opcode::Call, base, argc as u8, 0, span),
         }
         Ok(())
+    }
+
+    /// Reads the method into `base` when evaluating `args` could run code that replaces it.
+    /// Returns the slot only if the call itself can still read the method.
+    fn load_method_before(
+        &mut self,
+        base: u8,
+        slot: Option<u8>,
+        args: &[ExprId],
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        for &arg in args {
+            if !self.is_inert(arg)? {
+                self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+                return Ok(None);
+            }
+        }
+        Ok(Some(slot))
     }
 
     fn fill_method_window(
@@ -222,6 +244,10 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::GetElem, base, base + 1, key, span);
             self.free_temps(mark);
         }
+        let slot = match has_spread {
+            true => None,
+            false => self.load_method_before(base, slot, arg_ids, span)?,
+        };
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
@@ -330,6 +356,7 @@ impl<'a> Compiler<'a> {
                     self.free_temps(key_mark);
                 }
                 let arg_ids = self.arena.expr_items(step_args);
+                let slot = self.load_method_before(base_reg, slot, arg_ids, span)?;
                 let argc = arg_ids.len() as u16;
                 for (offset, &arg) in arg_ids.iter().enumerate() {
                     let reg = self.alloc_temp(span)?;

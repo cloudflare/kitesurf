@@ -231,6 +231,27 @@ impl SinglePass<'_> {
         Ok(argc)
     }
 
+    /// Removes the method read at `load` when the arguments after it only copy values or make functions. The call
+    /// can then read the method itself, because nothing between them can replace it.
+    fn drop_method_load(&mut self, load: usize) -> bool {
+        let f = self.ctx_mut();
+        let mut pc = load + 1;
+        while let Some(&word) = f.code.get(pc) {
+            pc += match decode_op(word) {
+                Opcode::Mov
+                | Opcode::LoadConst
+                | Opcode::LoadSmi
+                | Opcode::LoadPrim
+                | Opcode::GetUpval => 1,
+                Opcode::Ext if decode_a(word) == ExtOp::NewClosure as u8 => 2,
+                _ => return false,
+            };
+        }
+        f.code.remove(load);
+        f.spans.remove(load);
+        true
+    }
+
     pub(super) fn emit_call(&mut self, callee: Ev, span: Span) -> R<Ev> {
         match callee {
             Ev::Prop {
@@ -249,9 +270,15 @@ impl SinglePass<'_> {
                     self.emit_abc(Opcode::GetElem, base, recv, key, pspan);
                     self.free_temps(mark);
                 }
+                let load = self.ctx().code.len();
+                if let Some(slot) = slot {
+                    self.emit_abc(Opcode::GetPropIc, base, recv, slot, pspan);
+                }
                 let argc = self.parse_args_window(recv)?;
                 let full = Span::new(span.start, self.cur.end);
-                if let Some(slot) = slot {
+                if let Some(slot) = slot
+                    && self.drop_method_load(load)
+                {
                     self.emit_abc(Opcode::CallMethodIc, base, argc, slot, full);
                 } else {
                     self.emit_abc(Opcode::Call, base, argc, 0, full);

@@ -131,7 +131,6 @@ F test/language/computed-property-names/class/static/method-prototype.js
 F test/language/destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js
 F test/language/expressions/arrow-function/ArrowFunction_restricted-properties.js
 F test/language/expressions/arrow-function/lexical-super-call-from-within-constructor.js
-F test/language/expressions/call/11.2.3-3_3.js
 F test/language/expressions/call/eval-spread-empty-leading.js
 F test/language/expressions/call/eval-spread-empty-trailing.js
 F test/language/expressions/call/eval-spread.js
