@@ -77,7 +77,11 @@ impl Compiler<'_> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        if let Some((func, binding)) = self.find_own_binding(atom) {
+        // A function goes to the variable of its name, even where a `catch` parameter hides it.
+        if let Some((func, binding)) = self
+            .find_own_binding(atom)
+            .filter(|(_, binding)| binding.kind != BindingKind::Catch)
+        {
             if func == self.cur {
                 if binding.global {
                     let idx = self.chunk_atom_idx(atom)?;
@@ -256,7 +260,7 @@ impl Program {
                     continue;
                 }
                 c.ctx_mut().eval.eval_vars.push(atom);
-                if own.is_some() {
+                if own.is_some_and(|own| !own.hides_no_var) {
                     continue;
                 }
                 if scope.script {
@@ -264,7 +268,7 @@ impl Program {
                         let idx = c.chunk_atom_idx(atom)?;
                         c.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
                     }
-                    if c.local_binding(atom).is_none() {
+                    if own.is_none() && c.local_binding(atom).is_none() {
                         c.bind_local(atom, kind, 0, 0, false, true)?;
                     }
                 } else {

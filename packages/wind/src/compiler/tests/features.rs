@@ -400,6 +400,17 @@ fn parameter_tdz_checks_only_names_read_before_their_parameter() {
     assert_eq!(tdz_checks(body_named(&chunks, &atoms, "later")), 1);
 }
 
+/// Functions that nothing calls early must not cost their variables the checks.
+#[test]
+fn only_functions_that_may_run_early_keep_the_checks() {
+    let bodies = "let y = 1; function a() { return b() } function b() { return y }";
+    for (before, expected) in [("", 0), ("a();", 1)] {
+        let source = format!("function outer() {{ {before} {bodies} return a() }}");
+        let (chunks, atoms) = compile_chunks(&source);
+        assert_eq!(tdz_checks(body_named(&chunks, &atoms, "b")), expected);
+    }
+}
+
 #[test]
 fn eval_and_with_poison_only_their_own_function() {
     let source = r#"

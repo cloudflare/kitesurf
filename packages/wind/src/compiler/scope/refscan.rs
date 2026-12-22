@@ -4,6 +4,8 @@
 
 //! Single-pass lexical reference scan for TDZ flags.
 
+mod early_functions;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -15,6 +17,17 @@ use crate::parser::ast::*;
 enum RefTracker {
     Small(SmallVec<[(Atom, u32); 16]>),
     Large(FxHashMap<Atom, u32>),
+    Found(FoundNames),
+}
+
+/// Lists the known names that a piece of code refers to. One table serves many pieces, and a
+/// piece costs only what it contains.
+#[derive(Clone, Default)]
+struct FoundNames {
+    /// The number of the piece that referred to each name last.
+    last: FxHashMap<Atom, u32>,
+    piece: u32,
+    found: Vec<Atom>,
 }
 
 impl RefTracker {
@@ -49,6 +62,14 @@ impl RefTracker {
                     *slot = start;
                 }
             }
+            Self::Found(names) => {
+                if let Some(last) = names.last.get_mut(&atom)
+                    && *last != names.piece
+                {
+                    *last = names.piece;
+                    names.found.push(atom);
+                }
+            }
         }
     }
 
@@ -59,6 +80,7 @@ impl RefTracker {
                 .find(|&&(existing, _)| existing == atom)
                 .map_or(u32::MAX, |&(_, min)| min),
             Self::Large(map) => map.get(&atom).copied().unwrap_or(u32::MAX),
+            Self::Found(_) => u32::MAX,
         }
     }
 
@@ -77,6 +99,10 @@ impl RefTracker {
                         *min = start;
                     }
                 }
+            }
+            Self::Found(names) => {
+                names.found.clear();
+                names.found.extend(names.last.keys().copied());
             }
         }
     }
@@ -511,6 +537,7 @@ pub(crate) fn analyze_lexicals(
         let eligible = decl.kind.is_lexical() && decl.kind != BindingKind::Function;
         decl.needs_tdz |= eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
     }
+    early_functions::keep_checks(arena, stmts, decls, max_init, eval_atom);
 }
 
 /// Keeps TDZ checks until the switch ends at `end` for a declaration that a case test or

@@ -407,6 +407,7 @@ impl<'a> Compiler<'a> {
             depth: u8,
             own: bool,
             var_like: bool,
+            hides_no_var: bool,
         }
         let cur = self.cur;
         let ctx = &self.funcs[cur];
@@ -449,6 +450,10 @@ impl<'a> Compiler<'a> {
                         BindingKind::Catch => frame.simple_catch,
                         _ => false,
                     };
+                    let hides_no_var = binding.kind == BindingKind::Catch
+                        && !ctx.scopes[..frame_idx]
+                            .iter()
+                            .any(|outer| outer.find(binding.atom).is_some());
                     entries.push(Entry {
                         name: name.to_owned(),
                         binding: *binding,
@@ -456,6 +461,7 @@ impl<'a> Compiler<'a> {
                         depth,
                         own,
                         var_like,
+                        hides_no_var,
                     });
                 }
             }
@@ -494,6 +500,7 @@ impl<'a> Compiler<'a> {
                             depth,
                             own,
                             var_like: true,
+                            hides_no_var: false,
                         });
                         break;
                     }
@@ -530,7 +537,8 @@ impl<'a> Compiler<'a> {
                 | (u32::from(tdz) << 5)
                 | (u32::from(entry.own) << 6)
                 | (u32::from(entry.var_like) << 7)
-                | (u32::from(entry.depth) << 8);
+                | (u32::from(entry.depth) << 8)
+                | (u32::from(entry.hides_no_var) << 16);
             if !first {
                 text.push(';');
             }

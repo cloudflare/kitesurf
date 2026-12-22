@@ -135,29 +135,29 @@ impl Parser<'_> {
         let res = self.parse_statement_inner(pos);
         self.pop_depth();
         let stmt = res?;
-        if pos.single && !pos.allow_labelled_fn && self.is_labelled_function(stmt) {
+        if pos.allow_labelled_fn {
+            return Ok(stmt);
+        }
+        let Some(function) = self.labelled_function(stmt) else {
+            return Ok(stmt);
+        };
+        if pos.single {
             return Err(JsError::syntax(
                 "Labelled function declaration is not allowed in a single-statement context",
                 self.arena.stmt(stmt).span,
             ));
         }
-        Ok(stmt)
+        Ok(function)
     }
 
-    fn is_labelled_function(&self, stmt: StmtId) -> bool {
+    /// The function declaration behind one or more labels. Nothing can jump to such a label.
+    fn labelled_function(&self, stmt: StmtId) -> Option<StmtId> {
         let mut cur = stmt;
-        let mut labelled = false;
-        while !cur.is_none() {
-            match &self.arena.stmt(cur).kind {
-                StmtKind::Labeled { body, .. } => {
-                    labelled = true;
-                    cur = *body;
-                }
-                StmtKind::FunctionDecl { .. } => return labelled,
-                _ => return false,
-            }
+        while let StmtKind::Labeled { body, .. } = self.arena.stmt(cur).kind {
+            cur = body;
         }
-        false
+        let function = matches!(self.arena.stmt(cur).kind, StmtKind::FunctionDecl { .. });
+        (cur != stmt && function).then_some(cur)
     }
 
     fn parse_function_statement(

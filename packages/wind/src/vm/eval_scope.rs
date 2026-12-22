@@ -63,6 +63,9 @@ pub(crate) struct EvalBinding {
     pub tdz: bool,
     pub own: bool,
     pub var_like: bool,
+    /// A `catch` parameter without a variable of the same name in its function. A `var` in the
+    /// eval sets the parameter, but it creates the variable too.
+    pub hides_no_var: bool,
     pub depth: u8,
 }
 
@@ -123,6 +126,7 @@ pub(super) fn parse_eval_scope(vm: &mut Vm, chunk: ChunkId, const_index: u16) ->
             own: (flags >> 6) & 1 != 0,
             var_like: (flags >> 7) & 1 != 0,
             depth: (flags >> 8) as u8,
+            hides_no_var: (flags >> 16) & 1 != 0,
         });
     }
     EvalScope {

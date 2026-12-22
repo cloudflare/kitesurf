@@ -414,9 +414,12 @@ impl AnnexBWalker<'_> {
         if is_async_or_gen || !self.sloppy || ancestors.contains(&atom) {
             return;
         }
+        // Two functions of one name are allowed, and the last one counts.
+        let is_function =
+            |id: StmtId| matches!(self.arena.stmt(id).kind, StmtKind::FunctionDecl { .. });
         if blockers
             .iter()
-            .any(|&(name, id)| name == atom && id != stmt_id)
+            .any(|&(name, id)| name == atom && !is_function(id))
         {
             return;
         }
@@ -838,7 +841,10 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         }
         let target_frame = ctx.scopes.get(ctx.func_scope)?;
         let target = target_frame.find(atom)?;
-        if !matches!(target.kind, BindingKind::Var | BindingKind::Function) {
+        if !matches!(
+            target.kind,
+            BindingKind::Var | BindingKind::Function | BindingKind::Arguments
+        ) {
             return None;
         }
         for (index, frame) in ctx.scopes.iter().enumerate() {
@@ -850,8 +856,8 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                     continue;
                 }
                 match binding.kind {
-                    BindingKind::Var => {}
-                    BindingKind::Function if index == ctx.func_scope => {}
+                    BindingKind::Var | BindingKind::Arguments => {}
+                    BindingKind::Function if index == ctx.func_scope || index == scope_idx => {}
                     BindingKind::Catch if frame.simple_catch => {}
                     _ => return None,
                 }
