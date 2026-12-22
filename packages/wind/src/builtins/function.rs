@@ -26,7 +26,40 @@ use super::{R, arg, array_get, array_len, ctor, err, make_array, sval, to_bool, 
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
+const SOURCE_SLOT: &str = "\0ksFunctionSource";
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
+
+fn source_slot_atom(vm: &mut Vm) -> Atom {
+    let raw = vm.atoms.intern(SOURCE_SLOT);
+    Atom::from_symbol(crate::value::SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
+
+/// Records the exact source text shown by `Function.prototype.toString`.
+pub(crate) fn set_function_source(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    func: Value,
+    source: &str,
+) {
+    let Some(id) = func.as_object() else {
+        return;
+    };
+    let atom = source_slot_atom(vm);
+    let _ = with_roots(vm, |vm| {
+        vm.root_temp(func);
+        let text = sval(vm, source);
+        vm.root_temp(text);
+        crate::vm::property_cold::define_data_property(
+            vm,
+            host,
+            id,
+            atom,
+            text,
+            PropertyFlags::NONE,
+        )
+    });
+}
 const WRAPPER_FACTORY_SOURCE: &str = r#"(function (__ks_w_fn, __ks_w_global, __ks_w_object) {
   return function anonymous() {
     var __ks_w_this = this;
@@ -166,7 +199,8 @@ fn function_ctor(
             vm.root_temp(value);
         }
         let (params, body) = function_ctor_parts(vm, args)?;
-        let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+        let display_source = format!("function anonymous({params}\n) {{\n{body}\n}}");
+        let source = format!("({display_source})");
         validate_function_source(vm, &source)?;
         let target = evaluate_script_source(vm, host, &source)?;
         vm.root_temp(target);
@@ -180,6 +214,7 @@ fn function_ctor(
             wrap_this_coercion(vm, host, target, global_value)?
         };
         vm.root_temp(result);
+        set_function_source(vm, host, result, &display_source);
         set_function_meta(vm, result, "anonymous", length);
         Ok(result)
     })
@@ -447,7 +482,7 @@ fn function_bind(
 
 fn function_to_string(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
@@ -463,6 +498,11 @@ fn function_to_string(
             "Function.prototype.toString called on non-function",
         ));
     };
+    let source_atom = source_slot_atom(vm);
+    let source = get_property(vm, host, this, source_atom)?;
+    if source.is_string() {
+        return Ok(source);
+    }
     let header = vm.heap.header(id);
     let name = match header.kind {
         ObjectKind::Closure => vm

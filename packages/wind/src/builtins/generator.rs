@@ -143,6 +143,21 @@ fn native_is_proxy(
     Ok(if is_proxy { Value::TRUE } else { Value::FALSE })
 }
 
+fn native_set_function_source(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let func = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(source_id) = args.get(1).and_then(|value| value.as_string()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let text = vm.heap.strings.to_rust_string_lossy(source_id);
+    crate::builtins::function::set_function_source(vm, host, func, &text);
+    Ok(Value::UNDEFINED)
+}
+
 fn native_mark_non_constructible(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -174,6 +189,9 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let slot_set_atom = vm.atoms.intern("__ks_slot_set");
     let slot_set_fn = vm.register_native(slot_set_atom, slots::native_slot_set);
     vm.declare_global(slot_set_atom, slot_set_fn, true);
+    let source_atom = vm.atoms.intern("__ks_set_function_source");
+    let source_fn = vm.register_native(source_atom, native_set_function_source);
+    vm.declare_global(source_atom, source_fn, true);
     let mut prelude = String::with_capacity(
         prelude::ITERATOR_PRELUDE_CORE.len() + sequencing::ITERATOR_PRELUDE_SEQUENCING.len(),
     );
@@ -186,6 +204,7 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     vm.remove_global(mark_atom);
     vm.remove_global(slot_get_atom);
     vm.remove_global(slot_set_atom);
+    vm.remove_global(source_atom);
     vm.root_temp(result);
     let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
@@ -867,6 +886,51 @@ mod tests {
             (
                 "(function(){var f=async function*(){};var p=Object.getPrototypeOf(f);return [typeof p.prototype,p.prototype===Object.getPrototypeOf(f.prototype),Object.prototype.toString.call(f)].join('|')})()",
                 "object|true|[object AsyncGeneratorFunction]",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                crate::eval_fresh(source).expect(source),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_function_constructors_stringify_as_source() {
+        let rows: &[(&str, &str)] = &[
+            (
+                r#"(function(){var AF=async function(){}.constructor;return String(AF("a","b"))})()"#,
+                "async function anonymous(a\n) {\nb\n}",
+            ),
+            (
+                r#"(function(){var AF=async function(){}.constructor;return String(AF("a"," /* a */ b, c /* b */ //","/* c */ ; /* d */ //"))})()"#,
+                "async function anonymous(a, /* a */ b, c /* b */ //\n) {\n/* c */ ; /* d */ //\n}",
+            ),
+            (
+                r#"(function(){var AGF=async function*(){}.constructor;return String(AGF("a"," /* a */ b, c /* b */ //","/* c */ ; /* d */ //"))})()"#,
+                "async function* anonymous(a, /* a */ b, c /* b */ //\n) {\n/* c */ ; /* d */ //\n}",
+            ),
+            (
+                r#"(function(){var GF=Object.getPrototypeOf(function*(){}).constructor;return String(GF("a"," /* a */ b, c /* b */ //","/* c */ yield yield; /* d */ //"))})()"#,
+                "function* anonymous(a, /* a */ b, c /* b */ //\n) {\n/* c */ yield yield; /* d */ //\n}",
+            ),
+            (
+                r#"(function(){return String(Function("a"," /* a */ b, c /* b */ //","/* c */ ; /* d */ //"))})()"#,
+                "function anonymous(a, /* a */ b, c /* b */ //\n) {\n/* c */ ; /* d */ //\n}",
+            ),
+            (
+                r#"(function(){return String((function f(){}).bind(null))})()"#,
+                "function () { [native code] }",
+            ),
+            (
+                r#"(function(){return Function.prototype.toString.call(new Proxy(function(){},{}))})()"#,
+                "function () { [native code] }",
+            ),
+            (
+                "(function(){return String(Array)})()",
+                "function Array() { [native code] }",
             ),
         ];
         for (source, expected) in rows {

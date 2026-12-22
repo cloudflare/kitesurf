@@ -20,6 +20,7 @@ var __ks_async_func_proto;
   function isCallable(v) { return typeof v === "function"; }
   var originalGetPrototypeOf = Object.getPrototypeOf;
   var isProxy = __ks_is_proxy;
+  var setFunctionSource = __ks_set_function_source;
   var originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   var originalDefineProperty = Object.defineProperty;
   var originalSetPrototypeOf = Object.setPrototypeOf;
@@ -864,15 +865,17 @@ var __ks_async_func_proto;
       for (var i = 0; i < count - 1; i++) { parts.push(String(args[i])); }
       params = parts.join(",");
     }
-    var prefix = kind === 3 ? "(async function(" : kind === 2 ? "(async function*(" : "(function*(";
-    var fn = globalEval(prefix + params + "){" + body + "\n})");
+    var prefix = kind === 3 ? "async function anonymous(" : kind === 2 ? "async function* anonymous(" : "function* anonymous(";
+    var source = prefix + params + "\n) {\n" + body + "\n}";
+    var fn = globalEval("(" + source + ")");
     var genFuncProto = protoOverride !== undefined ? protoOverride : kind === 2 ? currentRecord.asyncGenFuncProto : kind === 1 ? currentRecord.generatorFuncProto : currentRecord.asyncFuncProto;
     var genProto = kind === 2 ? currentRecord.asyncGenProto : kind === 1 ? currentRecord.generatorProto : null;
     originalSetPrototypeOf(fn, genFuncProto);
+    setFunctionSource(fn, source);
     if (kind !== 3 && isObject(fn.prototype)) { originalSetPrototypeOf(fn.prototype, genProto); }
     var paramLength = 0;
     if (params !== "") {
-      var probe = globalEval("(function(" + params + "){})");
+      var probe = globalEval("(function(" + params + "\n){})");
       var desc = originalGetOwnPropertyDescriptor(probe, "length");
       if (desc !== undefined) { paramLength = desc.value; }
     }
