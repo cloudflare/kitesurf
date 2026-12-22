@@ -239,11 +239,7 @@ impl<'a> LayoutCtx<'a> {
             && self.cache_enabled
             && !self.suppress_cache
             && !invalidate_descendants
-            && node_id.is_some_and(|node| {
-                self.doc.is_some_and(|doc| {
-                    !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node)
-                })
-            });
+            && self.doc.is_some_and(|doc| self.is_clean(doc, box_id));
         if clean {
             if let Some(root) = self.try_cache_hit(box_id, cache_hash, style_id, space) {
                 return root;
@@ -364,6 +360,15 @@ impl<'a> LayoutCtx<'a> {
         }
         self.invalidate_descendant_cache = prev_invalidate;
         frag_id
+    }
+
+    /// Whether nothing in the box needs layout. A box without a node of its own is as clean as
+    /// the boxes in it.
+    fn is_clean(&self, doc: &wave_dom::Document, box_id: BoxId) -> bool {
+        match self.boxes.get(box_id).and_then(|node| node.node_id) {
+            Some(node) => !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node),
+            None => self.boxes.children(box_id).all(|child| self.is_clean(doc, child)),
+        }
     }
 
     fn try_cache_hit(
