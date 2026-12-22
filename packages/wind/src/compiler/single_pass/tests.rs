@@ -18,6 +18,7 @@ use crate::parser::parse_script;
 use crate::realm::Realm;
 use crate::value::{ChunkId, Value};
 
+mod comments;
 mod root;
 mod unresolved;
 

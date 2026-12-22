@@ -190,6 +190,13 @@ const fn trivia_lut() -> [u8; 256] {
 
 static TRIVIA: [u8; 256] = trivia_lut();
 
+#[inline]
+fn is_ls_ps_at(bytes: &[u8], pos: usize) -> bool {
+    bytes.get(pos) == Some(&0xE2)
+        && bytes.get(pos + 1) == Some(&0x80)
+        && matches!(bytes.get(pos + 2), Some(0xA8 | 0xA9))
+}
+
 fn ident_words(bytes: &[u8], start: usize, end: usize) -> (u64, u64) {
     let len = end - start;
     let mut w0 = 0u64;
@@ -472,7 +479,7 @@ impl<'s> Lexer<'s> {
             Some(b'/') => {
                 self.pos += 2;
                 while let Some(&c) = bytes.get(self.pos) {
-                    if c == b'\n' || c == b'\r' {
+                    if c == b'\n' || c == b'\r' || (c == 0xE2 && is_ls_ps_at(bytes, self.pos)) {
                         break;
                     }
                     self.pos += 1;
@@ -489,7 +496,7 @@ impl<'s> Lexer<'s> {
                         self.pos += 2;
                         return Ok(true);
                     }
-                    if c == b'\n' || c == b'\r' {
+                    if c == b'\n' || c == b'\r' || (c == 0xE2 && is_ls_ps_at(bytes, self.pos)) {
                         *line_before = true;
                     }
                     self.pos += 1;
@@ -523,7 +530,13 @@ impl<'s> Lexer<'s> {
                         break;
                     }
                 }
-                _ => return Err(()),
+                _ => {
+                    if !is_ls_ps_at(bytes, self.pos) {
+                        return Err(());
+                    }
+                    line_before = true;
+                    self.pos += 3;
+                }
             }
         }
         let start = self.pos;
