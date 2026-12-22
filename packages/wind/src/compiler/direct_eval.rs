@@ -236,8 +236,7 @@ impl Program {
                 if c.local_binding(atom).is_some() {
                     continue;
                 }
-                let (reg, wide) = c.alloc_local_slot(span)?;
-                c.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+                c.declare_undefined_var(atom, kind, span)?;
             }
         } else {
             let mut processed: Vec<Atom> = Vec::new();

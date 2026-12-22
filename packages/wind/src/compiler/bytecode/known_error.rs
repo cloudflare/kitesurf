@@ -46,4 +46,5 @@ pub(crate) const CHECK_ITERATOR: u32 = 1;
 pub(crate) const CHECK_ASYNC_ITERATOR: u32 = 2;
 
 /// The third operand of a `Call` that creates an iterator, whose failure has its own message.
-pub(crate) const CALL_ITERATOR_METHOD: u8 = 1;
+/// It differs from `NO_RECEIVER`, as such a call has a receiver.
+pub(crate) const CALL_ITERATOR_METHOD: u8 = 2;

@@ -15,6 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
+use super::call::closure_payload;
 use super::property_cold::closure_has_prototype;
 
 const CLOSED_SLOT: u32 = u32::MAX;
@@ -325,8 +326,11 @@ pub(crate) fn create_closure(
         upvalues,
         home,
     });
-    vm.heap
-        .set_word(object.raw(), PAYLOAD_WORD, u64::from(index));
+    vm.heap.set_word(
+        object.raw(),
+        PAYLOAD_WORD,
+        closure_payload(index, Some(chunk)),
+    );
     Ok(object)
 }
 

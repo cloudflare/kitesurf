@@ -675,8 +675,12 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
-        let mark = self.temp_mark();
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
+        if arg.is_none() && finalized.is_none() {
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,

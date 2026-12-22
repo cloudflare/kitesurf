@@ -2,8 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Compact 24-byte call frames and the cold side table for rare frame state.
+//! Compact call frames and the cold side table for rare frame state.
 
+use crate::compiler::bytecode::WIDE_SLOT_BASE;
 use crate::error::JsError;
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -27,6 +28,9 @@ pub const FRAME_IS_GUARDED: u16 = 1 << 6;
 /// Constructs for `super(...)`, so the caller also gets the result as its `this`. The other
 /// callers of a constructor only want it in a register.
 pub const FRAME_IS_SUPER: u16 = 1 << 7;
+/// The instance of this constructor still tells how much room later ones need. Without the flag
+/// its return would look that up in the prototype every time, long after the answer is known.
+pub const FRAME_IS_SAMPLED: u16 = 1 << 8;
 
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
@@ -67,7 +71,8 @@ impl Default for CallFrameCold {
     }
 }
 
-/// Fixed 24-byte register VM call frame.
+/// A running function. The last fields repeat what its chunk and its closure say, so that a
+/// return to it needs neither of them. They hold addresses, as pointers would not be `Sync`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
@@ -79,9 +84,17 @@ pub struct CallFrame {
     pub argc: u16,
     pub flags: u16,
     pub cold_idx: u16,
+    /// The end of its registers. Calls from Rust and accessors start there, and the garbage
+    /// collector looks no further, because old values stay above it.
+    pub reg_end: u32,
+    pub(crate) upvals_len: u32,
+    pub(crate) upvals: usize,
+    /// The address of the code, or zero for code that is not loaded or could run past its end.
+    /// Nothing evicts the code of a frame, and replacing a stub renews the frame that runs it.
+    pub(crate) body: usize,
 }
 
-const _: () = assert!(core::mem::size_of::<CallFrame>() == 24);
+const _: () = assert!(core::mem::size_of::<CallFrame>() == 32 + 2 * size_of::<usize>());
 
 impl CallFrame {
     /// Returns `true` when all bits of `flag` are set.
@@ -106,5 +119,16 @@ impl CallFrame {
     #[inline]
     pub const fn is_invoke(self) -> bool {
         self.has_flag(FRAME_IS_INVOKE)
+    }
+
+    /// How deep the stack may be for a call to stay in the fast path. A callee must not
+    /// overwrite locals above the call window, so a frame that has some never takes it.
+    #[inline(always)]
+    pub(super) const fn call_depth(&self) -> usize {
+        if self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32 {
+            0
+        } else {
+            MAX_CALL_DEPTH
+        }
     }
 }

@@ -17,9 +17,10 @@ use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 use super::{
     call_text, known_error, CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD,
-    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_STRICT, OpResult, RunStep, Vm,
+    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, OpResult, RunStep, Vm,
     ops, property, property_cold,
 };
+use super::call::Place;
 
 /// One live iterator record identified by an internal integer token.
 #[derive(Clone)]
@@ -477,10 +478,6 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
         data.saved_upvalues = saved_upvalues;
     }
     crate::vm::call::pop_frame_cleanup(vm, frame);
-    if let Some(caller) = vm.frames.last().copied() {
-        let top = crate::vm::call::caller_top(vm, caller);
-        crate::vm::call::restore_regs(vm, top);
-    }
     ExtOutcome::Unhandled
 }
 
@@ -687,8 +684,6 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
     vm.root_temp(gen_value);
     crate::vm::call::pop_frame_cleanup(vm, frame);
     if let Some(caller) = vm.frames.last().copied() {
-        let top = crate::vm::call::caller_top(vm, caller);
-        crate::vm::call::restore_regs(vm, top);
         let dest = caller.reg_base as usize + usize::from(frame.ret_dst);
         if let Some(slot) = vm.regs.get_mut(dest) { *slot = gen_value; }
     }
@@ -796,11 +791,17 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     let regs_slice = saved.get(GEN_META..).unwrap_or(&[]);
     let header = vm.heap.header(closure_id);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
-    let strict = vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::STRICT));
-    let base = vm.regs.len();
+    let base = vm.register_top();
     let regs_len = chunk_max_regs(vm, chunk).max(regs_slice.len()).max(1);
-    vm.regs.resize(base + regs_len, Value::UNDEFINED);
+    let cold_idx = vm.cold_frames.len() as u16;
+    let mut cold = CallFrameCold::new(); cold.dynamic_env = Some(gen_id); vm.cold_frames.push(cold);
+    let mut flags = FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_HAS_COLD;
+    if guarded { flags |= FRAME_IS_GUARDED; }
+    let place = Place { pc: meta.pc, flags, cold_idx, ..Place::new(base, usize::from(argc)) };
+    crate::vm::call::push_frame(vm, chunk, closure_id, place);
+    vm.claim_registers(base + regs_len);
     vm.regs[base..base + regs_slice.len()].copy_from_slice(regs_slice);
+    vm.regs[base + regs_slice.len()..base + regs_len].fill(Value::UNDEFINED);
     let saved_upvalues = if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Executing;
         saved.clear(); d.saved = saved;
@@ -811,14 +812,6 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     crate::vm::upvalue::resume_upvalues(vm, base as u32, &saved_upvalues);
     let ri = usize::from(meta.reg as u8);
     if write_reg && ri < regs_len { vm.regs[base + ri] = deliver.unwrap_or(Value::UNDEFINED); }
-    crate::vm::call::pin_chunk(vm, chunk);
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new(); cold.dynamic_env = Some(gen_id); vm.cold_frames.push(cold);
-    let mut flags = FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_HAS_COLD;
-    if strict { flags |= FRAME_IS_STRICT; }
-    if guarded { flags |= FRAME_IS_GUARDED; }
-    vm.frames.push(CallFrame { chunk, closure: closure_id, pc: meta.pc, reg_base: base as u32, ret_dst: 0, argc, flags, cold_idx });
-    vm.active_frames = vm.active_frames.saturating_add(1);
     if let Some(error) = inject {
         let ipc = meta.pc.saturating_sub(2);
         let outcome = match error {

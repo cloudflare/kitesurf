@@ -540,11 +540,7 @@ impl<'a> SinglePass<'a> {
             || self.at_eof()
             || self.cur.line_before
         {
-            let mark = self.temp_mark();
-            let dst = self.alloc_temp()?;
-            self.emit_undefined(dst, span);
-            self.emit_abx(Opcode::Return, dst, 0, span);
-            self.free_temps(mark);
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             self.expect_semicolon()?;
             return Ok(());
         }

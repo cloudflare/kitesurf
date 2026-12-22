@@ -581,8 +581,8 @@ fn a_panic_in_a_function_leaves_no_frames_behind() {
         assert!(outcome.is_err(), "{call}");
         let vm = &engine.realm().vm;
         assert!(vm.frames.is_empty() && vm.regs.is_empty(), "{call}");
-        let counts = (vm.active_frames, vm.native_depth, vm.stack_weight);
-        assert_eq!(counts, (0, 0, 0), "{call}");
+        let counts = (vm.native_depth, vm.stack_weight);
+        assert_eq!(counts, (0, 0), "{call}");
         let after = engine.eval_script("[1, 2].map((v) => v * 2).join()");
         assert_eq!(after.expect("recovers"), "2,4");
     }
@@ -615,7 +615,8 @@ fn evict(
     let closure = args[0].as_object().expect("closure");
     let payload = vm.heap.header(closure).payload as u32;
     let chunk = vm.heap.closures.get_raw(payload).expect("data").chunk;
-    let evicted = evict_chunk(&mut vm.chunks, chunk.expect("chunk"), &LostStore)?;
+    let chunk = chunk.expect("chunk");
+    let evicted = evict_chunk(&mut vm.chunks, &vm.frames, chunk, &LostStore)?;
     assert!(evicted, "no frame may keep the code between two calls");
     Ok(Value::UNDEFINED)
 }

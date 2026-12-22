@@ -147,9 +147,6 @@ impl<'a> SinglePass<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
-        }
         Ok(base as u8)
     }
 
@@ -167,9 +164,6 @@ impl<'a> SinglePass<'a> {
         let high = reg + 1;
         if high > f.max_regs {
             f.max_regs = high;
-        }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
         }
         Ok(reg as u8)
     }

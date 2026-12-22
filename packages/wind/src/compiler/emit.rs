@@ -87,7 +87,6 @@ pub(crate) struct FuncCtx {
     pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
-    pub max_fast_regs: u16,
     pub scopes: SmallVec<[ScopeFrame; 1]>,
     pub func_scope: usize,
     pub used_scratch: bool,
@@ -160,7 +159,6 @@ impl FuncCtx {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            max_fast_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
             used_scratch: false,
@@ -439,9 +437,6 @@ impl<'a> Compiler<'a> {
         if high > f.max_regs {
             f.max_regs = high;
         }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
-        }
         let _ = span;
         Ok(base as u8)
     }
@@ -473,9 +468,6 @@ impl<'a> Compiler<'a> {
         f.locals_next = high;
         if high > f.max_regs {
             f.max_regs = high;
-        }
-        if high > f.max_fast_regs {
-            f.max_fast_regs = high;
         }
         let _ = span;
         Ok(reg as u8)
@@ -523,6 +515,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.emit_prim_local(PrimKind::Empty, reg, wide_slot, span)
+    }
+
+    /// Declares a `var` in code that has no parameters. Its register holds whatever an earlier
+    /// call left there, and code can read the variable before anything else writes it.
+    pub(crate) fn declare_undefined_var(
+        &mut self,
+        atom: Atom,
+        kind: BindingKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (reg, wide) = self.alloc_local_slot(span)?;
+        self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+        self.emit_undefined_local(reg, wide, span)
     }
 
     pub(crate) fn emit_undefined_local(
@@ -989,10 +994,7 @@ impl<'a> Compiler<'a> {
         };
         crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         verify_chunk_inner(&body)?;
-        let fast_regs = f.max_fast_regs;
         self.cur = f.parent.unwrap_or(0);
-        let id = self.chunks.push(body);
-        self.chunks.set_fast_regs(id, fast_regs);
-        Ok(id)
+        Ok(self.chunks.push(body))
     }
 }

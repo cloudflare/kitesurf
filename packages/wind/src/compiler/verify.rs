@@ -242,7 +242,7 @@ fn verify_ext(
     let b2 = ((payload >> 16) & 0xFF) as u8;
     let atom_idx = payload >> 8;
     match op {
-        ExtOp::Nop | ExtOp::Debugger => {}
+        ExtOp::Nop | ExtOp::Debugger | ExtOp::InitFields => {}
         ExtOp::PushScope => {
             check_reg(arg0 as u8, max)?;
             if b0 != 0xFF {
@@ -313,7 +313,7 @@ fn verify_ext(
             }
             check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
         }
-        ExtOp::DeleteProp | ExtOp::GetSuperProp | ExtOp::GetFieldInit => {
+        ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
             check_index(atom_idx, body.atoms.len(), "atom")?;
         }
