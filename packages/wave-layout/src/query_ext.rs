@@ -152,6 +152,66 @@ fn hits_in_fragment(
     Some((inline, base))
 }
 
+/// Where the content of a fragment starts in the viewport, summed on the way down. It only has to
+/// tell which fragments are nowhere near a point, and `hits_in_fragment` decides about the rest.
+#[derive(Clone, Copy)]
+struct HitOffset {
+    /// `None` below a transform, where every fragment stays a candidate.
+    scrolled: Option<(f64, f64)>,
+    /// The same without any scrolling, for fixed fragments further down.
+    unscrolled: (f64, f64),
+}
+
+struct HitWalk<'a> {
+    tree: &'a FragmentTree,
+    boxes: Option<&'a crate::box_tree::BoxTree>,
+    scroll: &'a ScrollState,
+    point: (f64, f64),
+}
+
+impl HitWalk<'_> {
+    /// How far a sum in `f32` from the fragment up may be from the one in `f64` from the root down.
+    const SLACK: f64 = 8.0;
+
+    /// Whether the point can be in `fragment`, and the offset of its content.
+    fn enter(&self, id: FragmentId, fragment: &Fragment, parent: HitOffset) -> (bool, HitOffset) {
+        let base = if fragment.is_fixed_position() {
+            parent.scrolled.map(|_| parent.unscrolled)
+        } else {
+            parent.scrolled
+        };
+        let is_root = self.tree.root() == Some(id);
+        let sticky = crate::query::own_sticky_shift(self.tree, id, fragment, self.scroll);
+        let border = fragment.border_rect;
+        let dx = f64::from(border.x) + f64::from(sticky.x);
+        let dy = f64::from(border.y) + f64::from(sticky.y);
+        let unscrolled = (parent.unscrolled.0 + dx, parent.unscrolled.1 + dy);
+        let Some((x, y)) = base.filter(|_| self.tree.transform(id).is_none()) else {
+            let scrolled = None;
+            return (true, HitOffset { scrolled, unscrolled });
+        };
+        let (x, y) = (x + dx, y + dy);
+        let near = |at: f64, start: f64, size: f32| {
+            at >= start - Self::SLACK && at <= start + f64::from(size) + Self::SLACK
+        };
+        let is_near = near(self.point.0, x, border.width) && near(self.point.1, y, border.height);
+        let scroll = if is_root || fragment.clips_overflow() {
+            self.scroll.get(id)
+        } else {
+            PhysicalPoint::default()
+        };
+        let scrolled = Some((x - f64::from(scroll.x), y - f64::from(scroll.y)));
+        let is_finite = x.is_finite() && y.is_finite();
+        (
+            is_root || is_near || !is_finite,
+            HitOffset {
+                scrolled,
+                unscrolled,
+            },
+        )
+    }
+}
+
 #[derive(Default)]
 struct FlowOrder {
     blocks: Vec<FragmentId>,
@@ -167,105 +227,132 @@ impl FlowOrder {
     }
 }
 
+/// A stacking context, whether the point can be in its own box, and the offset of its content.
+#[derive(Clone, Copy)]
+struct HitContext {
+    id: FragmentId,
+    is_near: bool,
+    offset: HitOffset,
+}
+
 enum ZeroOrder {
-    Stack(FragmentId),
-    Auto(FragmentId, FlowOrder),
+    Stack(HitContext),
+    Auto(FlowOrder),
 }
 
 #[derive(Default)]
 struct HitBuckets {
-    neg: Vec<(i32, usize, FragmentId)>,
+    neg: Vec<(i32, usize, HitContext)>,
     pos0: Vec<(usize, ZeroOrder)>,
-    pos: Vec<(i32, usize, FragmentId)>,
+    pos: Vec<(i32, usize, HitContext)>,
 }
 
-fn collect_hit_order(
-    tree: &FragmentTree,
-    boxes: Option<&crate::box_tree::BoxTree>,
-    root: FragmentId,
-    out: &mut Vec<FragmentId>,
-) {
-    out.push(root);
-    if tree.get(root).is_some_and(Fragment::skips_contents) {
-        return;
+fn collect_hit_order(walk: &HitWalk<'_>, context: HitContext, out: &mut Vec<FragmentId>) {
+    let HitContext {
+        id: root,
+        is_near,
+        offset,
+    } = context;
+    if is_near {
+        out.push(root);
     }
     let mut buckets = HitBuckets::default();
     let mut flow = FlowOrder::default();
     let mut counter = 0usize;
-    collect_hit_participants(tree, boxes, root, &mut counter, &mut flow, &mut buckets);
+    collect_hit_participants(walk, root, offset, &mut counter, &mut flow, &mut buckets);
     buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
-    for (_, _, id) in buckets.neg {
-        collect_hit_order(tree, boxes, id, out);
+    for (_, _, context) in buckets.neg {
+        collect_hit_order(walk, context, out);
     }
     flow.extend_into(out);
     buckets.pos0.sort_by_key(|(order, _)| *order);
     for (_, entry) in buckets.pos0 {
         match entry {
-            ZeroOrder::Stack(id) => collect_hit_order(tree, boxes, id, out),
-            ZeroOrder::Auto(owner, local) => {
-                out.push(owner);
-                local.extend_into(out);
-            }
+            ZeroOrder::Stack(context) => collect_hit_order(walk, context, out),
+            ZeroOrder::Auto(local) => local.extend_into(out),
         }
     }
     buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
-    for (_, _, id) in buckets.pos {
-        collect_hit_order(tree, boxes, id, out);
+    for (_, _, context) in buckets.pos {
+        collect_hit_order(walk, context, out);
     }
 }
 
 fn collect_hit_participants(
-    tree: &FragmentTree,
-    boxes: Option<&crate::box_tree::BoxTree>,
+    walk: &HitWalk<'_>,
     parent: FragmentId,
+    parent_offset: HitOffset,
     counter: &mut usize,
     flow: &mut FlowOrder,
     buckets: &mut HitBuckets,
 ) {
-    if tree.get(parent).is_some_and(Fragment::skips_contents) {
+    let tree = walk.tree;
+    let Some(owner) = tree.get(parent).filter(|owner| !owner.skips_contents()) else {
         return;
-    }
-    for child in tree.children(parent) {
+    };
+    let mut next = owner.first_child;
+    while let Some(child) = next {
         let Some(fragment) = tree.get(child) else {
-            continue;
+            break;
         };
+        next = fragment.next_sibling;
+        let (is_near, offset) = walk.enter(child, fragment, parent_offset);
         // A generated box can be laid out under a different ancestor. Its source order is still
         // right after its own element, or a tie would put the element's box on top of it.
-        let order = tree
-            .hit_node(child)
-            .map(|node| node.index() as usize * 2)
-            .or_else(|| {
-                let origin = boxes?.pseudo_origin(fragment.box_id)?;
-                Some(origin.index() as usize * 2 + 1)
-            })
-            .unwrap_or(u32::MAX as usize + *counter);
+        let count = *counter;
+        let order = || {
+            tree.hit_node(child)
+                .map(|node| node.index() as usize * 2)
+                .or_else(|| {
+                    let origin = walk.boxes?.pseudo_origin(fragment.box_id)?;
+                    Some(origin.index() as usize * 2 + 1)
+                })
+                .unwrap_or(u32::MAX as usize + count)
+        };
         *counter += 1;
         if fragment.is_stacking_context() {
             let zval = fragment.z_index(tree).unwrap_or(0);
+            let context = HitContext {
+                id: child,
+                is_near,
+                offset,
+            };
             if zval < 0 {
-                buckets.neg.push((zval, order, child));
+                buckets.neg.push((zval, order(), context));
             } else if zval > 0 {
-                buckets.pos.push((zval, order, child));
+                buckets.pos.push((zval, order(), context));
             } else {
-                buckets.pos0.push((order, ZeroOrder::Stack(child)));
+                buckets.pos0.push((order(), ZeroOrder::Stack(context)));
             }
         } else if fragment.is_positioned() {
             let mut local = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut local, buckets);
-            buckets.pos0.push((order, ZeroOrder::Auto(child, local)));
+            collect_hit_participants(walk, child, offset, counter, &mut local, buckets);
+            let mut own = Vec::new();
+            own.extend(is_near.then_some(child));
+            local.extend_into(&mut own);
+            if !own.is_empty() {
+                let blocks = own;
+                let local = FlowOrder {
+                    blocks,
+                    ..FlowOrder::default()
+                };
+                buckets.pos0.push((order(), ZeroOrder::Auto(local)));
+            }
         } else if fragment.is_float() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
-            flow.floats.push(child);
+            collect_hit_participants(walk, child, offset, counter, &mut sub, buckets);
+            flow.floats.extend(is_near.then_some(child));
             sub.extend_into(&mut flow.floats);
         } else if fragment.is_inline_level() {
             let mut sub = FlowOrder::default();
-            collect_hit_participants(tree, boxes, child, counter, &mut sub, buckets);
-            flow.inline.push(child);
+            collect_hit_participants(walk, child, offset, counter, &mut sub, buckets);
+            flow.inline.extend(is_near.then_some(child));
             sub.extend_into(&mut flow.inline);
         } else {
-            flow.blocks.push(child);
-            collect_hit_participants(tree, boxes, child, counter, flow, buckets);
+            flow.blocks.extend(is_near.then_some(child));
+            if fragment.first_child.is_some() {
+                collect_hit_participants(walk, child, offset, counter, flow, buckets);
+            }
         }
     }
 }
@@ -286,8 +373,25 @@ pub(crate) fn hit_candidates<'a>(
     scroll: &'a ScrollState,
 ) -> impl Iterator<Item = HitTestResult> + 'a {
     let mut order = Vec::new();
-    if let Some(root) = tree.root() {
-        collect_hit_order(tree, boxes, root, &mut order);
+    let root = tree.root().and_then(|id| Some((id, tree.get(id)?)));
+    if let Some((id, fragment)) = root {
+        let walk = HitWalk {
+            tree,
+            boxes,
+            scroll,
+            point: (f64::from(hit_point.x), f64::from(hit_point.y)),
+        };
+        let start = HitOffset {
+            scrolled: Some((0.0, 0.0)),
+            unscrolled: (0.0, 0.0),
+        };
+        let (is_near, offset) = walk.enter(id, fragment, start);
+        let context = HitContext {
+            id,
+            is_near,
+            offset,
+        };
+        collect_hit_order(&walk, context, &mut order);
     }
     order
         .into_iter()
