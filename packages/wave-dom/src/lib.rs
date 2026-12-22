@@ -42,7 +42,7 @@ use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 
-use arena::ChunkedArena;
+use arena::{ChunkedArena, NodeArena};
 use child_changes::ChildPlace;
 use cssparser::Parser as CssParser;
 pub use element::{
@@ -209,6 +209,7 @@ pub struct TreeLinks {
     pub kind: NodeKind,
     pub flags: u8,
     pub generation: u8,
+    pub(crate) vacant: bool,
 }
 
 impl Default for TreeLinks {
@@ -222,6 +223,7 @@ impl Default for TreeLinks {
             kind: NodeKind::Document,
             flags: 0,
             generation: 1,
+            vacant: false,
         }
     }
 }
@@ -554,7 +556,9 @@ pub(crate) struct AuthorSheetEntry {
 
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
 pub struct Document {
-    pub(crate) nodes: ChunkedArena<TreeLinks>,
+    pub(crate) nodes: NodeArena,
+    // Element, text and shadow slots carry no generation: every access starts from a live node
+    // whose generation `links()` checks, and iterators skip vacant slots.
     pub(crate) elements: ChunkedArena<ElementData>,
     pub(crate) text_spans: ChunkedArena<TextSpan>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
@@ -626,7 +630,7 @@ impl Document {
     /// Create a new document with an explicit base URL and viewport.
     pub fn with_base_url(base_url: Url, viewport: Viewport) -> Self {
         init_style_prefs();
-        let mut nodes = ChunkedArena::new();
+        let mut nodes = NodeArena::new();
         let root_index = nodes.alloc(TreeLinks::new(NodeKind::Document));
         let root = NodeId::from_index(root_index).expect("root node index must fit");
         let url_extra_data = UrlExtraData::from(base_url.clone());
@@ -1580,8 +1584,8 @@ impl Document {
 
     /// Return the live node id at arena `index`, including its generation.
     pub(crate) fn node_id_at(&self, index: u32) -> Option<NodeId> {
-        let generation = self.nodes.generation(index)?;
-        NodeId::from_parts(index, generation)
+        let links = self.nodes.get(index)?;
+        NodeId::from_parts(index, links.generation)
     }
 
     fn set_node_flags(&mut self, node: NodeId, bits: u8) {
