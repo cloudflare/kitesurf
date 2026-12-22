@@ -737,7 +737,9 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub(crate) entry: Entry,
-    pub source_url: Option<String>,
+    /// All functions of a script share it.
+    /// A bundle has tens of thousands of them.
+    pub source_url: Option<std::sync::Arc<str>>,
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,
