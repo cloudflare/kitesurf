@@ -926,12 +926,8 @@ impl WaveDoc {
                 }
             }
             let changed = self.dom.set_container_sizes(&entries);
-            if changed.is_empty() {
+            if !self.dom.restyle_for_container_sizes(&changed) {
                 break;
-            }
-            for node in changed {
-                self.dom
-                    .set_restyle_hint(node, RestyleHint::restyle_subtree());
             }
             let _ = self.resolve_style(now);
             self.layout_only();

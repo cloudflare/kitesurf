@@ -102,7 +102,6 @@ thread_local! {
     static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
     static QUERY_LIGHT_TREE: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static SIZE_CONTAINER_NODES: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static RESTYLED_ITEMS: RefCell<Vec<(NodeId, Option<ServoArc<ComputedValues>>)>> =
         const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
@@ -1513,6 +1512,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         if display.is_contents() {
             return euclid::default::Size2D::new(None, None);
         }
+        crate::size_containers::note_size_lookup();
         let doc = self.doc();
         let node = self.node_id();
         let (width, height) = doc.container_size(node).unwrap_or((0.0, 0.0));
@@ -1711,7 +1711,11 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let has_font_hint = data
             .hint
             .intersects(RestyleHint::RESTYLE_IF_AFFECTED_BY_WM_OR_ANCESTOR_FONT);
+        crate::size_containers::begin_element();
         recalc_style_at(self, context, element, &mut data, note_child);
+        let node_id = element.node_id();
+        let (old_primary, new_primary) = (old_styles.get_primary(), data.styles.get_primary());
+        crate::size_containers::end_element(node_id, old_primary, new_primary);
         let bits = data.damage.bits();
         let layout_changed =
             !had_style || (bits & !ServoRestyleDamage::RECALCULATE_OVERFLOW.bits()) != 0;
@@ -1724,12 +1728,6 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let new_first_line = data.styles.pseudos.get(&PseudoElement::FirstLine).cloned();
         let first_line_changed =
             first_line_style_changed(old_first_line.as_deref(), new_first_line.as_deref());
-        let is_container = primary.is_some_and(|style| {
-            style
-                .get_box()
-                .get_container_type()
-                .is_size_container_type()
-        });
         let is_item = |style: Option<&ServoArc<ComputedValues>>| {
             style.is_some_and(|style| style.get_box().display.is_list_item())
         };
@@ -1766,7 +1764,6 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .any(|(old, new)| fragment_state_changed(old, new));
         let paint_changed =
             bits != 0 || !had_style || old_fixed_bg != new_fixed_bg || first_line_changed;
-        let node_id = element.node_id();
         data.clear_restyle_flags_and_damage();
         drop(data);
         if layout_changed {
@@ -1791,9 +1788,6 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         }
         if old_fixed_bg != new_fixed_bg {
             BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(true));
-        }
-        if is_container {
-            SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().push(node_id));
         }
         if is_restyled_item {
             let old_primary = old_styles.get_primary().cloned();
@@ -2045,7 +2039,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
     RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
     BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
-    SIZE_CONTAINER_NODES.with(|nodes| nodes.borrow_mut().clear());
+    crate::size_containers::begin_traversal();
     RESTYLED_ITEMS.with(|items| items.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
@@ -2226,8 +2220,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let any_counters = RESTYLE_COUNTERS_CHANGED.with(|flag| flag.replace(false));
     let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
     let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
-    let containers = SIZE_CONTAINER_NODES.with(|nodes| std::mem::take(&mut *nodes.borrow_mut()));
-    doc.note_size_containers(&containers);
+    doc.finish_container_traversal();
     {
         let mut sets = sets.write();
         for set in sets.values_mut() {

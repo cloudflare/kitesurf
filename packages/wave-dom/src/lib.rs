@@ -15,6 +15,7 @@ pub mod flat_tree;
 pub mod parse;
 mod presentational_hints;
 mod simple_query;
+mod size_containers;
 mod style_snapshot;
 pub mod stylo_bridge;
 pub mod text_buf;
@@ -383,9 +384,7 @@ pub(crate) struct RareDocumentData {
     pub dark_color_scheme: bool,
     pub terminal_ua: bool,
     pub preserve_damage: bool,
-    pub has_size_container: bool,
-    pub size_container_nodes: Vec<NodeId>,
-    pub container_sizes: FxHashMap<NodeId, (f32, f32)>,
+    pub(crate) size_containers: size_containers::SizeContainers,
     pub background_attachment_changed: bool,
 }
 
@@ -430,9 +429,7 @@ impl Default for RareDocumentData {
             dark_color_scheme: false,
             terminal_ua: false,
             preserve_damage: false,
-            has_size_container: false,
-            size_container_nodes: Vec::new(),
-            container_sizes: FxHashMap::default(),
+            size_containers: size_containers::SizeContainers::default(),
             background_attachment_changed: false,
         }
     }
@@ -2536,74 +2533,6 @@ impl Document {
     }
 
     /// Record that the style pass saw these elements as size containers.
-    pub(crate) fn note_size_containers(&mut self, nodes: &[NodeId]) {
-        if nodes.is_empty() {
-            return;
-        }
-        let rare = self.rare_doc_mut();
-        rare.has_size_container = true;
-        for &node in nodes {
-            if !rare.size_container_nodes.contains(&node) {
-                rare.size_container_nodes.push(node);
-            }
-        }
-    }
-
-    /// Whether any element has been styled as a size query container.
-    pub fn has_size_container(&self) -> bool {
-        self.rare_doc
-            .as_deref()
-            .is_some_and(|rare| rare.has_size_container)
-    }
-
-    /// Live size container nodes whose computed style is still a size container.
-    pub fn size_container_nodes(&self) -> Vec<NodeId> {
-        let Some(rare) = self.rare_doc.as_deref() else {
-            return Vec::new();
-        };
-        rare.size_container_nodes
-            .iter()
-            .copied()
-            .filter(|&node| {
-                self.primary_styles(node).is_some_and(|style| {
-                    style
-                        .get_box()
-                        .get_container_type()
-                        .is_size_container_type()
-                })
-            })
-            .collect()
-    }
-
-    /// Update the laid-out sizes of query containers, returning nodes whose size changed.
-    pub fn set_container_sizes(&mut self, sizes: &[(NodeId, f32, f32)]) -> Vec<NodeId> {
-        let mut next: FxHashMap<NodeId, (f32, f32)> =
-            sizes.iter().map(|&(node, w, h)| (node, (w, h))).collect();
-        let Some(rare) = self.rare_doc.as_deref_mut() else {
-            return Vec::new();
-        };
-        let mut changed = Vec::new();
-        for (&node, &size) in &next {
-            if rare.container_sizes.get(&node) != Some(&size) {
-                changed.push(node);
-            }
-        }
-        for &node in rare.container_sizes.keys() {
-            if !next.contains_key(&node) {
-                changed.push(node);
-            }
-        }
-        std::mem::swap(&mut rare.container_sizes, &mut next);
-        changed
-    }
-
-    /// Laid-out content size recorded for query container `node`.
-    pub fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        self.rare_doc
-            .as_deref()
-            .and_then(|rare| rare.container_sizes.get(&node).copied())
-    }
-
     /// Consume whether any element's fixed background attachment presence changed.
     pub fn take_background_attachment_changed(&mut self) -> bool {
         self.rare_doc

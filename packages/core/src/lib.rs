@@ -1694,11 +1694,8 @@ fn settle_container_queries(doc: &mut crate::wave_doc::WaveDoc, now: f64) -> (Da
             break;
         }
         let repeats = history.record(doc, &changed);
-        for node in changed {
-            doc.dom.set_restyle_hint(
-                node,
-                ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
-            );
+        if !doc.dom.restyle_for_container_sizes(&changed) {
+            break;
         }
         let _ = doc.resolve_style_only(now);
         damage = damage.union(doc.last_resolve_damage);
