@@ -1,0 +1,397 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A `switch` with constant cases looks the value up in a table. It has to choose the same
+//! clause as comparing the value with one case after the other, which these tests do as well.
+
+use super::{compile_source, eval_both, run_with};
+use crate::compiler::bytecode::{ChunkBody, Opcode, decode_bx, decode_op, encode_abx};
+use crate::compiler::{deserialize_chunk, instruction_words, serialize_chunk, verify_chunk};
+use crate::value::{ChunkId, Value};
+use crate::{DefaultHost, Engine};
+
+/// Runs a script in both compilers, and once more with every function compiled when it is first
+/// called.
+#[track_caller]
+fn check(source: &str, expected: &str) {
+    assert_eq!(eval_both(source), expected, "{source}");
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let lazy = engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    assert_eq!(lazy, expected, "lazy: {source}");
+}
+
+fn body_named(source: &str, name: &str) -> ChunkBody {
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some(name))
+        .unwrap_or_else(|| panic!("no function {name}"))
+        .clone()
+}
+
+fn ops(body: &ChunkBody) -> Vec<Opcode> {
+    let mut ops = Vec::new();
+    let mut pc = 0;
+    while let Some(&word) = body.code.get(pc) {
+        ops.push(decode_op(word));
+        pc += instruction_words(word);
+    }
+    ops
+}
+
+fn count(ops: &[Opcode], op: Opcode) -> usize {
+    ops.iter().filter(|&&other| other == op).count()
+}
+
+const VALUES: &str =
+    "[0, -0, 1, 2, 3, 7, -1, 1.5, 0.1 + 0.2, 65536, 4294967296, -2147483648, 1e300,
+    NaN, Infinity, '', '0', '1', 'a', 'b', 'ab', 'a' + (0, 'b'), 'xaby'.slice(1, 3), 'length',
+    ['len', 'gth'].join(''), 'caf\\u00e9', 'caf' + String.fromCharCode(233), '\\u03b1', '\\ud800',
+    true, false, null, undefined, {}, [1], ['a'], Symbol.iterator, 1n, 0n,
+    { toString() { throw 'called' }, valueOf() { throw 'called' } }]";
+
+#[test]
+fn a_table_chooses_like_a_chain_of_tests() {
+    let lists = [
+        "0, 1, 2, 3",
+        "3, 1, 0, 2, 1, 7",
+        "'a', 'b', 'ab', 'length'",
+        "1, '1', true, null, undefined, 0, '0', '', false",
+        "-0, -1, 1.5, 65536, 4294967296, -2147483648, 1e300",
+        "0.30000000000000004, 0.3, 'a', 100, 356, 612, 868",
+        "'caf\\u00e9', '\\u03b1', '\\ud800', '\\udc00', 'x', 'y'",
+        "0, 256, 512, 768, 1024, 65536, 131072, 'a', 'b', 'ab'",
+    ];
+    for list in lists {
+        let cases: String = list
+            .split(", ")
+            .enumerate()
+            .map(|(index, case)| format!("case {case}: return {index}; "))
+            .collect();
+        // Only the AST compiler takes array spread, so the second form always runs there. The
+        // first one also runs in the single-pass compiler if that accepts it.
+        for prefix in ["", "[...[]]; "] {
+            let source = format!(
+                "{prefix}function table(v) {{ switch (v) {{ {cases} default: return -1 }} }}
+                 function chain(v) {{ var all = [{list}];
+                     for (var i = 0; i < all.length; i++) {{ if (all[i] === v) return i; }}
+                     return -1; }}
+                 var values = {VALUES}, wrong = [];
+                 for (var i = 0; i < values.length; i++) {{
+                     if (table(values[i]) !== chain(values[i])) wrong.push(i); }}
+                 wrong.length + ':' + wrong.join()"
+            );
+            check(&source, "0:");
+        }
+    }
+}
+
+#[test]
+fn clauses_run_in_order_wherever_the_default_is() {
+    let clauses = [
+        "case 1: log += 'a';",
+        "case 2: log += 'b'; break;",
+        "case 3:",
+        "case 4: log += 'c';",
+    ];
+    for position in 0..=clauses.len() {
+        let mut all = clauses.to_vec();
+        all.insert(position, "default: log += 'd';");
+        let table = all.join(" ");
+        // A call is no constant, so this one compares with one case after the other, as every
+        // `switch` did before there were tables.
+        let chain = table
+            .replace("case ", "case same(")
+            .replace(':', "):")
+            .replace("default)", "default");
+        for prefix in ["", "[...[]]; "] {
+            let source = format!(
+                "{prefix}var log; function same(v) {{ return v; }}
+                 function table(v) {{ log = ''; switch (v) {{ {table} }} return log; }}
+                 function chain(v) {{ log = ''; switch (v) {{ {chain} }} return log; }}
+                 var wrong = [];
+                 for (var i = 0; i < 7; i++) {{
+                     if (table(i) !== chain(i)) wrong.push(i + table(i) + chain(i)); }}
+                 wrong.join()"
+            );
+            check(&source, "");
+        }
+    }
+}
+
+#[test]
+fn other_tests_run_after_the_constants_above_them() {
+    let source = "var log; function t(v) { log.push(v); return v; }
+        function f(v) { log = []; switch (v) {
+            case 1: case 2: case 3: case 4: case 'a': return log + '|low';
+            case t(5): return log + '|five';
+            case 6: case 5: case 'b': case 'c': case 'd': return log + '|high';
+            case t(1): return log + '|never';
+            case 7: return log + '|seven';
+            default: return log + '|none'; } }
+        [f(1), f('a'), f(5), f(6), f('d'), f(7), f(8), f('5')].join(' ')";
+    let expected = "|low |low 5|five 5|high 5|high 5,1|seven 5,1|none 5,1|none";
+    check(source, expected);
+    check(&format!("[...[]]; {source}"), expected);
+    let thrown = "function f(v) { switch (v) { case 1: case 2: case 3: case 4: return 'found';
+        case (() => { throw 'reached' })(): case 5: return 'later' } }
+        const out = [f(3)]; try { f(5) } catch (e) { out.push(e) } out.join()";
+    check(thrown, "found,reached");
+}
+
+#[test]
+fn the_first_of_two_equal_cases_counts() {
+    let source = "function f(v) { var log = ''; switch (v) {
+            case 1: log += 'a'; case 'x': log += 'b'; case 1.0: log += 'c'; break;
+            case 'x': log += 'd'; case 0: log += 'e'; case -0: log += 'f'; }
+            return log; }
+        [f(1), f('x'), f(0), f(-0), f(2)].join()";
+    check(source, "abc,bc,ef,ef,");
+    check(&format!("[...[]]; {source}"), "abc,bc,ef,ef,");
+}
+
+#[test]
+fn names_and_expressions_can_be_constants() {
+    let source = "[...[]]; const ONE = 1, TWO = ONE + 1; let three = 3; var undef;
+        function outer() { const A = 10, B = A * 2;
+            return (v) => { switch (v) {
+                case A: return 'A'; case B: return 'B'; case -1: return 'minus';
+                case 1 << 4: return 'shift'; case 'x' + 'y': return 'text';
+                case void 0: return 'void'; case (('p')): return 'parens';
+                case NaN: return 'NaN'; case 0 / 0: return 'nan';
+                case three: return 'variable'; case !0: return 'yes';
+                case ONE: return 'one'; } return 'none' } }
+        const f = outer();
+        [10, 20, -1, 16, 'xy', undefined, 'p', NaN, 3, true, 1, 2].map(f).join()";
+    check(
+        source,
+        "A,B,minus,shift,text,void,parens,none,variable,yes,one,none",
+    );
+    let shadowed = "[...[]]; const f = (v, undefined) => { switch (v) {
+            case 1: case 2: case 3: case 4: return 'number';
+            case undefined: return 'shadow' } return 'none' };
+        [f(5, 5), f(void 0, 5), f(4, 5)].join()";
+    check(shadowed, "shadow,none,number");
+}
+
+#[test]
+fn texts_are_found_by_what_they_say() {
+    let long = "x".repeat(500);
+    let source = format!(
+        "function f(v) {{ switch (v) {{
+            case 'one': return 1; case 'three': return 3; case 'q': return 'q';
+            case '{long}': return 'long'; case '': return 'empty'; default: return 0 }} }}
+         var source = 'zero one two three q', rope = '';
+         for (var i = 0; i < 500; i++) rope += 'x';
+         var out = source.split(' ').map(f);
+         out.push(f(source.slice(5, 8)), f('th' + 'ree'.slice(0)), f(rope), f(rope + 'x'));
+         out.push(f(rope.slice(1)), f(String.fromCharCode(113)), f(source[19]));
+         out.push(f(''.concat()), f(new String('one')));
+         for (var i = 0; i < 3; i++) out.push(f(['o', 'n', 'e'].join('')));
+         out.join()"
+    );
+    let expected = "0,1,0,3,q,1,3,long,0,0,q,q,empty,0,1,1,1";
+    check(&source, expected);
+    check(&format!("[...[]]; {source}"), expected);
+}
+
+#[test]
+fn declarations_in_clauses_keep_their_scope() {
+    let source = "[...[]]; function f(v) { const seen = [];
+            for (let i = 0; i < 2; i++) switch (v + i) {
+            case 0: seen.push(() => x);
+            case 1: let x = 'x' + i; seen.push(() => x); break;
+            case 2: try { x } catch (e) { seen.push(() => e.name) } break;
+            case 3: { let x = 'inner'; seen.push(() => x) }
+            case 4: seen.push(() => typeof g); function g() {} }
+            return seen.map((read) => read()).join('-') }
+        [f(0), f(1), f(3)].join()";
+    check(source, "x0-x0-x1,x0-ReferenceError,inner-function-function");
+}
+
+#[test]
+fn jumps_leave_the_statement_they_name() {
+    let source = "[...[]]; function f(limit) { let log = '';
+        outer: for (let i = 0; i < limit; i++) {
+            for (let j = 0; ; j++) { switch (j) {
+                case 0: log += i; continue;
+                case 1: if (i === 1) continue outer; break;
+                case 2: log += 'b'; break;
+                case 3: if (i === 3) break outer; else continue outer;
+                case 4: log += 'never'; } log += '.'; } }
+        block: { switch (limit) { case 5: case 6: case 7: case 8: break block; } log += '!'; }
+        return log }
+        [f(3), f(8)].join()";
+    check(source, "0.b.12.b.!,0.b.12.b.3.b.");
+}
+
+#[test]
+fn functions_that_pause_go_on_in_their_clause() {
+    let source = "[...[]]; function* g(v) { switch (v) {
+            case 'a': yield 1; case 'b': const got = yield 2; yield got; break;
+            case yield 'test': yield 'matched'; break;
+            case 'c': yield 3; case 'd': case 'e': case 'f': yield 4; return 5;
+            default: yield 'default' } return 'end' }
+        const run = (v, ...sent) => { const it = g(v), out = []; let step = it.next();
+            while (!step.done) { out.push(step.value); step = it.next(sent.shift()) }
+            return out.concat(step.value).join('') };
+        [run('a', 0, 'got'), run('b', 'x'), run('c'), run('z', 'z'), run('y')].join()";
+    check(
+        source,
+        "12gotend,2xend,test345,testmatchedend,testdefaultend",
+    );
+}
+
+#[test]
+fn a_constructor_can_choose_after_calling_its_parent() {
+    let source = "class A {} class B extends A { field = 'f'; constructor(v) {
+            if (v !== 'skip') super(); else { super(); this.skipped = 1 }
+            switch (v) { case 'one': this.v = 1; break; case 'two': this.v = 2; break;
+                case 'three': case 'skip': this.v = 3; break; default: this.v = this.field } } }
+        ['one', 'two', 'three', 'skip', 'x'].map((v) => new B(v).v + new B(v).field).join()";
+    check(source, "1f,2f,3f,3f,ff");
+}
+
+#[test]
+fn a_table_is_one_instruction() {
+    let source = "function f(v) { switch (v) {
+        case 1: return 1; case 2: return 2; case 90: return 3; case 'a': return 4 } }";
+    let used = ops(&body_named(source, "f"));
+    assert_eq!(used[0], Opcode::Switch, "{used:?}");
+    for op in [Opcode::StrictEq, Opcode::JmpIfTrue, Opcode::CmpJmp] {
+        assert_eq!(count(&used, op), 0, "{used:?}");
+    }
+    let source = "function f(v, w) { switch (v) {
+        case 1: return 1; case 'a': return 2; case w: return 3; case null: return 4 } }";
+    let few = ops(&body_named(source, "f"));
+    let tests = &few[1..5];
+    let expected = [
+        Opcode::CmpImmJmp,
+        Opcode::CmpConstJmp,
+        Opcode::CmpJmp,
+        Opcode::CmpPrimJmp,
+    ];
+    assert_eq!(tests, expected, "{few:?}");
+}
+
+#[test]
+fn the_single_pass_compiler_uses_a_table_too() {
+    let source = "function f(v) { switch (v) { case 'one': return 1; case 'two': return 2;
+            case 'three': return 3; default: v = 'd'; case 'four': return v } }
+        f('one') + f('two') + f('three') + f('four') + f('five')";
+    assert_eq!(run_with(source, true).as_deref(), Some("6fourd"));
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    crate::compiler::single_pass::try_compile_script_single_pass(
+        source,
+        &mut vm.heap,
+        &mut vm.atoms,
+        &mut vm.chunks,
+    )
+    .expect("accepted")
+    .expect("compiled");
+    let tables = (1..=vm.chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| vm.chunks.get(ChunkId::new(raw))?.as_resident())
+        .filter(|body| vm.atoms.resolve(body.name) == Some("f"))
+        .map(|body| count(&ops(body), Opcode::Switch))
+        .sum::<usize>();
+    assert_eq!(tables, 1);
+}
+
+#[test]
+fn a_very_long_list_of_cases_works() {
+    // The second list needs two tables, since one cannot hold more than 32,768 cases. A value
+    // from the end of it has to miss in the first table.
+    for (cases, quote) in [(3_000, "'"), (33_000, "")] {
+        let clauses: String = (0..cases)
+            .map(|case| format!("case {quote}{case}{quote}:return {case};"))
+            .collect();
+        let last = cases - 1;
+        let calls = [0, 1, 777, last, cases].map(|case| format!("f({quote}{case}{quote})"));
+        let source = format!(
+            "[...[]]; function f(v) {{ switch (v) {{ {clauses} }} return 'none' }} [{}].join()",
+            calls.join(",")
+        );
+        let expected = format!("0,1,777,{last},none");
+        assert_eq!(run_with(&source, false), Some(expected));
+    }
+}
+
+#[test]
+fn the_verifier_checks_tables() {
+    let source = "function f(v) { switch (v) { case 1: case 2: case 'a': case 'b': return 1 } }";
+    let good = body_named(source, "f");
+    verify_chunk(&good).expect("table verifies");
+    let at = good
+        .code
+        .iter()
+        .position(|&word| decode_op(word) == Opcode::Switch)
+        .expect("Switch");
+    let slots = usize::from(decode_bx(good.code[at])) + 1;
+    let first = good.code[at + 1] as usize;
+    let damage: [&dyn Fn(&mut ChunkBody); 5] = [
+        &|body| body.code[at] = encode_abx(Opcode::Switch, 200, slots as u16 - 1),
+        &|body| body.code[at] = encode_abx(Opcode::Switch, 1, slots as u16 - 2),
+        &|body| body.code[at + 1] = body.consts.len() as u32,
+        &|body| body.code[at + 2 + slots] = encode_abx(Opcode::LoadSmi, 1, 0),
+        &|body| body.consts[first] = Value::from_f64(f64::NAN),
+    ];
+    for (index, apply) in damage.iter().enumerate() {
+        let mut bad = good.clone();
+        apply(&mut bad);
+        assert!(verify_chunk(&bad).is_err(), "damage {index}");
+    }
+    let restored = deserialize_chunk(&serialize_chunk(&good)).expect("restored");
+    assert_eq!((restored.code, restored.consts), (good.code, good.consts));
+}
+
+/// Jumps to another jump go where that one goes. These two must not, when it goes back, because
+/// they count no rounds: the loop would never notice that its budget is used up.
+#[test]
+fn a_loop_through_a_table_or_a_text_counts_its_rounds() {
+    for body in [
+        "switch (v) { case 1: continue; case 2: case 3: case 4: return 1 }",
+        "switch (v) { case 'a': case 'b': case 'c': case 'd': return 1 }",
+        "if (v === 'a') return 1",
+        "if (v !== 'a') continue; return 1",
+    ] {
+        for prefix in ["", "[...[]]; "] {
+            let mut engine = Engine::new().expect("engine");
+            engine.realm_mut().vm.reset_fuel(1_000);
+            let source = format!("{prefix}function f(v) {{ while (true) {{ {body} }} }} f(1)");
+            assert!(engine.eval_script(&source).is_err(), "{source}");
+            assert_eq!(engine.realm().vm.fuel, 0, "{source}");
+        }
+    }
+}
+
+#[test]
+fn tables_survive_collections() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let mut run = |source: &str| {
+        let result = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        result
+    };
+    run("globalThis.node = { type: 'Identifier' };
+         globalThis.f = (n) => { switch (n.type) {
+             case 'Literal': return 1; case 'Identifier': return 2;
+             case 'Program': return 3; case 'Property': return 4 } return 0 };
+         globalThis.g = (n) => { switch (n.type) {
+             case 'Program': return 1; case 'Property': return 2;
+             case 'Literal': return 3; case 'Identifier': return 4 } return 0 }; 0");
+    assert_eq!(run("f(node)"), "2");
+    let changed = "node.type = 'Prop' + 'erty'; [f(node), g(node)].join()";
+    assert_eq!(run(changed), "4,2");
+    let fresh = "[f({ type: 'Program' }), g({ type: 'Identifier' }), g({})].join()";
+    assert_eq!(run(fresh), "3,4,0");
+}

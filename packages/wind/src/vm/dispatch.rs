@@ -9,6 +9,7 @@ use crate::compiler::bytecode::{
     PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op,
     decode_sbx, decode_sjx,
 };
+use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
@@ -20,7 +21,10 @@ use super::dispatch_cold::{
     write_upval_slow,
 };
 use super::call::fast_return;
-use super::compare_jumps::{compare_slow, compare_values, is_prim, second_word};
+use super::compare_jumps::{
+    compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims, second_word,
+    word_after,
+};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
@@ -199,7 +203,7 @@ impl Vm {
                 }
                 Opcode::LoadConst => {
                     let a = decode_a(word);
-                    let value = pin.const_at(decode_bx(word));
+                    let value = pin.const_at(usize::from(decode_bx(word)));
                     pin.set_reg(usize::from(a), value);
                 }
                 Opcode::LoadSmi => {
@@ -715,7 +719,7 @@ impl Vm {
                     let b = decode_b(word);
                     let sub = decode_c(word);
                     let payload = second_word(ipc);
-                    let constant = pin.const_at(payload as u16);
+                    let constant = pin.const_at(payload as usize);
                     let operand = pin.reg(usize::from(b));
                     let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
                         (constant, operand)
@@ -802,6 +806,31 @@ impl Vm {
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
                 }
+                Opcode::CmpConstJmp => {
+                    let left = pin.reg(usize::from(decode_a(word)));
+                    let right = pin.const_at(usize::from(decode_bx(word)));
+                    let payload = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    let equal = left.to_bits() == right.to_bits()
+                        || ((left.is_string() || left.is_f64())
+                            && equals_constant(self, left, right));
+                    if equal == (payload & JUMP_WHEN_TRUE != 0) {
+                        pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
+                    }
+                }
+                Opcode::Switch => {
+                    let value = pin.reg(usize::from(decode_a(word)));
+                    let mask = u32::from(decode_bx(word));
+                    let first = second_word(ipc);
+                    let mut slot = case_hash(&self.heap.strings, value) & mask;
+                    if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
+                        slot = find_clause(self, first, mask, value);
+                    }
+                    let distance = decode_sjx(word_after(ipc, 2 + slot));
+                    pc = ipc.wrapping_add(3 + slot as usize);
+                    pc = pc.wrapping_offset(distance as isize);
+                }
+                Opcode::LoadPrims => load_prims(self, word),
                 Opcode::CompileLazy => {
                     let Some(compiled) =
                         super::lazy::lazy_op(self, second_word(ipc), pin.index(ipc))

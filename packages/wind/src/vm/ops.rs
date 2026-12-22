@@ -873,8 +873,8 @@ fn type_name(vm: &mut Vm, index: usize) -> Value {
     if let Some(value) = vm.type_names[index] {
         return value;
     }
-    let text = TYPE_NAMES[index].as_bytes();
-    let value = Value::from_string(vm.heap.strings.intern_latin1(text));
+    let text: Vec<u16> = TYPE_NAMES[index].encode_utf16().collect();
+    let value = Value::from_string(vm.heap.strings.literal(&text));
     vm.type_names[index] = Some(value);
     value
 }

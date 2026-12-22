@@ -8,7 +8,7 @@
 use super::numeric_code::{ALL_ON, assert_round, body_named, ops_in};
 use super::{compile_source, instruction_words};
 use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, Opcode, PrimKind, decode_a, decode_b, decode_bx, decode_c, decode_op,
+    ChunkBody, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
 };
 
 fn function(source: &str) -> ChunkBody {
@@ -68,14 +68,7 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
         ("if (o instanceof p) s++", &[Ext, JmpIfFalse, UpdateNumeric]),
         (
             "if (typeof o[i % 3] === 'object') s++",
-            &[
-                BinaryConst,
-                GetElem,
-                Ext,
-                LoadConst,
-                EqJmpFalse,
-                UpdateNumeric,
-            ],
+            &[BinaryConst, GetElem, Ext, CmpConstJmp, UpdateNumeric],
         ),
         (
             "{ const { a, b, c } = o; s += a + b + c }",
@@ -167,40 +160,5 @@ fn short_methods_do_only_what_they_say() {
         let body = function(&format!("function f{source}"));
         let ops = ops_in(&body, 0..body.code.len());
         assert!(!ALL_ON || ops == expected, "{source}: {}", listing(&body));
-    }
-}
-
-/// A call leaves the registers as they are, so a function writes `undefined` to every `var`.
-/// Beyond the ordinary registers, that takes a second instruction, which is a slow one.
-#[test]
-fn each_variable_gets_one_initial_value() {
-    for (count, expected) in [
-        (0, (0, 0)),
-        (3, (3, 0)),
-        (60, (60, 0)),
-        (
-            100,
-            if crate::tuning::MANY_LOCALS {
-                (100, 0)
-            } else {
-                (100, 37)
-            },
-        ),
-    ] {
-        let names: Vec<String> = (0..count).map(|n| format!("v{n}")).collect();
-        let declared = match count {
-            0 => String::new(),
-            _ => format!("var {};", names.join(",")),
-        };
-        let body = function(&format!("function f() {{ {declared} return 1 }}"));
-        let (mut loads, mut wide, mut pc) = (0, 0, 0);
-        while let Some(&word) = body.code.get(pc) {
-            let undefined = decode_bx(word) == PrimKind::Undefined as u16;
-            loads += usize::from(decode_op(word) == Opcode::LoadPrim && undefined);
-            let stores = decode_a(word) == ExtOp::SetWideLocal as u8;
-            wide += usize::from(decode_op(word) == Opcode::Ext && stores);
-            pc += instruction_words(word);
-        }
-        assert_eq!((loads, wide), expected, "{count}: {}", listing(&body));
     }
 }

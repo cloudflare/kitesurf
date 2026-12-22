@@ -11,7 +11,7 @@ use crate::compiler::bytecode::{Opcode, decode_op};
 const SETUP: &str = "const log = []; const v = (name, value) => { log.push(name); return value };
     const values = [0, 1, NaN, '', 'a', null, undefined, {}, -0, 2, true, false, 1.5, 1n, '1'];";
 
-const CONDITIONS: [&str; 44] = [
+const CONDITIONS: [&str; 58] = [
     "A && B",
     "A || B",
     "!A",
@@ -56,6 +56,20 @@ const CONDITIONS: [&str; 44] = [
     "!(A >= 1) || B <= 1",
     "A < 1 || B === 1",
     "!(A === 1) && !(B < 2)",
+    "A === 'a'",
+    "A !== 'a' || B",
+    "!('1' === A) && C",
+    "A === '' || B === 'a'",
+    "A === 1.5",
+    "-1.5 !== A && B === 1.5",
+    "A === -1 || B",
+    "A !== 70000 && B",
+    "A === -0",
+    "A !== -0 || B === 0",
+    "A === 0 / 0",
+    "typeof A === 'string'",
+    "'number' == typeof A || B",
+    "typeof A != 'object' && typeof B !== 'undefined'",
 ];
 
 #[test]
@@ -154,6 +168,41 @@ fn a_test_against_a_constant_is_one_instruction() {
             || *op == Opcode::EqJmpFalseImm),
         "{ops:?}"
     );
+}
+
+#[test]
+fn a_test_against_a_text_is_one_instruction() {
+    let source = "[...[]]; function f(a) {
+        if (a === 'x') return; if ('y' !== a) return; if (a === 1.5) return; if (a !== -1) return;
+        if (typeof a == 'string') return; if ('object' !== typeof a) return }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some("f"))
+        .expect("f");
+    let (mut ops, mut pc) = (Vec::new(), 0);
+    while let Some(&word) = body.code.get(pc) {
+        ops.push(decode_op(word));
+        pc += instruction_words(word);
+    }
+    ops.retain(|op| !matches!(op, Opcode::Return | Opcode::LoadPrim));
+    let tests = ops.iter().filter(|&&op| op == Opcode::CmpConstJmp).count();
+    let typeofs = 2;
+    assert_eq!((tests, ops.len()), (6, 6 + typeofs), "{ops:?}");
+}
+
+#[test]
+fn equal_texts_are_equal_whatever_they_are_made_of() {
+    let source = "const same = (v) => { if (v === 'same') return 1; return 0 };
+        const other = (v) => { let n = 0; do n++; while (v !== 'same' && n < 3); return n };
+        const texts = ['same', 'sa' + 'me'.slice(0), 'the same'.slice(4), ['s', 'ame'].join(''),
+            String.fromCharCode(115) + 'ame', 'some', 'SAME', 'samey', 5, null, { v: 'same' }];
+        texts.map(same).join('') + texts.map(other).join('')";
+    for prefix in ["", "[...[]]; "] {
+        let result = crate::eval_fresh(&format!("{prefix}{source}")).expect("eval");
+        assert_eq!(result, "1111100000011111333333");
+    }
 }
 
 #[test]

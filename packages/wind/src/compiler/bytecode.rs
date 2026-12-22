@@ -110,6 +110,15 @@ pub enum Opcode {
     /// `(b + c) | 0` or `(b + c) & 255`, also with `-` or a constant `c`. The second word is a
     /// `WrapOperand`.
     AddWrap = 67,
+    /// Finds the clause of a value among constant cases. The second word is the place of the hash
+    /// table in the constant pool, and a jump for each of its slots and one for a miss follow.
+    Switch = 68,
+    /// Like `CmpPrimJmp`, for a constant in the pool and only forward. The constant is never NaN
+    /// or -0, so the bits of the two values nearly always decide.
+    CmpConstJmp = 69,
+    /// Loads `undefined` or the marker of an uninitialized variable into a row of registers.
+    /// Functions declare several variables at once far more often than a single one.
+    LoadPrims = 70,
 }
 
 /// A number left out would cost every instruction of every program some time: decoding one then
@@ -129,7 +138,7 @@ const _: () = {
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 68;
+    pub const COUNT: usize = 71;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -202,6 +211,9 @@ impl Opcode {
             65 => Self::GetElemAt,
             66 => Self::SetElemAt,
             67 => Self::AddWrap,
+            68 => Self::Switch,
+            69 => Self::CmpConstJmp,
+            70 => Self::LoadPrims,
             _ => Self::Invalid,
         }
     }

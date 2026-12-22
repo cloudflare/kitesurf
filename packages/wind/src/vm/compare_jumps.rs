@@ -8,7 +8,10 @@
 use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
 use super::{OpResult, Vm, exception, ops};
 use crate::builtins::number_ops::to_int32;
-use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH};
+use crate::compiler::bytecode::{
+    CompareTest, Opcode, PRIM_NULLISH, PrimKind, decode_a, decode_b, decode_c,
+};
+use crate::compiler::case_table::find_case;
 use crate::host::HostHooks;
 use crate::value::Value;
 
@@ -16,9 +19,16 @@ use crate::value::Value;
 /// for it, as the last instruction of a function has nothing after it.
 #[inline(always)]
 pub(super) fn second_word(ipc: *const u32) -> u32 {
-    // SAFETY: verify_chunk bounds both words of every instruction that has two, and the
-    // active frame pins the code of its chunk.
-    unsafe { *ipc.add(1) }
+    word_after(ipc, 1)
+}
+
+/// Reads a word that belongs to the running instruction: its second one, or one of the jumps
+/// behind a `Switch`.
+#[inline(always)]
+pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
+    // SAFETY: verify_chunk bounds both words of every instruction that has two and the jumps
+    // of every `Switch`, and the active frame pins the code of its chunk.
+    unsafe { *ipc.add(offset as usize) }
 }
 
 /// Whether `value` is the constant of a `CmpPrimJmp`. Each of them has only one bit pattern.
@@ -95,6 +105,45 @@ fn unsigned_slow(
     }
     let result = compare_unsigned(test, numbers[0], numbers[1]) == Some(true);
     OpResult::Value(super::dispatch::bool_value(result))
+}
+
+/// Compares a string or a double with a constant that has other bits. Both can still be equal:
+/// texts that a script puts together are new strings, and a double can hold an integer.
+#[inline(never)]
+pub(super) fn equals_constant(vm: &Vm, value: Value, constant: Value) -> bool {
+    if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
+        return vm.heap.strings.same_text(left, right);
+    }
+    constant.is_number() && value.as_f64() == constant.as_f64()
+}
+
+/// Finds the jump of a `Switch` for a value that is not at the first place to look. The jump
+/// after those of all slots is for a value without a case.
+#[inline(never)]
+pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u32 {
+    let consts = vm
+        .top_frame()
+        .and_then(|frame| vm.chunks.get(frame.chunk)?.as_resident())
+        .map_or(&[] as &[Value], |body| body.consts.as_slice());
+    let slots = consts
+        .get(first as usize..=(first + mask) as usize)
+        .unwrap_or(&[]);
+    find_case(&mut vm.heap.strings, slots, value).map_or(mask + 1, |slot| slot as u32)
+}
+
+/// Runs `LoadPrims`. The compiled loop over the registers would be larger inside the
+/// interpreter than all that it saves there.
+#[inline(never)]
+pub(super) fn load_prims(vm: &mut Vm, word: u32) {
+    let first = vm.top_reg_base() + usize::from(decode_a(word));
+    let value = match decode_c(word) {
+        prim if prim == PrimKind::Empty as u8 => Value::EMPTY,
+        _ => Value::UNDEFINED,
+    };
+    let end = first + usize::from(decode_b(word));
+    if let Some(regs) = vm.regs.get_mut(first..end) {
+        regs.fill(value);
+    }
 }
 
 #[cold]

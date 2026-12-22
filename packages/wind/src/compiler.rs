@@ -6,6 +6,7 @@
 
 pub mod bytecode;
 
+pub(crate) mod case_table;
 mod class;
 pub(crate) use class::private_atom;
 mod const_fold;
@@ -77,19 +78,24 @@ fn thread_jumps(f: &mut emit::FuncCtx) {
     }
     for index in 0..f.fixups.len() {
         let fixup = f.fixups[index];
-        let is_ext = |word: &u32| bytecode::decode_op(*word) == bytecode::Opcode::Ext;
-        if f.code.get(fixup.pc).is_none_or(is_ext) {
+        let op = f.code.get(fixup.pc).map(|&word| bytecode::decode_op(word));
+        if op.is_none_or(|op| op == bytecode::Opcode::Ext) {
             continue;
         }
+        let distance =
+            |label| label_pos(f, label).map_or(i64::MAX, |at| at as i64 - fixup.pc as i64);
+        // These two do not count the rounds of a loop, so they have to leave that to the jump they
+        // lead to. A test for a text at the end of a loop body leads to one that goes back.
+        let only_ahead = matches!(fixup.kind, emit::FixupKind::Case)
+            || op == Some(bytecode::Opcode::CmpConstJmp);
         let mut label = fixup.label;
         for _ in 0..MAX_HOPS {
-            let Some(next) = jump_behind(f, label) else {
+            let next = jump_behind(f, label);
+            let Some(next) = next.filter(|&next| !only_ahead || distance(next) > 0) else {
                 break;
             };
             label = next;
         }
-        let distance =
-            |label| label_pos(f, label).map_or(i64::MAX, |at| at as i64 - fixup.pc as i64);
         // A short comparison would need a longer form to jump further.
         let short = matches!(fixup.kind, emit::FixupKind::Fused { .. });
         if !short || distance(label).unsigned_abs() <= i8::MAX as u64 / 2 {
@@ -273,7 +279,7 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
                 }
                 f.code[fixup.pc] = bytecode::encode_abx(op, a, delta as i16 as u16);
             }
-            emit::FixupKind::Rel24 => {
+            emit::FixupKind::Rel24 | emit::FixupKind::Case => {
                 if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
                     return Err(PError::new(
                         crate::error::ErrorKind::InternalError,
