@@ -872,7 +872,8 @@ pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
         let header = vm.heap.header(id);
         let callable = header.kind == ObjectKind::Closure
             || header.kind == ObjectKind::NativeFn
-            || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0);
+            || (header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0)
+            || (header.kind == ObjectKind::Proxy && header.flags & FLAG_CALLABLE != 0);
         if callable {
             let id = vm.heap.strings.intern_latin1(b"function");
             return Value::from_string(id);
@@ -910,6 +911,10 @@ pub(crate) fn type_of(value: Value) -> &'static str {
     }
     "undefined"
 }
+
+#[cfg(test)]
+#[path = "ops_operator_tests.rs"]
+mod operator_tests;
 
 #[cfg(test)]
 #[rustfmt::skip]

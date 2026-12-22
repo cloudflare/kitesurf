@@ -339,6 +339,14 @@ fn get_trap(
     }
     Ok(Some(value))
 }
+fn target_has_call(vm: &Vm, target: Value) -> bool {
+    match target.as_object() {
+        Some(id) if vm.heap.kind_of(id) == ObjectKind::Proxy => {
+            vm.heap.header(id).flags & FLAG_CALLABLE != 0
+        }
+        _ => is_callable_value(vm, target),
+    }
+}
 fn create_proxy(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -359,6 +367,9 @@ fn create_proxy(
         };
         let raw = vm.heap.proxies.alloc_raw(data);
         let mut header = ObjHeader::new(ObjectKind::Proxy);
+        if target_has_call(vm, target) {
+            header.flags |= FLAG_CALLABLE;
+        }
         header.shape = ShapeId::PROXY;
         header.payload = u64::from(raw);
         let id = vm.rooted_alloc_object(SlabClass::Class0, header);
