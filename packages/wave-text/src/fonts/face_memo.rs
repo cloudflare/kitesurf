@@ -12,7 +12,8 @@ use skrifa::{FontRef, MetadataProvider};
 
 use super::{FontStyle, RegisteredFont};
 
-const MAX_FAMILIES: usize = 64;
+const SLOTS: usize = 512;
+const SLOT_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const PAGE_BITS: u32 = 8;
 const PAGE_WORDS: usize = 1 << (PAGE_BITS - 6);
 
@@ -22,6 +23,29 @@ pub(super) struct FaceQuery {
     pub(super) weight: f32,
     pub(super) style: FontStyle,
     pub(super) stretch: f32,
+}
+
+struct QueryKey {
+    weight: u32,
+    stretch: u32,
+    style: u8,
+    oblique: u32,
+}
+
+impl QueryKey {
+    fn of(query: FaceQuery) -> Self {
+        let (style, oblique) = match query.style {
+            FontStyle::Normal => (0, 0),
+            FontStyle::Italic => (1, 0),
+            FontStyle::Oblique(angle) => (2, angle.to_bits()),
+        };
+        Self {
+            weight: query.weight.to_bits(),
+            stretch: query.stretch.to_bits(),
+            style,
+            oblique,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +84,7 @@ impl Clone for SharedMemo {
 #[derive(Clone, Debug, Default)]
 pub(super) struct FaceMemo {
     generation: u32,
-    families: Vec<FamilyFaces>,
+    families: Vec<Option<FamilyFaces>>,
     coverage: FxHashMap<(u32, u32), CoveragePage>,
 }
 
@@ -83,28 +107,47 @@ impl FaceMemo {
         ch: Option<char>,
         find: impl FnOnce() -> Box<[u32]>,
     ) -> Option<u32> {
-        let known = |entry: &FamilyFaces| entry.query == query && &*entry.family == family;
-        let at = self.families.iter().position(known).unwrap_or_else(|| {
-            if self.families.len() == MAX_FAMILIES {
-                self.families.clear();
-            }
-            self.families.push(FamilyFaces {
+        if self.families.is_empty() {
+            self.families.resize_with(SLOTS, || None);
+        }
+        let slot = slot_for(family, query);
+        let known = self.families[slot]
+            .as_ref()
+            .is_some_and(|entry| entry.query == query && &*entry.family == family);
+        if !known {
+            let faces = find();
+            self.families[slot] = Some(FamilyFaces {
                 query,
                 family: family.into(),
-                faces: find(),
+                faces,
             });
-            self.families.len() - 1
-        });
+        }
         let Self {
             families, coverage, ..
         } = self;
-        let mut faces = families.get(at)?.faces.iter().copied();
-        faces.find(|&face| covers(coverage, fonts, face, ch))
+        let entry = families[slot].as_ref()?;
+        entry
+            .faces
+            .iter()
+            .copied()
+            .find(|&face| covers(coverage, fonts, face, ch))
     }
 
     pub(super) fn covers(&mut self, fonts: &[RegisteredFont], face: u32, ch: Option<char>) -> bool {
         covers(&mut self.coverage, fonts, face, ch)
     }
+}
+
+/// The family address is only a hash hint; a hit still compares the bytes.
+fn slot_for(family: &str, query: FaceQuery) -> usize {
+    let key = QueryKey::of(query);
+    let address = family.as_ptr() as usize as u64;
+    let mut hash = address ^ (family.len() as u64).rotate_left(32);
+    hash = (hash ^ u64::from(key.weight)).wrapping_mul(SLOT_MIX);
+    hash = (hash ^ u64::from(key.stretch)).wrapping_mul(SLOT_MIX);
+    let style = u64::from(key.style) ^ (u64::from(key.oblique) << 8);
+    hash = (hash ^ style).wrapping_mul(SLOT_MIX);
+    (hash >> 32) as usize & (SLOTS - 1)
 }
 
 fn covers(
