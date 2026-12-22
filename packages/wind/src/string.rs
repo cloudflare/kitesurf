@@ -14,7 +14,7 @@ pub(crate) use view::TextView;
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
-pub(crate) fn push_units(out: &mut Vec<u16>, units: &[u16]) -> Result<(), JsError> {
+pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), JsError> {
     if out
         .len()
         .checked_add(units.len())

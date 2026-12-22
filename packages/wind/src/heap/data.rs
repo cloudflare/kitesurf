@@ -7,7 +7,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
+use crate::atom::Atom;
+use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
 
 /// Dynamic symbol payload.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -123,6 +124,14 @@ pub struct ProxyData {
     pub revoked: bool,
 }
 
+/// Names a slot of the compiled-pattern cache. Stamps are unique in the process, because a cloned
+/// heap can reach a thread whose cache holds other patterns in the same slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledHandle {
+    pub slot: u32,
+    pub stamp: u32,
+}
+
 /// `RegExp` source and flag strings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegExpData {
@@ -130,8 +139,32 @@ pub struct RegExpData {
     pub source: StringId,
     /// Canonical flag string.
     pub flags: StringId,
-    /// Parsed flag bits.
+    /// Parsed flag bits. Without `PARSED` they are unknown, because the bootstrap constructor
+    /// stores its flags unchecked.
     pub flags_bits: u32,
+    pub compiled: CompiledHandle,
+}
+
+impl RegExpData {
+    pub const PARSED: u32 = 1 << 16;
+
+    pub fn new(source: StringId, flags: StringId, bits: u16) -> Self {
+        Self {
+            source,
+            flags,
+            flags_bits: u32::from(bits) | Self::PARSED,
+            compiled: CompiledHandle::default(),
+        }
+    }
+}
+
+/// RegExp lookups that every match would otherwise repeat. A host can run several realms on one
+/// heap, so each answer that depends on the realm names the prototype it is for.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RegExpLookups {
+    pub(crate) last_index: Option<Atom>,
+    pub(crate) match_shape: Option<ShapeId>,
+    pub(crate) protocol: Option<(u64, ObjectId, bool)>,
 }
 
 /// Promise settlement state.

@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::{StringArena, StringKind};
-use crate::builtins::regexp_cache::{is_high_surrogate, is_low_surrogate};
+use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
 use crate::value::StringId;
 
 /// A string as the regular expression engines read it. Text outside ASCII is always UTF-16, so
@@ -19,6 +19,15 @@ impl TextView<'_> {
         match self {
             Self::Ascii(text) => text.len(),
             Self::Wide(units) => units.len(),
+        }
+    }
+
+    /// Where a global loop resumes after an empty match. Unicode patterns must not restart in the
+    /// middle of a surrogate pair.
+    pub(crate) fn after_empty(self, index: u32, unicode: bool) -> u32 {
+        match self {
+            Self::Wide(units) if unicode => advance_string_index(units, index, true),
+            _ => index.saturating_add(1),
         }
     }
 

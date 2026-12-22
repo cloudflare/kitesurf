@@ -45,6 +45,9 @@ impl Vm {
             *slot = true;
         }
         mark(&mut live, self.atom_prototype);
+        if let Some(atom) = self.heap.regexp_lookups.last_index {
+            mark(&mut live, atom);
+        }
         for binding in &self.globals {
             mark(&mut live, binding.atom);
         }

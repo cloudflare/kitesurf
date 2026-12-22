@@ -428,7 +428,7 @@ fn regexp_ctor(
         let raw = vm.heap.regexps.alloc_raw(crate::heap::RegExpData {
             source: pattern,
             flags,
-            flags_bits: 0,
+            ..Default::default()
         });
         let mut header = ObjHeader::new(ObjectKind::RegExp);
         header.proto = vm.intrinsics.regexp_proto;

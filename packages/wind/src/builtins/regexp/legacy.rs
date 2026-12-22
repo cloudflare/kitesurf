@@ -268,9 +268,7 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
     let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
     let raw = vm.heap.header(id).payload as u32;
     if let Some(data) = vm.heap.regexps.get_raw_mut(raw) {
-        data.source = source;
-        data.flags = canonical_id;
-        data.flags_bits = u32::from(bits.0);
+        *data = RegExpData::new(source, canonical_id, bits.0);
     }
     set_last_index(vm, host, this, V0)?;
     Ok(this)

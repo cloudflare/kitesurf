@@ -82,6 +82,10 @@ pub struct CompiledRegExp {
 }
 
 impl CompiledRegExp {
+    pub(crate) fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<Self, JsError> {
+        compile_regexp(pattern, validate_regexp_flags(flags)?)
+    }
+
     /// Whether subjects have to be read as UTF-16 even when they are ASCII. regress fails a loop
     /// over a lone surrogate on UTF-8 text, also where zero repetitions would match.
     pub(crate) fn needs_units(&self) -> bool {
@@ -308,11 +312,8 @@ pub(crate) fn alloc_regexp_literal(
     let bits = parse_regexp_flags_from_heap(&vm.heap, flags)?;
     let atom = vm.atoms.intern("lastIndex");
     let aux = vm.heap.alloc_dict(new_regexp_dict(atom)).raw();
-    let index = vm.heap.regexps.alloc_raw(RegExpData {
-        source,
-        flags,
-        flags_bits: u32::from(bits.0),
-    });
+    let data = RegExpData::new(source, flags, bits.0);
+    let index = vm.heap.regexps.alloc_raw(data);
     Ok((aux, u64::from(index)))
 }
 
