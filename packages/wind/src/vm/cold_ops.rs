@@ -21,7 +21,9 @@ use super::{
 mod call_spread;
 mod define;
 mod globals;
+mod iteration;
 pub(super) use globals::{read_global, write_global};
+use iteration::{iterator_op, yield_op};
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
@@ -217,6 +219,19 @@ pub(crate) fn exec_ext(
 ) -> ExtOutcome {
     *pc = instr_pc + 2;
     let op_byte = (header >> 8) as u8;
+    let args = ExtArgs {
+        arg0: (header >> 16) as u16,
+        payload,
+    };
+    let base = vm.top_reg_base();
+    // Loops and generators run these once per value, and often do less than what follows. All
+    // they call keeps its own values alive.
+    if op_byte == ExtOp::IterStep as u8 {
+        return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
+    }
+    if op_byte == ExtOp::Yield as u8 {
+        return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
+    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,
@@ -224,17 +239,15 @@ pub(crate) fn exec_ext(
             JsError::new(ErrorKind::InternalError, "unknown ext opcode"),
         );
     };
-    let args = ExtArgs {
-        arg0: (header >> 16) as u16,
-        payload,
-    };
     let base_roots = vm.enter_roots();
-    let base = vm.top_reg_base();
     let outcome = run_ext(vm, host, op, args, payload, instr_pc, pc, base);
     vm.exit_roots(base_roots);
     outcome
 }
 
+/// Stays out of `exec_ext`, which would otherwise set up this large frame even for the few
+/// instructions that it handles itself.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_ext(
     vm: &mut Vm,
@@ -586,18 +599,7 @@ fn run_ext(
             }
         }
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
-            let regs = iter::BuiltinIter {
-                value: base + usize::from(args.reg0()),
-                iter: base + usize::from(args.arg0 >> 8),
-            };
-            match iter::run_builtin(vm, host, op, regs) {
-                Ok(true) => {
-                    *pc = (i64::from(instr_pc) + 2 + super::sign_extend_24(payload)) as u32;
-                    ExtOutcome::Continue
-                }
-                Ok(false) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            iterator_op(vm, host, op, args, instr_pc, pc, base)
         }
         ExtOp::IterClose => {
             let token = read_reg(vm, base, args.reg0());
@@ -704,29 +706,7 @@ fn run_ext(
         }
         ExtOp::InitFields => super::super_construct::init_fields(vm, host, instr_pc),
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
-            let value = read_reg(vm, base, args.b0());
-            let dest = base + usize::from(args.reg0());
-            if op == ExtOp::Await && iter::is_async_gen_frame(vm) {
-                return iter::handle_await(vm, host, value, dest, args.arg0, instr_pc);
-            }
-            if op == ExtOp::Await && !iter::is_async_fn_frame(vm) {
-                return match await_value(vm, host, value) {
-                    Ok(v) => {
-                        set_dest(vm, dest, v);
-                        ExtOutcome::Continue
-                    }
-                    Err(error) => error_outcome(vm, instr_pc, error),
-                };
-            }
-            iter::handle_yield(
-                vm,
-                host,
-                value,
-                dest,
-                args.arg0,
-                op == ExtOp::YieldStar,
-                instr_pc,
-            )
+            yield_op(vm, host, op, args, instr_pc, base)
         }
         ExtOp::CallSpread => call_spread::call_spread(vm, host, base, args, false, instr_pc),
         ExtOp::ConstructSpread => call_spread::call_spread(vm, host, base, args, true, instr_pc),
