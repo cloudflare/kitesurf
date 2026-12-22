@@ -360,7 +360,7 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
         return Ok(true);
     }
     let plain = !desc.accessor() && desc.writable == Some(true) && desc.enumerable == Some(true) && desc.configurable == Some(true);
-    if !plain {
+    if !plain || own_entry(vm, id, atom).is_some() {
         let ok = define_atom(vm, id, atom, desc)?;
         if ok && is_array && index >= super::array_len(vm, id) { if index < crate::builtins::MAX_DENSE_ARRAY_LEN { crate::builtins::object::array_length::size_array_storage(vm, id, index + 1); } sync_array_length(vm, id, index + 1); }
         return Ok(ok);

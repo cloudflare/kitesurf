@@ -975,3 +975,18 @@ fn push_respects_an_inherited_read_only_element() {
         "TypeError,0,false,1,2"
     );
 }
+
+#[test]
+fn defining_an_element_respects_its_stored_attributes() {
+    let source = "var a = [1, 2]; Object.defineProperty(a, '1', { configurable: false }); \
+         var all = { value: 9, writable: true, enumerable: true, configurable: true }; \
+         var out = [Reflect.defineProperty(a, '1', all), a[1]]; \
+         try { Object.defineProperty(a, '1', all); } catch (e) { out.push(e.name, a[1]); } \
+         Object.defineProperty(a, '0', { enumerable: false }); \
+         out.push(Reflect.defineProperty(a, '0', all), a[0], Object.keys(a).join('')); \
+         out.join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("elements"),
+        "false,2,TypeError,2,true,9,01"
+    );
+}
