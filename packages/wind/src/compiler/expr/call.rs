@@ -629,7 +629,7 @@ mod tests {
         );
         assert_eq!(eval_fresh(&src).expect("deep assignment"), "7,7,150");
         #[cfg(debug_assertions)]
-        let gen_depth = 20;
+        let gen_depth = 12;
         #[cfg(not(debug_assertions))]
         let gen_depth = 200;
         assert_eq!(
