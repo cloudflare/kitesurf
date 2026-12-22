@@ -30,6 +30,11 @@ const MAX_PROBE_DEPTH: u8 = 64;
 type E4 = [f32; 4];
 
 mod subgrid_items;
+pub(crate) mod shared_baselines;
+use shared_baselines::{
+    apply_shared, collect_shared, grow_columns_for_baselines, has_inline_baseline,
+    inline_baseline_of, raise_tables, record_shared, synthesized_inline_baseline, table_base,
+};
 use subgrid_items::{collect_subgrid_items, map_axis, RootGrid, RootTracks};
 
 thread_local! {
@@ -138,7 +143,9 @@ struct Laid {
     row: usize,
     last_row: usize,
     col: usize,
+    last_col: usize,
     mode: WritingMode,
+    direction: Direction,
     inline: f32,
     block: f32,
     padding: PhysicalEdges,
@@ -148,6 +155,7 @@ struct Laid {
     im: [f32; 2],
     bm: [f32; 2],
     area_end: f32,
+    area_inline_end: f32,
     align_i: AlignValue,
     align_b: AlignValue,
     baseline: f32,
@@ -363,7 +371,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     if inherited_r.is_some() {
         clamp_placed(&mut items, Axis::Rows, nr);
     }
-    let extra = collect_subgrid_items(
+    let mut extra = collect_subgrid_items(
         ctx,
         &mut items,
         &RootGrid {
@@ -382,6 +390,9 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         },
     );
     let col_auto_tracks = auto_tracks(style, Axis::Columns);
+    if has_inline_baseline(ctx, &items, &extra, style) {
+        grow_columns_for_baselines(ctx, &mut items, &mut extra, style, space);
+    }
     let min_tracks = tracks(
         &style.grid_template_columns,
         col_auto_tracks,
@@ -823,6 +834,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     } else {
         tracks_from_defs(&row_defs, row_auto_tracks, size.rows, ro, definite_b)
     };
+    let col_baselines = has_inline_baseline(ctx, &items, &extra, style);
+    if col_baselines {
+        grow_columns_for_baselines(ctx, &mut items, &mut extra, style, space);
+    }
     let cols = size_tracks(
         ctracks.clone(),
         ItemSet {
@@ -1033,6 +1048,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         );
         updated.min_b = updated.min_b.max(old_min);
         updated.max_b = updated.max_b.max(old_max);
+        if col_baselines {
+            updated.min_i = updated.min_i.max(old_min_i);
+            updated.max_i = updated.max_i.max(old_max_i);
+        }
         updated.natural_b = natural_b;
         needs_col_reresolve |= row_dep
             || (updated.min_i - old_min_i).abs() > EPSILON
@@ -1292,10 +1311,31 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         }
     }
     route_descendant_oof(ctx, descendant_mark, &oof_grid);
-    let baselines = row_baselines(&laid, size.rows, false);
-    let last_baselines = row_baselines(&laid, size.rows, true);
-    let inline_baselines = col_inline_baselines(&laid, size.cols, false);
-    let last_inline_baselines = col_inline_baselines(&laid, size.cols, true);
+    let mut shared = collect_shared(
+        ctx,
+        &laid,
+        &cols,
+        &cpos,
+        gap_c,
+        ox,
+        &rows,
+        &rpos,
+        final_gap_r,
+        oy,
+        mode,
+        dir,
+    );
+    let mut baselines = row_baselines(&laid, size.rows, false);
+    let mut last_baselines = row_baselines(&laid, size.rows, true);
+    let mut inline_baselines = col_inline_baselines(&laid, size.cols, false);
+    let mut last_inline_baselines = col_inline_baselines(&laid, size.cols, true);
+    raise_tables(
+        &shared,
+        &mut baselines,
+        &mut last_baselines,
+        &mut inline_baselines,
+        &mut last_inline_baselines,
+    );
     let vertical = mode.is_vertical();
     let reverse_x = if vertical {
         matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
@@ -1323,10 +1363,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             } else {
                 (&baselines, child.row)
             };
-            let base = table
-                .get(row)
-                .and_then(|groups| groups.iter().find(|(mode, _)| *mode == child.mode))
-                .map_or(0.0, |(_, value)| *value);
+            let base = table_base(table, row, child.mode, true);
             if last {
                 child.y = child.area_end - base - child.last_baseline;
             } else {
@@ -1343,16 +1380,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             } else {
                 &inline_baselines
             };
-            let own = if last {
-                child.inline_last_baseline
+            let col = if last { child.last_col } else { child.col };
+            let base = table_base(table, col, child.mode, false);
+            if last {
+                child.x = child.area_inline_end - base - child.inline_last_baseline;
             } else {
-                child.inline_baseline
-            };
-            let base = table
-                .get(child.col)
-                .and_then(|groups| groups.iter().find(|(mode, _)| *mode == child.mode))
-                .map_or(0.0, |(_, value)| *value);
-            child.x += base - own;
+                child.x += base - child.inline_baseline - child.im[0];
+            }
         }
         let logical = LogicalRect {
             origin: LogicalPoint {
@@ -1401,6 +1435,40 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             let bottom = fragment.border_rect.y + fragment.border_rect.height;
             max_x = max_x.max(right.max(right - child.rel_x + margin.right + end_x));
             max_y = max_y.max(bottom.max(bottom - child.rel_y + margin.bottom + end_y));
+        }
+    }
+    apply_shared(
+        ctx,
+        &mut shared,
+        &baselines,
+        &last_baselines,
+        &inline_baselines,
+        &last_inline_baselines,
+        mode,
+        reverse_x,
+        reverse_y,
+    );
+    if space.subgrid_rows.is_some() || space.subgrid_cols.is_some() {
+        let records = record_shared(
+            &laid,
+            shared,
+            &baselines,
+            &last_baselines,
+            &inline_baselines,
+            &last_inline_baselines,
+            &rows,
+            &rpos,
+            final_gap_r,
+            oy,
+            &cols,
+            &cpos,
+            gap_c,
+            ox,
+            space.subgrid_rows.is_some(),
+            space.subgrid_cols.is_some(),
+        );
+        if !records.is_empty() {
+            ctx.fragments.set_subgrid_baselines(root, records);
         }
     }
     let first = container_baseline(ctx, &laid, false, mode);
@@ -3487,7 +3555,7 @@ fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     }
 }
 
-fn probe_item_block(
+fn probe_item_space(
     ctx: &mut LayoutCtx<'_>,
     item: &Item,
     style: &BoxStyle,
@@ -3495,7 +3563,7 @@ fn probe_item_block(
     container: &BoxStyle,
     ai: f32,
     sub_c: Option<SubgridTracks>,
-) -> (f32, Option<f32>, Option<f32>) {
+) -> crate::fc::probe::Probed {
     let (mode, dir) = (container.writing_mode, container.direction);
     let justify_items = container.justify_items;
     let basis = Some(ai);
@@ -3546,7 +3614,20 @@ fn probe_item_block(
     cs.subgrid_cols = sub_c;
     cs.ignore_preferred_inline = false;
     cs.subgrid_rows = None;
-    let probed = ctx.probe(item.id, &cs);
+    ctx.probe(item.id, &cs)
+}
+
+fn probe_item_block(
+    ctx: &mut LayoutCtx<'_>,
+    item: &Item,
+    style: &BoxStyle,
+    space: &ConstraintSpace,
+    container: &BoxStyle,
+    ai: f32,
+    sub_c: Option<SubgridTracks>,
+) -> (f32, Option<f32>, Option<f32>) {
+    let mode = container.writing_mode;
+    let probed = probe_item_space(ctx, item, style, space, container, ai, sub_c);
     (
         probed.block_size(mode),
         probed.block_baseline(mode, false),
@@ -3796,6 +3877,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         _ => effective_safe(s.justify_self, ji, replaced, s.justify_self_safe(), ji_safe),
     };
     let (aa, aa_safe) = effective_safe(s.align_self, al, replaced, s.align_self_safe(), al_safe);
+    let align_i = ja;
     let (ja, ja_safe) = if orthogonal {
         match ja {
             AlignValue::Baseline => (AlignValue::SelfStart, ja_safe),
@@ -3822,6 +3904,11 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         (AlignValue::Stretch, false)
     } else {
         (ja, ja_safe)
+    };
+    let align_i = if subgridded_cols {
+        AlignValue::Stretch
+    } else {
+        align_i
     };
     let (aa, aa_safe) = if subgridded_rows {
         (AlignValue::Stretch, false)
@@ -4117,6 +4204,24 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             .block_baseline(mode, true)
             .unwrap_or(fallback)
     };
+    let border_i = wi + ii;
+    let synthesized = |last: bool| synthesized_inline_baseline(mode, border_i, last);
+    let (inline_baseline, inline_last_baseline) = if orthogonal {
+        let probed = ctx.measure_fragment(frag);
+        match inline_baseline_of(
+            probed.block_baseline(s.writing_mode, false),
+            probed.block_baseline(s.writing_mode, true),
+            s.writing_mode,
+            mode,
+            dir,
+            border_i,
+        ) {
+            Some(pair) => pair,
+            None => (synthesized(false), synthesized(true)),
+        }
+    } else {
+        (synthesized(false), synthesized(true))
+    };
     let (laid_inline, laid_block, laid_x) = match grid_size {
         Some(size) => {
             let content = (size.inline - ii).max(0.0);
@@ -4148,7 +4253,10 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         last_row: i.y + i.row.span.max(1) - 1,
         area_end: sb + ab,
         col: i.x,
+        last_col: i.x + i.col.span.max(1) - 1,
+        area_inline_end: si + ai,
         mode: s.writing_mode,
+        direction: s.direction,
         inline: laid_inline,
         block: laid_block,
         padding: pe(p),
@@ -4157,12 +4265,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         y,
         im: mi,
         bm: mb,
-        align_i: ja,
+        align_i,
         align_b: aa,
         baseline,
         last_baseline,
-        inline_baseline: pb.inline_start,
-        inline_last_baseline: pb.inline_start + wi,
+        inline_baseline,
+        inline_last_baseline,
         rel_x,
         rel_y,
         auto_bm: bc > 0,
@@ -4554,11 +4662,12 @@ fn col_inline_baselines(items: &[Laid], cols: usize, last: bool) -> Vec<Vec<(Wri
     };
     let mut out: Vec<Vec<(WritingMode, f32)>> = vec![Vec::new(); cols];
     for i in items.iter().filter(|i| i.align_i == target) {
-        if let Some(groups) = out.get_mut(i.col) {
+        let col = if last { i.last_col } else { i.col };
+        if let Some(groups) = out.get_mut(col) {
             let value = if last {
-                i.inline_last_baseline
+                i.inline - i.inline_last_baseline + i.im[1]
             } else {
-                i.inline_baseline
+                i.im[0] + i.inline_baseline
             };
             if let Some((_, existing)) = groups.iter_mut().find(|(mode, _)| *mode == i.mode) {
                 *existing = existing.max(value);

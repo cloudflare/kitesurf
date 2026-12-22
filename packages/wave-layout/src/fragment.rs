@@ -692,6 +692,9 @@ pub struct FragmentTree {
     transforms: FxHashMap<FragmentId, FragmentTransform>,
     /// Positive and negative parts of a self-collapsing block's margin strut.
     collapsed_margins: FxHashMap<FragmentId, crate::context::MarginStrut>,
+    /// Baseline records a subgrid hands to the grid that holds its shared tracks.
+    subgrid_baselines:
+        FxHashMap<FragmentId, Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
     root: Option<FragmentId>,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
@@ -891,6 +894,25 @@ impl FragmentTree {
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
         self.collapsed_margins.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn set_subgrid_baselines(
+        &mut self,
+        id: FragmentId,
+        records: Vec<crate::fc::grid::shared_baselines::SharedBaseline>,
+    ) {
+        self.subgrid_baselines.insert(id, records);
+    }
+
+    pub(crate) fn take_subgrid_baselines(
+        &mut self,
+        id: FragmentId,
+    ) -> Vec<crate::fc::grid::shared_baselines::SharedBaseline> {
+        self.subgrid_baselines.remove(&id).unwrap_or_default()
+    }
+
+    pub(crate) fn has_subgrid_baselines(&self, id: FragmentId) -> bool {
+        self.subgrid_baselines.contains_key(&id)
     }
 
     pub fn set_transform(
@@ -1136,6 +1158,7 @@ impl FragmentTree {
                 }
                 self.transforms.remove(&id);
                 self.collapsed_margins.remove(&id);
+                self.subgrid_baselines.remove(&id);
                 self.split_blocks.remove(&id);
                 self.fragments.free(id.index());
             }

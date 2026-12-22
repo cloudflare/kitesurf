@@ -45,6 +45,7 @@ mod grid_item_axes;
 mod grid_item_sizes;
 mod grid_minmax;
 mod grid_placement;
+mod grid_shared_baselines;
 mod grid_scroll_end_padding;
 mod grid_span_sizing;
 mod grid_svg_stretch;

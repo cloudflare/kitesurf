@@ -4,8 +4,8 @@
 
 //! CSS Grid baseline-sharing groups, inline-axis baseline alignment, and
 //! out-of-flow replaced sizing. Block-axis groups split by writing-mode
-//! compatibility, `justify-items: baseline` aligns inline-start edges, and an
-//! abspos replaced box keeps its intrinsic size in a narrower grid area.
+//! compatibility, `justify-items: baseline` synthesizes an inline baseline, and
+//! an abspos replaced box keeps its intrinsic size in a narrower grid area.
 
 #![cfg(test)]
 
@@ -264,8 +264,8 @@ fn orthogonal_items_are_unchanged_by_start_alignment() {
 
 #[test]
 fn inline_axis_baseline_aligns_content_edges() {
-    // Both items are in the same column. `justify-items: baseline` aligns their inline-start
-    // content edges, so the unpadded item is shifted right by the padded item's 20px padding.
+    // Both items are parallel to the grid, so neither has a baseline in the inline axis.
+    // `justify-items: baseline` synthesizes one from each border box and ignores padding.
     let dom = DomHandle::new(
         r##"<!DOCTYPE html><html><head><style>
           body { margin: 0; }
@@ -287,8 +287,8 @@ fn inline_axis_baseline_aligns_content_edges() {
         "the padded item stays at the column start, got x={padded_x}"
     );
     assert!(
-        (plain_x - 20.0).abs() < 0.5,
-        "the unpadded item must be shifted by the padded item's 20px baseline, got x={plain_x}",
+        plain_x.abs() < 0.5,
+        "the unpadded item ignores the other item's padding, got x={plain_x}",
     );
 }
 

@@ -279,7 +279,11 @@ impl<'a> LayoutCtx<'a> {
         }
         self.apply_style_flags(box_id, frag_id);
         let added_uncontained_floats = exclusions.len() > exclusions_before;
-        if self.cache_enabled && !self.suppress_cache && exclusions_empty {
+        if self.cache_enabled
+            && !self.suppress_cache
+            && exclusions_empty
+            && !self.fragments.has_subgrid_baselines(frag_id)
+        {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
             let mut flags = self.subtree_flags(frag_id);
             if added_uncontained_floats {
