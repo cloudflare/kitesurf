@@ -680,6 +680,8 @@ impl<'a> Compiler<'a> {
         } else {
             SmallVec::new()
         };
+        // Extra arguments and old temporaries may still sit in the registers of these variables.
+        let mut undefined_vars: SmallVec<[(Atom, u8, Option<u16>); 8]> = SmallVec::new();
         let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
         let eval_atom = self.atom_eval;
@@ -727,6 +729,8 @@ impl<'a> Compiler<'a> {
                         Some(slot) => self.emit_set_wide_local(param_reg, slot, span),
                         None => self.emit_mov(reg, param_reg, span),
                     }
+                } else if kind == BindingKind::Var {
+                    undefined_vars.push((atom, reg, wide));
                 }
             }
             for decl in lexicals {
@@ -758,6 +762,9 @@ impl<'a> Compiler<'a> {
                 }
                 let (reg, wide) = self.alloc_local_slot(span)?;
                 self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+                if kind == BindingKind::Var {
+                    undefined_vars.push((atom, reg, wide));
+                }
             }
             for decl in lexicals {
                 if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
@@ -801,6 +808,12 @@ impl<'a> Compiler<'a> {
             }
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
+            if arguments_reg.is_some() {
+                undefined_vars.retain(|&mut (atom, ..)| atom != self.atom_arguments);
+            }
+        }
+        for &(_, reg, wide) in &undefined_vars {
+            self.emit_undefined_local(reg, wide, span)?;
         }
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {

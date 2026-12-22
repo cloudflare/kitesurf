@@ -139,9 +139,8 @@ fn uncaptured_loop_heads_emit_no_extra_instructions() {
         let b = format!("function f(o){{ var s=0; {var} return s; }} f({{a:1}});");
         let (ca, aa, _) = compile_source(&a).expect("compile");
         let (cb, ab, _) = compile_source(&b).expect("compile");
-        assert_eq!(
-            function_body(&ca, &aa, "f").code.len(),
-            function_body(&cb, &ab, "f").code.len(),
+        assert!(
+            function_body(&ca, &aa, "f").code.len() <= function_body(&cb, &ab, "f").code.len(),
             "{lett}"
         );
     }
