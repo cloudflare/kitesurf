@@ -37,6 +37,7 @@ import { DedicatedWorkers } from "../src/cdp/dedicated-workers.ts";
 import { dispatch, type DispatchCtx } from "../src/cdp/dispatch.ts";
 import { makeChildFrameState } from "../src/cdp/frames.ts";
 import { NetworkEventTracker } from "../src/cdp/network-events.ts";
+import { changeLocalStorage } from "../src/cdp/storage-copies.ts";
 import type { CdpRequest, TargetState } from "../src/cdp/types.ts";
 import { findWheelQueues, getWheelQueue } from "../src/cdp/wheel-queue.ts";
 import { createCookieJar } from "../src/cookies.ts";
@@ -294,4 +295,17 @@ it("a request that never ends does not count as in flight once its record is gon
   expect(tracker.getInFlight()).toBe(0);
   tracker.failRequest(endless, "net::ERR_ABORTED");
   expect(tracker.getInFlight()).toBe(0);
+});
+
+it("the storage of 100 origins stays under the limit, and the last ones stay", async () => {
+  const { ctx } = setup();
+  const storage = ctx.browser.localStorage;
+  const value = "x".repeat(LOCAL_STORAGE_QUOTA_UNITS / 5);
+  const origins = Array.from({ length: ROUNDS }, (_, index) => `https://site-${index}.test`);
+  for (const origin of origins) {
+    await changeLocalStorage(ctx, storage, origin, [{ op: "set", key: "k", value }], { url: null });
+  }
+  const kept = storage.origins();
+  expect(kept).toEqual(origins.slice(-kept.length));
+  expect(kept).toHaveLength(Math.floor(LOCAL_STORAGE_TOTAL_LIMIT_UNITS / (value.length + 257)));
 });

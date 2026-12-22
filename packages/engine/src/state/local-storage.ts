@@ -26,6 +26,14 @@ export const LOCAL_STORAGE_QUOTA_UNITS = 5 * 1024 * 1024;
 // it. A set past it is dropped with a warning, since the page that made it already returned.
 export const LOCAL_STORAGE_AREA_LIMIT_UNITS = 2 * LOCAL_STORAGE_QUOTA_UNITS;
 
+// What the origins of one browser context, or of one tab's sessionStorage, keep together. A crawl
+// goes through thousands of origins that each leave some data, and the engine holds it in memory.
+export const LOCAL_STORAGE_TOTAL_LIMIT_UNITS = 32 * 1024 * 1024;
+
+// Charged for each origin besides its data, for its table and its rows in the two indexes. Else
+// a crawl of origins with one short key each would never reach the limit.
+const ORIGIN_UNITS = 256;
+
 // The rendering stand-in URL page.ts sanitizeBaseUrl gives about:blank and setDocumentContent's
 // blank page. Those documents have opaque origins, so they must not share an area under it.
 const SYNTHETIC_ORIGIN = "https://kitesurf.local";
@@ -50,7 +58,9 @@ export class LocalStorage {
   // of it knows which of the page's areas to seed and update.
   readonly area: "local" | "session";
   // Code units per origin, counted on first use so a store that outlives this object stays right.
+  // The origin written last comes last.
   readonly #units = new Map<string, number>();
+  #total = 0;
   #disposed = false;
 
   constructor(
@@ -139,11 +149,23 @@ export class LocalStorage {
     }
     if (area.size > 0) {
       this.#index().set(origin, true);
-      this.#units.set(origin, units);
+      this.#setUnits(origin, units);
     } else {
       this.#drop(origin);
     }
     return out;
+  }
+
+  /**
+   * Drop whole origins, those written longest ago first, until the rest fits `limit`. One that is
+   * `inUse` stays: a page has a copy of its area.
+   */
+  trim(limit: number, inUse: (origin: string) => boolean): void {
+    if (this.#total <= limit) return;
+    for (const origin of [...this.#units.keys()]) {
+      if (this.#total <= limit) return;
+      if (!inUse(origin)) this.#drop(origin);
+    }
   }
 
   /** Drop every origin's area. */
@@ -167,7 +189,16 @@ export class LocalStorage {
   #drop(origin: string): void {
     this.#store.drop(`${this.#prefix}|${origin}`);
     this.#index().delete(origin);
+    this.#setUnits(origin, undefined);
+  }
+
+  #setUnits(origin: string, units: number | undefined): void {
+    const old = this.#units.get(origin);
+    if (old !== undefined) this.#total -= old + ORIGIN_UNITS;
     this.#units.delete(origin);
+    if (units === undefined) return;
+    this.#units.set(origin, units);
+    this.#total += units + ORIGIN_UNITS;
   }
 }
 

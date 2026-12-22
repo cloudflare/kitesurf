@@ -14,6 +14,7 @@ import type { PageScriptStub } from "../eval/page-script.ts";
 import {
   LOCAL_STORAGE_AREA_LIMIT_UNITS,
   LOCAL_STORAGE_QUOTA_UNITS,
+  LOCAL_STORAGE_TOTAL_LIMIT_UNITS,
   localStorageOrigin,
   type LocalStorage,
   type LocalStorageApplied,
@@ -152,6 +153,8 @@ export async function changeLocalStorage(
   const source = from.source;
   const limit = source ? LOCAL_STORAGE_AREA_LIMIT_UNITS : LOCAL_STORAGE_QUOTA_UNITS;
   const result = storage.apply(origin, ops, limit);
+  const inUse = (other: string) => other === origin || liveCopies(storage, other).length > 0;
+  storage.trim(LOCAL_STORAGE_TOTAL_LIMIT_UNITS, inUse);
   source?.received(from.seq ?? 0);
   emitChanges(ctx, storage, origin, result.changes);
   const pushes: Promise<unknown>[] = [];
