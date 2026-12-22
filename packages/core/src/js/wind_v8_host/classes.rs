@@ -9,18 +9,20 @@ use wasm_bindgen::JsValue;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, host_class_names};
 
+use super::glue::ObjectIds;
 use super::handles::{SharedRef, global_value, prop_of};
 
 /// V8's constructors and prototypes in the order of Wind's `HostClassIds`, two per class,
-/// with a map from each object to its position because every crossing asks.
+/// with a map from each object to its position because every crossing asks. The positions after
+/// the last class belong to the intrinsics that convert.rs translates itself.
 pub(crate) struct V8Classes {
     values: Vec<JsValue>,
-    positions: js_sys::WeakMap<JsValue, JsValue>,
+    positions: ObjectIds,
 }
 
 impl V8Classes {
-    pub(super) fn capture() -> Self {
-        let positions = js_sys::WeakMap::new_typed();
+    pub(super) fn capture(intrinsics: &[&JsValue]) -> Self {
+        let positions = ObjectIds::new_typed();
         let mut values = Vec::new();
         for name in host_class_names() {
             let ctor = global_value(name);
@@ -32,7 +34,21 @@ impl V8Classes {
                 values.push(value);
             }
         }
+        for (index, value) in intrinsics.iter().enumerate() {
+            if value.is_object() || value.is_function() {
+                positions.set(value, &JsValue::from_f64((values.len() + index) as f64));
+            }
+        }
         Self { values, positions }
+    }
+
+    pub(super) fn positions(&self) -> &ObjectIds {
+        &self.positions
+    }
+
+    /// Returns the index in the list of intrinsics that `capture` got.
+    pub(super) fn intrinsic_index(&self, position: u32) -> Option<usize> {
+        (position as usize).checked_sub(self.values.len())
     }
 
     pub(super) fn proto(&self, class: &str) -> Option<&JsValue> {
@@ -41,10 +57,12 @@ impl V8Classes {
     }
 }
 
-pub(super) fn v8_class_to_wind(vm: &Vm, shared: &SharedRef, value: &JsValue) -> Option<Value> {
-    let position = shared.borrow().v8_classes.positions.get(value).as_f64()? as usize;
+pub(super) fn class_at(vm: &Vm, position: u32) -> Option<Value> {
     let ids = vm.intrinsics.host_classes.as_flattened();
-    ids.get(position).copied().flatten().map(Value::from_object)
+    ids.get(position as usize)
+        .copied()
+        .flatten()
+        .map(Value::from_object)
 }
 
 pub(super) fn wind_class_to_v8(vm: &Vm, shared: &SharedRef, id: ObjectId) -> Option<JsValue> {

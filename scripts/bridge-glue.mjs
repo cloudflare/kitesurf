@@ -1,0 +1,37 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// JavaScript that build-wasm.mjs puts into the private scope of the wasm glue. Each function does
+// in one call what Rust would need several for. packages/core/src/js/wind_v8_host/glue.rs imports
+// them and documents the results.
+export const BRIDGE_GLUE = `
+const __ksWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+function __ks_bridge_id(map, value) {
+  const id = __ksWeakMapGet(map, value);
+  return id === undefined ? -1 : id;
+}
+function __ks_bridge_classify(proxies, intrinsics, handles, value) {
+  if (value === undefined) return 0;
+  if (value === null) return 1;
+  switch (typeof value) {
+    case "boolean":
+      return value ? 3 : 2;
+    case "number":
+      return 4;
+    case "string":
+      return 5;
+    case "symbol":
+      return 6;
+    case "bigint":
+      return 7;
+  }
+  let id = __ksWeakMapGet(proxies, value);
+  if (id !== undefined) return 10 * 4294967296 + id;
+  id = __ksWeakMapGet(intrinsics, value);
+  if (id !== undefined) return 11 * 4294967296 + id;
+  id = __ksWeakMapGet(handles, value);
+  if (id !== undefined) return 12 * 4294967296 + id;
+  return typeof value === "function" ? 9 : 8;
+}
+`;

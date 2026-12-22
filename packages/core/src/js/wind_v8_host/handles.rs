@@ -17,6 +17,7 @@ use wind::vm::Vm;
 
 use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
+use super::glue::{ObjectIds, V8Kind, classify, object_id};
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
 
@@ -80,14 +81,14 @@ pub(crate) struct Shared {
     pub global_handle: u32,
     pub entries: Vec<Option<HandleEntry>>,
     pub free: Vec<u32>,
-    pub objects: js_sys::WeakMap<JsValue, JsValue>,
+    pub objects: ObjectIds,
     keys: Vec<Rc<str>>,
     key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
-    pub proxy_by_target: js_sys::WeakMap<JsValue, JsValue>,
-    proxy_ids: js_sys::WeakMap<JsValue, JsValue>,
+    pub proxy_by_target: ObjectIds,
+    proxy_ids: ObjectIds,
     pub proxy_by_value: HashMap<u64, ProxySlot>,
     pub proxy_handler: Option<JsValue>,
     finalizer: Option<Finalizer>,
@@ -100,11 +101,6 @@ pub(crate) struct Shared {
     pub released_v8: u64,
     pub released_boa: u64,
     pending_proxy_drops: Vec<Value>,
-    pub v8_object_ctor: JsValue,
-    pub v8_array_ctor: JsValue,
-    pub v8_function_ctor: JsValue,
-    pub v8_error_ctor: JsValue,
-    pub v8_error_ctors: [JsValue; 6],
     pub v8_object_proto: JsValue,
     pub v8_array_proto: JsValue,
     pub v8_function_proto: JsValue,
@@ -114,10 +110,6 @@ pub(crate) struct Shared {
     pub v8_function_to_string: JsValue,
     pub v8_error_proto: JsValue,
     pub v8_error_protos: [JsValue; 6],
-    pub v8_array_entries: JsValue,
-    pub v8_array_keys: JsValue,
-    pub v8_array_values: JsValue,
-    pub v8_array_for_each: JsValue,
     pub v8_queue_microtask: JsValue,
     pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
@@ -138,11 +130,6 @@ pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
 
 #[derive(Clone)]
 struct V8IntrinsicSnapshot {
-    object_ctor: JsValue,
-    array_ctor: JsValue,
-    function_ctor: JsValue,
-    error_ctor: JsValue,
-    error_ctors: [JsValue; 6],
     object_proto: JsValue,
     array_proto: JsValue,
     function_proto: JsValue,
@@ -152,10 +139,6 @@ struct V8IntrinsicSnapshot {
     function_to_string: JsValue,
     error_proto: JsValue,
     error_protos: [JsValue; 6],
-    array_entries: JsValue,
-    array_keys: JsValue,
-    array_values: JsValue,
-    array_for_each: JsValue,
     queue_microtask: JsValue,
     classes: Rc<V8Classes>,
     binary: Option<Rc<BinaryIntrinsics>>,
@@ -183,7 +166,10 @@ pub(crate) fn wind_error_intrinsic(vm: &Vm, name: &str) -> Option<ObjectId> {
     }
 }
 
+pub(super) const V8_ARRAY_METHODS: [&str; 4] = ["entries", "keys", "values", "forEach"];
+
 impl V8IntrinsicSnapshot {
+    /// The order of `intrinsics` below is the one that `convert::intrinsic_to_wind` reads.
     fn capture() -> Self {
         let object_ctor = global_value("Object");
         let array_ctor = global_value("Array");
@@ -196,18 +182,17 @@ impl V8IntrinsicSnapshot {
         let function_proto = prop_of(&function_shim, "prototype");
         let function_ctor = prop_of(&function_proto, "constructor");
         let error_proto = prop_of(&error_ctor, "prototype");
-        let error_protos = std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
+        let error_protos: [JsValue; 6] =
+            std::array::from_fn(|i| prop_of(&error_ctors[i], "prototype"));
+        let array_methods = V8_ARRAY_METHODS.map(|name| prop_of(&array_proto, name));
+        let mut intrinsics = vec![&object_proto, &array_proto, &function_proto, &error_proto];
+        intrinsics.extend(&error_protos);
+        intrinsics.extend(&error_ctors);
+        intrinsics.extend([&function_ctor, &object_ctor, &array_ctor, &error_ctor]);
+        intrinsics.extend(&array_methods);
+        let classes = Rc::new(V8Classes::capture(&intrinsics));
         Self {
-            array_entries: prop_of(&array_proto, "entries"),
-            array_keys: prop_of(&array_proto, "keys"),
-            array_values: prop_of(&array_proto, "values"),
-            array_for_each: prop_of(&array_proto, "forEach"),
             queue_microtask,
-            object_ctor,
-            array_ctor,
-            function_ctor,
-            error_ctor,
-            error_ctors,
             object_proto,
             array_proto,
             function_call: prop_of(&function_proto, "call"),
@@ -217,7 +202,7 @@ impl V8IntrinsicSnapshot {
             function_proto,
             error_proto,
             error_protos,
-            classes: Rc::new(V8Classes::capture()),
+            classes,
             binary: BinaryIntrinsics::capture(),
         }
     }
@@ -286,7 +271,7 @@ impl Shared {
             proxy_handler: None,
             finalizer: None,
             wind_sym_to_v8: HashMap::new(),
-            v8_sym_to_wind: js_sys::Map::new_typed(),
+            v8_sym_to_wind: super::convert::well_known_symbol_ids(),
             method_receivers: HashMap::new(),
             methods: js_sys::WeakMap::new_typed(),
             v8_pins: 0,
@@ -294,11 +279,6 @@ impl Shared {
             released_v8: 0,
             released_boa: 0,
             pending_proxy_drops: Vec::new(),
-            v8_object_ctor: snap.object_ctor,
-            v8_array_ctor: snap.array_ctor,
-            v8_function_ctor: snap.function_ctor,
-            v8_error_ctor: snap.error_ctor,
-            v8_error_ctors: snap.error_ctors,
             v8_object_proto: snap.object_proto,
             v8_array_proto: snap.array_proto,
             v8_function_proto: snap.function_proto,
@@ -308,10 +288,6 @@ impl Shared {
             v8_function_to_string: snap.function_to_string,
             v8_error_proto: snap.error_proto,
             v8_error_protos: snap.error_protos,
-            v8_array_entries: snap.array_entries,
-            v8_array_keys: snap.array_keys,
-            v8_array_values: snap.array_values,
-            v8_array_for_each: snap.array_for_each,
             v8_queue_microtask: snap.queue_microtask,
             job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
@@ -360,16 +336,12 @@ impl Shared {
 
     /// Returns the stable handle raw value wrapping `value`.
     pub(crate) fn intern(&mut self, value: &JsValue) -> u32 {
-        let object_like = value.is_object() || value.is_function();
-        if object_like {
-            let found = self.objects.get(value);
-            if let Some(raw) = found.as_f64() {
-                let raw = raw as u32;
-                if self.entries.get(raw as usize).is_some_and(Option::is_some) {
-                    return raw;
-                }
+        if let Some(raw) = object_id(&self.objects, value) {
+            if self.entries.get(raw as usize).is_some_and(Option::is_some) {
+                return raw;
             }
         }
+        let object_like = value.is_object() || value.is_function();
         let raw = self.pin(value);
         if object_like {
             self.objects.set(value, &JsValue::from_f64(f64::from(raw)));
@@ -483,8 +455,21 @@ impl Shared {
 
     /// Returns the Wind value behind a proxy object minted by this bridge.
     pub(crate) fn proxy_wind_value(&self, value: &JsValue) -> Option<Value> {
-        let id = self.proxy_ids.get(value).as_f64()? as u32;
-        self.proxy_value(id)
+        self.proxy_value(object_id(&self.proxy_ids, value)?)
+    }
+
+    pub(super) fn classify(&self, value: &JsValue) -> V8Kind {
+        classify(
+            &self.proxy_ids,
+            self.v8_classes.positions(),
+            &self.objects,
+            value,
+        )
+    }
+
+    /// Returns the position of a V8 intrinsic in `V8Classes`.
+    pub(super) fn intrinsic_position(&self, value: &JsValue) -> Option<u32> {
+        object_id(self.v8_classes.positions(), value)
     }
 
     /// Returns the Wind value stored behind a proxy id.
