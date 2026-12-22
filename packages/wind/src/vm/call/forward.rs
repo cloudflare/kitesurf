@@ -72,7 +72,7 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
         };
         make_room(vm, site, items.len())?;
         vm.regs[window + 1] = this;
-        vm.regs[given..given + items.len()].copy_from_slice(&items);
+        put(&mut vm.regs[given..], &items);
         return Some(enter(vm, target, site, items.len()));
     }
     let Some(bound) = bound_function(vm, callee) else {
@@ -83,11 +83,26 @@ fn forwarded(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<(ObjectId,
     };
     let target = target_of(vm, bound.target)?;
     let count = bound.args.len();
-    make_room(vm, site, count + argc)?;
-    vm.regs.copy_within(given..given + argc, given + count);
-    vm.regs[given..given + count].copy_from_slice(&bound.args);
+    if count > 0 {
+        make_room(vm, site, count + argc)?;
+        vm.regs.copy_within(given..given + argc, given + count);
+        put(&mut vm.regs[given..], &bound.args);
+    }
     vm.regs[window + 1] = bound.this;
     Some(enter(vm, target, site, count + argc))
+}
+
+/// Copies the arguments of a call. A bulk copy in Wasm leaves the compiled code, which takes longer
+/// than the few that most calls have, even when there is nothing to copy.
+#[inline]
+fn put(registers: &mut [Value], items: &[Value]) {
+    match *items {
+        [] => {}
+        [only] => registers[0] = only,
+        [first, second] => registers[..2].copy_from_slice(&[first, second]),
+        [first, second, third] => registers[..3].copy_from_slice(&[first, second, third]),
+        _ => registers[..items.len()].copy_from_slice(items),
+    }
 }
 
 /// Undoes a call of a proxy. An `apply` trap gets the arguments in an array, and its result needs

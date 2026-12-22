@@ -678,12 +678,13 @@ impl Vm {
                     if fast_return(self, &mut pin, value, &mut pc, &mut chunk_id, &mut reg_base) {
                         continue;
                     }
-                    match super::call::return_value(self, value, ipc) {
+                    match super::call::return_value(self, host, value) {
                         ReturnOutcome::Finished(value) => return RunStep::Return(value),
                         ReturnOutcome::Invoked(value) => return RunStep::Return(value),
                         ReturnOutcome::Resumed => {
                             reload_top!(self, pin, pc, chunk_id, reg_base);
                         }
+                        ReturnOutcome::Yield => return RunStep::TierUpYield,
                     }
                 }
                 Opcode::NewObject => {

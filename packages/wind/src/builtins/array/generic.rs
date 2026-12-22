@@ -234,7 +234,7 @@ fn own_element(vm: &Vm, target: Value, index: u64) -> Option<Value> {
 /// Reads an element that `HasProperty` finds, and returns `None` for a hole. Both ways spend
 /// the same fuel, so the limit does not depend on how an array is stored.
 #[inline]
-pub(super) fn present_at(
+pub(crate) fn present_at(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -253,7 +253,7 @@ pub(super) fn present_at(
 /// Reads an element for a method that treats a hole as `undefined`. The object `{ length: n }`
 /// only tells `Array.from` how often to call its function, and has nothing to look up.
 #[inline]
-pub(super) fn value_at(
+pub(crate) fn value_at(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -784,7 +784,7 @@ pub(super) fn species_info(
 
 /// Whether `original` is an array that inherits its constructor, and that is still `Array`.
 /// Nearly every array is one, and finding that out takes a single lookup.
-fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
+pub(crate) fn makes_plain_arrays(vm: &Vm, original: Value) -> bool {
     let Some(id) = original.as_object() else {
         return false;
     };

@@ -49,7 +49,8 @@ pub(super) fn sort_defined_values(
         let this = Value::UNDEFINED;
         return with_callback(vm, host, comparator, this, |vm, host, comparator| {
             power_sort_values(values, |left, right| {
-                compare_sort(vm, host, comparator, left, right)
+                vm.charge_work(ELEMENT_ACCESS_WORK)?;
+                comparator.order(vm, host, left, right)
             })
         });
     }
@@ -106,30 +107,6 @@ fn compare_default_sort(
         let left = sort_text(vm, host, left)?;
         let right = sort_text(vm, host, right)?;
         Ok(array_ops::str_cmp(&vm.heap.strings, left, right))
-    })
-}
-
-#[inline]
-fn compare_sort(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    comparator: &Callback,
-    left: Value,
-    right: Value,
-) -> R<Ordering> {
-    vm.charge_work(ELEMENT_ACCESS_WORK)?;
-    let result = comparator.call(vm, host, [left, right])?;
-    if let Some(order) = result.as_i32() {
-        return Ok(order.cmp(&0));
-    }
-    let number = to_num(vm, host, result)?;
-    if number.is_nan() || number == 0.0 {
-        return Ok(Ordering::Equal);
-    }
-    Ok(if number < 0.0 {
-        Ordering::Less
-    } else {
-        Ordering::Greater
     })
 }
 

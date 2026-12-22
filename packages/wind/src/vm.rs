@@ -186,12 +186,14 @@ pub enum RunStep {
 #[derive(Clone, Copy, Debug)]
 pub struct TierUpState {
     pub threshold: u32,
+    pub(crate) rounds: u32, // calls by built-ins that run in the loop
 }
 
 impl Default for TierUpState {
     fn default() -> Self {
         Self {
             threshold: TIER_UP_BACK_EDGES,
+            rounds: 0,
         }
     }
 }
@@ -237,6 +239,9 @@ pub(crate) enum ReturnOutcome {
     Finished(Value),
     Invoked(Value),
     Resumed,
+    /// The top frame goes on, but in a new run of the interpreter. A built-in that calls a
+    /// function many times has no jump back that could see to this.
+    Yield,
 }
 
 /// Native function signature registered in the VM native table.
