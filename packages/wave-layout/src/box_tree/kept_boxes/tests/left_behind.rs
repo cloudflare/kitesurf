@@ -69,7 +69,7 @@ struct Reuse {
 }
 
 /// The text of `#x` gets longer, which moves what follows it and nothing else. All other boxes
-/// are clean, so they are either reused or refused.
+/// are clean, so a pass either reuses or refuses them.
 const REUSES: &[Reuse] = &[
     Reuse {
         name: "a box that waits for a positioned ancestor",
@@ -148,8 +148,10 @@ const REUSES: &[Reuse] = &[
 #[test]
 fn only_boxes_with_a_known_effect_on_others_are_reused() {
     for case in REUSES {
-        let css = format!("#x{{width:60px}} {}", case.css);
-        let mut page = Page::new(&css, case.body);
+        // A list item is not laid out in place, so a text in one that gets longer needs a pass.
+        // Without a pass no box would be reused or refused.
+        let css = "body{display:list-item;list-style:none} #x{width:60px}";
+        let mut page = Page::new(&format!("{css} {}", case.css), case.body);
         let element = page.only("#x");
         page.edit(element, Edit::Set, "a text that needs three lines");
         let visits = fragment_visits::during(|| page.layout());
@@ -472,9 +474,12 @@ fn a_changing_documentation_page_matches_a_fresh_page() {
 #[test]
 fn boxes_that_wait_are_found_after_new_ones_came() {
     let mut page = Page::new(DOC_CSS, &doc_page(6));
-    let main = page.only("main");
+    let (main, nav) = (page.only("main"), page.only("nav"));
     for step in 0..6 {
         let sections = page.select("section");
+        // A restyle elsewhere needs a pass, and with a new row that gets a new box tree. In place
+        // no box would get another id.
+        page.set_attr(nav, "style", &format!("width:{}px", 90 + step));
         let new = page.create("p", "", "a new row with <i class='anchor'>one</i>");
         let before = sections[step % sections.len()];
         assert!(page.doc.insert_before(before, new));

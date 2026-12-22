@@ -14,7 +14,7 @@ use crate::fragment_visits::Visits;
 use crate::geometry::PhysicalPoint;
 use crate::sibling_visits;
 
-const MESSAGE: &str = "<div class='msg'><b>name</b><p class='t'>text</p></div>";
+pub(super) const MESSAGE: &str = "<div class='msg'><b>name</b><p class='t'>text</p></div>";
 
 /// Logs that are as high whatever is in them, so nothing around one can tell what it holds. Every
 /// one has its messages in `#log`.
@@ -54,7 +54,7 @@ const MEASURED_CHATS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const PASS: &str = "<p id='pass'>pass</p>";
+pub(super) const PASS: &str = "<p id='pass'>pass</p>";
 
 fn chat((_, css, body): (&str, &str, &str), count: usize) -> Page {
     let body = body.replace('#', &MESSAGE.repeat(count));
@@ -64,13 +64,13 @@ fn chat((_, css, body): (&str, &str, &str), count: usize) -> Page {
 /// How much one layout did. `siblings` counts the steps through lists of children, where a look at
 /// the whole log would show up.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Work {
-    visits: Visits,
-    laid_out: u32,
+pub(super) struct Work {
+    pub(super) visits: Visits,
+    pub(super) laid_out: u32,
     siblings: usize,
 }
 
-fn work_in_place(page: &mut Page, label: &str) -> Work {
+pub(super) fn work_in_place(page: &mut Page, label: &str) -> Work {
     TREE_BUILDS.set(0);
     LAID_OUT.set(0);
     let mut visits = Visits::default();
@@ -84,13 +84,21 @@ fn work_in_place(page: &mut Page, label: &str) -> Work {
     }
 }
 
-/// Append three messages and take the last one out again. All of them have to cost the same, also
-/// after the first one.
 fn work_at_the_end(page: &mut Page, label: &str) -> Vec<Work> {
+    work_of_appends(page, label, ("div", "<b>name</b><p class='t'>new</p>"))
+}
+
+/// Append three elements and take the last one out again. All of them have to cost the same, also
+/// after the first one.
+pub(super) fn work_of_appends(
+    page: &mut Page,
+    label: &str,
+    (tag, html): (&str, &str),
+) -> Vec<Work> {
     let log = page.only("#log");
     let mut work = Vec::new();
     for _ in 0..3 {
-        let new = page.create("div", "msg", "<b>name</b><p class='t'>new</p>");
+        let new = page.create(tag, "msg", html);
         assert!(page.doc.append_child(log, new));
         work.push(work_in_place(page, label));
     }
@@ -375,7 +383,7 @@ const TEXTS: &[&str] = &[
 
 /// The first ones are blocks that do nothing to those around them. A list with one of the others
 /// mostly needs a pass from then on.
-const ITEMS: &[(&str, &str)] = &[
+pub(super) const ITEMS: &[(&str, &str)] = &[
     ("p", "new"),
     ("p", ""),
     ("div", "<b>name</b> text"),
@@ -392,7 +400,7 @@ const ITEMS: &[(&str, &str)] = &[
     ("span", "in a line"),
 ];
 
-const PLAIN_ITEMS: usize = 7;
+pub(super) const PLAIN_ITEMS: usize = 7;
 
 fn change_a_list(page: &mut Page, random: &mut Random, items: &[(&str, &str)]) -> String {
     let lists = page.select(".list");
@@ -441,7 +449,7 @@ fn change_a_text(page: &mut Page, random: &mut Random) -> String {
 
 /// Returns how many of the changes were laid out in place, so that a test can tell whether it is
 /// about those at all.
-fn check_random_lists(name: &str, page: &mut Page, items: &[(&str, &str)]) -> usize {
+pub(super) fn check_random_lists(name: &str, page: &mut Page, items: &[(&str, &str)]) -> usize {
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     let mut in_place = 0;
     for step in 0..120 {

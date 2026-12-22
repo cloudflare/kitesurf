@@ -5,13 +5,202 @@
 //! Changing the children of one box in a tree that stays. New boxes get the next ids, so ids are
 //! in tree order only right after a build.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
+use wave_dom::NodeId;
 
 use super::{BoxKind, BoxNode, BoxTree};
-use crate::style_extract::DisplayMode;
+use crate::style_extract::{BoxStyle, DisplayMode, PositionKind};
 use crate::BoxId;
 
+/// Boxes to look at for a layer in the one before a change. A larger one counts as a box without,
+/// which only means that waiting boxes are ordered again.
+const MAX_LAYER_SEARCH: usize = 256;
+
+/// What boxes that are gone had done to those after them. No later look at the tree can find that
+/// out.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Dropped {
+    pub(crate) has_items: bool, // They can have counted for a list around the box.
+    pub(crate) has_layers: bool,
+    pub(crate) counters: Counters,
+}
+
+/// A set of counters by name, as one bit for each. The last bit is for all names after the first
+/// ones, and the first is for quotes, which count how deep they are nested.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Counters(u64);
+
+const MANY_COUNTERS: usize = 63;
+const LIST_ITEM: &str = "list-item"; // The counter that list items share.
+
+impl Counters {
+    pub(crate) const QUOTES: Self = Self(1);
+    const SHARED: Self = Self(1 << MANY_COUNTERS);
+
+    pub(crate) fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// The bit that several names share always stays. The other set can have it for another name
+    /// than this one.
+    #[must_use]
+    pub(crate) fn without(self, other: Self) -> Self {
+        Self(self.0 & (!other.0 | Self::SHARED.0))
+    }
+
+    #[must_use]
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The counters of a tree: who changes them for the boxes after it, and which ones are read. A box
+/// that changes none is not here, so most pages have only their lists in this.
+#[derive(Debug, Default)]
+pub(crate) struct CounterUse {
+    names: Vec<String>,
+    read: Counters,
+    changed_by: FxHashMap<BoxId, Counters>,
+    /// Changed by elements that have no box of their own. Nobody knows when they go, so any change
+    /// of the page can be about them.
+    changed_without_box: Counters,
+    /// An item changes the counter of items without an entry in `changed_by`, or a long list would
+    /// have one for each of them.
+    reads_items: bool,
+    /// The number that a list goes on from after an item. Lists that show none are not here, and
+    /// neither are the items in front of the first one that shows its number.
+    numbers: FxHashMap<NodeId, i32>,
+    numbered: FxHashSet<NodeId>,
+    has_loose_numbers: bool,
+}
+
+impl CounterUse {
+    pub(crate) fn of_name(&mut self, name: &str) -> Counters {
+        let known = self.names.iter().position(|known| known == name);
+        let index = known.unwrap_or_else(|| {
+            if self.names.len() < MANY_COUNTERS {
+                self.names.push(name.to_owned());
+            }
+            self.names.len() - 1
+        });
+        Counters(1 << (index + 1).min(MANY_COUNTERS))
+    }
+
+    pub(crate) fn of_items(&mut self) -> Counters {
+        self.of_name(LIST_ITEM)
+    }
+
+    pub(crate) fn note_read(&mut self, name: &str) {
+        let counter = self.of_name(name);
+        self.read = self.read.with(counter);
+        self.reads_items |= name == LIST_ITEM;
+    }
+
+    pub(crate) fn note_quotes_read(&mut self) {
+        self.read = self.read.with(Counters::QUOTES);
+    }
+
+    pub(crate) fn reads_items(&self) -> bool {
+        self.reads_items
+    }
+
+    pub(crate) fn note_change(&mut self, id: Option<BoxId>, counters: Counters) {
+        if counters.is_empty() {
+            return;
+        }
+        if let Some(id) = id {
+            self.changed_by.insert(id, counters);
+        } else {
+            self.changed_without_box = self.changed_without_box.with(counters);
+        }
+    }
+
+    /// Whether any box on the page reads one of these counters.
+    /// Where that box is does not matter, so this can find one that comes earlier.
+    pub(crate) fn are_read(&self, counters: Counters) -> bool {
+        let changed = counters.with(self.changed_without_box);
+        changed.meets(self.read)
+    }
+
+    pub(crate) fn note_number(&mut self, list: Option<NodeId>) {
+        if let Some(list) = list {
+            self.numbered.insert(list);
+        } else {
+            self.has_loose_numbers = true;
+        }
+    }
+
+    pub(crate) fn note_item(&mut self, item: NodeId, list: NodeId, number: i32) {
+        if self.shows_numbers(Some(list)) {
+            self.numbers.insert(item, number);
+        }
+    }
+
+    /// Whether some item of the list shows its number. Items outside of any list count by their
+    /// parents, and are not told apart here.
+    pub(crate) fn shows_numbers(&self, list: Option<NodeId>) -> bool {
+        list.map_or(self.has_loose_numbers, |list| self.numbered.contains(&list))
+    }
+
+    pub(crate) fn number_after(&self, item: NodeId) -> Option<i32> {
+        self.numbers.get(&item).copied()
+    }
+}
+
+fn paints_in_layer(style: &BoxStyle, is_item: bool) -> bool {
+    match style.position {
+        PositionKind::Relative | PositionKind::Sticky => true,
+        PositionKind::Absolute | PositionKind::Fixed => false,
+        PositionKind::Static => style.creates_stacking_context(is_item),
+    }
+}
+
 impl BoxTree {
+    pub(crate) fn counters(&self) -> &CounterUse {
+        &self.counters
+    }
+
+    pub(crate) fn counters_mut(&mut self) -> &mut CounterUse {
+        &mut self.counters
+    }
+
+    /// Whether one of the boxes or a box in them can paint in a layer. A `z-index` makes one for an
+    /// item of a flex or grid container, and those count here wherever they are.
+    pub(crate) fn may_have_layers(&self, ids: &[BoxId]) -> bool {
+        let mut stack = ids.to_vec();
+        while let Some(id) = stack.pop() {
+            let style = self.style(id);
+            if style.is_some_and(|style| paints_in_layer(style, true)) {
+                return true;
+            }
+            stack.extend(self.children(id));
+        }
+        false
+    }
+
+    /// Whether there is a layer for sure in a box that is not large. It must not count one that is
+    /// only there for some kinds of parents.
+    pub(crate) fn has_layers(&self, id: BoxId) -> bool {
+        let (mut stack, mut count) = (vec![id], 0);
+        while let Some(id) = stack.pop() {
+            count += 1;
+            let style = self.style(id);
+            if style.is_some_and(|style| paints_in_layer(style, false)) {
+                return true;
+            }
+            stack.extend(self.children(id).take(MAX_LAYER_SEARCH));
+            if count + stack.len() > MAX_LAYER_SEARCH {
+                return false;
+            }
+        }
+        false
+    }
+
     pub(crate) fn box_slots(&self) -> u32 {
         self.boxes.len() as u32
     }
@@ -26,26 +215,6 @@ impl BoxTree {
     /// more than the nodes in it.
     pub(crate) fn made_by(&self, id: BoxId) -> Option<PseudoElement> {
         self.pseudo_sources.get(&id).map(|source| source.pseudo)
-    }
-
-    /// Whether building the boxes read a counter or a quote, which every element in front can
-    /// change.
-    pub(crate) fn reads_counters(&self) -> bool {
-        self.reads_counters
-    }
-
-    pub(crate) fn note_counter_read(&mut self) {
-        self.reads_counters = true;
-    }
-
-    /// Whether any list item shows its number. Without one, items can come and go without a look at
-    /// those after them.
-    pub(crate) fn has_numbers(&self) -> bool {
-        self.has_numbers
-    }
-
-    pub(crate) fn note_number(&mut self) {
-        self.has_numbers = true;
     }
 
     /// Link `added` between two children of `parent`, in the place of all that were there. Without
@@ -81,22 +250,47 @@ impl BoxTree {
         }
     }
 
-    /// Forget a box that was unlinked, with everything in it. Returns whether that had list items,
-    /// which can have counted for a list around it.
-    pub(crate) fn drop_box(&mut self, id: BoxId) -> bool {
-        let mut has_items = false;
-        let mut stack = vec![id];
+    /// Forget boxes that were unlinked, with everything in them.
+    /// The result is what others can still have from them.
+    pub(crate) fn drop_boxes(&mut self, ids: &[BoxId]) -> Dropped {
+        let mut dropped = Dropped {
+            counters: self.changed_by_boxes(ids),
+            ..Dropped::default()
+        };
+        let mut stack = ids.to_vec();
         while let Some(id) = stack.pop() {
             #[cfg(test)]
             crate::fragment_visits::visit();
-            has_items |= self.style(id).is_some_and(|style| {
-                style.display == DisplayMode::ListItem || style.is_inline_list_item()
-            });
+            if let Some(style) = self.style(id) {
+                dropped.has_items |=
+                    style.display == DisplayMode::ListItem || style.is_inline_list_item();
+                dropped.has_layers |= paints_in_layer(style, true);
+            }
             stack.extend(self.children(id));
+            let node = self.get(id).and_then(|node| node.node_id);
+            if let Some(node) = node {
+                self.counters.numbers.remove(&node);
+            }
+            self.counters.changed_by.remove(&id);
             self.pseudo_sources.remove(&id);
             self.dropped += 1;
         }
-        has_items
+        dropped
+    }
+
+    /// The counters that boxes change for those after them. A box that no element made has none of
+    /// its own, but the elements in it can.
+    pub(crate) fn changed_by_boxes(&self, ids: &[BoxId]) -> Counters {
+        let mut changed = Counters::default();
+        let mut stack = ids.to_vec();
+        while let Some(id) = stack.pop() {
+            let own = self.counters.changed_by.get(&id).copied();
+            changed = changed.with(own.unwrap_or_default());
+            if self.get(id).is_some_and(|node| node.node_id.is_none()) {
+                stack.extend(self.children(id));
+            }
+        }
+        changed
     }
 
     /// Whether nothing but nodes of the document made the box, so that building those again makes
@@ -134,5 +328,22 @@ impl BoxTree {
         let styles = &self.styles;
         self.computed_style_ids
             .retain(|_, id| styles.get(*id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CounterUse, Counters};
+
+    #[test]
+    fn a_counter_that_shares_its_bit_is_never_ruled_out() {
+        let mut counters = CounterUse::default();
+        let bits: Vec<Counters> = (0..100)
+            .map(|index| counters.of_name(&format!("c{index}")))
+            .collect();
+        assert_eq!(counters.of_name("c0"), bits[0]);
+        assert!(bits[0].without(bits[0]).is_empty());
+        assert!(!bits[0].meets(bits[1]) && !bits[0].meets(Counters::QUOTES));
+        assert!(bits[98].without(bits[99]).meets(bits[98]));
     }
 }

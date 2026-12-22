@@ -2,14 +2,14 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Boxes for some children of a block that has its box already. Numbers, quotes and first letters
-//! would depend on the page in front of them, so the caller has to look out for those.
+//! Boxes for some children of a block that has its box already. Counters, quotes and first letters
+//! can depend on the page in front of them, so the caller has to look out for those.
 
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
-use super::Builder;
+use super::{list_start, Builder};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::BoxId;
 
@@ -17,16 +17,25 @@ pub(crate) struct NewChildren {
     pub(crate) boxes: Vec<BoxId>,
     pub(crate) has_loose_items: bool, // List items that count for a list around the block.
     pub(crate) has_loose_numbers: bool,
+    pub(crate) reads_outside: bool, // A counter or a quote depends on the page in front of them.
 }
 
-/// Build the children `nodes` of a block that also has children of block level next to them. The
-/// new boxes are not linked to it yet.
+/// The number in front of the first item of a list. `None` if the list counts down, because each
+/// number then follows from how many items there are.
+pub(crate) fn number_before_first(doc: &Document, list: NodeId) -> Option<i32> {
+    let (number, counts_down) = list_start(doc, list, &mut 0);
+    (!counts_down).then_some(number)
+}
+
+/// Build the children `nodes` of a block that also has children of block level next to them, and
+/// do not link them yet. Their items go on in `list` from the number with it.
 pub(crate) fn build_children(
     tree: &mut BoxTree,
     doc: &Document,
     fonts: Option<&FontRegistry>,
     block: BoxId,
     nodes: &[NodeId],
+    list: Option<(NodeId, i32)>,
 ) -> Option<NewChildren> {
     let block = *tree.get(block)?;
     let (first_box, first_style) = (tree.box_slots(), tree.style_count());
@@ -37,19 +46,22 @@ pub(crate) fn build_children(
     let parent = |&node: &NodeId| flat_parent(doc, node);
     let around = std::iter::successors(block.node_id, parent);
     builder.depth = around.filter(|&node| doc.element(node).is_some()).count();
+    if let Some((list, number)) = list {
+        builder.ordinals.go_on_in(list, number);
+    }
     for &node in nodes {
         builder.build_node(node, block.style_id, BoxKind::Block, false);
     }
     let children = std::mem::take(&mut builder.child_stack);
     let children = builder.wrap_orphan_table_children(children, block.style_id, block.kind);
     let boxes = builder.wrap_runs(children, block.style_id, true);
-    let has_loose_items = builder.has_loose_items;
-    let has_loose_numbers = builder.has_loose_numbers;
+    let new = NewChildren {
+        boxes,
+        has_loose_items: builder.has_loose_items,
+        has_loose_numbers: builder.has_loose_numbers,
+        reads_outside: builder.reads_outside,
+    };
     *tree = builder.tree;
     tree.share_styles(first_box, first_style);
-    Some(NewChildren {
-        boxes,
-        has_loose_items,
-        has_loose_numbers,
-    })
+    Some(new)
 }

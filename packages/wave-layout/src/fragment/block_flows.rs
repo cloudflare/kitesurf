@@ -20,6 +20,7 @@ impl FragmentTree {
             offset: space.fragmentainer_offset,
             top_strut: space.top_strut,
             ends,
+            placed: Box::default(),
         };
         self.flows.insert(id, flow);
     }
@@ -34,6 +35,10 @@ impl FragmentTree {
 
     pub(crate) fn take_flow(&mut self, id: FragmentId) -> Option<BlockFlow> {
         self.flows.remove(&id)
+    }
+
+    pub(crate) fn take_pending(&mut self, id: FragmentId) {
+        self.pending_oofs.remove(&id);
     }
 
     /// Unlink the children of `parent` after `last`, or all of them. They keep their parent until a

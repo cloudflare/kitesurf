@@ -11,6 +11,7 @@ use crate::context::{
 };
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, BaselineSource};
+use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{LayoutCtx, LayoutMark};
 use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{
@@ -556,6 +557,9 @@ mod inner {
         ));
         if known_fragment.is_some() {
             ctx.fragments.clear_collapsed_margin(fragment_id);
+            // What reads the block before it has its size must find what a new fragment has.
+            // Sticky boxes in it take the size of their scroll container like that.
+            if let Some(fragment) = ctx.fragments.get_mut(fragment_id) { fragment.border_rect = PhysicalRect::default(); }
         }
         let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
         let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
@@ -632,6 +636,7 @@ mod inner {
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
+            waiting: Vec::new(),
             skip_child: None,
             prev_border_bottom: None, prev_gap: 0.0,
         };
@@ -801,7 +806,7 @@ mod inner {
             record_sticky(ctx, box_id, fragment_id, style, PhysicalSize { width: content_inline, height: content_block });
         }
         let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
-            && exclusions.is_empty() && ctx.oof_candidates.len() == oof_mark;
+            && exclusions.is_empty();
         if is_resumable {
             ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
@@ -886,6 +891,7 @@ mod inner {
         baseline_in_children: bool,
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
+        waiting: Vec<Waiting>,
         skip_child: Option<BoxId>,
         /// Border box bottom of the previous in-flow sibling, in this block's content space.
         prev_border_bottom: Option<f32>,
@@ -907,23 +913,33 @@ mod inner {
             while let Some(child) = next {
                 next = boxes.get(child).and_then(|node| node.next_sibling);
                 count += 1;
-                if next.is_none() && count > FEW_CHILDREN { ends.before_last = Some(self.state()); }
+                let is_end = next.is_none() && count > FEW_CHILDREN;
+                if is_end { ends.before_last = self.state(); }
+                let queued = self.ctx.oof_candidates.len();
                 self.visit(child);
-                if next.is_none() && count > FEW_CHILDREN { ends.end = Some(self.state()); }
+                self.note_waiting(child, queued);
+                if is_end { ends.end = self.state(); }
             }
             ends
         }
 
+        fn note_waiting(&mut self, child: BoxId, queued: usize) {
+            let Some(&first) = self.ctx.oof_candidates.get(queued) else { return };
+            if self.waiting.len() > MAX_WAITING { return; }
+            let is_own = first.box_id == child && first.origin.is_none();
+            self.waiting.push(if is_own { Waiting::Own(first) } else { Waiting::In(child) });
+        }
+
         #[inline(never)]
-        fn state(&self) -> Rc<FlowState> {
-            Rc::new(FlowState {
+        fn state(&self) -> Option<Rc<FlowState>> {
+            (self.waiting.len() <= MAX_WAITING).then(|| Rc::new(FlowState {
                 cursor: self.cursor, pending: self.pending,
                 collapse_top_open: self.collapse_top_open, collapsed_top: self.collapsed_top, open_strut: self.open_strut,
                 bfc_block_offset: self.bfc_block_offset,
                 first_baseline: self.first_baseline, last_baseline: self.last_baseline, baseline_in_children: self.baseline_in_children,
                 ink: self.ink, max: (self.max_x, self.max_y), min: (self.min_x, self.min_y),
-                has_solid_child: self.has_solid_child,
-            })
+                has_solid_child: self.has_solid_child, waiting: self.waiting.clone(),
+            }))
         }
 
         #[inline(never)]
@@ -935,6 +951,8 @@ mod inner {
             self.ink = state.ink;
             ((self.max_x, self.max_y), (self.min_x, self.min_y)) = (state.max, state.min);
             self.has_solid_child = state.has_solid_child;
+            self.waiting.clone_from(&state.waiting);
+            self.ctx.queue_again(&state.waiting);
         }
 
         fn visit(&mut self, child: BoxId) {
@@ -1521,7 +1539,7 @@ mod inner {
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
-            self.ctx.fragments.append_child(self.container_frag, fragment);
+            if !self.ctx.is_linked(fragment) { self.ctx.fragments.append_child(self.container_frag, fragment); }
             if self.ctx.boxes.has_ruby() {
                 self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
                 self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);
@@ -1538,7 +1556,7 @@ mod inner {
                     self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
-            if style.position == PositionKind::Sticky {
+            if style.position == PositionKind::Sticky && !self.ctx.is_kept(fragment) {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);

@@ -1743,6 +1743,7 @@ impl FragmentTree {
         }
         self.pending_oofs
             .retain(|_, pending| renumber_pending(pending, &new_id));
+        self.flows.retain(|_, flow| flow.renumber(&new_id));
     }
 
     fn copy_inline_extra_mappings(
@@ -2180,11 +2181,6 @@ impl FragmentTree {
         let Some(last_child) = self.get(parent).map(|fragment| fragment.last_child) else {
             return;
         };
-        // A block that is laid out in place comes to the child that it already ends with. Linking
-        // it to itself would make the list endless.
-        if last_child == Some(child) {
-            return;
-        }
         let Some(fragment) = self.get_mut(child) else {
             return;
         };

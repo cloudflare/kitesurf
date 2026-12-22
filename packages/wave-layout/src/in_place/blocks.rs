@@ -8,18 +8,18 @@
 use wave_dom::Document;
 use wave_text::TextContext;
 
+use super::waiting::Lifted;
 use crate::box_tree::BoxKind;
-use crate::context::{ExclusionSpace, MarginStrut};
-use crate::fc::block_flow::{BlockFlow, FlowStart, InPlace};
-use crate::fc::{LayoutCtx, CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED, CACHE_FLAG_SOLID};
+use crate::context::{ConstraintSpace, ExclusionSpace, MarginStrut};
+use crate::fc::block_flow::{BlockFlow, FlowStart, InPlace, KEPT_FLAGS, KNOWN_FLAGS};
+use crate::fc::replaced_oof::PlacedOof;
+use crate::fc::waiting::LinkOrder;
+use crate::fc::{LayoutCtx, CACHE_FLAG_SOLID};
+use crate::fragment::SubtreeFlags;
 use crate::geometry::{PhysicalRect, PhysicalSize};
 use crate::round_grid;
 use crate::style_extract::AlignValue;
 use crate::{BoxId, FragmentId, LayoutCacheEntry, LayoutEngine};
-
-/// A layout with anything else did something to the boxes around it, which would have to be done
-/// again.
-const PLAIN_FLAGS: u32 = CACHE_FLAG_EVICTED | CACHE_FLAG_SHAPED | CACHE_FLAG_SOLID;
 
 /// What is new among the children of a block. `resized` is a child with another box, which already
 /// has its new content.
@@ -30,6 +30,9 @@ pub(super) struct NewContent {
     pub(super) added: Vec<BoxId>,
     pub(super) resized: Option<BoxId>,
     pub(super) is_at_end: bool,
+    /// A box that paints in a layer came or went, which waiting boxes around it are ordered by.
+    /// This also counts for all blocks further up.
+    pub(super) changes_layers: bool,
 }
 
 /// What a container reads of a block in it, besides the last baseline. That one follows from the
@@ -55,6 +58,15 @@ struct KeptChild {
     unrounded: PhysicalRect,
 }
 
+/// A block without the children that a layout is going to put in again, and what that needs. The
+/// order says how to link the boxes that waited for the block.
+struct Opened {
+    in_place: InPlace,
+    order: LinkOrder,
+    kept: Vec<KeptChild>,
+    lifted: Lifted,
+}
+
 impl LayoutEngine {
     /// Lay out `block` with its new content, and the blocks around it for as long as they look
     /// different then. Returns false if one of them cannot be laid out like that.
@@ -77,21 +89,38 @@ impl LayoutEngine {
                 Some(true) => break,
                 Some(false) => {}
             }
-            let Some(parent) = self.boxes.get(current).and_then(|node| node.parent) else {
+            let Some(next) = self.placing_box(current) else {
                 break;
             };
             content = NewContent {
                 resized: Some(current),
-                is_at_end: self.is_last_child(parent, current),
+                is_at_end: self.is_last_child(next, current),
+                changes_layers: content.changes_layers,
                 ..NewContent::default()
             };
-            current = parent;
+            current = next;
         }
+        if content.changes_layers && self.reorder_waiting_around(doc, text, current).is_none() {
+            return false;
+        }
+        self.pass_on_flags(current);
         self.is_unread_by_trials(first, current, keeps_start)
             && self.has_the_same_sizes(doc, text, first)
     }
 
-    fn is_last_child(&self, parent: BoxId, child: BoxId) -> bool {
+    /// The blocks around `block` stay as they are, but can have their first sticky box in them now,
+    /// or their first text without lines.
+    fn pass_on_flags(&mut self, block: BoxId) {
+        let id = self.cache.last_fragment(block);
+        let entry = id.and_then(|id| self.cache.layout_of(block, id));
+        let flags = entry.map_or(0, |entry| entry.flags & KEPT_FLAGS);
+        let around: Vec<BoxId> = self.boxes_around(block).skip(1).collect();
+        for id in around {
+            self.cache.add_flags(id, flags);
+        }
+    }
+
+    pub(super) fn is_last_child(&self, parent: BoxId, child: BoxId) -> bool {
         let last = self.boxes.get(parent).and_then(|node| node.last_child);
         last == Some(child)
     }
@@ -107,7 +136,7 @@ impl LayoutEngine {
         let fragment = self.cache.last_fragment(first);
         let fragment = fragment.and_then(|id| self.fragments.get(id));
         let has_line = fragment.is_some_and(|fragment| fragment.first_baseline().is_some());
-        !is_new && !took_a_place && has_line
+        !is_new && !took_a_place && has_line && !self.is_waiting_box(first)
     }
 
     /// Whether no trial layout has read what changed. The boxes below `last` changed on the page,
@@ -134,51 +163,32 @@ impl LayoutEngine {
         let id = self.cache.last_fragment(block)?;
         let entry = *self.cache.layout_of(block, id)?;
         let flow = self.fragments.take_flow(id)?;
-        if entry.flags & !PLAIN_FLAGS != 0 {
+        if entry.flags & !KNOWN_FLAGS != 0 {
             return None;
         }
         let place = self.round_backup.unrounded_rect(id)?;
-        let before = self.look_of_block(id, &entry)?;
+        let look = self.look_of_block(id, &entry)?;
+        let waiting = self.waiting_in(id, &entry)?;
         let old = *self.fragments.get(id)?;
         let old_margin = old.margin(&self.fragments);
-
-        let kept_flags = entry.flags & (CACHE_FLAG_EVICTED | CACHE_FLAG_SHAPED);
-        let (start, kept) = self.open_block(id, content, &flow)?;
-        let in_place = InPlace {
-            block,
-            fragment: id,
-            start,
-            fresh: content.added.clone(),
-            flags: kept_flags,
-            needs_pass: false,
-        };
         let space = flow.space_at(self.cumulative_origins(id).1);
+
+        let opened = self.open_block(id, &entry, content, &flow)?;
+        self.fragments.take_pending(id);
         let mark = self.fragments.mark();
-        let mut ctx = LayoutCtx::new(
-            Some(doc),
-            &self.boxes,
-            text,
-            &mut self.fragments,
-            &mut self.cache,
-        );
-        ctx.in_place = Some(Box::new(in_place));
-        ctx.layout_child(block, &space, &mut ExclusionSpace::new());
-        let in_place = ctx.in_place.take();
-        // A block with something new that reaches out of it did not keep what this needs. Its place
-        // depends on more than the children in front of it.
-        let needs_pass = in_place.is_none_or(|in_place| in_place.needs_pass);
-        self.fragments.flow(id).filter(|_| !needs_pass)?;
-        let fresh = self.settle_children(content, &kept)?;
+        let placed = self.run_in_place(doc, text, &space, opened.in_place, opened.order)?;
+        self.put_back_lifted(opened.lifted);
+        let fresh = self.settle_children(content, &opened.kept, &placed)?;
         self.fragments.drop_stand_ins(&mark);
 
         let entry = *self.cache.layout_of(block, id)?;
-        let is_same = self.look_of_block(id, &entry)? == before;
+        let looks_the_same = self.look_of_block(id, &entry)? == look;
         let rect = self.fragments.get(id)?.border_rect;
         let is_root = old.parent.is_none();
         if is_root && (rect.x, rect.y) != (place.x, place.y) {
             return None;
         }
-        let rect = if is_same {
+        let rect = if looks_the_same {
             self.fragments.set_margin(id, old_margin);
             place
         } else {
@@ -189,11 +199,61 @@ impl LayoutEngine {
             }
         };
         self.put_block(id, rect);
-        self.round_block(id, rect, &kept, &fresh)?;
+        self.round_block(id, rect, &opened.kept, &fresh)?;
+        let is_same = looks_the_same && self.waiting_in(id, &entry)? == waiting;
         if is_same {
             self.pass_on_last_baseline(id, old.last_baseline())?;
         }
         Some(is_same)
+    }
+
+    /// Run the layout and link what it placed. Returns those boxes, or `None` if something in the
+    /// block needs a pass, which also is so if it did not keep what the next layout needs.
+    fn run_in_place(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        space: &ConstraintSpace,
+        in_place: InPlace,
+        order: LinkOrder,
+    ) -> Option<Vec<PlacedOof>> {
+        let (block, id) = (in_place.block, in_place.fragment);
+        let mut ctx = LayoutCtx::new(
+            Some(doc),
+            &self.boxes,
+            text,
+            &mut self.fragments,
+            &mut self.cache,
+        );
+        ctx.in_place = Some(Box::new(in_place));
+        ctx.layout_child(block, space, &mut ExclusionSpace::new());
+        let placed = ctx.link_placed(order);
+        let needs_pass = ctx.in_place.take()?.needs_pass;
+        self.fragments.flow(id).filter(|_| !needs_pass)?;
+        Some(placed)
+    }
+
+    /// Where the layout of the block can go on, so that the children in front of that stay as they
+    /// are. It starts over if the change is not at the end.
+    fn start_of_flow(&self, content: &NewContent, flow: &BlockFlow) -> Option<FlowStart> {
+        let ends = &flow.ends;
+        let next = content.added.first().copied();
+        let is_in_flow = |id: BoxId| !self.is_waiting_box(id);
+        let (state, next) = match (content.resized, &content.removed[..]) {
+            (Some(resized), _) if !is_in_flow(resized) => (&ends.end, None),
+            _ if !content.is_at_end => return None,
+            (Some(resized), _) => (&ends.before_last, Some(resized)),
+            (None, []) => (&ends.end, next),
+            // What the block placed can be linked behind the child that went. The list of children
+            // cannot be cut off there then.
+            (None, &[last]) if flow.placed.is_empty() && is_in_flow(last) => {
+                content.before.filter(|&before| is_in_flow(before))?;
+                (&ends.before_last, next)
+            }
+            _ => return None,
+        };
+        let state = state.clone()?;
+        Some(FlowStart { state, next })
     }
 
     /// Take the children out of a block that a layout is going to put in again. Those in front of
@@ -201,53 +261,96 @@ impl LayoutEngine {
     fn open_block(
         &mut self,
         id: FragmentId,
+        entry: &LayoutCacheEntry,
         content: &NewContent,
         flow: &BlockFlow,
-    ) -> Option<(Option<FlowStart>, Vec<KeptChild>)> {
-        let last = self.fragments.get(id)?.last_child;
-        let last_box = last.and_then(|last| self.fragments.get(last));
-        let last_box = last_box.map(|fragment| fragment.box_id);
-        let next = content.resized.or(content.added.first().copied());
-        let changed = content.removed.iter().chain(&content.resized);
-        let mut changed = changed.copied();
-        let (first_changed, others) = (changed.next(), changed.next());
-        let is_last_alone = first_changed.is_some() && first_changed == last_box;
-        let state = if !content.is_at_end || others.is_some() {
-            None
-        } else if first_changed.is_none() && content.before == last_box {
-            flow.ends.end.clone()
-        } else if is_last_alone {
-            flow.ends.before_last.clone()
-        } else {
-            None
-        };
-        let start = state.map(|state| FlowStart { state, next });
+    ) -> Option<Opened> {
+        let before = self.placed_before(id, entry, flow, content.resized)?;
+        let placed: Vec<FragmentId> = before.boxes.values().map(|&(id, _)| id).collect();
+        let start = self.start_of_flow(content, flow);
 
+        // The fragment of a waiting box is with the block that placed it. That one drops it once
+        // nobody asks for it any more.
         let mut removed = Vec::new();
         for &box_id in &content.removed {
-            removed.push(self.cache.last_fragment(box_id)?);
+            if !self.is_waiting_box(box_id) {
+                removed.push(self.cache.last_fragment(box_id)?);
+            }
         }
         let scrolled = self.around_scrolled();
         if removed.iter().any(|id| scrolled.contains(id)) {
             return None;
         }
-        let mut children = Vec::new();
+        let resized = content.resized.filter(|&id| !self.is_waiting_box(id));
+        let (mut children, mut again) = (Vec::new(), Vec::new());
         if start.is_none() {
             children.extend(self.fragments.children(id));
             self.fragments.unlink_after(id, None);
-        } else if content.resized.is_some() {
-            children.extend(last);
-        } else if first_changed.is_some() {
-            let before = self.cache.last_fragment(content.before?)?;
-            self.fragments.unlink_after(id, Some(before));
+            let stays = |child: &FragmentId| !placed.contains(child) && !removed.contains(child);
+            again.extend(children.iter().copied().filter(stays));
+        } else if let Some(resized) = resized {
+            again.push(self.cache.last_fragment(resized)?);
+        } else if !removed.is_empty() {
+            let last = self.cache.last_fragment(content.before?)?;
+            self.fragments.unlink_after(id, Some(last));
         }
-        children.retain(|child| !removed.contains(child));
         for id in removed {
             self.drop_layouts_in(id);
         }
-        let kept: Option<Vec<KeptChild>> =
-            children.into_iter().map(|id| self.keep_child(id)).collect();
-        Some((start, kept?))
+        again.extend(placed);
+        let kept: Option<Vec<KeptChild>> = again.iter().map(|&id| self.keep_child(id)).collect();
+        let lifted = self.lift_origins(id, start.as_ref(), &again)?;
+
+        // New children can go in front of a waiting box or behind it, and a new layer in one of
+        // them can move that to the other side of the child.
+        let is_resumed = start.is_some();
+        let keeps_order = if content.resized.is_some() {
+            !content.changes_layers
+        } else {
+            is_resumed
+        };
+        let order = if keeps_order {
+            LinkOrder::AsBefore(children)
+        } else {
+            LinkOrder::ByTree
+        };
+        let block = self.fragments.get(id)?.box_id;
+        let in_place = InPlace {
+            block,
+            fragment: id,
+            start,
+            is_resumed,
+            fresh: content.added.clone(),
+            flags: entry.flags & KEPT_FLAGS,
+            needs_pass: false,
+            first_moved: self.first_moved(block, content),
+            has_moved: false,
+            last_kept: None,
+            before,
+            placed: Vec::new(),
+        };
+        Some(Opened {
+            in_place,
+            order,
+            kept: kept?,
+            lifted,
+        })
+    }
+
+    /// The first child that can have another place because of the ones in front of it.
+    /// A waiting box moves none, and is none of those that the others move.
+    fn first_moved(&self, block: BoxId, content: &NewContent) -> Option<BoxId> {
+        let next_of = |id: BoxId| self.boxes.get(id)?.next_sibling;
+        if content.resized.is_some_and(|id| self.is_waiting_box(id)) {
+            return None;
+        }
+        let changed = content.resized.or(content.added.last().copied());
+        let first = match changed.or(content.before) {
+            Some(last) => next_of(last),
+            None => self.boxes.get(block)?.first_child,
+        };
+        let mut children = std::iter::successors(first, |&id| next_of(id));
+        children.find(|&id| !self.is_waiting_box(id))
     }
 
     fn keep_child(&mut self, id: FragmentId) -> Option<KeptChild> {
@@ -281,32 +384,41 @@ impl LayoutEngine {
         &mut self,
         content: &NewContent,
         kept: &[KeptChild],
+        placed: &[PlacedOof],
     ) -> Option<Vec<FragmentId>> {
         let scrolled = self.around_scrolled();
-        let mut fresh = content.added.clone();
-        for child in kept {
-            if self.cache.new_flags(child.box_id).is_none() {
+        let is_placed = |id: BoxId| placed.iter().any(|placed| placed.box_id == id);
+        let mut fresh: Vec<BoxId> = Vec::new();
+        for &KeptChild { id, box_id, .. } in kept {
+            let is_new = self.cache.new_flags(box_id).is_some();
+            let is_gone = self.is_waiting_box(box_id) && !is_placed(box_id);
+            if !is_new && !is_gone {
                 continue;
             }
-            if scrolled.contains(&child.id) {
+            if scrolled.contains(&id) {
                 return None;
             }
-            self.drop_layouts_in(child.id);
-            fresh.push(child.box_id);
+            self.drop_layouts_in(id);
+            fresh.extend(is_new.then_some(box_id));
         }
-        let mut are_plain = true;
-        for &box_id in &fresh {
-            let flags = self.cache.new_flags(box_id);
-            are_plain &= flags.is_some_and(|flags| flags & !PLAIN_FLAGS == 0);
+        let added = content.added.iter().copied();
+        fresh.extend(added.filter(|&id| !self.is_waiting_box(id)));
+        for &PlacedOof { box_id, .. } in placed {
+            if !kept.iter().any(|kept| kept.box_id == box_id) {
+                fresh.push(box_id);
+            }
         }
+
+        let flags = fresh.iter().map(|&id| self.cache.new_flags(id));
+        let flags: Option<Vec<u32>> = flags.collect();
         self.cache.keep_new_layouts();
-        if !are_plain {
-            return None;
-        }
-        fresh
-            .into_iter()
-            .map(|box_id| self.cache.last_fragment(box_id))
-            .collect()
+        let fragments = fresh.iter().map(|&id| self.cache.last_fragment(id));
+        let fragments = fragments.collect::<Option<Vec<FragmentId>>>()?;
+        let are_known = flags?.into_iter().zip(&fragments).all(|(flags, &id)| {
+            let has_sticky = flags & SubtreeFlags::CONTAINS_STICKY != 0;
+            flags & !KNOWN_FLAGS == 0 && (!has_sticky || self.sticks_like_in_a_pass(id))
+        });
+        are_known.then_some(fragments)
     }
 
     fn look_of_block(&self, id: FragmentId, entry: &LayoutCacheEntry) -> Option<BlockLook> {
@@ -418,6 +530,9 @@ impl LayoutEngine {
             let Some(parent_id) = child.parent.filter(|_| child.last_baseline() != old) else {
                 return Some(());
             };
+            if self.is_waiting_box(child.box_id) {
+                return Some(());
+            }
             let parent = *self.fragments.get(parent_id)?;
             let node = self.boxes.get(parent.box_id)?;
             let style = self.boxes.style_by_id(node.style_id);
@@ -432,9 +547,10 @@ impl LayoutEngine {
                 _ => return None,
             }
             let top = self.round_backup.unrounded_rect(id)?.y;
-            let is_of_other = self.fragments.children(parent_id).any(|other| {
-                other != id && self.last_baseline_in_parent(other) == parent.last_baseline()
-            });
+            let children = self.fragments.children(parent_id);
+            let mut others = children.filter(|&other| other != id);
+            let is_of_other =
+                others.any(|other| self.last_baseline_in_parent(other) == parent.last_baseline());
             if parent.last_baseline() != Some(top + old?) {
                 return is_of_other.then_some(());
             }
@@ -444,8 +560,8 @@ impl LayoutEngine {
             let new = Some(top + child.last_baseline()?);
             old = parent.last_baseline();
             self.fragments.get_mut(parent_id)?.set_last_baseline(new);
+            let is_last_child = self.is_last_child(parent.box_id, child.box_id);
             if let Some(flow) = self.fragments.flow_mut(parent_id) {
-                let is_last_child = parent.last_child == Some(id);
                 flow.ends.set_last_baseline(new, is_last_child);
             }
             id = parent_id;
@@ -456,6 +572,9 @@ impl LayoutEngine {
         #[cfg(test)]
         crate::fragment_visits::visit();
         let fragment = self.fragments.get(id)?;
+        if self.is_waiting_box(fragment.box_id) {
+            return None;
+        }
         let own = fragment.last_baseline().or(fragment.first_baseline())?;
         Some(self.round_backup.unrounded_rect(id)?.y + own)
     }
