@@ -6,7 +6,7 @@
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
-use crate::fc::block::solve_auto_margins;
+use crate::fc::block::{intrinsic_block_basis, solve_auto_margins};
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -92,6 +92,15 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let gap = if is_row { style.column_gap.resolve(basis) } else { style.row_gap.resolve(basis) }.max(0.0);
     let block_style = if vertical { style.width } else { style.height };
     let block_basis = block_style.resolve(space.pct_block).or_else(|| space.used_block);
+    let (cpad, cborder) = (
+        style.padding.map(|v| v.resolve(basis).max(0.0)),
+        style.border.map(|v| v.max(0.0)),
+    );
+    let block_sides = if vertical { [1, 3] } else { [0, 2] };
+    let own_block = if space.writing_mode.is_vertical() == vertical {
+        let block_pb = block_sides.map(|side| cpad[side] + cborder[side]).iter().sum();
+        intrinsic_block_basis(container.kind, style, space, block_pb, style.writing_mode)
+    } else { None };
     let (mut min, mut max, mut count) = (0.0f32, 0.0f32, 0usize);
     let (mut line_used, mut line_min, mut line_max, mut has_line) = (0.0f32, 0.0f32, 0.0f32, false);
     for child in boxes.children(box_id) {
@@ -105,6 +114,12 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         child_space.pct_inline = None;
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
+        let stretched = if is_row {
+            let cross_pb = block_sides.map(|side| pad[side] + border[side]).iter().sum();
+            let cross_margin = block_sides.map(|side| resolve_len(s.margin[side], Some(basis)));
+            stretched_row_cross(style, s, own_block, cross_pb, cross_margin)
+        } else { None };
+        set_item_block_basis(&mut child_space, node.kind, s, own_block, stretched);
         let intrinsic = ctx.measure_intrinsic(child, &child_space);
         let (child_inline, child_min, child_max) = if vertical {
             (s.height, s.min_height, s.max_height)
@@ -167,10 +182,6 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         min = intrinsic;
         max = intrinsic;
     }
-    let (cpad, cborder) = (
-        style.padding.map(|v| v.resolve(basis).max(0.0)),
-        style.border.map(|v| v.max(0.0)),
-    );
     let inline_pb = cpad[1] + cpad[3] + cborder[1] + cborder[3];
     let (inline_style, min_inline, max_inline) = if style.writing_mode.is_vertical() {
         (style.height, style.min_height, style.max_height)
@@ -668,18 +679,14 @@ mod helpers {
         let cross_auto = cross_style.is_auto();
         let align = effective_align(style.align_self, cfg.style.align_items);
         let has_auto_cross = cross_margin[0].is_none() || cross_margin[1].is_none();
-        let stretched_cross = if cfg.is_row && align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap == FlexWrap::NoWrap {
-            cfg.content_block.map(|cb| clamp_size((cb - cross_pb - margin_sum(cross_margin)).max(0.0), min_cross, max_cross))
-        } else if cfg.is_row && cross_style == LengthPctAuto::Stretch { cross_prop.map(|cross| clamp_size(cross, min_cross, max_cross)) } else { None };
+        let stretched_cross = if cfg.is_row { stretched_row_cross(cfg.style, style, cross_basis, cross_pb, cross_margin) } else { None };
         if let Some(cross) = stretched_cross {
             measure.pct_block = Some(cross);
             measure.fixed_block = Some(cross);
             measure.available.block = cross;
         }
-        // Only a block reads the flag as its own height. A nested flex or grid container would pass
-        // it on to its items, which need not stretch.
-        if cfg.is_row && node.kind == BoxKind::Block {
-            measure.definite_block = stretched_cross.is_some() && !orthogonal;
+        if cfg.is_row {
+            set_item_block_basis(&mut measure, node.kind, style, cross_basis, stretched_cross);
         }
         let (ortho, ortho_main, ortho_cross) = if orthogonal {
             let sizes = ctx.measure_intrinsic(child, &measure);
@@ -795,6 +802,40 @@ mod helpers {
             align_self: style.align_self, border_main: hyp + main_pb, border_cross: cross_pb, baseline: 0.0,
             last_baseline: 0.0, cross_pre, block_offset: 0.0, cross_auto, main_definite, ortho_cross: ortho_cross_value,
         });
+    }
+
+    /// The content size of an item that stretches to the definite cross size of a row. Only a
+    /// container with a single line knows that size before its lines are laid out.
+    pub(super) fn stretched_row_cross(container: &BoxStyle, item: &BoxStyle, content_block: Option<f32>, cross_pb: f32, cross_margin: [Option<f32>; 2]) -> Option<f32> {
+        let content = (content_block? - cross_pb - margin_sum(cross_margin)).max(0.0);
+        let (size, min, max) = if container.writing_mode.is_vertical() {
+            (item.width, item.min_width, item.max_width)
+        } else {
+            (item.height, item.min_height, item.max_height)
+        };
+        let fills_line = size.is_auto()
+            && container.flex_wrap == FlexWrap::NoWrap
+            && effective_align(item.align_self, container.align_items) == AlignValue::Stretch
+            && cross_margin.iter().all(Option::is_some);
+        if size != LengthPctAuto::Stretch && !fills_line { return None; }
+        let min = resolve_box(min, content_block, cross_pb, item.box_sizing).unwrap_or(0.0);
+        let max = resolve_box(max, content_block, cross_pb, item.box_sizing).unwrap_or(f32::INFINITY);
+        Some(clamp_size(content, min, max))
+    }
+
+    /// Percentages below a flex item need its own height while its width is measured. Grids and
+    /// tables would hand that height on to items of any height, so their space stays as it is.
+    pub(super) fn set_item_block_basis(space: &mut ConstraintSpace, kind: BoxKind, item: &BoxStyle, content_block: Option<f32>, stretched: Option<f32>) {
+        let vertical = space.writing_mode.is_vertical();
+        let block_style = if vertical { item.width } else { item.height };
+        let container_block = content_block.or(space.pct_block);
+        space.pct_block = match kind {
+            BoxKind::Grid | BoxKind::Table | BoxKind::AnonymousTableWrapper => return,
+            BoxKind::Replaced => container_block,
+            BoxKind::Flex if block_style.is_auto() => stretched,
+            _ => stretched.or(container_block),
+        };
+        space.definite_block = stretched.is_some() && item.writing_mode.is_vertical() == vertical;
     }
 
     pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, running_col_y: f32, main_pb: f32) -> f32 {

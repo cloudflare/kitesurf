@@ -2591,7 +2591,7 @@ mod tests {
              </head><body><div style='height:200px'><div id='flex'><div id='item'>{element}</div>\
              </div></div></body></html>"
         ));
-        if element == FLEX_IMAGE {
+        if element.contains(FLEX_IMAGE) {
             let image = node_id(&doc, "replaced");
             doc.element_mut(image)
                 .expect("img element")
@@ -2620,6 +2620,17 @@ mod tests {
                 let item = format!("flex-basis:{basis};{item}");
                 let sizes = percentage_height_sizes(element, container, &item, display);
                 assert_eq!(sizes, expected, "{element} {container} {item} {display}");
+            }
+        }
+    }
+
+    fn check_nested_percentage_height(item: &str, child: &str, expected: [f32; 3]) {
+        for element in [FLEX_CANVAS, FLEX_IMAGE] {
+            for basis in ["0", "auto"] {
+                let item = format!("flex-basis:{basis};{item}");
+                let child = format!("<span style='{child}'>{element}</span>");
+                let sizes = percentage_height_sizes(&child, "height:100%", &item, "block");
+                assert_eq!(sizes, expected, "{item} {child}");
             }
         }
     }
@@ -2655,6 +2666,34 @@ mod tests {
             "flex-direction:column;align-items:start;height:100%",
             "block",
         );
+    }
+
+    #[test]
+    fn a_nested_flex_row_sizes_its_items_at_its_own_definite_height() {
+        let row = "height:100%";
+        check_percentage_height(row, "display:flex", "inline", [390.0, 380.0, 190.0]);
+        let half = "display:flex;height:50%";
+        check_percentage_height(row, half, "inline", [210.0, 200.0, 100.0]);
+
+        let check = check_nested_percentage_height;
+        for item in ["", "display:flex"] {
+            let full = "display:inline-flex;height:100%";
+            check(item, full, [390.0, 380.0, 190.0]);
+            let half = "display:inline-flex;height:50%";
+            check(item, half, [200.0, 190.0, 95.0]);
+        }
+        check("display:flex", "", [390.0, 380.0, 190.0]);
+        check("display:flex", "border:5px solid", [380.0, 360.0, 180.0]);
+    }
+
+    #[test]
+    fn items_of_a_nested_flex_row_that_do_not_stretch_keep_their_natural_size() {
+        let natural = [610.0, 600.0, 300.0];
+        let start = "height:100%;align-items:start";
+        check_percentage_height(start, "display:flex", "inline", natural);
+        check_nested_percentage_height("display:flex;align-items:start", "", natural);
+        check_nested_percentage_height("display:flex", "align-self:start", natural);
+        check_nested_percentage_height("display:flex;flex-direction:column", "", natural);
     }
 
     #[test]
