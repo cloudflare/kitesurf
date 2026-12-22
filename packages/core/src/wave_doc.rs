@@ -536,6 +536,13 @@ impl WaveDoc {
 
     fn flush_style_invalidations(&mut self) {
         let _ = self.dom.resolve_styles_at(self.last_resolve_now);
+        self.dom.mark_preserve_damage();
+        // The next resolution replaces this list, and nothing else names the markers that changed
+        // here. New boxes and a full paint need no names.
+        if !self.dom.restyled_markers().is_empty() {
+            self.dom
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
     }
 
     /// Parse HTML parts, set the viewport, and enqueue initial subresources.
@@ -880,7 +887,9 @@ impl WaveDoc {
             && !replaced_dirty
             && !had_font_invalidation;
         let mut refined = damage;
-        if layout_from_style_only {
+        // Marks alone are no damage. The tick of an animation leaves none, even when it marks a box
+        // that gets or loses a stacking context.
+        if layout_from_style_only && !damage.is_empty() {
             refined
                 .remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
             refined.insert(Damage::PAINT);

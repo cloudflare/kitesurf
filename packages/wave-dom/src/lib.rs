@@ -14,6 +14,7 @@ pub mod element;
 pub mod flat_tree;
 pub mod parse;
 mod presentational_hints;
+mod rule_change;
 mod selector_features;
 mod simple_query;
 mod style_snapshot;
@@ -507,6 +508,7 @@ pub(crate) struct AuthorSheetEntry {
     pub disabled: bool,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
+    pub rule_texts: Option<rule_change::RuleTexts>,
 }
 
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
@@ -1301,7 +1303,8 @@ impl Document {
         self.rebuild_device_and_dirty_styles();
     }
 
-    /// Monotonic counter bumped whenever stylesheets or font metrics change style inputs.
+    /// Counts the changes that layout cannot learn from the styles of elements, such as a rule for
+    /// counter styles or a new viewport. A layout of another epoch builds all boxes again.
     #[inline]
     pub fn style_epoch(&self) -> u32 {
         self.style_epoch
@@ -2321,7 +2324,10 @@ impl Document {
     }
 
     fn note_stylesheet_attr_references(&mut self, css: &str) {
-        let found = attr_references::AttrReferences::in_css(css);
+        self.note_attr_references(attr_references::AttrReferences::in_css(css));
+    }
+
+    fn note_attr_references(&mut self, found: attr_references::AttrReferences) {
         if !found.is_empty() {
             self.rare_doc_mut().attr_references.extend(found);
         }
@@ -2333,11 +2339,8 @@ impl Document {
         local: &LocalName,
         ns: NamespaceId,
     ) -> bool {
-        // A pending sheet is not parsed yet, and may name any attribute in an `attr()`.
-        // So while there is one, the answer is yes.
-        if self.has_pending_style_elements() {
-            return true;
-        }
+        // A pending sheet may name the attribute too. That needs no answer here: the elements of its
+        // rules get new pseudo-element styles, and with them new boxes, after any write until then.
         let references = self.rare_doc.as_deref().map(|rare| &rare.attr_references);
         if ns != NamespaceId::None {
             return references.is_some_and(|references| !references.is_empty());
@@ -2486,6 +2489,9 @@ impl Document {
             return false;
         };
         *span = self.text_buf.replace(*span, text);
+        if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
+            return true;
+        }
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
@@ -2526,6 +2532,9 @@ impl Document {
         if let Some(span) = self.text_spans.get_mut(idx) {
             *span = new_span;
         }
+        if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
+            return true;
+        }
         self.mark_preserve_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
@@ -2547,6 +2556,30 @@ impl Document {
             }
         }
         true
+    }
+
+    /// Note the new text of a `<style>` as a change of its sheet and nothing else. That is wrong
+    /// if the page shows the element, or if it became empty or stopped, which selectors can see.
+    fn changes_only_a_sheet(&mut self, text: NodeId) -> bool {
+        let parent = self.links(text).and_then(|links| links.parent);
+        let Some(style) = parent.filter(|&parent| is_style_element(self, parent)) else {
+            return false;
+        };
+        if !self.is_hidden(style) {
+            return false;
+        }
+        self.update_style_element(style);
+        true
+    }
+
+    /// Whether the nearest element with a style, from `node` upwards, has `display: none`. What is
+    /// inside such an element has no style of its own.
+    fn is_hidden(&self, node: NodeId) -> bool {
+        let parent = |&id: &NodeId| self.links(id)?.parent;
+        let is_none = |style: &style::properties::ComputedValues| style.get_box().display.is_none();
+        std::iter::successors(Some(node), parent)
+            .find_map(|id| self.with_computed_style(id, is_none))
+            .unwrap_or(false)
     }
 
     pub(crate) fn append_fresh_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
@@ -4527,6 +4560,7 @@ impl Document {
             disabled: false,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
+            rule_texts: None,
         });
         self.recompute_selector_features();
         self.full_restyle_needed = true;
@@ -4680,8 +4714,10 @@ impl Document {
             disabled: false,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
+            rule_texts: None,
         };
         self.insert_parsed_stylesheet(node, entry, index);
+        self.restyle_for_new_sheet();
         true
     }
 
@@ -4701,7 +4737,6 @@ impl Document {
         }
         drop(guard);
         self.set_element_has_stylesheet(node, true);
-        self.restyle_for_new_sheet();
     }
 
     /// Insert a stylesheet owned by `node` at an explicit cascade index.
@@ -4806,12 +4841,14 @@ impl Document {
             disabled: old.disabled,
             has_has_selector: old.has_has_selector,
             has_sibling_selector: old.has_sibling_selector,
+            rule_texts: None,
         };
         self.remove_stylesheet_for_node(node);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
+        self.restyle_for_new_sheet();
         true
     }
 
@@ -4839,11 +4876,13 @@ impl Document {
         }
         let mut removed = false;
         let mut removed_shadow = false;
+        let mut is_local = true;
         let guard = self.shared_lock.read();
         let mut index = 0;
         while index < self.author_stylesheets.len() {
             if self.author_stylesheets[index].owner == Some(node) {
                 let entry = self.author_stylesheets.remove(index);
+                is_local &= self.is_local_sheet(&entry);
                 self.stylist
                     .remove_stylesheet(DocumentStyleSheet(entry.sheet), &guard);
                 removed = true;
@@ -4882,9 +4921,12 @@ impl Document {
             if removed_shadow {
                 self.full_restyle_needed = true;
             }
-            self.damage
-                .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-            self.bump_style_epoch();
+            self.damage.insert(Damage::STYLE);
+            if removed_shadow || !is_local {
+                self.damage
+                    .insert(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+                self.bump_style_epoch();
+            }
         }
         removed
     }
@@ -5084,7 +5126,7 @@ impl Document {
         if !pending.contains(&node) {
             pending.push(node);
         }
-        self.restyle_for_new_sheet();
+        self.damage.insert(Damage::STYLE);
     }
 
     /// Parse the sheets of the `<style>` elements that changed. Every reader of the sheet lists
@@ -5140,15 +5182,40 @@ impl Document {
         self.bump_style_epoch();
     }
 
+    /// Restyle for rules that came or went. A resolution without any damage counts as a tick of an
+    /// animation, and those do not report which boxes the new styles need.
+    fn restyle_for_rules(&mut self, is_local: bool) {
+        if is_local {
+            self.damage.insert(Damage::STYLE);
+        } else {
+            self.restyle_for_new_sheet();
+        }
+    }
+
     fn parse_style_element(&mut self, node: NodeId) {
         let media = self.attr(node, &local_name!("media")).map(str::to_owned);
         let css = self.collect_element_text(node);
-        self.note_stylesheet_attr_references(&css);
+        if let Some(change) = self.rule_change(node, media.as_deref(), &css) {
+            drop(css);
+            self.apply_rule_change(change);
+            self.trim_style_text(node);
+            return;
+        }
+        let shadow = self.containing_shadow_root_for(node);
+        let references = attr_references::AttrReferences::in_css(&css);
         let sheet = self.build_stylesheet(&css, media.as_deref(), None);
         let features = self.selector_features(&sheet);
+        let guard = self.shared_lock.read();
+        let contents = sheet.contents.read_with(&guard);
+        let rule_texts = match shadow {
+            Some(_) => None,
+            None => rule_change::RuleTexts::of(&css, contents, &guard),
+        };
+        drop(guard);
         drop(css);
+        self.note_attr_references(references);
         self.trim_style_text(node);
-        if let Some(shadow) = self.containing_shadow_root_for(node) {
+        if let Some(shadow) = shadow {
             self.remove_shadow_sheet_for_node(shadow, node);
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
@@ -5164,11 +5231,14 @@ impl Document {
             disabled: false,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
+            rule_texts,
         };
+        let is_local = self.is_local_sheet(&entry);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
+        self.restyle_for_rules(is_local);
     }
 
     /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
@@ -5993,6 +6063,9 @@ impl Document {
 
     fn style_restyle_pending(&self) -> bool {
         if self.full_restyle_needed || self.inline_styles_dirty || self.has_active_animations() {
+            return true;
+        }
+        if self.stylist.stylesheets_have_changed() {
             return true;
         }
         self.links(self.root).is_some_and(|links| {
@@ -8519,6 +8592,7 @@ mod tests {
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();
         doc.update_style_element(style);
+        doc.settle_style_elements();
         assert!(doc.style_epoch() > epoch);
         epoch = doc.style_epoch();
         doc.add_shadow_stylesheet(shadow, "span { display: block; }");

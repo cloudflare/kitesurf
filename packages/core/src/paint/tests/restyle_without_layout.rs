@@ -12,7 +12,7 @@ use crate::wave_doc::{BOX_STYLE_COMPARISONS, LAYOUT_PASSES};
 use crate::DomHandle;
 
 const SIZE: u32 = 480;
-const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin:0}\
+pub(super) const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin:0}\
     #stack{position:relative;z-index:1;background:#eee}\
     #inner{position:absolute;z-index:2;left:60px;top:5px;width:50px;height:20px;background:#fc0}\
     #loose{position:absolute;left:90px;top:12px;width:50px;height:20px;background:#0f0}\
@@ -29,7 +29,7 @@ const RULES: &str = "body{margin:0;font:16px/20px monospace;color:#00f}ul{margin
     .tint #child{background:#ff0}#arrow.more::before{content:'>>'}.made::before{content:'x'}\
     #arrow.red::before,#arrow.red::after,#badge.red::after,#letter.red::first-letter,\
     #line.red::first-line,#item.red::marker,#inside.red::marker{color:red}";
-const BODY: &str = "<div id=grow></div><div id=stack>stack<div id=inner>in</div></div>\
+pub(super) const BODY: &str = "<div id=grow></div><div id=stack>stack<div id=inner>in</div></div>\
     <div id=block>text <span id=inline>inline <b id=child>bold</b></span> end\
     <i id=loose>loose</i></div>\
     <table><tr id=row><td id=cell>cell<td>next</table>\
@@ -110,7 +110,7 @@ const PAINT_ONLY: [&str; 48] = [
     "color-scheme:dark",
 ];
 
-fn laid_out(html: &str) -> DomHandle {
+pub(super) fn laid_out(html: &str) -> DomHandle {
     let dom = DomHandle::new(html, "https://test.example/");
     dom.set_viewport(SIZE, SIZE);
     dom.resolve_layout();
@@ -137,7 +137,7 @@ fn set(dom: &DomHandle, id: &str, name: &str, value: &str) {
     dom.resolve_layout();
 }
 
-fn passes(change: impl FnOnce()) -> usize {
+pub(super) fn passes(change: impl FnOnce()) -> usize {
     let before = LAYOUT_PASSES.get();
     change();
     LAYOUT_PASSES.get() - before
@@ -178,14 +178,14 @@ fn fragments(dom: &DomHandle) -> Vec<Shape> {
     shapes
 }
 
-struct View {
+pub(super) struct View {
     fragments: Vec<Shape>,
     rects: Vec<Vec<(f32, f32, f32, f32)>>,
     hits: Vec<Vec<u32>>,
     scene: Vec<u8>,
 }
 
-fn view(dom: &DomHandle) -> View {
+pub(super) fn view(dom: &DomHandle) -> View {
     let ids = TARGETS.iter().chain(&[
         "child", "loose", "flex", "link", "arrow", "letter", "line", "inside",
     ]);
@@ -205,7 +205,7 @@ fn view(dom: &DomHandle) -> View {
 
 /// The parts of the page that differ from `fresh`, which had the same styles from the start.
 /// They are named rather than asserted, so that one run lists every property that is wrong.
-fn differences(live: &DomHandle, fresh: &View) -> Vec<&'static str> {
+pub(super) fn differences(live: &DomHandle, fresh: &View) -> Vec<&'static str> {
     let live = view(live);
     let mut found = Vec::new();
     if live.fragments != fresh.fragments {
