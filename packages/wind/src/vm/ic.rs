@@ -266,6 +266,8 @@ fn set_elsewhere(
     let kind = cache.aux & 0xFF;
     if kind == IcKind::TransitionOverflow as u32 {
         add_outside(vm, cache, id, value, defines)
+    } else if kind == IcKind::Dictionary as u32 {
+        !defines && overwrite_dictionary(vm, id, cache.atom, value)
     } else {
         // Only a site for a name that no kind of object treats differently has this bit.
         // A definition can also change what kind of property it is, so it stays out.
@@ -297,6 +299,40 @@ fn add_outside(
         return false;
     }
     vm.heap.set_shape(id, ShapeId(cache.slot_or_pic));
+    true
+}
+
+/// Overwrites a writable data property of an ordinary dictionary. Prototypes and the global
+/// object keep their slow path, because a write has to bump an epoch or sync a binding.
+fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape != ShapeId::DICT
+        || header.flags & FLAG_IS_PROTO != 0
+        || vm.global_object == Some(id)
+    {
+        return false;
+    }
+    if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
+        return false;
+    }
+    let dicts = &mut vm.heap.dicts;
+    let Some(place) = dicts
+        .get_raw(header.aux)
+        .and_then(|dict| dict.position(atom))
+    else {
+        return false;
+    };
+    let Some(mut dict) = dicts.get_raw_mut_storing_at(header.aux, place, value) else {
+        return false;
+    };
+    let Some(entry) = dict.entry_mut(place) else {
+        return false;
+    };
+    if entry.atom != atom || entry.flags.is_accessor() || !entry.flags.is_writable() {
+        return false;
+    }
+    entry.value = value;
     true
 }
 
@@ -362,6 +398,40 @@ fn view_array_length(view: RawView, vm: &Vm, cache: &InlineCache, id: ObjectId) 
         let length =
             ElementsId::from_raw(word1 as u32).map_or(0, |elements| vm.heap.elements.len(elements));
         Some(Value::from_u32(length))
+    }
+}
+
+/// Reads a property of a dictionary object. `EMPTY` leaves the read to the general path.
+#[inline(never)]
+fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId) -> Value {
+    let base = view_cell_base(id);
+    // SAFETY: same as header_word: the cell never shrinks.
+    let (word0, word1) = unsafe {
+        (
+            *view.cells.add(base as usize),
+            *view.cells.add(base as usize + 1),
+        )
+    };
+    if word0 as u32 != ShapeId::DICT.0 {
+        return Value::EMPTY;
+    }
+    let Some(dict) = vm.heap.dicts.get_raw((word1 >> 32) as u32) else {
+        return Value::EMPTY;
+    };
+    if let Some(entry) = dict.get(cache.atom) {
+        if entry.flags.is_accessor() || entry.value.is_empty() {
+            return Value::EMPTY;
+        }
+        return entry.value;
+    }
+    // A closure or boxed string creates some names on first use; the general path does that.
+    if super::upvalue::creates_on_first_use(vm, vm.heap.header(id), cache.atom) {
+        return Value::EMPTY;
+    }
+    // Not own: the shared table answers for the chain above, as `find_by_name` does.
+    match ObjectId::from_raw((word0 >> 32) as u32) {
+        Some(start) => proto_cache::inherited(vm, start, cache.atom),
+        None => Value::UNDEFINED,
     }
 }
 
@@ -441,7 +511,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -
                 ));
             }
             kind if kind == IcKind::Dictionary as u32 => {
-                return answer(view_elsewhere(vm, kind, entry.shape, cache.atom, id));
+                return answer(view_dictionary(vm, view, cache, id));
             }
             kind if kind == IcKind::ArrayLength as u32 => {
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
@@ -483,6 +553,9 @@ pub(crate) fn fast_get_other(
         }
         if kind == IcKind::Polymorphic as u32 {
             return view_pic_get(view, vm, cache, id);
+        }
+        if kind == IcKind::Dictionary as u32 {
+            return answer(view_dictionary(vm, view, cache, id));
         }
         let (shape, atom) = (cache.shape, cache.atom);
         return answer(view_elsewhere(vm, cache.aux, shape, atom, id));

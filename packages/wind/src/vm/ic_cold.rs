@@ -455,6 +455,21 @@ fn populate_set_ic(
         store_ic(vm, chunk, ic_index, next);
         return next;
     }
+    if header.shape == ShapeId::DICT
+        && vm.global_object != Some(id)
+        && let Some(entry) = property::own_private(vm, id, atom)
+        && !entry.0.is_accessor()
+        && entry.0.is_writable()
+    {
+        let next = InlineCache {
+            shape: ShapeId::DICT,
+            slot_or_pic: 0,
+            aux: pack_kind(IcKind::Dictionary),
+            ..cache
+        };
+        store_ic(vm, chunk, ic_index, next);
+        return next;
+    }
     cache
 }
 
