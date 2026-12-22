@@ -901,6 +901,10 @@ pub(super) enum BackwardOutcome {
     Yield,
     Return,
 }
+/// Loop iterations between two calls of `backward_slow`. Pages always run with a step budget, and
+/// charging every iteration on its own took up to a tenth of the time of numeric code.
+pub(super) const CHECKED_EDGES: u32 = 4;
+
 #[cold]
 #[inline(never)]
 pub(super) fn backward_slow(
@@ -908,12 +912,11 @@ pub(super) fn backward_slow(
     host: &mut dyn HostHooks<Vm>,
     instr_pc: u32,
     target: u32,
-    pc: &mut u32,
-    back_edges: &mut u32,
+    back_edges: u32,
     threshold: u32,
 ) -> BackwardOutcome {
     if vm.fuel != u64::MAX {
-        vm.fuel = vm.fuel.saturating_sub(1);
+        vm.fuel = vm.fuel.saturating_sub(u64::from(CHECKED_EDGES));
         if vm.fuel == 0 {
             return match super::exception::fuel_exhausted(vm, instr_pc) {
                 OpResult::Caught => BackwardOutcome::Caught,
@@ -924,8 +927,7 @@ pub(super) fn backward_slow(
     if vm.heap.live_bytes() >= vm.heap.gc_threshold() {
         let _ = vm.collect_garbage(host);
     }
-    *back_edges = (*back_edges).wrapping_add(1);
-    if *back_edges >= threshold {
+    if back_edges >= threshold {
         vm.tier_up.lengthen();
         vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
         if let Some(frame) = vm.frames.last_mut() {
@@ -933,7 +935,6 @@ pub(super) fn backward_slow(
         }
         return BackwardOutcome::Yield;
     }
-    *pc = target;
     BackwardOutcome::Continue
 }
 /// Runs an async function body to completion and settles its returned Promise.

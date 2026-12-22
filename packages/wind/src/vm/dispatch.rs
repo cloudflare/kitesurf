@@ -12,8 +12,8 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::dispatch_cold::{
-    BackwardOutcome, CompareVerdict, Pin, backward_slow, binary_const_slow, compare_fast,
-    compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
+    BackwardOutcome, CHECKED_EDGES, CompareVerdict, Pin, backward_slow, binary_const_slow,
+    compare_fast, compare_op, compare_verdict, ext_ordered_opcode, ext_strict_not_eq, fast_add,
     fast_binary_const, fast_bit_imm, fast_bit_op, fast_get_elem, fast_mul, fast_mul_imm,
     fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
     own_inline_get, strict_eq_fast,
@@ -115,21 +115,12 @@ macro_rules! backward_jump {
     ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $chunk:expr, $base:expr,
      $back_edges:expr, $threshold:expr) => {{
         let target = $target;
-        if $vm.fuel != u64::MAX
-            || ($back_edges & 3 == 0 && $vm.heap.live_bytes() >= $vm.heap.gc_threshold())
-            || $back_edges.wrapping_add(1) >= $threshold
-        {
-            match backward_slow(
-                $vm,
-                $host,
-                $ipc,
-                target,
-                &mut $pc,
-                &mut $back_edges,
-                $threshold,
-            ) {
+        $back_edges = $back_edges.wrapping_add(1);
+        if $back_edges % CHECKED_EDGES == 0 {
+            match backward_slow($vm, $host, $ipc, target, $back_edges, $threshold) {
                 BackwardOutcome::Continue => {
                     $pin.reload_cells($vm);
+                    $pc = target;
                 }
                 BackwardOutcome::Caught => {
                     reload_top!($vm, $pin, $pc, $chunk, $base);
@@ -139,7 +130,6 @@ macro_rules! backward_jump {
                 BackwardOutcome::Return => return RunStep::Return(Value::UNDEFINED),
             }
         } else {
-            $back_edges = $back_edges.wrapping_add(1);
             $pc = target;
         }
     }};
