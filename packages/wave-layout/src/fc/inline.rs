@@ -4598,15 +4598,16 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     }
 }
 fn set_tab_advance(glyphs: &mut [ShapedGlyph], width: f32, vertical: bool) { if let Some(glyph) = glyphs.first_mut() { if vertical { glyph.y_advance = width; } else { glyph.x_advance = width; } } }
+/// `glyphs` may end before `start` where an ellipsis cut the run.
 fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool) {
-    let s = start as usize;
+    let s = (start as usize).min(glyphs.len());
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
 }
 fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, vertical: bool) {
     if len == 0 { return; }
     let each = extra / len as f32;
-    let s = start as usize;
+    let s = (start as usize).min(glyphs.len());
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
 }
