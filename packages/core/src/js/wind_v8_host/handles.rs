@@ -19,6 +19,7 @@ use wind::vm::Vm;
 
 use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
+use super::convert::name_to_v8;
 use super::glue::{ObjectIds, V8Kind, classify, object_id};
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
@@ -85,6 +86,8 @@ pub(crate) struct Shared {
     pub free: Vec<u32>,
     pub objects: ObjectIds,
     keys: Vec<Rc<str>>,
+    /// V8's strings for the first keys. A page can use any number of keys, so this has a limit.
+    key_strings: Vec<Option<JsValue>>,
     key_ids: HashMap<Rc<str>, u32>,
     pub wind_objs: HashMap<u32, ObjectId>,
     pub(crate) binary: BinaryState,
@@ -119,6 +122,7 @@ pub(crate) struct Shared {
 }
 
 const V8_ERROR_LIMIT: usize = 16;
+const KEY_STRING_LIMIT: usize = 4096;
 
 /// V8 error subclass names in the index order of the snapshotted intrinsics.
 pub(crate) const V8_ERROR_NAMES: [&str; 6] = [
@@ -263,6 +267,7 @@ impl Shared {
             free: Vec::new(),
             objects: js_sys::WeakMap::new_typed(),
             keys: Vec::new(),
+            key_strings: Vec::new(),
             key_ids: HashMap::new(),
             wind_objs: HashMap::new(),
             binary: BinaryState::new(snap.binary),
@@ -429,6 +434,20 @@ impl Shared {
     pub(crate) fn key_text(&self, key_id: u32) -> Option<Rc<str>> {
         let index = (key_id as usize).checked_sub(1)?;
         self.keys.get(index).cloned()
+    }
+
+    /// Returns V8's string for a key. V8 finds a property faster by a string that it has seen.
+    pub(super) fn key_string(&mut self, key_id: u32) -> Option<JsValue> {
+        let index = (key_id as usize).checked_sub(1)?;
+        let text = self.keys.get(index)?;
+        if index >= KEY_STRING_LIMIT {
+            return Some(name_to_v8(text));
+        }
+        if index >= self.key_strings.len() {
+            self.key_strings.resize(index + 1, None);
+        }
+        let string = self.key_strings[index].get_or_insert_with(|| name_to_v8(text));
+        Some(string.clone())
     }
 
     pub(crate) fn fast_key(&self, key_id: u32) -> Option<Rc<str>> {
