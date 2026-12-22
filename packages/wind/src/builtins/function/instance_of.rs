@@ -38,7 +38,7 @@ pub(crate) fn instance_of_operator(
         if !is_callable(vm, constructor) {
             return Err(err(
                 ErrorKind::TypeError,
-                "Right-hand side of instanceof is not callable",
+                "Right-hand side of 'instanceof' is not callable",
             ));
         }
         ordinary_has_instance(vm, host, constructor, value)
@@ -91,7 +91,10 @@ fn ordinary_has_instance(
     let Some(proto_id) = proto_value.as_object() else {
         return Err(err(
             ErrorKind::TypeError,
-            "Function has non-object prototype in instanceof check",
+            &format!(
+                "Function has non-object prototype '{}' in instanceof check",
+                crate::builtins::describe::value_text(vm, proto_value)
+            ),
         ));
     };
     loop {

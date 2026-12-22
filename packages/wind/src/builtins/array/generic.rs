@@ -16,6 +16,7 @@ use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_FROZEN, FLAG_SEALED, ObjectKind,
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::property_errors;
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
@@ -113,7 +114,7 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     if value.is_nullish() {
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert null or undefined to object",
+            "Cannot convert undefined or null to object",
         ));
     }
     if value.is_object() {
@@ -274,8 +275,6 @@ fn is_only_length(vm: &mut Vm, target: Value) -> bool {
         && crate::vm::inherits_no_index(vm, header.proto)
 }
 
-const NOT_WRITABLE: &str = "inherited property is not writable";
-
 fn proto_set_chain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -295,26 +294,26 @@ fn proto_set_chain(
             normalize_proxy(vm, proto, header);
             let allowed = proxy::proxy_set(vm, host, proto, atom, value, target)?;
             if !allowed {
-                return Err(err(ErrorKind::TypeError, "proxy set trap returned false"));
+                return Err(property_errors::refused_by_proxy(vm, "set", atom));
             }
             return Ok(true);
         }
         if let Some(entry) = own_entry(vm, proto, atom) {
             if entry.flags.is_accessor() {
                 if !is_callable(vm, entry.setter) {
-                    return Err(err(ErrorKind::TypeError, "property has no setter"));
+                    return Err(property_errors::read_only(vm, target, atom));
                 }
                 vm.call_value(entry.setter, target, &[value], host)?;
                 return Ok(true);
             }
             if !entry.flags.is_writable() {
-                return Err(err(ErrorKind::TypeError, NOT_WRITABLE));
+                return Err(property_errors::read_only(vm, target, atom));
             }
             return Ok(false);
         }
         if own_has_element(vm, proto, header, index) {
             if header.flags & FLAG_FROZEN != 0 {
-                return Err(err(ErrorKind::TypeError, NOT_WRITABLE));
+                return Err(property_errors::read_only(vm, target, atom));
             }
             return Ok(false);
         }
@@ -511,10 +510,7 @@ pub(super) fn put_at(
         .filter(|_| !(header.kind == ObjectKind::Array && index >= u64::from(u32::MAX)));
     if header.kind == ObjectKind::Array && index >= u64::from(u32::MAX) {
         if own_entry(vm, id, atom).is_none() && !header.is_extensible() {
-            return Err(err(
-                ErrorKind::TypeError,
-                "cannot add property to non-extensible object",
-            ));
+            return Err(property_errors::not_extensible(vm, atom));
         }
         if !crate::vm::set_property(vm, host, target, atom, value, true)? {
             return Err(err(ErrorKind::TypeError, "cannot set array element"));
@@ -523,7 +519,7 @@ pub(super) fn put_at(
     }
     if own_has_element(vm, id, header, index) {
         if header.flags & FLAG_FROZEN != 0 {
-            return Err(err(ErrorKind::TypeError, "property is not writable"));
+            return Err(property_errors::read_only(vm, target, atom));
         }
         if let (Some(slot), Some(elements)) = (element_slot, header.elements) {
             vm.heap.elements.set_elem(elements, slot, value);
@@ -540,10 +536,7 @@ pub(super) fn put_at(
         return Ok(());
     }
     if !header.is_extensible() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "cannot add property to non-extensible object",
-        ));
+        return Err(property_errors::not_extensible(vm, atom));
     }
     if header.kind == ObjectKind::Array {
         if index >= u64::from(array_len(vm, id)) && !array_length_writable(vm, id) {
@@ -600,7 +593,7 @@ pub(super) fn delete_at(
         if crate::vm::delete_property(vm, host, target, atom)? {
             return Ok(());
         }
-        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+        return Err(property_errors::not_deletable(vm, target, atom));
     }
     if header.kind == ObjectKind::TypedArray {
         return Ok(());
@@ -610,18 +603,18 @@ pub(super) fn delete_at(
         if crate::vm::delete_property(vm, host, target, atom)? {
             return Ok(());
         }
-        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+        return Err(property_errors::not_deletable(vm, target, atom));
     }
     let atom = index_atom(vm, index);
     if own_entry(vm, id, atom).is_some() {
         if crate::vm::delete_property(vm, host, target, atom)? {
             return Ok(());
         }
-        return Err(err(ErrorKind::TypeError, "cannot delete property"));
+        return Err(property_errors::not_deletable(vm, target, atom));
     }
     if own_has_element(vm, id, header, index) {
         if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
-            return Err(err(ErrorKind::TypeError, "cannot delete property"));
+            return Err(property_errors::not_deletable(vm, target, atom));
         }
         if let Ok(slot) = u32::try_from(index)
             && let Some(elements) = header.elements

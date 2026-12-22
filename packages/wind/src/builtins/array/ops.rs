@@ -778,7 +778,7 @@ pub(super) fn make_array_iterator(
     if this.is_nullish() {
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert null or undefined to object",
+            "Cannot convert undefined or null to object",
         ));
     }
     with_roots(vm, |vm| {

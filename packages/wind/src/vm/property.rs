@@ -25,6 +25,7 @@ pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 pub(crate) use super::ic::element_value_to_index as index_of_key;
+use super::property_errors;
 use super::reflect_api::nullish_error;
 pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
@@ -291,7 +292,7 @@ pub fn set_property(
     if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
         let allowed = crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)?;
         if !allowed && strict {
-            return Err(type_error("proxy set trap returned false"));
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
         }
         return Ok(allowed);
     }
@@ -301,14 +302,14 @@ pub fn set_property(
     {
         let written = typed_array_set_numeric(vm, host, id, index, value)?;
         if !written && strict {
-            return Err(type_error("Cannot assign to read only property"));
+            return Err(property_errors::read_only(vm, target, atom));
         }
         return Ok(written);
     }
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         let wrote = array_set_length::set_array_length(vm, host, id, value)?;
         if !wrote && strict {
-            return Err(type_error("Cannot assign to read only property"));
+            return Err(property_errors::read_only(vm, target, atom));
         }
         return Ok(wrote);
     }
@@ -323,7 +324,7 @@ pub fn set_property(
     let header = super::observe_closure_meta(vm, id, header, atom);
     if own_read_only(vm, id, atom) {
         if strict {
-            return Err(type_error("Cannot assign to read only property"));
+            return Err(property_errors::read_only(vm, target, atom));
         }
         return Ok(false);
     }
@@ -337,7 +338,7 @@ pub fn set_property(
     }
     if header.flags & FLAG_EXTENSIBLE == 0 || !header.is_extensible() {
         if strict {
-            return Err(type_error("cannot add property to non-extensible object"));
+            return Err(property_errors::not_extensible(vm, atom));
         }
         return Ok(false);
     }
@@ -707,14 +708,15 @@ fn set_index(
         let atom = vm.atoms.intern(&index.to_string());
         let allowed = crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)?;
         if !allowed && strict {
-            return Err(type_error("proxy set trap returned false"));
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
         }
         return Ok(allowed);
     }
     if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) {
         let written = typed_array_set_numeric(vm, host, id, f64::from(index), value)?;
         if !written && strict {
-            return Err(type_error("Cannot assign to read only property"));
+            let atom = vm.atoms.intern(&index.to_string());
+            return Err(property_errors::read_only(vm, target, atom));
         }
         return Ok(written);
     }
@@ -742,7 +744,8 @@ fn set_ordinary_index(
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
-                return Err(type_error("Cannot assign to read only property"));
+                let atom = vm.atoms.intern(&index.to_string());
+                return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
         }
@@ -758,7 +761,7 @@ fn set_ordinary_index(
     let atom = vm.atoms.intern(&index.to_string());
     if own_read_only(vm, id, atom) {
         if strict {
-            return Err(type_error("Cannot assign to read only property"));
+            return Err(property_errors::read_only(vm, recv, atom));
         }
         return Ok(false);
     }
@@ -775,7 +778,7 @@ fn set_ordinary_index(
     if !header.is_extensible() || grows && !super::reflect_api::is_array_length_writable(vm, header)
     {
         if strict {
-            return Err(type_error("cannot add element to non-extensible object"));
+            return Err(property_errors::not_extensible(vm, atom));
         }
         return Ok(false);
     }
@@ -897,7 +900,7 @@ mod tests {
         );
         let error = crate::eval_fresh(r#""use strict"; Math.abs.name = "x";"#).expect_err("strict");
         assert_eq!(error.kind, ErrorKind::TypeError);
-        assert_eq!(error.message, "Cannot assign to read only property");
+        assert!(error.message.starts_with("Cannot assign to read only property 'name' of function"));
         eval_cases(&[
             (r#"(() => { const o = {}; Object.defineProperty(o, "x", { value: 1, writable: false, configurable: true }); o.x = 2; return o.x; })()"#, "1"),
             (r#"(() => { const o = { a: 1 }; o.a = 2; return o.a; })()"#, "2"),

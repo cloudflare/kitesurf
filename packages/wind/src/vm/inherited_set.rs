@@ -13,8 +13,9 @@ use crate::shape::DictEntry;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
+use super::property_errors;
 use super::property::{
-    atom_key_value, canonical_numeric_index, is_callable, is_integer_indexed, type_error,
+    atom_key_value, canonical_numeric_index, is_callable, is_integer_indexed,
     typed_numeric_index_valid,
 };
 use super::property_cold::{is_proxy_object, normalize_proxy};
@@ -50,14 +51,14 @@ fn set_on_host_proto(
             }
             if !is_window_of_global {
                 return if strict {
-                    Err(type_error("property has no setter"))
+                    Err(property_errors::read_only(vm, recv, atom))
                 } else {
                     Ok(Some(Inherited::Refused))
                 };
             }
         } else if !desc.writable.unwrap_or(true) {
             return if strict {
-                Err(type_error("inherited property is not writable"))
+                Err(property_errors::read_only(vm, recv, atom))
             } else {
                 Ok(Some(Inherited::Refused))
             };
@@ -70,7 +71,7 @@ fn set_on_host_proto(
         return if ok {
             Ok(Some(Inherited::Handled))
         } else if strict {
-            Err(type_error("cannot set property on host object"))
+            Err(property_errors::read_only(vm, recv, atom))
         } else {
             Ok(Some(Inherited::Refused))
         };
@@ -103,7 +104,7 @@ pub(super) fn set_on_proto(
             normalize_proxy(vm, proto, header);
             let allowed = proxy::proxy_set(vm, host, proto, atom, value, recv)?;
             if !allowed && strict {
-                return Err(type_error("proxy set trap returned false"));
+                return Err(property_errors::refused_by_proxy(vm, "set", atom));
             }
             return Ok(if allowed {
                 Inherited::Handled
@@ -130,7 +131,7 @@ pub(super) fn set_on_proto(
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
             if !slot.flags.is_writable() {
                 return if strict {
-                    Err(type_error("inherited property is not writable"))
+                    Err(property_errors::read_only(vm, recv, atom))
                 } else {
                     Ok(Inherited::Refused)
                 };
@@ -160,14 +161,14 @@ fn invoke_proto_setter(
             return Ok(Inherited::Handled);
         }
         return if strict {
-            Err(type_error("property has no setter"))
+            Err(property_errors::read_only(vm, recv, atom))
         } else {
             Ok(Inherited::Refused)
         };
     }
     if !entry.flags.is_writable() {
         if strict {
-            return Err(type_error("inherited property is not writable"));
+            return Err(property_errors::read_only(vm, recv, atom));
         }
         return Ok(Inherited::Refused);
     }
@@ -221,9 +222,11 @@ pub(super) fn set_on_primitive(
         stored = crate::builtins::reflect::object_set(vm, host, proto, atom, value, target)?;
     }
     if !stored && strict {
-        return Err(super::property::type_error(
-            "cannot create property on primitive value",
-        ));
+        return Err(if own {
+            property_errors::read_only(vm, target, atom)
+        } else {
+            property_errors::on_primitive(vm, target, atom)
+        });
     }
     Ok(stored)
 }

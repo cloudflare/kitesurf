@@ -549,7 +549,7 @@ fn number_to_precision(
     }
     if !(1.0..=100.0).contains(&precision) {
         return Err(range_error(
-            "toPrecision() argument must be an integer at least 1 and no greater than 100",
+            "toPrecision() argument must be between 1 and 100",
         ));
     }
     let text = number_ops::to_precision(value, precision as u32)?;

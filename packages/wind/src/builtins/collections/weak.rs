@@ -486,7 +486,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     require_new(vm, this, "WeakRef")?;
     let target = arg(args, 0);
     if !can_be_held_weakly(vm, target) {
-        return Err(err(ErrorKind::TypeError, "Invalid target for WeakRef"));
+        return Err(err(ErrorKind::TypeError, "WeakRef: invalid target"));
     }
     let proto = ctor_proto(vm, host, this, "WeakRef")?;
     vm.keep_for_job(target);

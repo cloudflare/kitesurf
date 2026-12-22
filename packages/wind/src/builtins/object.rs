@@ -687,15 +687,29 @@ fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> boo
     vm.heap.shapes.bump_all_proto_epochs();
     true
 }
+fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
+    let header = vm.heap.header(id);
+    let text = if is_proxy_header(header) {
+        "'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'".to_owned()
+    } else if Some(id) == vm.intrinsics.object_proto {
+        "Immutable prototype object 'Object.prototype' cannot have their prototype set".to_owned()
+    } else if header.flags & FLAG_EXTENSIBLE == 0 {
+        let text = crate::builtins::describe::value_text(vm, Value::from_object(id));
+        format!("{text} is not extensible")
+    } else {
+        "Cyclic __proto__ value".to_owned()
+    };
+    err(ErrorKind::TypeError, &text)
+}
 fn object_set_prototype_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     let proto = parse_proto(vm, arg(args, 1))?;
     let Some(id) = target.as_object() else { return Ok(target) };
     if is_proxy_header(vm.heap.header(id)) {
-        if !proxy::proxy_set_prototype_of(vm, host, id, proto)? { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
+        if !proxy::proxy_set_prototype_of(vm, host, id, proto)? { return Err(refused_proto(vm, id)); }
         return Ok(target);
     }
-    if !ordinary_set_proto(vm, id, proto) { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
+    if !ordinary_set_proto(vm, id, proto) { return Err(refused_proto(vm, id)); }
     Ok(target)
 }
 fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -934,7 +948,7 @@ fn proto_proto_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     };
     if let Some(id) = this.as_object() {
         let ok = if is_proxy_header(vm.heap.header(id)) { proxy::proxy_set_prototype_of(vm, host, id, proto)? } else { ordinary_set_proto(vm, id, proto) };
-        if !ok { return Err(err(ErrorKind::TypeError, "Cannot set prototype of object")); }
+        if !ok { return Err(refused_proto(vm, id)); }
     }
     Ok(Value::UNDEFINED)
 }

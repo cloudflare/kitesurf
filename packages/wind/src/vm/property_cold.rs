@@ -10,6 +10,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
+use super::property_errors;
 use super::property::{
     MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
     canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
@@ -471,7 +472,7 @@ pub(super) fn try_set_own(
         normalize_proxy(vm, id, header);
         let allowed = proxy::proxy_set(vm, host, id, atom, value, recv)?;
         if !allowed && strict {
-            return Err(type_error("proxy set trap returned false"));
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
         }
         return Ok(true);
     }
@@ -493,13 +494,13 @@ pub(super) fn try_set_own(
             if is_callable(vm, setter) {
                 vm.call_value(setter, recv, &[value], host)?;
             } else if strict {
-                return Err(type_error("property has no setter"));
+                return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(true);
         }
         if !entry.flags.is_writable() {
             if strict {
-                return Err(type_error("property is not writable"));
+                return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
         }
@@ -526,7 +527,7 @@ pub(super) fn try_set_own(
     }
     if !slot.flags.is_writable() {
         return if strict {
-            Err(type_error("property is not writable"))
+            Err(property_errors::read_only(vm, recv, atom))
         } else {
             Ok(false)
         };
@@ -539,12 +540,6 @@ fn current_frame_strict(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
-}
-fn throw_if_strict_delete_failed(vm: &Vm, result: bool) -> Result<bool, JsError> {
-    if !result && current_frame_strict(vm) {
-        return Err(type_error("Cannot delete property"));
-    }
-    Ok(result)
 }
 fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
     if matches!(kind, crate::heap::ElementsKind::Sparse(_)) {
@@ -661,7 +656,7 @@ fn delete_property_raw(
     atom: Atom,
 ) -> Result<bool, JsError> {
     if value.is_nullish() {
-        return Err(type_error("cannot delete a property of null or undefined"));
+        return Err(type_error("Cannot convert undefined or null to object"));
     }
     if let Some(text) = value.as_string() {
         let index = atom_index(vm, atom);
@@ -697,7 +692,10 @@ pub fn delete_property(
     atom: Atom,
 ) -> Result<bool, JsError> {
     let result = delete_property_raw(vm, host, value, atom)?;
-    throw_if_strict_delete_failed(vm, result)
+    if !result && current_frame_strict(vm) {
+        return Err(property_errors::not_deletable(vm, value, atom));
+    }
+    Ok(result)
 }
 /// Deletes an indexed element, returning the boolean delete result.
 pub(crate) fn delete_index(
@@ -707,7 +705,11 @@ pub(crate) fn delete_index(
     key: Value,
 ) -> Result<bool, JsError> {
     let result = delete_index_raw(vm, host, target, key)?;
-    throw_if_strict_delete_failed(vm, result)
+    if !result && current_frame_strict(vm) {
+        let atom = super::ops::value_to_atom(vm, host, key)?;
+        return Err(property_errors::not_deletable(vm, target, atom));
+    }
+    Ok(result)
 }
 fn delete_index_raw(
     vm: &mut Vm,
@@ -716,7 +718,7 @@ fn delete_index_raw(
     key: Value,
 ) -> Result<bool, JsError> {
     if target.is_nullish() {
-        return Err(type_error("cannot delete a property of null or undefined"));
+        return Err(type_error("Cannot convert undefined or null to object"));
     }
     let index = super::property::index_of_key(vm, key);
     let (Some(id), Some(index)) = (target.as_object(), index) else {

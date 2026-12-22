@@ -175,9 +175,11 @@ fn symbol_key_for(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let symbol = arg(args, 0)
-        .as_symbol()
-        .ok_or_else(|| err(ErrorKind::TypeError, "Symbol.keyFor called on non-symbol"))?;
+    let value = arg(args, 0);
+    let symbol = value.as_symbol().ok_or_else(|| {
+        let text = crate::builtins::describe::value_text(vm, value);
+        err(ErrorKind::TypeError, &format!("{text} is not a symbol"))
+    })?;
     if !symbol.is_gc_managed() {
         return Ok(Value::UNDEFINED);
     }

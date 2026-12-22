@@ -720,7 +720,7 @@ const CROSSING_RESERVE_WEIGHT: u32 = 64;
 pub(crate) fn crossing_error() -> JsError {
     JsError::new(
         wind::error::ErrorKind::RangeError,
-        "RuntimeLimitError: Maximum call stack size exceeded",
+        "Maximum call stack size exceeded",
     )
 }
 

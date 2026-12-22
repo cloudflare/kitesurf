@@ -417,7 +417,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     if target.is_nullish() {
         return Err(err(
             ErrorKind::TypeError,
-            "cannot convert null or undefined to object",
+            "Cannot convert undefined or null to object",
         ));
     }
     if let Some(id) = target.as_object()

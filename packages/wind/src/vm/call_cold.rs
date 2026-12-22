@@ -20,6 +20,7 @@ use super::frame::{
 };
 use super::Vm;
 use super::property::{Entry, MISSING, find_private, own_private};
+use super::property_errors;
 use super::{OpResult, ReturnOutcome, exception, property, property_cold, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
@@ -332,7 +333,7 @@ pub(crate) fn create_class(
             None
         } else {
             if !value_is_constructor(vm, heritage) {
-                return fail("Class extends value is not a constructor");
+                return Err(property_errors::not_a_base_class(vm, heritage));
             }
             heritage.as_object()
         }
@@ -347,7 +348,7 @@ pub(crate) fn create_class(
         } else if let Some(id) = value.as_object() {
             Some(id)
         } else {
-            return fail("Class extends value prototype is not an object or null");
+            return Err(property_errors::base_without_prototype(vm, value));
         }
     } else {
         vm.intrinsics.object_proto

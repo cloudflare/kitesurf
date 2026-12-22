@@ -11,7 +11,7 @@ use crate::value::{ChunkId, Value};
 use super::dispatch_cold::Pin;
 use super::{OpResult, Vm, exception};
 
-const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
+const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
 
 impl Vm {
     /// Enables deferred function compilation for scripts compiled by this VM.

@@ -24,7 +24,7 @@ use super::frame::{
 };
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
-pub(crate) const ERR_MAX_STACK: &str = "RuntimeLimitError: Maximum call stack size exceeded";
+pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
 const ERR_NO_CHUNK: &str = "closure has no chunk";
 pub(super) fn body_of(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
     vm.chunks
@@ -274,7 +274,7 @@ fn push_js_frame(
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
         }
     } else if header.flags & FLAG_CTOR != 0 {
-        let error = call_text::class_without_new(vm, chunk);
+        let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);
     }
     if generator || is_async {
@@ -727,7 +727,7 @@ fn invoke_closure_frame(
         return forward::invoke_bound(vm, host, callee, args);
     }
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
-        return Err(call_text::class_without_new(vm, chunk));
+        return Err(call_text::class_without_new(vm, callee, chunk));
     }
     let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;

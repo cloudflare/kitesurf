@@ -6,6 +6,7 @@
 //! neither the object nor its prototypes have.
 
 use crate::atom::Atom;
+use crate::builtins::describe::value_text;
 use crate::builtins::reflect::{object_get, object_has};
 use crate::builtins::{FALSE, Host, R, TRUE, err, to_bool};
 use crate::error::ErrorKind;
@@ -48,14 +49,24 @@ pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
             Atom::WRITABLE => desc.writable = Some(to_bool(vm, found)),
             Atom::VALUE => desc.value = Some(found),
             _ if !found.is_undefined() && !is_callable(vm, found) => {
-                return type_error("Accessor must be a function");
+                let kind = if field == Atom::GET {
+                    "Getter"
+                } else {
+                    "Setter"
+                };
+                let text = value_text(vm, found);
+                return type_error(&format!("{kind} must be a function: {text}"));
             }
             Atom::GET => desc.get = Some(found),
             _ => desc.set = Some(found),
         }
     }
     if desc.accessor() && (desc.value.is_some() || desc.writable.is_some()) {
-        return type_error("Invalid property descriptor");
+        let text = value_text(vm, Value::from_object(id));
+        return type_error(&format!(
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable \
+             attribute, {text}"
+        ));
     }
     Ok(desc)
 }

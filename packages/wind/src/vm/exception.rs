@@ -449,10 +449,7 @@ mod tests {
         let mut realm = crate::realm::Realm::new().expect("realm");
         let object = realm.vm.alloc_host_object(HostHandle::new(8), false);
         realm.vm.root_temp(object);
-        let recorded = JsError::new(
-            ErrorKind::RangeError,
-            "RuntimeLimitError: Maximum call stack size exceeded",
-        );
+        let recorded = JsError::new(ErrorKind::RangeError, "Maximum call stack size exceeded");
         realm.vm.record_thrown_value(recorded.clone(), object);
         let outcome = raise_error(&mut realm.vm, 0, recorded.clone());
         assert!(matches!(outcome, OpResult::Unhandled));

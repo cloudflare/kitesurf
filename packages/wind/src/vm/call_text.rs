@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::atom::AtomTable;
-use crate::builtins::describe::call_site_text;
+use crate::builtins::describe::{call_site_text, function_name};
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span};
@@ -16,7 +16,7 @@ use crate::parser::ast::{
     UnaryOp, UpdateOp,
 };
 use crate::parser::parse_site_text;
-use crate::value::{ChunkId, Value};
+use crate::value::{ChunkId, ObjectId, Value};
 
 use super::Vm;
 
@@ -42,18 +42,23 @@ pub(super) fn value_not_a_function(vm: &Vm, callee: Value) -> JsError {
     JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
 }
 
-/// The error for calling the class whose constructor is `chunk`.
-pub(super) fn class_without_new(vm: &Vm, chunk: ChunkId) -> JsError {
-    let name = vm
+/// The error for calling the class `callee`, whose constructor is `chunk`.
+pub(super) fn class_without_new(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> JsError {
+    let written = vm
         .chunks
         .get(chunk)
         .and_then(|chunk| vm.atoms.resolve(chunk.name()))
-        .unwrap_or("");
-    let text = if name.is_empty() {
-        "Class constructors cannot be invoked without 'new'".to_owned()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let name = written
+        .or_else(|| function_name(vm, Value::from_object(callee)))
+        .unwrap_or_default();
+    let who = if name.is_empty() {
+        "constructors".to_owned()
     } else {
-        format!("Class constructor {name} cannot be invoked without 'new'")
+        format!("constructor {name}")
     };
+    let text = format!("Class {who} cannot be invoked without 'new'");
     JsError::new(ErrorKind::TypeError, text)
 }
 

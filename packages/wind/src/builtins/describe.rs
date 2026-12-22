@@ -66,6 +66,20 @@ pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
     "object".to_owned()
 }
 
+/// The source of a function, which V8 prints where it names the owner of a property.
+pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
+    let header = vm.heap.header(value.as_object()?);
+    if header.kind == ObjectKind::NativeFn {
+        let name = native_name(vm, header)?;
+        return Some(format!("function {name}() {{ [native code] }}"));
+    }
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
+    let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
+    Some(vm.chunks.get(chunk)?.source_text()?.to_owned())
+}
+
 fn number_text(value: Value) -> String {
     if let Some(int) = value.as_i32() {
         return int.to_string();
@@ -133,7 +147,7 @@ fn constructor_name(vm: &Vm, id: ObjectId) -> String {
     "Object".to_owned()
 }
 
-fn function_name(vm: &Vm, value: Value) -> Option<String> {
+pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
     let id = value.as_object()?;
     if let Some(entry) = own_entry(vm, id, Atom::NAME) {
         if entry.flags.is_accessor() {
