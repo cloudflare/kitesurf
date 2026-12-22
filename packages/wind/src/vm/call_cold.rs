@@ -145,9 +145,6 @@ pub(crate) fn return_value(
     if let Some(outcome) = super::call::finish_round(vm, host, value) {
         return outcome;
     }
-    if super::call::finish_invoked(vm) {
-        return ReturnOutcome::Invoked(value);
-    }
     return_unusual(vm, value)
 }
 /// Ends generators, traps and whatever else has something to do before it returns. Callbacks return

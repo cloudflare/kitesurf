@@ -18,9 +18,10 @@ use super::super::call_cold::BOUND_CHUNK_FLAG;
 use super::super::frame::CallFrame;
 use super::super::iter::array_from_registers;
 use super::super::property::is_callable;
-use super::super::{CallOutcome, Vm, arguments, plain_object};
+use super::super::indexed_ops::Ran;
+use super::super::{Vm, arguments, plain_object};
 use super::enter::push_call;
-use super::{CallSite, body_of, call_known, current_site, fail_call};
+use super::{CallSite, body_of, call_known, current_site, fail_call, settle};
 
 type Args = SmallVec<[Value; 8]>;
 
@@ -142,9 +143,9 @@ pub(crate) fn apply_arguments(
     list: u8,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
+) -> Ran {
     let Some((site, frame)) = current_site(vm, a, 2, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+        return Ran::Unhandled;
     };
     let base = site.caller_base;
     let list = base + usize::from(list);
@@ -153,13 +154,16 @@ pub(crate) fn apply_arguments(
         argc = site.argc;
         let limit = vm.heap.call_limit();
         if push_call(vm, limit, target, site).is_some() {
-            return CallOutcome::Pushed;
+            return Ran::Caught;
         }
     } else {
         if vm.regs[list].is_undefined() {
             vm.regs[list] = match arguments::create(vm, host, base, frame, 0) {
                 Ok(object) => object,
-                Err(error) => return fail_call(vm, instr_pc, error),
+                Err(error) => {
+                    let outcome = fail_call(vm, instr_pc, error);
+                    return settle(vm, base + usize::from(a), outcome);
+                }
             };
         }
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];

@@ -24,6 +24,7 @@ use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
     FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
 };
+use super::indexed_ops::Ran;
 use super::{CallOutcome, OpResult, Vm, exception, ic, property};
 use native::Native;
 use start::{find, push};
@@ -445,10 +446,37 @@ fn count_slow_call(vm: &mut Vm, callee: ObjectId) {
         crate::counters::count(crate::counters::Event::SlowCall);
     }
 }
+/// Puts the result of a call where its callee was. All calls of the loop want it there, and what
+/// is left to tell then fits in a machine register.
+#[inline(always)]
+fn settle(vm: &mut Vm, slot: usize, outcome: CallOutcome) -> Ran {
+    match outcome {
+        CallOutcome::Value(value) => {
+            set_reg(vm, slot, value);
+            Ran::Done
+        }
+        CallOutcome::Pushed | CallOutcome::Caught => Ran::Caught,
+        CallOutcome::Unhandled => Ran::Unhandled,
+    }
+}
 /// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
 /// as the loop has already called every function that only needs a frame.
 #[inline(never)]
 pub(crate) fn call_known(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Ran {
+    let slot = vm.top_reg_base() + usize::from(a);
+    let outcome = call_any(vm, host, callee, a, argc, instr_pc, resume_pc);
+    settle(vm, slot, outcome)
+}
+#[inline(always)]
+fn call_any(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,
@@ -473,8 +501,8 @@ pub(crate) fn call_known(
     };
     native::call(vm, host, native, site)
 }
-/// Executes `Call` against the caller's overlapping window. Unlike the loop, not every caller
-/// stores the result itself.
+/// Executes `Call` against the caller's overlapping window, for callers that have not read the
+/// callee yet.
 pub(crate) fn call_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -482,21 +510,27 @@ pub(crate) fn call_ic(
     argc: u8,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
-    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
-    };
-    let slot = site.caller_base + usize::from(a);
+) -> Ran {
+    let slot = vm.top_reg_base() + usize::from(a);
     let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-    let outcome = call_known(vm, host, callee, a, argc, instr_pc, resume_pc);
-    if let CallOutcome::Value(value) = outcome {
-        set_reg(vm, slot, value);
-    }
-    outcome
+    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
 }
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
 #[inline(never)]
 pub(crate) fn construct_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Ran {
+    let slot = vm.top_reg_base() + usize::from(a);
+    let outcome = construct_any(vm, host, a, argc, instr_pc, resume_pc);
+    settle(vm, slot, outcome)
+}
+#[inline(always)]
+fn construct_any(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     a: u8,
@@ -545,12 +579,10 @@ pub(crate) fn construct_ic(
         }
         _ => Err(JsError::new(ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR)),
     };
-    let value = match result {
-        Ok(value) => value,
-        Err(error) => return fail_call(vm, instr_pc, error),
-    };
-    set_reg(vm, callee_slot, value);
-    CallOutcome::Value(value)
+    match result {
+        Ok(value) => CallOutcome::Value(value),
+        Err(error) => fail_call(vm, instr_pc, error),
+    }
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.
 fn host_method_call(
@@ -580,12 +612,10 @@ fn host_method_call(
     } = site;
     let args = read_call_args(vm, caller_base + usize::from(a) + 2, argc);
     let result = host.host_call_method(vm, header.host_handle(), receiver, key, &args)?;
-    let value = match result {
-        Ok(value) => value,
-        Err(error) => return Some(fail_call(vm, instr_pc, error)),
-    };
-    set_reg(vm, caller_base + usize::from(a), value);
-    Some(CallOutcome::Value(value))
+    Some(match result {
+        Ok(value) => CallOutcome::Value(value),
+        Err(error) => fail_call(vm, instr_pc, error),
+    })
 }
 /// Executes `CallMethodIc`, looking up the method through `ic_index`.
 #[inline(never)]
@@ -597,25 +627,26 @@ pub(crate) fn call_method_ic(
     ic_index: usize,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
+) -> Ran {
     let Some((site, frame)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+        return Ran::Unhandled;
     };
-    let receiver_slot = site.caller_base + usize::from(a) + 1;
+    let slot = site.caller_base + usize::from(a);
+    let receiver_slot = slot + 1;
     let receiver = vm
         .regs
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
     if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
-        return outcome;
+        return settle(vm, slot, outcome);
     }
     let callee = match ic::get_prop_ic(vm, host, frame.chunk, ic_index, receiver, instr_pc) {
         OpResult::Value(value) => value,
-        OpResult::Caught => return CallOutcome::Caught,
-        OpResult::Unhandled => return CallOutcome::Unhandled,
+        OpResult::Caught => return Ran::Caught,
+        OpResult::Unhandled => return Ran::Unhandled,
     };
-    set_reg(vm, site.caller_base + usize::from(a), callee);
+    set_reg(vm, slot, callee);
     call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
 }
 /// Pushes a Rust-invoked closure frame with `this` and arguments in registers.

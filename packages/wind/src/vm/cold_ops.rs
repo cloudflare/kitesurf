@@ -206,8 +206,13 @@ fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Resul
     })
 }
 
-/// Executes one extended opcode from its pre-decoded header and payload words. The number is
-/// that of the next instruction, if the loop continues in the same function.
+/// What `exec_ext` returns when the frames have changed, and when the loop has to end. No jump is
+/// as long as either.
+pub(super) const MOVED: i32 = i32::MIN;
+pub(super) const UNHANDLED: i32 = i32::MAX;
+
+/// Executes one extended opcode from its pre-decoded header and payload words. Returns the
+/// distance to the next instruction, or one of the two numbers above.
 #[cold]
 #[inline(never)]
 pub(crate) fn exec_ext(
@@ -216,10 +221,13 @@ pub(crate) fn exec_ext(
     instr_pc: u32,
     header: u32,
     payload: u32,
-) -> (ExtOutcome, u32) {
+) -> i32 {
     let mut pc = instr_pc + 2;
-    let outcome = step_ext(vm, host, instr_pc, &mut pc, header, payload);
-    (outcome, pc)
+    match step_ext(vm, host, instr_pc, &mut pc, header, payload) {
+        ExtOutcome::Continue => pc.wrapping_sub(instr_pc) as i32,
+        ExtOutcome::Pushed | ExtOutcome::Caught => MOVED,
+        ExtOutcome::Unhandled => UNHANDLED,
+    }
 }
 
 #[inline(always)]
