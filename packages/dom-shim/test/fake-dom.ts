@@ -71,6 +71,9 @@ export class FakeDom {
   documentNodeId(): number {
     return 0;
   }
+  templateContents(): undefined {
+    return undefined;
+  }
   startupScan(): { namedIds: string; shadowTemplates: number[] } {
     return { namedIds: "", shadowTemplates: [] };
   }

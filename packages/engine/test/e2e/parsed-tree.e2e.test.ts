@@ -13,11 +13,12 @@ const SANITIZER = `
     if (!own) return find(Object.getPrototypeOf(object), name);
     return (node, ...args) => Reflect.apply(own.get || own.value, node, args);
   };
-  const [cloneNode, remove, getNextSibling, getChildNodes, getParentNode] =
-    ["cloneNode", "remove", "nextSibling", "childNodes", "parentNode"]
-      .map((name) => find(Element.prototype, name));
+  const [cloneNode, remove, getNextSibling, getChildNodes, getParentNode, getAttributes, dropAttr] =
+    ["cloneNode", "remove", "nextSibling", "childNodes", "parentNode", "attributes",
+      "removeAttributeNode"].map((name) => find(Element.prototype, name));
   const { createNodeIterator, createDocumentFragment, getElementsByTagName } = document;
-  const ALLOWED = ["#text", "body", "p", "a", "b", "i", "svg", "path", "template"];
+  const ALLOWED =
+    ["#text", "body", "p", "a", "b", "i", "svg", "path", "template", "form", "input"];
   const NAMESPACES = ["http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg"];
   const forceRemove = (node) => {
     try { getParentNode(node).removeChild(node); } catch { remove(node); }
@@ -33,17 +34,22 @@ const SANITIZER = `
     const { attributes } = node;
     for (let i = attributes ? attributes.length : 0; i--;) {
       const { name, value } = attributes[i];
-      if (/^on/.test(name) || /javascript:/.test(value)) node.removeAttribute(name);
+      if (/^on/.test(name) || /javascript:/.test(value)) dropAttr(node, attributes[i]);
     }
   };
+  // A control of a form shadows the form's member of that name.
+  // Members that read the same in two ways are the form's own.
+  const isShadowed = (node) => node.nodeName === "FORM" && (
+    node.attributes !== getAttributes(node) || node.childNodes !== getChildNodes(node) ||
+    typeof node.removeAttributeNode !== "function");
   const clean = (root) => {
     const shown = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT;
     const iterator = createNodeIterator.call(root.ownerDocument || root, root, shown, null);
     for (let node = iterator.nextNode(); node; node = iterator.nextNode()) {
       const name = node.nodeName.toLowerCase();
       const isForeign = node instanceof Element && !NAMESPACES.includes(node.namespaceURI);
-      if (!ALLOWED.includes(name) || isForeign) {
-        if (name !== "script") keepContent(node);
+      if (!ALLOWED.includes(name) || isForeign || isShadowed(node)) {
+        if (name !== "script" && !isShadowed(node)) keepContent(node);
         forceRemove(node);
         continue;
       }
@@ -58,9 +64,11 @@ const DIRTY =
   `<p onclick="evil()">a<font>b<i>c</i></font></p><script>evil()</script>` +
   `<img src="x:" onerror="evil()"><a href="javascript:evil()" title="t">d</a><!--e-->` +
   `<svg onload="evil()"><path d="M0 0"></path><script>evil()</script></svg>` +
+  `<form onsubmit="evil()"><input onfocus="evil()" name="q"></form>` +
   `<template><b onclick="evil()">g</b><script>evil()</script></template><p>z</p>`;
 const CLEAN =
   `<p>ab<i>c</i></p><a title="t">d</a><svg><path d="M0 0"></path></svg>` +
+  `<form><input name="q"></form>` +
   `<template><b>g</b></template><p>z</p>`;
 
 // Markup goes into the page's own script, where a closing script tag would end it.
@@ -84,6 +92,7 @@ test("a sanitizer cleans a parsed document like one of the page", async ({ page 
           const parsed = new DOMParser().parseFromString("", "text/html");
           const box = document.createElement("div");
           box.innerHTML = dirty.replace(/onerror/, "data-error");
+          void box.querySelector("template").content;
           const copy = parsed.importNode(box, true);
           while (copy.firstChild) parsed.body.appendChild(copy.firstChild);
           return parsed;
@@ -229,5 +238,30 @@ test("markup set in a parsed XML document is XML in the scope of its place", asy
   expect(result).toEqual({
     names: ["linearGradient http://www.w3.org/2000/svg", "i:meta urn:i"],
     error: "SyntaxError",
+  });
+}, 60_000);
+
+test("a loop that empties a live list of a parsed document ends", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><body><script>
+      const markup = "<p><b>1</b><b>2</b><i>3</i></p><b>4</b>";
+      const doc = new DOMParser().parseFromString(markup, "text/html");
+      const found = doc.getElementsByTagName("b");
+      while (found[0]) found[0].parentNode.removeChild(found[0]);
+      const left = doc.body.innerHTML;
+      const { childNodes, children } = doc.body;
+      while (childNodes.length > 0) document.body.appendChild(childNodes[0]);
+      globalThis.__result = {
+        left,
+        after: [doc.body.innerHTML, children.length, doc.body.childNodes === childNodes],
+        moved: document.body.lastElementChild.outerHTML,
+      };
+    </script></body>`,
+  );
+  expect(await page.evaluate("globalThis.__result")).toEqual({
+    left: "<p><i>3</i></p>",
+    after: ["", 0, true],
+    moved: "<p><i>3</i></p>",
   });
 }, 60_000);

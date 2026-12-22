@@ -47,6 +47,15 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   }
 }
 
+// For a change of a parsed node. Its live lists come from the page's classes, which refresh them by
+// the page's sequences. Nothing that the page shows is different.
+export function noteParsedChange(isTreeChange = true): void {
+  const cs = getInternalState();
+  cs.mutationSeq = (cs.mutationSeq | 0) + 1;
+  if (isTreeChange) cs.childSeq = (cs.childSeq | 0) + 1;
+  cs.paintNeutralSeq = (cs.paintNeutralSeq | 0) + 1;
+}
+
 ksInternals.noteStyleChange = () => bumpMutationSeq("style");
 
 export function markDamageNode(nodeId: number): void {

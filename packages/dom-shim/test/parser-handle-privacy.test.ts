@@ -48,6 +48,9 @@ const fake = vi.hoisted(() => {
     nodeInfo(id: number): FakeNode | null {
       return this.nodes[id] ?? null;
     }
+    templateContents(): undefined {
+      return undefined;
+    }
     elementName(id: number): string[] {
       return ["", "", this.nodes[id]?.localName ?? ""];
     }

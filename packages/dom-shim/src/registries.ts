@@ -16,6 +16,7 @@ import type {
   DocumentFragmentImpl,
   HtmlCollectionCls,
   HTMLOptionsCollectionCls,
+  NamedNodeMapCls,
   NodeListCls,
 } from "./collections.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
@@ -227,6 +228,10 @@ export const commentData = new Map<number, string>();
 export const nodeListCache = new WeakMap<object, NodeListCls<NodeBase>>();
 
 export const childrenCache = new WeakMap<object, HtmlCollectionCls>();
+
+// An element has one map of its attributes for as long as a script can tell. Pages that compare
+// trees read it from every element once, so the shim does not hold it.
+export const attributesCache = new WeakMap<object, WeakRef<NamedNodeMapCls>>();
 export const optionsCache = new WeakMap<object, HTMLOptionsCollectionCls>();
 
 export const classListCache = new WeakMap<object, DOMTokenListCls>();

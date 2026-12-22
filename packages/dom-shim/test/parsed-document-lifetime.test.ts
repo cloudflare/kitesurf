@@ -34,6 +34,8 @@ const uses: Array<[string, (paragraph: ParsedElement) => void]> = [
   ["heard an event", (paragraph) => paragraph.dispatchEvent(new KsEvent("click"))],
   ["got classes", (paragraph) => paragraph.classList.add("a")],
   ["got a style", (paragraph) => paragraph.style.setProperty("color", "red")],
+  ["listed their children", (paragraph) => void paragraph.childNodes.length],
+  ["listed their attributes", (paragraph) => void paragraph.attributes.length],
 ];
 
 it.each(uses)("frees documents after their nodes %s", { timeout: 60_000 }, async (_, use) => {

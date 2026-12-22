@@ -89,6 +89,7 @@ import {
   sizesCache,
   attrNs,
   attrInstances,
+  attributesCache,
   childrenCache,
 } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
@@ -1840,8 +1841,11 @@ class Element extends NodeBase implements Idl.Element {
     }
   }
 
+  // The same object each time: a sanitizer that gets two takes the element for one whose member
+  // markup has shadowed, and drops it.
   get attributes() {
-    // Refresh the live NamedNodeMap when the mutation sequence changes.
+    const known = attributesCache.get(this)?.deref();
+    if (known) return known;
     const list: AttrImpl[] = [];
     const byName: Record<string, AttrImpl> = Object.create(null);
     let syncedSeq = -1;
@@ -1852,7 +1856,9 @@ class Element extends NodeBase implements Idl.Element {
       this._syncAttrEntries(list, byName);
     };
     refresh();
-    return makeNamedNodeMap(list, byName, this, refresh);
+    const map = makeNamedNodeMap(list, byName, this, refresh);
+    attributesCache.set(this, new WeakRef(map));
+    return map;
   }
 
   getAttributeNode(name: string) {

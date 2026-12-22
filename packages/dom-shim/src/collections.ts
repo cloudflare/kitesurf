@@ -39,6 +39,7 @@ import {
   cache,
   elemNs,
   elementOwnerIsHtml,
+  hasParsedHandle,
   fragmentIds,
   nodeListGetters,
   sheetCache,
@@ -4754,6 +4755,9 @@ function forgetAttr(state: NamedNodeMapState, attr: AttrCls): void {
 // https://dom.spec.whatwg.org/#ref-for-dfn-supported-property-names
 function hidesUppercaseNames(list: AttrCls[]): boolean {
   const owner = list[0] && list[0]._ownerElement;
+  // The parser has folded the names that HTML folds.
+  // The registries below know only elements of the page.
+  if (owner && hasParsedHandle(owner)) return false;
   const ownerNsEntry = owner && elemNs.get(owner._id);
   const isHtmlElement = !ownerNsEntry || ownerNsEntry.ns === "http://www.w3.org/1999/xhtml";
   const isHtmlDoc = !owner || elementOwnerIsHtml.get(owner._id) !== false;

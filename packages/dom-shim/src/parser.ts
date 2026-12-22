@@ -7,8 +7,12 @@
 
 import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, nodeFor, pageUrl, opts } from "./state.js";
+import { noteParsedChange } from "./mutations/seq.js";
 import {
+  childrenCache,
+  hasParsedHandle,
   liveAdoptedWrapper,
+  nodeListCache,
   nodeListGetters,
   parsedHandle,
   parsedHandleExactNames,
@@ -21,7 +25,6 @@ import {
   type ParsedSource,
 } from "./registries.js";
 import {
-  ATTRIBUTE_NODE,
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
@@ -46,6 +49,9 @@ import { DOMImplementationCls } from "./document.js";
 import { Element, syncInlineStyle } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
+  AttrCls,
+  makeHtmlCollection,
+  makeNodeList,
   NodeListCls,
   CSSStyleSheetCtor,
   styleSheetFields,
@@ -176,55 +182,20 @@ function lookupParsedNamespaceURI(node: unknown, prefix: unknown): string | null
   return null;
 }
 
-function removeParsedChild(parent: Record<string, unknown>, child: unknown): void {
-  const removeChild = parent.removeChild;
-  if (typeof removeChild !== "function") {
-    throw new TypeError("Parsed node cannot remove text children");
-  }
-  Reflect.apply(removeChild, parent, [child]);
-}
-
-function normalizeParsedText(
-  parent: Record<string, unknown>,
-  children: unknown[],
-  index: number,
-  child: Record<string, unknown>,
-): number {
-  const data = String(child.nodeValue ?? "");
-  if (data === "") {
-    removeParsedChild(parent, child);
-    children[index] = null;
-    return index;
-  }
-
-  let merged = data;
-  let nextIndex = index + 1;
-  while (nextIndex < children.length) {
-    const nextChild = children[nextIndex];
-    if (!isParsedObject(nextChild) || nextChild.nodeType !== TEXT_NODE) break;
-    merged += String(nextChild.nodeValue ?? "");
-    removeParsedChild(parent, nextChild);
-    children[nextIndex] = null;
-    nextIndex++;
-  }
-  if (merged !== data) child.nodeValue = merged;
-  return nextIndex - 1;
-}
-
-function normalizeParsedSubtree(parent: unknown): void {
-  const parents: unknown[] = [parent];
-  while (parents.length > 0) {
-    const current = parents.pop();
-    if (!isParsedObject(current) || !Array.isArray(current.childNodes)) continue;
-    const children: unknown[] = [...current.childNodes];
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i];
-      if (!isParsedObject(child)) continue;
-      if (child.nodeType === TEXT_NODE) {
-        i = normalizeParsedText(current, children, i, child);
-      } else if (child.nodeType === ELEMENT_NODE) {
-        parents.push(child);
+function normalizeParsedSubtree(root: ParsedTreeNode): void {
+  const parents: ParsedTreeNode[] = [root];
+  for (let parent = parents.pop(); parent; parent = parents.pop()) {
+    let text: ParsedElement | null = null;
+    for (const child of childNodesOf(parent)) {
+      if (child.nodeType !== TEXT_NODE) {
+        text = null;
+        if (child.nodeType === ELEMENT_NODE) parents.push(child);
+        continue;
       }
+      const data = child.nodeValue ?? "";
+      if (text && data !== "") text.nodeValue += data;
+      if (text || data === "") removeParsed(child);
+      else text = child;
     }
   }
 }
@@ -344,6 +315,30 @@ function parentOf(node: ParsedTreeNode): ParsedTreeNode | null {
   return parent instanceof ParsedTreeNode ? parent : null;
 }
 
+// SAFETY: the page's lists read an item through members that a parsed node has too.
+// Their types name the page's classes only.
+const asElements = (nodes: object): Element[] => nodes as Element[];
+const asNodes = (nodes: object): NodeBase[] => nodes as NodeBase[];
+
+type ParsedList = ArrayLike<ParsedElement> & Iterable<ParsedElement>;
+interface ParsedCollection extends ParsedList {
+  item(index: number): ParsedElement | null;
+}
+// SAFETY: the callers fill the list with parsed nodes, and both kinds of list have item() and an
+// iterator.
+const asParsed = (list: object): ParsedCollection => list as ParsedCollection;
+
+// What a live list of a node holds. A script can keep one of a node that has moved into the page,
+// where the member that gave it is the page's and finds the page's nodes.
+const listed = (
+  node: ParsedTreeNode,
+  read: () => ParsedElement[],
+  member: () => ParsedCollection,
+): object => (hasParsedHandle(node) ? read() : Array.from(member()));
+
+const liveElements = (...list: Parameters<typeof listed>): ParsedCollection =>
+  asParsed(makeHtmlCollection(() => asElements(listed(...list))));
+
 // A list of the nodes there are now. Array methods that NodeList lacks are gone from it, and its
 // item() reads the list through the registry.
 function parsedList(nodes: ParsedElement[]): ReadonlyArray<ParsedElement> {
@@ -456,6 +451,7 @@ function removeParsed(child: ParsedElement): void {
   const { source, id } = changeablePlaceOf(child);
   runIteratorPreRemove(asNode(child));
   source.handle.removeNode(id);
+  noteParsedChange();
 }
 
 function placeParsed(
@@ -469,6 +465,7 @@ function placeParsed(
     const nodeId = moveIntoParsed(source, node, ownerDoc);
     source.handle.insertBeforeNode(id, nodeId, before ? before._id : 0);
     if (parsedHandle(node)) node.ownerDocument = ownerDoc;
+    noteParsedChange();
   }
 }
 
@@ -573,11 +570,23 @@ abstract class ParsedTreeNode extends KsEventTarget {
   declare ownerDocument: ParsedOwnerDocumentValue;
   abstract readonly parentNode: ParsedTreeParent | null;
 
-  get childNodes(): ReadonlyArray<ParsedElement> {
-    return parsedList(childNodesOf(this));
+  // The same list each time, as the page's nodes have it.
+  // A sanitizer takes a second one for a sign of a shadowed member.
+  get childNodes(): ParsedCollection {
+    const known = nodeListCache.get(this);
+    if (known) return asParsed(known);
+    const read = () => childNodesOf(this);
+    const list = makeNodeList(() => asNodes(listed(this, read, () => this.childNodes)));
+    nodeListCache.set(this, list);
+    return asParsed(list);
   }
-  get children(): ReadonlyArray<ParsedElement> {
-    return parsedList(childElementsOf(this));
+  get children(): ParsedCollection {
+    const known = childrenCache.get(this);
+    if (known) return asParsed(known);
+    const read = () => childElementsOf(this);
+    const list = makeHtmlCollection(() => asElements(listed(this, read, () => this.children)));
+    childrenCache.set(this, list);
+    return asParsed(list);
   }
   get childElementCount(): number {
     return childElementsOf(this).length;
@@ -654,9 +663,10 @@ abstract class ParsedTreeNode extends KsEventTarget {
   }
   // The name counts with its prefix, which no selector can say, so the selector only narrows. The
   // HTML parser makes the prefix part of the local name.
-  getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement> {
+  getElementsByTagName(name: unknown): ParsedCollection {
     const qualified = String(name);
-    if (qualified === "*") return parsedList(queryAll(this, "*"));
+    const member = () => this.getElementsByTagName(qualified);
+    if (qualified === "*") return liveElements(this, () => queryAll(this, "*"), member);
     const isXml = weakSetContains(parsedHandleExactNames, requireParsedHandle(this));
     const local = isXml ? qualified.slice(qualified.indexOf(":") + 1) : qualified;
     const isNamed = (element: ParsedElement): boolean => {
@@ -664,21 +674,24 @@ abstract class ParsedTreeNode extends KsEventTarget {
       const own = prefix ? `${prefix}:${localName}` : localName;
       return own === foldName(element, qualified);
     };
-    return parsedList(queryAll(this, selectorForName(local)).filter(isNamed));
+    const read = () => queryAll(this, selectorForName(local)).filter(isNamed);
+    return liveElements(this, read, member);
   }
-  getElementsByTagNameNS(namespace: unknown, name: unknown): ReadonlyArray<ParsedElement> {
+  getElementsByTagNameNS(namespace: unknown, name: unknown): ParsedCollection {
     const uri = namespace == null || namespace === "" ? null : String(namespace);
     const local = String(name);
     const isNamed = ({ namespaceURI, localName }: ParsedElement): boolean =>
       (uri === "*" || namespaceURI === uri) && (local === "*" || localName === local);
-    return parsedList(queryAll(this, selectorForName(local)).filter(isNamed));
+    const read = () => queryAll(this, selectorForName(local)).filter(isNamed);
+    return liveElements(this, read, () => this.getElementsByTagNameNS(uri, local));
   }
-  getElementsByClassName(names: unknown): ReadonlyArray<ParsedElement> {
+  getElementsByClassName(names: unknown): ParsedCollection {
     const classes = String(names)
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
-    if (classes.length === 0) return parsedList([]);
-    return parsedList(queryAll(this, classes.map((name) => `.${cssEscape(name)}`).join("")));
+    const selector = classes.map((name) => `.${cssEscape(name)}`).join("");
+    const read = () => (selector === "" ? [] : queryAll(this, selector));
+    return liveElements(this, read, () => this.getElementsByClassName(names));
   }
 
   appendChild<T extends AdoptableNode | null | undefined>(child: T): T {
@@ -727,26 +740,58 @@ abstract class ParsedTreeNode extends KsEventTarget {
   }
 }
 
-// An attribute as it is now, with what readers and sanitizers use of one. Changes go through the
-// element.
-interface ParsedAttrNode extends ParsedAttribute {
-  ownerElement: ParsedElement | null;
-  cloneNode(): ParsedAttrNode;
+// The page's Attr, but a new value goes to the parsed element. The page's own setter writes to the
+// page's node with that id.
+class ParsedAttr extends AttrCls {
+  override get value(): string {
+    return this._value;
+  }
+  override set value(value: unknown) {
+    const text = value == null ? "" : String(value);
+    setAttrText(this, text);
+    const owner: unknown = this._ownerElement;
+    if (owner instanceof ParsedElement) writeAttribute(owner, this, text);
+    else this._ownerElement?.setAttribute(this._name, text);
+  }
 }
-const parsedAttrPrototype = {
-  nodeType: ATTRIBUTE_NODE,
-  specified: true,
-  cloneNode(this: ParsedAttrNode): ParsedAttrNode {
-    return Object.assign(Object.create(parsedAttrPrototype), this, { ownerElement: null });
-  },
-};
 
-function attributesOf(element: ParsedElement): ParsedAttrNode[] {
-  if (element.nodeType !== ELEMENT_NODE) return [];
-  return parsedAttrs(requireParsedHandle(element), element._id).map((attribute) =>
-    Object.assign(Object.create(parsedAttrPrototype), attribute, { ownerElement: element }),
-  );
+function setAttrText(attribute: AttrCls, text: string): void {
+  Object.assign(attribute, { _value: text, _nodeValue: text, _textContent: text });
 }
+
+function makeParsedAttr(owner: ParsedElement, attribute: ParsedAttribute): AttrCls {
+  const { name, localName, namespaceURI } = attribute;
+  return Object.assign(Object.create(ParsedAttr.prototype), {
+    _name: name,
+    _localName: localName,
+    _namespaceURI: namespaceURI,
+    _prefix: namespaceURI !== null && name !== localName ? name.split(":")[0] : null,
+    _ownerElement: owner,
+  });
+}
+
+function writeAttribute(
+  element: ParsedElement,
+  { name, namespaceURI }: Pick<ParsedAttribute, "name" | "namespaceURI">,
+  text: string,
+): void {
+  const { handle } = changeablePlaceOf(element).source;
+  if (namespaceURI) handle.setAttributeNS(element._id, namespaceURI, name, text);
+  else handle.setAttribute(element._id, name, text);
+  noteParsedChange();
+  if (name === "style") syncInlineStyle(element, text);
+}
+
+// Takes the name as the element has it. One from XML can have capitals, which a removal by name
+// folds in an HTML document.
+function dropAttribute(element: ParsedElement, name: string): void {
+  changeablePlaceOf(element).source.handle.removeAttribute(element._id, name);
+  noteParsedChange();
+  if (name === "style") syncInlineStyle(element, null);
+}
+
+const readAttributes = (element: ParsedElement): ParsedAttribute[] =>
+  element.nodeType === ELEMENT_NODE ? parsedAttrs(requireParsedHandle(element), element._id) : [];
 
 const isNamedNS = (namespace: unknown, name: unknown) => (attribute: ParsedAttribute) =>
   attribute.localName === String(name) &&
@@ -784,7 +829,9 @@ function adjacentPlace(
   }
 }
 
-interface ParsedElement extends Pick<Element, "classList" | "dataset" | "style"> {}
+interface ParsedElement extends Pick<Element, "classList" | "dataset" | "style"> {
+  readonly attributes: ArrayLike<AttrCls> & Iterable<AttrCls>;
+}
 class ParsedElement extends ParsedTreeNode {
   declare __ks_isParsedElement: true;
   declare tagName: string;
@@ -890,7 +937,11 @@ class ParsedElement extends ParsedTreeNode {
     if (this.localName !== "template" || this.namespaceURI !== HTML_NS) return undefined;
     const { source, id, ownerDoc } = changeablePlaceOf(this);
     const contents = source.handle.templateContents(id);
-    return contents === undefined ? undefined : fragmentAt(source, contents, ownerDoc);
+    if (contents === undefined) return undefined;
+    // The first read can move the children there.
+    // They are in a list of the template's children until then.
+    if (!source.wrappers.has(contents)) noteParsedChange();
+    return fragmentAt(source, contents, ownerDoc);
   }
   get nodeValue(): string | null {
     if (!isCharacterData(this)) return null;
@@ -922,38 +973,47 @@ class ParsedElement extends ParsedTreeNode {
   set data(value: string | undefined) {
     this.nodeValue = value ?? null;
   }
-  getAttributeNode(name: unknown): ParsedAttrNode | null {
-    const key = foldName(this, String(name));
-    return attributesOf(this).find((attribute) => attribute.name === key) ?? null;
+  // The page's `attributes` calls this to refresh its list. A script keeps the Attr that it has for
+  // as long as the element has an attribute with that name.
+  _syncAttrEntries(list: AttrCls[], byName: Record<string, AttrCls>): void {
+    const before = new Map(list.map((attribute) => [attribute.name, attribute]));
+    list.length = 0;
+    for (const name of Object.keys(byName)) Reflect.deleteProperty(byName, name);
+    for (const attribute of readAttributes(this)) {
+      const { name, value } = attribute;
+      const node = before.get(name) ?? makeParsedAttr(this, attribute);
+      before.delete(name);
+      setAttrText(node, value);
+      list.push(node);
+      if (!(name in byName)) byName[name] = node;
+    }
+    for (const removed of before.values()) removed._ownerElement = null;
   }
-  getAttributeNodeNS(namespace: unknown, name: unknown): ParsedAttrNode | null {
-    return attributesOf(this).find(isNamedNS(namespace, name)) ?? null;
+  getAttributeNode(name: unknown): AttrCls | null {
+    const key = foldName(this, String(name));
+    return [...this.attributes].find((attribute) => attribute.name === key) ?? null;
+  }
+  getAttributeNodeNS(namespace: unknown, name: unknown): AttrCls | null {
+    return [...this.attributes].find(isNamedNS(namespace, name)) ?? null;
   }
   getAttribute(name: unknown): string | null {
-    return this.getAttributeNode(name)?.value ?? null;
+    const key = foldName(this, String(name));
+    return readAttributes(this).find((attribute) => attribute.name === key)?.value ?? null;
   }
   getAttributeNS(namespace: unknown, name: unknown): string | null {
-    return this.getAttributeNodeNS(namespace, name)?.value ?? null;
+    return readAttributes(this).find(isNamedNS(namespace, name))?.value ?? null;
   }
   hasAttribute(name: unknown): boolean {
-    return this.getAttributeNode(name) !== null;
+    return this.getAttribute(name) !== null;
   }
   hasAttributeNS(namespace: unknown, name: unknown): boolean {
-    return this.getAttributeNodeNS(namespace, name) !== null;
+    return this.getAttributeNS(namespace, name) !== null;
   }
   hasAttributes(): boolean {
-    return attributesOf(this).length > 0;
+    return readAttributes(this).length > 0;
   }
   getAttributeNames(): string[] {
-    return attributesOf(this).map((attribute) => attribute.name);
-  }
-  get attributes(): ParsedAttrNode[] {
-    const list = attributesOf(this);
-    Object.defineProperties(list, {
-      item: { value: (index: number) => list[index] ?? null },
-      getNamedItem: { value: (name: unknown) => this.getAttributeNode(name) },
-    });
-    return list;
+    return readAttributes(this).map((attribute) => attribute.name);
   }
   get id(): string {
     return this.getAttribute("id") || "";
@@ -1066,36 +1126,37 @@ class ParsedElement extends ParsedTreeNode {
   setAttribute(name: unknown, value: unknown): void {
     const key = foldName(this, String(name));
     validateAttrName(key);
-    const text = String(value);
-    changeablePlaceOf(this).source.handle.setAttribute(this._id, key, text);
-    if (key === "style") syncInlineStyle(this, text);
+    writeAttribute(this, { name: key, namespaceURI: null }, String(value));
   }
   setAttributeNS(namespace: unknown, name: unknown, value: unknown): void {
     const uri = namespace == null || namespace === "" ? null : String(namespace);
     const qualified = String(name);
     validateAndExtract(uri, qualified);
-    const text = String(value);
-    const { handle } = changeablePlaceOf(this).source;
-    handle.setAttributeNS(this._id, uri ?? "", qualified, text);
-    if (uri === null && qualified === "style") syncInlineStyle(this, text);
+    writeAttribute(this, { name: qualified, namespaceURI: uri }, String(value));
   }
   // Takes an attribute of either kind of document, as readers do that rename an element.
   // The element gets a copy.
-  setAttributeNode(attribute: ParsedAttribute): ParsedAttrNode | null {
+  setAttributeNode(attribute: ParsedAttribute): AttrCls | null {
     const { name, value, namespaceURI } = attribute;
     const old = this.getAttributeNode(name);
     if (namespaceURI) this.setAttributeNS(namespaceURI, name, value);
     else this.setAttribute(name, value);
     return old;
   }
+  removeAttributeNode<T extends object>(attribute: T): T {
+    if (Reflect.get(attribute, "_ownerElement") !== this) {
+      throw new DOMException("removeAttributeNode: not an attribute of this", "NotFoundError");
+    }
+    dropAttribute(this, String(Reflect.get(attribute, "_name")));
+    Reflect.set(attribute, "_ownerElement", null);
+    return attribute;
+  }
   removeAttribute(name: unknown): void {
-    const key = foldName(this, String(name));
-    changeablePlaceOf(this).source.handle.removeAttribute(this._id, key);
-    if (key === "style") syncInlineStyle(this, null);
+    dropAttribute(this, foldName(this, String(name)));
   }
   removeAttributeNS(namespace: unknown, name: unknown): void {
-    const attribute = this.getAttributeNodeNS(namespace, name);
-    if (attribute) this.removeAttribute(attribute.name);
+    const attribute = readAttributes(this).find(isNamedNS(namespace, name));
+    if (attribute) dropAttribute(this, attribute.name);
   }
   toggleAttribute(name: unknown, force?: boolean): boolean {
     const isThere = this.hasAttribute(name);
@@ -1115,7 +1176,7 @@ class ParsedElement extends ParsedTreeNode {
 
 // The page's own accessors need no more of an element than its attribute methods. What they return
 // belongs to the wrapper, so it keeps working when the node moves into the page.
-for (const name of ["classList", "dataset", "style"] as const) {
+for (const name of ["attributes", "classList", "dataset", "style"] as const) {
   shareMember(Element.prototype, name, ParsedElement.prototype);
 }
 

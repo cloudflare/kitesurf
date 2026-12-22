@@ -72,6 +72,8 @@ import {
   templateOfContent,
   stampedPiIds,
   commentData,
+  attributesCache,
+  childrenCache,
   nodeListCache,
   nodeListGetters,
   parsedHandle,
@@ -113,7 +115,7 @@ import {
 } from "./constants.js";
 import { XML_NS, XMLNS_NS } from "./util/validation.js";
 import { HAS_NAMES, HAS_RESOURCES } from "./mutations/attached.js";
-import { bumpMutationSeq } from "./mutations/seq.js";
+import { bumpMutationSeq, noteParsedChange } from "./mutations/seq.js";
 import {
   mutationObserverCount,
   recordChildListMutation,
@@ -550,6 +552,13 @@ function importXmlSubtree(
   return copied;
 }
 
+// The page moves a template's content to a fragment of its own when a script first reads it, and
+// the core lists nothing under the template from then on.
+function copiedChildIds(sourceDom: DomHandle, id: number): Uint32Array {
+  const content = sourceDom === dom ? templateContentFragment.get(id) : undefined;
+  return sourceDom.childIds(content ? content._id : id);
+}
+
 // A deep copy of `sourceId`'s subtree in `destDom`. The list doubles as the work queue, so a
 // deeply nested parsed document cannot overflow the call stack.
 export function copyNodeAcross(
@@ -566,12 +575,15 @@ export function copyNodeAcross(
   const copied: CopiedNodes = [[sourceId, rootId]];
   for (let next = 0; next < copied.length; next++) {
     const [fromId, toId] = copied[next];
-    for (const childId of sourceDom.childIds(fromId)) {
+    for (const childId of copiedChildIds(sourceDom, fromId)) {
       const copyId = copyOneNodeAcross(sourceDom, childId, destDom);
       if (copyId === null) continue;
       destDom.appendChildNode(toId, copyId);
       copied.push([childId, copyId]);
     }
+    // In a parsed document the children of a template belong to its content.
+    // The call moves them there, before a script can see them elsewhere.
+    if (destDom !== dom) destDom.templateContents(toId);
   }
   return copied;
 }
@@ -618,7 +630,7 @@ function rebindWrapper(
     weakAdoptedWrappers.delete(sourceId);
   }
   wrapper._id = newId;
-  nodeListCache.delete(wrapper);
+  for (const lists of [nodeListCache, childrenCache, attributesCache]) lists.delete(wrapper);
   if (dest.handle === dom) moveObservers(wrapper, newId);
   if (dest.handle === dom && becomesLive(source.handle)) {
     becomeLiveWrapper(wrapper, newId);
@@ -649,6 +661,7 @@ export function adoptIntoDom(
   try {
     source.handle.removeNode(sourceId);
   } catch {}
+  noteParsedChange();
   for (const [fromId, toId] of copied) {
     const moved = fromId === sourceId ? wrapper : parserWrapper(source, fromId);
     if (moved) rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
