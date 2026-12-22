@@ -17,7 +17,9 @@ use super::private_members::{self as members, NO_READ, NO_WRITE, private_owner, 
 use super::property::{own_private, type_error};
 use super::{ExtOutcome, OpResult, exception, upvalue};
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ExtOp, HAS_THROUGH_CACHE, IcKind, InlineCache, PicEntry};
+use crate::compiler::bytecode::{
+    ChunkArena, ChunkStorage, ExtOp, HAS_THROUGH_CACHE, IcKind, InlineCache, PicEntry,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
@@ -68,6 +70,17 @@ pub(crate) struct PrivateNames {
     /// Whether any cache has been filled since all were emptied.
     /// Most classes are evaluated once, and the others rarely have filled one so early.
     cached: bool,
+}
+
+impl PrivateNames {
+    /// Has to follow every collection that freed code. The next class with the same number would
+    /// count as another evaluation of the old one, and no cache could rely on it.
+    pub(super) fn forget_freed_code(&mut self, chunks: &ChunkArena) {
+        self.declared.retain(|&(id, _), _| {
+            let chunk = chunks.get(id);
+            chunk.is_some_and(|chunk| !matches!(chunk.storage, ChunkStorage::Freed(_)))
+        });
+    }
 }
 
 /// An instruction that uses a private member through the cache at `index` of its code. `place`

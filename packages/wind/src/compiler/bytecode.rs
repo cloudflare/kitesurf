@@ -4,6 +4,9 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
+mod arena;
+pub use arena::{ChunkArena, ChunkMark};
+pub(crate) use arena::trim_list;
 mod source_text;
 
 use crate::atom::Atom;
@@ -12,7 +15,6 @@ use crate::tuning;
 use crate::value::{ChunkId, Value};
 
 mod cache;
-mod constants;
 mod entry;
 pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
@@ -640,6 +642,33 @@ impl ChunkBody {
             .chain(self.atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
     }
+
+    /// The entry in the lazy store that this stub stands for.
+    /// Once the function is compiled, nothing in the chunk refers to the entry.
+    pub(crate) fn lazy_id(&self) -> Option<u32> {
+        match self.code[..] {
+            [word, id, ..] if decode_op(word) == Opcode::CompileLazy => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Memory of the chunk and its lists. Its caches can grow while the code runs, so a
+    /// collection measures it again.
+    fn bytes(&self) -> usize {
+        fn list<T>(items: &Vec<T>) -> usize {
+            items.capacity() * core::mem::size_of::<T>()
+        }
+        core::mem::size_of::<Self>()
+            + list(&self.code)
+            + list(&self.consts)
+            + list(&self.atoms)
+            + list(&self.ics)
+            + list(&self.pics)
+            + list(&self.upvalues)
+            + list(&self.handlers)
+            + list(&self.child_chunks)
+            + list(&self.spans)
+    }
 }
 
 impl Default for ChunkBody {
@@ -677,6 +706,16 @@ pub struct SwappedChunk {
     // reclaimer must see those IDs even when the store cannot restore the chunk yet.
     pub(crate) roots: Box<[Value]>,
     pub(crate) atoms: Box<[Atom]>,
+    pub(crate) children: Box<[ChunkId]>,
+}
+
+impl SwappedChunk {
+    fn bytes(&self) -> usize {
+        core::mem::size_of::<Self>()
+            + core::mem::size_of_val(&*self.roots)
+            + core::mem::size_of_val(&*self.atoms)
+            + core::mem::size_of_val(&*self.children)
+    }
 }
 
 /// Resident or swapped storage state (illegal mixed states unrepresentable).
@@ -684,6 +723,9 @@ pub struct SwappedChunk {
 pub enum ChunkStorage {
     Resident(Box<ChunkBody>),
     Swapped(Box<SwappedChunk>),
+    /// Nothing could run the code any more. The name stays while a stack trace mentions the
+    /// chunk, and without a name the place in the table is free.
+    Freed(Atom),
 }
 
 /// Arena slot holding a compiled chunk. The running frames are what protects one from eviction,
@@ -710,12 +752,16 @@ pub(crate) struct Prologue {
 impl Chunk {
     /// Wraps a resident `ChunkBody`.
     pub fn resident(body: ChunkBody) -> Self {
+        Self::with_storage(ChunkStorage::Resident(Box::new(body)))
+    }
+
+    fn with_storage(storage: ChunkStorage) -> Self {
         Self {
             entry: Entry::default(),
             source_url: None,
             text: None,
             prologue: None,
-            storage: ChunkStorage::Resident(Box::new(body)),
+            storage,
         }
     }
 
@@ -724,7 +770,7 @@ impl Chunk {
     pub fn as_resident(&self) -> Option<&ChunkBody> {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) => None,
+            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -733,7 +779,7 @@ impl Chunk {
     pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
         match &mut self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) => None,
+            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -743,179 +789,39 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.name,
             ChunkStorage::Swapped(meta) => meta.atoms.first().copied().unwrap_or(Atom::INVALID),
-        }
-    }
-}
-
-/// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
-#[derive(Clone, Debug, Default)]
-pub struct ChunkArena {
-    chunks: Vec<Chunk>,
-    builtin_len: usize,
-    marked: constants::Marked,
-}
-
-impl ChunkArena {
-    /// Creates an empty chunk arena.
-    pub fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            builtin_len: 0,
-            marked: constants::Marked::default(),
+            ChunkStorage::Freed(name) => *name,
         }
     }
 
-    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
-    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
-        let id = ChunkId(
-            core::num::NonZeroU32::new((self.chunks.len() as u32) + 1)
-                .expect("chunk arena overflow"),
-        );
-        self.chunks.push(Chunk::resident(body));
-        id
-    }
-
-    /// Drops the chunks added since there were `len`.
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.chunks.truncate(len);
-        self.limit_marked();
-    }
-
-    /// Marks every chunk compiled so far as engine code. Builtins written in JS
-    /// must not show their helper functions in the page's stack traces.
-    pub(crate) fn mark_builtins(&mut self) {
-        self.builtin_len = self.chunks.len();
-    }
-
-    pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
-        id.0.get() as usize <= self.builtin_len
-    }
-
-    /// Replaces a stub chunk in place with the newly compiled root popped from the end.
-    pub(crate) fn replace_lazy_chunk(&mut self, target: ChunkId, root: ChunkId) -> bool {
-        if target == root {
-            if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
-                body.flags.0 |= ChunkFlags::HAS_RUN;
-            }
-            return true;
+    /// Values that live as long as the code. An evicted chunk still has them, because the
+    /// stored bytes only name them.
+    pub(crate) fn constants(&self) -> &[Value] {
+        match &self.storage {
+            ChunkStorage::Resident(body) => &body.consts,
+            ChunkStorage::Swapped(meta) => &meta.roots,
+            ChunkStorage::Freed(_) => &[],
         }
-        let Some(last) = self.chunks.pop() else {
-            return false;
+    }
+
+    /// The chunks that this one can start or create functions of. They do not know it in turn,
+    /// so a function outlives the script that created it.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
+        let children: &[ChunkId] = match &self.storage {
+            ChunkStorage::Resident(body) => &body.child_chunks,
+            ChunkStorage::Swapped(meta) => &meta.children,
+            ChunkStorage::Freed(_) => &[],
         };
-        let Some(raw) = core::num::NonZeroU32::new(self.chunks.len() as u32 + 1) else {
-            self.chunks.push(last);
-            return false;
-        };
-        let last_id = ChunkId::new(raw);
-        if last_id != root {
-            self.chunks.push(last);
-            return false;
+        let prologue = self.prologue.and_then(|prologue| prologue.chunk);
+        children.iter().copied().chain(prologue)
+    }
+
+    /// Memory that goes away with the code, except for the text, which chunks share.
+    /// The place in the table is not part of it.
+    pub(crate) fn bytes(&self) -> usize {
+        match &self.storage {
+            ChunkStorage::Resident(body) => body.bytes(),
+            ChunkStorage::Swapped(meta) => meta.bytes(),
+            ChunkStorage::Freed(_) => 0,
         }
-        let mut storage = last.storage;
-        if let ChunkStorage::Resident(body) = &mut storage {
-            body.flags.0 |= ChunkFlags::HAS_RUN;
-        }
-        let Some(slot) = self.get_mut(target) else {
-            return false;
-        };
-        slot.storage = storage;
-        // The stub had fewer registers. Whatever a call wants to know is worked out again.
-        slot.entry = Entry::default();
-        self.renew_constants(target);
-        true
-    }
-
-    /// Assigns `url` to every chunk pushed at or after 0-based index `first`.
-    pub fn set_source_url(&mut self, first: usize, url: &str) {
-        for chunk in self.chunks.iter_mut().skip(first) {
-            chunk.source_url = Some(url.to_owned());
-        }
-    }
-
-    /// Returns a shared reference to `id`.
-    #[inline]
-    pub fn get(&self, id: ChunkId) -> Option<&Chunk> {
-        self.chunks.get((id.0.get() - 1) as usize)
-    }
-
-    /// Returns a mutable reference to `id`.
-    #[inline]
-    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
-        self.chunks.get_mut((id.0.get() - 1) as usize)
-    }
-
-    /// Returns the total number of chunks.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Returns `true` when empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-
-    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
-        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
-    }
-
-    pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {
-        for chunk in &self.chunks {
-            match &chunk.storage {
-                ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
-                ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
-            }
-        }
-    }
-
-    /// Aggregates resident bytecode and metadata counters across all chunks.
-    pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-        let mut blocks_run = 0usize;
-        let mut source_bytes = 0usize;
-        let mut packed_bytes = 0usize;
-        let mut expanded_bytes = 0usize;
-        let mut ic_bytes = 0usize;
-        let mut source_map_bytes = 0usize;
-        let mut other_bytes = 0usize;
-        for chunk in &self.chunks {
-            let body = match &chunk.storage {
-                ChunkStorage::Resident(body) => body,
-                ChunkStorage::Swapped(meta) => {
-                    other_bytes += core::mem::size_of::<SwappedChunk>()
-                        + core::mem::size_of_val(&*meta.roots)
-                        + core::mem::size_of_val(&*meta.atoms);
-                    continue;
-                }
-            };
-            let code_bytes = body.code.len() * core::mem::size_of::<u32>();
-            if body.flags.has(ChunkFlags::HAS_RUN) {
-                blocks_run += 1;
-                expanded_bytes += code_bytes;
-            } else {
-                packed_bytes += code_bytes;
-            }
-            if body.source_span.end != u32::MAX {
-                source_bytes +=
-                    body.source_span.end.saturating_sub(body.source_span.start) as usize;
-            }
-            ic_bytes += body.ics.len() * core::mem::size_of::<InlineCache>();
-            source_map_bytes += body.spans.len() * core::mem::size_of::<Span>();
-            other_bytes += body.consts.len() * core::mem::size_of::<Value>()
-                + body.atoms.len() * core::mem::size_of::<Atom>()
-                + body.upvalues.len() * core::mem::size_of::<UpvalueDesc>()
-                + body.handlers.len() * core::mem::size_of::<ExceptionHandler>()
-                + body.child_chunks.len() * core::mem::size_of::<ChunkId>();
-        }
-        (
-            self.chunks.len(),
-            blocks_run,
-            source_bytes,
-            packed_bytes,
-            expanded_bytes,
-            ic_bytes,
-            source_map_bytes,
-            other_bytes,
-        )
     }
 }

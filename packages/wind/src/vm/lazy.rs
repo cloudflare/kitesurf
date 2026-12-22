@@ -4,6 +4,7 @@
 
 //! Deferred script compilation controls and first-call compilation helpers.
 
+use crate::compiler::bytecode::ChunkMark;
 use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
 use crate::error::JsError;
 use crate::value::ChunkId;
@@ -44,7 +45,7 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<ChunkId, JsError> {
-        let first = self.chunks.len();
+        let first = self.chunks.mark();
         let chunk = crate::compiler::lazy_store::compile_script_source(self, source)?;
         if let Some(url) = url {
             self.chunks.set_source_url(first, url);
@@ -66,22 +67,20 @@ impl Vm {
         self.lazy_store.mem_stats()
     }
 
-    /// Records `source` for the functions compiled from `first` on, when any has a text span.
-    pub fn attach_source(&mut self, first: usize, source: &str) {
-        let has_text = (first..self.chunks.len()).any(|index| {
-            let Some(raw) = core::num::NonZeroU32::new(index as u32 + 1) else {
-                return false;
-            };
+    /// Records `source` for the functions compiled after `mark`, when any has a text span.
+    pub fn attach_source(&mut self, mark: ChunkMark, source: &str) {
+        let has_text = self.chunks.since(mark).iter().any(|&id| {
             self.chunks
-                .get(ChunkId::new(raw))
+                .get(id)
                 .and_then(|chunk| chunk.as_resident())
                 .is_some_and(|body| body.text_span.end > body.text_span.start)
         });
         if !has_text {
             return;
         }
-        self.chunks
-            .set_source_text(first, &std::sync::Arc::from(source));
+        self.chunks.add_source(mark, &std::sync::Arc::from(source));
+        let bytes = self.chunks.page_bytes();
+        self.heap.external.set_code_bytes(bytes);
     }
 }
 
@@ -90,7 +89,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
-    let first = vm.chunks.len();
+    let first = vm.chunks.mark();
     let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
         source,
         &mut vm.heap,
