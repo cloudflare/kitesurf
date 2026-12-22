@@ -16,28 +16,26 @@ use super::ops::{Op, compound_op, folded_i8};
 use super::{R, SinglePass};
 
 impl SinglePass<'_> {
+    /// Whether the value is only a constant or a local, so that no code runs between evaluating
+    /// the target of an assignment and writing to it.
     fn rhs_pure_leaf(&mut self) -> R<bool> {
-        let pure = match self.cur.kind {
+        let leaf = match self.cur.kind {
             Tk::Number(_)
             | Tk::Str
             | Tk::Keyword(Kw::True)
             | Tk::Keyword(Kw::False)
             | Tk::Keyword(Kw::Null)
             | Tk::Keyword(Kw::This) => true,
-            Tk::Ident(atom) => {
-                let next = self.peek()?;
-                let ends = matches!(
-                    next.kind,
-                    Tk::Eof | Tk::Punct(P::Semicolon | P::Comma | P::RParen | P::RBrace)
-                ) || next.line_before;
-                // A global read may run a getter that reassigns the target's object local
-                // through a closure, so only a local of this function leaves it intact.
-                let local = self.local_binding(atom).is_some_and(|b| !b.global);
-                ends && local
-            }
+            // A global read may run a getter that reassigns the target's object local
+            // through a closure, so only a local of this function leaves it intact.
+            Tk::Ident(atom) => self.local_binding(atom).is_some_and(|b| !b.global),
             _ => false,
         };
-        Ok(pure)
+        if !leaf {
+            return Ok(false);
+        }
+        let next = self.peek()?;
+        Ok(matches!(next.kind, Tk::Punct(P::Comma | P::RParen)) || self.next_ends_statement()?)
     }
 
     /// Parses a value for the live local `reg`, which keeps its old value until the end.
