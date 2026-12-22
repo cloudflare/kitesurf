@@ -364,9 +364,13 @@ struct FragmentState {
     legacy_clips: Vec<LegacyClipCache>,
     clip_parent: Vec<Option<FragmentId>>,
     flags: Vec<Option<(bool, bool)>>,
-    base_head: Vec<Option<u32>>,
+    /// `None` until an entry of the fragment, or of one inside it, is painted.
+    base_head: Vec<Option<FrameHead>>,
     frame_nodes: Vec<FrameNode>,
 }
+
+/// The innermost frame around a fragment, as an index into `frame_nodes`.
+type FrameHead = Option<u32>;
 
 fn dense_slot<T: Clone + Default>(vec: &mut Vec<T>, index: usize) -> &mut T {
     if vec.len() <= index {
@@ -437,12 +441,12 @@ impl FragmentState {
         *dense_slot(&mut self.flags, id.index() as usize) = Some(flags);
     }
 
-    fn base_head(&self, id: FragmentId) -> Option<u32> {
+    fn base_head(&self, id: FragmentId) -> Option<FrameHead> {
         self.base_head.get(id.index() as usize).copied().flatten()
     }
 
     fn set_base_head(&mut self, id: FragmentId, head: Option<u32>) {
-        *dense_slot(&mut self.base_head, id.index() as usize) = head;
+        *dense_slot(&mut self.base_head, id.index() as usize) = Some(head);
     }
 
     fn head_without_own_effect(&self, head: Option<u32>, id: FragmentId) -> Option<u32> {
@@ -522,6 +526,7 @@ struct PlanBuilder<'a> {
     dom_path_scratch: Vec<NodeId>,
     dom_chain_scratch: Vec<DomScope>,
     active_frames: Vec<FrameSpec>,
+    head_path_scratch: Vec<FragmentId>,
 }
 
 impl<'a> PlanBuilder<'a> {
@@ -549,6 +554,7 @@ impl<'a> PlanBuilder<'a> {
             dom_path_scratch: Vec::new(),
             dom_chain_scratch: Vec::new(),
             active_frames: Vec::new(),
+            head_path_scratch: Vec::new(),
         }
     }
 
@@ -583,17 +589,36 @@ impl<'a> PlanBuilder<'a> {
         scratch.state.set_flags(id, (in_fixed, transformed));
     }
 
-    fn build_base_frames(
-        &mut self,
-        child_id: FragmentId,
-        parent_id: FragmentId,
-        parent_clips: bool,
-        child: &Fragment,
-        scratch: &mut PlanScratch,
-    ) {
-        let mut head = scratch.state.base_head(parent_id);
-        if parent_clips {
-            head = Some(scratch.state.push_frame(FrameSpec::Clip(parent_id), head));
+    /// The frames around a fragment that the walk has reached. Most of a long page is out of view,
+    /// so they are only worked out for what is painted.
+    fn frame_head(&mut self, id: FragmentId, scratch: &mut PlanScratch) -> FrameHead {
+        let mut pending = std::mem::take(&mut self.head_path_scratch);
+        let mut current = Some(id);
+        while let Some(id) = current {
+            if scratch.state.base_head(id).is_some() {
+                break;
+            }
+            pending.push(id);
+            current = self.tree.get(id).and_then(|fragment| fragment.parent);
+        }
+        for id in pending.drain(..).rev() {
+            self.build_base_frames(id, scratch);
+        }
+        self.head_path_scratch = pending;
+        scratch.state.base_head(id).flatten()
+    }
+
+    fn build_base_frames(&mut self, child_id: FragmentId, scratch: &mut PlanScratch) {
+        let Some(child) = self.tree.get(child_id) else {
+            return;
+        };
+        let mut head = None;
+        if let Some(parent_id) = child.parent {
+            head = scratch.state.base_head(parent_id).flatten();
+            let parent = self.tree.get(parent_id);
+            if parent.is_some_and(|parent| parent.clips_overflow()) {
+                head = Some(scratch.state.push_frame(FrameSpec::Clip(parent_id), head));
+            }
         }
         head = self.append_missing_dom_effects(child_id, head, scratch);
         let origin = scratch.state.origin(child_id).unwrap_or_default();
@@ -786,6 +811,9 @@ impl<'a> PlanBuilder<'a> {
 
     fn resolve_legacy_clip(&self, id: FragmentId, origin: PhysicalPoint) -> Option<PhysicalRect> {
         let fragment = self.tree.get(id)?;
+        if !fragment.is_positioned() {
+            return None;
+        }
         let clip = self.styles?.with_style(self.tree, fragment, |cv| {
             if !cv.get_box().position.is_absolutely_positioned() {
                 return None;
@@ -1047,11 +1075,6 @@ impl<'a> PlanBuilder<'a> {
                 transformed,
                 scratch,
             );
-            let parent_clips = self
-                .tree
-                .get(pending.parent_id)
-                .is_some_and(|parent| parent.clips_overflow());
-            self.build_base_frames(pending.id, pending.parent_id, parent_clips, &child, scratch);
             let clip = with_legacy_clip(clip, legacy_clip);
             let visible = transformed || self.is_visible(&child, origin);
             if child.is_stacking_context() {
@@ -1351,7 +1374,7 @@ impl<'a> PlanBuilder<'a> {
         scratch: &mut PlanScratch,
     ) {
         let id = entry.fragment_id;
-        let head = scratch.state.base_head(id);
+        let head = self.frame_head(id, scratch);
         let extra_clip = entry.phase == PaintPhase::ForegroundAndLines
             && self
                 .tree
@@ -1407,16 +1430,13 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn is_visible(&self, fragment: &Fragment, origin: PhysicalPoint) -> bool {
-        let reaches_out = self.style_is(fragment, |cv| {
-            !cv.get_effects().box_shadow.0.is_empty()
-                || !cv.get_effects().filter.0.is_empty()
-                || crate::style_extract::extract_outline(cv).is_some()
-        });
-        reaches_out
-            || rects_intersect(
-                absolute_ink_rect(self.tree, fragment, origin),
-                self.viewport_clip,
-            )
+        let ink = absolute_ink_rect(self.tree, fragment, origin);
+        rects_intersect(ink, self.viewport_clip)
+            || self.style_is(fragment, |cv| {
+                !cv.get_effects().box_shadow.0.is_empty()
+                    || !cv.get_effects().filter.0.is_empty()
+                    || crate::style_extract::extract_outline(cv).is_some()
+            })
     }
 
     fn has_outline(&self, id: FragmentId) -> bool {
@@ -1436,13 +1456,13 @@ impl<'a> PlanBuilder<'a> {
         })
     }
 
-    fn schedule_outline(&self, entry: &PaintEntry, scratch: &mut PlanScratch) {
+    fn schedule_outline(&mut self, entry: &PaintEntry, scratch: &mut PlanScratch) {
         if entry.phase == PaintPhase::ForegroundAndLines || !self.has_outline(entry.fragment_id) {
             return;
         }
         let mut outline = *entry;
         outline.phase = PaintPhase::Outline;
-        let head = scratch.state.base_head(entry.fragment_id);
+        let head = self.frame_head(entry.fragment_id, scratch);
         let base_head = if self.has_clip_path(entry.fragment_id) {
             scratch
                 .state
