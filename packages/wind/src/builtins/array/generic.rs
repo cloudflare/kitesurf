@@ -238,6 +238,7 @@ pub(super) fn has_at(
             return Ok(true);
         }
         let atom = index_atom(vm, index);
+        let header = crate::vm::observe_closure_meta(vm, id, header, atom);
         if own_has_atom(vm, header, atom) {
             return Ok(true);
         }
@@ -445,6 +446,7 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
         {
             return false;
         }
+        let header = crate::vm::observe_closure_meta(vm, proto, header, atom);
         if own_has_element(vm, proto, header, index) || own_has_atom(vm, header, atom) {
             return false;
         }

@@ -21,6 +21,8 @@ use super::{
 // Once a closure has real length and name properties, a missing one was deleted.
 // Synthesizing it again would hide the inherited value and undo that deletion.
 pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
+/// Marks a `String` object that does not have the properties for its characters yet.
+pub(crate) const LAZY_TEXT_FLAG: u16 = 1 << 12;
 #[rustfmt::skip]
 mod imp {
 use super::*;
@@ -172,7 +174,7 @@ pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
 }
 /// Returns all own keys in spec order: indices, string names, then symbols.
 pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
-    if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let h = vm.heap.header(id);
+    ensure_closure_meta(vm, id); let h = vm.heap.header(id);
     if h.kind == ObjectKind::Host { return Vec::new(); }
     let mut indices: Vec<u32> = Vec::new();
     if let Some(kind) = h.elements.and_then(|e| vm.heap.elements.get(e)) {
@@ -328,7 +330,7 @@ fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     {
         return define_mapped_index(vm, id, index, desc);
     }
-    if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); }
+    ensure_closure_meta(vm, id);
     if let Some(text) = vm.atoms.resolve(atom)
         && parse_index_string(text).is_some()
     {
@@ -376,7 +378,7 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
 }
 /// Defines or updates one own property using ordinary property semantics.
 pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind, desc: &Desc) -> R<bool> {
-    if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let exotic = match vm.heap.header(id).kind { ObjectKind::TypedArray | ObjectKind::RegExp | ObjectKind::Host => true, _ => is_proxy_header(vm.heap.header(id)) };
+    ensure_closure_meta(vm, id); let exotic = match vm.heap.header(id).kind { ObjectKind::TypedArray | ObjectKind::RegExp | ObjectKind::Host => true, _ => is_proxy_header(vm.heap.header(id)) };
     if exotic {
         let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom };
         let prop_desc = PropDesc { value: desc.value, get: desc.get, set: desc.set, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable };
@@ -521,7 +523,7 @@ fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<Opt
             let flags = if crate::builtins::object::array_length::array_length_writable(vm, id, atom) { WRITE } else { PropertyFlags::NONE };
             return Ok(Some(OwnEntry { flags, value, setter: Value::UNDEFINED }));
         }
-        if header.kind == ObjectKind::Closure { ensure_closure_meta(vm, id); return Ok(own_key_entry(vm, id, key)); }
+        if header.kind == ObjectKind::Closure || header.flags & LAZY_TEXT_FLAG != 0 { ensure_closure_meta(vm, id); return Ok(own_key_entry(vm, id, key)); }
         if matches!(header.kind, ObjectKind::TypedArray | ObjectKind::RegExp) { let atom = match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }; return with_roots(vm, |vm| { vm.root_temp(target); Ok(crate::builtins::reflect::object_get_own_descriptor(vm, host, target, atom)?.map(own_entry_from_desc)) }); }
         return Ok(own_key_entry(vm, id, key));
     }
@@ -873,7 +875,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         return Ok(target);
     }
     if freeze || seal {
-        if vm.heap.header(id).kind == ObjectKind::Closure { ensure_closure_meta(vm, id); } let synthetic: &[&str] = match vm.heap.header(id).kind { ObjectKind::RegExp => &["lastIndex"], _ => &[] };
+        ensure_closure_meta(vm, id); let synthetic: &[&str] = match vm.heap.header(id).kind { ObjectKind::RegExp => &["lastIndex"], _ => &[] };
         for name in synthetic { let atom = vm.atoms.intern(name); let _ = define_own(vm, host, id, KeyKind::Atom(atom), &Desc { configurable: Some(false), writable: freeze.then_some(false), ..Desc::default() })?; }
         if vm.heap.header(id).kind == ObjectKind::Arguments {
             prepare_arguments_integrity(vm, id, freeze);

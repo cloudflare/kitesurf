@@ -683,6 +683,7 @@ fn set_ordinary_index(
         return Ok(true);
     }
     let atom = vm.atoms.intern(&index.to_string());
+    super::observe_closure_meta(vm, id, header, atom);
     if own_read_only(vm, id, atom) {
         if strict {
             return Err(type_error("Cannot assign to read only property"));

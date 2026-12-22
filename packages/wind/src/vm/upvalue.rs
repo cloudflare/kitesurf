@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 
-use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
+use crate::builtins::object::{CLOSURE_META_FLAG, LAZY_TEXT_FLAG, own_entry};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, UpvalueDesc, WIDE_SLOT_BASE, decode_a, decode_bx,
 };
@@ -389,7 +389,12 @@ fn resident_body(vm: &Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
 
 /// Creates a closure's own `length`, `name` and `prototype` once something observes one of
 /// them. Most closures are only called, so creating one must not pay for the properties.
+/// The same applies to the characters of the `String` object that is `this` in a call.
 pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
+    if vm.heap.header(id).flags & LAZY_TEXT_FLAG != 0 {
+        crate::builtins::number::define_characters(vm, id);
+        return;
+    }
     materialize_named_closure(vm, id, None);
 }
 
@@ -478,7 +483,10 @@ pub(crate) fn observe_closure_meta(
 
 /// Until something looks for one of these names, the closure only seems to lack it. An answer
 /// cached for its shape would then come from a prototype instead.
-pub(super) fn creates_on_first_use(_vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> bool {
+pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: crate::atom::Atom) -> bool {
+    if header.flags & LAZY_TEXT_FLAG != 0 {
+        return super::property_cold::atom_index(vm, atom).is_some();
+    }
     header.kind == ObjectKind::Closure
         && header.flags & CLOSURE_META_FLAG == 0
         && (atom == Atom::LENGTH || atom == Atom::NAME || atom == Atom::PROTOTYPE)

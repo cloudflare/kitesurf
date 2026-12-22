@@ -89,7 +89,7 @@ pub(super) fn set_on_proto(
 ) -> Result<Inherited, JsError> {
     let mut current = vm.heap.header(id).proto;
     while let Some(proto) = current {
-        let header = vm.heap.header(proto);
+        let header = super::observe_closure_meta(vm, proto, vm.heap.header(proto), atom);
         if header.kind == ObjectKind::Host {
             if let Some(handled) =
                 set_on_host_proto(vm, host, (id, proto), recv, atom, value, strict)?

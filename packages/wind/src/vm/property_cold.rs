@@ -495,7 +495,7 @@ pub(super) fn try_set_own(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
-    let header = vm.heap.header(id);
+    let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
     if is_proxy_object(header) {
         normalize_proxy(vm, id, header);
         let allowed = proxy::proxy_set(vm, host, id, atom, value, recv)?;
@@ -760,6 +760,7 @@ pub fn own_enumerable_keys(
     let Some(id) = target.as_object() else {
         return Ok(Vec::new());
     };
+    super::materialize_closure_meta(vm, id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host_enumerable_keys(vm, host, header);

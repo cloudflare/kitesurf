@@ -249,7 +249,7 @@ fn coerce_this_argument(
     if this_arg.is_object() {
         return Ok(this_arg);
     }
-    let boxed = crate::builtins::number::box_primitive(vm, host, this_arg)?;
+    let boxed = crate::builtins::number::box_this(vm, host, this_arg)?;
     Ok(if boxed.is_undefined() {
         this_arg
     } else {

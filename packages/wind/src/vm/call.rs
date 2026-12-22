@@ -123,7 +123,7 @@ fn coerce_sloppy_this(
             .global_object
             .map_or(Value::UNDEFINED, Value::from_object));
     }
-    let boxed = crate::builtins::number::box_primitive(vm, host, this)?;
+    let boxed = crate::builtins::number::box_this(vm, host, this)?;
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
 fn unpin_chunk(vm: &mut Vm, chunk: ChunkId) {
