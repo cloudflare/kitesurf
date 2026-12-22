@@ -264,6 +264,10 @@ pub struct AtomTable {
     free: Vec<u32>,
     live_count: usize,
     reclaims: u64,
+    /// For each atom, the function that used it last while parsing. It stays here between two
+    /// parses, because clearing it for every short function would cost more than it saves.
+    last_users: Vec<u32>,
+    users: u32,
 }
 
 impl AtomTable {
@@ -358,6 +362,20 @@ impl AtomTable {
         Atom(id)
     }
 
+    pub(crate) fn new_user(&mut self) -> u32 {
+        self.users = self.users.wrapping_add(1);
+        self.users
+    }
+
+    #[inline]
+    pub(crate) fn set_last_user(&mut self, atom: Atom, user: u32) -> u32 {
+        let index = atom.0 as usize;
+        if index >= self.last_users.len() {
+            self.last_users.resize(self.offsets.len().max(index + 1), 0);
+        }
+        core::mem::replace(&mut self.last_users[index], user)
+    }
+
     /// Returns the atom of a name that is already known. A page can ask for any number of
     /// names that no object has, and none of them needs to be stored for the answer.
     pub(crate) fn find(&self, name: &str) -> Option<Atom> {
@@ -421,6 +439,7 @@ impl AtomTable {
             free,
             live_count,
             reclaims,
+            ..
         } = self;
         let mut freed = 0usize;
         for id in 0..offsets.len() {

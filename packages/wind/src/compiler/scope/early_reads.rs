@@ -311,7 +311,7 @@ impl Flow<'_> {
     fn closure(&mut self, func: FnId) {
         let arena = self.arena;
         let node = &arena.functions[func.0 as usize];
-        for &name in &node.lazy_refs {
+        for &name in arena.names(node.lazy_refs) {
             self.read(name);
         }
         self.maybe(|flow| {

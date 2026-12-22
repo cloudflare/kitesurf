@@ -8,8 +8,9 @@ use super::parse_program;
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, LazyBits, Program};
 
-fn refs(func: &FunctionAst, atoms: &AtomTable) -> Vec<String> {
-    func.lazy_refs
+fn refs(program: &Program, func: &FunctionAst, atoms: &AtomTable) -> Vec<String> {
+    let names = program.arena.names(func.lazy_refs);
+    names
         .iter()
         .filter_map(|&atom| atoms.resolve(atom).map(str::to_owned))
         .collect()
@@ -47,8 +48,8 @@ fn function_refs_include_outer_and_inner_names() {
     let outer = by_name(&program, &atoms, "outer");
     let inner = by_name(&program, &atoms, "inner");
     for name in ["a", "b", "x"] {
-        assert!(refs(inner, &atoms).contains(&name.to_owned()));
-        assert!(refs(outer, &atoms).contains(&name.to_owned()));
+        assert!(refs(&program, inner, &atoms).contains(&name.to_owned()));
+        assert!(refs(&program, outer, &atoms).contains(&name.to_owned()));
     }
     assert!(outer.lazy.has(LazyBits::ALLOWED));
     assert!(inner.lazy.has(LazyBits::ALLOWED));
@@ -65,7 +66,7 @@ fn method_arrow_records_super_and_this_and_method_is_not_allowed() {
     assert!(arrow.lazy.has(LazyBits::ALLOWED));
     assert!(arrow.lazy.has(LazyBits::ALLOW_SUPER));
     assert!(arrow.lazy.has(LazyBits::IN_FUNCTION));
-    assert!(refs(arrow, &atoms).contains(&"this".to_owned()));
+    assert!(refs(&program, arrow, &atoms).contains(&"this".to_owned()));
     let method = program
         .arena
         .functions
@@ -140,7 +141,7 @@ fn property_keys_are_not_references_but_property_bases_are() {
     let source = "function f(obj){ let x = 1; let o = { x(){}, y: x }; return obj.prop }";
     let (program, atoms) = parse_program(source, false).expect("parse");
     let func = by_name(&program, &atoms, "f");
-    let names = refs(func, &atoms);
+    let names = refs(&program, func, &atoms);
     assert!(names.contains(&"obj".to_owned()));
     assert!(names.contains(&"x".to_owned()));
     assert!(!names.contains(&"prop".to_owned()));
@@ -150,7 +151,7 @@ fn property_keys_are_not_references_but_property_bases_are() {
         .iter()
         .find(|func| func.kind == crate::parser::ast::FunctionKind::Method)
         .expect("method");
-    assert!(!refs(method, &atoms).contains(&"x".to_owned()));
+    assert!(!refs(&program, method, &atoms).contains(&"x".to_owned()));
 }
 
 #[test]
@@ -162,8 +163,8 @@ fn lazy_refs_deduplicate_within_one_function() {
     source.push('}');
     let (program, atoms) = parse_program(&source, false).expect("parse");
     let func = by_name(&program, &atoms, "f");
-    assert_eq!(func.lazy_refs.len(), 1);
-    assert_eq!(refs(func, &atoms), vec!["x".to_owned()]);
+    assert_eq!(func.lazy_refs.len, 1);
+    assert_eq!(refs(&program, func, &atoms), vec!["x".to_owned()]);
 }
 
 #[test]
@@ -182,7 +183,7 @@ fn nested_functions_keep_reference_memory_linear() {
         .arena
         .functions
         .iter()
-        .map(|func| func.lazy_refs.len())
+        .map(|func| func.lazy_refs.len as usize)
         .sum();
     assert_eq!(total, NESTED);
     for func in &program.arena.functions {
@@ -191,7 +192,26 @@ fn nested_functions_keep_reference_memory_linear() {
                 .resolve(atom)
                 .is_some_and(|name| name.starts_with('f'))
         {
-            assert_eq!(func.lazy_refs.len(), 1);
+            assert_eq!(func.lazy_refs.len, 1);
         }
     }
+}
+
+#[test]
+fn a_failed_arrow_does_not_lose_references() {
+    let source = "function outer(x, y) {
+        var z; return ((a = x, b = function () { return x + y }, /**/ c.d), () => z, function () { x })
+    }";
+    let (program, atoms) = parse_program(source, false).expect("parse");
+    let outer = by_name(&program, &atoms, "outer");
+    let mut names = refs(&program, outer, &atoms);
+    names.sort();
+    assert_eq!(names, ["a", "b", "c", "x", "y", "z"]);
+    let inner = program
+        .arena
+        .functions
+        .iter()
+        .filter(|func| func.name.is_none());
+    let inner: Vec<_> = inner.map(|func| refs(&program, func, &atoms)).collect();
+    assert_eq!(inner, [vec!["x", "y"], vec!["z"], vec!["x"]]);
 }
