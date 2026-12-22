@@ -111,7 +111,7 @@ fn append(
     {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut(elements)?;
+    let mut kind = vm.heap.elements.get_mut_at(elements, length)?;
     if matches!(*kind, ElementsKind::Sparse(_)) {
         return None;
     }
@@ -126,7 +126,7 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if !is_plain_array(header) {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut_same_bytes(header.elements?)?;
+    let mut kind = vm.heap.elements.get_mut_to_pop(header.elements?)?;
     match &mut *kind {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),

@@ -71,13 +71,15 @@ fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     }
     match at {
         Some(at) => {
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut_same_bytes(payload) else {
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, at) else {
                 return;
             };
             table.update(at, entry);
         }
         None => {
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload) else {
+            let table = E::arena(heap).get_raw(payload);
+            let end = table.map_or(0, |table| table.entries().len());
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, end) else {
                 return;
             };
             table.push(entry, hash);
@@ -95,13 +97,15 @@ pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
 
 pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let heap = &mut vm.heap;
-    if let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key)
-        && let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload)
-    {
-        table.remove(at, hash);
-        return true;
+    let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key) else {
+        return false;
+    };
+    let arena = E::arena_mut(heap);
+    let table = arena.get_raw_mut_removing(payload);
+    if table.is_some_and(|mut table| table.remove(at, hash)) {
+        arena.note_write(payload);
     }
-    false
+    true
 }
 
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {

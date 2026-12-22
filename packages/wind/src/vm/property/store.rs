@@ -7,13 +7,13 @@
 
 use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
-use crate::shape::PropertyFlags;
+use crate::heap::{ArenaMut, FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
-use crate::vm::property_cold::{atom_index, convert_to_dict, private_dict_mut};
+use crate::vm::property_cold::{atom_index, convert_to_dict};
 
-use super::{bump_proto_if_needed, read_own_slot, write_own_slot};
+use super::{bump_proto_if_needed, read_own_slot, type_error, write_own_slot};
 
 /// Gives up the shape of an object that a script seems to use as a map. Every key of a map would
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
@@ -29,6 +29,17 @@ pub(super) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Resul
     Ok(())
 }
 
+/// Objects that serve as a map get one key after the other. The collector then only has to look at
+/// the end of the dictionary, and not at everything that was stored before.
+fn dict_to_extend(vm: &mut Vm, id: ObjectId) -> Result<ArenaMut<'_, DictObject>, JsError> {
+    convert_to_dict(vm, id)?;
+    let raw = vm.heap.header(id).aux;
+    let dicts = &mut vm.heap.dicts;
+    let end = dicts.get_raw(raw).map_or(0, |dict| dict.slots().len());
+    let dict = dicts.get_raw_mut_at(raw, end);
+    dict.ok_or_else(|| type_error("invalid dict"))
+}
+
 /// Adds a property that `id` does not have yet. The caller knows that nothing forbids it, and
 /// that the object keeps its properties itself.
 pub(crate) fn add_property(
@@ -41,7 +52,11 @@ pub(crate) fn add_property(
     let shape = vm.heap.shape_of(id);
     let next = vm.heap.shapes.transition(shape, atom, flags);
     if next == ShapeId::DICT {
-        private_dict_mut(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
+        let replaced = dict_to_extend(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
+        if replaced.is_some() {
+            let raw = vm.heap.header(id).aux;
+            vm.heap.dicts.note_write(raw);
+        }
         bump_proto_if_needed(vm, id);
         return Ok(());
     }
@@ -64,7 +79,7 @@ pub(crate) fn add_computed(
         vm.heap.shapes.transition_computed(header.shape, atom)
     };
     if next == ShapeId::DICT {
-        private_dict_mut(vm, id)?.append(atom, flags, value);
+        dict_to_extend(vm, id)?.append(atom, flags, value);
         bump_proto_if_needed(vm, id);
         return Ok(());
     }

@@ -585,6 +585,54 @@ fn a_young_sweep_only_looks_at_slots_that_were_handed_out() {
 }
 
 #[test]
+fn an_arena_reports_the_parts_of_a_large_value_that_were_written_to() {
+    let mut arena: Arena<ElementsKind> = Arena::new();
+    let list = |len: usize| ElementsKind::PackedValues(vec![Value::NULL; len]);
+    let [large, small] = [2000, 100].map(|len| arena.alloc_raw(list(len)));
+    let numbers = arena.alloc_raw(ElementsKind::PackedI32(vec![0; 2000]));
+    let collect = |arena: &mut Arena<ElementsKind>| {
+        let (mut parts, mut whole) = (Vec::new(), Vec::new());
+        arena.revisit_parts(|_, range| parts.push(range.start));
+        arena.begin_collection(false, |raw, _| whole.push(raw));
+        for raw in [large, small, numbers] {
+            arena.settle(raw);
+        }
+        arena.sweep(false, drop);
+        (parts, whole)
+    };
+    collect(&mut arena);
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    for at in [1999, 5, 2000, 6] {
+        assert!(arena.get_raw_mut_at(large, at).is_some());
+    }
+    assert!(arena.get_raw_mut_at(small, 5).is_some());
+    assert!(arena.get_raw_mut_at(numbers, 5).is_some());
+    assert_eq!(collect(&mut arena), (vec![0, 1920], vec![small, numbers]));
+    // A number needs no report, and one about the whole value makes those about parts pointless.
+    // The place of a value that was freed can belong to another one by now.
+    assert!(
+        arena
+            .get_raw_mut_storing_at(large, 5, Value::TRUE)
+            .is_some()
+    );
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    assert!(arena.get_raw_mut_at(large, 5).is_some());
+    assert!(arena.get_raw_mut(large).is_some());
+    assert_eq!(collect(&mut arena), (vec![], vec![large]));
+    assert!(arena.get_raw_mut_at(large, 5).is_some());
+    arena.free_raw(large);
+    assert_eq!(arena.alloc_raw(list(2000)), large);
+    assert_eq!(collect(&mut arena), (vec![], vec![]));
+    for round in 0..3 {
+        for at in 0..2000 {
+            assert!(arena.get_raw_mut_at(large, at * 640 % 2000).is_some());
+        }
+        let (parts, whole) = collect(&mut arena);
+        assert_eq!((parts.len(), whole), (0, vec![large]), "{round}");
+    }
+}
+
+#[test]
 fn an_arena_reports_each_old_slot_that_was_written_to_once() {
     let mut arena: Arena<Vec<Value>> = Arena::new();
     let slots: Vec<u32> = (0..5).map(|_| arena.alloc_raw(vec![Value::NULL])).collect();

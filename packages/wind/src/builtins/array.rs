@@ -675,7 +675,10 @@ fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
                 .is_some_and(|total| total <= MAX_DENSE_ARRAY_LEN)
                 && proto_range_clear(vm, id, len, count32)
                 && let Some(elements) = ensure_elements(vm, id)
-                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+                && let Some(mut kind) = (match count32 {
+                    1 => vm.heap.elements.get_mut_at(elements, len),
+                    _ => vm.heap.elements.get_mut(elements),
+                })
                 && let Some(len) = array_ops::push_dense(&mut kind, args)
             {
                 return Ok(Value::from_number(f64::from(len)));
@@ -706,7 +709,7 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
                 let last = kind.len().checked_sub(1).and_then(|last| kind.get(last));
                 !matches!(kind, ElementsKind::Sparse(_)) && last.is_none_or(|item| !item.is_empty())
             })
-            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut_to_pop(elements)
         {
             return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }

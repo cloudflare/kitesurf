@@ -758,12 +758,7 @@ fn set_ordinary_index(
             }
             return Ok(false);
         }
-        {
-            let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
-                return Ok(true);
-            };
-            kind.set(index, value);
-        }
+        vm.heap.elements.set_elem(elements_id, index, value);
         bump_proto_if_needed(vm, id);
         return Ok(true);
     }
