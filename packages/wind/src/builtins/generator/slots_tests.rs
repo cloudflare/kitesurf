@@ -126,7 +126,14 @@ fn hidden_slots_work_on_frozen_non_extensible_and_proxy_targets() {
 }
 
 #[test]
-fn collection_frees_ten_thousand_async_generators() {
+fn collection_frees_many_async_generators() {
+    // The gc_zeal build collects before every allocation; 1,000 still exceed the limit below.
+    let count = if cfg!(feature = "gc_zeal") {
+        1_000
+    } else {
+        10_000
+    };
+    let source = format!("for (var i = 0; i < {count}; i++) {{ g(); }} 'done'");
     let mut engine = Engine::new().expect("engine");
     engine
         .eval_script("async function* g() { yield 1; } 'ready'")
@@ -137,9 +144,7 @@ fn collection_frees_ten_thousand_async_generators() {
         .collect_garbage(&mut DefaultHost)
         .objects_live;
     for _ in 0..2 {
-        engine
-            .eval_script("for (var i = 0; i < 10000; i++) { g(); } 'done'")
-            .expect("loop");
+        engine.eval_script(&source).expect("loop");
         let stats = engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
         assert!(
             stats.objects_live <= baseline + 200,

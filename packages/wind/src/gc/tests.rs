@@ -446,7 +446,12 @@ fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
 
 #[test]
 fn weak_map_chain_processes_each_map_once() {
-    const LENGTH: usize = 20_000;
+    // The gc_zeal build collects before every allocation, so long chains take minutes there.
+    const LENGTH: usize = if cfg!(feature = "gc_zeal") {
+        1_000
+    } else {
+        20_000
+    };
     let mut heap = Heap::new();
     let mut maps = Vec::with_capacity(LENGTH);
     let mut keys = Vec::with_capacity(LENGTH + 1);
