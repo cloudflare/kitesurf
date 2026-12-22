@@ -18,6 +18,7 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
     BindingKind, analyze_lexicals, collect_block_lexicals, collect_function_vars,
+    reads_class_name_early,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -89,8 +90,11 @@ impl<'a> Compiler<'a> {
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
             let (reg, wide) = self.alloc_local_slot(span)?;
-            self.bind_local_slot(atom, BindingKind::Const, reg, wide, class_end, true, false)?;
-            self.emit_reset_local(reg, wide, span)?;
+            let early = reads_class_name_early(arena, class_id, atom, self.atom_eval);
+            self.bind_local_slot(atom, BindingKind::Const, reg, wide, class_end, early, false)?;
+            if early {
+                self.emit_reset_local(reg, wide, span)?;
+            }
             class_name_reg = Some((reg, wide));
         }
         let mut computed_keys: Vec<Option<Atom>> = Vec::new();
