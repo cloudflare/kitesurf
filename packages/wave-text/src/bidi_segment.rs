@@ -661,7 +661,7 @@ fn ascii_l1_separator(byte: u8) -> bool {
 fn is_l1_resettable(ch: char) -> bool {
     let code = ch as u32;
     if code < 0x590 {
-        return matches!(code, 0x0..=0x20 | 0x7f..=0x84 | 0x86..=0x9f | 0xad);
+        return matches!(code, 0x0..=0x20 | 0x7f..=0x9f | 0xad);
     }
     matches!(
         bidi_class(ch),
@@ -679,7 +679,7 @@ fn is_l1_resettable(ch: char) -> bool {
 fn is_l1_separator(ch: char) -> bool {
     let code = ch as u32;
     if code < 0x590 {
-        return matches!(code, 0x09 | 0x0a | 0x0b | 0x0d | 0x1c..=0x1f);
+        return matches!(code, 0x09 | 0x0a | 0x0b | 0x0d | 0x1c..=0x1f | 0x85);
     }
     matches!(bidi_class(ch), BidiClass::B | BidiClass::S)
 }

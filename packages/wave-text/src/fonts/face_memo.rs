@@ -110,18 +110,26 @@ impl FaceMemo {
         if self.families.is_empty() {
             self.families.resize_with(SLOTS, || None);
         }
-        let slot = slot_for(family, query);
-        let known = self.families[slot]
-            .as_ref()
-            .is_some_and(|entry| entry.query == query && &*entry.family == family);
-        if !known {
-            let faces = find();
-            self.families[slot] = Some(FamilyFaces {
+        let first = slot_for(family, query);
+        let second = first ^ 1;
+        let is_known = |entry: &Option<FamilyFaces>| {
+            let entry = entry.as_ref();
+            entry.is_some_and(|entry| entry.query == query && &*entry.family == family)
+        };
+        let slot = if is_known(&self.families[first]) {
+            first
+        } else if is_known(&self.families[second]) {
+            second
+        } else {
+            // The newest entry of a pair goes first, so two busy families keep one slot each.
+            self.families.swap(first, second);
+            self.families[first] = Some(FamilyFaces {
                 query,
                 family: family.into(),
-                faces,
+                faces: find(),
             });
-        }
+            first
+        };
         let Self {
             families, coverage, ..
         } = self;
