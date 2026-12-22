@@ -271,7 +271,6 @@ F test/staging/sm/ArrayBuffer/slice-species.js
 F test/staging/sm/Function/arguments-parameter-shadowing.js
 F test/staging/sm/Function/constructor-binding.js
 F test/staging/sm/Function/function-caller-restrictions.js
-F test/staging/sm/Function/function-name-binding.js
 F test/staging/sm/Function/function-name-for.js
 F test/staging/sm/Function/invalid-parameter-list.js
 F test/staging/sm/Proxy/revoked-get-function-realm-typeerror.js
