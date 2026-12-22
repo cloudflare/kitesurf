@@ -5,7 +5,7 @@
 //! Fixed-size chunked UTF-8 text arena for DOM text nodes.
 
 use std::hash::{Hash, Hasher};
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHasher};
@@ -104,6 +104,12 @@ impl TextBuffer {
     /// Total number of stored text bytes across all chunks.
     pub fn total_bytes(&self) -> usize {
         self.chunks.iter().map(String::len).sum()
+    }
+
+    /// Bytes that all chunks reserve. A joined text gets a chunk of its own, so this can be far
+    /// more than the stored bytes.
+    pub fn reserved_bytes(&self) -> usize {
+        self.chunks.iter().map(String::capacity).sum()
     }
 
     /// Drop all chunks and stored text.
@@ -311,6 +317,12 @@ impl StringInterner {
     /// Total bytes stored in the backing text buffer.
     pub fn total_bytes(&self) -> usize {
         self.buffer.total_bytes()
+    }
+
+    /// Bytes reserved for the strings and their spans, including strings that nothing refers to
+    /// any more.
+    pub fn reserved_bytes(&self) -> usize {
+        self.buffer.reserved_bytes() + size_of_val(self.spans.as_slice())
     }
 
     /// Whether no strings are currently interned.
