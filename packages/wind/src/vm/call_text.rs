@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::atom::AtomTable;
-use crate::builtins::describe::{call_site_text, function_name};
+use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span};
@@ -40,6 +40,12 @@ pub(super) fn not_a_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> Js
 pub(super) fn value_not_a_function(vm: &Vm, callee: Value) -> JsError {
     let text = call_site_text(vm, callee);
     JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
+}
+
+/// The error for a `callee` that native code constructs, which has no text in the script.
+pub(crate) fn not_constructible(vm: &Vm, callee: Value) -> JsError {
+    let text = value_text(vm, callee);
+    JsError::new(ErrorKind::TypeError, format!("{text} is not a constructor"))
 }
 
 /// The error for calling the class `callee`, whose constructor is `chunk`.

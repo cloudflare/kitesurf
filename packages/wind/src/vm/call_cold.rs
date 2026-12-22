@@ -454,19 +454,13 @@ fn construct_with_target(
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
     let Some(id) = callee.as_object() else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        ));
+        return Err(super::call_text::not_constructible(vm, callee));
     };
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => {
             if !closure_is_constructor(vm, id) {
-                return Err(JsError::new(
-                    ErrorKind::TypeError,
-                    "value is not a constructor",
-                ));
+                return Err(super::call_text::not_constructible(vm, callee));
             }
             construct_closure(vm, host, id, args, new_target, existing)
         }
@@ -477,10 +471,7 @@ fn construct_with_target(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, id, args, new_target)
         }
-        _ => Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        )),
+        _ => Err(super::call_text::not_constructible(vm, callee)),
     }
 }
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
@@ -610,10 +601,7 @@ fn construct_native(
 ) -> Result<Value, JsError> {
     let constructible = header.flags & FLAG_CTOR != 0 && header.flags & FLAG_NON_CONSTRUCTIBLE == 0;
     if !constructible {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "value is not a constructor",
-        ));
+        return Err(super::call_text::not_constructible(vm, callee));
     }
     let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
         return Err(JsError::new(
@@ -624,10 +612,7 @@ fn construct_native(
     let needs_context = new_target.to_bits() != callee.to_bits();
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "value is not a constructor",
-            ));
+            return Err(super::call_text::not_constructible(vm, callee));
         };
         return with_roots(vm, |vm| {
             let context = new_target_context(vm, host, callee_id, header, new_target)?;

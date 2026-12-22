@@ -4,6 +4,7 @@
 
 //! The thirteen methods of the global `Reflect` object.
 
+use crate::vm::call_text::not_constructible;
 use super::*;
 
 pub(super) fn reflect_apply(
@@ -37,12 +38,12 @@ pub(super) fn reflect_construct(
 ) -> R<Value> {
     let target = arg(args, 0);
     if !is_constructor_value(vm, target) {
-        return Err(type_error("target is not a constructor"));
+        return Err(not_constructible(vm, target));
     }
     let values = create_list_from_array_like(vm, host, arg(args, 1), false)?;
     let new_target = if args.len() > 2 { args[2] } else { target };
     if !is_constructor_value(vm, new_target) {
-        return Err(type_error("newTarget is not a constructor"));
+        return Err(not_constructible(vm, new_target));
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);

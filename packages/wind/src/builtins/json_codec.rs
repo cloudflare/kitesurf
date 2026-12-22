@@ -5,6 +5,8 @@
 use memchr::memchr2;
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
+
+use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringKind;
@@ -62,11 +64,6 @@ const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
 const SWAR16_H: u64 = 0x8000_8000_8000_8000;
 const SWAR16_ONES: u64 = 0x0001_0001_0001_0001;
 const HEX: &[u8; 16] = b"0123456789abcdef";
-#[cold]
-#[inline(never)]
-fn syntax_error(message: &str, pos: usize) -> JsError {
-    JsError::new(ErrorKind::SyntaxError, format!("{message} at {pos}"))
-}
 #[cold]
 #[inline(never)]
 fn type_error(message: &str) -> JsError {
@@ -227,7 +224,7 @@ impl<'a> Parser<'a> {
     fn parse_document(&mut self) -> Result<Value, JsError> {
         self.skip_ws();
         if self.pos >= self.bytes.len() {
-            return Err(syntax_error("unexpected end", self.pos));
+            return Err(unexpected_token(self.input, self.pos));
         }
         let start = self.pos;
         let value = self.parse_value(0)?;
@@ -239,14 +236,18 @@ impl<'a> Parser<'a> {
         }
         self.skip_ws();
         if self.pos != self.bytes.len() {
-            return Err(syntax_error("unexpected trailing data", self.pos));
+            return Err(fault(
+                self.input,
+                "Unexpected non-whitespace character after JSON",
+                self.pos,
+            ));
         }
         Ok(value)
     }
     fn parse_value(&mut self, depth: usize) -> Result<Value, JsError> {
         let byte = self
             .peek()
-            .ok_or_else(|| syntax_error("unexpected end", self.pos))?;
+            .ok_or_else(|| unexpected_token(self.input, self.pos))?;
         match byte {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -255,7 +256,7 @@ impl<'a> Parser<'a> {
             b'f' => self.expect_literal(b"false", Value::FALSE),
             b'n' => self.expect_literal(b"null", Value::NULL),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(syntax_error("unexpected token", self.pos)),
+            _ => Err(unexpected_token(self.input, self.pos)),
         }
     }
     fn expect_literal(&mut self, literal: &[u8], value: Value) -> Result<Value, JsError> {
@@ -264,23 +265,27 @@ impl<'a> Parser<'a> {
             self.pos += literal.len();
             Ok(value)
         } else {
-            Err(syntax_error("unexpected token", self.pos))
+            let same = rest.iter().zip(literal).take_while(|(a, b)| a == b);
+            Err(unexpected_token(self.input, self.pos + same.count()))
         }
     }
     fn parse_string_parts(&mut self) -> Result<ParsedStr<'a>, JsError> {
-        if self.peek() != Some(b'"') {
-            return Err(syntax_error("expected string", self.pos));
-        }
         let start = self.pos + 1;
         let at = start + scan_ascii_stop::<false>(&self.bytes[start..]);
         match self.bytes.get(at) {
-            None => return Err(syntax_error("unterminated string", at)),
+            None => return Err(fault(self.input, "Unterminated string", at)),
             Some(b'"') => {
                 self.pos = at + 1;
                 return Ok(ParsedStr::Plain(&self.input[start..at]));
             }
             Some(b'\\') => {}
-            Some(_) => return Err(syntax_error("bad control character", at)),
+            Some(_) => {
+                return Err(fault(
+                    self.input,
+                    "Bad control character in string literal",
+                    at,
+                ));
+            }
         }
         let mut units = Vec::new();
         push_utf8_units(&self.input[start..at], &mut units);
@@ -290,7 +295,7 @@ impl<'a> Parser<'a> {
                 .bytes
                 .get(self.pos)
                 .copied()
-                .ok_or_else(|| syntax_error("unterminated string", self.pos))?;
+                .ok_or_else(|| fault(self.input, "Unterminated string", self.pos))?;
             match byte {
                 b'"' => {
                     self.pos += 1;
@@ -298,7 +303,11 @@ impl<'a> Parser<'a> {
                 }
                 b'\\' => self.decode_escape(&mut units)?,
                 0..=0x1F => {
-                    return Err(syntax_error("bad control character", self.pos));
+                    return Err(fault(
+                        self.input,
+                        "Bad control character in string literal",
+                        self.pos,
+                    ));
                 }
                 _ => {
                     let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]);
@@ -311,27 +320,25 @@ impl<'a> Parser<'a> {
     fn decode_escape(&mut self, units: &mut Vec<u16>) -> Result<(), JsError> {
         self.pos += 1;
         let escape = self
-            .bytes
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| syntax_error("bad escape", self.pos))?;
-        self.pos += 1;
+            .peek()
+            .ok_or_else(|| unexpected_token(self.input, self.pos))?;
         if escape != b'u' {
-            let value =
-                simple_escape(escape).ok_or_else(|| syntax_error("bad escape", self.pos))?;
+            let value = simple_escape(escape)
+                .ok_or_else(|| fault(self.input, "Bad escaped character", self.pos))?;
+            self.pos += 1;
             units.push(value);
             return Ok(());
         }
-        let digits = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| syntax_error("bad escape", self.pos))?;
         let mut value = 0u16;
-        for &digit in digits {
-            let nibble = hex_value(digit).ok_or_else(|| syntax_error("bad escape", self.pos))?;
+        for _ in 0..4 {
+            self.pos += 1;
+            let nibble = self
+                .peek()
+                .and_then(hex_value)
+                .ok_or_else(|| fault(self.input, "Bad Unicode escape", self.pos))?;
             value = value * 16 + nibble;
         }
-        self.pos += 4;
+        self.pos += 1;
         units.push(value);
         Ok(())
     }
@@ -361,17 +368,21 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'0') {
             self.pos += 1;
             if self.digit_at() {
-                return Err(syntax_error("leading zero", self.pos));
+                return Err(fault(self.input, "Unexpected number", self.pos));
             }
         } else if self.digit_at() {
             self.consume_digits();
         } else {
-            return Err(syntax_error("bad number", self.pos));
+            return Err(fault(self.input, "No number after minus sign", self.pos));
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !self.digit_at() {
-                return Err(syntax_error("bad fraction", self.pos));
+                return Err(fault(
+                    self.input,
+                    "Unterminated fractional number",
+                    self.pos,
+                ));
             }
             self.consume_digits();
         }
@@ -381,7 +392,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if !self.digit_at() {
-                return Err(syntax_error("bad exponent", self.pos));
+                return Err(fault(
+                    self.input,
+                    "Exponent part is missing a number",
+                    self.pos,
+                ));
             }
             self.consume_digits();
         }
@@ -389,7 +404,7 @@ impl<'a> Parser<'a> {
         fast_float2::parse::<f64, _>(text)
             .or_else(|_| text.parse::<f64>())
             .map(Value::from_number)
-            .map_err(|_| syntax_error("bad number", start))
+            .map_err(|_| fault(self.input, "No number after minus sign", start))
     }
     fn count_members(&self, start: usize) -> usize {
         let bytes = self.bytes;
@@ -430,7 +445,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_object(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH {
-            return Err(syntax_error("depth exceeded", self.pos));
+            return Err(fault(self.input, "Too much nesting", self.pos));
         }
         self.pos += 1;
         self.skip_ws();
@@ -457,13 +472,27 @@ impl<'a> Parser<'a> {
             header.aux = dict_raw;
             self.heap.set_header(id, &header);
         }
+        let mut is_first = true;
         loop {
             self.skip_ws();
+            if self.peek() != Some(b'"') {
+                let what = if is_first {
+                    "Expected property name or '}'"
+                } else {
+                    "Expected double-quoted property name"
+                };
+                return Err(fault(self.input, what, self.pos));
+            }
+            is_first = false;
             let atom = self.parse_key_atom()?;
             let source_key = self.atoms.resolve(atom).unwrap_or("").to_owned();
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(syntax_error("expected colon", self.pos));
+                return Err(fault(
+                    self.input,
+                    "Expected ':' after property name",
+                    self.pos,
+                ));
             }
             self.pos += 1;
             self.skip_ws();
@@ -484,7 +513,13 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err(syntax_error("expected comma or brace", self.pos)),
+                _ => {
+                    return Err(fault(
+                        self.input,
+                        "Expected ',' or '}' after property value",
+                        self.pos,
+                    ));
+                }
             }
         }
         self.heap.set_header(id, &header);
@@ -528,7 +563,7 @@ impl<'a> Parser<'a> {
     }
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH {
-            return Err(syntax_error("depth exceeded", self.pos));
+            return Err(fault(self.input, "Too much nesting", self.pos));
         }
         self.pos += 1;
         self.skip_ws();
@@ -552,14 +587,20 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     self.skip_ws();
                     if self.peek() == Some(b']') {
-                        return Err(syntax_error("trailing comma", self.pos));
+                        return Err(unexpected_token(self.input, self.pos));
                     }
                 }
                 Some(b']') => {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err(syntax_error("expected comma or bracket", self.pos)),
+                _ => {
+                    return Err(fault(
+                        self.input,
+                        "Expected ',' or ']' after array element",
+                        self.pos,
+                    ));
+                }
             }
         }
         let elements = self.heap.alloc_elements(pack_array(values));

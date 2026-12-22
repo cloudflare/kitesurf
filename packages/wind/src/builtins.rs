@@ -27,6 +27,7 @@ pub mod install;
 pub mod intl;
 pub mod json;
 pub mod json_codec;
+mod json_errors;
 pub mod math;
 pub mod math_ops;
 mod meta;

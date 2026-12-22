@@ -10,6 +10,7 @@ use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, Sl
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::call_text::not_constructible;
 use crate::vm::plain_object::allows_any_answer;
 use crate::vm::{Vm, ops, unwrap_proxy};
 use super::reflect::{
@@ -536,7 +537,7 @@ pub fn proxy_construct(
         }
         let data = active_proxy(vm, id)?;
         if !is_constructor_value(vm, data.target) {
-            return Err(type_error("proxy target is not a constructor"));
+            return Err(not_constructible(vm, Value::from_object(id)));
         }
         let Some(trap) = get_trap(vm, host, data.handler, "construct")? else {
             return construct_function(vm, host, data.target, args, new_target);
