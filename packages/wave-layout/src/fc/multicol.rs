@@ -15,8 +15,8 @@ use crate::FragmentId;
 
 mod slice;
 use slice::{
-    choose_cut, collect_breaks, columns_needed_strict, count_splits, fill_strict, sort_breaks,
-    split_fragment, BlockAxis, Breaks,
+    continues_after, ColumnCut, choose_cut, collect_breaks, columns_needed_strict, count_splits,
+    fill_strict, sort_breaks, split_fragment, BlockAxis, Breaks,
 };
 
 const MAX_COLUMNS: usize = 1024;
@@ -126,8 +126,12 @@ struct RowSpec {
     height: Option<f32>,
     gap: f32,
     wraps: bool,
+    /// The rows are the columns of an outer multi-column box, which cuts this box between them.
+    outer: bool,
     /// Block size that earlier segments already used in the first row.
     used: f32,
+    /// Block size of the box that all earlier segments take together.
+    taken: f32,
 }
 
 impl RowSpec {
@@ -147,7 +151,21 @@ impl RowSpec {
             height,
             gap,
             wraps,
+            outer: false,
             used: 0.0,
+            taken: 0.0,
+        }
+    }
+
+    /// Rows that fill the columns of the box around this one, each `block` high.
+    fn of_outer_columns(block: f32) -> Self {
+        Self {
+            height: Some(block.max(1.0)),
+            gap: 0.0,
+            wraps: true,
+            outer: true,
+            used: 0.0,
+            taken: 0.0,
         }
     }
 }
@@ -157,6 +175,8 @@ impl RowSpec {
 struct RowPlace {
     offset: f32,
     height: f32,
+    /// Nothing fitted in what was left of the first row, so the segment starts a new one.
+    restarted: bool,
 }
 
 /// Column height of the row that starts at content position `start`, at most `upper`. Only a
@@ -238,8 +258,7 @@ fn place_segment_columns(
     definite: Option<f32>,
     min_height: f32,
     max_height: f32,
-    limit: Option<f32>,
-    rows: RowSpec,
+    mut rows: RowSpec,
     slice_budget: &mut usize,
 ) -> (RowPlace, u32, Vec<FragmentId>) {
     if remaining.is_empty() {
@@ -259,7 +278,7 @@ fn place_segment_columns(
         },
         min_height,
         max_height,
-        limit,
+        None,
     );
     let mut source_of: FxHashMap<FragmentId, usize> = FxHashMap::default();
     let mut ordered: Vec<(usize, usize, FragmentId)> = Vec::with_capacity(remaining.len());
@@ -269,29 +288,51 @@ fn place_segment_columns(
         ordered.push((index, index, id));
     }
     let full_height = {
-        let cap = limit.unwrap_or(f32::INFINITY).max(0.0);
         let own = definite
             .unwrap_or(f32::INFINITY)
             .min(max_height.max(min_height));
-        rows.height.unwrap_or(f32::INFINITY).min(own).min(cap)
+        rows.height.unwrap_or(f32::INFINITY).min(own)
     };
+    let own_height = definite.unwrap_or(max_height.max(min_height));
+    let left = full_height - rows.used;
+    let restarted =
+        rows.outer && rows.used > 0.0 && choose_cut(&breaks, 0.0, left.max(EPS)) > left + EPS;
+    if restarted {
+        rows.used = 0.0;
+    }
     let mut places = vec![RowPlace {
-        offset: 0.0,
         height,
+        restarted,
+        ..RowPlace::default()
     }];
+    // Rows in outer columns share the height of the box; what does not fit goes on to the side.
+    let left_below = |offset: f32| {
+        if rows.outer {
+            own_height - rows.taken - offset
+        } else {
+            f32::INFINITY
+        }
+    };
     let mut row_columns = 0usize;
     let mut row_used = 0.0f32;
+    let mut row_height = 0.0f32;
     let mut columns: Vec<PlacedColumn> = Vec::new();
     let mut cursor = 0.0f32;
     let mut column_start = 0.0f32;
     let mut column = 0usize;
     let mut stopped = false;
     while !remaining.is_empty() && column < MAX_COLUMNS && !stopped {
-        if rows.wraps && (column == 0 || row_columns == spec.count) {
+        let row_end = places.last().map_or(0.0, |place| {
+            place.offset + if rows.outer { row_height } else { 0.0 }
+        });
+        let row_is_full = row_columns == spec.count && left_below(row_end) > EPS;
+        if rows.wraps && (column == 0 || row_is_full) {
             let used = if places.len() == 1 { rows.used } else { 0.0 };
-            if row_columns == spec.count {
+            if row_is_full {
                 let last = places.last_mut().map_or(RowPlace::default(), |place| {
-                    place.height = if set_height.is_some() {
+                    place.height = if rows.outer {
+                        row_height
+                    } else if set_height.is_some() {
                         full_height - used
                     } else {
                         row_used
@@ -300,13 +341,15 @@ fn place_segment_columns(
                 });
                 places.push(RowPlace {
                     offset: last.offset + last.height + rows.gap,
-                    height: 0.0,
+                    ..RowPlace::default()
                 });
                 row_columns = 0;
                 row_used = 0.0;
             }
             let used = if places.len() == 1 { rows.used } else { 0.0 };
-            let upper = (full_height - used).min(breaks.end - cursor).max(0.0);
+            let offset = places.last().map_or(0.0, |place| place.offset);
+            row_height = (full_height - used).min(left_below(offset));
+            let upper = row_height.min(breaks.end - cursor).max(0.0);
             let is_set = rows.height.is_some();
             height = row_column_height(&breaks, cursor, spec.count, upper, fill, is_set);
         }
@@ -316,6 +359,7 @@ fn place_segment_columns(
             choose_cut(&breaks, cursor, height)
         };
         let cut = cut.max(cursor + EPS).min(breaks.end);
+        let forced = breaks.is_forced(cut);
         let mut next_remaining = Vec::new();
         let mut placed = Vec::new();
         let mut hit_budget = false;
@@ -333,7 +377,8 @@ fn place_segment_columns(
             }
             let is_float = tree.get(child_id).is_some_and(|f| f.is_float());
             let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
-            if deepest <= cut + EPS || hit_budget || is_float {
+            let at_break = forced && continues_after(tree, child_id, child_top, cut, axis);
+            if (deepest <= cut + EPS && !at_break) || hit_budget || is_float {
                 placed.push((child_id, cursor));
                 continue;
             }
@@ -350,7 +395,11 @@ fn place_segment_columns(
                 &mut breaks.overflow,
                 child_id,
                 child_top,
-                cut,
+                ColumnCut {
+                    flow: cut,
+                    end: cut.max(cursor + height),
+                    forced,
+                },
                 axis,
             ) {
                 let source = source_of.get(&child_id).copied().unwrap_or(0);
@@ -392,8 +441,24 @@ fn place_segment_columns(
             break;
         }
     }
+    // Content behind a forced break at the very end starts one more, empty column.
+    let breaks_at_end = !stopped
+        && (!rows.wraps || row_columns < spec.count)
+        && cursor >= breaks.end - EPS
+        && breaks.is_forced(cursor);
     if !remaining.is_empty() {
-        if let Some(last) = columns.last_mut() {
+        if breaks_at_end {
+            columns.push(PlacedColumn {
+                start: cursor,
+                row: places.len().saturating_sub(1),
+                index: if rows.wraps {
+                    row_columns
+                } else {
+                    columns.len()
+                },
+                children: remaining,
+            });
+        } else if let Some(last) = columns.last_mut() {
             last.children.extend(remaining);
         } else {
             columns.push(PlacedColumn {
@@ -548,6 +613,10 @@ pub(crate) fn layout_columns(
     }
     let mut rows = RowSpec::new(style, inline_size);
     let mut row_start = 0.0f32;
+    if let Some((block, offset)) = fragmentainer.filter(|_| !rows.wraps && rows.height.is_none()) {
+        rows = RowSpec::of_outer_columns(block);
+        row_start = -offset;
+    }
     let mut output_block = 0.0f32;
     let mut tall_cursor = 0.0f32;
     let mut used_columns = 0u32;
@@ -562,7 +631,7 @@ pub(crate) fn layout_columns(
                     .fold(tall_cursor, f32::max);
                 let row_height = rows.height.filter(|_| rows.wraps);
                 if let Some(height) = row_height.filter(|&h| output_block - row_start >= h - EPS) {
-                    output_block = output_block.max(row_start + height) + rows.gap;
+                    output_block = output_block.max(row_start + height + rows.gap);
                     row_start = output_block;
                 }
                 rows.used = if row_height.is_some() {
@@ -570,8 +639,8 @@ pub(crate) fn layout_columns(
                 } else {
                     0.0
                 };
+                rows.taken = output_block;
                 let seg_output = output_block - tall_cursor;
-                let fragment_limit = fragmentainer.map(|(_, available)| available);
                 let (last_row, columns, ordered) = place_segment_columns(
                     boxes,
                     tree,
@@ -589,11 +658,13 @@ pub(crate) fn layout_columns(
                     definite_height,
                     min_height,
                     max_height,
-                    fragment_limit,
                     rows,
                     &mut slice_budget,
                 );
                 used_columns = used_columns.max(columns);
+                if last_row.restarted {
+                    row_start = output_block;
+                }
                 if last_row.offset > 0.0 {
                     row_start = output_block + last_row.offset;
                 }
@@ -617,7 +688,7 @@ pub(crate) fn layout_columns(
             }
         }
     }
-    if let Some(height) = rows.height {
+    if let Some(height) = rows.height.filter(|_| !rows.outer) {
         output_block = output_block.max(row_start + height);
     }
     tree.set_children(container, &final_children);

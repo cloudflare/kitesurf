@@ -7,7 +7,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::fragment::{FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem};
+use crate::fragment::{ColumnInfo, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, BreakValue, OverflowMode};
 use crate::FragmentId;
@@ -115,6 +115,13 @@ impl BlockAxis {
         } else {
             rect.y -= cut;
         }
+    }
+}
+
+impl Breaks {
+    pub(super) fn is_forced(&self, y: f32) -> bool {
+        let next = self.forced.partition_point(|&forced| forced < y - EPS);
+        self.forced.get(next).is_some_and(|&forced| forced <= y + EPS)
     }
 }
 
@@ -542,16 +549,111 @@ pub(super) fn count_splits(
     count
 }
 
-/// Split `frag_id` at block flow `cut_flow`, returning the continuation fragment.
+/// Where a column ends: the flow position its content is cut at and the end of its box, which a
+/// break before the end leaves empty.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnCut {
+    pub(super) flow: f32,
+    pub(super) end: f32,
+    pub(super) forced: bool,
+}
+
+/// Whether the box holds content that starts at or after a forced break at `cut`.
+pub(super) fn continues_after(
+    tree: &FragmentTree,
+    id: FragmentId,
+    top: f32,
+    cut: f32,
+    axis: BlockAxis,
+) -> bool {
+    let mut stack = vec![(id, top)];
+    while let Some((id, top)) = stack.pop() {
+        let Some(extent) = tree.get(id).map(|f| axis.extent(f.border_rect)) else {
+            continue;
+        };
+        for child in tree.children(id) {
+            let Some(rect) = tree.get(child).map(|child| child.border_rect) else {
+                continue;
+            };
+            let child_top = top + axis.child_offset(extent, rect);
+            if child_top >= cut - EPS {
+                return true;
+            }
+            if child_top + axis.extent(rect) >= cut - EPS {
+                stack.push((child, child_top));
+            }
+        }
+    }
+    false
+}
+
+/// The inline position where the first column of a multi-column box starts, in its border box,
+/// and whether the columns run towards smaller positions.
+fn content_edge(
+    border_rect: PhysicalRect,
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+    axis: BlockAxis,
+    dir: Direction,
+    mode: WritingMode,
+) -> (f32, bool) {
+    let reversed = dir == Direction::Rtl || mode == WritingMode::SidewaysLr;
+    let edge = match (axis.vertical, reversed) {
+        (false, false) => border.left + padding.left,
+        (false, true) => border_rect.width - border.right - padding.right,
+        (true, false) => border.top + padding.top,
+        (true, true) => border_rect.height - border.bottom - padding.bottom,
+    };
+    (edge, reversed)
+}
+
+/// The columns that one piece of a cut multi-column box has content in.
+fn columns_of_piece(
+    tree: &FragmentTree,
+    index: u32,
+    children: &[FragmentId],
+    (edge, reversed): (f32, bool),
+    vertical: bool,
+) -> Option<ColumnInfo> {
+    let info = *tree.column_info(index)?;
+    let step = info.width + info.gap;
+    if step <= 0.0 {
+        return None;
+    }
+    let mut used = 1u32;
+    for &child in children {
+        let Some(rect) = tree.get(child).map(|child| child.border_rect) else {
+            continue;
+        };
+        let (start, size) = if vertical {
+            (rect.y, rect.height)
+        } else {
+            (rect.x, rect.width)
+        };
+        let offset = if reversed {
+            edge - start - size
+        } else {
+            start - edge
+        };
+        used = used.max(((offset + EPS) / step).max(0.0) as u32 + 1);
+    }
+    Some(ColumnInfo {
+        used_columns: used.min(info.used_columns),
+        ..info
+    })
+}
+
+/// Split `frag_id` where its column ends, returning the continuation fragment.
 pub(super) fn split_fragment(
     boxes: &BoxTree,
     tree: &mut FragmentTree,
     overflow: &mut Overflow,
     frag_id: FragmentId,
     frag_flow: f32,
-    cut_flow: f32,
+    cut: ColumnCut,
     axis: BlockAxis,
 ) -> Option<FragmentId> {
+    let cut_flow = cut.flow;
     let fragment = *tree.get(frag_id)?;
     let cut_local = cut_flow - frag_flow;
     let old_extent = axis.extent(fragment.border_rect);
@@ -600,7 +702,8 @@ pub(super) fn split_fragment(
         };
         let child_top = frag_flow + axis.child_offset(old_extent, child.border_rect);
         let child_bottom = overflow.bottom_of(child_id, child_top + axis.extent(child.border_rect));
-        if child_bottom <= cut_flow + EPS {
+        let at_break = cut.forced && continues_after(tree, child_id, child_top, cut_flow, axis);
+        if child_bottom <= cut_flow + EPS && !at_break {
             top_children.push(child_id);
         } else if child_top >= cut_flow - EPS {
             if let Some(child) = tree.get_mut(child_id) {
@@ -610,7 +713,7 @@ pub(super) fn split_fragment(
         } else {
             top_children.push(child_id);
             if let Some(continuation) =
-                split_fragment(boxes, tree, overflow, child_id, child_top, cut_flow, axis)
+                split_fragment(boxes, tree, overflow, child_id, child_top, cut, axis)
             {
                 if let Some(child) = tree.get_mut(continuation) {
                     axis.shift_continuation(&mut child.border_rect, cut_local);
@@ -619,7 +722,20 @@ pub(super) fn split_fragment(
             }
         }
     }
-    let bottom_extent = (old_extent - cut_local).max(0.0);
+    // A box that goes on in the next column fills this one down to its end.
+    let goes_on = cut_local < old_extent - EPS
+        || (cut.forced && cut_local <= old_extent + EPS && !bottom_children.is_empty());
+    let has_height = style.is_some_and(|s| {
+        let height = if axis.vertical { s.width } else { s.height };
+        !height.is_auto() && !height.has_percentage()
+    });
+    let filled = (cut.end - frag_flow).max(cut_local);
+    let (top_extent, bottom_extent) = match (goes_on, has_height) {
+        (false, _) => (old_extent, 0.0),
+        (true, true) => (filled.min(old_extent), (old_extent - filled).max(0.0)),
+        (true, false) => (filled, old_extent - cut_local),
+    };
+    let bottom_extent = bottom_extent.max(0.0);
     let bottom_rect = if axis.vertical {
         if axis.reversed {
             PhysicalRect {
@@ -682,11 +798,17 @@ pub(super) fn split_fragment(
     };
     if let FragmentPayload::Columns(index) = fragment.payload() {
         if top_lines.is_empty() && bottom_lines.is_empty() {
-            top_payload = FragmentPayload::Columns(index);
-            bottom_payload = FragmentPayload::Columns(index);
+            let start = content_edge(fragment.border_rect, border, padding, axis, dir, mode);
+            let mut payload = |children: &[FragmentId]| {
+                let info = columns_of_piece(tree, index, children, start, axis.vertical);
+                info.map_or(FragmentPayload::Columns(index), |info| {
+                    FragmentPayload::Columns(tree.push_column_info(info))
+                })
+            };
+            top_payload = payload(&top_children);
+            bottom_payload = payload(&bottom_children);
         }
     }
-    let top_extent = cut_local.min(old_extent);
     if let Some(top) = tree.get_mut(frag_id) {
         if axis.vertical {
             if axis.reversed {
