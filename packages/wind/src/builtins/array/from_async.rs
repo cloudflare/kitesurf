@@ -8,11 +8,32 @@
 use super::*;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::ObjectKind;
-use crate::vm::value_is_constructor;
+use crate::builtins::{array_get, install::evaluate_late_builtin};
+use crate::vm::{NativeFnPtr, value_is_constructor};
 
-const FROM_ASYNC_PRELUDE: &str = r#"(function() {
+/// Where the values of `INTRINSICS` and the natives wait for the first call.
+const CAPTURED: &str = "\0ks_array_from_async_captured";
+const IMPLEMENTATION: &str = "\0ks_array_from_async_impl";
+
+/// The first parameters of the prelude, as paths from the global object. They are read while the
+/// realm is built, because a page can replace all of them before it calls `Array.fromAsync`.
+const INTRINSICS: [&[&str]; 8] = [
+    &["Function", "prototype", "call"],
+    &["Symbol", "asyncIterator"],
+    &["Symbol", "iterator"],
+    &["Array"],
+    &["Object"],
+    &["Object", "defineProperty"],
+    &["Object", "getOwnPropertyDescriptor"],
+    &["TypeError"],
+];
+
+const FROM_ASYNC_PRELUDE: &str = r#"(function(
+  functionCall, asyncIteratorSymbol, iteratorSymbol, IntrinsicArray, ObjectCtor,
+  objectDefineProperty, objectGetOwnPropertyDescriptor, TypeErrorCtor,
+  isConstructor, isSloppy, constructIntrinsic, promiseIntrinsic
+) {
   "use strict";
-  var functionCall = Function.prototype.call;
   function invoke(fn, thisArg, first, second, third) {
     switch (arguments.length) {
       case 2:
@@ -25,23 +46,13 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
         return functionCall.call(fn, thisArg, first, second, third);
     }
   }
-  var asyncIteratorSymbol = Symbol.asyncIterator;
-  var iteratorSymbol = Symbol.iterator;
-  var IntrinsicArray = Array;
-  var constructIntrinsic = __ks_array_from_async_construct;
   var intrinsicPromise = null;
   function promiseCtor() {
     if (intrinsicPromise === null) {
-      intrinsicPromise = __ks_array_from_async_intrinsic_promise();
+      intrinsicPromise = promiseIntrinsic();
     }
     return intrinsicPromise;
   }
-  var ObjectCtor = Object;
-  var objectDefineProperty = Object.defineProperty;
-  var objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
-  var TypeErrorCtor = TypeError;
-  var isConstructor = __ks_array_from_async_is_constructor;
-  var isSloppy = __ks_array_from_async_is_sloppy;
   function isObject(value) {
     return value !== null && (typeof value === "object" || typeof value === "function");
   }
@@ -447,7 +458,7 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function() {
     });
   }
   return fromAsync;
-})()"#;
+})"#;
 
 fn from_async_is_constructor(
     vm: &mut Vm,
@@ -524,24 +535,9 @@ fn from_async_intrinsic_promise(
 
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
-    let helper_atom = vm.atoms.intern("__ks_array_from_async_is_constructor");
-    let helper = vm.register_native(helper_atom, from_async_is_constructor);
-    vm.declare_global(helper_atom, helper, true);
-    let sloppy_atom = vm.atoms.intern("__ks_array_from_async_is_sloppy");
-    let sloppy_helper = vm.register_native(sloppy_atom, from_async_is_sloppy);
-    vm.declare_global(sloppy_atom, sloppy_helper, true);
-    let construct_atom = vm.atoms.intern("__ks_array_from_async_construct");
-    let construct = vm.register_native(construct_atom, from_async_construct);
-    vm.declare_global(construct_atom, construct, true);
-    let promise_atom = vm.atoms.intern("__ks_array_from_async_intrinsic_promise");
-    let promise = vm.register_native(promise_atom, from_async_intrinsic_promise);
-    vm.declare_global(promise_atom, promise, true);
-    let impl_fn = vm
-        .eval_source(FROM_ASYNC_PRELUDE, host)
-        .expect("Array.fromAsync prelude compiles");
-    vm.root_temp(impl_fn);
-    let impl_atom = vm.atoms.intern("__ks_array_from_async_impl");
-    vm.declare_global(impl_atom, impl_fn, true);
+    let captured = capture(vm, host).expect("Array.fromAsync intrinsics");
+    let captured_atom = vm.atoms.intern(CAPTURED);
+    vm.declare_hidden(captured_atom, captured);
     let from_async_atom = vm.atoms.intern("fromAsync");
     method(vm, host, ctor_value, "fromAsync", array_from_async);
     if let Ok(func) = get_property(vm, host, ctor_value, from_async_atom) {
@@ -550,26 +546,72 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     vm.exit_roots(base);
 }
 
+/// Collects the arguments of the prelude into one array, which keeps them alive.
+fn capture(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
+    let natives: [(&str, NativeFnPtr); 4] = [
+        ("isConstructor", from_async_is_constructor),
+        ("isSloppy", from_async_is_sloppy),
+        ("construct", from_async_construct),
+        ("intrinsicPromise", from_async_intrinsic_promise),
+    ];
+    let mut values = Vec::with_capacity(INTRINSICS.len() + natives.len());
+    for path in INTRINSICS {
+        let global = vm.atoms.intern(path[0]);
+        let mut value = vm
+            .global_binding(global)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        for name in &path[1..] {
+            let atom = vm.atoms.intern(name);
+            value = get_property(vm, host, value, atom)?;
+        }
+        debug_assert!(!value.is_undefined(), "{path:?} is not installed yet");
+        vm.root_temp(value);
+        values.push(value);
+    }
+    for (name, native) in natives {
+        let atom = vm.atoms.intern(name);
+        let value = vm.register_native(atom, native);
+        vm.root_temp(value);
+        values.push(value);
+    }
+    make_array_owned(vm, values)
+}
+
+/// The prelude is long and few pages call `Array.fromAsync`, so its first call compiles it.
+fn implementation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
+    let atom = vm.atoms.intern(IMPLEMENTATION);
+    if let Some(binding) = vm.global_binding(atom) {
+        return Ok(binding.value);
+    }
+    let captured_atom = vm.atoms.intern(CAPTURED);
+    let captured = vm
+        .global_binding(captured_atom)
+        .and_then(|binding| binding.value.as_object())
+        .ok_or_else(|| err(ErrorKind::InternalError, "Array.fromAsync is not installed"))?;
+    let values: Vec<Value> = (0..array_len(vm, captured))
+        .map(|index| array_get(vm, captured, index))
+        .collect();
+    let factory = evaluate_late_builtin(vm, host, FROM_ASYNC_PRELUDE)?;
+    vm.root_temp(factory);
+    let value = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
+    vm.declare_hidden(atom, value);
+    Ok(value)
+}
+
 fn array_from_async(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let atom = vm.atoms.intern("__ks_array_from_async_impl");
-    let Some(impl_fn) = vm.global_binding(atom).map(|binding| binding.value) else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Array.fromAsync is not available",
-        ));
-    };
     with_roots(vm, |vm| {
-        vm.root_temp(impl_fn);
         vm.root_temp(this);
         for &value in args {
             vm.root_temp(value);
         }
-        vm.call_value(impl_fn, this, args, host)
+        let implementation = implementation(vm, host)?;
+        vm.root_temp(implementation);
+        vm.call_value(implementation, this, args, host)
     })
 }
 
@@ -628,5 +670,52 @@ mod tests {
                 .expect("intrinsic results"),
             "1,2|3,4"
         );
+    }
+
+    /// Runs `setup` before the first call, which is when the implementation is compiled.
+    fn result_after(setup: &str) -> String {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(&format!(
+                "var out = 'pending'; {setup}; \
+                 Array.fromAsync({{ length: 2, 0: 'a', 1: 'b' }}, function (x) {{ return x + 1; }}) \
+                   .then(function (v) {{ out = v.join() + Array.isArray(v); }}, \
+                         function (e) {{ out = 'rejected ' + e; }});"
+            ))
+            .expect("call");
+        engine.eval_script("out").expect("result")
+    }
+
+    #[test]
+    fn the_first_call_uses_the_intrinsics_of_the_fresh_realm() {
+        let expected = "a1,b1true";
+        assert_eq!(result_after(""), expected);
+        for setup in [
+            "Object.defineProperty = function () { throw 1 }",
+            "Object.getOwnPropertyDescriptor = function () { throw 1 }",
+            "globalThis.Object = globalThis.TypeError = null",
+            "globalThis.Symbol = {}",
+            "globalThis.Function = null",
+            "var FA = Array.fromAsync; globalThis.Array = { fromAsync: FA, isArray: Array.isArray }",
+        ] {
+            assert_eq!(result_after(setup), expected, "{setup}");
+        }
+    }
+
+    #[test]
+    fn late_engine_code_stays_out_of_page_stack_traces() {
+        let mut engine = Engine::new().expect("engine");
+        let source = "var stack; function mapper() { stack = new Error('x').stack; } \
+                      function page() { Array.fromAsync([1], mapper); } page();";
+        engine.eval_script(source).expect("call");
+        let stack = engine.eval_script("stack").expect("stack");
+        assert!(stack.contains("mapper"), "{stack}");
+        for hidden in ["invoke", "awaitValue", "processIteratorValue", "nextStep"] {
+            assert!(!stack.contains(hidden), "{hidden} in {stack}");
+        }
+        let later = engine
+            .eval_script("(function visible() { return new Error('y').stack })()")
+            .expect("later page code");
+        assert!(later.contains("visible"), "{later}");
     }
 }
