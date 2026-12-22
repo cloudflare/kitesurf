@@ -167,6 +167,10 @@ impl<'a> LayoutCtx<'a> {
         self.free_since(mark);
     }
 
+    fn has_sticky_since(&self, mark: LayoutMark) -> bool {
+        self.fragments.has_sticky_since(mark.fragments)
+    }
+
     fn free_since(&mut self, mark: LayoutMark) {
         for fragment in self.cache.fragments_since(mark.cached) {
             self.note_layout(fragment);

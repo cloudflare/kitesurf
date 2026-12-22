@@ -146,6 +146,16 @@ impl LayoutCtx<'_> {
         self.free_since(trial.mark);
     }
 
+    /// The fragment of a trial that is the layout of its box after all. Sticky boxes read the size
+    /// of the boxes around them, which nobody knows during a trial, so one with them has to go.
+    pub(crate) fn settle(&mut self, trial: Trial, can_stay: bool) -> Option<FragmentId> {
+        if can_stay && !self.has_sticky_since(trial.mark) {
+            return Some(trial.fragment);
+        }
+        self.give_up(trial);
+        None
+    }
+
     pub(crate) fn measure_fragment(&self, id: FragmentId) -> Probed {
         let Some(fragment) = self.fragments.get(id) else {
             return Probed::default();

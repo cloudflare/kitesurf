@@ -208,6 +208,7 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
         frame_b: 0.0,
         frame_i: 0.0,
         inherited_rows: false,
+        tried: None,
     }
 }
 
@@ -809,6 +810,7 @@ fn build_contribution_item(
         frame_b: of_rows(item_inset_b_start(frame, root_y, root_row_span)),
         frame_i: if has_col { inset_i } else { 0.0 },
         inherited_rows: frame.subgrid_rows,
+        tried: None,
     })
 }
 
@@ -882,6 +884,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                tried: None,
             },
         ));
     }

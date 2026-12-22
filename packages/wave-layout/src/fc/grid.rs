@@ -16,6 +16,7 @@ use crate::context::{
 use crate::fc::block::{
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
 };
+use crate::fc::probe::Trial;
 use crate::fc::LayoutCtx;
 use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
 use crate::geometry::{
@@ -133,12 +134,25 @@ struct Item {
     frame_b: f32,
     frame_i: f32,
     inherited_rows: bool,
+    tried: Option<Tried>,
+}
+/// The layout of an item at the height of its content, which is there to size its rows. The trial
+/// is only here if it can become the layout of the item.
+#[derive(Clone, Copy)]
+struct Tried {
+    area_inline: f32,
+    inline: f32,
+    outer: f32, // The height with the margins.
+    abs_block_y: f32,
+    trial: Option<Trial>,
 }
 #[derive(Clone, Copy)]
 struct AutoRowCols<'a> {
     cols: &'a [f32],
     gap_c: f32,
     col_names: &'a [Vec<String>],
+    gap_r: f32,
+    origin_b: f32,
 }
 #[derive(Clone, Copy)]
 struct ItemSet<'a> {
@@ -898,7 +912,26 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         content_i = used.max(0.0);
         border_i = content_i + inset_i;
     }
+    // A trial that stays has to come after everything else that does, so the grid cannot wait for
+    // its size.
+    let is_placed = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+    let root = ctx.fragments.alloc_fragment(
+        FragmentInit::new(id, container.node_id, PhysicalRect::default())
+            .padding(pe(padding))
+            .border(pe(border))
+            .margin(pe(margin))
+            .z_index(style.z_index)
+            .stacking_context(ctx.creates_stacking_context(id))
+            .positioned(style.position != PositionKind::Static)
+            .float(style.float != crate::style_extract::FloatSide::None && !is_placed)
+            .clips_overflow(
+                style.overflow_x != crate::style_extract::OverflowMode::Visible
+                    || style.overflow_y != crate::style_extract::OverflowMode::Visible
+                    || style.clips_paint_contain(),
+            ),
+    );
     if extra.is_empty() {
+        let largest = largest_item(ctx, &items);
         measure_auto_row_heights(
             ctx,
             &mut items,
@@ -908,8 +941,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 cols: &cols,
                 gap_c,
                 col_names: &col_names,
+                gap_r,
+                origin_b: pb.block_start,
             },
             &rtracks,
+            largest,
         );
     } else {
         let mut row_items = items.clone();
@@ -923,8 +959,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 cols: &cols,
                 gap_c,
                 col_names: &col_names,
+                gap_r,
+                origin_b: pb.block_start,
             },
             &rtracks,
+            None,
         );
         for (dst, src) in items.iter_mut().zip(row_items.iter()) {
             dst.contribution = src.contribution;
@@ -1249,31 +1288,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         Some(keep) => expand_collapsed_tracks(&rows, &rpos, ro, keep),
         None => (rpos.clone(), rows.clone()),
     };
-    let index = ctx.fragments.push_grid_info(DetailedGridInfo {
-        col_positions: info_cpos.clone(),
-        col_sizes: info_cols.clone(),
-        col_gutter: gap_c,
-        row_positions: info_rpos.clone(),
-        row_sizes: info_rows.clone(),
-        row_gutter: final_gap_r,
-    });
-    let is_oof = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
-    let root = ctx.fragments.alloc_fragment(
-        FragmentInit::new(id, container.node_id, root_rect)
-            .padding(pe(padding))
-            .border(pe(border))
-            .margin(pe(margin))
-            .z_index(style.z_index)
-            .stacking_context(ctx.creates_stacking_context(id))
-            .positioned(style.position != PositionKind::Static)
-            .float(style.float != crate::style_extract::FloatSide::None && !is_oof)
-            .clips_overflow(
-                style.overflow_x != crate::style_extract::OverflowMode::Visible
-                    || style.overflow_y != crate::style_extract::OverflowMode::Visible
-                    || style.clips_paint_contain(),
-            )
-            .payload(FragmentPayload::Grid(index)),
-    );
+    if let Some(fragment) = ctx.fragments.get_mut(root) {
+        fragment.border_rect = root_rect;
+    }
     let abs_cb = style.is_abs_cb() || container.parent.is_none();
     let oof_grid = OofGridContext {
         container: id,
@@ -1317,13 +1334,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         col_offset: co,
         row_offset: ro,
     };
-    route_oof(ctx, &oof, &oof_grid);
-    let descendant_mark = ctx.oof_candidates.len();
-    let mut laid = Vec::with_capacity(items.len());
-    for item in &items {
-        let Some(child) = ctx.boxes.get(item.id) else {
-            continue;
-        };
+    let lay_out = |ctx: &mut LayoutCtx<'_>, item: &Item| -> Option<Laid> {
+        let child = ctx.boxes.get(item.id)?;
         let (si, ai) = area_span(&cols, &cpos, item.x, item.col.span, gap_c, ox);
         let (sb, ab) = area_span(&rows, &rpos, item.y, item.row.span, final_gap_r, oy);
         let child_style = ctx.boxes.style_by_id(child.style_id);
@@ -1440,7 +1452,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         } else {
             None
         };
-        if let Some(result) = layout_item(
+        layout_item(
             ctx,
             ItemLayoutInput {
                 item,
@@ -1474,9 +1486,37 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 margin_extra_i,
                 margin_extra_b,
             },
-        ) {
-            laid.push(result);
-        }
+        )
+    };
+    let trial_of = |item: &Item| item.tried.and_then(|tried| tried.trial);
+    let tried = items.iter().position(|item| trial_of(item).is_some());
+    let trial = tried.and_then(|index| trial_of(&items[index]));
+    let first_left = trial.map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
+    let mut tried_laid = tried.and_then(|index| lay_out(ctx, &items[index]));
+    // The boxes that it left to wait are queued again in its place. Anchors have to be there before
+    // the boxes that refer to them.
+    let mut waiting = ctx.oof_candidates.split_off(first_left);
+    let index = ctx.fragments.push_grid_info(DetailedGridInfo {
+        col_positions: info_cpos.clone(),
+        col_sizes: info_cols.clone(),
+        col_gutter: gap_c,
+        row_positions: info_rpos.clone(),
+        row_sizes: info_rows.clone(),
+        row_gutter: final_gap_r,
+    });
+    if let Some(fragment) = ctx.fragments.get_mut(root) {
+        fragment.set_payload(FragmentPayload::Grid(index));
+    }
+    route_oof(ctx, &oof, &oof_grid);
+    let descendant_mark = ctx.oof_candidates.len();
+    let mut laid = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        laid.extend(if tried == Some(index) {
+            ctx.oof_candidates.append(&mut waiting);
+            tried_laid.take()
+        } else {
+            lay_out(ctx, item)
+        });
     }
     route_descendant_oof(ctx, descendant_mark, &oof_grid);
     let mut shared = collect_shared(
@@ -1819,6 +1859,7 @@ fn collect(
             frame_b: 0.0,
             frame_i: 0.0,
             inherited_rows: false,
+            tried: None,
         };
         all.push((child_style.order, order, oof, item));
     }
@@ -3855,15 +3896,15 @@ fn contribution_of(i: &Item, a: Axis) -> (f32, f32) {
     }
 }
 
-fn probe_item_space(
-    ctx: &mut LayoutCtx<'_>,
+fn trial_space(
+    ctx: &LayoutCtx<'_>,
     item: &Item,
     style: &BoxStyle,
     space: &ConstraintSpace,
     container: &BoxStyle,
     ai: f32,
     sub_c: Option<SubgridTracks>,
-) -> crate::fc::probe::Probed {
+) -> ConstraintSpace {
     let (mode, dir) = (container.writing_mode, container.direction);
     let justify_items = container.justify_items;
     let basis = Some(ai);
@@ -3914,12 +3955,9 @@ fn probe_item_space(
         block: 0.0,
     };
     cs.pct_inline = Some(ai);
-    cs.pct_block = None;
     cs.fixed_inline = Some(wi);
-    cs.fixed_block = None;
     cs.used_inline = Some(wi);
-    cs.used_block = None;
-    cs.definite_block = false;
+    leave_height_open(&mut cs);
     cs.is_new_bfc = true;
     cs.fragmentainer_offset = 0.0;
     cs.bfc_inline_offset = 0.0;
@@ -3928,26 +3966,35 @@ fn probe_item_space(
     cs.ignore_preferred_inline = false;
     cs.subgrid_rows = None;
     cs.subgrid_gaps = None;
-    ctx.probe(item.id, &cs)
+    cs
 }
 
-fn probe_item_block(
-    ctx: &mut LayoutCtx<'_>,
-    item: &Item,
-    style: &BoxStyle,
-    space: &ConstraintSpace,
-    container: &BoxStyle,
-    ai: f32,
-    sub_c: Option<SubgridTracks>,
-) -> (f32, Option<f32>, Option<f32>, Option<f32>) {
-    let mode = container.writing_mode;
-    let probed = probe_item_space(ctx, item, style, space, container, ai, sub_c);
-    (
-        probed.block_size(mode),
-        probed.block_baseline(mode, false),
-        probed.block_baseline(mode, true),
-        Some(probed.inline_size(mode)),
-    )
+fn leave_height_open(space: &mut ConstraintSpace) {
+    space.available.block = 0.0;
+    space.pct_block = None;
+    space.fixed_block = None;
+    space.used_block = None;
+    space.definite_block = false;
+}
+
+/// The item with the most boxes in it. Its trial is the one that is worth keeping, and another
+/// choice costs time and nothing else.
+fn largest_item(ctx: &LayoutCtx<'_>, items: &[Item]) -> Option<usize> {
+    let size = |item: &Item| ctx.boxes_inside(item.id);
+    let sizes = items.iter().map(size).enumerate();
+    sizes.max_by_key(|&(_, size)| size).map(|(index, _)| index)
+}
+
+/// How far down a row starts if those above it are as high as what is measured of them so far. No
+/// row has its size yet, and a trial somewhere else could not stay.
+fn height_above(items: &[Item], row: usize, rows: &[Track], gap: f32) -> f32 {
+    let mut heights: Vec<f32> = rows.iter().take(row).map(|track| track.base).collect();
+    for item in items.iter().filter(|item| item.row.span == 1) {
+        if let Some(height) = heights.get_mut(item.y) {
+            *height = height.max(item.contribution.max_b);
+        }
+    }
+    heights.iter().map(|height| height + gap).sum()
 }
 
 fn has_percentage_edges(s: &BoxStyle) -> bool {
@@ -3969,16 +4016,23 @@ fn measure_auto_row_heights(
     space: &ConstraintSpace,
     columns: AutoRowCols<'_>,
     rows: &[Track],
+    largest: Option<usize>,
 ) {
     let AutoRowCols {
         cols,
         gap_c,
         col_names,
+        gap_r,
+        origin_b,
     } = columns;
     let boxes = ctx.boxes;
     let (mode, dir) = (style.writing_mode, style.direction);
     let mut baseline_entries: Vec<(usize, WritingMode, bool, f32, f32, usize)> = Vec::new();
-    for (idx, item) in items.iter_mut().enumerate() {
+    let others = (0..items.len()).filter(|&idx| Some(idx) != largest);
+    for idx in others.chain(largest) {
+        let may_stay = Some(idx) == largest;
+        let above = may_stay.then(|| height_above(items, items[idx].y, rows, gap_r));
+        let item = &mut items[idx];
         let Some(node) = boxes.get(item.id) else {
             continue;
         };
@@ -4018,9 +4072,12 @@ fn measure_auto_row_heights(
         if stretched_fixed && ratio.is_none() {
             continue;
         }
-        let Some(_probe) = ProbeGuard::enter() else {
+        // The limit leaves items without a height. What is in a trial that may stay has to come
+        // out as in any other layout, so that one does not count.
+        let guard = (!may_stay).then(ProbeGuard::enter);
+        if matches!(guard, Some(None)) {
             continue;
-        };
+        }
         let sub_col = s.grid_template_columns == GridTrackList::Subgrid;
         let sub_c = sub_col.then(|| subgrid_slice(cols, item.x, item.col.span, gap_c));
         let auto_inline_stretches = auto_inline
@@ -4053,11 +4110,29 @@ fn measure_auto_row_heights(
                 }
                 SUBGRID_NAMES.with(|map| map.borrow_mut().insert((item.id, false), names));
             }
-            let probed = probe_item_block(ctx, item, s, space, style, ai, sub_c);
+            let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
+            let (probed, trial) = if let Some(above) = above {
+                cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
+                ctx.try_out(item.id, &cs)
+            } else {
+                (ctx.probe(item.id, &cs), None)
+            };
+            item.tried = Some(Tried {
+                area_inline: ai,
+                inline: cs.available.inline,
+                outer: 0.0,
+                abs_block_y: cs.abs_block_y,
+                trial,
+            });
             if sub_col {
                 SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(item.id, false)));
             }
-            probed
+            (
+                probed.block_size(mode),
+                probed.block_baseline(mode, false),
+                probed.block_baseline(mode, true),
+                Some(probed.inline_size(mode)),
+            )
         };
         let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
@@ -4074,6 +4149,9 @@ fn measure_auto_row_heights(
             .unwrap_or(f32::INFINITY)
             .max(min_b);
         let outer = content_h.max(min_b).min(max_b) + inset_b + mb + item.extra_b;
+        if let Some(tried) = &mut item.tried {
+            tried.outer = outer;
+        }
         let from_ratio = ratio.zip(probed_inline).map(|(ratio, inline)| {
             let inset_i = pb.inline_start + pb.inline_end;
             let inline = (inline - inset_i).max(0.0);
@@ -4478,6 +4556,15 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let width_definite = iw.is_some() || (ja == AlignValue::Stretch && ic == 0 && auto_i);
     let stretched_block = bh.is_none() && aa == AlignValue::Stretch && bc == 0 && auto_b;
     let height_definite = bh.is_some() || stretched_block;
+    let has_other_edges = i.extra_b != 0.0 || margin_extra_b != [0.0, 0.0];
+    let is_subgrid = sub_c.is_some() || sub_r.is_some();
+    let keeps_height = auto_b
+        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0)
+        && i.tried.is_some_and(|tried| {
+            (tried.area_inline, tried.inline) == (ai, wi)
+                && (!stretched_block || tried.outer == area.size.block)
+        })
+        && !ctx.reads_own_height(i.id, parent);
     let mut cs = parent.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
@@ -4517,6 +4604,15 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     cs.subgrid_rows = sub_r;
     cs.subgrid_gaps = subgrid_gaps;
     cs.abs_block_y = parent.abs_block_y + y;
+    if keeps_height {
+        leave_height_open(&mut cs);
+    }
+    // Text far from the screen has no lines, so a trial somewhere else can lack some.
+    // Its place was only a guess from the rows above it.
+    let kept = i.tried.and_then(|tried| {
+        let is_in_place = (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
+        ctx.settle(tried.trial?, keeps_height && is_in_place)
+    });
     let subgrid_col = s.grid_template_columns == GridTrackList::Subgrid;
     let subgrid_row = s.grid_template_rows == GridTrackList::Subgrid;
     if subgrid_col {
@@ -4543,7 +4639,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         }
         SUBGRID_NAMES.with(|map| map.borrow_mut().insert((i.id, true), sliced));
     }
-    let frag = ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new());
+    let frag = kept.unwrap_or_else(|| ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new()));
     let grid_size = ctx
         .boxes
         .get(i.id)
@@ -7118,6 +7214,7 @@ mod tests {
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                tried: None,
             },
             Item {
                 id: BoxId::from_index(0).expect("box"),
@@ -7143,6 +7240,7 @@ mod tests {
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                tried: None,
             },
         ];
         let tracks = vec![Track::new(&TrackSize::Auto, None); 2];

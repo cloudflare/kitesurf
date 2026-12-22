@@ -1499,6 +1499,10 @@ impl FragmentTree {
         }
     }
 
+    pub(crate) fn has_sticky_since(&self, mark: FragmentMark) -> bool {
+        self.sticky_constraints.len() > mark.sticky
+    }
+
     /// Release what only a rollback needs. No mark outlives its layout, and the log has an entry
     /// for every inline element and every text of the page.
     pub(crate) fn drop_undo_log(&mut self) {
