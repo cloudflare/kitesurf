@@ -19,6 +19,7 @@ use crate::realm::Realm;
 use crate::value::{ChunkId, Value};
 
 mod root;
+mod unresolved;
 
 fn verify_all(chunks: &ChunkArena) {
     for index in 1..=chunks.len() {

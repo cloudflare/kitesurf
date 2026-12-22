@@ -18,7 +18,7 @@ use crate::parser::ast::*;
 mod refscan;
 pub(crate) mod small_collections;
 
-pub(crate) use small_collections::UpvalueCache;
+pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
 pub(crate) use refscan::{analyze_lexicals, analyze_params, analyze_switch_lexicals};
 

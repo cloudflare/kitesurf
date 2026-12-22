@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::FuncCtx;
-use crate::compiler::scope::{Binding, BindingKind, Resolved, ScopeFrame, UpvalueCache};
+use crate::compiler::scope::{AtomSet, Binding, BindingKind, Resolved, ScopeFrame, UpvalueCache};
 use crate::error::{JsError, Span};
 use crate::heap::Heap;
 use crate::value::ChunkId;
@@ -79,7 +79,7 @@ pub(super) struct SinglePass<'a> {
     pub atom_eval: Atom,
     pub atom_arguments: Atom,
     pub atom_prototype: Atom,
-    unresolved: Vec<Vec<SmallVec<[Atom; 8]>>>,
+    unresolved: Vec<Vec<AtomSet>>,
     pub strict: bool,
     cond_target: Option<usize>,
     cond_top: bool,
@@ -342,7 +342,7 @@ impl<'a> SinglePass<'a> {
         f.scopes.push(frame);
         let idx = f.scopes.len() - 1;
         if let Some(list) = self.unresolved.last_mut() {
-            list.push(SmallVec::new());
+            list.push(AtomSet::default());
         }
         idx
     }
@@ -366,9 +366,7 @@ impl<'a> SinglePass<'a> {
         while let Some(idx) = func {
             if let Some(scopes) = self.unresolved.get_mut(idx) {
                 for list in scopes.iter_mut() {
-                    if !list.contains(&atom) {
-                        list.push(atom);
-                    }
+                    list.insert(atom);
                 }
             }
             func = self.funcs.get(idx).and_then(|f| f.parent);
@@ -381,9 +379,7 @@ impl<'a> SinglePass<'a> {
         let first_block = self.ctx().func_scope + 1;
         if let Some(scopes) = self.unresolved.get_mut(self.cur_func) {
             for list in scopes.iter_mut().skip(first_block) {
-                if !list.contains(&atom) {
-                    list.push(atom);
-                }
+                list.insert(atom);
             }
         }
     }
@@ -399,7 +395,7 @@ impl<'a> SinglePass<'a> {
             .get(func_idx)
             .and_then(|scopes| scopes.get(scope_idx))
             .ok_or(())?;
-        if list.contains(&atom) {
+        if list.contains(atom) {
             return Err(());
         }
         Ok(())
