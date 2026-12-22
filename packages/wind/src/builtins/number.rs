@@ -168,7 +168,7 @@ pub(crate) fn new_target_prototype(
     this: Value,
     fallback: Option<ObjectId>,
 ) -> R<Option<ObjectId>> {
-    let atom = vm.atoms.intern("prototype");
+    let atom = crate::atom::Atom::PROTOTYPE;
     let value = get_property(vm, host, this, atom)?;
     Ok(value.as_object().or(fallback))
 }
@@ -223,12 +223,12 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     let Some(proto) = vm.intrinsics.boolean_proto else {
         return Ok(());
     };
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
     crate::builtins::object::set_function_meta(vm, value, "Boolean", 1);
     let proto_value = Value::from_object(proto);
     if let Some(id) = value.as_object() {
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = crate::builtins::object::define_data(
             vm,
             id,
@@ -264,7 +264,7 @@ pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
     }
     if let Some(symbol) = source.as_symbol() {
         let proto = if let Some(ctor) = get_global(vm, "Symbol") {
-            let atom = vm.atoms.intern("prototype");
+            let atom = crate::atom::Atom::PROTOTYPE;
             get_property(vm, host, ctor, atom)
                 .ok()
                 .and_then(|proto| proto.as_object())
@@ -704,7 +704,7 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         set_function_metadata(vm, &mut host, constructor, "Number", 1);
         let proto_value = Value::from_object(proto);
         if let Some(constructor_id) = constructor.as_object() {
-            let prototype_atom = vm.atoms.intern("prototype");
+            let prototype_atom = crate::atom::Atom::PROTOTYPE;
             let _ = define_data(
                 vm,
                 constructor_id,

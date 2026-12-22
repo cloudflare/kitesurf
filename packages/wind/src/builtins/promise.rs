@@ -574,7 +574,7 @@ fn host_promise_then(
 }
 
 fn mark_promise_methods(vm: &mut Vm, promise: ObjectId, proto: ObjectId) {
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     for id in [promise, proto] {
         for key in own_keys(vm, id) {
             let KeyKind::Atom(atom) = key else { continue };
@@ -625,7 +625,7 @@ fn promise_controller(
             return Err(err(ErrorKind::InternalError, "missing Promise initializer"));
         }
         vm.root_temp(init);
-        let proto_atom = vm.atoms.intern("prototype");
+        let proto_atom = crate::atom::Atom::PROTOTYPE;
         let proto = get_property(vm, host, this, proto_atom)?;
         vm.root_temp(proto);
         let proto_id = proto
@@ -663,7 +663,7 @@ pub fn install_promise_builtins(vm: &mut Vm) {
     let promise = get_property(vm, &mut host, result, promise_key).expect("promise constructor");
     vm.root_temp(promise);
     let promise_id = promise.as_object().expect("promise constructor object");
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     let prototype = get_property(vm, &mut host, promise, prototype_atom).expect("prototype");
     vm.root_temp(prototype);
     let proto_id = prototype.as_object().expect("promise prototype object");

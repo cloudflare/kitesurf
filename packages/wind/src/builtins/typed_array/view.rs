@@ -388,7 +388,7 @@ pub(super) fn ctor_id(vm: &Vm, this: Value, expected: u64) -> R<ObjectId> {
 }
 /// Reads the `prototype` property of a constructor.
 pub(super) fn ctor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: ObjectId) -> R<ObjectId> {
-    let atom = vm.atoms.intern("prototype");
+    let atom = crate::atom::Atom::PROTOTYPE;
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
@@ -479,7 +479,7 @@ pub(super) fn require_ctor_context(
 
 pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     if let Some(id) = ctor.as_object() {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, Value::from_object(proto), PropertyFlags::NONE);
     }
 }

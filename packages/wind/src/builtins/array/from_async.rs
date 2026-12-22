@@ -544,7 +544,7 @@ fn from_async_intrinsic_promise(
         let Some(promise_id) = promise.as_object() else {
             return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
         };
-        let constructor_atom = vm.atoms.intern("constructor");
+        let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
         let Some(proto) = vm.heap.header(promise_id).proto else {
             return Err(err(ErrorKind::TypeError, "Promise constructor is missing"));
         };

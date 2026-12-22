@@ -157,7 +157,7 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
         .global_binding(atom)
         .map(|binding| binding.value)
         .ok_or_else(|| err(ErrorKind::TypeError, "constructor missing"))?;
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let proto = get_property(vm, host, ctor, proto_atom)?;
     proto
         .as_object()
@@ -165,7 +165,7 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
 }
 
 pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -> R<ObjectId> {
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     if let Some(id) = get_property(vm, host, this, proto_atom)?.as_object() {
         return Ok(id);
     }
@@ -199,7 +199,7 @@ fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
 #[rustfmt::skip]
 pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
     if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
-    let atom = vm.atoms.intern("return");
+    let atom = crate::atom::Atom::RETURN;
     let ret = get_property(vm, host, iterator, atom)?;
     if ret.is_undefined() || ret.is_null() { return Ok(()); }
     if !is_callable_value(vm, ret) { return Err(err(ErrorKind::TypeError, "iterator return is not callable")); }
@@ -220,7 +220,7 @@ fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) 
 }
 #[rustfmt::skip]
 pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<Value> {
-    let atom = vm.atoms.intern("next");
+    let atom = crate::atom::Atom::NEXT;
     let next = get_property(vm, host, iterator, atom)?;
     if !is_callable_value(vm, next) { return Err(err(ErrorKind::TypeError, "iterator next is not callable")); }
     Ok(next)
@@ -229,10 +229,10 @@ pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<V
 pub(super) fn iterator_step_value(vm: &mut Vm, host: Host<'_>, iterator: Value, next: Value) -> R<Option<Value>> {
     let result = vm.call_value(next, iterator, &[], host)?;
     if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not object")); }
-    let done_atom = vm.atoms.intern("done");
+    let done_atom = crate::atom::Atom::DONE;
     let done = get_property(vm, host, result, done_atom)?;
     if to_bool(vm, done) { return Ok(None); }
-    let value_atom = vm.atoms.intern("value");
+    let value_atom = crate::atom::Atom::VALUE;
     Ok(Some(get_property(vm, host, result, value_atom)?))
 }
 #[rustfmt::skip]
@@ -651,7 +651,7 @@ fn install_proto_methods(
         let atom = vm.atoms.intern(name);
         define_method(vm, proto, atom, func);
     }
-    let atom = vm.atoms.intern("constructor");
+    let atom = crate::atom::Atom::CONSTRUCTOR;
     set_dict_entry(vm, proto, atom, METHOD_FLAGS, ctor_value);
 }
 
@@ -680,7 +680,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
         Some(fin_proto),
     );
     vm.root_temp(fin_ctor_value);
-    let prototype_atom = vm.atoms.intern("prototype");
+    let prototype_atom = crate::atom::Atom::PROTOTYPE;
     for &(ctor_value, proto_id) in &[
         (weak_map_ctor_value, weak_map_proto),
         (weak_set_ctor_value, weak_set_proto),

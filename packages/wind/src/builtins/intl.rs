@@ -204,9 +204,9 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
             let mut header = vm.heap.header(bound_id);
             header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
             vm.heap.set_header(bound_id, &header);
-            let length_atom = vm.atoms.intern("length");
+            let length_atom = crate::atom::Atom::LENGTH;
             let _ = define_data(vm, bound_id, length_atom, Value::from_i32(length as i32), PropertyFlags::CONFIGURABLE);
-            let name_atom = vm.atoms.intern("name"); let name_value = sval(vm, name); vm.root_temp(name_value);
+            let name_atom = crate::atom::Atom::NAME; let name_value = sval(vm, name); vm.root_temp(name_value);
             let _ = define_data(vm, bound_id, name_atom, name_value, PropertyFlags::CONFIGURABLE);
         }
         define_hidden(vm, id, slot, bound)?; Ok(bound)
@@ -216,14 +216,14 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 #[rustfmt::skip] pub(super) fn install_constructor(vm: &mut Vm, intl: Value, name: &str, func: NativeFnPtr, proto: ObjectId, length: u32) -> Value {
     let native = make_native(vm, func, name, length);
     if let Some(id) = native.as_object() {
-        let atom = vm.atoms.intern("prototype");
+        let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, Value::from_object(proto), PropertyFlags::NONE);
         let mut header = vm.heap.header(id);
         header.flags |= FLAG_CTOR; header.flags &= !super::meta::FLAG_NON_CONSTRUCTIBLE; vm.heap.set_header(id, &header);
     }
     add_to_intl(vm, intl, name, native); native
 }
-#[rustfmt::skip] pub(super) fn define_proto_constructor(vm: &mut Vm, proto: ObjectId, ctor: Value) { let atom = vm.atoms.intern("constructor"); let _ = define_data(vm, proto, atom, ctor, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); }
+#[rustfmt::skip] pub(super) fn define_proto_constructor(vm: &mut Vm, proto: ObjectId, ctor: Value) { let atom = crate::atom::Atom::CONSTRUCTOR; let _ = define_data(vm, proto, atom, ctor, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); }
 #[rustfmt::skip] pub(super) fn define_to_string_tag(vm: &mut Vm, proto: ObjectId, tag: &str) { let value = sval(vm, tag); let _ = define_data(vm, proto, Atom::from_symbol(SYMBOL_TO_STRING_TAG), value, PropertyFlags::CONFIGURABLE); }
 #[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); if let Some(id) = target.as_object() { define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?; } Ok(()) }
 #[rustfmt::skip] pub(super) fn to_object(vm: &mut Vm, value: Value) -> R<Value> {

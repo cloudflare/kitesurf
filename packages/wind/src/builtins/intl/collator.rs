@@ -557,7 +557,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
     }
     let atom = vm.atoms.intern(COLLATOR_SLOT);
     vm.declare_global(atom, collator, true);
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     if let Ok(collator_proto) = crate::vm::get_property(vm, host, collator, proto_atom) {
         add_accessor(
             vm,

@@ -97,7 +97,7 @@ pub(super) fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: V
     if vm.heap.kind_of(id) == ObjectKind::Array {
         return Ok(array_len(vm, id));
     }
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     let value = get_property(vm, host, source, atom)?;
     let length = to_length(vm, host, value)?;
     u32::try_from(length).map_err(|_| re("invalid typed array length"))
@@ -120,7 +120,7 @@ pub(super) fn collect_source(
 }
 
 fn close_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
-    let return_atom = vm.atoms.intern("return");
+    let return_atom = crate::atom::Atom::RETURN;
     if let Ok(method) = get_property(vm, host, iterator, return_atom)
         && is_callable(vm, method)
     {
@@ -142,14 +142,14 @@ pub(super) fn collect_iterable_values(
             return Err(te("iterator is not an object"));
         }
         vm.root_temp(iterator);
-        let next_atom = vm.atoms.intern("next");
+        let next_atom = crate::atom::Atom::NEXT;
         let next = get_property(vm, host, iterator, next_atom)?;
         if !is_callable(vm, next) {
             return Err(te("iterator next is not a function"));
         }
         vm.root_temp(next);
-        let done_atom = vm.atoms.intern("done");
-        let value_atom = vm.atoms.intern("value");
+        let done_atom = crate::atom::Atom::DONE;
+        let value_atom = crate::atom::Atom::VALUE;
         let mut values = Vec::new();
         let mut finished = false;
         let result = (|| {
@@ -233,7 +233,7 @@ fn species_constructor(
     target: Value,
     default: Value,
 ) -> R<Value> {
-    let ctor_atom = vm.atoms.intern("constructor");
+    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let ctor = get_property(vm, host, target, ctor_atom)?;
     if ctor.is_undefined() {
         return Ok(default);
@@ -322,7 +322,7 @@ fn super_ta_proto(
     kind: Kind,
 ) -> Option<ObjectId> {
     let default = default_ta_ctor(vm, kind).ok()?;
-    let atom = vm.atoms.intern("prototype");
+    let atom = crate::atom::Atom::PROTOTYPE;
     let base = get_property(vm, host, default, atom).ok()?.as_object()?;
     super::view::super_proto_for(vm, this, base)
 }
@@ -483,7 +483,7 @@ fn set_source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -
     }
     // ToObject(source): primitive wrappers inherit length and indexed properties
     // from Number.prototype, String.prototype, etc.
-    let atom = vm.atoms.intern("length");
+    let atom = crate::atom::Atom::LENGTH;
     let value = get_property(vm, host, source, atom)?;
     let length = to_length(vm, host, value)?;
     u32::try_from(length).map_err(|_| re("invalid typed array length"))

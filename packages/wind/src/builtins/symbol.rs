@@ -313,7 +313,7 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(symbol_id) = symbol_value.as_object() else {
             return Ok(());
         };
-        let prototype_atom = vm.atoms.intern("prototype");
+        let prototype_atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(
             vm,
             symbol_id,
@@ -332,7 +332,7 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 PropertyFlags::NONE,
             );
         }
-        let ctor_atom = vm.atoms.intern("constructor");
+        let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = define_data(
             vm,
             symbol_proto,

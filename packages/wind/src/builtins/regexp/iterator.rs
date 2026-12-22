@@ -12,7 +12,7 @@ const STATE_KEY: &str = "\0ks_regexp_iter_state";
 fn parent_iterator_proto(vm: &mut Vm) -> Option<Oid> {
     let iterator_atom = vm.atoms.intern("Iterator");
     let iterator = vm.global_binding(iterator_atom)?.value.as_object()?;
-    let proto_atom = vm.atoms.intern("prototype");
+    let proto_atom = crate::atom::Atom::PROTOTYPE;
     let mut host = crate::DefaultHost;
     get_property(vm, &mut host, V::from_object(iterator), proto_atom)
         .ok()?
