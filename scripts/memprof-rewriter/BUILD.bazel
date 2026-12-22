@@ -11,7 +11,10 @@ rust_binary(
     name = "memprof-rewriter",
     srcs = ["src/main.rs"],
     edition = "2021",
-    visibility = ["//packages/core/pkg:__pkg__"],
+    visibility = [
+        "//packages/core/pkg:__pkg__",
+        "//packages/wind-bench:__pkg__",
+    ],
     deps = all_crate_deps(normal = True) + ["//vendor/wasm-memprof/instrumentor"],
 )
 

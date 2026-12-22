@@ -79,3 +79,6 @@ packages/engine/test/e2e/.fixtures-dist/
 
 # Triage skill scratch space (.agents/skills/triage).
 /triage/
+
+# The build that packages/wind-bench/bench.mjs --save-baseline keeps for comparisons.
+/packages/wind-bench/baseline/

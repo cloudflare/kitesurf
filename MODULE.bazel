@@ -505,6 +505,17 @@ http_file(
     urls = ["https://codeload.github.com/tc39/test262/tar.gz/d86b2294eb0a17eaa281ff12c73c473ec864c72f"],
 )
 
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "jetstream",
+    build_file = "//bazel:jetstream.BUILD",
+    sha256 = "c980bd44483fa3592ba74b78dabbcb9311b3a552b171f0e2a31da60ec1614a75",
+    strip_prefix = "JetStream-19027ebd82a40f3a39ab2b3c1ef5ad87118d4147",
+    type = "tar.gz",
+    url = "https://codeload.github.com/WebKit/JetStream/tar.gz/19027ebd82a40f3a39ab2b3c1ef5ad87118d4147",
+)
+
 wpt = use_repo_rule("//bazel:wpt.bzl", "wpt")
 wpt(name = "wpt_corpus", pin = "//:tests/wpt-revision.json")
 
@@ -536,8 +547,6 @@ http_file(
     sha256 = "31e9770f7dc71119a58509353b27917557aaf0ac9b5ef1a0465ee7d8ec67ae75",
     downloaded_file_path = "npm.tgz",
 )
-
-http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 # GitHub Desktop's dugite 3.3.4 pins these in script/embedded-git.json. Fixtures only
 # need local repositories, submodules and file:// transfers, not HTTP or credential helpers.
