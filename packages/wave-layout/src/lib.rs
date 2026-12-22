@@ -10,6 +10,7 @@ pub mod box_builder;
 pub mod box_tree;
 pub mod context;
 pub mod counters;
+mod dirty_nodes;
 pub mod fc;
 pub mod fragment;
 pub mod geometry;
@@ -32,12 +33,14 @@ use std::num::NonZeroU32;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
+use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
 use crate::box_builder::{build_box_tree_with_fonts, form_control_metadata_changed, sync_dirty_styles};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::dirty_nodes::DirtyNodes;
 use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
@@ -184,15 +187,6 @@ fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
     false
 }
 
-fn has_dirty_form_control(doc: &Document) -> bool {
-    doc.iter_nodes().any(|(node, _)| {
-        doc.is_layout_dirty(node)
-            && doc
-                .element(node)
-                .is_some_and(|el| matches!(&*el.local_name, "input" | "textarea" | "select"))
-    })
-}
-
 fn reshape_band_for(
     band: (f32, f32),
     keep: Option<(f32, f32)>,
@@ -231,8 +225,11 @@ impl LayoutEngine {
     ) -> &FragmentTree {
         let _ = self.layout_pass(doc, text, true);
         doc.clear_all_layout_dirty();
+        doc.clear_replaced_texts();
+        // Counters and slots only matter to the boxes, which are up to date now. Left in place,
+        // they would ask every later resolve for new boxes until something painted.
         let mut damage = doc.take_damage();
-        damage.remove(Damage::LAYOUT | Damage::CONSTRUCT_BOX);
+        damage.remove(Damage::LAYOUT | Damage::CONSTRUCT_BOX | Damage::COUNTERS | Damage::SLOTS);
         doc.mark_damage(damage);
         &self.fragments
     }
@@ -248,9 +245,11 @@ impl LayoutEngine {
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
         let metadata_changed = form_control_metadata_changed(&self.boxes, doc, Some(&text.fonts));
+        let dirty = DirtyNodes::of(doc);
         let structural = doc.damage().contains(Damage::CONSTRUCT_BOX)
             || doc.damage().contains(Damage::COUNTERS)
-            || has_dirty_form_control(doc)
+            || dirty.have_form_control()
+            || dirty.may_move_first_letter()
             || metadata_changed;
         let viewport_changed =
             !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
@@ -272,15 +271,11 @@ impl LayoutEngine {
         }
         let mut needs_boxes =
             structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
+        if !needs_boxes {
+            self.boxes.rename_texts(doc.replaced_texts());
+        }
         if !needs_boxes && reuse_allowed {
-            let restyled = sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
-            needs_boxes = restyled.is_none();
-            // No key finds the old layouts of a restyled box any more, and piling up they would
-            // make the cache evict boxes that did not change.
-            for id in restyled.into_iter().flatten() {
-                self.cache.prepared.forget_around(&self.boxes, id);
-                self.cache.invalidate_box(id);
-            }
+            needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
         }
         if needs_boxes {
             let new_boxes = build_box_tree_with_fonts(doc, Some(&text.fonts));
@@ -298,6 +293,7 @@ impl LayoutEngine {
         }
         if reuse_allowed {
             prev_fragments.index_evicted_text();
+            self.fragments.reserve_like(&prev_fragments);
         } else {
             prev_fragments.clear();
         }
@@ -327,7 +323,7 @@ impl LayoutEngine {
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
         let has_measured = !self.cache.prepared.is_empty();
         self.cache.measures.begin_pass(&self.boxes, doc, has_measured);
-        let (root_frag, hits, misses) = {
+        let (root_frag, copied, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
             let cache = &mut self.cache;
@@ -340,8 +336,9 @@ impl LayoutEngine {
             }
             let frag = ctx.layout_child(root_box, &space, &mut exclusions);
             self.first_line_sources = ctx.first_line_sources;
-            (frag, ctx.cache_hits, ctx.cache_misses)
+            (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
+        self.follow_copies(&prev_fragments, copied);
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
@@ -360,6 +357,32 @@ impl LayoutEngine {
         self.last_viewport = viewport_key;
         self.last_quirks = quirks;
         &self.fragments
+    }
+
+    /// Give dirty boxes their new styles. Returns whether that is enough, or false if the change
+    /// needs other boxes.
+    fn restyle_boxes(
+        &mut self,
+        doc: &Document,
+        dirty: &DirtyNodes<'_>,
+        fonts: &FontRegistry,
+    ) -> bool {
+        if dirty.are_only_texts() {
+            // An element around the text can have an equal style at another address by now, and
+            // a new style can get the address of its old one.
+            self.boxes.clear_computed_style_cache();
+            return true;
+        }
+        let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc, Some(fonts)) else {
+            return false;
+        };
+        // No key finds the old layouts of a restyled box any more, and until the pass ends they
+        // could make the cache evict boxes that did not change.
+        for id in restyled {
+            self.cache.prepared.forget_around(&self.boxes, id);
+            self.cache.invalidate_box(id);
+        }
+        true
     }
 
     /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has
@@ -385,20 +408,34 @@ impl LayoutEngine {
         }
     }
 
+    /// Point the cached layouts at the copies that this pass made of their fragments. A probe may
+    /// have dropped its copy, and the id can belong to another box by now.
+    fn follow_copies(&mut self, old: &FragmentTree, copied: Vec<(FragmentId, FragmentId)>) {
+        let box_in = |tree: &FragmentTree, id| tree.get(id).map(|fragment| fragment.box_id);
+        let mut copies = vec![None; old.slot_count()];
+        for (from, to) in copied {
+            if box_in(old, from) == box_in(&self.fragments, to) {
+                copies[from.index() as usize] = Some(to);
+            }
+        }
+        self.cache
+            .finish_pass(|id| copies.get(id.index() as usize).copied().flatten());
+    }
+
+    /// Keep the offsets by node, because a layout gives the fragments other ids. Only a box that
+    /// scrolled has one. The stand-in for a box that is gone has no place, and keeps its offset.
     fn capture_scroll_offsets(&mut self) -> Option<PhysicalPoint> {
         let root = self.fragments.root()?;
         let page_scroll = self.scroll.get(root);
-        let mut updates = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if let Some(fragment) = self.fragments.get(id) {
-                if let Some(node) = fragment.node_id {
-                    updates.push((node, fragment.box_id, self.scroll.get(id)));
-                }
-                stack.extend(self.fragments.children(id));
-            }
-        }
-        for (node, box_id, offset) in updates {
+        let tree = &self.fragments;
+        let placed = self.scroll.offsets().filter_map(|(id, offset)| {
+            let fragment = tree.get(id)?;
+            let node = fragment.node_id?;
+            let is_placed = id == root || fragment.parent.is_some();
+            let is_first = tree.fragments_for_node(node).first() == Some(&id);
+            (is_placed && is_first).then_some((node, fragment.box_id, offset))
+        });
+        for (node, box_id, offset) in placed {
             if offset.x != 0.0 || offset.y != 0.0 {
                 self.scroll_by_node.insert(node, (box_id, offset));
             } else {

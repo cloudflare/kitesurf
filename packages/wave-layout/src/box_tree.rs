@@ -299,6 +299,9 @@ pub struct BoxTree {
     split_nodes: FxHashMap<NodeId, BoxId>,
     /// Whether the tree holds a ruby box, which alone can reach outside its line.
     has_ruby: bool,
+    /// Boxes with a natural size that follows the state of their control. Every layout compares
+    /// it, and most pages have few of them.
+    form_controls: Vec<BoxId>,
     root: Option<BoxId>,
 }
 
@@ -322,6 +325,7 @@ impl BoxTree {
         self.split_blocks.clear();
         self.split_nodes.clear();
         self.has_ruby = false;
+        self.form_controls.clear();
         self.root = None;
     }
 
@@ -476,8 +480,34 @@ impl BoxTree {
         if node.kind == BoxKind::Ruby {
             self.has_ruby = true;
         }
+        let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
         let idx = self.boxes.alloc(node);
-        BoxId::from_index(idx).expect("box arena index must fit in BoxId")
+        let id = BoxId::from_index(idx).expect("box arena index must fit in BoxId");
+        if is_control {
+            self.form_controls.push(id);
+        }
+        id
+    }
+
+    pub(crate) fn form_controls(&self) -> &[BoxId] {
+        &self.form_controls
+    }
+
+    /// Give the boxes of texts, as pairs of the old and the new node, to the texts that took their
+    /// place. Nothing else in a box depends on which node its text comes from.
+    pub(crate) fn rename_texts(&mut self, texts: impl Iterator<Item = (NodeId, NodeId)>) {
+        let texts: FxHashMap<NodeId, NodeId> = texts.collect();
+        if texts.is_empty() {
+            return;
+        }
+        for index in 0..self.boxes.len() as u32 {
+            let node = self.boxes.get_mut(index);
+            let Some(node) = node.filter(|node| node.kind == BoxKind::Text) else {
+                continue;
+            };
+            let new = node.node_id.and_then(|old| texts.get(&old).copied());
+            node.node_id = new.or(node.node_id);
+        }
     }
 
     /// Whether any box in the tree is a ruby container.
