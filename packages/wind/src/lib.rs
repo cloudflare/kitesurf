@@ -15,6 +15,7 @@ pub mod heap;
 pub mod host;
 pub mod host_abi;
 pub mod module;
+pub mod names;
 pub(crate) mod nesting;
 pub mod parser;
 pub mod realm;

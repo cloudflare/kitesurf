@@ -270,7 +270,7 @@ impl<'a> Compiler<'a> {
                 return Some(self.atoms.intern(&name));
             }
             FieldKey::Literal(PropKey::String(id)) => {
-                let text = self.strings.to_lossy_string(id);
+                let text = self.strings.name(id);
                 return Some(self.atoms.intern(&text));
             }
             FieldKey::Literal(PropKey::Number(number)) => {
@@ -588,7 +588,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.atoms.intern(&text))
             }
             PropKey::String(id) => {
-                let text = self.strings.to_lossy_string(id);
+                let text = self.strings.name(id);
                 Ok(self.atoms.intern(&text))
             }
             PropKey::Computed(_) => Err(JsError::new(

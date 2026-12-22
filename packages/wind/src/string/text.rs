@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+use crate::names;
 use crate::value::StringId;
 
 use super::{Pending, StringArena, StringKind};
@@ -133,6 +134,22 @@ impl StringArena {
         }
     }
 
+    /// The text of the string as the name of a property, which keeps lone surrogates.
+    pub(crate) fn name_text(&self, id: StringId) -> String {
+        if self.is_ascii(id) {
+            return self.to_rust_string_lossy(id);
+        }
+        names::from_units(&self.code_units(id))
+    }
+
+    /// The string that has the characters of a name.
+    pub(crate) fn intern_name(&mut self, name: &str) -> StringId {
+        if names::has_stand_in(name) {
+            return self.intern_utf16(&names::to_units(name));
+        }
+        self.intern_str(name)
+    }
+
     /// Returns the string as ASCII text when no copy is needed for that. Other Latin-1 text
     /// stays out: its bytes can happen to be valid UTF-8 for different characters.
     pub(crate) fn ascii_text(&self, id: StringId) -> Option<&str> {
@@ -168,7 +185,7 @@ impl StringArena {
         {
             return read(copy);
         }
-        read(self.to_rust_string_lossy(id).as_bytes())
+        read(self.name_text(id).as_bytes())
     }
 
     /// The bytes of a string that is ASCII and in one piece.
@@ -293,8 +310,7 @@ mod tests {
         rope = arena.rope(rope, rope);
         assert_eq!(read(&arena, rope), b"123key123123key123".repeat(4));
         for id in samples {
-            let copied = arena.to_rust_string_lossy(id);
-            assert_eq!(read(&arena, id), copied.as_bytes());
+            assert_eq!(read(&arena, id), arena.name_text(id).as_bytes());
         }
     }
 

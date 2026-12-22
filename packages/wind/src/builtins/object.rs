@@ -127,8 +127,8 @@ pub(crate) fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<At
     }
     let primitive = if key.is_object() { key_primitive(vm, host, key)? } else { key };
     if let Some(symbol) = primitive.as_symbol() { return Ok(Atom::from_symbol(symbol)); }
-    let text = crate::builtins::to_text(vm, host, primitive)?;
-    Ok(vm.atoms.intern(&text))
+    let text = crate::builtins::to_str(vm, host, primitive)?;
+    Ok(crate::vm::ops::string_to_atom(vm, text))
 }
 /// Converts a runtime property key into an indexed or atom key.
 pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {

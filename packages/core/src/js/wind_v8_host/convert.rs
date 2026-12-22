@@ -118,6 +118,14 @@ fn utf16_to_v8(units: &[u16]) -> JsValue {
     parts.join("").into()
 }
 
+/// The V8 string for the name of a property, which can have lone surrogates.
+pub(super) fn name_to_v8(name: &str) -> JsValue {
+    if wind::names::has_stand_in(name) {
+        return utf16_to_v8(&wind::names::to_units(name));
+    }
+    JsValue::from_str(name)
+}
+
 pub(crate) fn wind_string_to_v8(vm: &mut Vm, id: StringId) -> JsValue {
     if let Some(bytes) = vm.heap.string_latin1_bytes(id) {
         if bytes.is_ascii() {
