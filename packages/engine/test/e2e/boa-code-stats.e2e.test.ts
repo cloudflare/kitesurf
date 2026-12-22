@@ -41,14 +41,11 @@ test("a page's new Function shows in boa's code counters, by form", async ({ pag
     compile();
   });
   const compiled = await boaCode(page);
-  // The function and its 200 declarations, plus the few blocks the evaluate itself
-  // compiles, which is why the bounds are loose.
-  expect(compiled.blocks - before.blocks).toBeGreaterThanOrEqual(FUNCTIONS + 1);
-  expect(compiled.blocks - before.blocks).toBeLessThan(FUNCTIONS + 50);
+  // Nothing of the function is compiled before its first call. The evaluate itself compiles a few
+  // blocks, which is why the bounds are loose.
+  expect(compiled.blocks - before.blocks).toBeGreaterThanOrEqual(1);
+  expect(compiled.blocks - before.blocks).toBeLessThan(50);
   expect(compiled.sourceBytes - before.sourceBytes).toBeGreaterThanOrEqual(bodyLength);
-  expect(compiled.packedBytes - before.packedBytes).toBeGreaterThan(0);
-  expect(compiled.sourceMapBytes - before.sourceMapBytes).toBeGreaterThan(0);
-  expect(compiled.otherBytes - before.otherBytes).toBeGreaterThan(0);
 
   const got = await page.evaluate(() => {
     const runOne: unknown = Reflect.get(globalThis, "runOne");
@@ -57,6 +54,12 @@ test("a page's new Function shows in boa's code counters, by form", async ({ pag
   });
   expect(got).toBe(8);
   const ran = await boaCode(page);
+  // The call compiles the function with its 200 declarations.
+  expect(ran.blocks - before.blocks).toBeGreaterThanOrEqual(FUNCTIONS + 1);
+  expect(ran.blocks - before.blocks).toBeLessThan(FUNCTIONS + 100);
+  expect(ran.packedBytes - before.packedBytes).toBeGreaterThan(0);
+  expect(ran.sourceMapBytes - before.sourceMapBytes).toBeGreaterThan(0);
+  expect(ran.otherBytes - before.otherBytes).toBeGreaterThan(0);
   // The anonymous function and f7 ran; the other 199 stay packed, so most of the
   // body's bytecode is still in its compact form.
   expect(ran.blocksRun - compiled.blocksRun).toBeGreaterThanOrEqual(2);
