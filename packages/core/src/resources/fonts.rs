@@ -379,6 +379,14 @@ fn wave_rebuild_fallback_families() {
             families.push(name.to_string());
         }
     };
+    // The monospace face also has many symbols, so the symbol faces come first.
+    WAVE_SYMBOL_FAMILIES.with(|cell| {
+        for slot in cell.borrow().iter() {
+            for name in slot {
+                push(name);
+            }
+        }
+    });
     WAVE_BASE_FAMILIES.with(|cell| {
         for name in cell.borrow().iter() {
             push(name);
@@ -387,13 +395,6 @@ fn wave_rebuild_fallback_families() {
     WAVE_SCRIPT_FAMILIES.with(|cell| {
         if let Some(name) = cell.borrow().get("Latn") {
             push(name);
-        }
-    });
-    WAVE_SYMBOL_FAMILIES.with(|cell| {
-        for slot in cell.borrow().iter() {
-            for name in slot {
-                push(name);
-            }
         }
     });
     WAVE_EMOJI_FAMILY.with(|cell| {
