@@ -377,7 +377,7 @@ const HIDDEN_ASYNC_RETURN_SENTINEL: &str = "__ks_async_return_sentinel";
 #[derive(Clone, Copy)]
 pub(super) struct GenMeta { pub(super) pc: u32, pub(super) reg: u16, pub(super) yielded: Value, pub(super) delegate: Value, pub(super) next: Value, pub(super) yieldstar: bool, pub(super) initial: bool, pub(super) awaiting: bool, pub(super) phase: DelegatePhase }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum GenOp { Next, Return, Throw }
+pub(crate) enum GenOp { Next, Return, Throw }
 pub(super) enum StepError { Thrown(Value), Error(JsError) }
 pub(super) enum Delegation { Yield(Value), CompleteReturn(Value), ResumeBody(Value), Await { phase: DelegatePhase, value: Value } }
 pub(super) enum StepResult { Done(Value), Yield(Value), Raw(Value) }
@@ -971,45 +971,20 @@ fn generator_core_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, o
     resume_generator_body(vm, host, gen_id, payload, saved, meta, deliver, inject, write_reg, guarded)
 }
 
-fn pack_result(vm: &mut Vm, outcome: Result<Result<Value, Value>, JsError>) -> Result<Value, JsError> {
-    let (flag, value) = match outcome {
-        Ok(Ok(v)) => (Value::TRUE, v), Ok(Err(v)) => (Value::FALSE, v), Err(e) => return Err(e),
-    };
-    let base = vm.enter_roots(); vm.root_temp(value);
-    let result = array_from_values(vm, &[flag, value]);
-    vm.exit_roots(base); Ok(result)
-}
-fn generator_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value], op: GenOp) -> Result<Value, JsError> {
-    let this = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let sent = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let guarded = vm.frames.last().is_some_and(|frame| frame.has_flag(FRAME_IS_GUARDED));
+/// Runs `next`, `return` or `throw` of a generator.
+pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], op: GenOp) -> Result<Value, JsError> {
+    let sent = args.first().copied().unwrap_or(Value::UNDEFINED);
     let base = vm.enter_roots(); vm.root_temp(this); vm.root_temp(sent);
-    let outcome = generator_core_step(vm, host, this, op, sent, guarded);
-    let packed = pack_result(vm, outcome);
-    vm.exit_roots(base); packed
-}
-fn generator_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> { generator_native(vm, host, this, args, GenOp::Next) }
-fn generator_return(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> { generator_native(vm, host, this, args, GenOp::Return) }
-fn generator_throw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> { generator_native(vm, host, this, args, GenOp::Throw) }
-
-impl Vm {
-    /// Registers the hidden generator step natives used by the prototype wrappers.
-    pub(crate) fn install_generator_methods(&mut self, _host: &mut dyn HostHooks<Vm>, _proto: Value) -> Result<(), JsError> {
-        let methods: [(&str, crate::vm::NativeFnPtr); 3] = [
-            ("__ksGeneratorNext", generator_next), ("__ksGeneratorReturn", generator_return), ("__ksGeneratorThrow", generator_throw),
-        ];
-        for (name, func) in methods {
-            let atom = self.atoms.intern(name);
-            let native = self.register_native(atom, func);
-            self.declare_global(atom, native, true);
-        }
-        Ok(())
-    }
+    // The frame that calls this may have a guard for its own loop, which says nothing about the
+    // stack that another generator needs.
+    let outcome = generator_core_step(vm, host, this, op, sent, false);
+    vm.exit_roots(base);
+    outcome?.map_err(|thrown| crate::vm::exception::thrown_to_error(vm, host, thrown))
 }
 }
 pub(crate) use gen_impl::{
-    call_async_fn, create_suspended_generator, handle_await, handle_yield, is_async_fn_frame,
-    is_async_gen_frame,
+    GenOp, call_async_fn, create_suspended_generator, generator_method, handle_await, handle_yield,
+    is_async_fn_frame, is_async_gen_frame,
 };
 #[cfg(test)]
 mod tests;
