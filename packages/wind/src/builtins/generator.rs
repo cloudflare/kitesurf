@@ -721,6 +721,60 @@ mod tests {
     }
 
     #[test]
+    fn generator_prototype_objects_and_parents() {
+        let mut realm = make_realm();
+        let rows: &[(&str, &str)] = &[
+            (
+                "var o={*m(){}}; [typeof o.m.prototype, Object.getPrototypeOf(o.m.prototype)===Object.getPrototypeOf(function*(){}.prototype), Object.getOwnPropertyNames(o.m.prototype).length, Object.getOwnPropertyDescriptor(o.m,'prototype').writable, Object.getOwnPropertyDescriptor(o.m,'prototype').enumerable, Object.getOwnPropertyDescriptor(o.m,'prototype').configurable].join()",
+                "object,true,0,true,false,false",
+            ),
+            (
+                "class C{*m(){}}; [typeof C.prototype.m.prototype, Object.getPrototypeOf(C.prototype.m.prototype)===Object.getPrototypeOf(function*(){}.prototype)].join()",
+                "object,true",
+            ),
+            (
+                "var o={async *m(){}}; [typeof o.m.prototype, Object.getPrototypeOf(o.m.prototype)===Object.getPrototypeOf(async function*(){}.prototype)].join()",
+                "object,true",
+            ),
+            (
+                "class C{async *m(){}}; [typeof C.prototype.m.prototype, Object.getPrototypeOf(C.prototype.m.prototype)===Object.getPrototypeOf(async function*(){}.prototype)].join()",
+                "object,true",
+            ),
+            (
+                "Object.getOwnPropertyNames(function*(){}.prototype).length",
+                "0",
+            ),
+            (
+                "Object.getOwnPropertyNames((function*(){}).prototype).length",
+                "0",
+            ),
+            (
+                "Object.getOwnPropertyNames(async function*(){}.prototype).length",
+                "0",
+            ),
+            (
+                "var o={m(){}}; [typeof o.m.prototype, 'prototype' in o.m].join()",
+                "undefined,false",
+            ),
+            (
+                "var o={async m(){}}; [typeof o.m.prototype, o.m.hasOwnProperty('prototype')].join()",
+                "undefined,false",
+            ),
+            (
+                "[typeof (function*(){}).prototype, typeof (async function*(){}).prototype].join()",
+                "object,object",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(
+                eval_js(&mut realm, source).expect(source),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn generator_and_async_function_prototypes() {
         let rows: &[(&str, &str)] = &[
             (

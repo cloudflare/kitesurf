@@ -307,7 +307,14 @@ pub(crate) fn create_closure(
     let generator = child_flags.has(crate::compiler::bytecode::ChunkFlags::GENERATOR);
     let asynchronous = child_flags.has(crate::compiler::bytecode::ChunkFlags::ASYNC);
     let effective_proto = if generator {
-        hidden_proto(vm, if asynchronous { "__ks_async_gen_func_proto" } else { "__ks_generator_func_proto" })
+        hidden_proto(
+            vm,
+            if asynchronous {
+                "__ks_async_gen_func_proto"
+            } else {
+                "__ks_generator_func_proto"
+            },
+        )
     } else if asynchronous {
         hidden_proto(vm, "__ks_async_func_proto")
     } else {
@@ -338,7 +345,7 @@ pub(crate) fn create_closure(
     patched.payload = u64::from(index);
     vm.heap.set_header(object, &patched);
     let skip_proto = child_flags.has(crate::compiler::bytecode::ChunkFlags::ARROW)
-        || child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD)
+        || (child_flags.has(crate::compiler::bytecode::ChunkFlags::METHOD) && !generator)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR)
         || child_flags.has(crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR)
         || (asynchronous && !generator);
@@ -356,7 +363,7 @@ pub(crate) fn create_closure(
         } else {
             vm.intrinsics.object_proto
         };
-        attach_function_prototype(vm, object, object_value, proto_parent);
+        attach_function_prototype(vm, object, object_value, proto_parent, !generator);
     }
     vm.exit_roots(base);
     Ok(object)
@@ -498,7 +505,8 @@ fn define_plain_property(
 
 fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
     let atom = vm.atoms.intern(name);
-    vm.global_binding(atom).and_then(|binding| binding.value.as_object())
+    vm.global_binding(atom)
+        .and_then(|binding| binding.value.as_object())
 }
 
 fn attach_function_prototype(
@@ -506,6 +514,7 @@ fn attach_function_prototype(
     closure: ObjectId,
     closure_value: Value,
     proto_parent: Option<ObjectId>,
+    define_constructor: bool,
 ) {
     let prototype_atom = vm.atoms.intern("prototype");
     let constructor_atom = vm.atoms.intern("constructor");
@@ -518,7 +527,9 @@ fn attach_function_prototype(
     vm.heap.roots.push(proto_value);
     let ctor_flags =
         crate::shape::PropertyFlags::WRITABLE | crate::shape::PropertyFlags::CONFIGURABLE;
-    define_plain_property(vm, proto_id, constructor_atom, closure_value, ctor_flags);
+    if define_constructor {
+        define_plain_property(vm, proto_id, constructor_atom, closure_value, ctor_flags);
+    }
     define_plain_property(
         vm,
         closure,
