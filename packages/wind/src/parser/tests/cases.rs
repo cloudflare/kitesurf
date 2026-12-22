@@ -224,6 +224,19 @@ fn optional_chaining_and_member_forms() {
 }
 
 #[test]
+fn long_operator_chains_parse_iteratively() {
+    let unary_520 = format!("{}0", "!\n".repeat(520));
+    parse_ok(&unary_520);
+    parse_ok(&format!("{}0", "!".repeat(1024)));
+    parse_err(&format!("{}0", "!".repeat(1025)));
+    parse_ok(&format!("{}1", "2**".repeat(1024)));
+    parse_err(&format!("{}1", "2**".repeat(1025)));
+    parse_ok("2 ** -3");
+    parse_err("-2 ** 3");
+    parse_err("2 ** -3 ** 4");
+}
+
+#[test]
 fn sloppy_call_assignment_targets_cover_grammar() {
     for source in [
         "function f(){} f() = 1;",

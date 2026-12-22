@@ -13,7 +13,7 @@ pub(crate) use object::ParsedKey;
 
 use super::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp, UpdateOp};
 use super::lexer::{Kw, Punct, TokenKind};
-use super::Parser;
+use super::{MAX_CHAIN_LENGTH, Parser};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
@@ -22,6 +22,14 @@ enum LogicalMask {
     None,
     AndOr,
     Nullish,
+}
+
+#[derive(Clone, Copy)]
+enum PrefixOp {
+    Unary(UnaryOp, u32),
+    Delete(u32),
+    Update(UpdateOp, u32),
+    Await(u32),
 }
 
 impl Parser<'_> {
@@ -179,13 +187,41 @@ impl Parser<'_> {
                     self.cur.span,
                 ));
             }
+            if info.right_assoc {
+                let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
+                operands.push(left);
+                let mut links = 0u32;
+                loop {
+                    let op_span = self.cur.span;
+                    self.bump()?;
+                    let right = self.parse_unary_expression()?;
+                    if self.is_private_name(right) {
+                        return Err(JsError::syntax(
+                            "Unexpected private identifier",
+                            self.arena.expr(right).span,
+                        ));
+                    }
+                    operands.push(right);
+                    links += 1;
+                    if links > MAX_CHAIN_LENGTH {
+                        return Err(self.depth_limit_error(op_span));
+                    }
+                    let Some(next) = self.binary_op(allow_in) else {
+                        break;
+                    };
+                    if !next.right_assoc || next.prec != info.prec {
+                        break;
+                    }
+                }
+                let mut acc = operands.pop().unwrap_or(left);
+                while let Some(left_operand) = operands.pop() {
+                    acc = self.combine_binary(left_operand, info, acc)?;
+                }
+                left = acc;
+                continue;
+            }
             self.bump()?;
-            let next_min = if info.right_assoc {
-                info.prec
-            } else {
-                info.prec + 1
-            };
-            let right = self.parse_binary_expression(next_min, allow_in)?;
+            let right = self.parse_binary_expression(info.prec + 1, allow_in)?;
             left = self.combine_binary(left, info, right)?;
         }
         if self.is_private_name(left) {
@@ -276,105 +312,111 @@ impl Parser<'_> {
     }
 
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
-        let start = self.cur.span.start;
-        match self.cur.kind {
-            TokenKind::Punct(Punct::Plus) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::Plus, start)
-            }
-            TokenKind::Punct(Punct::Minus) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::Minus, start)
-            }
-            TokenKind::Punct(Punct::Not) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::Not, start)
-            }
-            TokenKind::Punct(Punct::Tilde) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::BitNot, start)
-            }
-            TokenKind::Keyword(Kw::Delete) => {
-                self.bump()?;
-                let arg = self.parse_unary_expression()?;
-                self.check_delete_target(arg)?;
-                let end = self.arena.expr(arg).span.end;
-                Ok(self.arena.push_expr(
-                    ExprKind::Unary {
-                        op: UnaryOp::Delete,
-                        arg,
-                    },
-                    Span::new(start, end),
-                ))
-            }
-            TokenKind::Keyword(Kw::Void) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::Void, start)
-            }
-            TokenKind::Keyword(Kw::Typeof) => {
-                self.bump()?;
-                self.finish_unary(UnaryOp::Typeof, start)
-            }
-            TokenKind::Punct(Punct::PlusPlus) | TokenKind::Punct(Punct::MinusMinus) => {
-                let op = if self.at_punct(Punct::PlusPlus) {
-                    UpdateOp::Increment
-                } else {
-                    UpdateOp::Decrement
-                };
-                self.bump()?;
-                let arg = self.parse_unary_expression()?;
-                self.check_simple_assign_target(arg, true)?;
-                let end = self.arena.expr(arg).span.end;
-                Ok(self.arena.push_expr(
-                    ExprKind::Update {
-                        op,
-                        prefix: true,
-                        arg,
-                    },
-                    Span::new(start, end),
-                ))
-            }
-            _ if self.at_contextual("await") && self.ctx.allow_await => {
-                self.bump()?;
-                let arg = self.parse_unary_expression()?;
-                let end = self.arena.expr(arg).span.end;
-                Ok(self
-                    .arena
-                    .push_expr(ExprKind::Await { arg }, Span::new(start, end)))
-            }
-            _ => {
-                let expr = self.parse_lhs_expression()?;
-                if !self.cur.line_terminator_before
-                    && (self.at_punct(Punct::PlusPlus) || self.at_punct(Punct::MinusMinus))
-                {
+        let mut ops: smallvec::SmallVec<[PrefixOp; 8]> = smallvec::SmallVec::new();
+        loop {
+            let start = self.cur.span.start;
+            match self.cur.kind {
+                TokenKind::Punct(Punct::Plus) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::Plus, start));
+                }
+                TokenKind::Punct(Punct::Minus) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::Minus, start));
+                }
+                TokenKind::Punct(Punct::Not) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::Not, start));
+                }
+                TokenKind::Punct(Punct::Tilde) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::BitNot, start));
+                }
+                TokenKind::Keyword(Kw::Delete) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Delete(start));
+                }
+                TokenKind::Keyword(Kw::Void) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::Void, start));
+                }
+                TokenKind::Keyword(Kw::Typeof) => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Unary(UnaryOp::Typeof, start));
+                }
+                TokenKind::Punct(Punct::PlusPlus) | TokenKind::Punct(Punct::MinusMinus) => {
                     let op = if self.at_punct(Punct::PlusPlus) {
                         UpdateOp::Increment
                     } else {
                         UpdateOp::Decrement
                     };
-                    self.check_simple_assign_target(expr, true)?;
-                    let end_tok = self.bump()?;
-                    let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
-                    return Ok(self.arena.push_expr(
-                        ExprKind::Update {
-                            op,
-                            prefix: false,
-                            arg: expr,
-                        },
-                        span,
-                    ));
+                    self.bump()?;
+                    ops.push(PrefixOp::Update(op, start));
                 }
-                Ok(expr)
+                _ if self.at_contextual("await") && self.ctx.allow_await => {
+                    self.bump()?;
+                    ops.push(PrefixOp::Await(start));
+                }
+                _ => break,
+            }
+            if ops.len() as u32 > MAX_CHAIN_LENGTH {
+                return Err(self.depth_limit_error(Span::new(start, start)));
             }
         }
-    }
-
-    fn finish_unary(&mut self, op: UnaryOp, start: u32) -> Result<ExprId, JsError> {
-        let arg = self.parse_unary_expression()?;
-        let end = self.arena.expr(arg).span.end;
-        Ok(self
-            .arena
-            .push_expr(ExprKind::Unary { op, arg }, Span::new(start, end)))
+        let mut expr = self.parse_lhs_expression()?;
+        if !self.cur.line_terminator_before
+            && (self.at_punct(Punct::PlusPlus) || self.at_punct(Punct::MinusMinus))
+        {
+            let op = if self.at_punct(Punct::PlusPlus) {
+                UpdateOp::Increment
+            } else {
+                UpdateOp::Decrement
+            };
+            self.check_simple_assign_target(expr, true)?;
+            let end_tok = self.bump()?;
+            let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
+            expr = self.arena.push_expr(
+                ExprKind::Update {
+                    op,
+                    prefix: false,
+                    arg: expr,
+                },
+                span,
+            );
+        }
+        for op in ops.into_iter().rev() {
+            let end = self.arena.expr(expr).span.end;
+            expr = match op {
+                PrefixOp::Unary(op, start) => self
+                    .arena
+                    .push_expr(ExprKind::Unary { op, arg: expr }, Span::new(start, end)),
+                PrefixOp::Delete(start) => {
+                    self.check_delete_target(expr)?;
+                    self.arena.push_expr(
+                        ExprKind::Unary {
+                            op: UnaryOp::Delete,
+                            arg: expr,
+                        },
+                        Span::new(start, end),
+                    )
+                }
+                PrefixOp::Update(op, start) => {
+                    self.check_simple_assign_target(expr, true)?;
+                    self.arena.push_expr(
+                        ExprKind::Update {
+                            op,
+                            prefix: true,
+                            arg: expr,
+                        },
+                        Span::new(start, end),
+                    )
+                }
+                PrefixOp::Await(start) => self
+                    .arena
+                    .push_expr(ExprKind::Await { arg: expr }, Span::new(start, end)),
+            };
+        }
+        Ok(expr)
     }
 
     fn assignment_op(&self) -> Option<AssignOp> {

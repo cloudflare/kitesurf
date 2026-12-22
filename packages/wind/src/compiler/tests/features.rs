@@ -925,3 +925,11 @@ fn call_assignment_targets_throw_reference_error_at_runtime() {
     compile_module_source("function f(){} f() = 1;").expect_err("strict module call target");
     compile_module_source("function f(){} f()++;").expect_err("strict module call update");
 }
+
+#[test]
+fn deep_unary_chain_compiles_and_runs() {
+    let source = format!("{}0", "!".repeat(520));
+    assert_eq!(crate::eval_fresh(&source).unwrap(), "false");
+    let multiline = format!("{}0", "!\n".repeat(520));
+    assert_eq!(crate::eval_fresh(&multiline).unwrap(), "false");
+}

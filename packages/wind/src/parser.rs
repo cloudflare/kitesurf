@@ -59,6 +59,10 @@ type PResult<T> = Result<T, PError>;
 /// Maximum parser recursion depth protecting the 1 MiB Wasm stack.
 pub const MAX_PARSE_DEPTH: u32 = 512;
 
+/// Maximum prefix/right-assoc chain operators. Chains parse iteratively; the AST still
+/// recurses in the compiler, whose wasm32 limit is measured at 3874 unary / 5168 `**` nodes.
+pub(crate) const MAX_CHAIN_LENGTH: u32 = 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FuncContext {
     /// Inside a non-arrow function or class initializer, where `new.target` is allowed.
@@ -589,7 +593,7 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
-    fn depth_limit_error(&self, span: Span) -> PError {
+    pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
         PError::syntax("Maximum parser nesting depth exceeded", span)
     }
 

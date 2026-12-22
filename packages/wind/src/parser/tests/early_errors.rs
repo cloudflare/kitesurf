@@ -257,7 +257,9 @@ fn deep_nesting_returns_syntax_error_without_overflow() {
     let brackets = format!("{}1{}", "[".repeat(1000), "]".repeat(1000));
     assert!(parse_program(&brackets, false).is_err());
     let unary = format!("{}1", "!".repeat(1000));
-    assert!(parse_program(&unary, false).is_err());
+    assert!(parse_program(&unary, false).is_ok());
+    let unary_too_long = format!("{}1", "!".repeat(1025));
+    assert!(parse_program(&unary_too_long, false).is_err());
     let calls = format!("{}1{}", "f(".repeat(1000), ")".repeat(1000));
     assert!(parse_program(&calls, false).is_err());
     let ok = format!("{}1{}", "(".repeat(20), ")".repeat(20));
