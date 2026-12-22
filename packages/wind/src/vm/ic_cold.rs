@@ -21,7 +21,7 @@ use super::call::{
 use super::private_ops::{self, PrivateSite};
 use super::dispatch::bool_value;
 use super::upvalue::creates_on_first_use;
-use super::{OpResult, Vm, plain_object};
+use super::{OpResult, Vm};
 use super::{exception, property};
 
 const OVERFLOW_BIT: u32 = 1 << 31;
@@ -586,9 +586,13 @@ pub(crate) fn get_elem_slow(
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
-    // The main loop does not try this itself, as even an unused check there slows down code
+    // The main loop does not try either itself, as even an unused check there slows down code
     // that only reads arrays.
-    if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
+    let found = match obj.as_object() {
+        Some(id) => super::keyed::read(vm, id, key),
+        None => super::fast_ops::string_char(vm, obj, key),
+    };
+    if let Some(value) = found {
         return OpResult::Value(value);
     }
     if let Some(slot) = key_slot
@@ -604,18 +608,8 @@ pub(crate) fn get_elem_slow(
     read_element(vm, host, obj, key, instr_pc)
 }
 
-/// The name that a string or a symbol stands for. A number may belong to an element, and an object
-/// has to be converted first, so both are left to the general path.
-#[inline(always)]
-fn key_name(vm: &mut Vm, key: Value) -> Option<Atom> {
-    if let Some(text) = key.as_string() {
-        return Some(super::ops::string_to_atom(vm, text));
-    }
-    key.as_symbol().map(Atom::from_symbol)
-}
-
-/// Everything about an element read that calls something. `get_elem_slow` is part of the loop,
-/// so proxies are noticed here, after a name was looked for in a plain object.
+/// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
+/// be converted. `get_elem_slow` is part of the loop, so proxies are only noticed here.
 #[inline(never)]
 fn read_element(
     vm: &mut Vm,
@@ -624,32 +618,25 @@ fn read_element(
     key: Value,
     instr_pc: u32,
 ) -> OpResult {
-    let mut name = None;
-    if let Some(id) = object.as_object() {
-        name = key_name(vm, key);
-        if let Some(atom) = name
-            && let Some(found) = plain_object::read_inlined(vm, id, atom)
-        {
-            return OpResult::Value(found.unwrap_or(Value::UNDEFINED));
-        }
-        if vm.heap.kind_of(id) == ObjectKind::Proxy
-            && let Some(result) = enter_get_element(vm, object, key, instr_pc)
-        {
-            return result;
-        }
+    if is_proxy(vm, object)
+        && let Some(result) = enter_get_element(vm, object, key, instr_pc)
+    {
+        return result;
     }
-    let read = match name {
-        Some(atom) => property::get_property(vm, host, object, atom),
-        None => property::get_element(vm, host, object, key),
-    };
-    match read {
+    match property::get_element(vm, host, object, key) {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }
 
-/// The same for an assignment. An object that a script uses as a map gets here all the time, so
-/// a name goes straight to the assignment, without another function in between.
+fn is_proxy(vm: &Vm, object: Value) -> bool {
+    object
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy)
+}
+
+/// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
+/// which grow or have holes.
 #[inline(never)]
 fn write_element(
     vm: &mut Vm,
@@ -660,21 +647,12 @@ fn write_element(
     strict: bool,
     instr_pc: u32,
 ) -> OpResult {
-    let mut named = None;
-    if let Some(id) = target.as_object() {
-        if vm.heap.kind_of(id) == ObjectKind::Proxy
-            && let Some(result) = enter_set_element(vm, target, key, value, instr_pc)
-        {
-            return result;
-        }
-        named = key_name(vm, key).map(|atom| (id, atom));
+    if is_proxy(vm, target)
+        && let Some(result) = enter_set_element(vm, target, key, value, instr_pc)
+    {
+        return result;
     }
-    let written = match named {
-        Some((id, atom)) => property::leave_shape_of_map(vm, id, atom)
-            .and_then(|()| property::set_property(vm, host, target, atom, value, strict)),
-        None => property::set_element(vm, host, target, key, value, strict),
-    };
-    match written {
+    match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
@@ -707,6 +685,11 @@ pub(crate) fn set_elem_slow(
             }
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
+    }
+    if let Some(id) = target.as_object()
+        && super::keyed::write(vm, id, key, value)
+    {
+        return OpResult::Value(Value::TRUE);
     }
     write_element(vm, host, target, key, value, strict, instr_pc)
 }

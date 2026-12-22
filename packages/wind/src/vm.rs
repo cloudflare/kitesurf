@@ -36,6 +36,7 @@ mod iter;
 pub(crate) mod known_error;
 mod name_lists;
 pub(crate) mod property_errors;
+mod keyed;
 pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{array_from_values, new_array, object_with};

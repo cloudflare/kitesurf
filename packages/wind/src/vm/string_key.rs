@@ -20,13 +20,19 @@ pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
 
 #[inline(never)]
 fn intern_string(vm: &mut Vm, id: StringId) -> Atom {
-    let mut buffer = [0; 40];
-    let atom = match vm.heap.strings.short_ascii(id, &mut buffer) {
-        Some(text) => vm.atoms.intern(text),
-        None => vm.atoms.intern(&vm.heap.strings.name_text(id)),
-    };
+    enter_string(vm, id).0
+}
+
+/// Like `string_to_atom`, and tells whether the name is new. A name that is new belongs to no
+/// object yet, which saves whoever adds the property all other lookups.
+pub(crate) fn enter_string(vm: &mut Vm, id: StringId) -> (Atom, bool) {
+    if let Some(atom) = vm.heap.strings.key_atom(id) {
+        return (atom, false);
+    }
+    let strings = &vm.heap.strings;
+    let (atom, is_new) = strings.with_key_text(id, |text| vm.atoms.enter(text));
     vm.heap.strings.remember_key(id, atom);
-    atom
+    (atom, is_new)
 }
 
 /// Like `string_to_atom`, but a name that nothing has stored yet stays that way.
@@ -34,11 +40,8 @@ pub(crate) fn find_string_atom(vm: &mut Vm, id: StringId) -> Option<Atom> {
     if let Some(atom) = vm.heap.strings.key_atom(id) {
         return Some(atom);
     }
-    let mut buffer = [0; 40];
-    let atom = match vm.heap.strings.short_ascii(id, &mut buffer) {
-        Some(text) => vm.atoms.find(text),
-        None => vm.atoms.find(&vm.heap.strings.name_text(id)),
-    }?;
+    let strings = &vm.heap.strings;
+    let atom = strings.with_key_text(id, |text| vm.atoms.find_bytes(text))?;
     vm.heap.strings.remember_key(id, atom);
     Some(atom)
 }
