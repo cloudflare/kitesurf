@@ -209,7 +209,8 @@ pub(super) fn splice(
         }
         if target.is_none()
             && let (Ok(start32), Ok(delete32)) = (u32::try_from(start), u32::try_from(delete_count))
-            && let Some(id) = charged_dense(vm, this, len + items.len() as u64)?
+            && let moved = (len - start) + items.len() as u64
+            && let Some(id) = charged_dense_range(vm, this, moved, start..len)?
         {
             let item_count = items.len() as u32;
             let new_len = len
@@ -500,15 +501,18 @@ fn dense_search(
             array_ops::index_of_dense(kind, search, from, mode)
         }
         ElementsKind::PackedValues(data) => {
-            if data.iter().any(|value| value.is_empty()) {
-                return None;
+            let mut found = None;
+            for (index, &value) in data.iter().enumerate().skip(from as usize) {
+                // A prototype can have a value for a hole.
+                if value.is_empty() {
+                    return None;
+                }
+                if search_packed(vm, value, search, mode) {
+                    found = Some(index as u32);
+                    break;
+                }
             }
-            data.iter()
-                .enumerate()
-                .skip(from as usize)
-                .find_map(|(index, &value)| {
-                    search_packed(vm, value, search, mode).then_some(index as u32)
-                })
+            found
         }
     };
     Some(found)
