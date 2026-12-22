@@ -211,6 +211,6 @@ impl WaveDoc {
             out.push((demand, FxHashSet::default()));
             out.len() - 1
         });
-        marker_chars.add(&item, &marker, &style, &mut out[index].1);
+        marker_chars.add(id, &item, &marker, &style, &mut out[index].1);
     }
 }

@@ -2692,6 +2692,50 @@ impl Document {
         false
     }
 
+    /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
+    /// in a value belong to the tree of the declaration, which computed values do not keep.
+    pub fn declaring_tree(
+        &self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        property: LonghandId,
+    ) -> NodeId {
+        let _doc_guard = DocGuard::set(self);
+        let own = pseudo.and_then(|pseudo| Some((node, self.probe_pseudo_style(node, pseudo)?)));
+        let elements = std::iter::successors(Some(node), |&id| flat_parent_element(self, id));
+        let inherited = elements.filter_map(|id| Some((id, computed_style(self, id)?)));
+        let shadow = own.into_iter().chain(inherited).find_map(|(id, style)| {
+            let level = self.declaring_level(&style, property)?;
+            Some(level.get_shadow_root_for_scoped(handle(id)))
+        });
+        shadow.flatten().map_or(self.root, |root| root.node_id())
+    }
+
+    /// The cascade level that `style` has its `property` from, or `None` if it inherits the value.
+    /// A rule is in the tree once for its important declarations and once for the others.
+    fn declaring_level(
+        &self,
+        style: &ComputedValues,
+        property: LonghandId,
+    ) -> Option<CascadeLevel> {
+        let guard = self.shared_lock.read();
+        let id = PropertyDeclarationId::Longhand(property);
+        for rule in style.rules.as_ref()?.self_and_ancestors() {
+            let source = rule.style_source();
+            let declared = source.and_then(|source| source.read(&guard).get(id));
+            let declared = declared.filter(|&(_, importance)| importance == rule.importance());
+            let Some((declaration, _)) = declared else {
+                continue;
+            };
+            match declaration.get_css_wide_keyword() {
+                None | Some(CSSWideKeyword::Initial) => return Some(rule.cascade_level()),
+                Some(CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => return None,
+                Some(_) => {} // A form of `revert` leaves the value to a weaker rule.
+            }
+        }
+        None
+    }
+
     /// Whether the document has any relative selector to invalidate.
     pub(crate) fn has_relative_selectors(&self) -> bool {
         self.has_shadow_roots()

@@ -492,12 +492,12 @@ pub enum ContentPiece {
     String(String),
     Counter {
         name: String,
-        style: Atom,
+        style: CounterStyle,
     },
     Counters {
         name: String,
         separator: String,
-        style: Atom,
+        style: CounterStyle,
     },
     OpenQuote,
     CloseQuote,
@@ -1905,6 +1905,15 @@ impl StyleHasher {
         self.u8(tag);
     }
 
+    /// Styles made by `symbols()` share a hash. They are rare, and whoever finds two styles with
+    /// one hash compares them.
+    fn counter_style(&mut self, style: &CounterStyle) {
+        match style {
+            CounterStyle::Name(name) => self.str(&name.0),
+            _ => self.str(""),
+        }
+    }
+
     fn content_piece(&mut self, piece: &ContentPiece) {
         match piece {
             ContentPiece::String(value) => {
@@ -1914,7 +1923,7 @@ impl StyleHasher {
             ContentPiece::Counter { name, style } => {
                 self.u8(2);
                 self.str(name);
-                self.str(style);
+                self.counter_style(style);
             }
             ContentPiece::Counters {
                 name,
@@ -1924,7 +1933,7 @@ impl StyleHasher {
                 self.u8(3);
                 self.str(name);
                 self.str(separator);
-                self.str(style);
+                self.counter_style(style);
             }
             ContentPiece::OpenQuote => self.u8(4),
             ContentPiece::CloseQuote => self.u8(5),
@@ -2899,12 +2908,12 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
-                style: counter_style_name(style),
+                style: style.clone(),
             },
             ContentItem::Counters(name, separator, style) => ContentPiece::Counters {
                 name: name.0.to_string(),
                 separator: separator.to_string(),
-                style: counter_style_name(style),
+                style: style.clone(),
             },
             ContentItem::OpenQuote => ContentPiece::OpenQuote,
             ContentItem::CloseQuote => ContentPiece::CloseQuote,
@@ -2915,16 +2924,6 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
         pieces.push(piece);
     }
     pieces.into_boxed_slice()
-}
-
-/// The name to look up at box construction, when author rules are known. Forms that name no
-/// style format as decimal.
-fn counter_style_name(value: &CounterStyle) -> Atom {
-    match value {
-        CounterStyle::Name(name) => name.0.clone(),
-        CounterStyle::None => Atom::from("none"),
-        CounterStyle::String(_) | CounterStyle::Symbols { .. } => Atom::from("decimal"),
-    }
 }
 
 fn will_change_fixed_cb(value: &WillChange) -> bool {
@@ -4729,7 +4728,7 @@ mod tests {
                 ContentPiece::String("a".to_string()),
                 ContentPiece::Counter {
                     name: "item".to_string(),
-                    style: Atom::from("upper-roman"),
+                    style: CounterStyle::Name(CustomIdent(Atom::from("upper-roman"))),
                 },
                 ContentPiece::String("b".to_string()),
             ]

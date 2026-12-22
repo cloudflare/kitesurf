@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 17:00:00 +0000
+Subject: [PATCH] Expose the extra rules of one cascade data
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A shadow root has a cascade data of its own, and the only public way to
+@counter-style and the other rules in ExtraStyleData goes through the
+stylist, which holds those of the document. With this accessor an embedder
+can look a name up in the tree that uses it.
+
+Signed-off-by: Luís Duarte <lduarte@cloudflare.com>
+---
+ stylist.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/stylist.rs b/stylist.rs
+index 478ec84..1a03b84 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -3813,6 +3813,11 @@ impl CascadeData {
+         &self.custom_media
+     }
+ 
++    /// Returns the effective rules that are not style rules, such as `@counter-style`.
++    pub fn extra_data(&self) -> &ExtraStyleData {
++        &self.extra_data
++    }
++
+     /// Returns whether any selector in this `CascadeData` contains a relative selector (`:has()`).
+     #[inline]
+     pub fn has_relative_selectors(&self) -> bool {

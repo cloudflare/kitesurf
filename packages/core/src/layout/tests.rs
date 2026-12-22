@@ -21,6 +21,7 @@ mod collapsed_through_margins;
 mod content_visibility;
 mod control_sizes;
 mod counter_reversed_and_overflow;
+mod counter_style_edits;
 mod counters_scope;
 mod cssom_view_geometry;
 mod display_none_release;

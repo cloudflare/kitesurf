@@ -4,12 +4,15 @@
 
 //! CSS Lists and Counters Level 3 scoping, formatting, and list markers.
 
-use style::Atom;
+use std::rc::Rc;
+
 use wave_dom::NodeId;
 
-pub(crate) use author::AuthorCounterStyles;
+pub(crate) use author::{AuthorCounterStyles, ResolvedStyle};
 
 mod author;
+#[cfg(test)]
+mod shadow_tests;
 
 /// A single counter operation applied to an element in tree order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,13 +75,12 @@ impl CounterStyleKind {
 }
 
 /// Resolved `list-style-type` used to render a default marker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MarkerStyle {
+#[derive(Clone, Debug)]
+pub(crate) enum MarkerStyle {
     None,
     BuiltIn(CounterStyleKind),
-    Author(Atom),
+    Author(Rc<ResolvedStyle>),
     Text(String),
-    Unknown,
 }
 
 impl MarkerStyle {
@@ -89,8 +91,8 @@ impl MarkerStyle {
     }
 }
 
-/// Render the default marker text for `style` and `ordinal`, reading a style that an author
-/// rule defines from `author`.
+/// Render the default marker text for `style` and `ordinal`. `author` has the styles that an
+/// author's style falls back to.
 pub(crate) fn format_marker(
     style: &MarkerStyle,
     ordinal: i32,
@@ -98,8 +100,7 @@ pub(crate) fn format_marker(
 ) -> Option<String> {
     match style {
         MarkerStyle::None => None,
-        MarkerStyle::Author(name) => Some(author.format_marker(name, ordinal)),
-        MarkerStyle::Unknown => Some("\u{25A1}".to_owned()),
+        MarkerStyle::Author(style) => Some(author.format_marker(style, ordinal)),
         MarkerStyle::Text(text) => Some(text.clone()),
         MarkerStyle::BuiltIn(CounterStyleKind::None) => None,
         MarkerStyle::BuiltIn(CounterStyleKind::Disc) => Some("\u{2022} ".to_owned()),
@@ -552,6 +553,7 @@ fn alpha(value: i32, base: u8) -> String {
 mod tests {
     use super::CounterStyleKind as Style;
     use super::{format_counter_value, AuthorCounterStyles, MarkerStyle};
+    use wave_dom::Document;
 
     #[test]
     fn predefined_styles_and_ranges() {
@@ -572,7 +574,8 @@ mod tests {
     #[test]
     fn undefined_names_mark_items_in_decimal() {
         let style = MarkerStyle::from_name("not-a-counter-style");
-        let text = super::format_marker(&style, 5, &mut AuthorCounterStyles::default());
+        let doc = Document::new();
+        let text = super::format_marker(&style, 5, &mut AuthorCounterStyles::new(&doc));
         assert_eq!(text.as_deref(), Some("5. "));
     }
 }

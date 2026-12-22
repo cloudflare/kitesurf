@@ -7,7 +7,7 @@
 use style::counter_style::CounterStyle;
 use std::sync::Arc;
 
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, LonghandId};
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, Image, Quotes};
 use crate::counters::{
@@ -271,7 +271,7 @@ impl Builder<'_> {
                 self.build_node(summary, style, kind, inlinize);
             } else {
                 // A details element with no summary child renders a default summary line.
-                let marker_style = self.marker_style_for_node(node, style);
+                let marker_style = self.marker_style_for(node, None, style);
                 let text = format_marker(&marker_style, 1, &mut self.counter_styles)
                     .unwrap_or_else(|| " ".to_owned());
                 let text_style = self.text_style_for(style);
@@ -1365,7 +1365,10 @@ impl Builder<'_> {
         };
         self.counters.enter_pseudo(&ops);
         let quotes = self.pseudo_quotes(node, pseudo);
-        let Some(content) = self.eval_content(&style, &quotes) else {
+        let content_tree = self
+            .counter_styles
+            .scope(node, Some(pseudo), LonghandId::Content);
+        let Some(content) = self.eval_content(&style, &quotes, content_tree) else {
             self.counters.exit_pseudo();
             return;
         };
@@ -1386,15 +1389,11 @@ impl Builder<'_> {
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if is_list_item {
-            let (marker_style, inside) = {
-                let style_data = self.tree.style_by_id(style_id);
-                (
-                    marker_style_from_box(style_data.list_style_type),
-                    style_data.list_style_inside
-                        || (style_data.is_inline_list_item()
-                            && style_data.display != DisplayMode::InlineBlock),
-                )
-            };
+            let marker_style = self.marker_style_for(node, Some(pseudo), style_id);
+            let style_data = self.tree.style_by_id(style_id);
+            let inside = style_data.list_style_inside
+                || (style_data.is_inline_list_item()
+                    && style_data.display != DisplayMode::InlineBlock);
             let symbol = symbol_list_style(&marker_style);
             let text = format_marker(&marker_style, ordinal, &mut self.counter_styles);
             if let Some(marker) = self.alloc_marker_box(
@@ -1441,22 +1440,24 @@ impl Builder<'_> {
         quotes.unwrap_or_else(|| element_quotes(self.doc, node))
     }
 
-    fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes) -> Option<String> {
+    /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
+    /// looked up from `scope`, the tree that declares the value.
+    fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
         let pieces = style.content_pieces();
         if !pieces.is_empty() {
-            return Some(self.eval_pieces(pieces, quotes));
+            return Some(self.eval_pieces(pieces, quotes, scope));
         }
         style.content_text().map(str::to_string)
     }
 
-    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes) -> String {
+    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
         let mut out = String::new();
         for piece in pieces {
             match piece {
                 ContentPiece::String(value) => out.push_str(value),
                 ContentPiece::Counter { name, style } => {
                     let value = self.counters.value(name);
-                    out.push_str(&self.counter_styles.format(style, value));
+                    out.push_str(&self.counter_styles.format(style, scope, value));
                 }
                 ContentPiece::Counters {
                     name,
@@ -1464,7 +1465,7 @@ impl Builder<'_> {
                     style,
                 } => {
                     let styles = &mut self.counter_styles;
-                    let format = |value| styles.format(style, value);
+                    let format = |value| styles.format(style, scope, value);
                     out.push_str(&self.counters.format_counters(name, separator, format));
                 }
                 ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
@@ -1505,7 +1506,7 @@ impl Builder<'_> {
     }
 
     fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
-        let marker_style = self.marker_style_for_node(node, style);
+        let marker_style = self.marker_style_for(node, None, style);
         let style_data = self.tree.style_by_id(style);
         let inside = style_data.list_style_inside
             || (style_data.is_inline_list_item() && style_data.display != DisplayMode::InlineBlock);
@@ -1517,7 +1518,11 @@ impl Builder<'_> {
         let content = computed
             .as_deref()
             .zip(marker_pseudo.as_ref())
-            .and_then(|(cv, marker)| self.eval_content(marker, cv.get_quotes()));
+            .and_then(|(cv, marker)| {
+                let pseudo = Some(PseudoElement::Marker);
+                let scope = self.counter_styles.scope(node, pseudo, LonghandId::Content);
+                self.eval_content(marker, cv.get_quotes(), scope)
+            });
         let (image, symbol) = match content {
             Some(_) => (None, None),
             None => (
@@ -1595,15 +1600,24 @@ impl Builder<'_> {
         Some(marker)
     }
 
-    fn marker_style_for_node(&self, node: NodeId, style: StyleId) -> MarkerStyle {
-        let author = &self.counter_styles;
-        let computed = self.doc.with_computed_style(node, |cv| {
-            marker_style_from_computed(&cv.get_list().list_style_type.0, author)
-        });
-        if let Some(marker) = computed {
-            return marker;
-        }
-        marker_style_from_box(self.tree.style_by_id(style).list_style_type)
+    /// The marker of a list item, which is `node` or its `pseudo`. `style` is only read when there
+    /// is no computed style, because a box style does not keep names and strings.
+    fn marker_style_for(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        style: StyleId,
+    ) -> MarkerStyle {
+        let computed = match pseudo {
+            Some(pseudo) => self.doc.probe_pseudo_style(node, pseudo),
+            None => self.doc.computed_style(node),
+        };
+        let Some(computed) = computed else {
+            return marker_style_from_box(self.tree.style_by_id(style).list_style_type);
+        };
+        let author = &mut self.counter_styles;
+        let scope = author.scope(node, pseudo, LonghandId::ListStyleType);
+        marker_style_from_computed(&computed.get_list().list_style_type.0, scope, author)
     }
 
     /// Without a `::marker` rule `base` is the item's own style, whose padding, size, alignment
@@ -2283,14 +2297,14 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
 
 fn marker_style_from_computed(
     value: &CounterStyle,
-    author: &AuthorCounterStyles<'_>,
+    scope: NodeId,
+    author: &mut AuthorCounterStyles<'_>,
 ) -> MarkerStyle {
-    match value {
-        CounterStyle::None => MarkerStyle::None,
-        CounterStyle::String(text) => MarkerStyle::Text(text.to_string()),
-        CounterStyle::Name(name) if author.defines(&name.0) => MarkerStyle::Author(name.0.clone()),
-        CounterStyle::Name(name) => MarkerStyle::from_name(&name.0),
-        CounterStyle::Symbols { .. } => MarkerStyle::Unknown,
+    match (author.find(value, scope), value) {
+        (Some(style), _) => MarkerStyle::Author(style),
+        (None, CounterStyle::Name(name)) => MarkerStyle::from_name(&name.0),
+        (None, CounterStyle::String(text)) => MarkerStyle::Text(text.to_string()),
+        (None, CounterStyle::None | CounterStyle::Symbols { .. }) => MarkerStyle::None,
     }
 }
 
@@ -2326,7 +2340,7 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
         ListStyleType::Disc => CounterStyleKind::Disc,
         ListStyleType::Circle => CounterStyleKind::Circle,
         ListStyleType::Square => CounterStyleKind::Square,
-        ListStyleType::Decimal => CounterStyleKind::Decimal,
+        ListStyleType::Decimal | ListStyleType::Other => CounterStyleKind::Decimal,
         ListStyleType::DecimalLeadingZero => CounterStyleKind::DecimalLeadingZero,
         ListStyleType::LowerRoman => CounterStyleKind::LowerRoman,
         ListStyleType::UpperRoman => CounterStyleKind::UpperRoman,
@@ -2337,7 +2351,6 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
         ListStyleType::Georgian => CounterStyleKind::Georgian,
         ListStyleType::DisclosureOpen => CounterStyleKind::DisclosureOpen,
         ListStyleType::DisclosureClosed => CounterStyleKind::DisclosureClosed,
-        ListStyleType::Other => return MarkerStyle::Unknown,
     };
     MarkerStyle::BuiltIn(kind)
 }
