@@ -64,8 +64,8 @@ interface HTMLTableCellElement extends Pick<
 // The owner document's createElement makes the new section, row or cell: the
 // page document or a DetachedDocument, which wrap the HTML element with these
 // classes. Only a page that replaced createElement can fail the check.
-function created<T extends object>(cls: { prototype: T }, el: object, tag: string): T {
-  if (!cls.prototype.isPrototypeOf(el)) {
+function created<T extends object>(cls: Function & { prototype: T }, el: object, tag: string): T {
+  if (!(el instanceof cls)) {
     throw new TypeError(`createElement("${tag}") did not return a ${tag} element`);
   }
   return el as T;
@@ -181,11 +181,11 @@ function insertChildAt<T extends Element>(
 // The caption, tHead and tFoot setters: null, or an element of the given interface.
 function checkSetterValue<T extends object>(
   attr: string,
-  cls: { prototype: T },
+  cls: Function & { prototype: T },
   value: unknown,
 ): T | null {
   if (value === null || value === undefined) return null;
-  if (!cls.prototype.isPrototypeOf(value)) {
+  if (!(value instanceof cls)) {
     throw new TypeError(
       `Failed to set the '${attr}' property on 'HTMLTableElement': the value is not of the right type.`,
     );

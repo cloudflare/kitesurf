@@ -5,9 +5,16 @@
 // Resolves option lists and selectedness for select controls.
 
 import { dom, isElementNode } from "../../state.js";
-import { SelectednessWeakMap, optionSelected, selectednessWrites } from "../../registries.js";
+import {
+  SelectednessWeakMap,
+  optionSelected,
+  parsedOptionSelected,
+  selectednessWrites,
+  type Selectedness,
+} from "../../registries.js";
 import { getInternalState } from "../../internal-state.js";
-import { bumpMutationSeq } from "../../mutations/seq.js";
+import { bumpMutationSeq, noteParsedChange } from "../../mutations/seq.js";
+import { KEYED_BY_OBJECT } from "../../node-base.js";
 import { isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "./select.js";
@@ -42,8 +49,13 @@ function selectOptions(select: Element): HTMLOptionElement[] {
   return out;
 }
 const selectClearedWith = new SelectednessWeakMap<object, readonly object[]>();
+function storeSelectedness(option: HTMLOptionElement, state: Selectedness): void {
+  if (option[KEYED_BY_OBJECT]) parsedOptionSelected.set(option, state);
+  else optionSelected.set(option._id, state);
+}
 function explicitlySelected(option: HTMLOptionElement): boolean {
-  const state = optionSelected.get(option._id);
+  const isParsed = option[KEYED_BY_OBJECT];
+  const state = isParsed ? parsedOptionSelected.get(option) : optionSelected.get(option._id);
   return state ? state.selected : option.hasAttribute("selected");
 }
 function ownerSelectOf(option: Element): HTMLSelectElement | null {
@@ -91,6 +103,10 @@ function selectedOptionsOf(
 
 function resyncSelectLabel(select: Element | null): void {
   if (!isHtmlTag(select, "select")) return;
+  if (select[KEYED_BY_OBJECT]) {
+    noteParsedChange();
+    return;
+  }
   // A select without a selection shows no label, even when it has options.
   const text = selectedOptionsOf(select)[0]?.textContent ?? null;
   try {
@@ -108,4 +124,5 @@ export {
   selectClearedWith,
   selectOptions,
   selectedOptionsOf,
+  storeSelectedness,
 };

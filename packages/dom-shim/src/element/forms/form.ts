@@ -20,7 +20,7 @@ import { deferReactions } from "../../custom-element-reactions.js";
 import { ksInternals } from "../../internals.js";
 import { parseUrlForNode, urlencodedSerialize } from "../../text-encoding.js";
 import { dispatchTrustedEvent } from "../../events/dispatch.js";
-import { elemNs, formBehindProxy, optionSelected } from "../../registries.js";
+import { elemNs, formBehindProxy, hasParsedHandle, optionSelected } from "../../registries.js";
 import {
   getInternalState,
   type IframePost,
@@ -192,7 +192,8 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
         out.push(control);
         seen.add(control);
       }
-      const formId = elementAttributes.get.call(form, "id");
+      const isParsed = hasParsedHandle(form);
+      const formId = isParsed ? form.getAttribute("id") : elementAttributes.get.call(form, "id");
       let addedExternal = false;
       if (formId && form.isConnected) {
         for (const e of externalFormControls(form, formId, seen)) {

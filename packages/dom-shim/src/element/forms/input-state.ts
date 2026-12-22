@@ -5,14 +5,22 @@
 // Stores input dirty-state and runs form-control clone and attribute-change steps.
 
 import { dom, elementDocument } from "../../state.js";
-import { inputState, selectionState, type InputControlState } from "../../registries.js";
+import {
+  inputState,
+  optionSelected,
+  parsedInputState,
+  parsedOptionSelected,
+  selectionState,
+  type InputControlState,
+} from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { computeStep, sanitizeValue } from "../../input-types.js";
 import { markRuntimeCreatedScript, copyScriptStartedFlag } from "../../mutations/observer.js";
 import { asciiLowercaseFast } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
+import { ownerSelectOf, resyncSelectLabel } from "./select-options.js";
 import { isHtmlTag } from "../html-tag.js";
-import type { NodeBase } from "../../node-base.js";
+import { KEYED_BY_OBJECT, type NodeBase } from "../../node-base.js";
 import type { Element } from "../element.js";
 import type { HTMLInputElement } from "./input.js";
 
@@ -68,9 +76,14 @@ function runCloneSteps(src: NodeBase | null, clone: NodeBase | null): void {
   }
 }
 
-function inputStateOf(input: Pick<Element, "_id">): InputControlState {
-  const id = input._id;
-  let s = inputState.get(id);
+type ControlNode = Pick<NodeBase, "_id" | typeof KEYED_BY_OBJECT>;
+
+function storedInputState(input: ControlNode): InputControlState | undefined {
+  return input[KEYED_BY_OBJECT] ? parsedInputState.get(input) : inputState.get(input._id);
+}
+
+function inputStateOf(input: ControlNode): InputControlState {
+  let s = storedInputState(input);
   if (!s) {
     s = {
       valueDirty: false,
@@ -79,9 +92,28 @@ function inputStateOf(input: Pick<Element, "_id">): InputControlState {
       checkedDirty: false,
       checked: false,
     };
-    inputState.set(id, s);
+    if (input[KEYED_BY_OBJECT]) parsedInputState.set(input, s);
+    else inputState.set(input._id, s);
   }
   return s;
+}
+
+// A control keeps what a script has set on it when it moves out of a parsed document. The page's
+// tree learns of it only here.
+function adoptControlState(node: NodeBase): void {
+  if (node[KEYED_BY_OBJECT]) return;
+  const element = node as Element;
+  const state = parsedInputState.get(node);
+  if (state) {
+    inputState.set(node._id, state);
+    if (state.valueDirty) ksPushInputText(element, state.value);
+    if (state.checkedDirty) ksPushChecked(element, state.checked);
+  }
+  const selected = parsedOptionSelected.get(node);
+  if (selected) {
+    optionSelected.set(node._id, selected);
+    resyncSelectLabel(ownerSelectOf(element));
+  }
 }
 
 const INPUT_TYPES = new Set([
@@ -116,6 +148,7 @@ function inputTypeOf(input: Pick<Element, "getAttribute">): string {
   return INPUT_TYPES.has(raw) ? raw : "text";
 }
 function ksPushInputText(el: Element, str: string): void {
+  if (el[KEYED_BY_OBJECT]) return;
   try {
     // This updates the editor buffer without rewriting the value content attribute.
     if (dom.setInputText(el._id, str)) {
@@ -123,6 +156,13 @@ function ksPushInputText(el: Element, str: string): void {
       bumpMutationSeq();
     }
   } catch {}
+}
+function ksPushChecked(el: Element, checked: boolean): void {
+  if (el[KEYED_BY_OBJECT]) return;
+  try {
+    dom.setCheckboxChecked(el._id, checked);
+  } catch {}
+  markDamageNode(el._id);
 }
 function ksStepArg(v: unknown): number {
   const n = Number(v);
@@ -247,27 +287,27 @@ function uncheckSiblingRadios(input: Element, name: string): void {
     const s = inputStateOf(cand);
     s.checkedDirty = true;
     s.checked = false;
-    try {
-      dom.setCheckboxChecked(cand._id, false);
-      markDamageNode(cand._id);
-    } catch {}
+    ksPushChecked(cand, false);
   }
   bumpMutationSeq();
 }
 
 export {
   SELECTION_TYPES,
+  adoptControlState,
   inputStateOf,
   inputTypeOf,
   inputValueMode,
   ksApplyStep,
   ksAttrNeedsResanitize,
   ksHandleInputTypeChange,
+  ksPushChecked,
   ksPushInputText,
   ksResanitizeInputValue,
   ksSanitizeInputValue,
   ksStepArg,
   runCloneSteps,
   runCloneStepsDeep,
+  storedInputState,
   uncheckSiblingRadios,
 };

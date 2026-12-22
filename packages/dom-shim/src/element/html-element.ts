@@ -8,6 +8,7 @@ import { NodeBase, type WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { ksInternals } from "../internals.js";
 import { dom, elementDocument } from "../state.js";
+import { parsedClasses } from "../registries.js";
 import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
 import {
   BRANDED_NODE,
@@ -82,7 +83,9 @@ const nonceSlots = new WeakMap<object, string>();
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => Idl.ElementInternals;
   static [Symbol.hasInstance](v: unknown): boolean {
-    return v != null && this.prototype.isPrototypeOf(v);
+    if (v == null) return false;
+    if (this.prototype.isPrototypeOf(v)) return true;
+    return parsedClasses.get(this)?.prototype.isPrototypeOf(v) ?? false;
   }
   get accessKey() {
     return this.getAttribute("accesskey") || "";

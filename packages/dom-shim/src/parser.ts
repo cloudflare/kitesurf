@@ -58,6 +58,7 @@ import {
   selectorHasPseudoElement,
 } from "./collections.js";
 import { installIdlHandlersOn } from "./element/event-handlers.js";
+import { parsedClassFor } from "./parsed-elements.js";
 import { RangeImpl } from "./range.js";
 import { isInclusiveAncestor, runIteratorPreRemove } from "./traversal.js";
 import {
@@ -70,6 +71,7 @@ import {
   KsEventTarget,
   nodeHandle,
   parsedAttrs,
+  usableBaseURL,
   type AdoptableNode,
   type NodeBase,
   type DocumentTypeNode,
@@ -128,9 +130,54 @@ function parsedNodeFor(
   const cached = isPage ? liveAdoptedWrapper(id) : source.wrappers.get(id);
   const isCurrent = isPage || !ownerDoc || cached?.ownerDocument === ownerDoc;
   if (cached instanceof ParsedElement && isCurrent) return cached;
-  const el = new ParsedElement(source, id, ownerDoc);
+  const names = namesOf(source.handle, id, ownerDoc);
+  const isElement = names.nodeType === ELEMENT_NODE;
+  const Class = isElement
+    ? parsedClassFor(ParsedElement, names.localName, names.namespaceURI)
+    : ParsedElement;
+  const el = new Class(source, id, names, ownerDoc);
   source.wrappers.set(id, el);
   return el;
+}
+
+// What a wrapper keeps of its node: its names do not change, and the core has them in another form.
+// A node that the core no longer has reads as an element without a name.
+type ParsedNames = Pick<
+  ParsedElement,
+  "nodeType" | "nodeName" | "tagName" | "localName" | "namespaceURI" | "prefix"
+>;
+
+function namesOf(
+  handle: DomHandle,
+  id: number,
+  ownerDoc: ParsedOwnerDocumentValue | undefined,
+): ParsedNames {
+  let info;
+  try {
+    info = handle.nodeInfo(id);
+  } catch {
+    info = null;
+  }
+  const nodeType = info?.nodeType ?? ELEMENT_NODE;
+  const nodeName = info?.nodeName ?? "";
+  const localName = info?.localName || "";
+  if (nodeType !== ELEMENT_NODE) {
+    return { nodeType, nodeName, tagName: "", localName, namespaceURI: null, prefix: null };
+  }
+  const isExact = weakSetContains(parsedHandleExactNames, handle);
+  const exact = isExact ? handle.elementName(id) : undefined;
+  if (exact) {
+    const [namespace, prefix, local] = exact;
+    const name = prefix ? `${prefix}:${local}` : local;
+    const names = { nodeType, nodeName: name, tagName: name, localName: local };
+    return { ...names, namespaceURI: namespace || null, prefix: prefix || null };
+  }
+  const isHtmlDoc = (ownerDoc?._contentType || "text/html") === "text/html";
+  const name = isHtmlDoc ? nodeName : localName;
+  const isXml = weakSetContains(parsedHandleXml, handle);
+  const declared = isXml ? parsedAttrs(handle, id).find((attr) => attr.name === "xmlns") : null;
+  const namespaceURI = isXml ? (declared?.value ?? null) : info?.namespaceURI || HTML_NS;
+  return { nodeType, nodeName: name, tagName: name, localName, namespaceURI, prefix: null };
 }
 
 function isParsedObject(value: unknown): value is Record<string, unknown> {
@@ -588,6 +635,9 @@ abstract class ParsedTreeNode extends KsEventTarget {
     childrenCache.set(this, list);
     return asParsed(list);
   }
+  get baseURI(): string {
+    return this.ownerDocument?.baseURI ?? pageUrl;
+  }
   get childElementCount(): number {
     return childElementsOf(this).length;
   }
@@ -838,60 +888,17 @@ class ParsedElement extends ParsedTreeNode {
   declare localName: string;
   declare namespaceURI: string | null;
   declare prefix: string | null;
-  constructor(source: ParsedSource, id: number, ownerDoc?: ParsedOwnerDocumentValue) {
+  constructor(
+    source: ParsedSource,
+    id: number,
+    names: ParsedNames,
+    ownerDoc?: ParsedOwnerDocumentValue,
+  ) {
     super();
     registerParsedSource(this, source);
-    const { handle } = source;
     this._id = id;
-    let info;
-    try {
-      info = handle.nodeInfo(id);
-    } catch {
-      info = null;
-    }
-    this.nodeType = info ? info.nodeType : ELEMENT_NODE;
-    this.localName = info ? info.localName || "" : "";
-    const ownerCt: string | null =
-      ownerDoc && "_contentType" in ownerDoc && ownerDoc._contentType
-        ? String(ownerDoc._contentType)
-        : null;
-    const isHtmlDoc = ownerCt === "text/html" || ownerCt == null;
-    if (this.nodeType !== ELEMENT_NODE) {
-      this.nodeName = info ? info.nodeName : "";
-      this.tagName = "";
-    } else if (isHtmlDoc) {
-      this.nodeName = info ? info.nodeName : "";
-      this.tagName = this.nodeName;
-    } else {
-      this.nodeName = this.localName;
-      this.tagName = this.localName;
-    }
+    Object.assign(this, names);
     this.ownerDocument = ownerDoc || null;
-    this.prefix = null;
-    const exact =
-      this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleExactNames, handle)
-        ? handle.elementName(id)
-        : undefined;
-    if (exact) {
-      const [ns, prefix, local] = exact;
-      this.namespaceURI = ns || null;
-      this.prefix = prefix || null;
-      this.localName = local;
-      this.nodeName = this.tagName = prefix ? prefix + ":" + local : local;
-    } else if (this.nodeType !== ELEMENT_NODE) {
-      this.namespaceURI = null;
-    } else if (weakSetContains(parsedHandleXml, handle)) {
-      const xmlnsAttr = (() => {
-        try {
-          const attrs = parsedAttrs(handle, id);
-          for (const a of attrs) if (a.name === "xmlns") return a.value;
-        } catch {}
-        return null;
-      })();
-      this.namespaceURI = xmlnsAttr;
-    } else {
-      this.namespaceURI = info?.namespaceURI || HTML_NS;
-    }
   }
   override get textContent(): string | null {
     return isCharacterData(this) ? this.nodeValue : super.textContent;
@@ -1300,8 +1307,14 @@ function leadingDoctype(source: string, html: boolean): DoctypeInfo | null {
 // rejects ">" anywhere; accepts any non-ASCII ≥ \u00C0 (broader than
 // the spec, matches Chrome/Firefox).
 
+function baseUrlOf(doc: ParsedDocument): string {
+  const href = nodeAt(doc, queryFirst(doc, "base[href]"))?.getAttribute("href");
+  return href ? (usableBaseURL(href, doc._baseUrl) ?? doc._baseUrl) : doc._baseUrl;
+}
+
 class ParsedDocument extends ParsedTreeNode {
   declare _baseUrl: string;
+  declare _base: { epoch: number; url: string } | undefined;
   declare _contentType: string;
   declare _characterSet: string;
   declare _compatMode: string;
@@ -1341,8 +1354,14 @@ class ParsedDocument extends ParsedTreeNode {
   get documentURI(): string {
     return this._baseUrl;
   }
-  get baseURI(): string {
-    return this._baseUrl;
+  // Each URL that an element reflects asks for this.
+  // The core knows when the first <base> can be another one.
+  override get baseURI(): string {
+    const { handle } = requireParsedSource(this);
+    const epoch = handle.baseEpoch();
+    const isKnown = epoch >= 0 && this._base?.epoch === epoch;
+    if (!isKnown || !this._base) this._base = { epoch, url: baseUrlOf(this) };
+    return this._base.url;
   }
   get contentType(): string {
     return this._contentType;

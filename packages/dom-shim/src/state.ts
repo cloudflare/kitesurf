@@ -610,6 +610,14 @@ export function runCloneSteps(...args: Parameters<CloneStep>): void {
 export function runCloneStepsDeep(...args: Parameters<CloneStep>): void {
   wired(cloneStepsDeep, "runCloneStepsDeep")(...args);
 }
+type AdoptionStep = (node: NodeBase) => void;
+let adoptionStep: AdoptionStep | null = null;
+export function setAdoptionStep(step: AdoptionStep): void {
+  adoptionStep = step;
+}
+export function runAdoptionStep(node: NodeBase): void {
+  wired(adoptionStep, "runAdoptionStep")(node);
+}
 
 type ParseFragmentInContext = (
   fragment: { _id: number },

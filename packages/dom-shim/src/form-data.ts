@@ -29,6 +29,7 @@ import {
   type FormAssociatedValue,
 } from "./element/forms/submission.js";
 import { isFormAssociated } from "./element/forms/listed.js";
+import { KEYED_BY_OBJECT } from "./node-base.js";
 import { ksGlobal } from "./state.js";
 import { formBehindProxy } from "./registries.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -151,7 +152,8 @@ class FormData implements Idl.FormData {
           this.#entries.push({ name, value: "UTF-8" });
           this.#pushDirnameEntry(el);
         } else if (t === "file") {
-          appendFileEntries(this.#entries, name, fileInputFiles.get(el._id) || []);
+          const files = el[KEYED_BY_OBJECT] ? undefined : fileInputFiles.get(el._id);
+          appendFileEntries(this.#entries, name, files || []);
         } else {
           this.#entries.push({ name, value: toUsvString(el.value) });
           this.#pushDirnameEntry(el);

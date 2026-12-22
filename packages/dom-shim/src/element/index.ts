@@ -8,6 +8,8 @@ import { DOMRectReadOnly, DOMRect, DOMRectList } from "./rect.js";
 import "./reflect.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 import {
+  adoptControlState,
+  copyControlState,
   runCloneSteps,
   runCloneStepsDeep,
   inputStateOf,
@@ -187,6 +189,8 @@ export const HTML_ELEMENT_INTERFACES = {
 } as const;
 
 export {
+  adoptControlState,
+  copyControlState,
   Element,
   HTMLElement,
   SVG_INTERFACES,

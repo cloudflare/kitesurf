@@ -3006,10 +3006,12 @@ export function installGlobals(
       Object.defineProperty(Patched, Symbol.hasInstance, {
         value: function (this: unknown, v: unknown) {
           if (v == null) return false;
-          if (this !== Patched) {
+          if (this !== Patched && !shimElementClasses.has(this as object)) {
             return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
           }
-          return Base.prototype.isPrototypeOf(v);
+          // The shim's own test also knows the elements of parsed documents.
+          // Their prototypes are not among the page's.
+          return Reflect.apply(Base[Symbol.hasInstance], this === Patched ? Base : this, [v]);
         },
         configurable: true,
       });

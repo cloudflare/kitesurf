@@ -49,6 +49,7 @@ import {
   setMakeTreeCollection,
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
+  setAdoptionStep,
   setCloneSteps,
   setParseFragmentInContext,
   setDocumentId,
@@ -87,6 +88,7 @@ import {
   SVG_INTERFACES,
   ValidityStateImpl,
   resolveElementClass,
+  adoptControlState,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -534,6 +536,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
   setCloneSteps(runCloneSteps, runCloneStepsDeep);
+  setAdoptionStep(adoptControlState);
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);

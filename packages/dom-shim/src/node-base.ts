@@ -18,6 +18,7 @@ import {
   isElementNode,
   isShadowRootNode,
   makeNodeList,
+  runAdoptionStep,
   runCloneSteps,
   runCloneStepsDeep,
   nextSyntheticId,
@@ -662,10 +663,16 @@ export function adoptIntoDom(
     source.handle.removeNode(sourceId);
   } catch {}
   noteParsedChange();
+  const adopted: NodeBase[] = [];
   for (const [fromId, toId] of copied) {
     const moved = fromId === sourceId ? wrapper : parserWrapper(source, fromId);
-    if (moved) rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
+    if (!moved) continue;
+    rebindWrapper(moved, source, fromId, dest, toId, destOwnerDoc);
+    if (parsedHandle(moved) === undefined) adopted.push(moved as NodeBase);
   }
+  // A select reads its options, so this waits until every one of them is a page node.
+  // Wrappers that adoption leaves to the parser keep their own state.
+  for (const node of adopted) runAdoptionStep(node);
   const [, newId] = copied[0];
   if (parsedHandle(wrapper) === dom && wrapper instanceof NodeBase) cache.set(newId, wrapper);
 }
@@ -2519,7 +2526,7 @@ export function documentBaseURI(fallback: string): string {
   return value;
 }
 // A malformed href, or one Chrome ignores (data:, javascript:), falls back as the engine does.
-function usableBaseURL(href: string, fallback: string): string | null {
+export function usableBaseURL(href: string, fallback: string): string | null {
   try {
     const base = new URL(href, fallback);
     return UNUSABLE_BASE_SCHEMES.has(base.protocol) ? null : base.toString();

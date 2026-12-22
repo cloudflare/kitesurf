@@ -11,6 +11,7 @@ import { dispatchTrustedEvent } from "../../events/dispatch.js";
 import { selectionState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { KsEvent } from "../../events/event.js";
+import { KEYED_BY_OBJECT } from "../../node-base.js";
 import { inputTypeOf, SELECTION_TYPES } from "./input-state.js";
 import { isHtmlTag } from "../html-tag.js";
 import { defineAttribute } from "../reflect.js";
@@ -133,6 +134,7 @@ function ksCollapseSelectionTo(control: TextControl, offset: number) {
 }
 
 function ksCollapseSelectionToEnd(control: TextControl): void {
+  if (control[KEYED_BY_OBJECT]) return;
   ksCollapseSelectionTo(control, String(control.value).length);
 }
 

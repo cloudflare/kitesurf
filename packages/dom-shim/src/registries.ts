@@ -159,7 +159,16 @@ export class SelectednessWeakMap<K extends object, V> extends WeakMap<K, V> {
   }
 }
 
-export const optionSelected = new SelectednessMap<number, { selected: boolean; dirty: boolean }>();
+export interface Selectedness {
+  selected: boolean;
+  dirty: boolean;
+}
+export const optionSelected = new SelectednessMap<number, Selectedness>();
+
+// The same for parsed controls. They are their own keys, as a page node can have the id of one, and
+// the state must not keep their document.
+export const parsedInputState = new WeakMap<object, InputControlState>();
+export const parsedOptionSelected = new SelectednessWeakMap<object, Selectedness>();
 
 export const selectionState = new Map<number, { start: number; end: number; direction: string }>();
 
@@ -352,6 +361,10 @@ export function registerParsedSource(node: object, source: ParsedSource): void {
 export function unregisterParsedSource(node: object): void {
   weakMapRemove(parsedSources, node);
 }
+
+// The classes of parsed elements, by the page interface that each stands for. Their prototypes are
+// not the page's, so `instanceof` finds a parsed element here.
+export const parsedClasses = new Map<object, typeof ParsedElement>();
 
 export const boundFromGlobal = new WeakMap<object, Function>();
 

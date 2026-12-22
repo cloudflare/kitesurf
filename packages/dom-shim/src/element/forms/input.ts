@@ -7,7 +7,8 @@
 import type * as Idl from "../../idl/types.generated.js";
 import { dom } from "../../state.js";
 import { inputState } from "../../registries.js";
-import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
+import { bumpMutationSeq } from "../../mutations/seq.js";
+import { KEYED_BY_OBJECT } from "../../node-base.js";
 import {
   fileInputFiles,
   setInputFiles,
@@ -41,7 +42,9 @@ import {
   inputStateOf,
   inputValueMode,
   ksSanitizeInputValue,
+  ksPushChecked,
   ksPushInputText,
+  storedInputState,
   uncheckSiblingRadios,
 } from "./input-state.js";
 import { activateFormButton, resolveFormOwner } from "./listed.js";
@@ -123,7 +126,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     }
     if (mode === "default") return attr == null ? "" : attr;
     if (mode === "default/on") return attr == null ? "on" : attr;
-    const files = fileInputFiles.get(this._id);
+    const files = this[KEYED_BY_OBJECT] ? undefined : fileInputFiles.get(this._id);
     if (files && files.length > 0) {
       return "C:\\fakepath\\" + (files[0].name || "");
     }
@@ -141,7 +144,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
           "InvalidStateError",
         );
       }
-      setInputFiles(this._id, []);
+      if (!this[KEYED_BY_OBJECT]) setInputFiles(this._id, []);
       s.valueDirty = true;
       s.value = "";
       return;
@@ -160,7 +163,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (s.value !== beforeValue) ksCollapseSelectionToEnd(this);
   }
   get defaultValue() {
-    const s = inputState.get(this._id);
+    const s = storedInputState(this);
     if (s && s.defaultValueAttr !== undefined) return s.defaultValueAttr;
     return this.getAttribute("value") || "";
   }
@@ -188,10 +191,7 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     if (s.checkedDirty && s.checked === bool) return;
     s.checkedDirty = true;
     s.checked = bool;
-    try {
-      dom.setCheckboxChecked(this._id, bool);
-    } catch {}
-    markDamageNode(this._id);
+    ksPushChecked(this, bool);
     bumpMutationSeq();
     if (bool && inputTypeOf(this) === "radio") {
       const name = this.getAttribute("name");
