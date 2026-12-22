@@ -44,13 +44,25 @@ impl Vm {
         host.before_gc(self);
         self.drop_unused_registers();
         let mut roots = Vec::new();
-        self.visit_roots(&mut |value| {
+        let mut add = |value| {
             // Test builds follow the old roots too, to check that nothing was freed too early.
             // Otherwise they would only be queued to find out that they are old.
             if cfg!(test) || !self.heap.is_settled(value) {
                 roots.push(value);
             }
+        };
+        self.visit_data_roots(&mut add);
+        self.chunks.visit_new_constants(&mut add);
+        #[cfg(test)]
+        self.chunks.visit_marked_constants(&mut |value| {
+            let is_old = crate::gc::is_old(&self.heap, value);
+            assert!(
+                is_old,
+                "the collector was not told of the constant {value:?}"
+            );
+            add(value);
         });
+        self.chunks.constants_are_marked();
         crate::gc::collect_young(&mut self.heap, &roots, host)
     }
 }

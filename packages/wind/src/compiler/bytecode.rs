@@ -8,6 +8,7 @@ mod known_error;
 mod arena;
 pub use arena::{ChunkArena, ChunkMark};
 pub(crate) use arena::trim_list;
+mod constants;
 mod source_text;
 
 pub use known_error::KnownError;
