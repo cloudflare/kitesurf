@@ -1843,7 +1843,7 @@ fn collect_direct_dom(
                     let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(ctx.boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
-                if display == DisplayMode::None { continue; }
+                if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                 if !skip_edges {
                     let (open, close) = inline_bidi_wrap(Some(doc), Some(nid), direction);
@@ -3515,7 +3515,7 @@ fn clamp(plans: &mut Vec<Plan>, limit: Option<u32>) -> bool {
 /// baseline. Returns the block size that the marker gives to an item without a line.
 fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch, style: &BoxStyle, quirks: bool) -> f32 {
     let Some(marker) = ctx.line_marker(item) else { return 0.0 };
-    let Some(first) = s.plans.iter().find(|plan| plan.visible).copied() else { return ctx.marker_strut(marker).size };
+    let Some(first) = s.plans.iter().find(|plan| plan.visible).copied() else { return ctx.marker_line_size(marker) };
     if ctx.shares_strut(marker, item) { return 0.0; }
     let (ascent, descent) = (first.ascent, first.descent);
     let ascent = if style.writing_mode.is_vertical() { (ascent + descent).max(first.height) * 0.5 } else { ascent };

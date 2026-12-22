@@ -23,6 +23,13 @@ fn rect(dom: &DomHandle, selector: &str) -> [f32; 4] {
 }
 
 #[test]
+fn an_embed_without_content_has_no_box() {
+    let dom = laid_out("<!DOCTYPE html><div>x<embed id=a>y</div>");
+    let id = dom.query_selector("#a").expect("valid selector");
+    assert!(dom.test_client_rects(id as u32).is_empty());
+}
+
+#[test]
 fn object_uses_default_replaced_size() {
     let html = concat!(
         "<!DOCTYPE html><style>html,body{margin:0}</style>",

@@ -27,6 +27,37 @@ fn page(list_style: &str) -> DomHandle {
     dom
 }
 
+/// Heights of the list items when `style` and `items` make the page.
+fn item_heights(style: &str, items: &str) -> Vec<f32> {
+    let html = format!("<!DOCTYPE html><style>{style}</style><ul>{items}</ul>");
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(400, 300);
+    dom.resolve_layout();
+    let ids = dom.query_selector_all("li").expect("valid selector");
+    ids.iter()
+        .map(|&id| dom.test_client_rects(id as u32)[0].3)
+        .collect()
+}
+
+#[test]
+fn an_item_with_only_a_marker_keeps_its_own_descent() {
+    let item = |font: &str, marker: &str| {
+        let style = format!("li{{font:{font} monospace}}li::marker{{content:'x';{marker}}}");
+        item_heights(&style, "<li></li>")[0]
+    };
+    assert_eq!(item("20px/40px", ""), 40.0);
+    assert_eq!(item("40px/40px", "font-size:10px;line-height:10px"), 40.0);
+    // The part of the marker's line under the baseline does not count, so the item is lower.
+    let tall = item("10px/10px", "font-size:40px;line-height:40px");
+    assert!(tall > 10.0 && tall < 40.0, "{tall}");
+    // Content that makes no line changes nothing.
+    let all = item_heights(
+        "li{font:10px/10px monospace}li::marker{content:'x';font-size:40px;line-height:40px}",
+        "<li></li><li><span></span></li><li> <!-- --> </li>",
+    );
+    assert_eq!(all, [tall; 3]);
+}
+
 fn find_box(tree: &BoxTree, node: NodeId) -> Option<BoxId> {
     let root = tree.root()?;
     let mut stack = vec![root];

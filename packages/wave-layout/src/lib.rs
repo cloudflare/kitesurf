@@ -1541,8 +1541,9 @@ mod tests {
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
         assert_items_match_fresh(&doc, &engine, &ids);
-        close(height(&engine, item), 40.0);
-        for (style, expected) in [("line-height:20px", 20.0), ("list-style:none", 0.0)] {
+        // The marker's line reaches 32 over the baseline, the item's own 15 under it.
+        close(height(&engine, item), 47.0);
+        for (style, expected) in [("line-height:20px", 27.0), ("list-style:none", 0.0)] {
             assert!(doc.set_attr(
                 node_id(&doc, "list"),
                 style_attr(),

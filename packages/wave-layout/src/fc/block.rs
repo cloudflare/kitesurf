@@ -1443,7 +1443,7 @@ mod inner {
             let Some(marker) = self.marker else { return };
             if self.collapse_top_open { self.collapsed_top.combine(std::mem::take(&mut self.pending)); }
             let margin = if self.collapse_bottom_allowed { 0.0 } else { self.pending.sum() };
-            self.cursor = self.cursor.max(self.ctx.marker_strut(marker).size - margin);
+            self.cursor = self.cursor.max(self.ctx.marker_line_size(marker) - margin);
         }
 
         fn update_baselines(&mut self, fragment_id: FragmentId, block_offset: f32) {
