@@ -17,7 +17,7 @@ use crate::vm::property_cold::{atom_index, closure_has_prototype};
 use crate::vm::Vm;
 use crate::vm::upvalue::creates_on_first_use;
 
-const INDEX_BITS: u32 = 10;
+const INDEX_BITS: u32 = 12;
 const ENTRIES: usize = 1 << INDEX_BITS;
 const ACCESSORS: usize = ENTRIES / 4;
 const INDEX_CHAINS: usize = 4;
