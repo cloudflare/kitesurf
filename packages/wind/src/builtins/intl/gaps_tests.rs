@@ -168,3 +168,15 @@ fn display_names_boxes_symbol_locales() {
         "English"
     );
 }
+
+#[test]
+fn bound_getters_belong_to_their_own_object() {
+    let source = "(() => {
+        const at = (options) => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', ...options });
+        const year = at({ year: 'numeric' }), month = at({ month: 'long' });
+        const [a, b] = [year.format, month.format];
+        const number = new Intl.NumberFormat('en-US').format;
+        return [a(0), b(0), a === year.format, a.name === '', a.length, number(1234)].join('|')
+    })()";
+    assert_eq!(eval(source), "1970|January|true|true|1|1,234");
+}

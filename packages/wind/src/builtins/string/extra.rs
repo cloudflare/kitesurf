@@ -318,31 +318,6 @@ fn define_symbol_method(
     let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
 }
 
-fn iterator_identity(
-    _vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(this)
-}
-
-fn add_iterator_symbol(vm: &mut Vm, target: Value) {
-    let base = vm.enter_roots();
-    vm.root_temp(target);
-    if let Some(id) = target.as_object() {
-        define_symbol_method(
-            vm,
-            id,
-            SYMBOL_ITERATOR,
-            "[Symbol.iterator]",
-            iterator_identity,
-            0,
-        );
-    }
-    vm.exit_roots(base);
-}
-
 fn sym_method(
     vm: &mut Vm,
     target: Value,
@@ -437,20 +412,6 @@ fn require_global_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, regexp: Value
     Ok(())
 }
 
-fn is_builtin_match_all(vm: &mut Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::NativeFn {
-        return false;
-    }
-    let name = vm.atoms.intern("[Symbol.matchAll]");
-    vm.natives
-        .get(header.aux_u32 as usize)
-        .is_some_and(|native| native.name == name)
-}
-
 fn call_match_all(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -461,16 +422,11 @@ fn call_match_all(
     if method.is_undefined() {
         return Err(terr("RegExp @@matchAll is not a function"));
     }
-    let builtin = is_builtin_match_all(vm, method);
-    let result = with_roots(vm, |vm| {
+    with_roots(vm, |vm| {
         vm.root_temp(method);
         vm.root_temp(input);
         vm.call_value(method, target, &[input], &mut *host)
-    })?;
-    if builtin && result.is_object() {
-        add_iterator_symbol(vm, result);
-    }
-    Ok(result)
+    })
 }
 
 fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -485,15 +441,8 @@ fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             }
             let matcher = get_method(vm, &mut *host, regexp, SYMBOL_MATCH_ALL)?;
             if !matcher.is_undefined() {
-                let builtin = is_builtin_match_all(vm, matcher);
-                let result = {
-                    vm.root_temp(matcher);
-                    vm.call_value(matcher, regexp, &[receiver], &mut *host)?
-                };
-                if builtin && result.is_object() {
-                    add_iterator_symbol(vm, result);
-                }
-                return Ok(result);
+                vm.root_temp(matcher);
+                return vm.call_value(matcher, regexp, &[receiver], &mut *host);
             }
         }
         let input = to_str(vm, &mut *host, receiver)?;

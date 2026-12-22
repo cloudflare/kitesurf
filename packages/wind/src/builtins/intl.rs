@@ -13,14 +13,13 @@ mod number_format;
 use crate::atom::Atom;
 use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
-#[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, array_get, array_len, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
-#[rustfmt::skip] use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, encode_abc, encode_abx};
+#[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
 use crate::error::ErrorKind;
-#[rustfmt::skip] use crate::heap::{ClosureData, FLAG_CALLABLE, FLAG_CTOR, ObjHeader, ObjectKind, SlabClass, UpvalueCell};
+#[rustfmt::skip] use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, SymbolId, UpvalId, Value};
-use crate::vm::{NativeFnPtr, Vm, encode_ext, get_property};
+use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::vm::{NativeFnPtr, Vm, get_property};
 
 pub(super) const BRAND_SLOT: SymbolId = SymbolId(15);
 pub(super) const STATE_SLOT: SymbolId = SymbolId(16);
@@ -163,54 +162,39 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     }
     crate::builtins::object::set_function_meta(vm, value, name, length); value
 }
-#[rustfmt::skip] fn bound_call_trampoline(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let target = arg(args, 0); let bound_this = arg(args, 1); let call_args = arg(args, 2);
-    let mut list = Vec::new();
-    if let Some(id) = call_args.as_object() { for index in 0..array_len(vm, id) { list.push(array_get(vm, id, index)); } }
-    vm.call_value(target, bound_this, &list, host)
+/// Returns the one function object for `func` that all instances share.
+pub(super) fn shared_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: u32) -> Value {
+    let known = vm
+        .shared_natives
+        .iter()
+        .find(|(known, _)| core::ptr::fn_addr_eq(*known, func));
+    if let Some(&(_, value)) = known {
+        return value;
+    }
+    let value = make_native(vm, func, name, length);
+    vm.shared_natives.push((func, value));
+    value
 }
-#[rustfmt::skip] fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
-    let mut body = ChunkBody { flags: ChunkFlags(0), max_regs: 5, ..ChunkBody::default() };
-    body.code.extend_from_slice(&encode_ext(ExtOp::CreateArguments, 4, 0));
-    body.code.push(encode_abx(Opcode::GetUpval, 0, 2));
-    body.code.push(encode_abx(Opcode::GetUpval, 2, 0));
-    body.code.push(encode_abx(Opcode::GetUpval, 3, 1));
-    body.code.push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abc(Opcode::Call, 0, 3, 0));
-    body.code.push(encode_abx(Opcode::Return, 0, 0));
-    vm.register_chunk(body)
-}
-#[rustfmt::skip] fn alloc_bound_closure(vm: &mut Vm, chunk: crate::value::ChunkId, values: [Value; 3]) -> R<Value> {
+
+/// Returns the function that a getter like `format` keeps for its object, bound to that object.
+pub(super) fn make_bound_function(
+    vm: &mut Vm,
+    id: ObjectId,
+    func: NativeFnPtr,
+    length: u32,
+) -> R<Value> {
+    if let Some(value) = hidden_value(vm, id, BOUND_SLOT)
+        && value.is_object()
+    {
+        return Ok(value);
+    }
+    let target = shared_native(vm, func, "", 0);
+    let bound = crate::builtins::function::bind_native(vm, target, Value::from_object(id), length)?;
     with_roots(vm, |vm| {
-        for value in values { vm.root_temp(value); }
-        let mut header = ObjHeader::new(ObjectKind::Closure);
-        header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;
-        let object = vm.rooted_alloc_object(SlabClass::Class2, header);
-        let object_value = Value::from_object(object); vm.root_temp(object_value);
-        let upvalues: Vec<UpvalId> = values.iter().map(|&value| vm.heap.alloc_upvalue(UpvalueCell { value, open: false })).collect();
-        let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues, home: None });
-        let mut patched = vm.heap.header(object); patched.payload = u64::from(index);
-        vm.heap.set_header(object, &patched); Ok(object_value)
-    })
-}
-#[rustfmt::skip] pub(super) fn make_bound_function(vm: &mut Vm, id: ObjectId, slot: SymbolId, func: NativeFnPtr, bound_this: Value, name: &str, length: u32) -> R<Value> {
-    if let Some(value) = hidden_value(vm, id, slot) && value.as_object().is_some() { return Ok(value) }
-    with_roots(vm, |vm| {
-        let target = make_native(vm, func, "", 0); vm.root_temp(target);
-        let helper = make_native(vm, bound_call_trampoline, "", 3); vm.root_temp(helper);
-        let chunk = bound_chunk(vm);
-        let bound = alloc_bound_closure(vm, chunk, [target, bound_this, helper])?; vm.root_temp(bound);
-        if let Some(bound_id) = bound.as_object() {
-            let mut header = vm.heap.header(bound_id);
-            header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-            vm.heap.set_header(bound_id, &header);
-            let length_atom = vm.atoms.intern("length");
-            let _ = define_data(vm, bound_id, length_atom, Value::from_i32(length as i32), PropertyFlags::CONFIGURABLE);
-            let name_atom = vm.atoms.intern("name"); let name_value = sval(vm, name); vm.root_temp(name_value);
-            let _ = define_data(vm, bound_id, name_atom, name_value, PropertyFlags::CONFIGURABLE);
-        }
-        define_hidden(vm, id, slot, bound)?; Ok(bound)
-    })
+        vm.root_temp(bound);
+        define_hidden(vm, id, BOUND_SLOT, bound)
+    })?;
+    Ok(bound)
 }
 #[rustfmt::skip] pub(super) fn add_to_intl(vm: &mut Vm, intl: Value, name: &str, value: Value) { let atom = vm.atoms.intern(name); if let Some(id) = intl.as_object() { let _ = define_data(vm, id, atom, value, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); } }
 #[rustfmt::skip] pub(super) fn install_constructor(vm: &mut Vm, intl: Value, name: &str, func: NativeFnPtr, proto: ObjectId, length: u32) -> Value {

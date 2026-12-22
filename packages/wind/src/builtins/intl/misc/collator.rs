@@ -5,7 +5,7 @@
 //! `Intl.Collator` construction, comparison, and resolved options.
 
 use super::super::{
-    BRAND_COLLATOR, BOUND_SLOT, DEFAULT_LOCALE, Host, add_method, alloc_intl_instance, brand_state,
+    BRAND_COLLATOR, DEFAULT_LOCALE, Host, add_method, alloc_intl_instance, brand_state,
     canonicalize_locale_list, canonicalize_tag, get_option_bool, get_option_enum,
     get_option_string, install_constructor, join_fields, make_bound_function, new_object,
     object_proto, options_object, proto_for_call, set_data_prop, to_text,
@@ -294,7 +294,7 @@ fn collator_compare_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
 }
 fn collator_compare_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
-    make_bound_function(vm, id, BOUND_SLOT, collator_compare_call, this, "", 2)
+    make_bound_function(vm, id, collator_compare_call, 2)
 }
 fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;

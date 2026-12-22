@@ -430,6 +430,37 @@ fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<St
     })
 }
 
+/// Binds a native function of ours to `bound_this`. The result has no name and is no constructor.
+pub(crate) fn bind_native(vm: &mut Vm, target: Value, bound_this: Value, length: u32) -> R<Value> {
+    let proto = vm.intrinsics.function_proto;
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        vm.root_temp(bound_this);
+        let args_array = make_array(vm, &[])?;
+        vm.root_temp(args_array);
+        let (chunk, helper) = bound_parts(vm)?;
+        let values = [target, bound_this, args_array, helper];
+        let bound = alloc_bound_closure(vm, chunk, values, proto)?;
+        vm.root_temp(bound);
+        if let Some(id) = bound.as_object() {
+            let mut header = vm.heap.header(id);
+            header.flags =
+                (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+            vm.heap.set_header(id, &header);
+            let _ = define_data(
+                vm,
+                id,
+                Atom::LENGTH,
+                Value::from_number(f64::from(length)),
+                META_FLAGS,
+            );
+            let name = sval(vm, "");
+            let _ = define_data(vm, id, Atom::NAME, name, META_FLAGS);
+        }
+        Ok(bound)
+    })
+}
+
 fn function_bind(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

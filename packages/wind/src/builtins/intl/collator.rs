@@ -5,7 +5,7 @@
 //! Locale-sensitive string comparison and case mapping.
 
 use crate::builtins::intl::{
-    BRAND_COLLATOR, BOUND_SLOT, DEFAULT_LOCALE, brand_state, canonicalize_locale_list,
+    BRAND_COLLATOR, DEFAULT_LOCALE, brand_state, canonicalize_locale_list,
     get_global_value, make_bound_function, split_fields,
 };
 use crate::builtins::object::add_accessor;
@@ -204,7 +204,7 @@ fn collator_compare_getter(
     _args: &[Value],
 ) -> R<Value> {
     let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
-    make_bound_function(vm, id, BOUND_SLOT, collator_compare_call, this, "", 2)
+    make_bound_function(vm, id, collator_compare_call, 2)
 }
 fn intrinsic_collator(vm: &mut Vm) -> Option<Value> {
     let atom = vm.atoms.intern(COLLATOR_SLOT);

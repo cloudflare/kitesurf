@@ -8,9 +8,8 @@ use super::format::{assemble_parts, local_components};
 use super::temporal::{check_temporal_range, format_temporal_value, temporal_kind};
 use super::{Config, date_for_format};
 use crate::builtins::intl::{
-    BRAND_DATE_TIME_FORMAT, BOUND_SLOT, Host, brand_state, canonicalize_locale_list, define_hidden,
-    get_option_enum, hidden_value, make_array_owned, make_native, new_object, object_proto,
-    options_object, set_data_prop,
+    BRAND_DATE_TIME_FORMAT, Host, brand_state, canonicalize_locale_list, get_option_enum,
+    make_array_owned, make_bound_function, new_object, object_proto, options_object, set_data_prop,
 };
 use crate::builtins::{R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
@@ -40,43 +39,9 @@ fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
     let parts = format_config_parts(vm, host, &config, arg(args, 0))?;
     Ok(sval(vm, &join_parts(&parts)))
 }
-const LAST_DTF_SLOT: crate::value::SymbolId = crate::value::SymbolId(0x4000_0002);
-fn remember_format_target(vm: &mut Vm, value: Value) {
-    if let Some(global) = vm.global_object {
-        let atom = crate::atom::Atom::from_symbol(LAST_DTF_SLOT);
-        let _ = crate::builtins::object::define_data(
-            vm,
-            global,
-            atom,
-            value,
-            crate::shape::PropertyFlags::WRITABLE,
-        );
-    }
-}
-fn last_format_target(vm: &Vm) -> Option<Value> {
-    let global = vm.global_object?;
-    crate::builtins::object::own_entry(vm, global, crate::atom::Atom::from_symbol(LAST_DTF_SLOT))
-        .map(|entry| entry.value)
-}
-fn format_bound_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let dtf = if brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT).is_ok() {
-        this
-    } else {
-        last_format_target(vm).ok_or_else(|| err(ErrorKind::TypeError, "invalid receiver"))?
-    };
-    dtf_format_call(vm, host, dtf, args)
-}
 pub(super) fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (id, _) = brand_state(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
-    remember_format_target(vm, this);
-    if let Some(cached) = hidden_value(vm, id, BOUND_SLOT)
-        && cached.as_object().is_some()
-    {
-        return Ok(cached);
-    }
-    let bound = make_native(vm, format_bound_call, "", 1);
-    define_hidden(vm, id, BOUND_SLOT, bound)?;
-    Ok(bound)
+    make_bound_function(vm, id, dtf_format_call, 1)
 }
 pub(super) fn format_to_parts(
     vm: &mut Vm,

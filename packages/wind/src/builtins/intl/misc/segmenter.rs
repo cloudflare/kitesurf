@@ -198,11 +198,11 @@ fn segment_create(vm: &mut Vm, input_id: StringId, text: &str, granularity: &str
             .ok_or_else(|| err(ErrorKind::InternalError, "segments array missing"))?;
         super::super::define_hidden(vm, array_id, STATE_SLOT, state)?;
         super::super::define_hidden(vm, array_id, INPUT_SLOT, input_value)?;
-        let containing = super::super::make_native(vm, segment_containing, "containing", 1);
+        let containing = super::super::shared_native(vm, segment_containing, "containing", 1);
         vm.root_temp(containing);
         set_data_prop(vm, array, "containing", containing)?;
         let iterator =
-            super::super::make_native(vm, segment_symbol_iterator, "[Symbol.iterator]", 0);
+            super::super::shared_native(vm, segment_symbol_iterator, "[Symbol.iterator]", 0);
         vm.root_temp(iterator);
         crate::builtins::object::define_data(
             vm,

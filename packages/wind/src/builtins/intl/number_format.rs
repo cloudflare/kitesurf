@@ -13,11 +13,11 @@ mod bound_function_tests;
 mod percent_style_tests;
 
 use super::{
-    BRAND_NUMBER_FORMAT, BOUND_SLOT, DEFAULT_LOCALE, Host, add_method, brand_state,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    get_option_number, get_option_string, install_constructor, join_fields, make_array_owned,
-    make_bound_function, new_object, object_proto, option_get, options_object, receiver_for_call,
-    sorted_list, split_fields, to_bool, to_text,
+    BRAND_NUMBER_FORMAT, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list,
+    canonicalize_tag, finish_instance, get_option_enum, get_option_number, get_option_string,
+    install_constructor, join_fields, make_array_owned, make_bound_function, new_object,
+    object_proto, option_get, options_object, receiver_for_call, sorted_list, split_fields,
+    to_bool, to_text,
 };
 use crate::builtins::{FALSE, R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
@@ -471,7 +471,7 @@ fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
 
 fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (id, _) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
-    make_bound_function(vm, id, BOUND_SLOT, number_format_format_call, this, "", 1)
+    make_bound_function(vm, id, number_format_format_call, 1)
 }
 fn number_format_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_NUMBER_FORMAT)?;
