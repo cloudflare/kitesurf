@@ -23,14 +23,34 @@ impl Vm {
         // Both kinds of collection must see the same roots. What `collect_garbage` does to them
         // between these two steps, such as dropping unused registers, belongs here as well.
         let mut roots = Vec::new();
-        self.visit_roots(&mut |value| {
+        let mut add = |value| {
             // Test builds follow the old roots too, to check that nothing was freed too early.
             // Otherwise they would only be queued to find out that they are old.
             if cfg!(test) || !self.heap.is_settled(value) {
                 roots.push(value);
             }
-        });
+        };
+        self.visit_roots(&mut add);
+        self.chunks.visit_new_constants(&mut add);
+        #[cfg(test)]
+        self.chunks.visit_marked_constants(&mut add);
+        #[cfg(test)]
+        self.check_marked_constants();
+        self.chunks.constants_are_marked();
         crate::gc::collect_young(&mut self.heap, &roots, host)
+    }
+
+    /// Fails for a young constant in a chunk that counts as marked. Nothing would keep it alive,
+    /// even if this time something else does.
+    #[cfg(test)]
+    pub(super) fn check_marked_constants(&self) {
+        self.chunks.visit_marked_constants(&mut |value| {
+            let is_old = crate::gc::is_old(&self.heap, value);
+            assert!(
+                is_old,
+                "the collector was not told of the constant {value:?}"
+            );
+        });
     }
 }
 

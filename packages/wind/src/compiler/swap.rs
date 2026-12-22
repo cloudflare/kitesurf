@@ -437,6 +437,7 @@ pub fn evict_chunk(
             .collect(),
         atoms: body.referenced_atoms().collect(),
     }));
+    chunks.renew_constants(id);
     Ok(true)
 }
 
@@ -464,6 +465,7 @@ pub fn restore_chunk(
     let body = deserialize_chunk(&bytes)?;
     chunk.storage = ChunkStorage::Resident(Box::new(body));
     chunk.checked = false;
+    chunks.renew_constants(id);
     store.release(key32, byte_len as usize);
     Ok(())
 }

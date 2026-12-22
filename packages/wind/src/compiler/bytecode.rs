@@ -4,6 +4,7 @@
 
 //! Frozen fixed-width 32-bit register bytecode ISA, chunks, and inline caches.
 
+mod constants;
 mod source_text;
 
 use rustc_hash::FxHashMap;
@@ -831,6 +832,7 @@ pub struct ChunkArena {
     chunks: Vec<Chunk>,
     builtin_len: usize,
     fast_regs: FxHashMap<ChunkId, u16>,
+    marked: constants::Marked,
 }
 
 impl ChunkArena {
@@ -840,6 +842,7 @@ impl ChunkArena {
             chunks: Vec::new(),
             builtin_len: 0,
             fast_regs: FxHashMap::default(),
+            marked: constants::Marked::default(),
         }
     }
 
@@ -857,6 +860,7 @@ impl ChunkArena {
     pub(crate) fn truncate(&mut self, len: usize) {
         self.chunks.truncate(len);
         self.fast_regs.retain(|id, _| id.0.get() as usize <= len);
+        self.limit_marked();
     }
 
     /// Marks every chunk compiled so far as engine code. Builtins written in JS
@@ -905,6 +909,7 @@ impl ChunkArena {
             return false;
         };
         slot.storage = storage;
+        self.renew_constants(target);
         true
     }
 
@@ -946,18 +951,6 @@ impl ChunkArena {
 
     pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
         self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
-    }
-
-    pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {
-        for chunk in &self.chunks {
-            let values: &[Value] = match &chunk.storage {
-                ChunkStorage::Resident(body) => &body.consts,
-                ChunkStorage::Swapped(meta) => &meta.roots,
-            };
-            for &value in values {
-                visit(value);
-            }
-        }
     }
 
     pub(crate) fn visit_atoms(&self, mut visit: impl FnMut(Atom)) {
