@@ -8,6 +8,8 @@ mod helpers;
 mod prelude;
 mod sequencing;
 pub(crate) mod slots;
+#[cfg(test)]
+mod async_tests;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};

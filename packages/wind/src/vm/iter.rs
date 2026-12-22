@@ -779,8 +779,7 @@ fn delegate_yield_result(vm: &mut Vm, value: Value) -> Result<Value, JsError> {
         let result = gen_result(vm, value, false)?;
         vm.root_temp(result);
         let Some(id) = result.as_object() else { return Ok(result); };
-        let atom = vm.atoms.intern("__ksDelegateYield");
-        crate::builtins::object::define_data(vm, id, atom, Value::TRUE, crate::shape::PropertyFlags::NONE)?;
+        crate::builtins::generator::slots::write_slot(vm, id, crate::builtins::generator::slots::DELEGATE_YIELD_KIND, Value::TRUE)?;
         Ok(result)
     })();
     vm.exit_roots(base); outcome
@@ -801,7 +800,7 @@ fn delegate_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, meta: &GenMeta, op: Ge
             GenOp::Return => {
                 let key = crate::builtins::sval(vm, "return");
                 let method = user_get(vm, host, meta.delegate, key)?;
-                if method.is_undefined() || method.is_null() { return Ok(Delegation::CompleteReturn(sent)); }
+                if method.is_undefined() || method.is_null() { let value = if async_gen { await_sync(vm, host, sent)? } else { sent }; return Ok(Delegation::CompleteReturn(value)); }
                 (user_call(vm, host, method, meta.delegate, &[sent])?, true)
             }
             GenOp::Throw => {

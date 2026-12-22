@@ -599,10 +599,12 @@ var __ks_async_func_proto;
       return;
     }
     st.state = "suspendedYield";
-    if (result.__ksDelegateYield === true) {
+    if (slotGet(result, 4) === true) {
+      st.delegateYield = true;
       asyncComplete(st, req, {value: result.value, done: false});
       return;
     }
+    st.delegateYield = false;
     asyncResolve(result.value).then(function(v) {
       asyncComplete(st, req, {value: v, done: false});
     }, function(err) {
@@ -643,11 +645,20 @@ var __ks_async_func_proto;
       }
       if (st.state === "suspendedYield") {
         try {
-          awaitReaction(req.value, function(v) {
-            asyncInjectReturn(st, req, v);
-          }, function(err) {
-            asyncResumeThrow(st, req, err);
-          });
+          var onReturn = function() {
+            try {
+              awaitReaction(req.value, function(v) {
+                asyncInjectReturn(st, req, v);
+              }, function(err) {
+                asyncResumeThrow(st, req, err);
+              });
+            } catch (e) { asyncResumeThrow(st, req, e); }
+          };
+          if (st.delegateYield) {
+            awaitReaction(undefined, onReturn, function(err) { asyncResumeThrow(st, req, err); });
+          } else {
+            onReturn();
+          }
         } catch (e) { asyncResumeThrow(st, req, e); }
         return;
       }
@@ -751,15 +762,44 @@ var __ks_async_func_proto;
     }
     var cap = __ks_promise_capability();
     var method;
-    try { method = rec.iterator[op]; }
-    catch (e) { cap.reject(e); return cap.promise; }
-    if (method === undefined || method === null) {
-      if (op === "next") { cap.reject(new TypeError("iterator next is not callable")); return cap.promise; }
-      if (op === "throw") { cap.reject(new TypeError("iterator throw is not callable")); return cap.promise; }
-      cap.resolve({value: arg, done: true});
-      return cap.promise;
+    if (op === "next") {
+      method = rec.next;
+      if (typeof method !== "function") {
+        cap.reject(new TypeError("iterator next is not callable"));
+        return cap.promise;
+      }
+    } else {
+      try { method = rec.iterator[op]; }
+      catch (e) { cap.reject(e); return cap.promise; }
+      if (method === undefined || method === null) {
+        if (op === "return") {
+          cap.resolve({value: arg, done: true});
+          return cap.promise;
+        }
+        var close;
+        try { close = rec.iterator["return"]; }
+        catch (e) { cap.reject(e); return cap.promise; }
+        if (close !== undefined && close !== null) {
+          if (typeof close !== "function") {
+            cap.reject(new TypeError("iterator return is not callable"));
+            return cap.promise;
+          }
+          var closeResult;
+          try { closeResult = reflectApply(close, rec.iterator, []); }
+          catch (e) { cap.reject(e); return cap.promise; }
+          if (!isObject(closeResult)) {
+            cap.reject(new TypeError("iterator return result is not an object"));
+            return cap.promise;
+          }
+        }
+        cap.reject(new TypeError("iterator throw is not callable"));
+        return cap.promise;
+      }
+      if (typeof method !== "function") {
+        cap.reject(new TypeError("iterator method is not callable"));
+        return cap.promise;
+      }
     }
-    if (typeof method !== "function") { cap.reject(new TypeError("iterator method is not callable")); return cap.promise; }
     var result;
     try { result = reflectApply(method, rec.iterator, hasArg ? [arg] : []); }
     catch (e) { cap.reject(e); return cap.promise; }
@@ -778,7 +818,7 @@ var __ks_async_func_proto;
   function wrapAsyncGen(syncGen, proto) {
     var target = isObject(proto) ? proto : asyncGenProto;
     var ag = Object.create(target);
-    var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined};
+    var st = {sync: syncGen, queue: [], busy: false, state: "suspendedStart", sentinelActive: false, returnValue: undefined, delegateYield: false};
     slotSet(ag, 2, st);
     return ag;
   }

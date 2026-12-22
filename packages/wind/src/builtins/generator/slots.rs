@@ -13,11 +13,14 @@ use crate::value::{ObjectId, SymbolId, Value};
 use crate::vm::Vm;
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-const KIND_NAMES: [&str; 4] = [
+/// Hidden slot kind marking an iterator result produced by async `yield*`.
+pub(crate) const DELEGATE_YIELD_KIND: i32 = 4;
+const KIND_NAMES: [&str; 5] = [
     "\0ksIterHelperSlot",
     "\0ksIterWrapSlot",
     "\0ksAsyncGenSlot",
     "\0ksAsyncFromSyncSlot",
+    "\0ksDelegateYieldSlot",
 ];
 
 /// Returns the hidden own-slot atom for `kind`, or `None` when the kind is unknown.
@@ -59,9 +62,6 @@ pub(crate) fn native_slot_set(
     let Some(kind) = args.get(1).and_then(|value| value.as_i32()) else {
         return Err(JsError::new(ErrorKind::TypeError, "invalid slot kind"));
     };
-    let Some(atom) = slot_atom(vm, kind) else {
-        return Err(JsError::new(ErrorKind::TypeError, "invalid slot kind"));
-    };
     let Some(id) = args.first().and_then(|value| receiver_object(vm, *value)) else {
         return Err(JsError::new(
             ErrorKind::TypeError,
@@ -69,8 +69,21 @@ pub(crate) fn native_slot_set(
         ));
     };
     let value = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-    crate::vm::property_cold::define_hidden_slot(vm, id, atom, value)?;
+    write_slot(vm, id, kind, value)?;
     Ok(Value::UNDEFINED)
+}
+
+/// Writes a hidden slot on an engine-owned object.
+pub(crate) fn write_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    kind: i32,
+    value: Value,
+) -> Result<(), JsError> {
+    let Some(atom) = slot_atom(vm, kind) else {
+        return Err(JsError::new(ErrorKind::TypeError, "invalid slot kind"));
+    };
+    crate::vm::property_cold::define_hidden_slot(vm, id, atom, value)
 }
 
 #[cfg(test)]
