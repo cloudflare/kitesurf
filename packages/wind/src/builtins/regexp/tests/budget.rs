@@ -22,8 +22,8 @@ const WAYS: [&str; 8] = [
     "s.replaceAll(r,'')",
 ];
 
-/// Patterns that take exponential time on `s`. The second one runs as the program for a single
-/// position, and the third one in the engine for duplicate group names.
+/// Patterns that take exponential time on `s`. The second one is only tried at the start of it,
+/// and the third one runs in the engine for duplicate group names.
 const ENDLESS: [&str; 3] = ["(?:a|a)*$", "^(?:a|a)*$", "^(?:(?<x>a)|(?<x>a))*\\\\k<x>$"];
 
 fn stops(engine: &mut Engine, script: &str) {
@@ -57,6 +57,38 @@ fn every_way_to_run_a_pattern_stops_when_the_fuel_is_spent() {
     engine.realm_mut().vm.reset_fuel(FUEL);
     let after = engine.eval_script("/a+!/.test(s)").expect("fresh fuel");
     assert_eq!(after, "true");
+}
+
+/// A search that passes over text without trying to match still has to pay for it, or a page could
+/// repeat it on a long text for free.
+#[test]
+fn fast_searches_are_charged() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var s='a'.repeat(80000),wide=s+'\\u03c0';")
+        .expect("setup");
+    for pattern in [
+        "b",
+        "[bcd]",
+        "[b-z]",
+        "bcd",
+        "\\s+$",
+        "^.*b",
+        "^.*?b",
+        "^[^b]*b",
+        "^a+:",
+        "^a+?:",
+        "^(?:a|b)*c",
+        "^(?:ab?)*?c",
+        "(?:b|c)d",
+    ] {
+        for text in ["s", "wide"] {
+            engine.realm_mut().vm.reset_fuel(2_000);
+            let script = format!("/{pattern}/.test({text})");
+            let error = engine.eval_script(&script).expect_err(&script);
+            assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE, "{script}");
+        }
+    }
 }
 
 #[test]

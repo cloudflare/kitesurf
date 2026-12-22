@@ -195,6 +195,10 @@ One-line orientation (see each series' patches for the full why):
   hard-errors on `target_os = "unknown"`. Upstreamable as-is.
 - **regress** — takes an execution-step budget in its classical backtracker so regex
   matching charges VM fuel and stops unbounded backtracking deterministically.
+  The later patches make matching faster: ASCII text is matched as bytes, a match is
+  only tried where its first character allows one, and loops and alternatives look at
+  the next character before they save a way back. `Regex::without_hints` turns the
+  last two off, as the reference for Wind's differential tests.
 - **stylo** — `@page` descriptors for the servo build, which omits Gecko-only longhands,
   unstyled-snapshot invalidation tolerance, and a finished
   animation keeping its `animation-fill-mode: forwards` contribution.

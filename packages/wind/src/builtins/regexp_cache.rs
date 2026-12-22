@@ -19,10 +19,6 @@ use crate::vm::Vm;
 
 mod decode;
 mod legacy_case;
-mod one_position;
-#[cfg(test)]
-pub(crate) use one_position::WORTH_COMPILING;
-use one_position::{OnePosition, Outline, without_added_group};
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
@@ -107,6 +103,8 @@ impl Steps {
         search: impl FnOnce(u64) -> (Option<T>, u64, bool),
     ) -> Option<T> {
         let (found, used, exhausted) = search(self.left);
+        #[cfg(test)]
+        STEPS_SPENT.with(|spent| spent.set(spent.get() + used));
         self.left = self.left.saturating_sub(used);
         self.used = self.used.saturating_add(used);
         self.exhausted |= exhausted;
@@ -132,20 +130,11 @@ pub struct CompiledRegExp {
     pub(super) regex: regress::Regex,
     flags: RegExpFlags,
     named_groups: Rc<[(Box<str>, u32)]>,
-    needs_units: bool,
-    anchored: bool,
-    pub(super) one_position: Option<OnePosition>,
 }
 
 impl CompiledRegExp {
     pub(crate) fn compile(pattern: &[u16], flags: RegExpFlags) -> Result<Self, JsError> {
         compile_regexp(pattern, validate_regexp_flags(flags)?)
-    }
-
-    /// Whether subjects have to be read as UTF-16 even when they are ASCII. regress fails a loop
-    /// over a lone surrogate on UTF-8 text, also where zero repetitions would match.
-    pub(crate) fn needs_units(&self) -> bool {
-        self.needs_units
     }
 
     /// Returns the flags this pattern was compiled with.
@@ -178,60 +167,19 @@ impl CompiledRegExp {
         start: u32,
         steps: &mut Steps,
     ) -> Option<RegExpMatch> {
-        let left = text.len().checked_sub(start as usize)?;
-        let once = self.one_position.as_ref();
-        let once = once.filter(|_| left >= one_position::WORTH_COMPILING);
-        let once = once.and_then(OnePosition::program);
-        self.exec_with(once, text, start as usize, steps)
-    }
-
-    /// Matches with `once`, the program for one position, if the caller has decided to use it.
-    /// `start` must be in the text.
-    pub(crate) fn exec_with(
-        &self,
-        once: Option<&regress::Regex>,
-        text: TextView<'_>,
-        mut start: usize,
-        steps: &mut Steps,
-    ) -> Option<RegExpMatch> {
+        let mut start = start as usize;
         if self.unicode_input() {
             start = text.character_start(start);
         }
-        if self.anchored && start > 0 {
-            return None;
-        }
-        let raw = match once {
-            Some(program) => without_added_group(self.find(program, text, start, steps)?)?,
-            None => self.find(&self.regex, text, start, steps)?,
-        };
-        if self.is_sticky() && raw.range.start != start {
-            return None;
-        }
-        Some(self.build_from_raw(raw))
-    }
-
-    fn find(
-        &self,
-        program: &regress::Regex,
-        text: TextView<'_>,
-        start: usize,
-        steps: &mut Steps,
-    ) -> Option<regress::Match> {
-        let found = steps.run(|budget| match text {
-            TextView::Ascii(text) => program.find_from_with_budget(text, start, budget),
+        let regex = &self.regex;
+        let raw = steps.run(|budget| match text {
+            TextView::Ascii(text) => regex.find_from_ascii_with_budget(text, start, budget),
             TextView::Wide(units) if self.unicode_input() => {
-                program.find_from_utf16_with_budget(units, start, budget)
+                regex.find_from_utf16_with_budget(units, start, budget)
             }
-            TextView::Wide(units) => program.find_from_ucs2_with_budget(units, start, budget),
-        });
-        // regress goes from position to position, so where it stopped says how many it tried. The
-        // exception is a pattern that starts with an open loop such as `a+`, which skips some.
-        #[cfg(test)]
-        POSITIONS_TRIED.with(|count| {
-            let last = found.as_ref().map_or(text.len(), |found| found.range.start);
-            count.set(count.get() + last - start + 1);
-        });
-        found
+            TextView::Wide(units) => regex.find_from_ucs2_with_budget(units, start, budget),
+        })?;
+        Some(self.build_from_raw(raw))
     }
 
     fn exec_stored(
@@ -241,9 +189,8 @@ impl CompiledRegExp {
         start: u32,
         steps: &mut Steps,
     ) -> Option<RegExpMatch> {
-        heap.strings.with_view(input, self.needs_units, |text| {
-            self.exec_view(text, start, steps)
-        })
+        heap.strings
+            .with_view(input, false, |text| self.exec_view(text, start, steps))
     }
 
     /// Matches a heap string from `start` without a limit, for callers that have no VM. Offsets
@@ -652,18 +599,14 @@ fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
 thread_local! {
     static FULL_REGEX_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALIDATE_REGEXP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static POSITIONS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STEPS_SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The text positions at which regress tried a pattern on this thread, and the patterns it
-/// compiled, since the last call.
+/// The steps all searches on this thread took since the last call. They are an exact measure of
+/// the work, so a test can tell whether it grows with the text.
 #[cfg(test)]
-pub(crate) fn take_regress_work() -> (usize, usize) {
-    let positions = POSITIONS_TRIED.with(|count| count.replace(0));
-    (
-        positions,
-        FULL_REGEX_COMPILES.with(|count| count.replace(0)),
-    )
+pub(crate) fn take_steps_spent() -> u64 {
+    STEPS_SPENT.with(|spent| spent.replace(0))
 }
 
 /// Validates a pattern and flags without optimizing or emitting the regex.
@@ -710,19 +653,10 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     let named = scan_named_groups(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0);
-    let needs_units = codepoints
-        .iter()
-        .any(|point| (0xD800..=0xDFFF).contains(point));
-    let outline = Outline::of(&codepoints, flags);
-    let once = outline.anchored || flags.0 & RegExpFlags::STICKY != 0;
-    let one_position = once.then(|| OnePosition::new(codepoints, &outline, regress_flags));
     Ok(CompiledRegExp {
         regex,
         flags,
         named_groups: named.into(),
-        needs_units,
-        anchored: outline.anchored,
-        one_position: one_position.flatten(),
     })
 }
 

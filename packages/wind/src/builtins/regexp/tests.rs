@@ -9,8 +9,8 @@ use crate::realm::Realm;
 mod budget;
 mod differential;
 mod legacy_case;
-mod one_position;
 mod protocol;
+mod search;
 
 #[rustfmt::skip]
 fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected); }

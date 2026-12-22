@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:32:13 +0000
+Subject: [PATCH] keep the state of a search small
+
+Look for the first possible start before the matcher allocates its state, because many searches fail
+there. Allocate the backtrack stack on first use, and let a lookaround use the same stack above a base
+instead of a new one. A group that is still unset needs no entry to restore it.
+---
+ src/api.rs                | 25 ++++++++++---
+ src/classicalbacktrack.rs | 77 +++++++++++++++------------------------
+ src/hints.rs              |  7 ++--
+ 3 files changed, 53 insertions(+), 56 deletions(-)
+
+diff --git a/src/api.rs b/src/api.rs
+index d85896e..b0ff542 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -59,13 +59,26 @@ fn budgeted_match<Input: InputIndexer>(
+     start: usize,
+     budget: u64,
+ ) -> BudgetedMatch {
+-    let matcher = MatchAttempter::new(re, input.left_end()).with_budget(budget);
++    let Some(pos) = input.try_move_right(input.left_end(), start) else {
++        return (None, 0, false);
++    };
++    // Many searches fail without trying a single position. Look for the first one before the
++    // matcher allocates its state.
++    let first = re.hints.starts.find(&input, pos, re.flags.sticky);
++    let (Ok(reached) | Err(reached)) = first;
++    let passed = (input.pos_to_offset(reached) - start) as u64 / 8;
++    if passed > budget {
++        return (None, budget, true);
++    }
++    if first.is_err() {
++        return (None, passed, false);
++    }
++    let left = budget - passed;
++    let matcher = MatchAttempter::new(re, input.left_end()).with_budget(left);
+     let mut executor = BacktrackExecutor::new(input, matcher);
+-    let matched = executor
+-        .initial_position(start)
+-        .and_then(|pos| executor.next_match(pos, &mut None));
+-    let (used, exhausted) = executor.budget_used(budget);
+-    (matched, used, exhausted)
++    let matched = executor.next_match(reached, &mut None);
++    let (used, exhausted) = executor.budget_used(left);
++    (matched, passed + used, exhausted)
+ }
+ 
+ #[cfg(feature = "backend-pikevm")]
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 5ee64a7..a913771 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -25,10 +25,6 @@ use core::ops::Range;
+ 
+ #[derive(Clone, Debug)]
+ enum BacktrackInsn<Input: InputIndexer> {
+-    /// Nothing more to backtrack.
+-    /// This "backstops" our stack.
+-    Exhausted,
+-
+     /// Restore the IP and position.
+     SetPosition { ip: IP, pos: Input::Position },
+ 
+@@ -95,7 +91,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+     pub(crate) fn new(re: &'a CompiledRegex, entry: Input::Position) -> Self {
+         Self {
+             re,
+-            bts: vec![BacktrackInsn::Exhausted],
++            // Many matches never have to come back to anything, so this allocates on first use.
++            bts: Vec::new(),
+             s: State {
+                 loops: vec![LoopData::new(entry); re.loops as usize],
+                 groups: vec![GroupData::new(); re.groups as usize],
+@@ -129,7 +126,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+ 
+     #[inline(always)]
+     fn pop_backtrack(&mut self) {
+-        // Note we never pop the last instruction so this will never be empty.
++        // The caller has just looked at the last instruction, so there is one.
+         debug_assert!(!self.bts.is_empty());
+         if cfg!(feature = "prohibit-unsafe") {
+             self.bts.pop();
+@@ -684,16 +681,11 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         // Temporarily defeat backtracking.
+         let saved_groups = self.s.groups.iat(range.clone()).to_vec();
+ 
+-        // Start with an "empty" backtrack stack.
+-        // TODO: consider using a stack-allocated array.
+-        let mut saved_bts = vec![BacktrackInsn::Exhausted];
+-        core::mem::swap(&mut self.bts, &mut saved_bts);
+-
+-        // Enter into the lookaround's instruction stream.
++        // Enter into the lookaround's instruction stream. It backtracks no further than to what
++        // is on the stack now, and leaves nothing behind.
++        let base = self.bts.len();
+         let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
+-
+-        // Put back our bts.
+-        core::mem::swap(&mut self.bts, &mut saved_bts);
++        self.bts.truncate(base);
+ 
+         // If we are a positive lookahead that successfully matched, retain the
+         // capture groups (but we need to set up backtracking). Otherwise restore
+@@ -715,7 +707,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         matched != negate
+     }
+ 
+-    /// Attempt to backtrack.
++    /// Attempt to backtrack, but not to what was on the stack below `base`.
+     /// \return true if we backtracked, false if we exhaust the backtrack stack.
+     fn try_backtrack<Dir: Direction>(
+         &mut self,
+@@ -723,18 +715,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         ip: &mut IP,
+         pos: &mut Input::Position,
+         #[cfg_attr(not(feature = "utf16"), allow(unused_variables))] dir: Dir,
++        base: usize,
+     ) -> bool {
+         loop {
+-            // We always have a single Exhausted instruction backstopping our stack,
+-            // so we do not need to check for empty bts.
+-            debug_assert!(!self.bts.is_empty(), "Backtrack stack should not be empty");
+-            let bt = match self.bts.last_mut() {
+-                Some(bt) => bt,
+-                None => rs_unreachable!("BT stack should never be empty"),
++            if self.bts.len() <= base {
++                return false;
++            }
++            let Some(bt) = self.bts.last_mut() else {
++                return false;
+             };
+             match bt {
+-                BacktrackInsn::Exhausted => return false,
+-
+                 BacktrackInsn::SetPosition {
+                     ip: saved_ip,
+                     pos: saved_pos,
+@@ -881,10 +871,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+         mut pos: Input::Position,
+         dir: Dir,
+     ) -> Option<Input::Position> {
+-        debug_assert!(
+-            self.bts.len() == 1,
+-            "Should be only initial exhausted backtrack insn"
+-        );
++        // What is below belongs to the pattern around a lookaround.
++        let base = self.bts.len();
+         // TODO: we are inconsistent about passing Input by reference or value.
+         let input = &inp;
+         let re = self.re;
+@@ -1092,11 +1080,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+ 
+                     &Insn::ResetCaptureGroup(cg_idx) => {
+                         let cg = self.s.groups.mat(cg_idx as usize);
+-                        self.bts.push(BacktrackInsn::SetCaptureGroup {
+-                            id: cg_idx,
+-                            data: *cg,
+-                        });
+-                        cg.reset();
++                        // In the first iteration of a loop there is nothing to reset or restore.
++                        if cg.start_matched() || cg.end_matched() {
++                            self.bts.push(BacktrackInsn::SetCaptureGroup {
++                                id: cg_idx,
++                                data: *cg,
++                            });
++                            cg.reset();
++                        }
+                         next_or_bt!(true)
+                     }
+ 
+@@ -1250,8 +1241,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+                     }
+ 
+                     Insn::Goal => {
+-                        // Keep all but the initial give-up bts.
+-                        self.bts.truncate(1);
++                        self.bts.truncate(base);
+                         return Some(pos);
+                     }
+ 
+@@ -1263,10 +1253,10 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+ 
+             // This after the backtrack loop.
+             // A break 'backtrack will jump here.
+-            if !self.try_backtrack(input, &mut ip, &mut pos, dir) {
++            if !self.try_backtrack(input, &mut ip, &mut pos, dir, base) {
+                 // We have exhausted the backtracking stack.
+                 debug_assert!(
+-                    self.bts.len() == 1 || self.exhausted,
++                    self.bts.len() == base || self.exhausted,
+                     "Should have exhausted backtrack stack"
+                 );
+                 return None;
+@@ -1370,17 +1360,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+     #[cfg(feature = "utf16")]
+     fn next_viable_start(&mut self, pos: Input::Position) -> Option<Input::Position> {
+         let re = self.matcher.re;
+-        if re.flags.sticky {
+-            return re.hints.starts.allow(&self.input, pos).then_some(pos);
+-        }
+-        let start = re.hints.starts.find(&self.input, pos);
++        let start = re.hints.starts.find(&self.input, pos, re.flags.sticky);
+         let (Ok(reached) | Err(reached)) = start;
+-        // Passing over text takes far less work than trying it, but it is not free.
+-        let passed = (reached - pos) as u64;
+-        if !self.matcher.charge(passed / 8) {
+-            return None;
+-        }
+-        start.ok()
++        self.matcher.charge_passed(&self.input, pos, reached);
++        start.ok().filter(|_| !self.matcher.exhausted)
+     }
+ 
+     /// \return the next match, searching the remaining bytes using the given
+diff --git a/src/hints.rs b/src/hints.rs
+index 27fb931..33ae56d 100644
+--- a/src/hints.rs
++++ b/src/hints.rs
+@@ -304,7 +304,7 @@ impl Starts {
+ 
+     /// \return whether a match can start at `pos`.
+     #[inline(always)]
+-    pub fn allow<Input: InputIndexer>(&self, input: &Input, pos: Input::Position) -> bool {
++    fn allow<Input: InputIndexer>(&self, input: &Input, pos: Input::Position) -> bool {
+         let set = if pos == input.left_end() {
+             &self.first
+         } else {
+@@ -314,17 +314,18 @@ impl Starts {
+     }
+ 
+     /// \return the first position from `pos` on where a match can start, or else the position at
+-    /// which the search for it ended.
++    /// which the search for it ended. A sticky regex only has `pos` itself.
+     #[inline(always)]
+     pub fn find<Input: InputIndexer>(
+         &self,
+         input: &Input,
+         pos: Input::Position,
++        sticky: bool,
+     ) -> Result<Input::Position, Input::Position> {
+         if self.allow(input, pos) {
+             return Ok(pos);
+         }
+-        if self.later == NextSet::NONE {
++        if sticky || self.later == NextSet::NONE {
+             return Err(pos);
+         }
+         self.find_later(input, input.next_right_pos(pos).ok_or(pos)?)
