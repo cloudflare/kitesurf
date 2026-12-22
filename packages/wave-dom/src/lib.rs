@@ -17,6 +17,8 @@ mod simple_query;
 pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
+#[cfg(test)]
+mod url_target_tests;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -67,6 +69,11 @@ pub type SelectorList = selectors::parser::SelectorList<SelectorImpl>;
 
 thread_local! {
     static LIVE_INPUT_VALUE_IN_STYLE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINK_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct LiveInputValueGuard;
@@ -316,6 +323,14 @@ pub struct NaturalSize {
     pub aspect_ratio: Option<f32>,
 }
 
+/// The two ways a URL fragment names an element: any element by its `id`, and an HTML `<a>` by
+/// its `name`. Each has an index, so that finding the target never reads the page.
+#[derive(Clone, Copy)]
+enum FragmentKey {
+    Id,
+    AnchorName,
+}
+
 /// Rare per-document payloads allocated only when a document has them.
 pub(crate) struct RareDocumentData {
     pub doctypes: FxHashMap<u32, DocTypeData>,
@@ -348,6 +363,8 @@ pub(crate) struct RareDocumentData {
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
     pub id_index: FxHashMap<String, Vec<NodeId>>,
+    pub anchor_name_index: FxHashMap<String, Vec<NodeId>>,
+    pub url_fragment_names: Vec<String>,
     pub url_target_node_id: Option<NodeId>,
     pub url_target_dirty: bool,
     pub print_media: bool,
@@ -393,6 +410,8 @@ impl Default for RareDocumentData {
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
             id_index: FxHashMap::default(),
+            anchor_name_index: FxHashMap::default(),
+            url_fragment_names: Vec::new(),
             url_target_node_id: None,
             url_target_dirty: false,
             print_media: false,
@@ -404,6 +423,19 @@ impl Default for RareDocumentData {
             container_sizes: FxHashMap::default(),
             background_attachment_changed: false,
         }
+    }
+}
+
+impl RareDocumentData {
+    fn fragment_index_mut(&mut self, key: FragmentKey) -> &mut FxHashMap<String, Vec<NodeId>> {
+        match key {
+            FragmentKey::Id => &mut self.id_index,
+            FragmentKey::AnchorName => &mut self.anchor_name_index,
+        }
+    }
+
+    fn note_fragment_name_change(&mut self, name: &str) {
+        self.url_target_dirty |= self.url_fragment_names.iter().any(|own| own == name);
     }
 }
 
@@ -516,6 +548,10 @@ impl Document {
             stylist.append_stylesheet(DocumentStyleSheet(sheets.base.clone()), &guard);
             stylist.append_stylesheet(DocumentStyleSheet(sheets.scripting.clone()), &guard);
         }
+        let rare_doc = RareDocumentData {
+            url_fragment_names: fragment_names(&base_url),
+            ..RareDocumentData::default()
+        };
         Self {
             nodes,
             elements: ChunkedArena::new(),
@@ -526,7 +562,7 @@ impl Document {
             strings: StringInterner::new(),
             slot_assignments: FxHashMap::default(),
             assigned_slot: FxHashMap::default(),
-            rare_doc: Some(Box::new(RareDocumentData::default())),
+            rare_doc: Some(Box::new(rare_doc)),
             quirks_mode: QuirksMode::NoQuirks,
             is_xml: false,
             base_url: Box::new(base_url),
@@ -818,6 +854,7 @@ impl Document {
 
     /// Set the document URL, updating the base URL and `:target` state.
     pub fn set_url(&mut self, url: Url) {
+        self.rare_doc_mut().url_fragment_names = fragment_names(&url);
         self.document_url = Some(Box::new(url));
         self.refresh_base_url();
         self.sync_url_target();
@@ -828,17 +865,10 @@ impl Document {
 
     /// Point `:target` at the element named by the document URL fragment.
     pub fn sync_url_target(&mut self) {
-        let fragment = self.document_url().fragment().unwrap_or("");
-        let new_target = if fragment.is_empty() {
-            None
-        } else {
-            let decoded = percent_decode(fragment);
-            self.fragment_target_node(&decoded)
-        };
-        let old_target = self
-            .rare_doc
-            .as_deref()
-            .and_then(|rare| rare.url_target_node_id);
+        let new_target = self.fragment_target_node();
+        let rare = self.rare_doc_mut();
+        rare.url_target_dirty = false;
+        let old_target = std::mem::replace(&mut rare.url_target_node_id, new_target);
         if old_target == new_target {
             let unchanged = match new_target {
                 Some(id) => self
@@ -856,34 +886,44 @@ impl Document {
         if let Some(new) = new_target {
             self.set_element_state(new, ElementState::URLTARGET, true);
         }
-        let rare = self.rare_doc_mut();
-        rare.url_target_node_id = new_target;
-        rare.url_target_dirty = false;
     }
 
-    fn fragment_target_node(&self, fragment: &str) -> Option<NodeId> {
-        if let Some(id) = self.get_element_by_id(fragment) {
-            return Some(id);
+    /// The fragment as written wins over its percent-decoded form, and in each an id over a name.
+    /// `top` comes last and needs no code: it is the start of the page, which is not an element.
+    fn fragment_target_node(&self) -> Option<NodeId> {
+        let rare = self.rare_doc.as_deref()?;
+        rare.url_fragment_names.iter().find_map(|name| {
+            self.get_element_by_id(name).or_else(|| {
+                let anchors = rare.anchor_name_index.get(name)?;
+                self.first_connected(anchors, |node| {
+                    self.attr(node, &local_name!("name")) == Some(name.as_str())
+                })
+            })
+        })
+    }
+
+    /// A moved subtree changes the target only when it holds an element the fragment names. The
+    /// indexes list those, usually none, so the page and the subtree are never searched.
+    pub(crate) fn sync_url_target_after_move(&mut self, root: NodeId) {
+        if self.holds_fragment_match(root) {
+            self.rare_doc_mut().url_target_dirty = true;
         }
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
-            if id != self.root
-                && self.is_html_tag(id, "a")
-                && self.attr(id, &local_name!("name")) == Some(fragment)
-            {
-                return Some(id);
-            }
-            let mut children = Vec::new();
-            let mut child = self.links(id).and_then(|links| links.first_child);
-            while let Some(child_id) = child {
-                children.push(child_id);
-                child = self.links(child_id).and_then(|links| links.next_sibling);
-            }
-            for child_id in children.into_iter().rev() {
-                stack.push(child_id);
-            }
+        self.sync_url_target_if_dirty();
+    }
+
+    fn holds_fragment_match(&self, root: NodeId) -> bool {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return false;
+        };
+        if self.element(root).is_none() {
+            return false;
         }
-        None
+        rare.url_fragment_names
+            .iter()
+            .flat_map(|name| [rare.id_index.get(name), rare.anchor_name_index.get(name)])
+            .flatten()
+            .flatten()
+            .any(|&node| self.is_ancestor_or_self(root, node))
     }
 
     /// Recompute the document base URL from the first connected non-inert `<base href>`.
@@ -2039,6 +2079,8 @@ impl Document {
     /// Borrow a node's tree links.
     #[inline]
     pub fn links(&self, node: NodeId) -> Option<&TreeLinks> {
+        #[cfg(test)]
+        LINK_READS.set(LINK_READS.get() + 1);
         let links = self.nodes.get(node.index())?;
         (links.generation == node.generation()).then_some(links)
     }
@@ -2533,14 +2575,10 @@ impl Document {
         let Some(idx) = self.element_payload_idx(node) else {
             return false;
         };
-        let is_id = ns == NamespaceId::None && local == local_name!("id");
-        let old_id = if is_id {
-            self.element(node)
-                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let fragment_key = self.fragment_key(node, &local, ns);
+        let old_name = fragment_key
+            .and_then(|_| self.attr(node, &local))
+            .map(str::to_owned);
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_dir = ns == NamespaceId::None && local == local_name!("dir");
         let is_html = self.is_html_element(node);
@@ -2640,23 +2678,11 @@ impl Document {
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
-        if is_id {
-            if let Some(old) = old_id.as_deref() {
-                self.index_remove_id(node, old);
+        if let Some(key) = fragment_key {
+            if let Some(old) = old_name.as_deref() {
+                self.index_remove_name(key, node, old);
             }
-            let new_id = self
-                .element(node)
-                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
-                .map(str::to_owned);
-            if let Some(new) = new_id.as_deref() {
-                self.index_add_id(node, new);
-            }
-            self.rare_doc_mut().url_target_dirty = true;
-        } else if ns == NamespaceId::None
-            && local == local_name!("name")
-            && self.is_html_tag(node, "a")
-        {
-            self.rare_doc_mut().url_target_dirty = true;
+            self.index_add_name(key, node, value);
         }
         if ns == NamespaceId::None
             && matches!(&*local, "href" | "rel" | "disabled")
@@ -2686,14 +2712,10 @@ impl Document {
         let Some(idx) = self.element_payload_idx(node) else {
             return false;
         };
-        let is_id = ns == NamespaceId::None && local == &local_name!("id");
-        let old_id = if is_id {
-            self.element(node)
-                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let fragment_key = self.fragment_key(node, local, ns);
+        let old_name = fragment_key
+            .and_then(|_| self.attr(node, local))
+            .map(str::to_owned);
         let is_style = ns == NamespaceId::None && local == &markup5ever::local_name!("style");
         let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
         let is_contenteditable =
@@ -2765,16 +2787,8 @@ impl Document {
         {
             self.update_style_element(node);
         }
-        if is_id {
-            if let Some(old) = old_id.as_deref() {
-                self.index_remove_id(node, old);
-            }
-            self.rare_doc_mut().url_target_dirty = true;
-        } else if ns == NamespaceId::None
-            && local == &local_name!("name")
-            && self.is_html_tag(node, "a")
-        {
-            self.rare_doc_mut().url_target_dirty = true;
+        if let Some((key, old)) = fragment_key.zip(old_name) {
+            self.index_remove_name(key, node, &old);
         }
         if ns == NamespaceId::None
             && matches!(&**local, "href" | "rel" | "disabled")
@@ -3358,7 +3372,7 @@ impl Document {
             return 0;
         };
         let is_style = ns == NamespaceId::None && local == markup5ever::local_name!("style");
-        let is_id = ns == NamespaceId::None && local == local_name!("id");
+        let fragment_key = self.fragment_key(node, &local, ns);
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_html = self.is_html_element(node);
         let is_disabled_container = ns == NamespaceId::None
@@ -3407,38 +3421,60 @@ impl Document {
         if affects_slots {
             self.mark_shadow_roots_dirty_for(node);
         }
-        if is_id && !value.is_empty() {
-            self.index_add_id(node, value);
+        if let Some(key) = fragment_key {
+            self.index_add_name(key, node, value);
         }
         slot
     }
 
-    fn index_add_id(&mut self, node: NodeId, id: &str) {
-        if id.is_empty() {
+    fn fragment_key(
+        &self,
+        node: NodeId,
+        local: &LocalName,
+        ns: NamespaceId,
+    ) -> Option<FragmentKey> {
+        if ns != NamespaceId::None {
+            return None;
+        }
+        if *local == local_name!("id") {
+            return Some(FragmentKey::Id);
+        }
+        (*local == local_name!("name") && self.is_html_tag(node, "a"))
+            .then_some(FragmentKey::AnchorName)
+    }
+
+    fn index_add_name(&mut self, key: FragmentKey, node: NodeId, name: &str) {
+        if name.is_empty() {
             return;
         }
         let rare = self.rare_doc_mut();
-        let entries = rare.id_index.entry(id.to_owned()).or_default();
+        rare.note_fragment_name_change(name);
+        let entries = rare
+            .fragment_index_mut(key)
+            .entry(name.to_owned())
+            .or_default();
         if !entries.contains(&node) {
             entries.push(node);
         }
     }
 
-    fn index_remove_id(&mut self, node: NodeId, id: &str) {
-        if id.is_empty() {
+    fn index_remove_name(&mut self, key: FragmentKey, node: NodeId, name: &str) {
+        if name.is_empty() {
             return;
         }
         let Some(rare) = self.rare_doc.as_mut() else {
             return;
         };
-        let empty = if let Some(entries) = rare.id_index.get_mut(id) {
+        rare.note_fragment_name_change(name);
+        let index = rare.fragment_index_mut(key);
+        let empty = if let Some(entries) = index.get_mut(name) {
             entries.retain(|&entry| entry != node);
             entries.is_empty()
         } else {
             false
         };
         if empty {
-            rare.id_index.remove(id);
+            index.remove(name);
         }
     }
 
@@ -3452,16 +3488,21 @@ impl Document {
     }
 
     fn first_connected_id(&self, id: &str, entries: &[NodeId]) -> Option<NodeId> {
+        self.first_connected(entries, |node| {
+            self.element(node)
+                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
+                == Some(id)
+        })
+    }
+
+    fn first_connected(
+        &self,
+        entries: &[NodeId],
+        matches: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let mut best: Option<NodeId> = None;
         for &node in entries {
-            if !self.is_connected_to_root(node) {
-                continue;
-            }
-            let matches_id = self
-                .element(node)
-                .and_then(|el| el.id_str(&self.attr_pool, &self.strings))
-                == Some(id);
-            if !matches_id {
+            if !self.is_connected_to_root(node) || !matches(node) {
                 continue;
             }
             let better = best.is_none_or(|current| self.node_precedes(node, current));
@@ -5042,7 +5083,7 @@ impl Document {
         self.maybe_refresh_base_after_insert(child, true);
         self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
-        self.sync_url_target_if_dirty();
+        self.sync_url_target_after_move(child);
         true
     }
 
@@ -5169,7 +5210,7 @@ impl Document {
         self.maybe_refresh_base_after_insert(child, false);
         self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
-        self.sync_url_target_if_dirty();
+        self.sync_url_target_after_move(child);
         true
     }
 
@@ -5259,7 +5300,7 @@ impl Document {
         self.maybe_refresh_base_after_removal(node);
         self.mark_preserve_damage();
         self.damage.insert(Damage::ALL);
-        self.sync_url_target_if_dirty();
+        self.sync_url_target_after_move(node);
     }
 
     /// Detach `node` and free its entire subtree from the arenas.
@@ -6528,6 +6569,10 @@ impl Document {
                 if let Some(el) = self.elements.free(links.payload_idx) {
                     let html = el.ns.is_html();
                     let id_value = el.id_str(&self.attr_pool, &self.strings).map(str::to_owned);
+                    let anchor_name = (html && &*el.local_name == "a")
+                        .then(|| el.attr(&self.attr_pool, &self.strings, &local_name!("name")))
+                        .flatten()
+                        .map(str::to_owned);
                     let had_contenteditable =
                         html && el.has_attr(&self.attr_pool, &local_name!("contenteditable"));
                     let was_base = html && &*el.local_name == "base";
@@ -6579,7 +6624,10 @@ impl Document {
                         }
                     }
                     if let Some(id) = id_value {
-                        self.index_remove_id(node, &id);
+                        self.index_remove_name(FragmentKey::Id, node, &id);
+                    }
+                    if let Some(name) = anchor_name {
+                        self.index_remove_name(FragmentKey::AnchorName, node, &name);
                     }
                     if was_style {
                         self.bump_style_text_epoch();
@@ -7098,6 +7146,20 @@ fn cached_ua_sheets() -> &'static CachedUaSheets {
             quirks,
         }
     })
+}
+
+/// What the fragment of `url` can name: the fragment as written, then percent-decoded when that
+/// differs. Kept per document, since each change to an id or a name compares with these.
+fn fragment_names(url: &Url) -> Vec<String> {
+    let Some(raw) = url.fragment().filter(|raw| !raw.is_empty()) else {
+        return Vec::new();
+    };
+    let mut names = vec![raw.to_owned()];
+    let decoded = percent_decode(raw);
+    if decoded != raw {
+        names.push(decoded);
+    }
+    names
 }
 
 fn percent_decode(input: &str) -> String {
