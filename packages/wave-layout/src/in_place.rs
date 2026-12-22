@@ -53,7 +53,7 @@ impl LayoutEngine {
             && !self.boxes.uses_anchors()
             && !self.boxes.has_ruby()
             && !self.boxes.has_split_inlines()
-            && !doc.has_unstyled_change();
+            && !doc.has_unplaced_change();
         if !is_plain_page {
             return false;
         }

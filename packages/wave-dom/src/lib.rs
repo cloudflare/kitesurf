@@ -423,6 +423,7 @@ pub(crate) struct RareDocumentData {
     pub container_sizes: FxHashMap<NodeId, (f32, f32)>,
     pub background_attachment_changed: bool,
     pub has_unstyled_change: bool,
+    pub has_unplaced_change: bool,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -493,6 +494,7 @@ impl Default for RareDocumentData {
             container_sizes: FxHashMap::default(),
             background_attachment_changed: false,
             has_unstyled_change: false,
+            has_unplaced_change: false,
         }
     }
 }
@@ -2258,6 +2260,7 @@ impl Document {
             || name.starts_with("aria-");
         if ns != NamespaceId::None || !only_styles {
             self.rare_doc_mut().has_unstyled_change = true;
+            self.rare_doc_mut().has_unplaced_change = true;
         }
     }
 
@@ -2269,10 +2272,19 @@ impl Document {
             .is_some_and(|rare| rare.has_unstyled_change)
     }
 
+    /// Whether one of these changes is neither a dirty text nor a noted change of a child list.
+    /// Then nothing tells layout where it is, and only a pass finds it.
+    pub fn has_unplaced_change(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.has_unplaced_change)
+    }
+
     /// Forget the changes that `has_unstyled_change` reports, once a layout has read them.
     pub fn clear_unstyled_change(&mut self) {
         if let Some(rare) = self.rare_doc.as_deref_mut() {
             rare.has_unstyled_change = false;
+            rare.has_unplaced_change = false;
         }
     }
 
@@ -2343,7 +2355,7 @@ impl Document {
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
-        self.mark_preserve_damage();
+        self.keep_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
         if let Some(parent) = parent {
@@ -2386,7 +2398,7 @@ impl Document {
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
             return true;
         }
-        self.mark_preserve_damage();
+        self.keep_damage();
         self.mark_node_dirty(node, true, true);
         self.damage.insert(Damage::TEXT);
         if let Some(parent) = parent {
@@ -2605,8 +2617,26 @@ impl Document {
     /// When layout is deferred, the next cascade's style diff cannot tell which boxes
     /// were still waiting for construction or layout after the previous cascade.
     pub fn mark_preserve_damage(&mut self) {
-        self.rare_doc_mut().preserve_damage = true;
-        self.rare_doc_mut().has_unstyled_change = true;
+        self.keep_damage();
+        self.rare_doc_mut().has_unplaced_change = true;
+    }
+
+    /// The same for damage of a change that layout finds by itself, such as an edited text, and
+    /// for damage that was there before.
+    pub fn keep_damage(&mut self) {
+        let rare = self.rare_doc_mut();
+        rare.preserve_damage = true;
+        rare.has_unstyled_change = true;
+    }
+
+    /// Put back damage that was taken or refined. It is no new change.
+    pub fn restore_damage(&mut self, damage: Damage) {
+        if damage
+            .contains(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS)
+        {
+            self.keep_damage();
+        }
+        self.damage.insert(damage);
     }
 
     fn sync_url_target_if_dirty(&mut self) {
@@ -5407,7 +5437,7 @@ impl Document {
             return;
         }
         self.rare_doc_mut().emptied = emptied;
-        self.mark_preserve_damage();
+        self.keep_damage();
         self.damage.insert(Damage::TEXT);
     }
 
@@ -5419,7 +5449,7 @@ impl Document {
             return;
         };
         self.rare_doc_mut().emptied = None;
-        self.mark_preserve_damage();
+        self.keep_damage();
         self.damage.insert(Damage::TEXT);
         if self.damage.contains(Damage::CONSTRUCT_BOX) {
             return;

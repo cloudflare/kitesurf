@@ -510,7 +510,7 @@ impl WaveDoc {
         let ok = self.dom.set_text(node, text);
         if ok && detached {
             let _ = self.dom.take_damage();
-            self.dom.mark_damage(prior);
+            self.dom.restore_damage(prior);
         }
         self.dom.put_back_child_changes(changes);
         if ok {
@@ -532,7 +532,7 @@ impl WaveDoc {
         let ok = self.dom.append_text_in_place(node, extra);
         if ok && detached {
             let _ = self.dom.take_damage();
-            self.dom.mark_damage(prior);
+            self.dom.restore_damage(prior);
         }
         self.dom.put_back_child_changes(changes);
         if ok {
@@ -1017,7 +1017,7 @@ impl WaveDoc {
         self.pending_summary_damage.insert(refined);
         if refined != damage {
             let _ = self.dom.take_damage();
-            self.dom.mark_damage(refined);
+            self.dom.restore_damage(refined);
         }
         self.background_attachment_changed = damage.contains(Damage::STYLE) || construct;
         self.last_resolve_had_construct_damage = construct;
