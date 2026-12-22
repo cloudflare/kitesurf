@@ -135,6 +135,12 @@ impl HostHooks<Vm> for FakeHost {
     }
 }
 
+/// Keeps an object alive for the rest of the test, also when each allocation collects first.
+fn keep(vm: &mut Vm, id: ObjectId) -> ObjectId {
+    vm.heap.roots.push(Value::from_object(id));
+    id
+}
+
 fn header_flag(vm: &Vm, id: ObjectId, flag: u16) -> bool {
     vm.heap.header(id).flags & flag != 0
 }
@@ -145,8 +151,10 @@ fn external_buffer_syncs_length_detach_and_view_bounds() {
     let mut host = FakeHost::new();
     host.set_bytes(1, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let buf = alloc_external_buffer(&mut vm, HostHandle::new(1), 8, 8, false, false, false, None);
+    keep(&mut vm, buf);
     assert_eq!(buffer_byte_len(&vm, buf), 8);
     let view = super::super::view::alloc_view(&mut vm, buf, 0, 8, Kind::Uint8.code(), None);
+    keep(&mut vm, view);
     assert_eq!(view_parts(&vm, view).map(|parts| parts.length), Some(8));
     host.set_len(1, 0, true);
     sync_external_buffer(&mut vm, &mut host, buf);
@@ -162,7 +170,9 @@ fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
     let mut vm = Vm::new();
     let buf =
         super::super::view::alloc_buffer(&mut vm, 4, 4, false, false, false, None).expect("buffer");
+    keep(&mut vm, buf);
     let view = super::super::view::alloc_view(&mut vm, buf, 0, 4, Kind::Uint8.code(), None);
+    keep(&mut vm, view);
     assert_eq!(buffer_bytes(&vm, buf), Some(vec![0, 0, 0, 0]));
     externalize_buffer(&mut vm, buf, HostHandle::new(7), 4);
     assert_eq!(buffer_byte_len(&vm, buf), 4);
@@ -180,7 +190,9 @@ fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
 fn alloc_external_data_view_has_data_view_kind() {
     let mut vm = Vm::new();
     let buf = alloc_external_buffer(&mut vm, HostHandle::new(2), 8, 8, false, false, false, None);
+    keep(&mut vm, buf);
     let view = alloc_external_data_view(&mut vm, buf, 0, 8, None, HostHandle::new(3));
+    keep(&mut vm, view);
     assert_eq!(vm.heap.kind_of(view), ObjectKind::TypedArray);
     let parts = view_parts(&vm, view).expect("parts");
     assert_eq!(parts.kind, u8::MAX);
@@ -193,7 +205,10 @@ fn alloc_external_data_view_has_data_view_kind() {
 fn sweeping_external_buffer_notifies_host_once() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
+    let roots = vm.enter_roots();
     let _buf = alloc_external_buffer(&mut vm, HostHandle::new(9), 8, 8, false, false, false, None);
+    keep(&mut vm, _buf);
+    vm.exit_roots(roots);
     vm.collect_garbage(&mut host);
     assert_eq!(*host.swept.borrow(), vec![HostHandle::new(9)]);
     vm.collect_garbage(&mut host);
@@ -204,7 +219,9 @@ fn sweeping_external_buffer_notifies_host_once() {
 fn swept_view_leaves_buffer_views_list() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
+    let roots = vm.enter_roots();
     let buf = alloc_external_buffer(&mut vm, HostHandle::new(1), 8, 8, false, false, false, None);
+    keep(&mut vm, buf);
     let view = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -215,11 +232,14 @@ fn swept_view_leaves_buffer_views_list() {
         HostHandle::new(2),
         false,
     );
+    keep(&mut vm, view);
     let wind_view = super::super::view::alloc_view(&mut vm, buf, 0, 4, Kind::Uint8.code(), None);
-    vm.heap.roots.push(Value::from_object(buf));
+    keep(&mut vm, wind_view);
     let payload = vm.heap.header(buf).payload as u32;
     let views = vm.heap.external.buffer(payload).unwrap().views.clone();
     assert_eq!(views, [view, wind_view].into_iter().collect());
+    vm.exit_roots(roots);
+    keep(&mut vm, buf);
     vm.collect_garbage(&mut host);
     assert!(vm.heap.is_live(buf));
     assert!(!vm.heap.is_live(view));
@@ -233,6 +253,7 @@ fn sync_external_views_sets_oob_and_skips_buffer_view_sync() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
     let buf = alloc_external_buffer(&mut vm, HostHandle::new(1), 8, 8, false, false, false, None);
+    keep(&mut vm, buf);
     let fixed = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -243,6 +264,7 @@ fn sync_external_views_sets_oob_and_skips_buffer_view_sync() {
         HostHandle::new(10),
         false,
     );
+    keep(&mut vm, fixed);
     let tracked = alloc_external_typed_array(
         &mut vm,
         buf,
@@ -253,6 +275,7 @@ fn sync_external_views_sets_oob_and_skips_buffer_view_sync() {
         HostHandle::new(11),
         true,
     );
+    keep(&mut vm, tracked);
     host.set_bytes(1, vec![0; 8]);
     host.set_view_len(10, Some((8, 0)));
     host.set_view_len(11, Some((4, 4)));
@@ -295,6 +318,7 @@ fn replaced_global_constructor_keeps_intrinsic_prototype() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = alloc_external_typed_array(
         &mut realm.vm,
         buf,
@@ -305,6 +329,7 @@ fn replaced_global_constructor_keeps_intrinsic_prototype() {
         HostHandle::new(2),
         false,
     );
+    keep(&mut realm.vm, view);
     assert_eq!(realm.vm.heap.header(view).proto, Some(original));
     let shared = shared_array_buffer_proto(&mut realm.vm, &mut host);
     assert_eq!(shared, realm.vm.intrinsics.shared_array_buffer_proto);
@@ -315,6 +340,7 @@ fn replaced_global_constructor_keeps_intrinsic_prototype() {
 fn external_accounting_counts_hosted_bytes_once() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
+    let roots = vm.enter_roots();
     host.set_bytes(1, vec![0; 64]);
     let baseline = vm.heap.live_bytes();
     let buf = alloc_external_buffer(
@@ -327,6 +353,7 @@ fn external_accounting_counts_hosted_bytes_once() {
         false,
         None,
     );
+    keep(&mut vm, buf);
     let payload = vm.heap.header(buf).payload as u32;
     assert_eq!(
         vm.heap
@@ -347,8 +374,10 @@ fn external_accounting_counts_hosted_bytes_once() {
         HostHandle::new(2),
         false,
     );
+    keep(&mut vm, view);
     let _ = view;
     assert_eq!(vm.heap.live_bytes(), after_buffer + 32 + 32);
+    vm.exit_roots(roots);
     vm.collect_garbage(&mut host);
     assert_eq!(vm.heap.live_bytes(), baseline);
     assert_eq!(vm.heap.external.bytes(), 0);
@@ -395,6 +424,7 @@ fn external_typed_array_and_data_view_read_write() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = alloc_external_typed_array(
         &mut realm.vm,
         buf,
@@ -405,6 +435,7 @@ fn external_typed_array_and_data_view_read_write() {
         HostHandle::new(20),
         false,
     );
+    keep(&mut realm.vm, view);
     bind_global(&mut realm, "ext", Value::from_object(view));
     assert_eq!(eval_text(&mut realm, &mut host, "ext[0]"), "1");
     assert_eq!(eval_text(&mut realm, &mut host, "ext[1]"), "2");
@@ -425,6 +456,7 @@ fn external_typed_array_and_data_view_read_write() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, dv_buf);
     let dv = alloc_external_data_view(
         &mut realm.vm,
         dv_buf,
@@ -433,6 +465,7 @@ fn external_typed_array_and_data_view_read_write() {
         Some(dv_proto),
         HostHandle::new(30),
     );
+    keep(&mut realm.vm, dv);
     bind_global(&mut realm, "dv", Value::from_object(dv));
     assert_eq!(
         eval_text(&mut realm, &mut host, "dv.getUint16(2, true)"),
@@ -467,6 +500,7 @@ fn external_array_queries_use_current_host_length() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = super::super::view::alloc_view_tracked(
         &mut realm.vm,
         buf,
@@ -504,6 +538,7 @@ fn external_receiver_method_goes_to_host_with_spec_and_args() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = alloc_external_typed_array(
         &mut realm.vm,
         buf,
@@ -514,6 +549,7 @@ fn external_receiver_method_goes_to_host_with_spec_and_args() {
         HostHandle::new(50),
         false,
     );
+    keep(&mut realm.vm, view);
     bind_global(&mut realm, "ext", Value::from_object(view));
     assert_eq!(eval_text(&mut realm, &mut host, "ext.fill(7,8,10)"), "42");
     let ops = host.ops.borrow();
@@ -594,6 +630,7 @@ fn external_buffer_constructor_uses_current_host_length() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, buf);
     bind_global(&mut realm, "extBuf", Value::from_object(buf));
     assert_eq!(
         eval_text(&mut realm, &mut host, "new Uint32Array(extBuf).length"),
@@ -636,6 +673,7 @@ fn external_resize_and_transfer_update_view_length() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, resizable);
     let view = super::super::view::alloc_view_tracked(
         &mut realm.vm,
         resizable,
@@ -661,6 +699,7 @@ fn external_resize_and_transfer_update_view_length() {
         false,
         Some(ab_proto),
     );
+    keep(&mut realm.vm, transferable);
     let fixed = super::super::view::alloc_view(
         &mut realm.vm,
         transferable,
@@ -669,6 +708,7 @@ fn external_resize_and_transfer_update_view_length() {
         Kind::Uint8.code(),
         Some(u8_proto),
     );
+    keep(&mut realm.vm, fixed);
     bind_global(&mut realm, "extBufT", Value::from_object(transferable));
     bind_global(&mut realm, "vt", Value::from_object(fixed));
     assert_eq!(
@@ -702,6 +742,7 @@ fn atomics_on_external_shared_buffer() {
         false,
         Some(sab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = alloc_external_typed_array(
         &mut realm.vm,
         buf,
@@ -712,6 +753,7 @@ fn atomics_on_external_shared_buffer() {
         HostHandle::new(60),
         false,
     );
+    keep(&mut realm.vm, view);
     bind_global(&mut realm, "w", Value::from_object(view));
     let src = "[Atomics.load(w,0), Atomics.store(w,1,42), Atomics.add(w,1,8), \
                Atomics.compareExchange(w,1,50,99), Atomics.load(w,1)].join(',')";
@@ -754,6 +796,7 @@ fn atomics_index_past_host_length_throws_range_error() {
         false,
         Some(sab_proto),
     );
+    keep(&mut realm.vm, buf);
     let view = super::super::view::alloc_view_tracked(
         &mut realm.vm,
         buf,
@@ -797,6 +840,8 @@ fn internal_out_of_range_reads_and_writes() {
 fn wrappers_of_large_host_buffers_lead_to_a_collection() {
     let mut vm = Vm::new();
     let mut host = FakeHost::new();
+    let roots = vm.enter_roots();
+    vm.exit_roots(roots);
     vm.collect_garbage(&mut host);
     let start = vm.heap.gc_threshold();
     let mut made = 0;
