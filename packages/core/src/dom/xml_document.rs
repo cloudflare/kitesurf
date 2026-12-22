@@ -11,22 +11,22 @@ use std::borrow::Cow;
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::interface::Attribute;
 use html5ever::tendril::StrTendril;
-use html5ever::{LocalName, Namespace, Prefix, QualName};
+use html5ever::{ns, LocalName, Namespace, Prefix, QualName};
 use usvg::roxmltree;
 use wasm_bindgen::prelude::*;
-use wave_dom::{Document, Viewport};
+use wave_dom::{Document, NamespaceId, ParseMode, ParseOptions, Viewport};
 
 use crate::dom::xml::{XMLNS_NS, XML_NS};
 use crate::{DomHandle, NodeId};
 
-/// A well-formed XML response: its document, the encoding the body was decoded with and the
-/// document's leading doctype.
+/// Parsed XML: its document, the encoding the body was decoded with and the document's leading
+/// doctype.
 #[wasm_bindgen]
 pub struct XmlDocument {
     handle: DomHandle,
     encoding: &'static Encoding,
     doctype: Option<Doctype>,
-    exact_names: bool,
+    error: Option<String>,
 }
 
 // wasm-bindgen requires this marker for `into_handle`, which takes the result by value. The
@@ -50,14 +50,16 @@ impl XmlDocument {
     /// returns null.
     pub fn parse(bytes: &[u8], charset: Option<String>, base_url: &str) -> Option<XmlDocument> {
         let (encoding, text) = decode(bytes, charset.as_deref())?;
-        Self::from_text(&text, encoding, base_url)
+        let doctype = leading_doctype(&text);
+        let parsed = parse_tree(&text, doctype.as_ref()).ok()?;
+        Some(Self::build(&text, Ok(parsed), encoding, doctype, base_url))
     }
 
-    /// Whether the document's elements and attributes carry the namespaces and prefixes the
-    /// markup gives them. A document roxmltree could not finish comes from the forgiving parser.
-    #[wasm_bindgen(getter, js_name = "exactNames")]
-    pub fn exact_names(&self) -> bool {
-        self.exact_names
+    /// What made the markup not well-formed. The document then has what was read before, and an
+    /// element that tells the page. Only `parseXml` gives such a document.
+    #[wasm_bindgen(getter)]
+    pub fn error(&self) -> Option<String> {
+        self.error.clone()
     }
 
     /// The name of the encoding the body was decoded with.
@@ -89,41 +91,55 @@ impl XmlDocument {
 }
 
 impl XmlDocument {
-    fn from_text(text: &str, encoding: &'static Encoding, base_url: &str) -> Option<XmlDocument> {
-        let doctype = leading_doctype(text);
-        let (handle, exact_names) = match parse_tree(text, doctype.as_ref())? {
-            Parsed::Tree(tree) => {
-                let handle = DomHandle::build_with(
-                    text.len(),
-                    base_url,
-                    false,
-                    1280,
-                    720,
-                    |resolved_base, scripting, viewport_w, viewport_h| {
-                        build_document(&tree, resolved_base, scripting, viewport_w, viewport_h)
-                    },
-                );
-                (handle, true)
-            }
-            Parsed::Unchecked => (DomHandle::new(text, base_url), false),
+    fn build(
+        text: &str,
+        parsed: Result<Parsed, NotParsed>,
+        encoding: &'static Encoding,
+        doctype: Option<Doctype>,
+        base_url: &str,
+    ) -> XmlDocument {
+        let handle = DomHandle::build_with(
+            text.len(),
+            base_url,
+            false,
+            1280,
+            720,
+            |base_url, scripting, viewport_w, viewport_h| {
+                let new_document = NewDocument::new(base_url, scripting, viewport_w, viewport_h);
+                match &parsed {
+                    Ok(Parsed::Tree(tree)) => new_document.of_tree(tree),
+                    Ok(Parsed::Unchecked) | Err(NotParsed::TooDeep) => new_document.of_text(text),
+                    Err(NotParsed::Malformed { read, message }) => {
+                        let mut doc = new_document.of_text(&text[..*read]);
+                        report_error(&mut doc, message);
+                        doc
+                    }
+                }
+            },
+        );
+        let error = match parsed {
+            Err(NotParsed::Malformed { message, .. }) => Some(message),
+            _ => None,
         };
-        Some(XmlDocument {
+        XmlDocument {
             handle,
             encoding,
             doctype,
-            exact_names,
-        })
+            error,
+        }
     }
 }
 
 #[wasm_bindgen]
 impl DomHandle {
-    /// An XML string as a document, or `undefined` when it is not well-formed. The string is
+    /// An XML string as a document, which reports markup that is not well-formed. The string is
     /// decoded already, so an encoding that its declaration names does not count.
     #[wasm_bindgen(js_name = "parseXml")]
-    pub fn parse_xml(text: &str, base_url: &str) -> Option<XmlDocument> {
+    pub fn parse_xml(text: &str, base_url: &str) -> XmlDocument {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        XmlDocument::from_text(text, UTF_8, base_url)
+        let doctype = leading_doctype(text);
+        let parsed = parse_tree(text, doctype.as_ref());
+        XmlDocument::build(text, parsed, UTF_8, doctype, base_url)
     }
 }
 
@@ -184,36 +200,141 @@ fn pseudo_attribute<'a>(decl: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     Some(&rest[..end])
 }
 
+#[derive(Debug)]
+pub(crate) enum NotParsed {
+    /// Nested deeper than [`MAX_NESTING`], which says nothing about the rest.
+    TooDeep,
+    /// Not well-formed: the length of the text before the error, and what the error is.
+    Malformed { read: usize, message: String },
+}
+
 pub(crate) enum Parsed<'input> {
     Tree(roxmltree::Document<'input>),
     /// Well-formed as far as roxmltree read, which stopped at an entity it cannot resolve.
     Unchecked,
 }
 
-/// `text` as an XML document, or `None` when it is not well-formed. An undeclared entity is no
+/// `text` as an XML document, or an error when it is not well-formed. An undeclared entity is no
 /// error when the doctype names an external subset, which Kitesurf never reads, unless the
 /// document is standalone (XML 1.0, WFC: Entity Declared); roxmltree stops there, so the rest
 /// goes unchecked and the forgiving parser builds the document.
 pub(crate) fn parse_tree<'input>(
     text: &'input str,
     doctype: Option<&Doctype>,
-) -> Option<Parsed<'input>> {
+) -> Result<Parsed<'input>, NotParsed> {
     if nesting_bound(text) > MAX_NESTING {
-        return None;
+        return Err(NotParsed::TooDeep);
     }
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
     match roxmltree::Document::parse_with_options(text, options) {
-        Ok(tree) => Some(Parsed::Tree(tree)),
+        Ok(tree) => Ok(Parsed::Tree(tree)),
         Err(roxmltree::Error::UnknownEntityReference(..))
             if doctype.is_some_and(|d| d.external) && !is_standalone(text) =>
         {
-            Some(Parsed::Unchecked)
+            Ok(Parsed::Unchecked)
         }
-        Err(_) => None,
+        Err(error) => Err(NotParsed::Malformed {
+            read: length_read(text, &error),
+            message: error.to_string(),
+        }),
     }
+}
+
+/// How much of `text` counts as read before `error`, without the tag that the error is in. A tag
+/// that only the end of the text cuts off counts, so its element is in the tree.
+fn length_read(text: &str, error: &roxmltree::Error) -> usize {
+    let end = match error {
+        roxmltree::Error::UnclosedRootNode | roxmltree::Error::UnexpectedEndOfStream => text.len(),
+        _ => offset_of(text, error.pos()),
+    };
+    match text[..end].rfind('<') {
+        Some(tag) if end < text.len() && !text[tag..end].contains('>') => tag,
+        _ => end,
+    }
+}
+
+/// The byte offset of a line and a column, which both count from one.
+/// A column counts characters.
+fn offset_of(text: &str, pos: roxmltree::TextPos) -> usize {
+    let lines_before = pos.row.saturating_sub(1) as usize;
+    let characters_before = pos.col.saturating_sub(1) as usize;
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(lines_before)
+        .map(str::len)
+        .sum();
+    text[line_start..]
+        .char_indices()
+        .nth(characters_before)
+        .map_or(text.len(), |(at, _)| line_start + at)
+}
+
+/// The error page fills the window, and an SVG root after the error takes what is left of it.
+/// Other documents show the error in place.
+const ERROR_PAGE_STYLE: &str =
+    "html, body { height: 100% } parsererror + svg { width: 100%; height: 100% }";
+const ERROR_STYLE: &str = "display: block; white-space: pre; border: 2px solid #c77; \
+    padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black";
+
+/// Puts the error where pages look for it: first in the root element. An SVG root shows no text, so
+/// it goes into an HTML document after the error, which is also what there is without a root.
+fn report_error(doc: &mut Document, message: &str) {
+    let error = create_error(doc, message);
+    let document = doc.root();
+    let root = doc
+        .children(document)
+        .into_iter()
+        .find(|&id| doc.element(id).is_some());
+    let own_root = root.filter(|&id| doc.element(id).is_some_and(|el| el.ns != NamespaceId::Svg));
+    if let Some(parent) = own_root {
+        match doc.children(parent).first() {
+            Some(&first) => doc.insert_before(first, error),
+            None => doc.append_child(parent, error),
+        };
+        return;
+    }
+    let html = append_html(doc, document, "html", "");
+    if let Some(svg) = root {
+        let head = append_html(doc, html, "head", "");
+        append_html(doc, head, "style", ERROR_PAGE_STYLE);
+        let body = append_html(doc, html, "body", "");
+        doc.append_child(body, error);
+        doc.append_child(body, svg);
+    } else {
+        let body = append_html(doc, html, "body", "");
+        doc.append_child(body, error);
+    }
+}
+
+fn create_error(doc: &mut Document, message: &str) -> NodeId {
+    let error = create_html(doc, "parsererror", Some(ERROR_STYLE));
+    append_html(doc, error, "h3", "This page contains the following errors:");
+    append_html(doc, error, "div", message);
+    let below = "Below is a rendering of the page up to the first error.";
+    append_html(doc, error, "h3", below);
+    error
+}
+
+fn append_html(doc: &mut Document, parent: NodeId, name: &str, text: &str) -> NodeId {
+    let element = create_html(doc, name, None);
+    if !text.is_empty() {
+        let text = doc.create_text(text);
+        doc.append_child(element, text);
+    }
+    doc.append_child(parent, element);
+    element
+}
+
+fn create_html(doc: &mut Document, name: &str, style: Option<&str>) -> NodeId {
+    let name = QualName::new(None, ns!(html), LocalName::from(name));
+    let style = style.map(|value| Attribute {
+        name: QualName::new(None, ns!(), LocalName::from("style")),
+        value: StrTendril::from_slice(value),
+    });
+    doc.create_element_with_attrs(name, style.into_iter().collect())
 }
 
 /// The deepest nesting parsed; deeper markup gives no document, as Chrome's parser does past
@@ -324,23 +445,52 @@ fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
     (bytes.len(), deepest)
 }
 
+/// What every new document starts from, however its tree is made.
+/// The base URL falls back to one that relative URLs can resolve against.
+struct NewDocument {
+    base_url: url::Url,
+    viewport: Viewport,
+    scripting: bool,
+}
+
+impl NewDocument {
+    fn new(base_url: &str, scripting: bool, viewport_w: u32, viewport_h: u32) -> Self {
+        Self {
+            base_url: url::Url::parse(base_url)
+                .unwrap_or_else(|_| url::Url::parse("https://kitesurf.local/").expect("valid url")),
+            viewport: Viewport {
+                width: viewport_w.max(1) as f32,
+                height: viewport_h.max(1) as f32,
+                hidpi_scale: 1.0,
+            },
+            scripting,
+        }
+    }
+
+    fn of_tree(self, tree: &roxmltree::Document) -> Document {
+        build_document(tree, self)
+    }
+
+    /// The document that the forgiving XML parser makes. It takes whatever roxmltree rejects, and
+    /// the names have their namespaces all the same.
+    fn of_text(self, text: &str) -> Document {
+        let options = ParseOptions {
+            mode: ParseMode::Xml,
+            scripting_enabled: self.scripting,
+        };
+        Document::parse_with_options(text, self.base_url, self.viewport, options)
+    }
+}
+
 /// Copies roxmltree's tree into a new document. Processing instructions are dropped: the DOM
 /// has no node for them. Text outside the root element is only whitespace, which XML drops.
-fn build_document(
-    tree: &roxmltree::Document,
-    base_url: &str,
-    scripting: bool,
-    viewport_w: u32,
-    viewport_h: u32,
-) -> Document {
-    let base = url::Url::parse(base_url)
-        .unwrap_or_else(|_| url::Url::parse("https://kitesurf.local/").expect("valid url"));
-    let viewport = Viewport {
-        width: viewport_w.max(1) as f32,
-        height: viewport_h.max(1) as f32,
-        hidpi_scale: 1.0,
-    };
-    let mut doc = Document::with_base_url(base, viewport);
+fn build_document(tree: &roxmltree::Document, new_document: NewDocument) -> Document {
+    let NewDocument {
+        base_url,
+        viewport,
+        scripting,
+    } = new_document;
+    let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_scripting(scripting);
     doc.set_xml(true);
     let document_id = doc.root();

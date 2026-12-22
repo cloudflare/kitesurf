@@ -1419,9 +1419,34 @@ const XML_MIME_TYPES = new Set([
 const errorMessage = (err: unknown): string =>
   err && (err as Error).message ? (err as Error).message : String(err);
 
+const parserBaseUrl = (): string =>
+  opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
+
+function parseXml(input: string, baseUrl: string): XmlDocument {
+  return (dom.constructor as typeof DomHandle).parseXml(input, baseUrl);
+}
+
+// A frame's document comes here as the HTML form of its tree, which is seldom well-formed XML. The
+// frame has no error for that, so the HTML parser reads it, and its handle has no exact names.
+function parseFrameDocument(markup: string, mime: Idl.DOMParserSupportedType): ParsedDocument {
+  return ksSpan("dom.parseFromString", { html_bytes: markup.length }, () => {
+    if (mime === "text/html") return parseDocument(markup, mime);
+    const baseUrl = parserBaseUrl();
+    const parsed = parseXml(markup, baseUrl);
+    if (parsed.error === undefined) return wrapXmlDocument(parsed, baseUrl, mime);
+    parsed.free();
+    const handle = DomHandleCtor(markup, baseUrl);
+    weakSetInsert(parsedHandleXml, handle);
+    const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
+    const body = markup.replace(/^\uFEFF/, "").replace(/^\s*<\?xml[^>]*\?>/, "");
+    doc._doctypeInfo = leadingDoctype(body.trim(), false);
+    return doc;
+  });
+}
+
 function parseDocument(input: string, type: unknown): ParsedDocument {
   const mime = (typeof type === "string" ? type : "text/html").toLowerCase().split(";")[0].trim();
-  const baseUrl = opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
+  const baseUrl = parserBaseUrl();
   if (mime === "text/html") {
     let handle;
     try {
@@ -1445,30 +1470,7 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     doc._doctypeInfo = leadingDoctype(trimmed, true);
     return doc;
   }
-  if (XML_MIME_TYPES.has(mime)) {
-    // Pages also parse markup that is no well-formed XML, so that goes to the forgiving parser.
-    // Its handle is tagged, and its elements default to the null namespace.
-    try {
-      const parsed = (dom.constructor as typeof DomHandle).parseXml(input, baseUrl);
-      if (parsed) return wrapXmlDocument(parsed, baseUrl, mime);
-      const handle = DomHandleCtor(input, baseUrl);
-      weakSetInsert(parsedHandleXml, handle);
-      const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
-      doc._doctypeInfo = leadingDoctype(
-        input
-          .replace(/^\uFEFF/, "")
-          .replace(/^\s*<\?xml[^>]*\?>/, "")
-          .trim(),
-        false,
-      );
-      return doc;
-    } catch (err) {
-      return makeParseErrorDocument(
-        "DOMParser: XML/SVG via HTML-parser fallback failed: " + errorMessage(err),
-        baseUrl,
-      );
-    }
-  }
+  if (XML_MIME_TYPES.has(mime)) return wrapXmlDocument(parseXml(input, baseUrl), baseUrl, mime);
   throw new TypeError(
     "Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
       mime +
@@ -1479,7 +1481,7 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
 class DOMParser implements Idl.DOMParser {
   /**
    * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML that is not well-formed goes to the forgiving parser, so it yields no parser error.
+   * XML that is not well-formed yields what was read of it and a `parsererror` element.
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
     const input = typeof str === "string" ? str : String(str ?? "");
@@ -1492,18 +1494,19 @@ class DOMParser implements Idl.DOMParser {
 // The document of a string or of an XMLHttpRequest response that the core parsed as XML. It is
 // always no-quirks. The result is empty once it gives its handle away, so that comes last.
 function wrapXmlDocument(parsed: XmlDocument, url: string, contentType: string): ParsedDocument {
-  const { encoding, exactNames, doctypeName: name } = parsed;
+  const { encoding, doctypeName: name } = parsed;
   const { doctypePublicId: publicId, doctypeSystemId: systemId } = parsed;
   const handle = parsed.intoHandle();
   weakSetInsert(parsedHandleXml, handle);
-  if (exactNames) weakSetInsert(parsedHandleExactNames, handle);
+  weakSetInsert(parsedHandleExactNames, handle);
   const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
   doc._characterSet = encoding;
   doc._doctypeInfo = name === undefined ? null : { name, publicId, systemId };
   return doc;
 }
 
-Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
+Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true, [KEYED_BY_OBJECT]: true });
+Object.assign(ParsedFragment.prototype, { [KEYED_BY_OBJECT]: true });
 
 export {
   DOMParser,
@@ -1513,4 +1516,5 @@ export {
   ParsedDocument,
   getOrCreateParsedNode,
   makeParseErrorDocument,
+  parseFrameDocument,
 };

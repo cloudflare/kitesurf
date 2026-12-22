@@ -19,7 +19,7 @@ const fake = vi.hoisted(() => {
   }
   class FakeHandle {
     static parseXml() {
-      return { encoding: "UTF-8", exactNames: true, intoHandle: () => new FakeHandle() };
+      return { encoding: "UTF-8", intoHandle: () => new FakeHandle() };
     }
     nodes: FakeNode[] = [];
     constructor(_html = "", _baseUrl = "") {

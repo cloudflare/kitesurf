@@ -14,6 +14,7 @@ export {
   setModelContextTaskScheduler,
   setControlValueAsUser,
   decodeHtmlBytes,
+  parseFrameDocument,
   wrapXmlDocument,
   parseUrlForNode,
   setWrapperSweepScheduler,

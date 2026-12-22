@@ -92,7 +92,6 @@ test("a parsed XML document has the names of its markup and moves whole", async 
       `<svg xmlns="http://www.w3.org/2000/svg" xmlns:i="urn:i"><script>globalThis.ran = true;` +
         `</script><i:meta Key="a"/></svg>`,
     );
-    const broken = parse(`<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`);
     const root = doc.documentElement;
     const meta = root.querySelector("meta")!;
     const parsed = {
@@ -107,7 +106,6 @@ test("a parsed XML document has the names of its markup and moves whole", async 
       isSame: document.body.lastElementChild === root && root.lastElementChild === meta,
       left: doc.documentElement,
       ran: Reflect.get(globalThis, "ran") === true,
-      hasBroken: broken.querySelector("g") !== null,
     };
   });
   expect(result).toEqual({
@@ -122,6 +120,38 @@ test("a parsed XML document has the names of its markup and moves whole", async 
     isSame: true,
     left: null,
     ran: false,
-    hasBroken: true,
   });
+}, 60_000);
+
+const XHTML = "http://www.w3.org/1999/xhtml";
+
+// Pages look for the parsererror element to tell that markup is not well-formed.
+// An SVG root goes into an HTML document with it, any other root holds it.
+const ERROR = ["parsererror", "h3", "div", "h3"];
+const MALFORMED: Array<[string, string, string[]]> = [
+  [
+    `<svg xmlns="http://www.w3.org/2000/svg"><rect/><use xlink:href="#a"/></svg>`,
+    `html ${XHTML}`,
+    ["html", "head", "style", "body", ...ERROR, "svg", "rect"],
+  ],
+  ["<svg><broken", "svg null", ["svg", ...ERROR, "broken"]],
+  ["<feed><entry>a</item></feed>", "feed null", ["feed", ...ERROR, "entry"]],
+  ["", `html ${XHTML}`, ["html", "body", ...ERROR]],
+];
+
+test("XML that is not well-formed has a parsererror in what was read", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const result = await page.evaluate(
+    (markups) =>
+      markups.map((markup) => {
+        const doc = new DOMParser().parseFromString(markup, "text/xml");
+        const root = doc.documentElement;
+        const names = Array.from(doc.querySelectorAll("*"), (element) => element.localName);
+        const errors = Array.from(doc.getElementsByTagName("parsererror"));
+        const hasMessage = errors.every((error) => error.textContent !== "");
+        return [`${root.nodeName} ${root.namespaceURI}`, names, errors.length, hasMessage];
+      }),
+    MALFORMED.map(([markup]) => markup),
+  );
+  expect(result).toEqual(MALFORMED.map(([, root, names]) => [root, names, 1, true]));
 }, 60_000);

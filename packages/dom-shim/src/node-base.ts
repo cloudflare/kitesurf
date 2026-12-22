@@ -528,8 +528,8 @@ export function copyNodeAcross(
   return copied;
 }
 
-// XML that is not well-formed goes to the HTML parser, so the page has no exact names for its nodes
-// and only their parser wrappers know them. Every other parsed node can be a page node.
+// The XML document of a frame can come from the HTML parser, so the page has no exact names for its
+// nodes and only their parser wrappers know them. Every other parsed node can be a page node.
 function becomesLive(sourceDom: DomHandle): boolean {
   return (
     !weakSetContains(parsedHandleXml, sourceDom) ||
