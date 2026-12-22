@@ -621,6 +621,18 @@ pub(crate) fn context_new_target(vm: &mut Vm, this: Value) -> Option<Value> {
     let atom = vm.atoms.intern(NEW_TARGET_ATOM);
     property::own_private(vm, id, atom).map(|(_, value, _)| value)
 }
+/// Records that the constructor already chose the prototype for `new_target`.
+pub(crate) fn mark_new_target_prototype_read(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) {
+    let Some(id) = this.as_object() else {
+        return;
+    };
+    let atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
+    let _ = property::define_data_property(vm, host, id, atom, Value::TRUE, PropertyFlags::NONE);
+}
 fn construct_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

@@ -8,6 +8,7 @@ mod call;
 mod call_cold;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
+pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use call_cold::is_private_atom;
 mod cold_ops;
 mod dispatch;

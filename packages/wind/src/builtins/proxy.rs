@@ -423,7 +423,10 @@ fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     let proxy =
         super::object::get_global(vm, "Proxy").ok_or_else(|| type_error("uninitialized"))?;
     if this.to_bits() != proxy.to_bits() {
-        return Err(type_error("Proxy constructor requires 'new'"));
+        if crate::vm::context_new_target(vm, this).is_none() {
+            return Err(type_error("Proxy constructor requires 'new'"));
+        }
+        crate::vm::mark_new_target_prototype_read(vm, host, this);
     }
     create_proxy(vm, host, arg(args, 0), arg(args, 1))
 }
@@ -955,3 +958,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         Ok(trap_result)
     })
 }
+
+#[cfg(test)]
+#[path = "proxy_tests.rs"]
+mod tests;
