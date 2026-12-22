@@ -134,8 +134,17 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
         ReturnOutcome::Resumed
     }
 }
-pub(crate) fn return_value(vm: &mut Vm, mut value: Value, instr_pc: u32) -> ReturnOutcome {
-    let _ = instr_pc;
+/// Returns from frames that `fast_return` leaves alone. The interpreter loop is the only caller,
+/// so without the attribute the compiler could copy all of this into it.
+#[inline(never)]
+pub(crate) fn return_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mut value: Value,
+) -> ReturnOutcome {
+    if let Some(outcome) = super::call::finish_round(vm, host, value) {
+        return outcome;
+    }
     if super::call::finish_invoked(vm) {
         return ReturnOutcome::Invoked(value);
     }

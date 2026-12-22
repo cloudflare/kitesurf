@@ -143,6 +143,27 @@ fn accessors_stay_on_the_fast_path() {
     );
 }
 
+/// A site reads the entry of an own accessor directly. With more than eight names that needs an
+/// index, and functions create some of theirs only when somebody asks for them.
+#[test]
+fn own_accessors_are_found_in_every_kind_of_object() {
+    let source = "(() => {
+        const bad = [], getter = { get() { return 'got by ' + typeof this }, configurable: true };
+        const large = () => { const o = {}; for (let i = 0; i < 20; i++) o['k' + i] = i; return o };
+        const makers = [() => ({}), large, () => [1], () => function f() {}, () => () => 1, () => class {},
+            () => new Map, () => /r/, () => new Error('e'), () => Object.create({ p: 1, name: 2 })];
+        for (const name of ['p', 'name']) for (const make of makers) {
+            const o = make(), site = eval('(o) => o.' + name);
+            Object.defineProperty(o, name, getter);
+            const expected = 'got by ' + typeof o;
+            for (let i = 0; i < 4; i++) if (site(o) !== expected) bad.push([name, make, i, site(o)].join(' '));
+            delete o[name]; o.other = 1; Object.defineProperty(o, name, { value: 'data' });
+            for (let i = 0; i < 2; i++) if (site(o) !== 'data') bad.push([name, make, 'after', site(o)].join(' '));
+        }
+        return bad.join('; ') })()";
+    assert_eq!(crate::eval_fresh(source).expect("own accessors"), "");
+}
+
 #[test]
 fn one_site_serves_accessors_and_data() {
     let setup = "class A { constructor() { this.v = 1 } get x() { return this.v } } \

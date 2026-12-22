@@ -117,6 +117,6 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 
 /// The cursor stays valid while script runs between two calls, because it names the next entry
 /// by its insertion number and not by a position that a compaction could move.
-pub(super) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
+pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
     E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
 }

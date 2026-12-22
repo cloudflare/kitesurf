@@ -200,6 +200,40 @@ fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
     }
 }
 
+/// Lets the function in the top frame start over with `argc` new arguments. It writes its other
+/// registers before it reads them, so whatever the last call left there can stay.
+#[inline(always)]
+pub(super) fn rewind(vm: &mut Vm, argc: usize) {
+    let Some(frame) = vm.frames.last_mut() else {
+        return;
+    };
+    frame.pc = 0;
+    let (chunk, base) = (frame.chunk, frame.reg_base as usize);
+    #[cfg(test)]
+    let end = frame.reg_end as usize;
+    let entry = vm.chunks.get(chunk).map_or(Entry::default(), |it| it.entry);
+    let first_free = base + 1 + argc;
+    let first_local = base + 1 + entry.parameters();
+    if first_free < first_local {
+        clear(vm, first_free, first_local);
+    }
+    #[cfg(test)]
+    leave_garbage(vm, first_free.max(first_local), end);
+}
+
+/// Fills in the receiver and the arguments of the frame at `base`. Their number has to be known
+/// here, because a copy of any length leaves the compiled Wasm code and outlasts short functions.
+#[inline(always)]
+pub(super) fn pass<const N: usize>(vm: &mut Vm, base: usize, this: Value, args: [Value; N]) {
+    let registers = vm.regs.get_mut(base..).unwrap_or_default();
+    if let Some((receiver, rest)) = registers.split_first_mut()
+        && let Some(slots) = rest.first_chunk_mut()
+    {
+        *receiver = this;
+        *slots = args;
+    }
+}
+
 /// Pushes a frame for code that need not be the closure's own, as with the parameters of a
 /// generator. Code that is not loaded gets a frame too, and running that reports the error.
 pub(crate) fn push_frame(vm: &mut Vm, chunk: ChunkId, closure: ObjectId, place: Place) {

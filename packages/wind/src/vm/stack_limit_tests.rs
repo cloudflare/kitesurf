@@ -19,7 +19,7 @@ const CASES: &[(&str, &str)] = &[
     ),
     (
         "for-each",
-        r#"const f = () => { d++; [1].forEach(f); }; [1].forEach(f);"#,
+        r#"const l = [1]; const f = () => { d++; l.forEach(f); }; l.forEach(f);"#,
     ),
     (
         "map-for-each",

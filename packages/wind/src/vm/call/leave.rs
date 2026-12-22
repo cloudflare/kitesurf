@@ -10,13 +10,14 @@ use crate::value::{ChunkId, Value};
 use super::super::dispatch_cold::Pin;
 use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_SAMPLED, FRAME_IS_SUPER, NO_RESULT,
+    FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_SUPER, NO_RESULT,
 };
 use super::super::{Vm, exception, upvalue};
 use super::{chunk_is_derived_ctor, instance};
 
-/// Frames that return to Rust. The loop ends with them.
-const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR;
+/// Frames that return to Rust, where the loop ends, and those of built-ins that go on with the
+/// next element. Neither has a register that waits for the value.
+const LEAVES_LOOP: u16 = FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ROUND;
 
 /// Returns `value` to a caller in the same loop. `false` leaves everything as it was, and
 /// `return_value` takes over.
