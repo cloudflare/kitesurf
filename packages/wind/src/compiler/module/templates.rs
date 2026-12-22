@@ -4,8 +4,11 @@
 
 //! Template literal and tagged-template lowering.
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -44,6 +47,9 @@ impl<'a> Compiler<'a> {
                     let mark = self.temp_mark();
                     let rhs = self.alloc_temp(span)?;
                     self.compile_expr_to(*expr, rhs)?;
+                    if !self.is_primitive(*expr) {
+                        self.emit_template_primitive(rhs, span);
+                    }
                     if first {
                         self.emit_undefined(dst, span);
                         first = false;
@@ -54,6 +60,72 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Converts an object as a string conversion would, before any other code can change it.
+    /// An addition would prefer `valueOf`, which gives a date library's objects their number.
+    pub(crate) fn emit_template_primitive(&mut self, reg: u8, span: Span) {
+        self.emit_ext(ExtOp::ToPropertyKey, u16::from(reg), u32::from(reg), span);
+    }
+
+    /// The last part that can change an object, so every object before it is converted early.
+    /// Joining all parts at once is faster, and right as long as the later ones only read.
+    pub(crate) fn last_template_effect(&self, parts: &[TemplatePart]) -> Option<usize> {
+        parts
+            .iter()
+            .rposition(|part| matches!(part, TemplatePart::Expr(expr) if !self.only_reads(*expr)))
+    }
+
+    pub(crate) fn is_primitive(&self, expr: ExprId) -> bool {
+        matches!(
+            self.arena.expr(unwrap_paren(self.arena, expr)).kind,
+            ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::Boolean(_)
+                | ExprKind::Null
+                | ExprKind::Template { .. }
+                | ExprKind::Unary { .. }
+                | ExprKind::Update { .. }
+                | ExprKind::Binary { .. }
+        )
+    }
+
+    /// Whether `expr` neither calls nor assigns anything. A getter can still do both, but nearly
+    /// every template reads properties, and hardly any has a getter with such effects.
+    fn only_reads(&self, expr: ExprId) -> bool {
+        let mut pending: SmallVec<[ExprId; 8]> = smallvec![expr];
+        while let Some(expr) = pending.pop() {
+            match self.arena.expr(expr).kind {
+                ExprKind::Identifier(_)
+                | ExprKind::This
+                | ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::Boolean(_)
+                | ExprKind::Null => {}
+                ExprKind::Paren { inner } => pending.push(inner),
+                ExprKind::Unary { op, arg } if op != UnaryOp::Delete => pending.push(arg),
+                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                    pending.extend([left, right]);
+                }
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } => pending.extend([test, consequent, alternate]),
+                ExprKind::Member {
+                    object, property, ..
+                } => {
+                    pending.push(object);
+                    if let MemberProp::Expr(key) = property {
+                        pending.push(key);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     pub(crate) fn emit_tagged_template(

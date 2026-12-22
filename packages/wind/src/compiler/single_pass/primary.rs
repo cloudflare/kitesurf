@@ -452,14 +452,21 @@ impl<'a> Compiler<'a> {
         let (arena, strings) = (self.arena, self.strings);
         let mark = self.temp_mark();
         let start = self.alloc_temps(count as u16, span)?;
-        for (index, part) in arena.template_parts(parts).iter().enumerate() {
+        let items = arena.template_parts(parts);
+        let last_effect = self.last_template_effect(items);
+        for (index, part) in items.iter().enumerate() {
             let target = start + index as u8;
             match part {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
                     self.emit_string_units(target, strings.units(id), span)?;
                 }
-                TemplatePart::Expr(expr) => self.compile_expr_to(*expr, target)?,
+                TemplatePart::Expr(expr) => {
+                    self.compile_expr_to(*expr, target)?;
+                    if last_effect.is_some_and(|last| index < last) && !self.is_primitive(*expr) {
+                        self.emit_template_primitive(target, span);
+                    }
+                }
             }
         }
         let payload = u32::from(start) | (u32::from(count as u8) << 8);
