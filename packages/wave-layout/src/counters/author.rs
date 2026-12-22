@@ -69,6 +69,30 @@ impl<'a> AuthorCounterStyles<'a> {
         format!("{}{text}{}", style.prefix, style.suffix)
     }
 
+    /// Add every character that `format` can return for `name`. Fonts are requested before layout
+    /// counts anything, when the value is not known yet.
+    pub(crate) fn add_symbols(&mut self, name: &Atom, chars: &mut FxHashSet<char>) {
+        let mut tried = FxHashSet::default();
+        let mut current = name.clone();
+        while &*current != "decimal" && tried.insert(current.clone()) {
+            let style = self.resolve(&current);
+            style.add_symbols(chars);
+            if style.formats_every_value() {
+                return;
+            }
+            current = style.fallback.clone();
+        }
+        chars.extend("-0123456789".chars());
+    }
+
+    /// Add every character that `format_marker` can return for `name`: as there, the affixes of
+    /// a fallback style never show.
+    pub(crate) fn add_marker_symbols(&mut self, name: &Atom, chars: &mut FxHashSet<char>) {
+        self.add_symbols(name, chars);
+        let style = self.resolve(name);
+        chars.extend(style.prefix.chars().chain(style.suffix.chars()));
+    }
+
     fn read_rule<R>(&self, name: &Atom, read: impl FnOnce(&CounterStyleRule) -> R) -> Option<R> {
         self.doc?.with_counter_style_rule(name, read)
     }
@@ -285,6 +309,31 @@ impl ResolvedStyle {
         }
     }
 
+    fn add_symbols(&self, chars: &mut FxHashSet<char>) {
+        match self.algorithm {
+            Algorithm::Additive => {
+                chars.extend(self.additive.iter().flat_map(|(_, symbol)| symbol.chars()));
+            }
+            _ => chars.extend(self.symbols.iter().flat_map(|symbol| symbol.chars())),
+        }
+        if self.pad.0 > 0 {
+            chars.extend(self.pad.1.chars());
+        }
+        if !self.is_unsigned() {
+            chars.extend(self.negative.0.chars().chain(self.negative.1.chars()));
+        }
+    }
+
+    /// Whether the fallback never formats a value. Past the length cap it still does, but no
+    /// real page counts that far.
+    fn formats_every_value(&self) -> bool {
+        self.ranges.is_empty() && matches!(self.algorithm, Algorithm::Cyclic | Algorithm::Numeric)
+    }
+
+    fn is_unsigned(&self) -> bool {
+        matches!(self.algorithm, Algorithm::Cyclic | Algorithm::Fixed(_))
+    }
+
     fn in_range(&self, value: i64) -> bool {
         if !self.ranges.is_empty() {
             let mut ranges = self.ranges.iter();
@@ -304,8 +353,7 @@ impl ResolvedStyle {
         if !self.in_range(value) {
             return None;
         }
-        let unsigned = matches!(self.algorithm, Algorithm::Cyclic | Algorithm::Fixed(_));
-        let signed = value < 0 && !unsigned;
+        let signed = value < 0 && !self.is_unsigned();
         let body = self.generate(if signed { -value } else { value })?;
         let (min_length, pad_symbol) = &self.pad;
         let mut text = String::new();

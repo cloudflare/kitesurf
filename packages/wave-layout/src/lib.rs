@@ -15,6 +15,7 @@ pub mod fragment;
 pub mod geometry;
 #[cfg(test)]
 mod lookup_steps;
+pub mod marker_chars;
 pub mod query;
 mod query_ext;
 pub mod round_grid;

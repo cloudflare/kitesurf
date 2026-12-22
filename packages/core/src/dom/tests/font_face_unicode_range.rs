@@ -6,6 +6,8 @@ use crate::wave_doc::{PendingFontFace, WaveDoc};
 use html5ever::local_name;
 use wave_dom::{Document, NamespaceId, Viewport};
 
+mod markers;
+
 const FONT_URL: &str = "https://fonts.test/subset";
 
 struct FontDoc {
