@@ -265,7 +265,7 @@ export const MATH_EXCLUSIVE =
 const MONO_FACE = /(?:monospace|font-mono|DM(?:%20|\+|\s)+Mono)/i;
 
 export function needsMono(html: string): boolean {
-  if (/<(pre|code|kbd|samp|tt|xmp|listing|plaintext)[\s/>]/i.test(html)) return true;
+  if (/<(pre|code|kbd|samp|tt|xmp|listing|plaintext|textarea)[\s/>]/i.test(html)) return true;
   if (!MONO_FACE.test(html)) return false;
   return hasMonoStyleBlock(html) || hasMonoAttribute(html);
 }

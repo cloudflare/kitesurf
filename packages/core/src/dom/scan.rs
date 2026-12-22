@@ -1329,6 +1329,7 @@ impl TokenSink for ScanSink {
                         }
                     }
                     "textarea" if !xml_closed => {
+                        s.source.mono = true;
                         if s.is_xhtml {
                             TokenSinkResult::Continue
                         } else {
