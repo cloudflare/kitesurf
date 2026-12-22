@@ -517,22 +517,22 @@ fn mark_ephemeron_map(
 }
 
 fn prune_weak_collections(heap: &mut Heap, marks: &Marks) {
-    for (_, data) in heap.weak_maps.iter_live_mut() {
+    heap.weak_maps.for_each_live_mut(|_, data| {
         data.entries.retain(|&key, _| is_marked_value(marks, key));
-    }
-    for (_, data) in heap.weak_sets.iter_live_mut() {
+    });
+    heap.weak_sets.for_each_live_mut(|_, data| {
         data.entries.retain(|&value| is_marked_value(marks, value));
-    }
+    });
 }
 
 fn clear_weak_refs(heap: &mut Heap, marks: &Marks) {
-    for (_, data) in heap.weak_refs.iter_live_mut() {
+    heap.weak_refs.for_each_live_mut(|_, data| {
         if let Some(target) = data.target
             && !is_marked_value(marks, target)
         {
             data.target = None;
         }
-    }
+    });
 }
 
 fn expire_finalization_registries(heap: &mut Heap, marks: &Marks, registries: &[ObjectId]) {
@@ -540,22 +540,27 @@ fn expire_finalization_registries(heap: &mut Heap, marks: &Marks, registries: &[
         .retain(|&registry| is_marked_value(marks, registry));
     for &registry in registries {
         let index = payload_index(&heap.header(registry));
-        let Some(data) = heap.finalization_registries.get_raw_mut(index) else {
-            continue;
-        };
-        for cell in data.registrations.iter_mut().chain(&mut data.ready) {
-            if !is_marked_value(marks, cell.unregister_token) {
-                cell.unregister_token = Value::UNDEFINED;
+        {
+            let Some(mut data) = heap.finalization_registries.get_raw_mut(index) else {
+                continue;
+            };
+            let data_ref: &mut crate::heap::FinalizationRegistryData = &mut data;
+            for cell in data_ref.registrations.iter_mut().chain(&mut data_ref.ready) {
+                if !is_marked_value(marks, cell.unregister_token) {
+                    cell.unregister_token = Value::UNDEFINED;
+                }
             }
+            let mut ready = core::mem::take(&mut data_ref.ready);
+            data_ref.registrations.retain_mut(|cell| {
+                if is_marked_value(marks, cell.target) {
+                    return true;
+                }
+                cell.target = Value::UNDEFINED;
+                ready.push_back(*cell);
+                false
+            });
+            data_ref.ready = ready;
         }
-        data.registrations.retain_mut(|cell| {
-            if is_marked_value(marks, cell.target) {
-                return true;
-            }
-            cell.target = Value::UNDEFINED;
-            data.ready.push_back(*cell);
-            false
-        });
         heap.queue_finalization_cleanup(registry);
     }
 }
@@ -688,7 +693,7 @@ fn sweep_strings(heap: &mut Heap, marks: &Marks) -> usize {
     doomed.len()
 }
 
-fn sweep_arena<T>(arena: &mut Arena<T>, marks: &BitSet) -> usize {
+fn sweep_arena<T: crate::heap::BufferBytes>(arena: &mut Arena<T>, marks: &BitSet) -> usize {
     let doomed: Vec<u32> = arena
         .iter_live()
         .filter(|(raw, _)| !marks.test(*raw))
@@ -723,7 +728,7 @@ impl Heap {
     /// The queue is weak: a collection drops registries that died before their job ran.
     pub(crate) fn queue_finalization_cleanup(&mut self, registry: ObjectId) {
         let index = payload_index(&self.header(registry));
-        let Some(data) = self.finalization_registries.get_raw_mut(index) else {
+        let Some(mut data) = self.finalization_registries.get_raw_mut(index) else {
             return;
         };
         if data.queued || data.ready.is_empty() {

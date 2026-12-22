@@ -95,6 +95,17 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
     data.iter().map(|&value| Value::from_f64(value)).collect()
 }
 
+impl super::arena::BufferBytes for ElementsKind {
+    fn buffer_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
+            Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
+            Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
+            Self::Sparse(map) => map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1),
+        }
+    }
+}
 impl ElementsKind {
     /// Returns the dense length or sparse entry count.
     #[inline(always)]
@@ -368,8 +379,17 @@ impl ElementsArena {
 
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
-    pub fn get_mut(&mut self, id: ElementsId) -> Option<&mut ElementsKind> {
+    pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
         self.slots.get_raw_mut(id.raw())
+    }
+
+    /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
+    #[inline(always)]
+    pub fn get_mut_same_bytes(
+        &mut self,
+        id: ElementsId,
+    ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.slots.get_raw_mut_same_bytes(id.raw())
     }
 
     /// Frees the elements buffer at `id`.
@@ -382,6 +402,16 @@ impl ElementsArena {
         self.slots.live_len()
     }
 
+    /// Returns the tracked buffer bytes of every live elements buffer.
+    pub fn buffer_bytes(&self) -> usize {
+        self.slots.buffer_bytes()
+    }
+
+    /// Returns `true` when the tracked total equals the sum over live buffers.
+    pub fn accounting_exact(&self) -> bool {
+        self.slots.accounting_exact()
+    }
+
     /// Reads an element from the buffer at `id`.
     #[inline(always)]
     pub fn get_elem(&self, id: ElementsId, index: u32) -> Option<Value> {
@@ -391,7 +421,7 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(kind) = self.get_mut(id) else {
+        let Some(mut kind) = self.get_mut(id) else {
             return false;
         };
         kind.set(index, value);
@@ -415,14 +445,14 @@ impl ElementsArena {
     /// Promotes the buffer at `id` to `PackedF64` when possible.
     pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
         self.get_mut(id)
-            .map(ElementsKind::promote_to_f64)
+            .map(|mut kind| kind.promote_to_f64())
             .unwrap_or(false)
     }
 
     /// Promotes the buffer at `id` to `PackedValues` when possible.
     pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
         self.get_mut(id)
-            .map(ElementsKind::promote_to_values)
+            .map(|mut kind| kind.promote_to_values())
             .unwrap_or(false)
     }
 }

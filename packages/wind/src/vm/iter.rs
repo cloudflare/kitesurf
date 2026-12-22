@@ -400,7 +400,7 @@ fn saved_meta(saved: &[Value]) -> GenMeta {
     GenMeta { pc: saved_get(saved, META_PC).as_i32().unwrap_or(0).max(0) as u32, reg: saved_get(saved, META_REG).as_i32().unwrap_or(0) as u16, yielded: saved_get(saved, META_YIELDED), delegate: saved_get(saved, META_DELEGATE), next: saved_get(saved, META_NEXT), yieldstar: saved_get(saved, META_YIELDSTAR).as_bool().unwrap_or(false), initial: saved_get(saved, META_INITIAL).as_bool().unwrap_or(false), awaiting, phase }
 }
 fn set_saved_slot(vm: &mut Vm, payload: u32, index: usize, value: Value) {
-    if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         if data.saved.len() < GEN_META { data.saved.resize(GEN_META, Value::UNDEFINED); }
         data.saved[index] = value;
     }
@@ -522,7 +522,7 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
     let saved = encode_saved(frame.closure, frame.argc, meta, &regs);
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     let payload = vm.heap.header(gen_id).payload as u32;
-    if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         data.state = GeneratorState::SuspendedYield;
         data.saved = saved;
         data.saved_upvalues = saved_upvalues;
@@ -669,7 +669,7 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     let Some(closure_id) = saved_get(&old, META_CLOSURE).as_object() else { return ExtOutcome::Unhandled; };
     let saved = encode_saved(closure_id, saved_argc(&old), saved_meta(&old), &regs);
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
-    if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         data.saved = saved;
         data.saved_upvalues = saved_upvalues;
     }
@@ -733,7 +733,7 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base);
     if let Some(gen_id) = gen_value.as_object() {
         let payload = vm.heap.header(gen_id).payload as u32;
-        if let Some(data) = vm.heap.generators.get_raw_mut(payload) { data.saved_upvalues = saved_upvalues; }
+        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) { data.saved_upvalues = saved_upvalues; }
     }
     vm.root_temp(gen_value);
     crate::vm::call::pop_frame_cleanup(vm, frame);
@@ -747,7 +747,7 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
 }
 
 pub(super) fn complete_generator(vm: &mut Vm, payload: u32) {
-    if let Some(d) = vm.heap.generators.get_raw_mut(payload) {
+    if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Completed;
         d.saved.clear();
         d.saved_upvalues.clear();
@@ -854,7 +854,7 @@ pub(super) fn resume_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, g
     let regs_len = chunk_max_regs(vm, chunk).max(regs_slice.len()).max(1);
     vm.regs.resize(base + regs_len, Value::UNDEFINED);
     vm.regs[base..base + regs_slice.len()].copy_from_slice(regs_slice);
-    let saved_upvalues = if let Some(d) = vm.heap.generators.get_raw_mut(payload) {
+    let saved_upvalues = if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::Executing;
         d.saved.clear();
         core::mem::take(&mut d.saved_upvalues)
@@ -907,7 +907,7 @@ fn pending_result(vm: &mut Vm, _payload: u32, saved: &[Value]) -> Result<Value, 
     gen_result(vm, yielded, false)
 }
 fn suspend_delegate(vm: &mut Vm, payload: u32, result: Value) -> Value {
-    if let Some(d) = vm.heap.generators.get_raw_mut(payload) {
+    if let Some(mut d) = vm.heap.generators.get_raw_mut(payload) {
         d.state = GeneratorState::SuspendedYield;
         if d.saved.len() < GEN_META { d.saved.resize(GEN_META, Value::UNDEFINED); }
         d.saved[META_YIELDED] = result; d.saved[META_INITIAL] = Value::FALSE; d.saved[META_YIELDSTAR] = Value::TRUE;

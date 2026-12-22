@@ -92,6 +92,19 @@ pub(crate) struct OrderedTable<E> {
     side: Option<Box<Side>>,
 }
 
+impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
+    fn buffer_bytes(&self) -> usize {
+        let entries = self.entries.capacity() * core::mem::size_of::<E>();
+        match &self.side {
+            Some(side) => {
+                entries
+                    + side.index.capacity() * (core::mem::size_of::<Slot>() + 1)
+                    + side.seqs.capacity() * core::mem::size_of::<u64>()
+            }
+            None => entries,
+        }
+    }
+}
 impl<E: Entry> OrderedTable<E> {
     pub(crate) fn len(&self) -> usize {
         self.live as usize

@@ -4,34 +4,108 @@
 
 //! One-based slot arena with free-list reuse shared by all data arenas.
 
-use core::num::NonZeroU32;
+use core::ops::{Deref, DerefMut};
+
+/// Owned buffers held by a value stored in an arena slot.
+/// The collector adds this to the heap live bytes so garbage with large buffers triggers GC.
+pub trait BufferBytes {
+    /// Bytes of heap storage owned outside the slot itself.
+    fn buffer_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Mutable arena slot handle that updates the arena's buffer total when it is dropped.
+pub struct ArenaMut<'a, T: BufferBytes> {
+    slot: &'a mut T,
+    bytes: &'a mut usize,
+    before: usize,
+}
+
+impl<T: BufferBytes> Deref for ArenaMut<'_, T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        self.slot
+    }
+}
+
+impl<T: BufferBytes> DerefMut for ArenaMut<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        self.slot
+    }
+}
+
+impl<T: BufferBytes> Drop for ArenaMut<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let after = self.slot.buffer_bytes();
+        *self.bytes = self.bytes.saturating_sub(self.before) + after;
+    }
+}
+
+/// Mutable arena slot handle for a change that does not alter the buffer bytes.
+pub struct ArenaMutFixed<'a, T: BufferBytes> {
+    slot: &'a mut T,
+    #[cfg(debug_assertions)]
+    before: usize,
+}
+
+impl<T: BufferBytes> Deref for ArenaMutFixed<'_, T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        self.slot
+    }
+}
+
+impl<T: BufferBytes> DerefMut for ArenaMutFixed<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        self.slot
+    }
+}
+
+impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(self.slot.buffer_bytes(), self.before);
+    }
+}
 
 /// One-based slot arena for GC-managed data with free-list reuse.
 #[derive(Clone, Debug)]
-pub struct Arena<T> {
+pub struct Arena<T: BufferBytes> {
     slots: Vec<Option<T>>,
     free: Vec<u32>,
     live: usize,
+    bytes: usize,
 }
 
-impl<T> Default for Arena<T> {
+impl<T: BufferBytes> Default for Arena<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> Arena<T> {
+impl<T: BufferBytes> Arena<T> {
     /// Creates an arena with reserved slot zero.
     pub fn new() -> Self {
         Self {
             slots: vec![None],
             free: Vec::new(),
             live: 0,
+            bytes: 0,
         }
     }
 
     /// Allocates a slot and returns its one-based raw index.
     pub fn alloc_raw(&mut self, value: T) -> u32 {
+        self.bytes += value.buffer_bytes();
         if let Some(raw) = self.free.pop()
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
@@ -45,9 +119,9 @@ impl<T> Arena<T> {
     }
 
     /// Allocates a slot and returns its nonzero one-based index.
-    pub fn alloc_id(&mut self, value: T) -> NonZeroU32 {
+    pub fn alloc_id(&mut self, value: T) -> core::num::NonZeroU32 {
         let raw = self.alloc_raw(value);
-        NonZeroU32::new(raw).expect("arena slots are one-based")
+        core::num::NonZeroU32::new(raw).expect("arena slots are one-based")
     }
 
     /// Borrows the live slot at `raw`.
@@ -56,16 +130,37 @@ impl<T> Arena<T> {
         self.slots.get(raw as usize)?.as_ref()
     }
 
-    /// Mutably borrows the live slot at `raw`.
+    /// Mutably borrows the live slot at `raw` and tracks its buffer bytes when the handle drops.
     #[inline]
-    pub fn get_raw_mut(&mut self, raw: u32) -> Option<&mut T> {
-        self.slots.get_mut(raw as usize)?.as_mut()
+    pub fn get_raw_mut(&mut self, raw: u32) -> Option<ArenaMut<'_, T>> {
+        let Self { slots, bytes, .. } = self;
+        let slot = slots.get_mut(raw as usize)?.as_mut()?;
+        let before = slot.buffer_bytes();
+        Some(ArenaMut {
+            slot,
+            bytes,
+            before,
+        })
+    }
+
+    /// Mutably borrows a live slot whose buffer bytes stay the same.
+    #[inline]
+    pub fn get_raw_mut_same_bytes(&mut self, raw: u32) -> Option<ArenaMutFixed<'_, T>> {
+        let slot = self.slots.get_mut(raw as usize)?.as_mut()?;
+        #[cfg(debug_assertions)]
+        let before = slot.buffer_bytes();
+        Some(ArenaMutFixed {
+            slot,
+            #[cfg(debug_assertions)]
+            before,
+        })
     }
 
     /// Frees the live slot at `raw` and returns its value.
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
         let slot = self.slots.get_mut(raw as usize)?;
         let value = slot.take()?;
+        self.bytes = self.bytes.saturating_sub(value.buffer_bytes());
         self.live = self.live.saturating_sub(1);
         self.free.push(raw);
         Some(value)
@@ -89,6 +184,26 @@ impl<T> Arena<T> {
         self.live == 0
     }
 
+    /// Returns the tracked buffer bytes of every live slot.
+    #[inline]
+    pub fn buffer_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recomputes the buffer bytes by scanning live slots; used by the accounting check.
+    pub fn recompute_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .map(BufferBytes::buffer_bytes)
+            .sum()
+    }
+
+    /// Returns `true` when the tracked total equals the sum over live slots.
+    pub fn accounting_exact(&self) -> bool {
+        self.recompute_bytes() == self.bytes
+    }
+
     /// Iterates live slots with their raw indices.
     pub fn iter_live(&self) -> impl Iterator<Item = (u32, &T)> {
         self.slots
@@ -97,11 +212,16 @@ impl<T> Arena<T> {
             .filter_map(|(raw, slot)| slot.as_ref().map(|value| (raw as u32, value)))
     }
 
-    /// Mutably iterates live slots with their raw indices.
-    pub fn iter_live_mut(&mut self) -> impl Iterator<Item = (u32, &mut T)> {
-        self.slots
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(raw, slot)| slot.as_mut().map(|value| (raw as u32, value)))
+    /// Runs `f` on every live slot and keeps the buffer total exact.
+    pub fn for_each_live_mut(&mut self, mut f: impl FnMut(u32, &mut T)) {
+        for (raw, slot) in self.slots.iter_mut().enumerate() {
+            let Some(value) = slot.as_mut() else {
+                continue;
+            };
+            let before = value.buffer_bytes();
+            f(raw as u32, value);
+            let after = value.buffer_bytes();
+            self.bytes = self.bytes.saturating_sub(before) + after;
+        }
     }
 }

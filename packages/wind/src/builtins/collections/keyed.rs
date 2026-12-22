@@ -33,12 +33,14 @@ fn locate<E: Entry>(heap: &mut Heap, payload: u32, key: Value) -> Option<Place> 
 }
 
 fn build_index<E: Entry>(heap: &mut Heap, payload: u32) {
-    let Some(slot) = E::arena_mut(heap).get_raw_mut(payload) else {
-        return;
+    let mut table = {
+        let Some(mut slot) = E::arena_mut(heap).get_raw_mut(payload) else {
+            return;
+        };
+        core::mem::take(&mut *slot)
     };
-    let mut table = core::mem::take(slot);
     table.build_index(|key| hash_value(key, heap));
-    if let Some(slot) = E::arena_mut(heap).get_raw_mut(payload) {
+    if let Some(mut slot) = E::arena_mut(heap).get_raw_mut(payload) {
         *slot = table;
     }
 }
@@ -67,12 +69,19 @@ fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
         build_index::<E>(heap, payload);
         hash = Some(hash_value(entry.key(), heap));
     }
-    let Some(table) = E::arena_mut(heap).get_raw_mut(payload) else {
-        return;
-    };
     match at {
-        Some(at) => table.update(at, entry),
-        None => table.push(entry, hash),
+        Some(at) => {
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut_same_bytes(payload) else {
+                return;
+            };
+            table.update(at, entry);
+        }
+        None => {
+            let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload) else {
+                return;
+            };
+            table.push(entry, hash);
+        }
     }
 }
 
@@ -87,7 +96,7 @@ pub(super) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
 pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let heap = &mut vm.heap;
     if let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key)
-        && let Some(table) = E::arena_mut(heap).get_raw_mut(payload)
+        && let Some(mut table) = E::arena_mut(heap).get_raw_mut(payload)
     {
         table.remove(at, hash);
         return true;
@@ -96,7 +105,7 @@ pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
 }
 
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {
-    if let Some(table) = E::arena_mut(&mut vm.heap).get_raw_mut(payload) {
+    if let Some(mut table) = E::arena_mut(&mut vm.heap).get_raw_mut(payload) {
         table.clear();
     }
 }

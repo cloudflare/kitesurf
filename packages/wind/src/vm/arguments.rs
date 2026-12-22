@@ -73,7 +73,7 @@ pub(crate) fn clear_mapping(vm: &mut Vm, id: ObjectId, index: u32) {
     if header.kind != ObjectKind::Arguments {
         return;
     }
-    if let Some(data) = vm.heap.arguments.get_raw_mut(header.payload as u32)
+    if let Some(mut data) = vm.heap.arguments.get_raw_mut(header.payload as u32)
         && let Some(slot) = data.map.get_mut(index as usize)
     {
         *slot = None;

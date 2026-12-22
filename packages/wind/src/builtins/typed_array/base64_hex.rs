@@ -416,7 +416,7 @@ fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> crate::builtins::R<Value> {
 
 fn write_uint8(vm: &mut Vm, parts: &ViewParts, bytes: &[u8]) -> crate::builtins::R<()> {
     let start = parts.view.byte_offset as usize;
-    let data = buffer_mut(vm, parts.buf)?;
+    let mut data = buffer_mut(vm, parts.buf)?;
     let end = start + bytes.len();
     if end > data.bytes.len() {
         return Err(te("TypedArray view is out of bounds"));

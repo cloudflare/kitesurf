@@ -299,7 +299,7 @@ fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
     let Some(elements) = header.elements else {
         return false;
     };
-    let Some(kind) = vm.heap.elements.get_mut(elements) else {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
         return false;
     };
     let changed = kind.get(index).is_some();
@@ -307,7 +307,7 @@ fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
         return false;
     }
     kind.promote_to_values();
-    match kind {
+    match &mut *kind {
         ElementsKind::PackedValues(data) => {
             if let Some(slot) = data.get_mut(index as usize) {
                 *slot = Value::EMPTY;
@@ -390,10 +390,12 @@ fn write_descriptor(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &PropDesc) -> R
         return Ok(());
     }
     let raw = ensure_dict(vm, id)?;
-    let Some(dict) = vm.heap.dicts.get_raw_mut(raw) else {
-        return Err(type_error("invalid dictionary object"));
-    };
-    dict.insert(atom, flags, value, setter);
+    {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
+            return Err(type_error("invalid dictionary object"));
+        };
+        dict.insert(atom, flags, value, setter);
+    }
     let header = vm.heap.header(id);
     if header.flags & FLAG_IS_PROTO != 0 {
         vm.heap.shapes.bump_proto_for_object(id);

@@ -48,7 +48,7 @@ fn cleanup_registry(vm: &mut Vm, host: Host<'_>, payload: u32, callback: Value) 
             .heap
             .finalization_registries
             .get_raw_mut(payload)
-            .and_then(|data| data.ready.pop_front())
+            .and_then(|mut data| data.ready.pop_front())
         else {
             break;
         };
@@ -62,7 +62,7 @@ fn run_cleanup_job(vm: &mut Vm, host: Host<'_>, job: Value) -> R<()> {
         return Ok(());
     };
     let payload = vm.heap.header(registry).payload as u32;
-    if let Some(data) = vm.heap.finalization_registries.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.finalization_registries.get_raw_mut(payload) {
         data.queued = false;
     }
     let outcome = cleanup_registry(vm, host, payload, Value::UNDEFINED);

@@ -176,7 +176,7 @@ pub(crate) fn write_own_slot(
     let Some(raw) = vec_handle else {
         return Err(type_error("invalid property overflow buffer"));
     };
-    let Some(values) = vm.heap.overflows.get_raw_mut(raw) else {
+    let Some(mut values) = vm.heap.overflows.get_raw_mut(raw) else {
         return Err(type_error("invalid property overflow buffer"));
     };
     if values.len() <= overflow_index {
@@ -518,10 +518,10 @@ pub(crate) fn typed_array_set_numeric(
     if header.kind != ObjectKind::ArrayBuffer {
         return Ok(true);
     }
-    let Some(data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
+    let Some(mut data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
         return Ok(true);
     };
-    crate::builtins::typed_array_ops::set_elem(data, &view, index as u32, element)?;
+    crate::builtins::typed_array_ops::set_elem(&mut data, &view, index as u32, element)?;
     Ok(true)
 }
 fn get_index(
@@ -652,10 +652,13 @@ fn set_ordinary_index(
             }
             return Ok(false);
         }
-        if let Some(kind) = vm.heap.elements.get_mut(elements_id) {
+        {
+            let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements_id) else {
+                return Ok(true);
+            };
             kind.set(index, value);
-            bump_proto_if_needed(vm, id);
         }
+        bump_proto_if_needed(vm, id);
         return Ok(true);
     }
     let atom = vm.atoms.intern(&index.to_string());

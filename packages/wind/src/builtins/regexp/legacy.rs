@@ -142,7 +142,7 @@ fn add_accessor(vm: &mut Vm, ctor: Oid, name: &str, getter: NFn, setter: Option<
         V::UNDEFINED
     };
     let raw = vm.heap.header(ctor).aux;
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
         dict.insert(atom, ACCESSOR, get_fn, set_fn);
     }
 }
@@ -267,7 +267,7 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
     let canonical = regexp_flags_to_string(bits);
     let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
     let raw = vm.heap.header(id).payload as u32;
-    if let Some(data) = vm.heap.regexps.get_raw_mut(raw) {
+    if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
         data.source = source;
         data.flags = canonical_id;
         data.flags_bits = u32::from(bits.0);

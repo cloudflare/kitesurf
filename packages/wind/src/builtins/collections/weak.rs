@@ -83,7 +83,7 @@ pub(super) fn set_dict_entry(
     value: Value,
 ) {
     if let Some(raw) = dict_raw(vm, id)
-        && let Some(dict) = vm.heap.dicts.get_raw_mut(raw)
+        && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
     {
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
@@ -100,7 +100,7 @@ pub(super) fn get_dict_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value>
 
 pub(super) fn update_dict_value(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) {
     if let Some(raw) = dict_raw(vm, id)
-        && let Some(dict) = vm.heap.dicts.get_raw_mut(raw)
+        && let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
         && let Some(entry) = dict.get_mut(atom)
     {
         entry.value = value;
@@ -326,7 +326,7 @@ fn weak_key_error() -> crate::error::JsError {
 }
 
 pub(super) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
-    if let Some(data) = vm.heap.weak_maps.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.weak_maps.get_raw_mut(payload) {
         data.entries.insert(key, value);
     }
 }
@@ -454,7 +454,7 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
         return Ok(FALSE);
     }
     let data = vm.heap.weak_maps.get_raw_mut(payload);
-    let removed = data.and_then(|data| data.entries.remove(&key));
+    let removed = data.and_then(|mut data| data.entries.remove(&key));
     Ok(bool_value(removed.is_some()))
 }
 
@@ -491,7 +491,7 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn add_weak_set_value(vm: &mut Vm, payload: u32, value: Value) {
-    if let Some(data) = vm.heap.weak_sets.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.weak_sets.get_raw_mut(payload) {
         data.entries.insert(value);
     }
 }
@@ -541,7 +541,7 @@ fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
     }
     let data = vm.heap.weak_sets.get_raw_mut(payload);
     Ok(bool_value(
-        data.is_some_and(|data| data.entries.remove(&value)),
+        data.is_some_and(|mut data| data.entries.remove(&value)),
     ))
 }
 
@@ -631,7 +631,7 @@ fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value])
     if !token.is_undefined() && !can_be_held_weakly(vm, token) {
         return Err(err(ErrorKind::TypeError, "Invalid unregisterToken"));
     }
-    if let Some(data) = vm.heap.finalization_registries.get_raw_mut(payload) {
+    if let Some(mut data) = vm.heap.finalization_registries.get_raw_mut(payload) {
         data.registrations.push(FinalizationRegistration {
             target,
             held,
@@ -652,7 +652,7 @@ fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value
     if !can_be_held_weakly(vm, token) {
         return Err(err(ErrorKind::TypeError, "Invalid unregisterToken"));
     }
-    let Some(data) = vm.heap.finalization_registries.get_raw_mut(payload) else {
+    let Some(mut data) = vm.heap.finalization_registries.get_raw_mut(payload) else {
         return Ok(FALSE);
     };
     let before = data.registrations.len() + data.ready.len();

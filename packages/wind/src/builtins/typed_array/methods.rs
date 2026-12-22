@@ -499,8 +499,8 @@ fn store_current(vm: &mut Vm, this: Value, index: u32, element: TypedElement) ->
             return Ok(());
         }
     }
-    let data = buffer_mut(vm, parts.buf)?;
-    let _ = typed_array_ops::set_elem(data, &parts.view, index, element)?;
+    let mut data = buffer_mut(vm, parts.buf)?;
+    let _ = typed_array_ops::set_elem(&mut data, &parts.view, index, element)?;
     Ok(())
 }
 
@@ -686,7 +686,7 @@ pub(super) fn ta_sort(
         return Err(te("immutable ArrayBuffer"));
     }
     if comparator.is_undefined() {
-        typed_array_ops::sort_numeric(buffer_mut(vm, parts.buf)?, &parts.view)?;
+        typed_array_ops::sort_numeric(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
         return Ok(this);
     }
     with_roots(vm, |vm| {
@@ -714,7 +714,7 @@ pub(super) fn ta_to_sorted(
         let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
         let result = alloc_ta_filled(vm, parts.kind, parts.proto, &elems)?;
         let next = resolve_ta(vm, result)?;
-        typed_array_ops::sort_numeric(buffer_mut(vm, next.buf)?, &next.view)?;
+        typed_array_ops::sort_numeric(&mut *buffer_mut(vm, next.buf)?, &next.view)?;
         return Ok(result);
     }
     if !is_callable(vm, comparator) {

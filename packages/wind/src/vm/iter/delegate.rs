@@ -154,7 +154,7 @@ pub(super) fn suspend_await(
     let outcome = {
         let marker = array_from_values(vm, &[value]);
         vm.root_temp(marker);
-        if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
             if data.saved.len() < GEN_META {
                 data.saved.resize(GEN_META, Value::UNDEFINED);
             }
@@ -280,7 +280,7 @@ fn yield_delegate(
     vm.root_temp(value);
     let outcome = (|| {
         let result = delegate_yield_result(vm, value)?;
-        if let Some(data) = vm.heap.generators.get_raw_mut(payload) {
+        if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
             if data.saved.len() < GEN_META {
                 data.saved.resize(GEN_META, Value::UNDEFINED);
             }

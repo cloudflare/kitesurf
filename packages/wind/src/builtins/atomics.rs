@@ -205,7 +205,7 @@ fn read_raw(vm: &Vm, target: &Target, index: usize) -> R<u64> {
 
 fn write_raw(vm: &mut Vm, target: &Target, index: usize, raw: u64) -> R<()> {
     let header = vm.heap.header(target.buffer);
-    let data = vm
+    let mut data = vm
         .heap
         .array_buffers
         .get_raw_mut(header.payload as u32)

@@ -25,7 +25,7 @@ fn err(kind: ErrorKind, message: &str) -> crate::error::JsError {
 #[rustfmt::skip]
 fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {
     let existing = vm.heap.elements_of(id);
-    if let Some(e) = existing { if let Some(kind) = vm.heap.elements.get_mut(e) { kind.make_sparse(len); } }
+    if let Some(e) = existing { if let Some(mut kind) = vm.heap.elements.get_mut(e) { kind.make_sparse(len); } }
     else { let e = vm.heap.alloc_elements(ElementsKind::Empty.into_sparse(len)); let mut h = vm.heap.header(id); h.elements = Some(e); vm.heap.set_header(id, &h); }
     bump_proto(vm, id);
 }
@@ -36,11 +36,11 @@ pub(super) fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) {
     if len > MAX_ARRAY_LEN { sparse_for_length(vm, id, len); return; }
     let mut h = vm.heap.header(id);
     let elements = match h.elements { Some(e) => e, None => { let e = vm.heap.alloc_elements(ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])); h.elements = Some(e); vm.heap.set_header(id, &h); bump_proto(vm, id); return; } };
-    if let Some(kind) = vm.heap.elements.get_mut(elements) {
-        match kind {
+    if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
+        match &mut *kind {
             ElementsKind::Sparse(map) => { let mut data = vec![Value::EMPTY; len as usize]; for (k, &v) in map.iter().filter(|(k, _)| **k < len) { data[*k as usize] = v; } *kind = ElementsKind::PackedValues(data); }
             ElementsKind::PackedValues(data) => fit_array_values(data, len),
-            _ => { kind.promote_to_values(); if let ElementsKind::PackedValues(data) = kind { fit_array_values(data, len); } }
+            _ => { kind.promote_to_values(); if let ElementsKind::PackedValues(data) = &mut *kind { fit_array_values(data, len); } }
         }
     }
     bump_proto(vm, id);
@@ -89,8 +89,8 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
         let stop = shrink_stop(vm, id, vm.heap.header(id), new_len);
         let final_len = stop.map_or(new_len, |i| i + 1);
         if final_len != current_len {
-            if let Some(elements) = vm.heap.elements_of(id) && let Some(kind) = vm.heap.elements.get_mut(elements) {
-                match kind {
+            if let Some(elements) = vm.heap.elements_of(id) && let Some(mut kind) = vm.heap.elements.get_mut(elements) {
+                match &mut *kind {
                     ElementsKind::PackedI32(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
@@ -98,7 +98,7 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
                     ElementsKind::Empty => {}
                 }
             }
-            if let Some(dict) = if vm.heap.header(id).shape == ShapeId::DICT { vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) } else { None } {
+            if let Some(mut dict) = if vm.heap.header(id).shape == ShapeId::DICT { vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) } else { None } {
                 let remove: Vec<Atom> = dict.iter().filter(|e| vm.atoms.resolve(e.atom).and_then(crate::builtins::object::parse_index_string).is_some_and(|i| i >= final_len)).map(|e| e.atom).collect();
                 for a in remove { dict.remove(a); }
             }

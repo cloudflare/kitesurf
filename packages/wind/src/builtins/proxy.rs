@@ -405,7 +405,7 @@ fn revoke_proxy_native(
         return Ok(Value::UNDEFINED);
     };
     let header = vm.heap.header(id);
-    if let Some(data) = vm.heap.proxies.get_raw_mut(header.payload as u32) {
+    if let Some(mut data) = vm.heap.proxies.get_raw_mut(header.payload as u32) {
         data.revoked = true;
         data.target = Value::NULL;
         data.handler = Value::NULL;
@@ -421,16 +421,18 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
     let length_atom = vm.atoms.intern("length");
     let proto_atom = vm.atoms.intern("prototype");
     let name_value = sval(vm, name);
-    let Some(dict) = vm.heap.dicts.get_raw_mut(raw) else {
-        return Ok(());
-    };
-    dict.remove(name_atom);
-    dict.remove(length_atom);
-    dict.remove(proto_atom);
-    let flags = PropertyFlags::CONFIGURABLE;
-    let length_value = Value::from_i32(length as i32);
-    dict.insert(length_atom, flags, length_value, Value::UNDEFINED);
-    dict.insert(name_atom, flags, name_value, Value::UNDEFINED);
+    {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
+            return Ok(());
+        };
+        dict.remove(name_atom);
+        dict.remove(length_atom);
+        dict.remove(proto_atom);
+        let flags = PropertyFlags::CONFIGURABLE;
+        let length_value = Value::from_i32(length as i32);
+        dict.insert(length_atom, flags, length_value, Value::UNDEFINED);
+        dict.insert(name_atom, flags, name_value, Value::UNDEFINED);
+    }
     if non_ctor {
         let mut header = vm.heap.header(id);
         header.flags |= FLAG_NON_CONSTRUCTIBLE;

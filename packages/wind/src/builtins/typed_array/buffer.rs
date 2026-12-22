@@ -162,8 +162,8 @@ fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
     if offset > f64::from(u32::MAX) {
         return Err(re("offset is outside the bounds of the DataView"));
     }
-    let data = buffer_mut(vm, buf)?;
-    data_view::set_value(data, &view, offset as u32, kind, little, element)?;
+    let mut data = buffer_mut(vm, buf)?;
+    data_view::set_value(&mut data, &view, offset as u32, kind, little, element)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -429,7 +429,7 @@ pub(super) fn ab_slice(
             }
         };
         if !copied.is_empty() {
-            let data = buffer_mut(vm, new_id)?;
+            let mut data = buffer_mut(vm, new_id)?;
             data.bytes[..copied.len()].copy_from_slice(&copied);
         }
         Ok(result)
@@ -519,7 +519,7 @@ pub(super) fn ab_resize(
         return Err(te("ArrayBuffer is not resizable"));
     }
     let new_len = to_index(vm, host, arg(args, 0))?;
-    data_view::resize(buffer_mut(vm, id)?, new_len, Some(max))?;
+    data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
     sync_buffer_views(vm, id);
     Ok(Value::UNDEFINED)
 }
@@ -556,7 +556,7 @@ fn transfer_builtin(
     let (id, new_len) = transfer_state(vm, host, this, args)?;
     let (resizable, _, _, max) = buffer_meta(vm, id);
     let keep = keep_resizable && resizable;
-    let moved = data_view::transfer(buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
+    let moved = data_view::transfer(&mut *buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
     sync_buffer_views(vm, id);
     let proto = vm.intrinsics.array_buffer_proto;
     let (out_max, out_resizable) = if keep { (max, true) } else { (new_len, false) };
@@ -571,7 +571,7 @@ pub(super) fn ab_transfer_immutable(
     args: &[Value],
 ) -> R<Value> {
     let (id, new_len) = transfer_state(vm, host, this, args)?;
-    let moved = data_view::transfer(buffer_mut(vm, id)?, new_len, None)?;
+    let moved = data_view::transfer(&mut *buffer_mut(vm, id)?, new_len, None)?;
     sync_buffer_views(vm, id);
     let proto = vm.intrinsics.array_buffer_proto;
     let next = alloc_immutable_buffer_parts(vm, moved.bytes, new_len, proto);
@@ -646,7 +646,7 @@ pub(super) fn sab_slice(
             data.bytes[start as usize..end as usize].to_vec()
         };
         if !copied.is_empty() {
-            let data = buffer_mut(vm, new_id)?;
+            let mut data = buffer_mut(vm, new_id)?;
             data.bytes[..copied.len()].copy_from_slice(&copied);
         }
         Ok(result)
@@ -669,7 +669,7 @@ pub(super) fn sab_grow(
     if new_len < current || new_len > max {
         return Err(re("invalid SharedArrayBuffer length"));
     }
-    data_view::resize(buffer_mut(vm, id)?, new_len, Some(max))?;
+    data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
     sync_buffer_views(vm, id);
     Ok(Value::UNDEFINED)
 }

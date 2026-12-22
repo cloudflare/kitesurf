@@ -309,3 +309,121 @@ fn strong_value_visitor_follows_header_elements_overflow_and_dict() {
     assert!(seen.contains(&Value::from_i32(4)));
     assert_eq!(scope.heap().shapes.global_proto_epoch(), 0);
 }
+
+#[test]
+fn buffer_accounting_stays_exact_through_random_mutations() {
+    let mut heap = Heap::new();
+    let mut state: u64 = 0x1234_5678_9abc_def1;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let id = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, class0_header());
+        scope.root_obj(id)
+    };
+    let elements = heap.alloc_elements(ElementsKind::Empty);
+    {
+        let mut header = heap.header(id);
+        header.elements = Some(elements);
+        heap.set_header(id, &header);
+    }
+    let dict = heap.alloc_dict(DictObject::new());
+    let buffer = heap
+        .array_buffers
+        .alloc_id(crate::heap::ArrayBufferData::default());
+    let overflow = heap.alloc_overflow(Vec::new());
+    for step in 0..400 {
+        match next() % 6 {
+            0 => {
+                if let Some(mut kind) = heap.elements.get_mut(elements) {
+                    kind.set((next() % 4096) as u32, Value::from_i32(next() as i32));
+                }
+            }
+            1 => {
+                if let Some(mut kind) = heap.elements.get_mut(elements) {
+                    kind.set((next() % 64) as u32, Value::from_i32(1));
+                }
+            }
+            2 => {
+                if let Some(mut d) = heap.dicts.get_raw_mut(dict.raw()) {
+                    d.insert(
+                        Atom((next() % 64) as u32 + 1),
+                        crate::shape::PropertyFlags::DEFAULT,
+                        Value::from_i32(1),
+                        Value::UNDEFINED,
+                    );
+                }
+            }
+            3 => {
+                if let Some(mut d) = heap.dicts.get_raw_mut(dict.raw()) {
+                    d.remove(Atom((next() % 64) as u32 + 1));
+                }
+            }
+            4 => {
+                if let Some(mut b) = heap.array_buffers.get_raw_mut(buffer.get()) {
+                    b.bytes.resize(next() % 2048, 0);
+                }
+            }
+            _ => {
+                if let Some(mut v) = heap.overflows.get_raw_mut(overflow.raw()) {
+                    v.resize(next() % 64, Value::UNDEFINED);
+                }
+            }
+        }
+        assert!(heap.accounting_exact(), "step {step}");
+    }
+}
+
+#[test]
+fn same_bytes_borrow_updates_values_and_keeps_accounting_exact() {
+    let mut heap = Heap::new();
+    let dict = heap.alloc_dict(DictObject::new());
+    let atom = Atom(7);
+    let flags = crate::shape::PropertyFlags::DEFAULT;
+    if let Some(mut d) = heap.dicts.get_raw_mut(dict.raw()) {
+        d.insert(atom, flags, Value::from_i32(1), Value::UNDEFINED);
+    }
+    if let Some(mut d) = heap.dicts.get_raw_mut_same_bytes(dict.raw()) {
+        d.insert(atom, flags, Value::from_i32(2), Value::UNDEFINED);
+    }
+    assert!(heap.accounting_exact());
+    assert_eq!(
+        heap.dicts
+            .get_raw(dict.raw())
+            .and_then(|d| d.get(atom))
+            .map(|e| e.value),
+        Some(Value::from_i32(2))
+    );
+}
+
+#[test]
+fn element_buffers_count_toward_live_bytes_and_collect() {
+    let mut heap = Heap::new();
+    let mut hooks = crate::host::NoopHostHooks;
+    let id = {
+        let mut scope = RootScope::new(&mut heap);
+        let id = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, class0_header());
+        scope.root_obj(id)
+    };
+    let elements = heap.alloc_elements(ElementsKind::PackedValues(vec![Value::from_i32(1); 1000]));
+    {
+        let mut header = heap.header(id);
+        header.elements = Some(elements);
+        heap.set_header(id, &header);
+    }
+    let with_elements = heap.live_bytes();
+    assert!(with_elements >= 1000 * core::mem::size_of::<Value>());
+    let stats = crate::gc::collect(&mut heap, &[Value::from_object(id)], &mut hooks);
+    assert!(heap.accounting_exact());
+    assert_eq!(stats.live_bytes, with_elements);
+    let empty = crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert_eq!(empty.live_bytes, 0);
+}

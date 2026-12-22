@@ -583,15 +583,17 @@ fn weak_map_self_references_and_shared_keys() {
         let second_value = alloc_plain(&mut scope);
         let map = alloc_map(&mut scope, &[]);
         let raw = scope.heap().header(map).payload as u32;
-        let entries = &mut scope
-            .heap_mut()
-            .weak_maps
-            .get_raw_mut(raw)
-            .expect("weak map")
-            .entries;
-        entries.insert(Value::from_object(map), Value::from_object(own_value));
-        entries.insert(Value::from_object(dead_key), Value::from_object(map));
-        entries.insert(Value::from_object(shared), Value::from_object(first_value));
+        {
+            let entries = &mut scope
+                .heap_mut()
+                .weak_maps
+                .get_raw_mut(raw)
+                .expect("weak map")
+                .entries;
+            entries.insert(Value::from_object(map), Value::from_object(own_value));
+            entries.insert(Value::from_object(dead_key), Value::from_object(map));
+            entries.insert(Value::from_object(shared), Value::from_object(first_value));
+        }
         let other = alloc_map(
             &mut scope,
             &[(Value::from_object(shared), Value::from_object(second_value))],

@@ -109,7 +109,10 @@ pub(super) fn buffer_ref(vm: &Vm, id: ObjectId) -> R<&ArrayBufferData> {
         .ok_or_else(|| te("invalid ArrayBuffer"))
 }
 /// Mutably borrows the backing data of an ArrayBuffer object.
-pub(super) fn buffer_mut(vm: &mut Vm, id: ObjectId) -> R<&mut ArrayBufferData> {
+pub(super) fn buffer_mut(
+    vm: &mut Vm,
+    id: ObjectId,
+) -> R<crate::heap::ArenaMut<'_, ArrayBufferData>> {
     if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer {
         return Err(te("receiver has no ArrayBuffer data"));
     }
@@ -296,7 +299,7 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
         } else {
             declared
         };
-        if let Some(slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
+        if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
             slot.length = length;
         }
         let mut header = vm.heap.header(id);
@@ -334,7 +337,7 @@ pub(super) fn install_getter_atom(
     let native = vm.register_native(atom, func);
     set_function_meta(vm, native, display, 0);
     let header = vm.heap.header(obj);
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
         let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
         dict.insert(atom, flags, native, Value::UNDEFINED);
     }
@@ -684,10 +687,10 @@ pub(super) fn ta_store(
     start: u32,
     elements: &[TypedElement],
 ) -> R<()> {
-    let data = buffer_mut(vm, parts.buf)?;
+    let mut data = buffer_mut(vm, parts.buf)?;
     for (offset, &element) in elements.iter().enumerate() {
         let index = start + offset as u32;
-        if !ops::set_elem(data, &parts.view, index, element)? {
+        if !ops::set_elem(&mut data, &parts.view, index, element)? {
             return Err(te("TypedArray view is out of bounds"));
         }
     }
@@ -717,9 +720,9 @@ pub(super) fn alloc_ta_filled(
             length,
             kind: kind.code(),
         };
-        let data = buffer_mut(vm, buf)?;
+        let mut data = buffer_mut(vm, buf)?;
         for (index, &element) in elements.iter().enumerate() {
-            ops::set_elem(data, &vd, index as u32, element)?;
+            ops::set_elem(&mut data, &vd, index as u32, element)?;
         }
         Ok(value)
     })
@@ -912,7 +915,7 @@ pub(super) fn ta_slice(
         let copies_forward =
             current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
         if copies_forward {
-            let data = buffer_mut(vm, result_parts.buf)?;
+            let mut data = buffer_mut(vm, result_parts.buf)?;
             if src_end <= data.bytes.len() && dst_start + byte_len <= data.bytes.len() {
                 for index in 0..byte_len {
                     data.bytes[dst_start + index] = data.bytes[src_start + index];
@@ -925,7 +928,7 @@ pub(super) fn ta_slice(
                 .get(src_start..src_end)
                 .map(<[u8]>::to_vec);
             if let Some(bytes) = bytes {
-                let data = buffer_mut(vm, result_parts.buf)?;
+                let mut data = buffer_mut(vm, result_parts.buf)?;
                 if dst_start + bytes.len() <= data.bytes.len() {
                     data.bytes[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
                     return Ok(result);
@@ -963,7 +966,13 @@ pub(super) fn ta_fill(
     let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    ops::fill(buffer_mut(vm, parts.buf)?, &parts.view, start, end, element)?;
+    ops::fill(
+        &mut *buffer_mut(vm, parts.buf)?,
+        &parts.view,
+        start,
+        end,
+        element,
+    )?;
     Ok(this)
 }
 
@@ -977,7 +986,7 @@ pub(super) fn ta_reverse(
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    ops::reverse(buffer_mut(vm, parts.buf)?, &parts.view)?;
+    ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }
 

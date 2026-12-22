@@ -152,7 +152,7 @@ fn template_object(
 fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     let header = vm.heap.header(id);
     if header.shape == crate::value::ShapeId::DICT
-        && let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux)
+        && let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux)
     {
         for entry in dict
             .iter_mut()

@@ -207,7 +207,7 @@ fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
 
 fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     let raw = vm.heap.header(id).aux;
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
         dict.insert(atom, flags, value, V::UNDEFINED);
     }
 }

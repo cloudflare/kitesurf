@@ -47,7 +47,7 @@ fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
 }
 
 fn set_cell_open(vm: &mut Vm, raw: u32, open: bool) {
-    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
         cell.open = open;
     }
 }
@@ -99,7 +99,7 @@ pub(crate) fn write_upval(vm: &mut Vm, frame_index: usize, index: usize, value: 
         }
         return true;
     }
-    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
         cell.value = value;
         return true;
     }
@@ -132,7 +132,7 @@ pub(crate) fn write_cell(vm: &mut Vm, upval: UpvalId, value: Value) -> bool {
         }
         return false;
     }
-    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
         cell.value = value;
         return true;
     }
@@ -160,7 +160,7 @@ pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
     };
     let header = vm.heap.header(closure);
     if header.kind == ObjectKind::Closure
-        && let Some(data) = vm.heap.closures.get_raw_mut(header.payload as u32)
+        && let Some(mut data) = vm.heap.closures.get_raw_mut(header.payload as u32)
     {
         data.home = Some(home);
     }
@@ -212,7 +212,7 @@ fn close_upvalues_where(vm: &mut Vm, down_to: u32, selected: impl Fn(u32) -> boo
             .get(entry.slot as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        if let Some(cell) = vm.heap.upvalues.get_raw_mut(entry.upval.raw()) {
+        if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(entry.upval.raw()) {
             cell.value = value;
         }
         mark_closed(vm, entry.upval.raw());
@@ -241,7 +241,7 @@ pub(crate) fn suspend_upvalues(vm: &mut Vm, frame_base: u32) -> Vec<(u16, UpvalI
             .get(entry.slot as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        if let Some(cell) = vm.heap.upvalues.get_raw_mut(entry.upval.raw()) {
+        if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(entry.upval.raw()) {
             cell.value = value;
         }
         mark_closed(vm, entry.upval.raw());
@@ -455,7 +455,7 @@ fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value
     if vm.heap.shapes.transition(shape, atom, flags).is_dynamic() {
         define_plain_property(vm, id, atom, value, flags);
     } else if let Ok(raw) = crate::builtins::reflect::ensure_dict(vm, id)
-        && let Some(dict) = vm.heap.dicts.get_raw_mut(raw)
+        && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
     {
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }

@@ -65,9 +65,10 @@ fn index_flags(h: ObjHeader) -> PropertyFlags {
 fn element_value(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> { let value = vm.heap.elements.get_elem(vm.heap.elements_of(id)?, index)?; (!value.is_empty()).then_some(value) }
 fn index_atom(vm: &mut Vm, index: u32) -> Atom { vm.atoms.intern(&index.to_string()) }
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
-    let Some(kind) = vm.heap.elements_of(id).and_then(|e| vm.heap.elements.get_mut(e)) else { return Ok(()) };
-    if matches!(kind, ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)) { kind.promote_to_values(); }
-    match kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
+    if let Some(mut kind) = vm.heap.elements_of(id).and_then(|e| vm.heap.elements.get_mut(e)) {
+        if matches!(&*kind, ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)) { kind.promote_to_values(); }
+        match &mut *kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
+    }
     bump_proto(vm, id); Ok(())
 }
 pub(crate) fn parse_index_string(text: &str) -> Option<u32> { if text.is_empty() || text.len() > 10 || (text != "0" && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) { return None; } let index = text.parse::<u32>().ok()?; (index != u32::MAX).then_some(index) }
@@ -271,9 +272,11 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     let len_atom = is_array.then(|| vm.atoms.intern("length"));
     let len = if is_array { super::array_len(vm, id) } else { 0 };
     let raw = vm.heap.header(id).aux;
-    let Some(dict) = vm.heap.dicts.get_raw_mut(raw) else { return Err(err(ErrorKind::InternalError, "invalid dictionary object")); };
-    dict.insert(atom, entry.flags, entry.value, entry.setter);
-    if let Some(la) = len_atom && la != atom && !dict.contains_key(la) { dict.insert(la, WRITE, Value::from_number(f64::from(len)), Value::UNDEFINED); }
+    {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else { return Err(err(ErrorKind::InternalError, "invalid dictionary object")); };
+        dict.insert(atom, entry.flags, entry.value, entry.setter);
+        if let Some(la) = len_atom && la != atom && !dict.contains_key(la) { dict.insert(la, WRITE, Value::from_number(f64::from(len)), Value::UNDEFINED); }
+    }
     bump_proto(vm, id);
     Ok(())
 }
@@ -294,7 +297,7 @@ pub(crate) fn define_mapped_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &
         return Ok(true);
     }
     if merged.flags == DATA_DEFAULT {
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
             dict.remove(atom);
         }
         bump_proto(vm, id);
@@ -307,7 +310,7 @@ fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
     let atom = vm.atoms.intern("length");
     let h = vm.heap.header(id);
     if h.shape != ShapeId::DICT { return; }
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
 }
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     if let Some(index) = crate::vm::property_cold::atom_index(vm, atom)
@@ -762,7 +765,7 @@ fn object_is_extensible(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let h = vm.heap.header(id); if h.kind == ObjectKind::Array || h.elements.is_none() { return; }
     let _ = convert_dict(vm, id); let h = vm.heap.header(id); let Some(elements) = h.elements else { return; }; let flags = index_flags(h);
-    for index in 0..vm.heap.elements.len(elements) { let Some(value) = vm.heap.elements.get_elem(elements, index) else { continue }; if value.is_empty() { continue; } let atom = vm.atoms.intern(&index.to_string()); if let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) { dict.insert(atom, flags, value, Value::UNDEFINED); } }
+    for index in 0..vm.heap.elements.len(elements) { let Some(value) = vm.heap.elements.get_elem(elements, index) else { continue }; if value.is_empty() { continue; } let atom = vm.atoms.intern(&index.to_string()); if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) { dict.insert(atom, flags, value, Value::UNDEFINED); } }
     let mut next = vm.heap.header(id); next.elements = None; vm.heap.set_header(id, &next);
 }
 fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
@@ -788,7 +791,7 @@ fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
             crate::vm::arguments::clear_mapping(vm, id, index);
         }
         let atom = index_atom(vm, index);
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux) {
             dict.insert(atom, flags, value, Value::UNDEFINED);
         }
     }
@@ -833,7 +836,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         convert_dict(vm, id)?;
         materialize_elements(vm, id);
         let raw = vm.heap.header(id).aux;
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
             for entry in dict.iter_mut().filter(|entry| !crate::vm::is_private_atom(entry.atom)) { let mut flags = entry.flags.0 & !CONF.0; if freeze && !entry.flags.is_accessor() { flags &= !WRITE.0; } entry.flags = PropertyFlags(flags); }
         }
     }

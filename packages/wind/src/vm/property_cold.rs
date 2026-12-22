@@ -95,7 +95,10 @@ pub(super) fn get_hidden_private(
     }
     Ok(value)
 }
-pub(super) fn private_dict_mut(vm: &mut Vm, id: ObjectId) -> Result<&mut DictObject, JsError> {
+pub(super) fn private_dict_mut(
+    vm: &mut Vm,
+    id: ObjectId,
+) -> Result<crate::heap::ArenaMut<'_, DictObject>, JsError> {
     convert_to_dict(vm, id)?;
     let raw = vm.heap.header(id).aux;
     vm.heap
@@ -124,7 +127,7 @@ pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool
         .heap
         .dicts
         .get_raw_mut(raw)
-        .and_then(|dict| dict.remove(atom))
+        .and_then(|mut dict| dict.remove(atom))
         .is_some();
     if removed {
         bump_proto_if_needed(vm, id);
@@ -289,10 +292,12 @@ fn dict_define(
         }
     }
     let raw = ensure_dict(vm, id)?;
-    let Some(dict) = vm.heap.dicts.get_raw_mut(raw) else {
-        return Err(type_error("invalid dictionary object"));
-    };
-    dict.insert(atom, flags, value, setter);
+    {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
+            return Err(type_error("invalid dictionary object"));
+        };
+        dict.insert(atom, flags, value, setter);
+    }
     bump_proto_if_needed(vm, id);
     Ok(true)
 }
@@ -523,11 +528,17 @@ pub(super) fn try_set_own(
             }
             return Ok(false);
         }
-        let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
-            return Ok(false);
-        };
-        if let Some(entry) = dict.get_mut(atom) {
-            entry.value = value;
+        let mut updated = false;
+        {
+            let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
+                return Ok(false);
+            };
+            if let Some(entry) = dict.get_mut(atom) {
+                entry.value = value;
+                updated = true;
+            }
+        }
+        if updated {
             bump_proto_if_needed(vm, id);
         }
         return Ok(true);
@@ -593,8 +604,8 @@ fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, J
     if !element_flags(header).contains(PropertyFlags::CONFIGURABLE) {
         return Ok(false);
     }
-    if let Some(kind) = vm.heap.elements.get_mut(elements_id) {
-        delete_dense_element(kind, index);
+    if let Some(mut kind) = vm.heap.elements.get_mut(elements_id) {
+        delete_dense_element(&mut kind, index);
     }
     bump_proto_if_needed(vm, id);
     Ok(true)
@@ -643,7 +654,7 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
         return Ok(true);
     }
     if header.shape == ShapeId::DICT {
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
             dict.remove(atom);
         }
     } else {
@@ -651,7 +662,7 @@ fn delete_own_key(vm: &mut Vm, id: ObjectId, atom: Atom) -> Result<bool, JsError
         if new_shape == ShapeId::DICT {
             convert_to_dict(vm, id)?;
             let raw = vm.heap.header(id).aux;
-            if let Some(dict) = vm.heap.dicts.get_raw_mut(raw) {
+            if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
                 dict.remove(atom);
             }
         } else {
@@ -912,7 +923,7 @@ pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<
     let dict_id = vm.heap.alloc_dict(DictObject::new());
     let value_atom = vm.atoms.intern("value");
     let done_atom = vm.atoms.intern("done");
-    if let Some(dict) = vm.heap.dicts.get_raw_mut(dict_id.raw()) {
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(dict_id.raw()) {
         dict.insert(value_atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
         let flag = if done { Value::TRUE } else { Value::FALSE };
         dict.insert(done_atom, PropertyFlags::DEFAULT, flag, Value::UNDEFINED);

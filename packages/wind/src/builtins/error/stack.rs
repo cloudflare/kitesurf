@@ -159,14 +159,14 @@ fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
     let header = vm.heap.header(id);
     if header.flags & FLAG_EXOTIC != 0 {
         let slot = payload_index(&header);
-        if let Some(trace) = vm.heap.stack_traces.get_raw_mut(slot) {
+        if let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot) {
             *trace = StackTraceData::Override(value);
             return;
         }
     }
     if header.flags & FLAG_TRACE != 0
         && let Some(&slot) = vm.heap.stack_trace_objects.get(&id)
-        && let Some(trace) = vm.heap.stack_traces.get_raw_mut(slot)
+        && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
     {
         *trace = StackTraceData::Override(value);
         return;
@@ -380,7 +380,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     }
     let value = sval(vm, &text);
     if let Some(slot) = trace_slot(vm, id)
-        && let Some(trace) = vm.heap.stack_traces.get_raw_mut(slot)
+        && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
         && let Some(text) = value.as_string()
     {
         *trace = StackTraceData::Text(text);

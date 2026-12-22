@@ -214,11 +214,9 @@ pub(super) fn splice(
                 && proto_range_clear(vm, id, new_start, new_count32)
                 && let Some(elements) = vm.heap.elements_of(id)
             {
-                let deleted = vm
-                    .heap
-                    .elements
-                    .get_mut(elements)
-                    .and_then(|kind| array_ops::splice_dense(kind, start32, delete32, items));
+                let deleted = vm.heap.elements.get_mut(elements).and_then(|mut kind| {
+                    array_ops::splice_dense(&mut kind, start32, delete32, items)
+                });
                 if let Some(deleted) = deleted {
                     return array_from_kind(vm, deleted);
                 }

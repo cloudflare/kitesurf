@@ -269,11 +269,11 @@ pub(super) fn fast_set_elem(
         proto = vm.heap.header(next).proto;
     }
     let elements = ElementsId::from_raw(elements_raw)?;
-    let Some(kind) = vm.heap.elements.get_mut(elements) else {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
         return Some(false);
     };
     let position = index as usize;
-    if let ElementsKind::PackedF64(data) = kind
+    if let ElementsKind::PackedF64(data) = &mut *kind
         && value.is_number()
         && position <= data.len()
     {
@@ -284,7 +284,7 @@ pub(super) fn fast_set_elem(
             data[position] = number;
         }
         Some(true)
-    } else if let ElementsKind::PackedI32(data) = kind
+    } else if let ElementsKind::PackedI32(data) = &mut *kind
         && value.is_i32()
         && position <= data.len()
     {
@@ -295,7 +295,7 @@ pub(super) fn fast_set_elem(
             data[position] = int;
         }
         Some(true)
-    } else if let ElementsKind::PackedValues(data) = kind
+    } else if let ElementsKind::PackedValues(data) = &mut *kind
         && position <= data.len()
     {
         if position == data.len() {
@@ -433,7 +433,7 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     if (bword3 >> 16) & 0xFF != ObjectKind::ArrayBuffer as u64 {
         return Some(true);
     }
-    let Some(data) = vm.heap.array_buffers.get_raw_mut(bpayload) else {
+    let Some(mut data) = vm.heap.array_buffers.get_raw_mut(bpayload) else {
         return Some(true);
     };
     let int = value.as_i32().unwrap_or(0);
@@ -708,7 +708,7 @@ pub(super) fn fast_write_upval(pin: &Pin, vm: &mut Vm, index: usize, value: Valu
         }
         return true;
     }
-    if let Some(cell) = vm.heap.upvalues.get_raw_mut(raw) {
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) {
         cell.value = value;
         return true;
     }

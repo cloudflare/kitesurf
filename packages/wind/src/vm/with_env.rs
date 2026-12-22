@@ -79,7 +79,7 @@ fn declare_in_variable_object(vm: &mut Vm, value: Value, atom: Atom) {
         return;
     };
     let h = vm.heap.header(id);
-    let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) else {
+    let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) else {
         return;
     };
     if dict.get(atom).is_none() {
@@ -144,7 +144,7 @@ pub(super) fn capture_closure_env(
         return;
     };
     let header = vm.heap.header(object);
-    if let Some(data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
+    if let Some(mut data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
         data.env = Some(env);
     }
 }

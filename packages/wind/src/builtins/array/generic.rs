@@ -343,7 +343,7 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
         return;
     }
     let atom = vm.atoms.intern("length");
-    let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
+    let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
         return;
     };
     let Some(entry) = dict.get_mut(atom) else {
@@ -591,9 +591,9 @@ pub(super) fn delete_at(
         }
         if let Ok(slot) = u32::try_from(index)
             && let Some(elements) = header.elements
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
-            clear_element(kind, slot);
+            clear_element(&mut kind, slot);
         }
     }
     Ok(())

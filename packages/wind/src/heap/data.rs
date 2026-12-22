@@ -199,3 +199,94 @@ pub enum StackTraceData {
     /// Value assigned through the stack setter.
     Override(Value),
 }
+
+impl super::arena::BufferBytes for SymbolData {}
+
+impl super::arena::BufferBytes for ClosureData {
+    fn buffer_bytes(&self) -> usize {
+        self.upvalues.capacity() * core::mem::size_of::<UpvalId>()
+    }
+}
+
+impl super::arena::BufferBytes for UpvalueCell {}
+
+impl super::arena::BufferBytes for ArrayBufferData {
+    fn buffer_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
+impl super::arena::BufferBytes for TypedArrayData {}
+
+impl super::arena::BufferBytes for num_bigint::BigInt {
+    fn buffer_bytes(&self) -> usize {
+        (self.bits() as usize / 32 + 1) * 4
+    }
+}
+
+impl<T> super::arena::BufferBytes for Vec<T> {
+    fn buffer_bytes(&self) -> usize {
+        self.capacity() * core::mem::size_of::<T>()
+    }
+}
+
+impl super::arena::BufferBytes for WeakMapData {
+    fn buffer_bytes(&self) -> usize {
+        self.entries.capacity() * (core::mem::size_of::<(Value, Value)>() + 1)
+    }
+}
+
+impl super::arena::BufferBytes for WeakSetData {
+    fn buffer_bytes(&self) -> usize {
+        self.entries.capacity() * (core::mem::size_of::<Value>() + 1)
+    }
+}
+
+impl super::arena::BufferBytes for WeakRefData {}
+
+impl super::arena::BufferBytes for FinalizationRegistration {}
+
+impl super::arena::BufferBytes for FinalizationRegistryData {
+    fn buffer_bytes(&self) -> usize {
+        self.registrations.capacity() * core::mem::size_of::<FinalizationRegistration>()
+            + self.ready.capacity() * core::mem::size_of::<FinalizationRegistration>()
+    }
+}
+
+impl super::arena::BufferBytes for ProxyData {}
+
+impl super::arena::BufferBytes for RegExpData {}
+
+impl super::arena::BufferBytes for PromiseData {
+    fn buffer_bytes(&self) -> usize {
+        self.reactions.capacity() * core::mem::size_of::<ObjectId>()
+    }
+}
+
+impl super::arena::BufferBytes for GeneratorData {
+    fn buffer_bytes(&self) -> usize {
+        self.saved.capacity() * core::mem::size_of::<Value>()
+            + self.saved_upvalues.capacity() * core::mem::size_of::<(u16, UpvalId)>()
+    }
+}
+
+impl super::arena::BufferBytes for ArgumentsData {
+    fn buffer_bytes(&self) -> usize {
+        self.map.capacity() * core::mem::size_of::<Option<UpvalId>>()
+    }
+}
+
+impl super::arena::BufferBytes for StackTraceData {
+    fn buffer_bytes(&self) -> usize {
+        match self {
+            Self::Frames(frames) => {
+                if frames.spilled() {
+                    frames.capacity() * core::mem::size_of::<ChunkId>()
+                } else {
+                    0
+                }
+            }
+            Self::Text(_) | Self::Override(_) => 0,
+        }
+    }
+}

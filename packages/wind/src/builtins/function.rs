@@ -385,7 +385,7 @@ fn alloc_bound_closure(
         let mut patched = vm.heap.header(object);
         patched.payload = u64::from(index);
         vm.heap.set_header(object, &patched);
-        if let Some(cell) = vm.heap.upvalues.get_raw_mut(self_upvalue.raw()) {
+        if let Some(mut cell) = vm.heap.upvalues.get_raw_mut(self_upvalue.raw()) {
             cell.value = object_value;
         }
         Ok(object_value)

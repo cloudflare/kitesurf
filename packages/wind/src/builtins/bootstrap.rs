@@ -65,14 +65,14 @@ fn array_pop(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[V
     if len == 0 {
         return Ok(Value::UNDEFINED);
     }
-    let Some(kind) = vm.heap.elements.get_mut(elements) else {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
         return Ok(Value::UNDEFINED);
     };
-    if let ElementsKind::Sparse(map) = kind {
+    if let ElementsKind::Sparse(map) = &mut *kind {
         let removed = map.remove(&(len - 1)).filter(|value| !value.is_empty());
         return Ok(removed.unwrap_or(Value::UNDEFINED));
     }
-    Ok(array_ops::pop_dense(kind).unwrap_or(Value::UNDEFINED))
+    Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED))
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -648,7 +648,7 @@ fn dataview_set_i32(
     let value = to_i32(vm, host, arg(args, 1))?;
     let buffer = dataview_buffer(vm, this)?;
     let header = vm.heap.header(buffer);
-    let Some(data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
+    let Some(mut data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
         return Err(err(ErrorKind::TypeError, "invalid ArrayBuffer"));
     };
     let Some(target) = data.bytes.get_mut(start..start + 4) else {

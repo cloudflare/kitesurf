@@ -78,7 +78,7 @@ fn scope_get(vm: &Vm, id: crate::value::ObjectId, atom: Atom) -> Option<Value> {
 fn scope_set(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom, value: Value) -> bool {
     let h = vm.heap.header(id);
     if h.kind != ObjectKind::Ordinary || h.shape != ShapeId::DICT { return false; }
-    let Some(dict) = vm.heap.dicts.get_raw_mut(h.aux) else { return false; };
+    let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) else { return false; };
     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
     true
 }

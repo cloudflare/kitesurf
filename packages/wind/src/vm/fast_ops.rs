@@ -26,7 +26,11 @@ pub(super) fn overwrite_array_element(
         return None;
     }
     let position = index as usize;
-    match vm.heap.elements.get_mut(ElementsId::from_raw(elements)?)? {
+    match &mut *vm
+        .heap
+        .elements
+        .get_mut_same_bytes(ElementsId::from_raw(elements)?)?
+    {
         ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
         ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
         ElementsKind::PackedValues(data) => {

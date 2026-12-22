@@ -65,7 +65,7 @@ pub(super) fn set_array_length(
     }
     if final_len > MAX_DENSE_ARRAY_LEN || vm.heap.header(id).shape == ShapeId::DICT {
         let aux = crate::builtins::reflect::ensure_dict(vm, id)?;
-        if let Some(dict) = vm.heap.dicts.get_raw_mut(aux) {
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(aux) {
             let flags = dict
                 .get(length_atom)
                 .map_or(PropertyFlags::WRITABLE, |e| e.flags);
@@ -83,16 +83,16 @@ pub(super) fn set_array_length(
         attach_hole_elements(vm, id, final_len);
         return Ok(!blocked);
     };
-    let Some(kind) = vm.heap.elements.get_mut(elements_id) else {
+    let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
-    match kind {
+    match &mut *kind {
         crate::heap::ElementsKind::PackedI32(data) => {
             if final_len as usize <= data.len() {
                 data.truncate(final_len as usize);
             } else if final_len <= MAX_DENSE_ARRAY_LEN {
                 kind.promote_to_values();
-                if let crate::heap::ElementsKind::PackedValues(values) = kind {
+                if let crate::heap::ElementsKind::PackedValues(values) = &mut *kind {
                     values.resize(final_len as usize, Value::EMPTY);
                 }
             }
@@ -102,7 +102,7 @@ pub(super) fn set_array_length(
                 data.truncate(final_len as usize);
             } else if final_len <= MAX_DENSE_ARRAY_LEN {
                 kind.promote_to_values();
-                if let crate::heap::ElementsKind::PackedValues(values) = kind {
+                if let crate::heap::ElementsKind::PackedValues(values) = &mut *kind {
                     values.resize(final_len as usize, Value::EMPTY);
                 }
             }
@@ -122,8 +122,9 @@ pub(super) fn set_array_length(
             }
         }
     }
+    drop(kind);
     if final_len <= current_len
-        && let Some(dict) = if vm.heap.header(id).shape == ShapeId::DICT {
+        && let Some(mut dict) = if vm.heap.header(id).shape == ShapeId::DICT {
             vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux)
         } else {
             None

@@ -4,14 +4,15 @@
 
 //! 16-byte-granule object slab, typed data arenas, and the owning `Heap`.
 
-mod arena;
+pub(crate) mod accounting;
+pub(crate) mod arena;
 pub mod data;
 mod elements;
 mod ordered;
 #[cfg(test)]
 mod tests;
 
-pub use arena::Arena;
+pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData,
@@ -378,12 +379,6 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
         }
-    }
-
-    /// Returns live object cell and string payload bytes.
-    #[inline]
-    pub fn live_bytes(&self) -> usize {
-        self.live_bytes + self.strings.live_bytes()
     }
 
     /// Returns the total number of object allocations.

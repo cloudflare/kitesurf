@@ -109,6 +109,11 @@ pub struct StringArena {
     live_bytes: usize,
 }
 
+impl crate::heap::arena::BufferBytes for JsStringData {
+    fn buffer_bytes(&self) -> usize {
+        payload_bytes(&self.kind)
+    }
+}
 impl StringArena {
     /// Creates an empty string arena.
     pub fn new() -> Self {
@@ -141,7 +146,7 @@ impl StringArena {
         self.dynamic.get_raw(raw)
     }
 
-    fn get_mut(&mut self, id: StringId) -> Option<&mut JsStringData> {
+    fn get_mut(&mut self, id: StringId) -> Option<crate::heap::ArenaMut<'_, JsStringData>> {
         let raw = Self::raw(id)?;
         self.dynamic.get_raw_mut(raw)
     }
@@ -309,7 +314,7 @@ impl StringArena {
     fn replace_kind(&mut self, id: StringId, kind: StringKind) {
         let new_bytes = payload_bytes(&kind);
         let mut old_bytes = 0usize;
-        if let Some(data) = self.get_mut(id) {
+        if let Some(mut data) = self.get_mut(id) {
             old_bytes = payload_bytes(&data.kind);
             data.kind = kind;
             data.hash = 0;
@@ -470,7 +475,7 @@ impl StringArena {
                 hash_units(&units)
             }
         };
-        if let Some(data) = self.get_mut(id) {
+        if let Some(mut data) = self.get_mut(id) {
             data.hash = hash;
         }
         hash

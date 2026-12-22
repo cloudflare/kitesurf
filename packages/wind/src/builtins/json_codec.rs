@@ -465,7 +465,7 @@ impl<'a> Parser<'a> {
             let value = self.parse_value(depth)?;
             self.record_source(id, source_key, value, start);
             if use_dict {
-                if let Some(dict) = self.heap.dicts.get_raw_mut(dict_raw) {
+                if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
                     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
                 }
             } else {
@@ -512,7 +512,7 @@ impl<'a> Parser<'a> {
                 header.aux = heap.alloc_overflow(vec![Value::UNDEFINED; length]).raw();
             }
             let index = usize::from(offset) - cap;
-            if let Some(values) = heap.overflows.get_raw_mut(header.aux)
+            if let Some(mut values) = heap.overflows.get_raw_mut(header.aux)
                 && let Some(slot) = values.get_mut(index)
             {
                 *slot = value;

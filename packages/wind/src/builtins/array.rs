@@ -457,7 +457,7 @@ pub(super) fn write_length(
         let header = vm.heap.header(id);
         let needs_elements = match header.elements {
             Some(elements) => match vm.heap.elements.get_mut(elements) {
-                Some(kind) => resize_array_kind(kind, length),
+                Some(mut kind) => resize_array_kind(&mut kind, length),
                 None => length > 0,
             },
             None => length > 0,
@@ -475,7 +475,7 @@ pub(super) fn write_length(
         }
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT
-            && let Some(dict) = vm.heap.dicts.get_raw_mut(header.aux)
+            && let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)
             && let Some(entry) = dict.get_mut(atom)
         {
             entry.value = Value::from_number(f64::from(length));
@@ -645,12 +645,15 @@ pub(super) fn array_from_kind(vm: &mut Vm, kind: ElementsKind) -> R<Value> {
 
 pub(super) fn take_kind(vm: &mut Vm, id: ObjectId) -> Option<(ElementsId, ElementsKind)> {
     let elements = vm.heap.elements_of(id)?;
-    let slot = vm.heap.elements.get_mut(elements)?;
-    Some((elements, core::mem::replace(slot, ElementsKind::Empty)))
+    let mut slot = vm.heap.elements.get_mut(elements)?;
+    Some((
+        elements,
+        core::mem::replace(&mut *slot, ElementsKind::Empty),
+    ))
 }
 
 pub(super) fn restore_kind(vm: &mut Vm, elements: ElementsId, kind: ElementsKind) {
-    if let Some(slot) = vm.heap.elements.get_mut(elements) {
+    if let Some(mut slot) = vm.heap.elements.get_mut(elements) {
         *slot = kind;
     }
 }
@@ -670,8 +673,8 @@ fn array_push(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
                 .is_some_and(|total| total <= MAX_DENSE_ARRAY_LEN)
                 && proto_range_clear(vm, id, len, count32)
                 && let Some(elements) = ensure_elements(vm, id)
-                && let Some(kind) = vm.heap.elements.get_mut(elements)
-                && let Some(len) = array_ops::push_dense(kind, args)
+                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+                && let Some(len) = array_ops::push_dense(&mut kind, args)
             {
                 return Ok(Value::from_number(f64::from(len)));
             }
@@ -697,9 +700,9 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
             .as_object()
             .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
-            return Ok(array_ops::pop_dense(kind).unwrap_or(Value::UNDEFINED));
+            return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
         let len = length_of(vm, host, this)?;
         if len == 0 {
@@ -727,9 +730,9 @@ fn array_shift(
         let len = length_of(vm, host, this)?;
         if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
-            return Ok(array_ops::shift_dense(kind).unwrap_or(Value::UNDEFINED));
+            return Ok(array_ops::shift_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
         if len == 0 {
             write_length(vm, host, this, 0)?;
@@ -775,8 +778,8 @@ fn array_unshift(
                 && total <= MAX_DENSE_ARRAY_LEN
                 && proto_range_clear(vm, id, 0, total)
                 && let Some(elements) = ensure_elements(vm, id)
-                && let Some(kind) = vm.heap.elements.get_mut(elements)
-                && let Some(len) = array_ops::unshift_dense(kind, args)
+                && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+                && let Some(len) = array_ops::unshift_dense(&mut kind, args)
             {
                 return Ok(Value::from_number(f64::from(len)));
             }
@@ -832,8 +835,8 @@ pub(super) fn array_reverse(
         let len = length_of(vm, host, this)?;
         if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
-            && array_ops::reverse_dense(kind)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && array_ops::reverse_dense(&mut kind)
         {
             return Ok(this);
         }
@@ -890,8 +893,8 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
             && let Some(id) = charged_dense(vm, this, end - start)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
-            && array_ops::fill_dense(kind, start32, end32, value)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && array_ops::fill_dense(&mut kind, start32, end32, value)
         {
             return Ok(this);
         }
@@ -925,8 +928,8 @@ fn array_copy_within(
             u32::try_from(count),
         ) && let Some(id) = charged_dense(vm, this, count)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(kind) = vm.heap.elements.get_mut(elements)
-            && array_ops::copy_within_dense(kind, start32, target32, count32)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && array_ops::copy_within_dense(&mut kind, start32, target32, count32)
         {
             return Ok(this);
         }
