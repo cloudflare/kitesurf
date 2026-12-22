@@ -263,6 +263,24 @@ impl StringArena {
         }
     }
 
+    /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
+    /// Returns `None` for text that is stored as UTF-16.
+    pub(crate) fn latin1_to_utf8(&self, id: StringId) -> Option<String> {
+        let bytes = self.latin1_bytes(id)?;
+        let others = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        if others == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        let mut out = String::with_capacity(bytes.len() + others);
+        for part in bytes.chunks(64) {
+            match core::str::from_utf8(part) {
+                Ok(text) if part.is_ascii() => out.push_str(text),
+                _ => out.extend(part.iter().copied().map(char::from)),
+            }
+        }
+        Some(out)
+    }
+
     /// Returns `None` for text that is stored as UTF-16.
     /// Equal halves are copied once: doubling a string can stack thousands of them.
     pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {

@@ -208,3 +208,25 @@ fn plus_and_templates_leave_objects_to_the_full_algorithm() {
              a.v,b.v,a.v,a.v,a.v,a.s,b.s,a.s,b.s")
     );
 }
+
+#[test]
+fn latin1_text_becomes_utf8_source() {
+    let mut arena = StringArena::new();
+    for id in samples(&mut arena) {
+        let units = arena.code_units(id);
+        let expected = units.iter().all(|&unit| unit < 0x100);
+        let text = arena.latin1_to_utf8(id);
+        assert_eq!(text.is_some(), expected && !arena.is_utf16(id));
+        if let Some(text) = text {
+            assert_eq!(text.encode_utf16().collect::<Vec<_>>(), units);
+        }
+    }
+    let long: Vec<u8> = (0..=255).cycle().take(1000).collect();
+    let id = arena.intern_latin1(&long);
+    let text = arena.latin1_to_utf8(id).expect("latin1");
+    assert!(
+        text.chars()
+            .map(u32::from)
+            .eq(long.iter().copied().map(u32::from))
+    );
+}
