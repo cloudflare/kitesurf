@@ -291,6 +291,7 @@ impl<'a> Compiler<'a> {
         if stmt_id.is_none() {
             return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
         let result = self.compile_stmt_inner(stmt_id, ctx);

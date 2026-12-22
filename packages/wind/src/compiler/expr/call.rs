@@ -101,7 +101,7 @@ impl<'a> Compiler<'a> {
         let start = self.ctx().locals_next + self.ctx().temp_live;
         let start = u8::try_from(start).map_err(|_| {
             JsError::new(
-                ErrorKind::InternalError,
+                ErrorKind::SyntaxError,
                 "register pressure exceeds 255 registers",
             )
         })?;

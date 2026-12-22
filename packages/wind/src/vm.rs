@@ -109,13 +109,6 @@ pub(crate) const MAX_PROXY_HOPS: usize = 1024;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 65_536;
 /// Maximum nested native or Rust-entry calls before `RangeError`.
 pub(crate) const MAX_NATIVE_DEPTH: u32 = 512;
-/// Estimated Rust shadow stack plus V8 stack bytes before `RangeError`. Both are about 1 MiB in a
-/// Worker. Native frames are larger, and native threads have at least 2 MiB.
-pub(crate) const STACK_BUDGET: usize = if cfg!(target_arch = "wasm32") {
-    660 * 1024
-} else {
-    1536 * 1024
-};
 pub const FUEL_EXHAUSTED_MESSAGE: &str =
     "RuntimeLimitError: reached the maximum number of iteration loops on this execution";
 /// Native work units per fuel step: one dense element or string code unit is a unit, and an
@@ -1002,12 +995,13 @@ impl<'a> NativeCallGuard<'a> {
         } else {
             let estimate = vm.stack_base.abs_diff(addr)
                 + 512usize * (vm.stack_weight.saturating_add(weight) as usize);
-            if estimate > STACK_BUDGET {
+            if estimate > crate::nesting::STACK_BUDGET {
                 return None;
             }
         }
         vm.native_depth = vm.native_depth.saturating_add(1);
         vm.stack_weight = vm.stack_weight.saturating_add(weight);
+        crate::nesting::set_anchor(vm.stack_base, vm.stack_weight);
         Some(Self { vm, weight })
     }
 }
@@ -1020,6 +1014,7 @@ impl Drop for NativeCallGuard<'_> {
             self.vm.stack_base = 0;
             self.vm.stack_weight = 0;
         }
+        crate::nesting::set_anchor(self.vm.stack_base, self.vm.stack_weight);
     }
 }
 

@@ -62,6 +62,7 @@ impl Compiler<'_> {
         dst: u8,
         fail: usize,
     ) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.expr(expr);
         let span = node.span;
         match node.kind {

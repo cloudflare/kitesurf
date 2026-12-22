@@ -76,6 +76,7 @@ impl<'a> Compiler<'a> {
         if pat.is_none() {
             return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.pat(pat);
         match &node.kind {
             PatKind::Ident(atom) => self.store_name(*atom, value_reg, span),
@@ -407,6 +408,7 @@ impl<'a> Compiler<'a> {
         if self.call_target_throws(target, span)? {
             return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let node_kind = &self.arena.expr(target).kind;
         match node_kind {
             ExprKind::Array { elems } => {

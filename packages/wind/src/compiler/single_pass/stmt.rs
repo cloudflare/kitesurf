@@ -82,6 +82,13 @@ impl<'a> SinglePass<'a> {
     }
 
     fn parse_statement_in(&mut self, in_list: bool) -> R<bool> {
+        self.enter_depth()?;
+        let result = self.parse_statement_in_body(in_list);
+        self.leave_depth();
+        result
+    }
+
+    fn parse_statement_in_body(&mut self, in_list: bool) -> R<bool> {
         self.reset_completion();
         match self.cur.kind {
             Tk::Punct(P::LBrace) => return self.parse_block(),

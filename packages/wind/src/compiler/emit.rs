@@ -374,7 +374,7 @@ impl<'a> Compiler<'a> {
         let base = f.locals_next + f.temp_live;
         if n > 0 && base + n > MAX_LOCAL_REG {
             return Err(JsError::new(
-                ErrorKind::InternalError,
+                ErrorKind::SyntaxError,
                 "register pressure exceeds 255 registers",
             ));
         }

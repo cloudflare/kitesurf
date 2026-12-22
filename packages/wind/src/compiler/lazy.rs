@@ -210,6 +210,7 @@ fn compile_lazy_inner(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, CError> {
+    let _nesting = crate::nesting::start();
     let span = table.get(lazy_id).ok_or_else(|| {
         CError::new(
             ErrorKind::InternalError,

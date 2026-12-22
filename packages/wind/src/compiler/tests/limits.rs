@@ -17,14 +17,19 @@ use crate::heap::Heap;
 use crate::parser::parse_script;
 
 const DEEP_STACK: usize = 1024 * 1024;
+const NESTING_TEST_STACK: usize = 4 * 1024 * 1024;
 
-fn run_deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+fn run_on_stack<T: Send + 'static>(stack_size: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
     thread::Builder::new()
-        .stack_size(DEEP_STACK)
+        .stack_size(stack_size)
         .spawn(f)
         .expect("spawn deep thread")
         .join()
         .expect("deep thread panicked")
+}
+
+fn run_deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    run_on_stack(DEEP_STACK, f)
 }
 
 fn verify_chunks(chunks: &ChunkArena) -> Result<(), String> {
@@ -39,7 +44,11 @@ fn verify_chunks(chunks: &ChunkArena) -> Result<(), String> {
 }
 
 fn compile_deep(source: String) -> Result<usize, String> {
-    run_deep(move || {
+    compile_on_stack(DEEP_STACK, source)
+}
+
+fn compile_on_stack(stack_size: usize, source: String) -> Result<usize, String> {
+    run_on_stack(stack_size, move || {
         let mut atoms = AtomTable::new();
         let program = parse_script(&source, &mut atoms, false).map_err(|e| e.to_string())?;
         let mut heap = Heap::new();
@@ -690,6 +699,34 @@ fn label_errors_are_unchanged() {
         error.message,
         "Continue label must denote an iteration statement"
     );
+}
+
+#[test]
+fn deep_source_shapes_return_errors_without_overflow() {
+    let shapes = [
+        format!("{}1{}", "(".repeat(5000), ")".repeat(5000)),
+        format!("{}1{}", "[".repeat(5000), "]".repeat(5000)),
+        format!("{}1{}", "({a:".repeat(5000), "})".repeat(5000)),
+        format!("{}1{}", "{".repeat(5000), "}".repeat(5000)),
+        format!(
+            "{}1{}",
+            "(function(){return ".repeat(5000),
+            "})()".repeat(5000)
+        ),
+        format!("{}1{}", "if(0){".repeat(5000), "}".repeat(5000)),
+        format!("{}1{}", "for(;;){".repeat(5000), "}".repeat(5000)),
+        format!("let {}x{}=[];", "[".repeat(5000), "]".repeat(5000)),
+        format!("{}1{}", "f(".repeat(5000), ")".repeat(5000)),
+    ];
+    for source in shapes {
+        let error =
+            compile_on_stack(NESTING_TEST_STACK, source).expect_err("deep shape should fail");
+        assert!(
+            error.contains("Maximum parser nesting depth exceeded")
+                || error.contains("Maximum chain length exceeded"),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 #[test]

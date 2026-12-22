@@ -133,9 +133,6 @@ impl From<JsError> for PError {
 
 type PResult<T> = Result<T, PError>;
 
-/// Maximum parser recursion depth protecting the 1 MiB Wasm stack.
-pub const MAX_PARSE_DEPTH: u32 = 512;
-
 /// Maximum prefix/right-assoc chain operators. Chains parse iteratively; the AST still
 /// recurses in the compiler, whose wasm32 limit is measured at 3874 unary / 5168 `**` nodes.
 pub(crate) const MAX_CHAIN_LENGTH: u32 = 1024;
@@ -287,6 +284,7 @@ fn parse_script_inner(
     strict: bool,
     rules: EvalRules,
 ) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, strict, false)?;
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
@@ -312,6 +310,7 @@ pub fn parse_module_with_proposals(
 }
 
 fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, true, true)?;
     parser.proposals = proposals;
     parser.parse_module_program()
@@ -336,6 +335,7 @@ fn parse_function_body_inner(
     is_async: bool,
     is_generator: bool,
 ) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, strict, false)?;
     parser.enter_function_scope(ScopeEnter {
         strict,
@@ -717,7 +717,7 @@ impl<'a> Parser<'a> {
     #[inline]
     pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
         self.depth += 1;
-        if self.depth > MAX_PARSE_DEPTH {
+        if !crate::nesting::check_level(self.depth) {
             self.depth -= 1;
             return Err(self.depth_limit_error(span));
         }
@@ -727,7 +727,11 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
-        PError::syntax("Maximum parser nesting depth exceeded", span)
+        PError::new(
+            crate::nesting::limit_error_kind(),
+            "Maximum parser nesting depth exceeded",
+        )
+        .with_span(span)
     }
 
     #[inline]

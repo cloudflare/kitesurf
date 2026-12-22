@@ -23,7 +23,7 @@ impl<'a> Compiler<'a> {
             let base = u16::from(dst);
             if base + 1 + after > crate::compiler::emit::MAX_LOCAL_REG {
                 return Err(JsError::new(
-                    ErrorKind::InternalError,
+                    ErrorKind::SyntaxError,
                     "register pressure exceeds 255 registers",
                 ));
             }

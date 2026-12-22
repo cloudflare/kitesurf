@@ -267,6 +267,7 @@ fn compile_script_inner(
     chunks: &mut ChunkArena,
     strict: bool,
 ) -> CResult<ChunkId> {
+    let _nesting = crate::nesting::start();
     let mut compiler = Compiler::new(
         &program.arena,
         &program.arena.strings,
@@ -307,6 +308,7 @@ fn compile_module_part(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> CResult<ChunkId> {
+    let _nesting = crate::nesting::start();
     let mut compiler = Compiler::new(
         &program.arena,
         &program.arena.strings,

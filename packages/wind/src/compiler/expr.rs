@@ -244,6 +244,7 @@ impl<'a> Compiler<'a> {
             self.emit_undefined(dst, span);
             return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.expr(expr);
         let span = node.span;
         match &node.kind {

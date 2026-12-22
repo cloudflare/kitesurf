@@ -403,6 +403,7 @@ impl Validator<'_> {
     }
 
     fn visit_stmt(&mut self, stmt: StmtId) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.stmt(stmt);
         match &node.kind {
             StmtKind::Block { body } => self.visit_stmt_list(*body),
@@ -626,6 +627,7 @@ impl Validator<'_> {
         if pat.is_none() {
             return Ok(());
         }
+        let _guard = crate::nesting::guard()?;
         let node = self.arena.pat(pat);
         match &node.kind {
             PatKind::Ident(_) => Ok(()),
@@ -761,6 +763,7 @@ impl Validator<'_> {
     }
 
     fn visit_expr(&mut self, id: ExprId, target: bool) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
         let mut pending: Vec<(ExprId, bool)> = vec![(id, target)];
         while let Some((id, target)) = pending.pop() {
             if id.is_none() {

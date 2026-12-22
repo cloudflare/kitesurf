@@ -137,6 +137,7 @@ impl Program {
         scope: &EvalScope,
         class_init: bool,
     ) -> Result<ChunkId, JsError> {
+        let _nesting = crate::nesting::start();
         let strict = self.strict;
         let sloppy = !strict;
         let arena = &self.arena;

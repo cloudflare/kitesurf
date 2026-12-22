@@ -520,6 +520,7 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, JsError> {
+        let _guard = crate::nesting::guard()?;
         let arena = self.arena;
         let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
