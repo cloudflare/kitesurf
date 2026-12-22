@@ -245,7 +245,7 @@ pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
 fn low_bits(value: &BigInt, bits: u32) -> BigUint {
     let words = bits.div_ceil(32) as usize;
     let mut digits: Vec<u32> = value.magnitude().iter_u32_digits().take(words).collect();
-    if digits.len() == words && bits % 32 != 0 {
+    if digits.len() == words && !bits.is_multiple_of(32) {
         digits[words - 1] &= (1 << (bits % 32)) - 1;
     }
     let low = BigUint::new(digits);
