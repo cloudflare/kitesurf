@@ -14,6 +14,8 @@ pub(crate) use mark::Work;
 
 #[cfg(test)]
 mod check;
+#[cfg(test)]
+pub(crate) use check::is_old;
 mod gray;
 mod mark;
 mod sweep;
