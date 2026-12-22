@@ -7,7 +7,7 @@
 use super::weak::{Host, Sink, SYMBOL_ITERATOR, is_callable_value};
 use crate::atom::Atom;
 use crate::builtins::{R, make_array_owned};
-use crate::heap::ObjectKind;
+use crate::heap::{ElementsKind, ObjectKind};
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
@@ -100,6 +100,24 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
         vm.declare_global(atom, next_value, true);
     }
     vm.exit_roots(base);
+}
+
+/// Copies the elements that iterating `source` yields, when it is an array without holes and the
+/// page has not changed how arrays iterate.
+pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<Vec<Value>> {
+    let id = source.as_object()?;
+    if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
+        return None;
+    }
+    let values: Vec<Value> = match vm.heap.elements.get(vm.heap.elements_of(id)?)? {
+        ElementsKind::PackedI32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
+        ElementsKind::PackedF64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
+        ElementsKind::PackedValues(items) => items.clone(),
+        ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+    };
+    let header = vm.heap.header(id);
+    let length = crate::vm::property::current_array_length(vm, id, header, Atom::LENGTH);
+    (length.as_f64() == Some(values.len() as f64) && !values.iter().any(|value| value.is_empty())).then_some(values)
 }
 
 pub(super) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
