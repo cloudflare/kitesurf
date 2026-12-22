@@ -23,6 +23,7 @@ use wave_layout::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query;
 use wave_layout::query::ScrollState;
+use wave_layout::style_extract::{extract_box_style, LengthPctAuto};
 use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
@@ -836,7 +837,38 @@ fn svg_descendant_rect_for_node(
     let content = host_fragment.content_rect(fragments);
     let border = host_fragment.border(fragments);
     let padding = host_fragment.padding(fragments);
-    let bbox = svg_node_bbox(doc, tree, host, node_id, 0, clipped)?;
+    let bbox = match svg_node_bbox(doc, tree, host, node_id, 0, clipped) {
+        Some(bbox) => bbox,
+        None if &*element.local_name == "svg" => {
+            let styles = doc.primary_styles(node_id);
+            let hidden = styles
+                .as_deref()
+                .is_some_and(|styles| (*styles.get_display()).outside() == DisplayOutside::None);
+            if hidden {
+                return None;
+            }
+            let css = styles.as_deref().map(extract_box_style);
+            let css_width = css.as_ref().and_then(|style| match style.width {
+                LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
+                _ => None,
+            });
+            let css_height = css.as_ref().and_then(|style| match style.height {
+                LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
+                _ => None,
+            });
+            let attr_length = |name: &str| {
+                attr_value(&doc.dom, node_id, name)
+                    .and_then(|value| value.trim().parse::<f32>().ok())
+                    .filter(|value| value.is_finite() && *value > 0.0)
+            };
+            let width = css_width.or_else(|| attr_length("width")).unwrap_or(300.0);
+            let height = css_height
+                .or_else(|| attr_length("height"))
+                .unwrap_or(150.0);
+            usvg::Rect::from_xywh(0.0, 0.0, width, height)?
+        }
+        None => return None,
+    };
     let aspect = match doc.element(host).and_then(|element| element.replaced()) {
         Some(ReplacedData::Svg(snapshot)) => snapshot.aspect_ratio,
         _ => None,

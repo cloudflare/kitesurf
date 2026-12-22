@@ -58,6 +58,7 @@ pub enum CoreImageData {
         natural_width: Option<f32>,
         natural_height: Option<f32>,
         aspect_ratio: Option<f32>,
+        viewport: crate::svg_snapshot::SvgViewport,
     },
 }
 
@@ -1932,7 +1933,8 @@ impl WaveDoc {
         }
         if looks_like_svg(url, bytes) {
             let fragment = url.split_once('#').map(|(_, fragment)| fragment);
-            if let Ok(parsed) = crate::svg_snapshot::parse_svg_data(bytes, fragment) {
+            if let Ok(parsed) = crate::svg_snapshot::parse_svg_image_data(bytes, fragment) {
+                let viewport = parsed.viewport();
                 return Some(CoreImageData::Svg {
                     hash,
                     width: parsed.tree.size().width(),
@@ -1941,6 +1943,7 @@ impl WaveDoc {
                     natural_width: parsed.natural_width,
                     natural_height: parsed.natural_height,
                     aspect_ratio: parsed.aspect_ratio,
+                    viewport,
                 });
             }
         }

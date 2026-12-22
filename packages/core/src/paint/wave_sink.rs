@@ -32,7 +32,7 @@ use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 use crate::paint::scene_record::{RecordingScene, ENGINE_KEY_MARKER};
-use crate::svg_snapshot::decode_svg_raster;
+use crate::svg_snapshot::{decode_svg_raster, image_transform, SvgViewport};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
 const LAYER_CLIP_BOUND: f64 = 1.0e5;
@@ -630,13 +630,16 @@ impl<'a> WaveRecordingSink<'a> {
         self.paint_svg_group(tree.root(), base);
     }
 
-    fn paint_svg_tree_stretch(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
-        let Some((tree_w, tree_h, rect_w, rect_h)) = svg_tree_sizes(rect, tree) else {
-            return;
-        };
+    fn paint_svg_tree_at_origin(&mut self, rect: PhysicalRect, tree: &usvg::Tree) {
+        let base =
+            self.current_transform() * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
+        self.paint_svg_group(tree.root(), base);
+    }
+
+    fn paint_svg_tree_mapped(&mut self, rect: PhysicalRect, tree: &usvg::Tree, transform: Affine) {
         let base = self.current_transform()
             * Affine::translate((f64::from(rect.x), f64::from(rect.y)))
-            * Affine::scale_non_uniform(rect_w / tree_w, rect_h / tree_h);
+            * transform;
         self.paint_svg_group(tree.root(), base);
     }
 
@@ -939,14 +942,10 @@ impl<'a> WaveRecordingSink<'a> {
                 height,
                 rgba,
             } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
-            CoreImageData::Svg {
-                tree, aspect_ratio, ..
-            } => {
-                if aspect_ratio.is_none() {
-                    self.paint_svg_tree_stretch(rect, tree);
-                } else {
-                    self.paint_svg_tree(rect, tree);
-                }
+            CoreImageData::Svg { tree, viewport, .. } => {
+                let transform =
+                    image_transform(viewport, f64::from(rect.width), f64::from(rect.height));
+                self.paint_svg_tree_mapped(rect, tree, transform);
             }
         }
     }
@@ -1396,12 +1395,10 @@ impl PaintSink for WaveRecordingSink<'_> {
             self.paint_raster_image(rect, width, height, rgba, image_hash);
             return;
         }
-        if let Some((tree, aspect_ratio)) = find_svg_by_hash(doc, image_hash) {
-            if aspect_ratio.is_none() {
-                self.paint_svg_tree_stretch(rect, tree);
-            } else {
-                self.paint_svg_tree(rect, tree);
-            }
+        if let Some((tree, viewport)) = find_svg_by_hash(doc, image_hash) {
+            let transform =
+                image_transform(&viewport, f64::from(rect.width), f64::from(rect.height));
+            self.paint_svg_tree_mapped(rect, tree, transform);
         }
     }
 
@@ -1450,7 +1447,16 @@ impl PaintSink for WaveRecordingSink<'_> {
     fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
         let doc = self.doc;
         if let Some(tree) = doc.svg_snapshots.get(&node) {
-            self.paint_svg_tree(rect, tree);
+            let view_box = html5ever::LocalName::from("viewBox");
+            let view_box_lower = html5ever::LocalName::from("viewbox");
+            let has_viewbox =
+                doc.attr(node, &view_box).is_some() || doc.attr(node, &view_box_lower).is_some();
+            if has_viewbox {
+                self.paint_svg_tree(rect, tree);
+            } else {
+                // An inline svg without a viewBox draws user units 1:1 in its CSS box.
+                self.paint_svg_tree_at_origin(rect, tree);
+            }
             return true;
         }
         let Some(image) = doc.images.get(&node) else {
@@ -1884,17 +1890,17 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
     None
 }
 
-fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, Option<f32>)> {
+fn find_svg_by_hash(doc: &WaveDoc, hash: u64) -> Option<(&usvg::Tree, SvgViewport)> {
     for image in doc.image_cache.values().chain(doc.images.values()) {
         if let CoreImageData::Svg {
             hash: image_hash,
             tree,
-            aspect_ratio,
+            viewport,
             ..
         } = image
         {
             if *image_hash == hash {
-                return Some((tree.as_ref(), *aspect_ratio));
+                return Some((tree.as_ref(), *viewport));
             }
         }
     }

@@ -26,6 +26,11 @@ use usvg::roxmltree;
 use wave_dom::element::{ElementData, NamespaceId};
 use wave_dom::{Document, NodeId, NodeKind};
 
+mod viewport;
+pub(crate) use viewport::{
+    image_transform, parse_preserve_aspect, parse_view_box, PreserveAspect, SvgLength, SvgViewport,
+};
+
 /// Default prefix for synthetic SVG descendant ids used by geometry lookups.
 pub(crate) const SYNTHETIC_ID_PREFIX: &str = "__ks_n_";
 
@@ -331,6 +336,21 @@ pub(crate) struct ParsedSvg {
     pub natural_width: Option<f32>,
     pub natural_height: Option<f32>,
     pub aspect_ratio: Option<f32>,
+    pub view_box: Option<[f32; 4]>,
+    pub preserve_aspect: PreserveAspect,
+    pub declared_width: Option<SvgLength>,
+    pub declared_height: Option<SvgLength>,
+}
+
+impl ParsedSvg {
+    pub(crate) fn viewport(&self) -> SvgViewport {
+        SvgViewport {
+            view_box: self.view_box,
+            preserve_aspect: self.preserve_aspect,
+            declared_width: self.declared_width,
+            declared_height: self.declared_height,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +456,22 @@ pub(crate) fn parse_svg_data(
     data: &[u8],
     fragment: Option<&str>,
 ) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg_bytes(data, fragment, false)
+}
+
+/// Parse an SVG image resource; its tree is kept in user coordinates for `image_transform`.
+pub(crate) fn parse_svg_image_data(
+    data: &[u8],
+    fragment: Option<&str>,
+) -> Result<ParsedSvg, usvg::Error> {
+    parse_svg_bytes(data, fragment, true)
+}
+
+fn parse_svg_bytes(
+    data: &[u8],
+    fragment: Option<&str>,
+    as_image: bool,
+) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(data);
         let mut decoded = Vec::with_capacity(data.len() * 2);
@@ -448,7 +484,7 @@ pub(crate) fn parse_svg_data(
     };
     let bytes = decompressed.as_deref().unwrap_or(data);
     let text = std::str::from_utf8(bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
-    parse_svg_text(text, fragment)
+    parse_svg_text(text, fragment, as_image)
 }
 
 struct SvgWriter<'a> {
@@ -1243,6 +1279,22 @@ impl DeclaredLength {
     fn strips_for_invalid_size(self) -> bool {
         self.number <= 0.0
     }
+
+    fn viewport_length(self) -> Option<SvgLength> {
+        if !self.number.is_finite() {
+            return None;
+        }
+        match self.unit {
+            LengthUnit::Px => Some(SvgLength::Px(self.number)),
+            LengthUnit::In => Some(SvgLength::Px(self.number * 96.0)),
+            LengthUnit::Cm => Some(SvgLength::Px(self.number * 96.0 / 2.54)),
+            LengthUnit::Mm => Some(SvgLength::Px(self.number * 96.0 / 25.4)),
+            LengthUnit::Pt => Some(SvgLength::Px(self.number * 96.0 / 72.0)),
+            LengthUnit::Pc => Some(SvgLength::Px(self.number * 16.0)),
+            LengthUnit::Percent => Some(SvgLength::Percent(self.number)),
+            LengthUnit::Em | LengthUnit::Ex => None,
+        }
+    }
 }
 
 fn parse_length(raw: &str) -> Option<DeclaredLength> {
@@ -1287,50 +1339,6 @@ fn parse_length(raw: &str) -> Option<DeclaredLength> {
         _ => return None,
     };
     Some(DeclaredLength { number, unit })
-}
-
-fn parse_viewbox(raw: &str) -> Option<[f32; 4]> {
-    let mut numbers = Vec::new();
-    let mut rest = raw.trim();
-    while !rest.is_empty() {
-        let end = rest
-            .find(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-            .unwrap_or(rest.len());
-        let token = &rest[..end];
-        if token.is_empty() {
-            return None;
-        }
-        let value: f32 = token.parse().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        numbers.push(value);
-        rest = &rest[end..];
-        let mut saw_separator = false;
-        while let Some(ch) = rest.chars().next() {
-            if ch.is_ascii_whitespace() {
-                rest = &rest[ch.len_utf8()..];
-                saw_separator = true;
-            } else if ch == ',' {
-                rest = rest[ch.len_utf8()..]
-                    .trim_start_matches(|next: char| next.is_ascii_whitespace());
-                saw_separator = true;
-                if rest.starts_with(',') {
-                    return None;
-                }
-                break;
-            } else {
-                break;
-            }
-        }
-        if rest.is_empty() {
-            break;
-        }
-        if !saw_separator {
-            return None;
-        }
-    }
-    (numbers.len() == 4).then(|| [numbers[0], numbers[1], numbers[2], numbers[3]])
 }
 
 fn root_declared_length(root: &roxmltree::Node, name: &str) -> Option<DeclaredLength> {
@@ -1462,9 +1470,13 @@ fn parse_usvg(
     usvg::Tree::from_str(source, options, resolvers)
 }
 
-fn parse_svg_text(text: &str, fragment: Option<&str>) -> Result<ParsedSvg, usvg::Error> {
+fn parse_svg_text(
+    text: &str,
+    fragment: Option<&str>,
+    as_image: bool,
+) -> Result<ParsedSvg, usvg::Error> {
     crate::resources::fonts::with_wave_font_registry(|registry| {
-        parse_svg_text_with_fonts(text, registry, fragment)
+        parse_svg_text_with_fonts(text, registry, fragment, as_image)
     })
 }
 
@@ -1472,6 +1484,7 @@ fn parse_svg_text_with_fonts(
     text: &str,
     registry: &FontRegistry,
     fragment: Option<&str>,
+    as_image: bool,
 ) -> Result<ParsedSvg, usvg::Error> {
     let xml_options = roxmltree::ParsingOptions {
         allow_dtd: true,
@@ -1482,14 +1495,14 @@ fn parse_svg_text_with_fonts(
     let root = doc.root_element();
     let declared_width = root_declared_length(&root, "width");
     let declared_height = root_declared_length(&root, "height");
-    let root_viewbox = root.attribute("viewBox").and_then(parse_viewbox);
+    let root_viewbox = root.attribute("viewBox").and_then(parse_view_box);
     let view_viewbox = fragment
         .and_then(|id| {
             doc.descendants().find_map(|node| {
                 (node.is_element()
                     && node.tag_name().name() == "view"
                     && node.attribute("id") == Some(id))
-                .then(|| node.attribute("viewBox").and_then(parse_viewbox))
+                .then(|| node.attribute("viewBox").and_then(parse_view_box))
                 .flatten()
             })
         })
@@ -1500,6 +1513,13 @@ fn parse_svg_text_with_fonts(
     let degenerate_view_box = viewbox.is_some_and(|[_, _, width, height]| {
         width >= 0.0 && height >= 0.0 && (width == 0.0 || height == 0.0)
     });
+    let preserve_aspect = parse_preserve_aspect(root.attribute("preserveAspectRatio"));
+    let viewport = SvgViewport {
+        view_box: viewbox,
+        preserve_aspect,
+        declared_width: declared_width.and_then(DeclaredLength::viewport_length),
+        declared_height: declared_height.and_then(DeclaredLength::viewport_length),
+    };
     let mut source = text.to_string();
     if let Some([x, y, width, height]) = view_viewbox {
         source = rewrite_root_tag(
@@ -1510,6 +1530,21 @@ fn parse_svg_text_with_fonts(
     }
     if degenerate_view_box {
         source = rewrite_root_tag(&source, &["display"], &[("display", "none".to_string())]);
+    }
+    let image_viewbox = if as_image && !degenerate_view_box {
+        viewbox.filter(|[_, _, width, height]| *width > 0.0 && *height > 0.0)
+    } else {
+        None
+    };
+    if let Some([_, _, width, height]) = image_viewbox {
+        source = rewrite_root_tag(
+            &source,
+            &["viewBox", "width", "height"],
+            &[
+                ("width", format!("{width}")),
+                ("height", format!("{height}")),
+            ],
+        );
     }
     let mut options = usvg::Options::default();
     options.font_size = 16.0;
@@ -1536,13 +1571,21 @@ fn parse_svg_text_with_fonts(
     let tree_size = tree.size();
     let intrinsic_width = declared_width.and_then(|len| len.intrinsic(tree_size.width()));
     let intrinsic_height = declared_height.and_then(|len| len.intrinsic(tree_size.height()));
-    let normalized = match (intrinsic_width, intrinsic_height, viewbox_ratio) {
-        (Some(width), None, None) if width > 0.0 => Some((width, 150.0)),
-        (None, Some(height), None) if height > 0.0 => Some((300.0, height)),
-        (Some(width), None, Some(ratio)) if width > 0.0 => Some((width, width / ratio)),
-        (None, Some(height), Some(ratio)) if height > 0.0 => Some((height * ratio, height)),
-        (None, None, None) => Some((300.0, 150.0)),
-        _ => None,
+    // An inline <svg> with no width/height attributes uses its CSS box as the viewport:
+    // keep usvg's default 100x100 tree and do not synthesize the 300x150 image size.
+    let inline_sized_by_css =
+        fragment.is_none() && declared_width.is_none() && declared_height.is_none();
+    let normalized = if inline_sized_by_css || viewbox.is_some() {
+        None
+    } else {
+        match (intrinsic_width, intrinsic_height, viewbox_ratio) {
+            (Some(width), None, None) if width > 0.0 => Some((width, 150.0)),
+            (None, Some(height), None) if height > 0.0 => Some((300.0, height)),
+            (Some(width), None, Some(ratio)) if width > 0.0 => Some((width, width / ratio)),
+            (None, Some(height), Some(ratio)) if height > 0.0 => Some((height * ratio, height)),
+            (None, None, None) => Some((300.0, 150.0)),
+            _ => None,
+        }
     };
     let tree = if let Some((width, height)) = normalized {
         let normalized_source = rewrite_root_tag(
@@ -1569,6 +1612,10 @@ fn parse_svg_text_with_fonts(
         natural_width,
         natural_height,
         aspect_ratio,
+        view_box: viewport.view_box,
+        preserve_aspect: viewport.preserve_aspect,
+        declared_width: viewport.declared_width,
+        declared_height: viewport.declared_height,
     })
 }
 

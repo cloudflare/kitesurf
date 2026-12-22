@@ -3,7 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! SVG `<filter>` references from `filter: url(...)`, lowered onto [`FilterOp`]s.
-//! Only chains of isotropic `feGaussianBlur` on the default input are supported.
+//! Supports isotropic `feGaussianBlur` chains, `feColorMatrix`, and
+//! `feComponentTransfer` table filters on the default input.
 
 use data_url::DataUrl;
 use roxmltree::ParsingOptions;
@@ -67,7 +68,7 @@ fn push_filter_chain<'a>(filter: impl SvgNode<'a>, ops: &mut Vec<FilterOp>) -> O
     }
     let mut primitives = 0;
     for (index, primitive) in filter.child_elements().enumerate() {
-        if index >= 64 {
+        if index >= 64 || primitives >= 64 {
             return None;
         }
         let name = primitive.svg_name()?;
@@ -80,10 +81,15 @@ fn push_filter_chain<'a>(filter: impl SvgNode<'a>, ops: &mut Vec<FilterOp>) -> O
         let subregion = SUBREGION_ATTRS
             .iter()
             .any(|attr| primitive.attr(attr).is_some());
-        if name != "feGaussianBlur" || !default_input || subregion {
+        if !default_input || subregion {
             return None;
         }
-        push_gaussian_blur(primitive.attr("stdDeviation"), ops)?;
+        match name {
+            "feGaussianBlur" => push_gaussian_blur(primitive.attr("stdDeviation"), ops)?,
+            "feColorMatrix" => push_color_matrix(primitive, ops)?,
+            "feComponentTransfer" => push_component_transfer(primitive, ops)?,
+            _ => return None,
+        }
         primitives += 1;
     }
     (primitives > 0).then_some(())
@@ -102,6 +108,58 @@ fn push_gaussian_blur(std_deviation: Option<&str>, ops: &mut Vec<FilterOp>) -> O
         return None;
     }
     ops.push(FilterOp::GaussianBlur(x));
+    Some(())
+}
+
+/// Lower `feColorMatrix type="matrix"` to one 5x4 color matrix.
+fn push_color_matrix<'a>(primitive: impl SvgNode<'a>, ops: &mut Vec<FilterOp>) -> Option<()> {
+    if primitive.attr("type").is_some_and(|kind| kind != "matrix") {
+        return None;
+    }
+    let values: Vec<f32> = primitive
+        .attr("values")?
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<f32>().ok().filter(|value| value.is_finite()))
+        .collect::<Option<_>>()?;
+    let matrix: [f32; 20] = values.try_into().ok()?;
+    ops.push(FilterOp::ColorMatrix(matrix));
+    Some(())
+}
+
+/// Lower `feComponentTransfer` with `feFunc* type="table"` two-value tables to a matrix.
+fn push_component_transfer<'a>(primitive: impl SvgNode<'a>, ops: &mut Vec<FilterOp>) -> Option<()> {
+    let mut matrix = [
+        1.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    for child in primitive.child_elements() {
+        let (row, index) = match child.svg_name()? {
+            "feFuncR" => (0, 0),
+            "feFuncG" => (1, 5),
+            "feFuncB" => (2, 10),
+            "feFuncA" => (3, 15),
+            _ => return None,
+        };
+        let table: Vec<f32> = child
+            .attr("tableValues")?
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(|part| part.parse::<f32>().ok().filter(|value| value.is_finite()))
+            .collect::<Option<_>>()?;
+        let (start, end) = match table.as_slice() {
+            [start, end] => (*start, *end),
+            _ => return None,
+        };
+        for column in 0..5 {
+            matrix[row * 5 + column] = 0.0;
+        }
+        matrix[index + row] = end - start;
+        matrix[index + 4] = start;
+    }
+    ops.push(FilterOp::ColorMatrix(matrix));
     Some(())
 }
 
