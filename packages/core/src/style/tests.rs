@@ -24,6 +24,7 @@ mod insertion_invalidation;
 mod lazy_css_parse;
 mod link_style_sharing;
 mod linked_sheet_media;
+mod pending_style_sheets;
 mod resolved_transform;
 mod single_value_used;
 mod style_only_flush;

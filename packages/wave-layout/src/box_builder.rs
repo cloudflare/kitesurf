@@ -2626,7 +2626,7 @@ fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<Counter
 
 fn collect_style_text(doc: &Document) -> String {
     let mut out = String::new();
-    if doc.author_stylesheets().next().is_none() {
+    if !doc.has_author_stylesheets() {
         return out;
     }
     let mut stack = vec![doc.root()];
