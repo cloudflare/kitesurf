@@ -8,6 +8,10 @@ F test/built-ins/AbstractModuleSource/prototype/Symbol.toStringTag.js
 F test/built-ins/AbstractModuleSource/prototype/constructor.js
 F test/built-ins/AbstractModuleSource/prototype/proto.js
 F test/built-ins/AbstractModuleSource/throw-from-constructor.js
+F test/built-ins/Function/internals/Construct/base-ctor-revoked-proxy-realm.js
+F test/built-ins/Function/internals/Construct/derived-return-val-realm.js
+F test/built-ins/Function/internals/Construct/derived-this-uninitialized-realm.js
+F test/built-ins/Function/prototype/toString/built-in-function-object.js
 F test/built-ins/ShadowRealm/WrappedFunction/length-throws-typeerror.js
 F test/built-ins/ShadowRealm/WrappedFunction/length.js
 F test/built-ins/ShadowRealm/WrappedFunction/name-throws-typeerror.js
@@ -174,9 +178,15 @@ F test/language/statements/try/tco-finally.js
 F test/language/statements/while/tco-body.js
 F test/language/types/reference/put-value-prop-base-primitive-realm.js
 F test/staging/decorators/public-auto-accessor.js
-F test/staging/sm/Array/from_constructor.js
+F test/staging/sm/Array/species.js
+F test/staging/sm/ArrayBuffer/slice-species.js
 F test/staging/sm/Function/function-caller-restrictions.js
+F test/staging/sm/Reflect/construct.js
+F test/staging/sm/String/matchAll.js
+F test/staging/sm/TypedArray/map-and-filter.js
+F test/staging/sm/TypedArray/slice.js
 F test/staging/sm/class/strictExecution.js
+F test/staging/sm/class/superCallOrder.js
 F test/staging/sm/extensions/arguments-property-access-in-function.js
 F test/staging/source-phase-imports/import-source-source-text-module.js
 F test/staging/source-phase-imports/module-source-prototype-chain.js
