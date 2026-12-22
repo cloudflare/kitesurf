@@ -630,6 +630,68 @@ fn long_conditional_chains_keep_order_and_skip_dead_arms() {
     }
 }
 
+fn label_prefix(count: usize) -> String {
+    let mut labels = String::new();
+    for i in 0..count {
+        labels.push_str(&format!("l{i}:"));
+    }
+    labels
+}
+
+#[test]
+fn deep_label_chains_compile_and_run() {
+    let labels = format!("{};", label_prefix(70_000));
+    compile_deep(labels).expect("70k labels compile");
+    let labels = label_prefix(1000);
+    compile_deep(format!("{labels};")).expect("1k labels compile");
+    let source = format!("{} {{ let x=1; break l0; }} 7", label_prefix(10_000));
+    assert_eq!(run_deep_source(source), "7");
+}
+
+#[test]
+fn label_values_and_stacked_labels_are_unchanged() {
+    assert_eq!(crate::eval_fresh("l0:{break l0} 7").expect("break"), "7");
+    assert_eq!(
+        crate::eval_fresh(
+            "outer: for(let i=0;i<3;i++){ for(let j=0;j<3;j++){ \
+             if(j===1) break outer; } } 7"
+        )
+        .expect("outer break"),
+        "7"
+    );
+    assert_eq!(
+        crate::eval_fresh(
+            "let log=[]; outer: for(let i=0;i<3;i++){ \
+             for(let j=0;j<3;j++){ if(j===1) continue outer; log.push(i+'-'+j); } } \
+             log.join(',')"
+        )
+        .expect("continue"),
+        "0-0,1-0,2-0"
+    );
+    assert_eq!(
+        crate::eval_fresh("a:b:while(0){continue a} 7").expect("stacked labels"),
+        "7"
+    );
+    assert_eq!(
+        crate::eval_fresh("function f(){ l: while(0){} } l: while(0){} 7")
+            .expect("function label scope"),
+        "7"
+    );
+}
+
+#[test]
+fn label_errors_are_unchanged() {
+    let error = crate::eval_fresh("a:a:;").expect_err("duplicate");
+    assert_eq!(error.kind, ErrorKind::SyntaxError);
+    assert_eq!(error.message, "Label has already been declared");
+    let error = crate::eval_fresh("lbl: { continue lbl; }").expect_err("continue non-loop");
+    assert_eq!(error.kind, ErrorKind::SyntaxError);
+    assert_eq!(
+        error.message,
+        "Continue label must denote an iteration statement"
+    );
+}
+
 #[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {

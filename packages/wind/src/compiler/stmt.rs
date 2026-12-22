@@ -33,6 +33,9 @@ mod stmt_completion;
 #[path = "stmt_try.rs"]
 mod stmt_try;
 
+#[path = "stmt_labels.rs"]
+mod stmt_labels;
+
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
@@ -889,71 +892,6 @@ impl<'a> Compiler<'a> {
             }
             ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
         }
-    }
-
-    fn compile_labeled(&mut self, label: Atom, body: StmtId, span: Span, ctx: &mut Ctx) -> R {
-        let mut labels: smallvec::SmallVec<[Atom; 4]> = smallvec::SmallVec::new();
-        labels.push(label);
-        let mut target = body;
-        while let StmtKind::Labeled {
-            label: inner,
-            body: inner_body,
-        } = &self.arena.stmt(target).kind
-        {
-            labels.push(*inner);
-            target = *inner_body;
-        }
-        if is_iteration_stmt(&self.arena.stmt(target).kind) {
-            return self.compile_labeled_loop(&labels, target, span, ctx);
-        }
-        let end = self.new_label();
-        self.push_break_target(Some(label), end, usize::MAX);
-        let result = self.compile_stmt_with(body, ctx);
-        self.pop_break_target();
-        result?;
-        self.bind_label(end);
-        Ok(())
-    }
-
-    fn compile_labeled_loop(
-        &mut self,
-        labels: &[Atom],
-        body: StmtId,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> R {
-        let node = self.arena.stmt(body);
-        match &node.kind {
-            StmtKind::While { test, body } => {
-                self.compile_while(*test, *body, labels, node.span, ctx)
-            }
-            StmtKind::DoWhile { body, test } => {
-                self.compile_do_while(*body, *test, labels, node.span, ctx)
-            }
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => self.compile_for_stmt(init, *test, *update, *body, labels, node.span, ctx),
-            StmtKind::ForIn { left, right, body } => {
-                self.compile_for_in(left, *right, *body, labels, node.span, ctx)
-            }
-            StmtKind::ForOf {
-                left,
-                right,
-                body,
-                is_await,
-            } => {
-                if *is_await {
-                    self.compile_for_await(left, *right, *body, labels, node.span, ctx)
-                } else {
-                    self.compile_for_of(left, *right, *body, labels, node.span, ctx)
-                }
-            }
-            _ => Ok(()),
-        }
-        .map_err(|err| err.with_span(span))
     }
 
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {

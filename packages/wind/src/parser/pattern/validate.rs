@@ -222,8 +222,17 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
         }
         StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
-        | StmtKind::With { body, .. }
-        | StmtKind::Labeled { body, .. } => collect_var_stmt(arena, *body, out),
+        | StmtKind::With { body, .. } => collect_var_stmt(arena, *body, out),
+        StmtKind::Labeled { body, .. } => {
+            let mut cur = *body;
+            loop {
+                let StmtKind::Labeled { body, .. } = arena.stmt(cur).kind else {
+                    collect_var_stmt(arena, cur, out);
+                    break;
+                };
+                cur = body;
+            }
+        }
         StmtKind::Switch { cases, .. } => {
             for case in arena.cases(*cases) {
                 collect_var_range(arena, case.consequent, out);
@@ -505,7 +514,15 @@ impl Validator<'_> {
                 self.visit_expr(*object, false)?;
                 self.visit_stmt(*body)
             }
-            StmtKind::Labeled { body, .. } => self.visit_stmt(*body),
+            StmtKind::Labeled { body, .. } => {
+                let mut cur = *body;
+                loop {
+                    let StmtKind::Labeled { body, .. } = self.arena.stmt(cur).kind else {
+                        return self.visit_stmt(cur);
+                    };
+                    cur = body;
+                }
+            }
             StmtKind::FunctionDecl { func } => self.visit_function(*func),
             StmtKind::ClassDecl { class } => self.visit_class(*class),
         }

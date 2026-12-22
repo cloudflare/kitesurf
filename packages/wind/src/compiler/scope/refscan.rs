@@ -183,7 +183,23 @@ impl BodyScanner<'_> {
                 self.expr(*object);
                 self.stmt(*body);
             }
-            StmtKind::Labeled { body, .. } => self.stmt(*body),
+            StmtKind::Labeled { body, .. } => {
+                let mut cur = *body;
+                loop {
+                    if cur.is_none() {
+                        return;
+                    }
+                    let inner = arena.stmt(cur);
+                    if inner.span.start >= self.max_pos {
+                        return;
+                    }
+                    let StmtKind::Labeled { body, .. } = inner.kind else {
+                        self.stmt(cur);
+                        return;
+                    };
+                    cur = body;
+                }
+            }
             StmtKind::FunctionDecl { func } => self.function(*func),
             StmtKind::ClassDecl { class } => self.class(*class),
             StmtKind::Empty

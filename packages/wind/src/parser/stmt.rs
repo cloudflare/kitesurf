@@ -619,31 +619,57 @@ impl Parser<'_> {
     }
 
     fn parse_labeled_statement(&mut self, start: u32) -> Result<StmtId, JsError> {
-        let token = self.cur;
-        let has_escape = match token.kind {
-            TokenKind::Ident { has_escape } => has_escape,
-            _ => false,
-        };
-        self.bump()?;
-        let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_identifier_reference(atom, token.span, has_escape)?;
-        if self.labels.iter().any(|(name, _)| *name == atom) {
-            return Err(JsError::syntax(
-                "Label has already been declared",
-                token.span,
-            ));
+        let mut labels: Vec<(Atom, u32)> = Vec::new();
+        let mut label_start = start;
+        loop {
+            let token = self.cur;
+            let has_escape = match token.kind {
+                TokenKind::Ident { has_escape } => has_escape,
+                _ => false,
+            };
+            self.bump()?;
+            let atom = self.intern_ident_span(token.span, has_escape)?;
+            self.check_identifier_reference(atom, token.span, has_escape)?;
+            if self.label_names.contains(&atom) {
+                return Err(JsError::syntax(
+                    "Label has already been declared",
+                    token.span,
+                ));
+            }
+            self.expect_punct(Punct::Colon)?;
+            self.label_names.insert(atom);
+            labels.push((atom, label_start));
+            let next_is_label = matches!(self.cur.kind, TokenKind::Ident { .. })
+                && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Colon));
+            if !next_is_label {
+                break;
+            }
+            label_start = self.cur.span.start;
         }
-        self.expect_punct(Punct::Colon)?;
         let is_iteration = self.lookahead_is_iteration_body()?;
-        self.labels.push((atom, is_iteration));
+        let label_count = labels.len();
+        for &(atom, _) in &labels {
+            self.labels.push((atom, is_iteration));
+        }
         let res = self.parse_statement_pos(StmtPos::LABEL_BODY);
-        self.labels.pop();
+        for _ in 0..label_count {
+            if let Some((atom, _)) = self.labels.pop() {
+                self.label_names.remove(&atom);
+            }
+        }
         let body = res?;
-        let end = self.arena.stmt(body).span.end;
-        Ok(self.arena.push_stmt(
-            StmtKind::Labeled { label: atom, body },
-            Span::new(start, end),
-        ))
+        let mut acc = body;
+        for (atom, start) in labels.into_iter().rev() {
+            let end = self.arena.stmt(acc).span.end;
+            acc = self.arena.push_stmt(
+                StmtKind::Labeled {
+                    label: atom,
+                    body: acc,
+                },
+                Span::new(start, end),
+            );
+        }
+        Ok(acc)
     }
 
     fn lookahead_is_iteration_body(&mut self) -> Result<bool, JsError> {

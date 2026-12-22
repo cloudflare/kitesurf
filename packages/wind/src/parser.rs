@@ -172,6 +172,7 @@ pub(crate) struct SavedContext {
     strict: bool,
     ctx: FuncContext,
     labels: SmallVec<[(Atom, bool); 4]>,
+    label_names: FxHashSet<Atom>,
     allow_in: bool,
     module_top_level: bool,
     mentions_arguments: bool,
@@ -191,6 +192,7 @@ pub(crate) struct Checkpoint {
     strict: bool,
     ctx: FuncContext,
     labels: SmallVec<[(Atom, bool); 4]>,
+    label_names: FxHashSet<Atom>,
     allow_in: bool,
     module_top_level: bool,
     mentions_arguments: bool,
@@ -213,6 +215,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
+    pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
     pub(crate) has_direct_eval: bool,
@@ -375,6 +378,7 @@ impl<'a> Parser<'a> {
             allow_in: true,
             depth: 0,
             labels: SmallVec::new(),
+            label_names: FxHashSet::default(),
             mentions_arguments: false,
             mentions_new_target: false,
             has_direct_eval: false,
@@ -418,6 +422,7 @@ impl<'a> Parser<'a> {
             strict: self.strict,
             ctx: self.ctx,
             labels: std::mem::take(&mut self.labels),
+            label_names: std::mem::take(&mut self.label_names),
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
@@ -497,6 +502,7 @@ impl<'a> Parser<'a> {
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
+        self.label_names = saved.label_names;
         self.allow_in = saved.allow_in;
         self.module_top_level = saved.module_top_level;
         self.mentions_arguments =
@@ -517,6 +523,7 @@ impl<'a> Parser<'a> {
             strict: self.strict,
             ctx: self.ctx,
             labels: self.labels.clone(),
+            label_names: self.label_names.clone(),
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
             mentions_arguments: self.mentions_arguments,
@@ -535,6 +542,7 @@ impl<'a> Parser<'a> {
         self.strict = cp.strict;
         self.ctx = cp.ctx;
         self.labels = cp.labels;
+        self.label_names = cp.label_names;
         self.allow_in = cp.allow_in;
         self.module_top_level = cp.module_top_level;
         self.mentions_arguments = cp.mentions_arguments;

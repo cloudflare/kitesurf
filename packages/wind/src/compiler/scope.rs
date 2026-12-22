@@ -560,8 +560,16 @@ impl AnnexBWalker<'_> {
             | StmtKind::DoWhile { body, .. }
             | StmtKind::With { body, .. } => self.walk_stmt(*body, ancestors),
             StmtKind::Labeled { body, .. } => {
-                if !matches!(arena.stmt(*body).kind, StmtKind::FunctionDecl { .. }) {
-                    self.walk_stmt(*body, ancestors);
+                let mut cur = *body;
+                loop {
+                    if matches!(arena.stmt(cur).kind, StmtKind::FunctionDecl { .. }) {
+                        break;
+                    }
+                    let StmtKind::Labeled { body, .. } = arena.stmt(cur).kind else {
+                        self.walk_stmt(cur, ancestors);
+                        break;
+                    };
+                    cur = body;
                 }
             }
             StmtKind::Switch { cases, .. } => {
