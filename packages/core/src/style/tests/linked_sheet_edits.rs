@@ -92,7 +92,7 @@ fn a_disabled_sheet_stays_disabled_through_edits() {
     assert!(dom.set_style_sheet_disabled(link, true));
     assert_eq!(value(&dom, "color"), "rgb(0, 0, 0)");
     set(&dom, link, &[FIRST, SECOND]);
-    assert!(dom.style_sheet_disabled(link));
+    assert_eq!(dom.style_sheet_disabled(link), Some(true));
     assert_eq!(value(&dom, "color"), "rgb(0, 0, 0)");
     assert!(splice(&dom, link, (2, 0), Some(THIRD)));
     assert_eq!(value(&dom, "color"), "rgb(0, 0, 0)");

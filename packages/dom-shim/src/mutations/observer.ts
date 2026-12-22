@@ -99,7 +99,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
         /^(?:https?:|data:)/i.test(href)
       )
         return;
-      if (Number.isFinite(id)) linkLoadFired.set(id, href);
+      if (Number.isFinite(id)) linkLoadFired.set(id, { href, load: 0 });
       queueMicrotask(() => {
         let live = false;
         let nowHref = "";
@@ -108,7 +108,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
           nowHref = String(el.href ?? "");
         } catch {}
         if (!live || nowHref !== href) {
-          if (Number.isFinite(id) && linkLoadFired.get(id) === href) {
+          if (Number.isFinite(id) && linkLoadFired.get(id)?.href === href) {
             linkLoadFired.delete(id);
           }
           return;

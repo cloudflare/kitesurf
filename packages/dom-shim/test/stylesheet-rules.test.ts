@@ -87,9 +87,15 @@ class LinkDom extends SheetDom {
     this.held.splice(index, removed, ...(rule === undefined ? [] : [rule]));
     return true;
   }
+  // Every state that was written. An element without a sheet has none, and takes none. What a
+  // state does to the page is for the tests of the engine.
+  hasSheet = true;
+  styleSheetDisabled(): boolean | undefined {
+    return this.hasSheet ? (this.disabled.at(-1) ?? false) : undefined;
+  }
   setStyleSheetDisabled(_id: number, disabled: boolean): boolean {
-    this.disabled.push(disabled);
-    return true;
+    if (this.hasSheet) this.disabled.push(disabled);
+    return this.hasSheet;
   }
 }
 
@@ -170,10 +176,15 @@ function openPage(): CSSStyleSheetCtor {
     canonicalizePageSelectors: (prelude) => prelude,
     getExternalSheetRules: () => linked,
   });
-  const owner = nodeFor(FIRST_ID);
-  const sheet = owner instanceof Element ? owner.sheet : null;
+  const { sheet } = firstElement();
   if (!(sheet instanceof CSSStyleSheetCtor)) throw new Error("the element has no sheet");
   return sheet;
+}
+
+function firstElement(): Element {
+  const element = nodeFor(FIRST_ID);
+  if (!(element instanceof Element)) throw new Error("the page has no element");
+  return element;
 }
 
 const numbered = (count: number): string =>
@@ -600,28 +611,42 @@ it("an edit inside a rule of a linked sheet sends the rule of the sheet around i
   expect(link.held).toEqual([".z { color:red }", ".d { top:0 }"]);
 });
 
-it("rules of an earlier load never replace those of a later one", () => {
-  const { sheet, link } = openLink(".a{color:red}");
-  const rules = sheet.cssRules;
-  const [old] = rules;
-  sheet.insertRule(".x{top:1px}", 1);
+it("each load of a link makes a new sheet, and the old one can no longer change the page", () => {
+  const { sheet: old, link } = openLink(".a{color:red}");
+  const [rule] = old.cssRules;
+  old.insertRule(".x{top:1px}", 1);
+  const owner = firstElement();
   link.held = null;
   link.load = 0;
-  expect(selectors(sheet.cssRules)).toEqual([".a", ".x"]);
+  expect(owner.sheet).toBe(old);
+  expect(old.ownerNode).toBe(owner);
 
   link.load = 2;
-  linked = { state: "pending" };
-  styleOf(old).setProperty("color", "lime");
-  sheet.insertRule(".y{top:2px}", 0);
-  expect(link.held).toBeNull();
-
   linked = { state: "clean", text: ".b{color:red}" };
-  expect(sheet.cssRules).toBe(rules);
-  expect(selectors(rules)).toEqual([".b"]);
-  styleOf(old).setProperty("color", "blue");
+  const { sheet } = owner;
+  expect(sheet).not.toBe(old);
+  expect(owner.sheet).toBe(sheet);
+  expect(old.ownerNode).toBeNull();
+  expect(selectors(old.cssRules)).toEqual([".a", ".x"]);
+  styleOf(rule).setProperty("color", "blue");
+  old.insertRule(".y{top:2px}", 0);
+  old.disabled = true;
+  expect(old.disabled).toBe(true);
   expect(link.held).toBeNull();
-  sheet.insertRule(".y{top:2px}", 1);
+  expect(link.disabled).toEqual([]);
+
+  expect(sheet?.disabled).toBe(false);
+  sheet?.insertRule(".y{top:2px}", 1);
   expect(link.held).toEqual([".b { color:red }", ".y { top:2px }"]);
+});
+
+it("a sheet whose text has not arrived takes no edits", () => {
+  const { sheet, link } = openLink("");
+  linked = { state: "pending" };
+  sheet.insertRule(".a{top:0}", 0);
+  expect(link.handovers).toBe(0);
+  linked = { state: "clean", text: ".b{top:0}" };
+  expect(selectors(sheet.cssRules)).toEqual([".b"]);
 });
 
 it("a cross-origin sheet stays closed to edits but can be disabled", () => {
@@ -649,4 +674,45 @@ it("a disabled style element stays disabled through its edits", () => {
   sheet.disabled = false;
   sheet.deleteRule(0);
   expect(link.disabled).toEqual([true, true, true, true, false]);
+});
+
+it("the disabled property of a style element is the state of its sheet", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  page = link;
+  const sheet = openPage();
+  const style = firstElement();
+  style.disabled = true;
+  expect([style.disabled, sheet.disabled]).toEqual([true, true]);
+  sheet.disabled = false;
+  expect(style.disabled).toBe(false);
+  expect(link.disabled).toEqual([true, false]);
+  expect(link.attributeWrites).toEqual([]);
+
+  link.hasSheet = false;
+  style.disabled = true;
+  expect(style.disabled).toBe(false);
+  expect(link.disabled).toEqual([true, false]);
+});
+
+it("the disabled property of a link is its attribute, and the link then has no sheet", () => {
+  const { sheet, link } = openLink(".a{color:red}");
+  const owner = firstElement();
+  owner.disabled = true;
+  expect(link.attributeWrites).toEqual(["disabled"]);
+  expect(link.disabled).toEqual([]);
+  expect([owner.disabled, owner.sheet, sheet.ownerNode]).toEqual([true, null, null]);
+});
+
+it("an edit keeps the state that a script gave to a sheet with a title", () => {
+  const link = new LinkDom("<style>.a{color:red}</style>");
+  link.nodes[FIRST_ID].attributes = ["title", "dark"];
+  link.disabled.push(true);
+  page = link;
+  const sheet = openPage();
+  expect(sheet.disabled).toBe(true);
+  sheet.insertRule(".b{top:0}", 0);
+  expect(link.disabled).toEqual([true, true]);
+  sheet.disabled = false;
+  sheet.insertRule(".c{top:0}", 0);
+  expect(link.disabled).toEqual([true, true, false, false]);
 });

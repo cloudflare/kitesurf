@@ -3515,7 +3515,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   const id = ownerNode && typeof ownerNode._id === "number" ? ownerNode._id : -1;
   if (ownerNode && id >= 0) {
     const cached = sheetCache.get(ownerNode);
-    if (cached) return cached;
+    if (cached && !isReplacedSheet(cached)) return cached;
   }
   const isStyleEl = !!(ownerNode && ownerNode.tagName === "STYLE");
   const isLinkEl = !!(ownerNode && ownerNode.tagName === "LINK");
@@ -3556,13 +3556,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   function mirrorRules() {
     if (!(isStyleEl && id >= 0)) return;
     const text = rulesText();
+    const wasDisabled = disabledToKeep();
     try {
       writeMirrorText(text);
       lastParsedText = text;
       lastStyleEpoch = readStyleEpoch();
       bumpMutationSeq();
     } catch {}
-    keepDisabled();
+    keepDisabled(wasDisabled);
   }
   function writeMirrorText(text: string) {
     // Reuse the unwrapped mirror node to avoid leaving detached nodes in Blitz's slab.
@@ -3596,21 +3597,42 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       if (dom.setStyleSheetDisabled(id, disabled)) bumpMutationSeq("style");
     } catch {}
   }
-  // To the engine a new text is a new sheet, which starts out enabled. An edit through the CSSOM
-  // changes this one.
-  function keepDisabled() {
-    if (styleSheetFields(sheet).disabled) writeDisabled(true);
+  function readDisabled(): boolean | undefined {
+    if (id < 0 || typeof dom.styleSheetDisabled !== "function") return undefined;
+    try {
+      return dom.styleSheetDisabled(id);
+    } catch {
+      return undefined;
+    }
   }
-  let linkLoad = -1;
+  // To the engine a new text is a new sheet with a state of its own, but an edit through the CSSOM
+  // changes this one. Null for most sheets: asking makes the engine parse, which edits put off.
+  function disabledToKeep(): boolean | null {
+    const { disabled, title } = styleSheetFields(sheet);
+    return disabled || title ? (readDisabled() ?? disabled) : null;
+  }
+  function keepDisabled(state: boolean | null) {
+    if (state !== null) writeDisabled(state);
+  }
   function readLinkLoad() {
     return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
   }
+  let ownLoad = isLinkEl ? readLinkLoad() : 0;
+  // Every load of a link makes a new sheet, and the link has none before the first and while it is
+  // disabled. The page can hold the old one, which then is out of use.
+  function isReplaced(): boolean {
+    if (!isLinkEl) return false;
+    const load = readLinkLoad();
+    if (ownLoad === 0) ownLoad = load;
+    return load !== 0 && load !== ownLoad;
+  }
+  let hasLinkRules = false;
   // The page has no text of a linked sheet to write to, so the engine gets the one rule that
   // changed. It asks for all rules on the first edit, because it keeps none until then.
   function sendLinkedEdit(index: number, removed: number, rule: AnyCssRule | null) {
-    // The list is out of date after another load, and empty if the text is no longer cached. Both
-    // would replace the rules that the sheet has.
-    if (readLinkLoad() !== linkLoad) return;
+    // The list belongs to a sheet that is out of use, or is empty as its text never arrived. Both
+    // would replace the rules that the link has now.
+    if (!hasLinkRules || isReplaced()) return;
     const text = rule ? ruleTextForMirror(rule, null) : undefined;
     let isSent = false;
     try {
@@ -3647,11 +3669,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     lastParsedText = text;
   }
   function syncFromLink(strict: boolean) {
-    if (id < 0 || !getExternalSheetRules) return;
-    // A sheet that left the page has no load any more and keeps its rules, as scripts may hold it.
-    // Only another load brings other rules.
-    const load = readLinkLoad();
-    if (linkLoad >= 0 && (load === 0 || load === linkLoad)) return;
+    if (id < 0 || !getExternalSheetRules || hasLinkRules || isReplaced()) return;
     let res;
     try {
       res = getExternalSheetRules(id);
@@ -3660,7 +3678,6 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     if (!res) return;
     if (res.state === "denied") {
-      rules.length = 0;
       if (strict) {
         throw securityError(
           "Failed to access rules of 'CSSStyleSheet': the stylesheet is " +
@@ -3671,7 +3688,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
     if (res.state !== "clean") return;
     reparseFromText(String(res.text || ""));
-    linkLoad = load;
+    hasLinkRules = true;
   }
   function syncFromDom(strict = false) {
     if (isLinkEl) return syncFromLink(strict);
@@ -3735,13 +3752,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         typeof dom.appendNodeText === "function"
       ) {
         const serialized = ruleTextForCascade(rule);
+        const wasDisabled = disabledToKeep();
         try {
           const suffix = rules.length > 1 ? "\n" + serialized : serialized;
           if (dom.appendNodeText(mirrorTextId, suffix)) {
             lastParsedText = null;
             lastStyleEpoch = readStyleEpoch();
             bumpMutationSeq();
-            keepDisabled();
+            keepDisabled(wasDisabled);
             return i;
           }
         } catch {}
@@ -3760,8 +3778,10 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       else mirrorRules();
     },
     disabledChanged() {
-      writeDisabled(styleSheetFields(sheet).disabled);
+      if (!isReplaced()) writeDisabled(styleSheetFields(sheet).disabled);
     },
+    isDisabled: () => (isReplaced() ? undefined : readDisabled()),
+    isReplaced,
     // CSSOM: replaceSync() and replace() are only allowed on constructed stylesheets.
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
     replaceSync(_text) {
@@ -3849,6 +3869,12 @@ interface CSSStyleSheetBackend {
   attachMirror?(styleEl: Element): void;
   detachMirror?(styleEl: Element): void;
   disabledChanged?(): void;
+  // The state that the engine has, undefined while the owner has no sheet there. It is not always
+  // the one that a script set: a sheet can start out disabled.
+  isDisabled?(): boolean | undefined;
+  // Whether the owner has another sheet by now, which only happens to links. Each load gives them
+  // a new one.
+  isReplaced?(): boolean;
 }
 interface SheetRecord {
   fields: StyleSheetFields;
@@ -3869,8 +3895,12 @@ function styleSheetFields(sheet: object): StyleSheetFields {
   return sheetRecord(sheet).fields;
 }
 
-// A <link disabled> keeps its sheet object but is no longer associated with
-// the document, so StyleSheet.ownerNode reports null until it is re-enabled.
+function isReplacedSheet(sheet: object): boolean {
+  return sheetRecord(sheet).backend.isReplaced?.() ?? false;
+}
+
+// The sheet of a link that was disabled is no longer associated with the document. The page may
+// hold it, but its ownerNode is null, and the link gets a new one when it is enabled again.
 interface DisabledLinkOwner {
   tagName: string;
   hasAttribute(name: string): boolean;
@@ -3932,7 +3962,7 @@ class StyleSheetCls implements Idl.StyleSheet {
   }
   get ownerNode(): StyleSheetFields["ownerNode"] {
     const owner = styleSheetFields(this).ownerNode;
-    return isDisabledLinkOwner(owner) ? null : owner;
+    return isDisabledLinkOwner(owner) || isReplacedSheet(this) ? null : owner;
   }
   get parentStyleSheet() {
     return styleSheetFields(this).parentStyleSheet;
@@ -3950,11 +3980,12 @@ class StyleSheetCls implements Idl.StyleSheet {
     styleSheetFields(this).media.mediaText = String(v == null ? "" : v);
   }
   get disabled() {
-    return styleSheetFields(this).disabled;
+    const { backend, fields } = sheetRecord(this);
+    return backend.isDisabled?.() ?? fields.disabled;
   }
   set disabled(v: boolean) {
     const record = sheetRecord(this);
-    if (record.fields.disabled === !!v) return;
+    if (this.disabled === !!v) return;
     record.fields.disabled = !!v;
     record.backend.disabledChanged?.();
   }

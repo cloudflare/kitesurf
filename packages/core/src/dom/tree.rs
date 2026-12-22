@@ -1323,17 +1323,15 @@ impl DomHandle {
         url
     }
 
-    /// Whether the stylesheet owned by `node_id` is disabled through the CSSOM or its
-    /// `<link disabled>` / `<style disabled>` state. `false` when the node owns no sheet.
+    /// Whether the stylesheet owned by `node_id` is disabled, by a script or because its set is
+    /// not the preferred one. `undefined` when the node owns no sheet.
     #[wasm_bindgen(js_name = "styleSheetDisabled")]
-    pub fn style_sheet_disabled(&self, node_id: u32) -> bool {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let Ok(doc) = self.doc.try_borrow() else {
-            return false;
-        };
-        doc.stylesheet_disabled(internal_id)
+    pub fn style_sheet_disabled(&self, node_id: u32) -> Option<bool> {
+        let internal_id = self.resolve_node_id(node_id)?;
+        self.doc
+            .try_borrow_mut()
+            .ok()?
+            .stylesheet_disabled(internal_id)
     }
 
     /// Set the disabled flag of the stylesheet owned by `node_id`. A disabled sheet stays
@@ -1348,7 +1346,7 @@ impl DomHandle {
             let Ok(mut doc) = self.doc.try_borrow_mut() else {
                 return false;
             };
-            let changed = doc.stylesheet_disabled(internal_id) != disabled;
+            let changed = doc.stylesheet_disabled(internal_id) != Some(disabled);
             if !doc.set_stylesheet_disabled(internal_id, disabled) {
                 return false;
             }
