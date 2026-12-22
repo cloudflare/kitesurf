@@ -156,6 +156,20 @@ fn clearing_a_float_at_the_top_edge_ignores_the_cleared_margin() {
 }
 
 #[test]
+fn rtl_float_in_ltr_line_keeps_its_right_margin_at_the_end() {
+    let html = "<style>\
+        html,body{margin:0}\
+        .f{float:left;width:30px;height:22px;margin-right:5px;direction:rtl;background:#ccc}\
+        br{clear:both}\
+        </style>\
+        <div id=w><div class='f r' id=a></div><br><div class='f r' id=b></div></div>";
+    assert_eq!(
+        rects(html),
+        [[0.0, 0.0, 30.0, 22.0], [0.0, 22.0, 30.0, 22.0]]
+    );
+}
+
+#[test]
 fn replaced_elements_keep_their_size_in_a_narrow_container() {
     let natural = "<div style='width:200px'><canvas class=r width=400 height=300></canvas></div>";
     assert_eq!(rects(natural), [[8.0, 8.0, 400.0, 300.0]]);

@@ -639,6 +639,7 @@ pub struct RareBoxStyle {
     pub content_pieces: Box<[ContentPiece]>,
     pub content_none: bool,
     pub content_image: bool,
+    pub align_content_unsafe: bool,
     pub grid: Option<Box<GridRareStyle>>,
     pub column_count: u16,
     pub column_width: Option<f32>,
@@ -1055,6 +1056,14 @@ impl BoxStyle {
     #[inline]
     pub fn align_content_safe(&self) -> bool {
         self.flag(FLAG_SAFE_ALIGN_CONTENT)
+    }
+
+    /// Whether `align-content` specified the `unsafe` overflow keyword.
+    #[inline]
+    pub fn align_content_unsafe(&self) -> bool {
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.align_content_unsafe)
     }
 
     /// Whether `justify-content` specified the `safe` overflow keyword.
@@ -1831,6 +1840,7 @@ impl StyleHasher {
         }
         self.bool(rare.content_none);
         self.bool(rare.content_image);
+        self.bool(rare.align_content_unsafe);
         match &rare.grid {
             Some(grid) => {
                 self.u8(1);
@@ -2332,6 +2342,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let contain_intrinsic_width = contain_intrinsic_length(pos.get_contain_intrinsic_width());
     let contain_intrinsic_height = contain_intrinsic_length(pos.get_contain_intrinsic_height());
     let anchor_rare_value = anchor_rare(cv, &pos, align_self_flags, justify_self_flags);
+    let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
     let has_rare = transform.is_some()
         || transform_state.is_some()
         || transform_origin_pct != [0.5, 0.5]
@@ -2339,6 +2350,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || !content_pieces.is_empty()
         || content_none
         || content_image
+        || align_content_unsafe
         || grid_rare.is_some()
         || column_count > 0
         || column_width.is_some()
@@ -2356,6 +2368,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             content_pieces,
             content_none,
             content_image,
+            align_content_unsafe,
             grid: grid_rare,
             column_count,
             column_width,

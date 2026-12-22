@@ -192,16 +192,15 @@ const SAFE_GRID: &str = r#"<!DOCTYPE html><body style="margin:0">
   </div>"#;
 
 #[test]
-fn safe_abspos_overflowing_its_area_aligns_within_the_grid() {
-    // It overflows the grid area but fits the padding box, so `safe` keeps end and center.
+fn safe_abspos_overflowing_its_area_starts_at_the_grid() {
     let html = SAFE_GRID.replace("W", "21px").replace("H", "20px");
     let (x, y, _, _) = rect_of(&html, "#t");
-    assert_eq!((x, y), (3.0, 3.0));
+    assert_eq!((x, y), (4.0, 6.0));
 }
 
 #[test]
-fn safe_abspos_overflowing_the_grid_starts_at_its_padding_edge() {
+fn safe_abspos_overflowing_the_grid_starts_at_the_area() {
     let html = SAFE_GRID.replace("W", "33px").replace("H", "35px");
     let (x, y, _, _) = rect_of(&html, "#t");
-    assert_eq!((x, y), (1.0, 1.0));
+    assert_eq!((x, y), (4.0, 6.0));
 }

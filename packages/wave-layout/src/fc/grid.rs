@@ -4689,7 +4689,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             grid.rows.len(),
             grid.row_offset,
         );
-        let (col_area, col_size, _) = axis_oof_interval(
+        let (col_area, col_size, col_placed) = axis_oof_interval(
             grid.cols,
             grid.col_positions,
             grid.col_gap,
@@ -4701,7 +4701,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
             i.x,
             i.col.span,
         );
-        let (row_area, row_size, _) = axis_oof_interval(
+        let (row_area, row_size, row_placed) = axis_oof_interval(
             grid.rows,
             grid.row_positions,
             grid.row_gap,
@@ -4793,19 +4793,29 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         };
         let mut origin_i = static_i + align_i;
         let mut origin_b = static_b + align_b;
+        let (align_i, align_i_size) = if is_cb && col_placed {
+            (col_area, col_size)
+        } else {
+            (pb_log.inline, pad_size.inline)
+        };
+        let (align_b, align_b_size) = if is_cb && row_placed {
+            (row_area, row_size)
+        } else {
+            (pb_log.block, pad_size.block)
+        };
         if ja_safe
             && matches!(ja, AlignValue::End | AlignValue::Center)
-            && (origin_i < pb_log.inline - EPSILON
-                || origin_i + size.inline > pb_log.inline + pad_size.inline + EPSILON)
+            && (origin_i < align_i - EPSILON
+                || origin_i + size.inline > align_i + align_i_size + EPSILON)
         {
-            origin_i = pb_log.inline;
+            origin_i = align_i;
         }
         if aa_safe
             && matches!(aa, AlignValue::End | AlignValue::Center)
-            && (origin_b < pb_log.block - EPSILON
-                || origin_b + size.block > pb_log.block + pad_size.block + EPSILON)
+            && (origin_b < align_b - EPSILON
+                || origin_b + size.block > align_b + align_b_size + EPSILON)
         {
-            origin_b = pb_log.block;
+            origin_b = align_b;
         }
         let desired = LogicalRect {
             origin: LogicalPoint {

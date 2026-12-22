@@ -107,6 +107,38 @@ fn implicit_tracks_before_the_explicit_grid_have_lines() {
 }
 
 #[test]
+fn safe_alignment_falls_back_when_the_area_overflows() {
+    let html = "<!DOCTYPE html><style>\
+        html,body{margin:0}\
+        .c{display:grid;padding:2px 1px;border:1px solid black;position:relative;width:30px;height:25px;grid:3px 14px 3px / 2px 20px 2px}\
+        .c > *{position:absolute;grid-area:2/2/3/3;width:21px;height:21px}\
+        </style>\
+        <div class=c id=c1><div id=s style='justify-self:safe end;align-self:safe center'></div></div>\
+        <div class=c id=c2><div id=u style='justify-self:end;align-self:center'></div></div>";
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let rect = |selector: &str| {
+        let id = dom.query_selector(selector).expect("query parses");
+        assert!(id > 0, "selector must match: {selector}");
+        dom.test_get_inline_aware_rect(id as u32)
+    };
+    let (c1, s, c2, u) = (rect("#c1"), rect("#s"), rect("#c2"), rect("#u"));
+    assert_eq!((c1.2, c1.3), (34.0, 31.0), "c1 size");
+    assert_eq!((c2.2, c2.3), (34.0, 31.0), "c2 size");
+    assert_eq!(
+        (s.0 - c1.0, s.1 - c1.1),
+        (4.0, 6.0),
+        "safe alignment starts at the area"
+    );
+    assert_eq!(
+        (u.0 - c2.0, u.1 - c2.1),
+        (3.0, 2.5),
+        "unsafe alignment centers in the area"
+    );
+}
+
+#[test]
 fn unnamed_area_cells_still_create_columns() {
     let style = "grid-template-columns:repeat(2,30px);grid-auto-columns:50px;\
                  grid-template-areas:\". . .\"";

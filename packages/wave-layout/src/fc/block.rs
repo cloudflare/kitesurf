@@ -1444,7 +1444,7 @@ mod inner {
         if style.float != FloatSide::None { return true; }
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
         if style.has_contain_cb() || style.is_size_container() { return true; }
-        if style.align_content != AlignValue::Normal { return true; }
+        if style.align_content != AlignValue::Normal && style.align_content != AlignValue::LastBaseline { return true; }
         matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }
 
@@ -1575,7 +1575,8 @@ mod inner {
     }
 
     fn align_content_shift(style: &BoxStyle, content_block: f32, border_block: f32, pb_block: f32, cursor: f32) -> f32 {
-        let free = (border_block - pb_block - cursor).max(0.0);
+        let free = border_block - pb_block - cursor;
+        let free = if style.align_content_unsafe() { free } else { free.max(0.0) };
         let _ = content_block;
         match style.align_content {
             AlignValue::Center | AlignValue::SpaceAround | AlignValue::SpaceEvenly => free * 0.5,

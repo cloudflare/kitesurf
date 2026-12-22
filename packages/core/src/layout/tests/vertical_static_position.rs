@@ -5,6 +5,7 @@
 //! Vertical text advances and orthogonal static positions for out-of-flow boxes.
 
 use crate::DomHandle;
+use std::time::{Duration, Instant};
 
 fn rect(html: &str, selector: &str) -> (f32, f32, f32, f32) {
     let dom = DomHandle::new(html, "https://test.example/");
@@ -132,6 +133,87 @@ fn an_overflowing_grid_item_carries_the_baseline_out_of_the_grid() {
     };
     assert!(border_box(&html("baseline")).1 > 200.0);
     assert_eq!(border_box(&html("top")).1, 100.0);
+}
+
+#[test]
+fn inline_abs_static_position_follows_the_visual_boundary() {
+    let html = "<!DOCTYPE html><style>\
+        html,body{margin:0}\
+        body{writing-mode:vertical-lr}\
+        .c{position:relative;height:400px;width:100px;direction:rtl}\
+        .ltr{direction:ltr}\
+        .b{display:inline-block;width:16px;height:48px;background:blue}\
+        .abs{position:absolute;display:inline;width:16px;height:80px;background:red}\
+        </style>\
+        <div class=c id=c1><span style='unicode-bidi:bidi-override;direction:ltr'>\
+        <span class=b id=a></span><div class='abs' id=x></div>\
+        <span class=b id=r style='height:80px'></span></span></div>\
+        <div class='c ltr' id=c2><span style='unicode-bidi:bidi-override;direction:rtl'>\
+        <span class=b id=a2></span><div class='abs' id=x2></div>\
+        <span class=b id=r2 style='height:80px'></span></span></div>";
+    let a = rect(html, "#a");
+    let x = rect(html, "#x");
+    let r = rect(html, "#r");
+    assert_eq!(a.1, 272.0, "first inline-block top");
+    assert_eq!(
+        (x.0, x.1, x.2, x.3),
+        (0.0, 320.0, 16.0, 80.0),
+        "abs box at the visual boundary"
+    );
+    assert_eq!(r.1, 320.0, "following inline-block top");
+    let a2 = rect(html, "#a2");
+    let x2 = rect(html, "#x2");
+    assert_eq!(
+        x2.1 + x2.3,
+        a2.1,
+        "abs bottom at the boundary with the following block"
+    );
+}
+
+#[test]
+fn inline_relative_inset_uses_the_line_axes() {
+    let html = "<!DOCTYPE html><style>\
+        html,body{margin:0}\
+        body{writing-mode:vertical-lr}\
+        .c{position:relative;width:100px;height:200px;font-size:0;line-height:0}\
+        .rtl{direction:rtl}\
+        .b{display:inline-block;width:16px;height:20px}\
+        </style>\
+        <div class=c id=c1><span style='position:relative;inset-inline-start:2px'><span class=b id=b1></span></span></div>\
+        <div class=c id=c2><span style='position:relative;inset-block-start:2px'><span class=b id=b2></span></span></div>\
+        <div class='c rtl' id=c3><span style='position:relative;inset-block-start:2px;inset-inline-start:2px'><span class=b id=b3></span></span></div>\
+        <div class='c rtl' id=c4><span style='position:relative'><span class=b id=b4></span></span></div>";
+    let b1 = rect(html, "#b1");
+    let b2 = rect(html, "#b2");
+    assert_eq!((b1.0, b1.1), (0.0, 2.0), "inline-start inset moves down");
+    assert_eq!((b2.0, b2.1), (102.0, 0.0), "block-start inset moves right");
+    let c3 = rect(html, "#c3");
+    let b3 = rect(html, "#b3");
+    let c4 = rect(html, "#c4");
+    let b4 = rect(html, "#b4");
+    assert_eq!(
+        ((b3.0 - c3.0) - (b4.0 - c4.0), (b3.1 - c3.1) - (b4.1 - c4.1)),
+        (2.0, -2.0),
+        "rtl insets move right and up"
+    );
+}
+
+#[test]
+fn many_inline_absolute_boxes_stay_fast() {
+    let items = "<i style='position:absolute'></i>".repeat(5000);
+    let html = format!(
+        "<!DOCTYPE html><style>html,body{{margin:0}}div{{white-space:nowrap}}</style>\
+         <div id=line>a{items}b</div>"
+    );
+    let dom = DomHandle::new(&html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    let start = Instant::now();
+    dom.resolve_layout();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "5000 absolute inlines took {elapsed:?}"
+    );
 }
 
 /// The start edge of a vertical-rl box is its right side, whatever kind of box it is.

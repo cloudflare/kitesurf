@@ -182,7 +182,11 @@ pub struct InlineScratch {
     plans: Vec<Plan>,
     lines: Vec<LineBox>,
     children: Vec<FragmentId>,
-    oofs: Vec<(BoxId, LogicalPoint, bool, Option<NodeId>)>,
+    oofs: Vec<(BoxId, OofStaticPosition, bool, Option<NodeId>)>,
+    oof_levels: Vec<u8>,
+    oof_widths: Vec<f32>,
+    oof_phys: Vec<Option<f32>>,
+    oof_before: Vec<Option<u8>>,
     visuals: Vec<VisualItem>,
     extras: Vec<f32>,
     levels: Vec<u8>,
@@ -230,6 +234,10 @@ impl InlineScratch {
         self.lines.clear();
         self.children.clear();
         self.oofs.clear();
+        self.oof_levels.clear();
+        self.oof_widths.clear();
+        self.oof_phys.clear();
+        self.oof_before.clear();
         self.visuals.clear();
         self.extras.clear();
         self.levels.clear();
@@ -307,7 +315,7 @@ impl Edge {
 #[derive(Clone, Copy)]
 pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId> }
 #[derive(Clone, Copy)]
-pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), Float(BoxId, f32, f32), Break(StyleId), FirstLineBreak(StyleId) }
+pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: StyleId }, Edge(Edge, bool), Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), Float(BoxId, f32, f32), Break(StyleId), FirstLineBreak(StyleId) }
 #[derive(Clone, Copy)]
 enum Visit { Enter(BoxId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
@@ -341,7 +349,7 @@ pub(super) struct TextAtom { part_start: u32, part_len: u16, trailing_width: f32
 #[derive(Clone, Copy)]
 pub(super) struct Atomic { fragment: Option<FragmentId>, size: PhysicalSize, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, inline: f32, block: f32, margin_start: f32, margin_end: f32, margin_before: f32, margin_after: f32, baseline: f32, level: u8, pub(super) bidi_offset: u32, break_after: bool, valign: VerticalAlign, line_height: f32, offset_x: f32, offset_y: f32, span_owner: Option<NodeId>, parent: ParentMetrics, base: BaselineShift }
 #[derive(Clone, Copy)]
-pub(super) enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>), OofBlock(BoxId, bool, Option<NodeId>), PendingFloat(BoxId, f32, f32), Float(u32) }
+pub(super) enum Item { Text(TextAtom), Edge(Edge), Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)), Atomic(Atomic), Oof(BoxId, bool, Option<NodeId>, (f32, f32)), OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)), PendingFloat(BoxId, f32, f32), Float(u32) }
 
 impl Part {
     #[inline]
@@ -1209,8 +1217,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         |d| { let v = d.viewport(); PhysicalSize { width: v.width, height: v.height } },
     );
     let mut local_oofs = Vec::new();
-    for &(id, point, fixed, owner) in &s.oofs {
-        let candidate = OofCandidate::new(id, OofStaticPosition::at_start(point, size, mode, direction), fixed);
+    for &(id, static_pos, fixed, owner) in &s.oofs {
+        let candidate = OofCandidate::new(id, static_pos, fixed);
         // Blocks split that element, so the block around its pieces resolves this box.
         let owner = owner.filter(|&owner| !ctx.boxes.is_split_inline(owner));
         let span_rect = owner.and_then(|owner| relative_cb_rect(s.relative_owners.get(&owner)?, direction, mode));
@@ -1285,7 +1293,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             if let Some(root_node) = root_box.node_id {
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
                 let block_basis = space.pct_block.or(space.fixed_block);
-                collect_direct_dom(ctx, doc, root_node, root_box.style_id, basis, block_basis, s);
+                collect_direct_dom(ctx, doc, root_node, root_box.style_id, basis, block_basis, space.writing_mode, s);
                 return;
             }
         }
@@ -1335,8 +1343,8 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             if node.is_outside_marker() { continue; }
             let fixed = node_style.position == PositionKind::Fixed;
             let owner = inline_cb_owner(ctx, node.node_id, root_node_id, fixed, s);
-            if node_style.original_inline_level() { s.raw.push(Raw::Oof(id, fixed, owner)); }
-            else { s.raw.push(Raw::OofBlock(id, fixed, owner)); }
+            if node_style.original_inline_level() { s.raw.push(Raw::Oof(id, fixed, owner, (off_x, off_y))); }
+            else { s.raw.push(Raw::OofBlock(id, fixed, owner, (off_x, off_y))); }
             continue;
         }
         match node.kind {
@@ -1372,6 +1380,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let effective_style = (style_id != original_style).then(|| style_by_id(ctx.boxes, &s.dom_styles, style_id).clone());
                 let node_style = effective_style.as_ref().unwrap_or(node_style);
                 let (rx, ry) = relative_inline_offset(node_style, basis, relative_block);
+                let (rx, ry) = if space.writing_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                 let metrics = style_font_metrics(&ctx.text.fonts, node_style);
                 let mut extents = leading_extents(&metrics, node_style);
@@ -1592,6 +1601,7 @@ fn collect_direct_dom(
     root_style: StyleId,
     basis: f32,
     block_basis: Option<f32>,
+    mode: WritingMode,
     s: &mut InlineScratch,
 ) {
     push_dom_children_rev(doc, root_node, root_style, 0.0, 0.0, BaselineShift::default(), s);
@@ -1647,6 +1657,7 @@ fn collect_direct_dom(
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
                     let metrics = style_font_metrics(&ctx.text.fonts, st);
                     let (rx, ry) = relative_inline_offset(st, basis, block_basis);
+                    let (rx, ry) = if mode.is_vertical() { (ry, rx) } else { (rx, ry) };
                     let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                     let skip = is_li && !st.has_inline_edges();
                     let mut extents = leading_extents(&metrics, st);
@@ -1891,8 +1902,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             }
             Raw::Atomic(id, owner, base, bidi_offset, shift) => s.items.push(Item::Pending(id, owner, base, bidi_offset, shift)),
             Raw::Float(id, offset_x, offset_y) => s.items.push(Item::PendingFloat(id, offset_x, offset_y)),
-            Raw::Oof(id, fixed, owner) => s.items.push(Item::Oof(id, fixed, owner)),
-            Raw::OofBlock(id, fixed, owner) => s.items.push(Item::OofBlock(id, fixed, owner)),
+            Raw::Oof(id, fixed, owner, offset) => s.items.push(Item::Oof(id, fixed, owner, offset)),
+            Raw::OofBlock(id, fixed, owner, offset) => s.items.push(Item::OofBlock(id, fixed, owner, offset)),
             Raw::Break(style_id) | Raw::FirstLineBreak(style_id) => {
                 let forced_break = matches!(s.raw[ri], Raw::FirstLineBreak(_));
                 let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
@@ -2770,7 +2781,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let padding = padding(style, Some(basis));
     let border = phys(style.border);
     let margin = margins(style, Some(basis));
-    let margin_logical = margin.to_logical(parent_mode, style.direction);
+    let margin_logical = margin.to_logical(parent_mode, space.direction);
     let mut size = if kind == BoxKind::Replaced {
         crate::fc::replaced_oof::resolve_replaced_size(style, &meta, space)
     } else {
@@ -2850,7 +2861,7 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], inden
         line += width;
         segment += width;
         if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(pool) {
-            if !matches!(item, Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) {
+            if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
                 trailing = item.trailing();
             }
         }
@@ -3025,7 +3036,7 @@ fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut E
             plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0, quirks));
             shown |= item.visible();
             if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(parts_pool) {
-                if !matches!(item, Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) {
+                if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
                     tail = item.trailing();
                 }
                 prev_break_after = item.break_after(wrap);
@@ -3170,7 +3181,7 @@ fn render_line(
     extend_scroll_for_plan(scroll, plan, style, edges, container, line_height);
     let has_atomic_or_oof = s.items[plan.start..plan.end]
         .iter()
-        .any(|i| matches!(i, Item::Atomic(_) | Item::Oof(_, _, _) | Item::OofBlock(_, _, _)));
+        .any(|i| matches!(i, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..)));
     let (item_start, item_len) = if retain_lines || has_atomic_or_oof {
         emit_line_items(ctx, s, input, origin, block, has_atomic_or_oof, ascent, descent, line_height, scroll)
     } else {
@@ -3449,7 +3460,7 @@ fn emit_line_items(
         apply_line_span_decorations(s, plan, block, line_ascent, line_descent, container, style, truncated_end);
     }
     if has_atomic_or_oof {
-        collect_line_oofs(s, plan, origin, block, line_height, edges);
+        collect_line_oofs(s, plan, origin, block, line_height, edges, container, style.writing_mode, style.direction);
     }
     if retain_lines { ctx.fragments.push_line_items(&s.line_items) } else { (0, 0) }
 }
@@ -3922,25 +3933,167 @@ impl Atomic {
     }
 }
 
-fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges) {
-    let (mut oof_cursor, mut used) = (origin, plan.indent);
+fn line_item_level(item: &Item, pool: &[Part], last: bool) -> Option<u8> {
+    match item {
+        Item::Text(text) => {
+            let parts = text.parts(pool);
+            let found = if last {
+                parts.iter().rev().find(|part| !part.bidi_only)
+            } else {
+                parts.iter().find(|part| !part.bidi_only)
+            };
+            found.map(|part| part.level)
+        }
+        Item::Atomic(atom) => Some(atom.level),
+        Item::Edge(edge) => Some(edge.level),
+        _ => None,
+    }
+}
+fn resolved_oof_level(before: Option<u8>, after: Option<u8>, base: u8) -> u8 {
+    match (before, after) {
+        (Some(a), Some(b)) if a % 2 == b % 2 => a.min(b),
+        _ => base,
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32, line_height: f32, edges: Edges, container: PhysicalSize, mode: WritingMode, dir: Direction) {
+    let count = plan.end.saturating_sub(plan.start);
+    let has_oof = (plan.start..plan.end)
+        .any(|i| matches!(s.items.get(i), Some(Item::Oof(..) | Item::OofBlock(..))));
+    if !has_oof { return; }
+    let InlineScratch {
+        items,
+        parts_pool,
+        oofs,
+        oof_levels,
+        oof_widths,
+        oof_phys,
+        oof_before,
+        order,
+        ..
+    } = s;
+    let base = u8::from(dir == Direction::Rtl);
+    oof_levels.clear();
+    oof_levels.reserve(count);
+    oof_widths.clear();
+    oof_widths.reserve(count);
+    oof_phys.clear();
+    oof_phys.reserve(count);
+    oof_before.clear();
+    oof_before.reserve(count);
+    let mut used = plan.indent;
+    let mut before = None;
+    for i in plan.start..plan.end {
+        match items.get(i).copied() {
+            Some(Item::Oof(..) | Item::OofBlock(..)) => {
+                oof_levels.push(base);
+                oof_widths.push(0.0);
+                oof_before.push(before);
+            }
+            Some(item) => {
+                let width = item.width(used, parts_pool);
+                used += width;
+                oof_levels.push(line_item_level(&item, parts_pool, false).unwrap_or(base));
+                oof_widths.push(width);
+                oof_before.push(None);
+                if let Some(level) = line_item_level(&item, parts_pool, true) {
+                    before = Some(level);
+                }
+            }
+            None => {
+                oof_levels.push(base);
+                oof_widths.push(0.0);
+                oof_before.push(None);
+            }
+        }
+    }
+    let mut after = None;
+    for i in (plan.start..plan.end).rev() {
+        let vi = i - plan.start;
+        match items.get(i).copied() {
+            Some(Item::Oof(..) | Item::OofBlock(..)) => {
+                oof_levels[vi] = resolved_oof_level(oof_before[vi], after, base);
+            }
+            Some(item) => {
+                if let Some(level) = line_item_level(&item, parts_pool, false) {
+                    after = Some(level);
+                }
+            }
+            None => {}
+        }
+    }
+    let container_inline = if mode.is_vertical() { container.height } else { container.width };
+    let total: f32 = oof_widths.iter().sum();
+    let high = inline_start_is_high(mode, dir);
+    let mut cursor = if high { container_inline - origin - total } else { origin };
+    oof_phys.resize(count, None);
+    let all_base = oof_levels.iter().all(|&level| level == base);
+    if all_base && base % 2 == 0 {
+        for vi in 0..count {
+            if matches!(items.get(plan.start + vi), Some(Item::Oof(..))) {
+                oof_phys[vi] = Some(cursor);
+            }
+            cursor += oof_widths[vi];
+        }
+    } else if all_base {
+        for vi in (0..count).rev() {
+            if matches!(items.get(plan.start + vi), Some(Item::Oof(..))) {
+                oof_phys[vi] = Some(cursor);
+            }
+            cursor += oof_widths[vi];
+        }
+    } else {
+        visual_reorder_levels_into(oof_levels, order);
+        for &vi in order.iter() {
+            if matches!(items.get(plan.start + vi), Some(Item::Oof(..))) {
+                oof_phys[vi] = Some(cursor);
+            }
+            cursor += oof_widths[vi];
+        }
+    }
     let mut has_content = false;
     for i in plan.start..plan.end {
-        if let Some(Item::Oof(id, fixed, owner)) = s.items.get(i) {
-            s.oofs.push((*id, LogicalPoint { inline: oof_cursor, block }, *fixed, *owner));
-        } else if let Some(Item::OofBlock(id, fixed, owner)) = s.items.get(i) {
-            let block = block + if has_content { line_height } else { 0.0 };
-            s.oofs.push((*id, LogicalPoint { inline: edges.logical.inline_start, block }, *fixed, *owner));
-        } else if let Some(item) = s.items.get(i) {
-            let width = item.width(used, &s.parts_pool);
-            used += width;
-            oof_cursor += width;
-            has_content |= match item {
-                Item::Text(text) => text.visible,
-                Item::Atomic(_) => true,
-                Item::Edge(edge) => !edge.start || edge.width != 0.0,
-                _ => false,
-            };
+        let vi = i - plan.start;
+        match items.get(i).copied() {
+            Some(Item::Oof(id, fixed, owner, (offset_x, offset_y))) => {
+                let Some(p) = oof_phys[vi] else { continue };
+                let logical_inline = if high { container_inline - p } else { p };
+                let mut pos = OofStaticPosition::at_start(
+                    LogicalPoint { inline: logical_inline, block },
+                    container,
+                    mode,
+                    dir,
+                );
+                let rtl = oof_levels[vi] % 2 == 1;
+                pos.x_end = !mode.is_vertical() && rtl;
+                pos.y_end = mode.is_vertical() && rtl;
+                let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
+                pos.x += dx;
+                pos.y += dy;
+                oofs.push((id, pos, fixed, owner));
+            }
+            Some(Item::OofBlock(id, fixed, owner, (offset_x, offset_y))) => {
+                let block = block + if has_content { line_height } else { 0.0 };
+                let mut pos = OofStaticPosition::at_start(
+                    LogicalPoint { inline: edges.logical.inline_start, block },
+                    container,
+                    mode,
+                    dir,
+                );
+                let (dx, dy) = if mode.is_vertical() { (offset_y, offset_x) } else { (offset_x, offset_y) };
+                pos.x += dx;
+                pos.y += dy;
+                oofs.push((id, pos, fixed, owner));
+            }
+            Some(item) => {
+                has_content |= match item {
+                    Item::Text(text) => text.visible,
+                    Item::Atomic(_) => true,
+                    Item::Edge(edge) => !edge.start || edge.width != 0.0,
+                    _ => false,
+                };
+            }
+            None => {}
         }
     }
 }
@@ -3960,7 +4113,7 @@ fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, 
 fn trailing_only_items(items: &[Item], pool: &[Part], mut index: usize, end: usize) -> bool {
     while index < end {
         match items.get(index) {
-            Some(Item::Edge(_) | Item::Oof(_, _, _) | Item::OofBlock(_, _, _)) => {}
+            Some(Item::Edge(_) | Item::Oof(..) | Item::OofBlock(..)) => {}
             Some(item) if item.is_bidi_marker(pool) => {}
             _ => return false,
         }

@@ -2952,6 +2952,7 @@ mod tests {
             content_pieces: Box::new([]),
             content_none: false,
             content_image: false,
+            align_content_unsafe: false,
             grid: None,
             column_count: 0,
             column_width: None,

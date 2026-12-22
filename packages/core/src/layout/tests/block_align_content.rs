@@ -72,6 +72,53 @@ fn align_content_center_counts_floats_in_the_content_extent() {
 }
 
 #[test]
+fn align_content_unsafe_moves_content_past_the_start_edge() {
+    let cases = [
+        ("start", 47.0),
+        ("center", 47.0),
+        ("end", 47.0),
+        ("safe end", 47.0),
+        ("flex-end", 47.0),
+        ("unsafe end", 37.0),
+        ("unsafe center", 42.0),
+    ];
+    for (align, expected_y) in cases {
+        let html = format!(
+            "<style>html,body{{margin:0}}\
+             .w{{border:2px solid;padding:30px 0;width:200px}}\
+             .t{{height:10px;margin:5px 0}}\
+             .i{{margin-top:10px;height:0}}\
+             .j{{height:10px}}</style>\
+             <div class=w id=w><div class=t style='align-content:{align}'>\
+             <div class=i id=i></div><div class=j></div></div></div>"
+        );
+        let r = rects(&html, &["#w", "#i"]);
+        assert_eq!(r[0].3, 84.0, "{align}: wrapper height");
+        assert_eq!(r[1].1 - r[0].1, expected_y, "{align}: child y");
+    }
+}
+
+#[test]
+fn last_baseline_collapses_margin() {
+    let html = "<style>\
+        html,body{margin:0;font:10px/1 monospace}\
+        .w{border:solid 2px gray}\
+        .t{height:50px;margin:5px 10px}\
+        .i{margin-top:10px;height:10px}\
+        </style>\
+        <div class=w id=w1><div class=t id=t1 style='align-content:start'><div class=i id=i1></div></div></div>\
+        <div class=w id=w2><div class=t id=t2 style='align-content:last baseline'><div class=i id=i2></div></div></div>";
+    let r = rects(html, &["#w1", "#t1", "#i1", "#w2", "#t2", "#i2"]);
+    assert_eq!(r[0].3, 64.0, "w1 height");
+    assert_eq!(r[1].1, 7.0, "t1 y");
+    assert_eq!(r[2].1, 17.0, "i1 y");
+    assert_eq!(r[3].1, 64.0, "w2 y");
+    assert_eq!(r[3].3, 69.0, "w2 height");
+    assert_eq!(r[4].1 - r[3].1, 12.0, "t2 y");
+    assert_eq!(r[5].1 - r[3].1, 12.0, "i2 y");
+}
+
+#[test]
 fn an_absolute_box_anchors_inside_its_laid_out_ancestor() {
     let r = rects(
         "<div style='position:relative'><div id=gap style='height:30px'></div>\
