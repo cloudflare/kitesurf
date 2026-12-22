@@ -429,7 +429,9 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
         .and_then(|chunk| resident_body(vm, chunk).ok())
-        .map_or((0, Atom::INVALID), |body| (body.length, body.name));
+        .map_or((0, Atom::INVALID), |body| {
+            (body.length, body.property_name())
+        });
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     let flags = PropertyFlags::CONFIGURABLE;

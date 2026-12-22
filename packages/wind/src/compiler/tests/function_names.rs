@@ -129,3 +129,50 @@ fn named_function_expression_binding_assignments() {
         assert_eq!(eval(source), *expected, "{source}");
     }
 }
+
+/// The name does not cost the function its other properties, their order or its `prototype`, and
+/// it is not one that makes code look like that of `eval`.
+#[test]
+fn inferred_names_come_with_the_code() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "var f = function (a, b) {}; Object.getOwnPropertyNames(f).join() + f.name + f.length",
+            "length,name,prototypef2",
+        ),
+        (
+            "let g = (a) => a; const h = async () => 1; g.name + h.name + Object.hasOwn(g, 'prototype')",
+            "ghfalse",
+        ),
+        (
+            "var x; x = function () {}; x.name + (x.prototype.constructor === x)",
+            "xtrue",
+        ),
+        (
+            "var { a = () => 1, b = 2 } = {}; var [c = function () {}] = []; a.name + c.name + ((d = () => 0) => d.name)()",
+            "acd",
+        ),
+        (
+            "var named = function own() {}; var w; w ||= () => 1; named.name + w.name",
+            "ownw",
+        ),
+        (
+            "var e = () => 1; Object.defineProperty(e, 'name', { value: 'z' }); e.name + delete e.name + e.name",
+            "ztrue",
+        ),
+        (
+            "var script = function () { return typeof script + script.name }; script()",
+            "functionscript",
+        ),
+        (
+            "var list = []; for (let i = 0; i < 3; i++) { const each = () => i; list.push(each.name + each()) } list.join()",
+            "each0,each1,each2",
+        ),
+        (
+            "var bound = function (a, b, c) {}; var twice = bound.bind(null, 1).bind(null, 2); twice.name + twice.length + bound.bind().name",
+            "bound bound bound1bound bound",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
