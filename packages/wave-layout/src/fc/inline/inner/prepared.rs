@@ -10,8 +10,8 @@ use std::mem::size_of;
 use super::*;
 
 /// How much content outlives a pass. Compact contents hold more boxes per byte, so this keeps
-/// about the same number of boxes as the old limit did.
-const MAX_KEPT_BYTES: usize = 4 << 20;
+/// at least the number of boxes the old limit did.
+const MAX_KEPT_BYTES: usize = 6 << 20;
 /// Content beyond that is dropped as a whole at this size, and at the end of the pass.
 const MAX_RECENT_BYTES: usize = 2 << 20;
 
@@ -47,13 +47,6 @@ const EDGE_CUT_START: u8 = 1 << 3;
 const EDGE_CUT_END: u8 = 1 << 4;
 const EDGE_PLAIN: u8 = 1 << 5;
 const EDGE_COUNTS_UP: u8 = 1 << 6;
-const EDGE_EXTRA: u8 = 1 << 7;
-
-const PART_RTL: u8 = 1 << 0;
-const PART_VERTICAL: u8 = 1 << 1;
-const PART_SOFT_HYPHEN: u8 = 1 << 2;
-const PART_BIDI_ONLY: u8 = 1 << 3;
-const PART_HIDDEN: u8 = 1 << 4;
 
 #[derive(Clone, Copy)]
 struct StoredEdge {
@@ -73,7 +66,7 @@ struct StoredEdge {
 }
 
 impl StoredEdge {
-    fn from_edge(edge: Edge, extra: bool) -> Self {
+    fn from_edge(edge: Edge) -> Self {
         let mut flags = 0;
         if edge.break_after {
             flags |= EDGE_BREAK_AFTER;
@@ -95,9 +88,6 @@ impl StoredEdge {
         }
         if edge.counts_up {
             flags |= EDGE_COUNTS_UP;
-        }
-        if extra {
-            flags |= EDGE_EXTRA;
         }
         Self {
             node_id: edge.node_id,
@@ -154,10 +144,14 @@ enum StoredItem {
     Float(u32),
 }
 
-struct StoredItems {
-    items: Box<[StoredItem]>,
+struct StoredItemsRare {
     atomics: Box<[Atomic]>,
     edge_bases: Box<[(u32, BaselineShift)]>,
+}
+
+struct StoredItems {
+    items: Box<[StoredItem]>,
+    rare: Option<Box<StoredItemsRare>>,
 }
 
 impl StoredItems {
@@ -172,7 +166,7 @@ impl StoredItems {
                     if edge.base != BaselineShift::default() {
                         edge_bases.push((index as u32, edge.base));
                     }
-                    StoredItem::Edge(StoredEdge::from_edge(edge, false))
+                    StoredItem::Edge(StoredEdge::from_edge(edge))
                 }
                 Item::Pending(id, owner, base, offset, position) => {
                     StoredItem::Pending(id, owner, base, offset, position)
@@ -191,16 +185,23 @@ impl StoredItems {
             };
             stored.push(item);
         }
+        let rare = (!atomics.is_empty() || !edge_bases.is_empty()).then(|| {
+            Box::new(StoredItemsRare {
+                atomics: atomics.into_boxed_slice(),
+                edge_bases: edge_bases.into_boxed_slice(),
+            })
+        });
         Self {
             items: stored.into_boxed_slice(),
-            atomics: atomics.into_boxed_slice(),
-            edge_bases: edge_bases.into_boxed_slice(),
+            rare,
         }
     }
 
     fn restore(&self, out: &mut Vec<Item>) {
         out.reserve(self.items.len());
-        let mut bases = self.edge_bases.iter();
+        let rare = self.rare.as_deref();
+        let atomics = rare.map_or(&[][..], |rare| rare.atomics.as_ref());
+        let mut bases = rare.map_or(&[][..], |rare| rare.edge_bases.as_ref()).iter();
         let mut next_base = bases.next().copied();
         for (index, item) in self.items.iter().enumerate() {
             let mut base = BaselineShift::default();
@@ -216,7 +217,7 @@ impl StoredItems {
                 StoredItem::Pending(id, owner, base, offset, position) => {
                     Item::Pending(id, owner, base, offset, position)
                 }
-                StoredItem::Atomic(at) => Item::Atomic(self.atomics[at as usize]),
+                StoredItem::Atomic(at) => Item::Atomic(atomics[at as usize]),
                 StoredItem::Oof(id, flag, owner, position) => Item::Oof(id, flag, owner, position),
                 StoredItem::OofBlock(id, flag, owner, position) => {
                     Item::OofBlock(id, flag, owner, position)
@@ -229,289 +230,11 @@ impl StoredItems {
 
     fn bytes(&self) -> usize {
         self.items.len() * size_of::<StoredItem>()
-            + self.atomics.len() * size_of::<Atomic>()
-            + self.edge_bases.len() * size_of::<(u32, BaselineShift)>()
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StoredRaw {
-    Text(RawText),
-    Bidi {
-        start: u32,
-        len: u32,
-        style_id: StyleId,
-    },
-    Edge(StoredEdge),
-    Atomic(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)),
-    Ruby(BoxId, Option<NodeId>, BaselineShift, u32),
-    Oof(BoxId, bool, Option<NodeId>, (f32, f32)),
-    OofBlock(BoxId, bool, Option<NodeId>, (f32, f32)),
-    Float(BoxId, f32, f32),
-    Break(StyleId, Option<NodeId>),
-    FirstLineBreak(StyleId),
-}
-
-struct StoredRaws {
-    raw: Box<[StoredRaw]>,
-    edge_bases: Box<[(u32, BaselineShift)]>,
-}
-
-impl StoredRaws {
-    fn new(raw: &[Raw]) -> Self {
-        let mut stored = Vec::with_capacity(raw.len());
-        let mut edge_bases = Vec::new();
-        for (index, entry) in raw.iter().enumerate() {
-            let entry = match *entry {
-                Raw::Text(text) => StoredRaw::Text(text),
-                Raw::Bidi {
-                    start,
-                    len,
-                    style_id,
-                } => StoredRaw::Bidi {
-                    start,
-                    len,
-                    style_id,
-                },
-                Raw::Edge(edge, extra) => {
-                    if edge.base != BaselineShift::default() {
-                        edge_bases.push((index as u32, edge.base));
-                    }
-                    StoredRaw::Edge(StoredEdge::from_edge(edge, extra))
-                }
-                Raw::Atomic(id, owner, base, offset, position) => {
-                    StoredRaw::Atomic(id, owner, base, offset, position)
-                }
-                Raw::Ruby(id, owner, base, offset) => StoredRaw::Ruby(id, owner, base, offset),
-                Raw::Oof(id, flag, owner, position) => StoredRaw::Oof(id, flag, owner, position),
-                Raw::OofBlock(id, flag, owner, position) => {
-                    StoredRaw::OofBlock(id, flag, owner, position)
-                }
-                Raw::Float(id, x, y) => StoredRaw::Float(id, x, y),
-                Raw::Break(style, owner) => StoredRaw::Break(style, owner),
-                Raw::FirstLineBreak(style) => StoredRaw::FirstLineBreak(style),
-            };
-            stored.push(entry);
-        }
-        Self {
-            raw: stored.into_boxed_slice(),
-            edge_bases: edge_bases.into_boxed_slice(),
-        }
-    }
-
-    fn restore(&self, out: &mut Vec<Raw>) {
-        out.reserve(self.raw.len());
-        let mut bases = self.edge_bases.iter();
-        let mut next_base = bases.next().copied();
-        for (index, entry) in self.raw.iter().enumerate() {
-            let mut base = BaselineShift::default();
-            if let Some((at, value)) = next_base {
-                if at as usize == index {
-                    base = value;
-                    next_base = bases.next().copied();
-                }
-            }
-            out.push(match *entry {
-                StoredRaw::Text(text) => Raw::Text(text),
-                StoredRaw::Bidi {
-                    start,
-                    len,
-                    style_id,
-                } => Raw::Bidi {
-                    start,
-                    len,
-                    style_id,
-                },
-                StoredRaw::Edge(edge) => {
-                    Raw::Edge(edge.to_edge(base), edge.flags & EDGE_EXTRA != 0)
-                }
-                StoredRaw::Atomic(id, owner, base, offset, position) => {
-                    Raw::Atomic(id, owner, base, offset, position)
-                }
-                StoredRaw::Ruby(id, owner, base, offset) => Raw::Ruby(id, owner, base, offset),
-                StoredRaw::Oof(id, flag, owner, position) => Raw::Oof(id, flag, owner, position),
-                StoredRaw::OofBlock(id, flag, owner, position) => {
-                    Raw::OofBlock(id, flag, owner, position)
-                }
-                StoredRaw::Float(id, x, y) => Raw::Float(id, x, y),
-                StoredRaw::Break(style, owner) => Raw::Break(style, owner),
-                StoredRaw::FirstLineBreak(style) => Raw::FirstLineBreak(style),
-            });
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        self.raw.len() * size_of::<StoredRaw>()
-            + self.edge_bases.len() * size_of::<(u32, BaselineShift)>()
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct StoredPartRare {
-    base: BaselineShift,
-    tab: Option<Tab>,
-    span_owner: Option<NodeId>,
-    first_line: Option<BoxId>,
-}
-
-#[derive(Clone, Copy)]
-struct StoredPart {
-    font_id: u32,
-    font_size_px: f32,
-    glyph_start: u32,
-    glyph_len: u32,
-    source_start: u32,
-    source_end: u32,
-    advance: f32,
-    node_id: Option<NodeId>,
-    trailing_width: f32,
-    line_height: f32,
-    ascent: f32,
-    descent: f32,
-    offset_x: f32,
-    offset_y: f32,
-    text_base: u32,
-    trailing_start: u16,
-    trailing_len: u16,
-    level: u8,
-    flags: u8,
-}
-
-impl StoredPart {
-    fn from_part(part: Part) -> Self {
-        let mut flags = 0;
-        if part.run.is_rtl {
-            flags |= PART_RTL;
-        }
-        if part.run.is_vertical {
-            flags |= PART_VERTICAL;
-        }
-        if part.soft_hyphen {
-            flags |= PART_SOFT_HYPHEN;
-        }
-        if part.bidi_only {
-            flags |= PART_BIDI_ONLY;
-        }
-        if part.hidden {
-            flags |= PART_HIDDEN;
-        }
-        Self {
-            font_id: part.run.font_id,
-            font_size_px: part.run.font_size_px,
-            glyph_start: part.run.glyph_start,
-            glyph_len: part.run.glyph_len,
-            source_start: part.run.source_start,
-            source_end: part.run.source_end,
-            advance: part.run.advance,
-            node_id: part.node_id,
-            trailing_width: part.trailing_width,
-            line_height: part.line_height,
-            ascent: part.ascent,
-            descent: part.descent,
-            offset_x: part.offset_x,
-            offset_y: part.offset_y,
-            text_base: part.text_base,
-            trailing_start: part.trailing_start,
-            trailing_len: part.trailing_len,
-            level: part.level,
-            flags,
-        }
-    }
-
-    fn to_part(self, rare: StoredPartRare) -> Part {
-        Part {
-            run: ShapedRun {
-                font_id: self.font_id,
-                font_size_px: self.font_size_px,
-                glyph_start: self.glyph_start,
-                glyph_len: self.glyph_len,
-                source_start: self.source_start,
-                source_end: self.source_end,
-                advance: self.advance,
-                is_rtl: self.flags & PART_RTL != 0,
-                is_vertical: self.flags & PART_VERTICAL != 0,
-            },
-            node_id: self.node_id,
-            level: self.level,
-            tab: rare.tab,
-            trailing_start: self.trailing_start,
-            trailing_len: self.trailing_len,
-            trailing_width: self.trailing_width,
-            line_height: self.line_height,
-            ascent: self.ascent,
-            descent: self.descent,
-            base: rare.base,
-            offset_x: self.offset_x,
-            offset_y: self.offset_y,
-            soft_hyphen: self.flags & PART_SOFT_HYPHEN != 0,
-            text_base: self.text_base,
-            span_owner: rare.span_owner,
-            bidi_only: self.flags & PART_BIDI_ONLY != 0,
-            hidden: self.flags & PART_HIDDEN != 0,
-            first_line: rare.first_line,
-        }
-    }
-
-    fn has_rare(part: &Part) -> bool {
-        part.base != BaselineShift::default()
-            || part.tab.is_some()
-            || part.span_owner.is_some()
-            || part.first_line.is_some()
-    }
-}
-
-struct StoredParts {
-    parts: Box<[StoredPart]>,
-    rare: Box<[(u32, StoredPartRare)]>,
-}
-
-impl StoredParts {
-    fn new(parts: &[Part]) -> Self {
-        let mut stored = Vec::with_capacity(parts.len());
-        let mut rare = Vec::new();
-        for (index, part) in parts.iter().enumerate() {
-            let part = *part;
-            if StoredPart::has_rare(&part) {
-                rare.push((
-                    index as u32,
-                    StoredPartRare {
-                        base: part.base,
-                        tab: part.tab,
-                        span_owner: part.span_owner,
-                        first_line: part.first_line,
-                    },
-                ));
-            }
-            stored.push(StoredPart::from_part(part));
-        }
-        Self {
-            parts: stored.into_boxed_slice(),
-            rare: rare.into_boxed_slice(),
-        }
-    }
-
-    fn restore(&self, out: &mut Vec<Part>) {
-        out.reserve(self.parts.len());
-        let mut rares = self.rare.iter();
-        let mut next_rare = rares.next();
-        for (index, part) in self.parts.iter().enumerate() {
-            let rare = if let Some((at, value)) = next_rare {
-                if *at as usize == index {
-                    next_rare = rares.next();
-                    *value
-                } else {
-                    StoredPartRare::default()
-                }
-            } else {
-                StoredPartRare::default()
-            };
-            out.push(part.to_part(rare));
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        self.parts.len() * size_of::<StoredPart>()
-            + self.rare.len() * size_of::<(u32, StoredPartRare)>()
+            + self.rare.as_deref().map_or(0, |rare| {
+                size_of::<StoredItemsRare>()
+                    + rare.atomics.len() * size_of::<Atomic>()
+                    + rare.edge_bases.len() * size_of::<(u32, BaselineShift)>()
+            })
     }
 }
 
@@ -630,36 +353,47 @@ impl StoredGlyphs {
     }
 }
 
-struct ContentData {
-    text: Box<str>,
+struct ContentRare {
     generated: Box<[(u32, BoxId)]>,
     pieces: Box<[TextPiece]>,
     source_offsets: Box<[(u32, u32)]>,
-    raw: StoredRaws,
+    owners: Box<[(NodeId, RelativeOwner)]>,
+    breakable: Box<[(u32, Clusters)]>,
+}
+
+impl ContentRare {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.generated.len() * size_of::<(u32, BoxId)>()
+            + self.pieces.len() * size_of::<TextPiece>()
+            + self.source_offsets.len() * size_of::<(u32, u32)>()
+            + self.owners.len() * size_of::<(NodeId, RelativeOwner)>()
+            + self.breakable.len() * size_of::<(u32, Clusters)>()
+    }
+}
+
+struct ContentData {
+    text: Box<str>,
+    raw: Box<[Raw]>,
     items: StoredItems,
-    parts: StoredParts,
+    parts: Box<[Part]>,
     glyphs: StoredGlyphs,
     para_bidi: Box<[BidiRun]>,
     para_base: Box<[(u32, bool)]>,
-    owners: Box<[(NodeId, RelativeOwner)]>,
-    breakable: Box<[(u32, Clusters)]>,
+    rare: Option<Box<ContentRare>>,
 }
 
 impl ContentData {
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.text.len()
-            + self.generated.len() * size_of::<(u32, BoxId)>()
-            + self.pieces.len() * size_of::<TextPiece>()
-            + self.source_offsets.len() * size_of::<(u32, u32)>()
-            + self.raw.bytes()
+            + self.raw.len() * size_of::<Raw>()
             + self.items.bytes()
-            + self.parts.bytes()
+            + self.parts.len() * size_of::<Part>()
             + self.glyphs.bytes()
             + self.para_bidi.len() * size_of::<BidiRun>()
             + self.para_base.len() * size_of::<(u32, bool)>()
-            + self.owners.len() * size_of::<(NodeId, RelativeOwner)>()
-            + self.breakable.len() * size_of::<(u32, Clusters)>()
+            + self.rare.as_deref().map_or(0, ContentRare::bytes)
     }
 }
 
@@ -747,37 +481,25 @@ struct Store {
 }
 
 impl Store {
-    fn style_added_bytes(&self, styles: &[BoxStyle]) -> usize {
+    fn style_probe(&self, styles: &[BoxStyle], hash: u64) -> (Option<u32>, usize) {
         if styles.is_empty() {
-            return 0;
+            return (None, 0);
         }
-        let hash = styles_hash(styles);
         if let Some(ids) = self.style_buckets.get(&hash) {
             for &id in ids {
                 if let Some(slot) = &self.styles[(id - 1) as usize] {
                     if slot.list.as_ref() == styles {
-                        return 0;
+                        return (Some(id), 0);
                     }
                 }
             }
         }
-        std::mem::size_of_val(styles)
+        (None, std::mem::size_of_val(styles))
     }
 
-    fn intern_styles(&mut self, styles: &[BoxStyle]) -> u32 {
+    fn create_styles(&mut self, styles: &[BoxStyle], hash: u64) -> u32 {
         if styles.is_empty() {
             return 0;
-        }
-        let hash = styles_hash(styles);
-        if let Some(ids) = self.style_buckets.get(&hash) {
-            for &id in ids {
-                if let Some(slot) = &mut self.styles[(id - 1) as usize] {
-                    if slot.list.as_ref() == styles {
-                        slot.uses += 1;
-                        return id;
-                    }
-                }
-            }
         }
         let boxed: Box<[BoxStyle]> = styles.into();
         self.bytes += std::mem::size_of_val(boxed.as_ref());
@@ -842,8 +564,33 @@ impl Store {
             .map_or(&[], |slot| slot.list.as_ref())
     }
 
-    fn insert(&mut self, root: BoxId, mut content: Content, styles: &[BoxStyle]) {
-        content.styles = self.intern_styles(styles);
+    fn insert(&mut self, root: BoxId, content: Content, styles: &[BoxStyle]) {
+        let hash = styles_hash(styles);
+        let (existing, _) = self.style_probe(styles, hash);
+        self.insert_probed(root, content, styles, hash, existing);
+    }
+
+    fn insert_probed(
+        &mut self,
+        root: BoxId,
+        mut content: Content,
+        styles: &[BoxStyle],
+        hash: u64,
+        existing: Option<u32>,
+    ) {
+        content.styles = match existing {
+            Some(id) => {
+                if let Some(slot) = self
+                    .styles
+                    .get_mut((id - 1) as usize)
+                    .and_then(|slot| slot.as_mut())
+                {
+                    slot.uses += 1;
+                }
+                id
+            }
+            None => self.create_styles(styles, hash),
+        };
         self.bytes += content.bytes();
         if let Some(old) = self.contents.insert(root, content) {
             self.bytes -= old.bytes();
@@ -945,11 +692,15 @@ impl PreparedInlines {
         can_outlive_pass: bool,
     ) {
         self.kept.remove(root);
-        let style_bytes = self.kept.style_added_bytes(styles);
-        if can_outlive_pass && self.kept.bytes + content.bytes() + style_bytes <= MAX_KEPT_BYTES {
-            self.recent.remove(root);
-            self.kept.insert(root, content, styles);
-            return;
+        if can_outlive_pass {
+            let hash = styles_hash(styles);
+            let (existing, style_bytes) = self.kept.style_probe(styles, hash);
+            if self.kept.bytes + content.bytes() + style_bytes <= MAX_KEPT_BYTES {
+                self.recent.remove(root);
+                self.kept
+                    .insert_probed(root, content, styles, hash, existing);
+                return;
+            }
         }
         if self.recent.bytes > MAX_RECENT_BYTES {
             self.recent = Store::default();
@@ -988,24 +739,34 @@ pub(super) fn prepare(
         || !s.relative_owners.is_empty()
         || !s.breakable.is_empty();
     let data = has_data.then(|| {
+        let has_rare = !s.generated_texts.is_empty()
+            || !s.text_pieces.is_empty()
+            || !s.source_offsets.is_empty()
+            || !s.relative_owners.is_empty()
+            || !s.breakable.is_empty();
+        let rare = has_rare.then(|| {
+            Box::new(ContentRare {
+                generated: s.generated_texts.as_slice().into(),
+                pieces: s.text_pieces.as_slice().into(),
+                source_offsets: s.source_offsets.as_slice().into(),
+                owners: s
+                    .relative_owners
+                    .iter()
+                    .map(|(node, owner)| (*node, owner.clone()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                breakable: s.breakable.as_slice().into(),
+            })
+        });
         Box::new(ContentData {
             text: s.collapsed_buf.as_str().into(),
-            generated: s.generated_texts.as_slice().into(),
-            pieces: s.text_pieces.as_slice().into(),
-            source_offsets: s.source_offsets.as_slice().into(),
-            raw: StoredRaws::new(&s.raw),
+            raw: s.raw.as_slice().into(),
             items: StoredItems::new(&s.items),
-            parts: StoredParts::new(&s.parts_pool),
+            parts: s.parts_pool.as_slice().into(),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
             para_bidi: s.para_bidi.as_slice().into(),
             para_base: s.para_base.as_slice().into(),
-            owners: s
-                .relative_owners
-                .iter()
-                .map(|(node, owner)| (*node, owner.clone()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            breakable: s.breakable.as_slice().into(),
+            rare,
         })
     });
     let content = Content {
@@ -1032,20 +793,22 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         return;
     };
     s.collapsed_buf.push_str(&data.text);
-    s.generated_texts.extend_from_slice(&data.generated);
-    s.text_pieces.extend_from_slice(&data.pieces);
-    s.source_offsets.extend_from_slice(&data.source_offsets);
-    data.raw.restore(&mut s.raw);
+    s.raw.extend_from_slice(&data.raw);
     data.items.restore(&mut s.items);
-    data.parts.restore(&mut s.parts_pool);
+    s.parts_pool.extend_from_slice(&data.parts);
     data.glyphs.restore(&mut s.shaped.glyphs);
     s.para_bidi.extend_from_slice(&data.para_bidi);
     s.para_base.extend_from_slice(&data.para_base);
-    s.relative_owners.reserve(data.owners.len());
-    s.relative_owners.extend(
-        data.owners
-            .iter()
-            .map(|(node, owner)| (*node, owner.clone())),
-    );
-    s.breakable.extend_from_slice(&data.breakable);
+    if let Some(rare) = data.rare.as_deref() {
+        s.generated_texts.extend_from_slice(&rare.generated);
+        s.text_pieces.extend_from_slice(&rare.pieces);
+        s.source_offsets.extend_from_slice(&rare.source_offsets);
+        s.relative_owners.reserve(rare.owners.len());
+        s.relative_owners.extend(
+            rare.owners
+                .iter()
+                .map(|(node, owner)| (*node, owner.clone())),
+        );
+        s.breakable.extend_from_slice(&rare.breakable);
+    }
 }
