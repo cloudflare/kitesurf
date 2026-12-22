@@ -455,7 +455,10 @@ impl<'a> Compiler<'a> {
                 let text = self.strings.to_lossy_string(id);
                 Some(self.atoms.intern(&text))
             }
-            PropKey::Number(n) => Some(self.atoms.intern(&format!("{}", n))),
+            PropKey::Number(n) => {
+                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                Some(self.atoms.intern(&text))
+            }
             PropKey::Computed(_) => None,
         })
     }
