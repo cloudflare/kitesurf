@@ -242,7 +242,11 @@ impl<'a> Parser<'a> {
             ));
         }
         atoms.reserve(source.len() / 256);
-        let mut lexer = Lexer::new(source);
+        let mut lexer = if is_module {
+            Lexer::new_module(source)
+        } else {
+            Lexer::new(source)
+        };
         let cur = lexer.next_token()?;
         let ctx = FuncContext {
             in_function: false,

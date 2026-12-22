@@ -186,6 +186,7 @@ pub struct Lexer<'a> {
     pub(crate) source: &'a str,
     pub(crate) bytes: &'a [u8],
     pub(crate) pos: u32,
+    forbid_html_comments: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -195,6 +196,17 @@ impl<'a> Lexer<'a> {
             source,
             bytes: source.as_bytes(),
             pos: 0,
+            forbid_html_comments: false,
+        }
+    }
+
+    /// Creates a module lexer: Annex B HTML-like comments are SyntaxErrors, not comments.
+    pub fn new_module(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            pos: 0,
+            forbid_html_comments: true,
         }
     }
 
@@ -428,14 +440,9 @@ impl<'a> Lexer<'a> {
         let bytes = self.bytes;
         match b {
             b'/' => matches!(bytes.get(pos + 1), Some(b'/') | Some(b'*')),
-            b'<' => {
-                cfg!(feature = "annex-b")
-                    && bytes.get(pos + 1) == Some(&b'!')
-                    && bytes.get(pos..pos + 4) == Some(b"<!--")
-            }
+            b'<' => bytes.get(pos + 1) == Some(&b'!') && bytes.get(pos..pos + 4) == Some(b"<!--"),
             b'-' => {
-                cfg!(feature = "annex-b")
-                    && bytes.get(pos + 1) == Some(&b'-')
+                bytes.get(pos + 1) == Some(&b'-')
                     && bytes.get(pos..pos + 3) == Some(b"-->")
                     && (had_line_term || self.first_line_trivia_only(pos))
             }
@@ -478,17 +485,33 @@ impl<'a> Lexer<'a> {
                     self.skip_block_comment(had_line_term)?;
                     pos = self.pos as usize;
                 }
-                b'<' if cfg!(feature = "annex-b")
-                    && bytes.get(pos + 1) == Some(&b'!')
+                b'<' if bytes.get(pos + 1) == Some(&b'!')
                     && bytes.get(pos..pos + 4) == Some(b"<!--") =>
                 {
+                    if self.forbid_html_comments {
+                        return Err(JsError::syntax(
+                            "HTML-like comments are not allowed in module code",
+                            Span::new(pos as u32, pos as u32 + 4),
+                        ));
+                    }
+                    if !cfg!(feature = "annex-b") {
+                        break;
+                    }
                     pos = scan_line_comment(bytes, pos + 4);
                 }
-                b'-' if cfg!(feature = "annex-b")
-                    && bytes.get(pos + 1) == Some(&b'-')
+                b'-' if bytes.get(pos + 1) == Some(&b'-')
                     && bytes.get(pos..pos + 3) == Some(b"-->")
                     && (*had_line_term || self.first_line_trivia_only(pos)) =>
                 {
+                    if self.forbid_html_comments {
+                        return Err(JsError::syntax(
+                            "HTML-like comments are not allowed in module code",
+                            Span::new(pos as u32, pos as u32 + 3),
+                        ));
+                    }
+                    if !cfg!(feature = "annex-b") {
+                        break;
+                    }
                     pos = scan_line_comment(bytes, pos + 3);
                 }
                 b'#' if pos == 0 && bytes.get(pos + 1) == Some(&b'!') => {

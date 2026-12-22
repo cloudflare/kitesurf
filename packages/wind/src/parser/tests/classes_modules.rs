@@ -158,6 +158,41 @@ fn esm_imports_exports_and_attributes() {
 }
 
 #[test]
+fn module_html_like_comments_only_error_at_real_comments() {
+    for source in [
+        "var r = /<!--/;",
+        "var r = /[<!--]/;",
+        "var r = /-->/;",
+        "let x = 1, y = 2; x-->y;",
+        "let s = `<!-- -->`;",
+        "let s = `${`<!--`}`;",
+        "let s = `${/<!--/}`;",
+        "let s = \"<!-- -->\";",
+        "let s = '<!-- -->';",
+        "// <!-- -->\nlet a = 1;",
+        "/* <!-- --> */\nlet a = 1;",
+        "let f = (x) => x;\nf`<!--`;",
+        "var r = /[/]<!--/;",
+        "var x = 1; x --> y;",
+    ] {
+        parse_module_ok(source);
+    }
+    for source in [
+        "--> hidden",
+        "let a = 1;\n--> hidden",
+        "let a = 1;\n  \t--> hidden",
+        "/*a*/--> hidden",
+        "/*a\n*/--> hidden",
+        "let a = 1; <!-- hidden",
+        "let a = 1;<!-- hidden",
+        "let x = 1; --> y",
+        "let x = 1; x = 1 /*a*/ --> y;",
+    ] {
+        parse_module_err(source);
+    }
+}
+
+#[test]
 fn template_and_regexp_and_bigint_combinations() {
     parse_ok("const s = `a${b}c${`nested${d}`}e`;");
     parse_ok("tag`a${b}c`;");

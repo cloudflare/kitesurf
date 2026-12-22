@@ -21,7 +21,6 @@ impl Parser<'_> {
     pub(crate) fn parse_module_statement_list(
         &mut self,
     ) -> Result<SmallVec<[ModuleItemId; 16]>, JsError> {
-        check_no_html_comments(self.source)?;
         let mut items: SmallVec<[ModuleItemId; 16]> = SmallVec::new();
         while !self.at_eof() {
             let item = self.parse_module_item()?;
@@ -708,78 +707,6 @@ fn is_well_formed_utf16(units: &[u16]) -> bool {
         index += 1;
     }
     true
-}
-
-fn check_no_html_comments(source: &str) -> Result<(), JsError> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut index = 0;
-    let mut line_start = true;
-    while index < len {
-        let byte = bytes[index];
-        let next = bytes.get(index + 1).copied();
-        if byte == b'/' && next == Some(b'/') {
-            index += 2;
-            while index < len && bytes[index] != b'\n' && bytes[index] != b'\r' {
-                index += 1;
-            }
-            continue;
-        }
-        if byte == b'/' && next == Some(b'*') {
-            index += 2;
-            let mut found_line = false;
-            while index + 1 < len {
-                if bytes[index] == b'\n' || bytes[index] == b'\r' {
-                    found_line = true;
-                }
-                if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                    index += 2;
-                    break;
-                }
-                index += 1;
-            }
-            if found_line {
-                line_start = true;
-            }
-            continue;
-        }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            let quote = byte;
-            index += 1;
-            while index < len {
-                if bytes[index] == b'\\' {
-                    index += 2;
-                    continue;
-                }
-                if bytes[index] == quote {
-                    index += 1;
-                    break;
-                }
-                index += 1;
-            }
-            line_start = false;
-            continue;
-        }
-        if byte == b'<' && bytes.get(index..index + 4) == Some(b"<!--") {
-            return Err(JsError::syntax(
-                "HTML-like comments are not allowed in module code",
-                Span::new(index as u32, index as u32 + 4),
-            ));
-        }
-        if line_start && byte == b'-' && bytes.get(index..index + 3) == Some(b"-->") {
-            return Err(JsError::syntax(
-                "HTML-like comments are not allowed in module code",
-                Span::new(index as u32, index as u32 + 3),
-            ));
-        }
-        match byte {
-            b'\n' | b'\r' => line_start = true,
-            b' ' | b'\t' | 0x0B | 0x0C => {}
-            _ => line_start = false,
-        }
-        index += 1;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
