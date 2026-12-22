@@ -172,6 +172,9 @@ export interface BuildDocumentOpts {
     endId: number,
     endOffset: number,
   ) => number[] | null;
+  // Reads the page's layout, or gives null while there is none that could be read. The page first
+  // has to register its fonts and to leave print.
+  readGeometry?: <T>(read: (dom: DomHandle) => T) => T | null;
   getScrollInfoByAuthId?: (id: number) => AuthScrollInfoSnapshot | null;
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
@@ -235,6 +238,7 @@ export let setCurrentUrl: SetCurrentUrl | null = null;
 export let getRectByAuthId: ((id: number) => AuthRectSnapshot | null) | null = null;
 export let getClientRectsByAuthId: BuildDocumentOpts["getClientRectsByAuthId"];
 export let getRangeRects: BuildDocumentOpts["getRangeRects"];
+export let readGeometry: BuildDocumentOpts["readGeometry"];
 export let getScrollInfoByAuthId: ((id: number) => AuthScrollInfoSnapshot | null) | null = null;
 export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot | null) | null =
   null;
@@ -680,6 +684,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getRectByAuthId = o && typeof o.getRectByAuthId === "function" ? o.getRectByAuthId : null;
   getClientRectsByAuthId = o?.getClientRectsByAuthId;
   getRangeRects = o?.getRangeRects;
+  readGeometry = o?.readGeometry;
   getScrollInfoByAuthId =
     o && typeof o.getScrollInfoByAuthId === "function" ? o.getScrollInfoByAuthId : null;
   getOffsetMetricsByAuthId =

@@ -652,6 +652,16 @@ pub fn composed_transform(tree: &FragmentTree, frag_id: FragmentId) -> [f32; 6] 
     raw_fragment_to_viewport(tree, frag_id, None).unwrap_or(IDENTITY)
 }
 
+/// Affine transform from the border box of `frag_id` to the viewport, with the offsets of the
+/// scrollers and sticky boxes around it.
+pub fn viewport_transform(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: &ScrollState,
+) -> [f32; 6] {
+    fragment_to_viewport(tree, frag_id, Some(scroll)).unwrap_or(IDENTITY)
+}
+
 /// Unscrolled document-space origin of a fragment.
 pub fn doc_position(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
     origin(tree, frag_id, None)

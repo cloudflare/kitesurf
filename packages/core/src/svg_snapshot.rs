@@ -31,9 +31,11 @@ use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
 mod relative;
+mod text_alone;
 mod viewport;
 use relative::has_relative_content;
 pub(crate) use relative::RelativeSvg;
+pub(crate) use text_alone::{lay_out_text, serialize_style_elements, serialize_text, svg_parent};
 pub(crate) use viewport::{
     image_transform, parse_preserve_aspect, parse_view_box, PreserveAspect, SvgLength, SvgViewport,
 };
@@ -504,19 +506,7 @@ pub(crate) struct SvgSource {
 pub(crate) fn serialize_inline_svg(doc: &Document, host: NodeId, prefix: &str) -> SvgSource {
     #[cfg(test)]
     SERIALIZATIONS.set(SERIALIZATIONS.get() + 1);
-    let root_font_px = doc
-        .primary_styles(host)
-        .map(|style| style.get_font().font_size.computed_size().px())
-        .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(16.0);
-    let mut writer = SvgWriter {
-        doc,
-        out: String::new(),
-        prefix,
-        verbatim: false,
-        root_font_px,
-        has_reserved_id: false,
-    };
+    let mut writer = SvgWriter::new(doc, host, prefix);
     writer.write_element(host, 0);
     let mut source = SvgSource {
         text: writer.out,
@@ -597,16 +587,30 @@ struct SvgWriter<'a> {
     has_reserved_id: bool,
 }
 
-impl SvgWriter<'_> {
-    fn write_element(&mut self, node: NodeId, nesting: usize) {
-        let Some(element) = self.doc.element(node) else {
-            return;
-        };
-        // A colon-named element (an HTML parser foreign-content leftover) or a non-SVG one
-        // would need a namespace declaration the serializer does not emit; usvg skips them.
-        if element.local_name.contains(':') || (nesting > 0 && !element.ns.is_svg()) {
-            return;
+/// The computed font size of `node`, which `em` and, on the root, `rem` lengths refer to.
+/// Font sizes that only usvg reads, such as those of the attribute, do not count here.
+pub(crate) fn computed_font_size(doc: &Document, node: NodeId) -> f32 {
+    doc.primary_styles(node)
+        .map(|style| style.get_font().font_size.computed_size().px())
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .unwrap_or(16.0)
+}
+
+impl<'a> SvgWriter<'a> {
+    fn new(doc: &'a Document, host: NodeId, prefix: &'a str) -> Self {
+        Self {
+            doc,
+            out: String::new(),
+            prefix,
+            verbatim: false,
+            root_font_px: computed_font_size(doc, host),
+            has_reserved_id: false,
         }
+    }
+
+    /// Write the start tag of `element` up to its last attribute, under another `name` if the
+    /// caller wants it to be read as another kind of element.
+    fn write_tag(&mut self, node: NodeId, element: &ElementData, nesting: usize, name: &str) {
         let styles = if self.verbatim {
             None
         } else {
@@ -638,7 +642,7 @@ impl SvgWriter<'_> {
             None
         };
         self.out.push('<');
-        self.out.push_str(&element.local_name);
+        self.out.push_str(name);
         if nesting == 0 && !self.verbatim {
             self.out.push_str(" xmlns=\"");
             self.out.push_str(SVG_NS);
@@ -655,6 +659,18 @@ impl SvgWriter<'_> {
             transform_stamped,
             stamp_id.as_deref(),
         );
+    }
+
+    fn write_element(&mut self, node: NodeId, nesting: usize) {
+        let Some(element) = self.doc.element(node) else {
+            return;
+        };
+        // A colon-named element (an HTML parser foreign-content leftover) or a non-SVG one
+        // would need a namespace declaration the serializer does not emit; usvg skips them.
+        if element.local_name.contains(':') || (nesting > 0 && !element.ns.is_svg()) {
+            return;
+        }
+        self.write_tag(node, element, nesting, &element.local_name);
         let children: Vec<NodeId> = self
             .doc
             .children(node)
@@ -1065,6 +1081,13 @@ fn svg_opacity_value(opacity: &style::values::computed::SVGOpacity) -> f32 {
 }
 
 fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
+    let [a, b, c, d, e, f] = css_transform(style)?.as_coeffs();
+    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+}
+
+/// The transform that CSS gives an element, which replaces the one of its attribute.
+/// It is `None` without one or if it changes nothing.
+pub(crate) fn css_transform(style: &ComputedValues) -> Option<Affine> {
     let box_style = style.get_box();
     let reference_box = euclid::default::Rect::new(
         euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
@@ -1131,11 +1154,7 @@ fn svg_transform_attr(style: &ComputedValues) -> Option<String> {
         resolved *= transform;
     }
     resolved = origin_translation * resolved * origin_translation.inverse();
-    if resolved == Affine::IDENTITY {
-        return None;
-    }
-    let [a, b, c, d, e, f] = resolved.as_coeffs();
-    Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+    (resolved != Affine::IDENTITY).then_some(resolved)
 }
 
 fn strip_transform_declarations(style: &str) -> String {
@@ -1153,7 +1172,11 @@ fn strip_transform_declarations(style: &str) -> String {
         .join(";")
 }
 
-fn resolve_viewport_unit(value: &str, viewport: (f32, f32), root_font_px: f32) -> Option<f32> {
+pub(crate) fn resolve_viewport_unit(
+    value: &str,
+    viewport: (f32, f32),
+    root_font_px: f32,
+) -> Option<f32> {
     let value = value.trim();
     let number_len = value
         .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())

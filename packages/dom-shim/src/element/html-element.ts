@@ -28,7 +28,6 @@ import {
 } from "./reflect.js";
 import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
 import "./aria.js";
-import "./svg.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 
 // Install Element's remaining own mixins, finalize Element, and attach its IDL

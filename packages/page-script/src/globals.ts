@@ -1875,62 +1875,12 @@ export function installGlobals(
       Reflect.set(globalThis, name, cls);
     }
     try {
-      const builtSvg: unknown = built ? Reflect.get(built, "SVGElement") : undefined;
-      const builtElement: unknown = built ? Reflect.get(built, "Element") : undefined;
-      const __svgBase =
-        typeof builtSvg === "function"
-          ? builtSvg
-          : class SVGElement extends ((typeof builtElement === "function"
-              ? builtElement
-              : Object) as any) {};
-      copyHandlerAccessors(__svgBase.prototype, handlerNames("all"));
-      Reflect.set(globalThis, "SVGElement", __svgBase);
+      for (const [name, svgInterface] of Object.entries(built.svgInterfaces ?? {})) {
+        Reflect.set(globalThis, name, svgInterface);
+      }
+      copyHandlerAccessors(built.svgInterfaces?.SVGElement.prototype, handlerNames("all"));
       if (typeof Reflect.get(globalThis, "SVGAnimatedString") !== "function") {
         Reflect.set(globalThis, "SVGAnimatedString", SVGAnimatedString);
-      }
-      for (const constructorName of [
-        "SVGAElement",
-        "SVGSVGElement",
-        "SVGGElement",
-        "SVGPathElement",
-        "SVGUseElement",
-        "SVGRectElement",
-        "SVGCircleElement",
-        "SVGEllipseElement",
-        "SVGLineElement",
-        "SVGPolygonElement",
-        "SVGPolylineElement",
-        "SVGTextElement",
-        "SVGTSpanElement",
-        "SVGImageElement",
-        "SVGDefsElement",
-        "SVGSymbolElement",
-        "SVGMarkerElement",
-        "SVGClipPathElement",
-        "SVGMaskElement",
-        "SVGPatternElement",
-        "SVGLinearGradientElement",
-        "SVGRadialGradientElement",
-        "SVGStopElement",
-        "SVGForeignObjectElement",
-        "SVGTitleElement",
-        "SVGDescElement",
-        "SVGStyleElement",
-        "SVGScriptElement",
-        "SVGGraphicsElement",
-        "SVGGeometryElement",
-      ]) {
-        let svgInterface = Reflect.get(globalThis, constructorName);
-        if (typeof svgInterface !== "function") {
-          svgInterface = class extends (__svgBase as any) {};
-          Reflect.set(globalThis, constructorName, svgInterface);
-        }
-        // Every SVG element interface inherits from SVGElement, which inherits
-        // the Element members (style, SVG timing) that pages rely on.
-        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
-          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
-        }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
       copyHandlerAccessors(
@@ -2074,6 +2024,11 @@ export function installGlobals(
       "CSSMatrixComponent",
       "DOMMatrixReadOnly",
       "DOMMatrix",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "SVGMatrix",
+      "SVGPoint",
+      "SVGRect",
       "Path2D",
       "DOMRectReadOnly",
       "DOMRect",
@@ -4911,38 +4866,6 @@ export function installGlobals(
         configurable: true,
         enumerable: false,
       });
-    }
-    if (typeof ksGlobal.DOMPoint === "undefined") {
-      class DOMPointReadOnly {
-        x: number;
-        y: number;
-        z: number;
-        w: number;
-        constructor(x?: any, y?: any, z?: any, w?: any) {
-          this.x = Number(x ?? 0);
-          this.y = Number(y ?? 0);
-          this.z = Number(z ?? 0);
-          this.w = w === undefined ? 1 : Number(w);
-        }
-        static fromPoint(p: any) {
-          return new (this as any)(p?.x, p?.y, p?.z, p?.w);
-        }
-        toJSON() {
-          return { x: this.x, y: this.y, z: this.z, w: this.w };
-        }
-      }
-      class DOMPoint extends DOMPointReadOnly {}
-      for (const [n, v] of [
-        ["DOMPointReadOnly", DOMPointReadOnly],
-        ["DOMPoint", DOMPoint],
-      ] as const) {
-        Object.defineProperty(globalThis, n, {
-          value: v,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      }
     }
     if (typeof ksGlobal.FontFace === "undefined") {
       // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`

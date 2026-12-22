@@ -4,6 +4,7 @@
 
 // Selects an element wrapper class from its HTML tag and namespace.
 
+import { SVG_NS } from "../constants.js";
 import type { WrapperInfo } from "../node-base.js";
 import { HTMLElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
@@ -65,6 +66,7 @@ import {
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
 import { HTMLCanvasElement } from "./canvas.js";
+import { svgElementClass } from "./svg.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
 import { HTMLAudioElement, HTMLVideoElement } from "./media.js";
 import {
@@ -219,7 +221,7 @@ const KNOWN_PLAIN_TAGS = new Set([
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
   const tag = htmlInterfaceTag(localName, namespaceURI);
-  if (tag === null) return HTMLElement;
+  if (tag === null) return namespaceURI === SVG_NS ? svgElementClass(localName) : HTMLElement;
   const raw = String(localName || "");
   const mapped = TAG_TO_CLASS[tag];
   if (mapped) return mapped;

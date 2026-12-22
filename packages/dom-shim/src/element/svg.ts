@@ -2,170 +2,342 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Installs shim-side SVG geometry methods and checks each receiver's namespace and tag.
+// The SVG element interfaces. The core measures them, because sizes depend on its layout and its
+// fonts, and what only reflects an attribute stays here.
 
-import { Element } from "./element.js";
-import { SVG_NS } from "../constants.js";
+import type { DomHandle } from "../../../core/pkg/kitesurf_core";
+import { DOMMatrix, DOMPoint } from "../css-typed-om.js";
+import { scrollOffset } from "../layout/scroll.js";
+import type { WrapperInfo } from "../node-base.js";
+import { readGeometry } from "../state.js";
+import type { Element } from "./element.js";
+import { HTMLElement, checkInternalConstruct } from "./html-element.js";
+import { DOMRect, makeDomRect } from "./rect.js";
+import {
+  SVGAnimatedLength,
+  SVGAnimatedLengthList,
+  SVGAnimatedTransformList,
+  SVGLength,
+  SVGLengthList,
+  SVGTransform,
+  SVGTransformList,
+  animatedLength,
+  animatedLengthList,
+  animatedTransformList,
+  createTransform,
+  type Matrix2D,
+  type TextSlot,
+} from "./svg-values.js";
 
-const SVG_GEOMETRY_LOCALS = new Set([
-  "circle",
-  "ellipse",
-  "line",
-  "path",
-  "polygon",
-  "polyline",
-  "rect",
-]);
-// An HTML element named path must not receive the SVG geometry API.
-const isSvgNsElement = (el: Element): boolean => String(el?.namespaceURI || "") === SVG_NS;
-// Installed on every Element: there are no SVG element classes (see
-// page-script's SVG constructor stubs), so the receiver is checked here.
-Reflect.set(Element.prototype, "getTotalLength", function getTotalLength(this: Element) {
-  if (
-    !isSvgNsElement(this) ||
-    !SVG_GEOMETRY_LOCALS.has(String(this.localName || "").toLowerCase())
-  ) {
-    throw new TypeError("getTotalLength is only defined on SVG geometry elements");
+type PointLike = { readonly x?: number; readonly y?: number };
+
+// Nodes of parsed documents have no layout and share no ids with the page.
+// They read as elements that are not rendered.
+function measure<T>(element: Element, read: (dom: DomHandle, id: number) => T): T | null {
+  const id = element._id;
+  return id < 0 ? null : (readGeometry?.((dom) => read(dom, id)) ?? null);
+}
+
+function attributeSlot(element: Element, name: string, missing: string): TextSlot {
+  return {
+    read: () => element.getAttribute(name) ?? missing,
+    write: (text) => element.setAttribute(name, text),
+  };
+}
+
+function lengthOf(element: Element, name: string, text: string): number {
+  return measure(element, (dom, id) => dom.svgLength(id, name, text)) ?? 0;
+}
+
+// It extends HTMLElement for the members that both have in the standard, such as `tabIndex`, so
+// that `instanceof HTMLElement` holds for an SVG element too, which it should not.
+class SVGElement extends HTMLElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    super(nodeId, info);
+    checkInternalConstruct(token, new.target.name, new.target);
   }
-  const num = (name: string, fallback = 0): number => {
-    const raw = this.getAttribute(name);
-    if (raw === null) return fallback;
-    const value = parseFloat(raw);
-    return Number.isFinite(value) ? value : fallback;
-  };
-  const points = (): Array<[number, number]> => {
-    const raw = String(this.getAttribute("points") || "").trim();
-    if (raw === "") return [];
-    const parts = raw.split(/[\s,]+/).map((v: string) => parseFloat(v));
-    const out: Array<[number, number]> = [];
-    for (let i = 0; i + 1 < parts.length; i += 2) {
-      const x = parts[i];
-      const y = parts[i + 1];
-      if (Number.isFinite(x) && Number.isFinite(y)) out.push([x, y]);
-    }
-    return out;
-  };
-  const polylineLength = (pts: Array<[number, number]>, close: boolean): number => {
-    let total = 0;
-    for (let i = 1; i < pts.length; i++) {
-      total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-    }
-    if (close && pts.length > 2) {
-      total += Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]);
-    }
-    return total;
-  };
-
-  switch (String(this.localName).toLowerCase()) {
-    case "circle": {
-      const radius = num("r");
-      return radius > 0 ? 2 * Math.PI * radius : 0;
-    }
-    case "ellipse": {
-      const rx = num("rx");
-      const ry = num("ry");
-      if (rx <= 0 || ry <= 0) return 0;
-      const h = ((rx - ry) * (rx - ry)) / ((rx + ry) * (rx + ry));
-      return Math.PI * (rx + ry) * (1 + (3 * h) / (10 + Math.sqrt(4 - 3 * h)));
-    }
-    case "line":
-      return Math.hypot(num("x2") - num("x1"), num("y2") - num("y1"));
-    case "rect": {
-      const width = num("width");
-      const height = num("height");
-      return width > 0 && height > 0 ? 2 * (width + height) : 0;
-    }
-    case "polyline":
-      return polylineLength(points(), false);
-    case "polygon":
-      return polylineLength(points(), true);
-    default:
-      return 0;
+  get [Symbol.toStringTag](): string {
+    return this.constructor.name;
   }
-});
+  get ownerSVGElement(): Element | null {
+    return this.parentElement?.closest("svg") ?? null;
+  }
+  get viewportElement(): Element | null {
+    return this.ownerSVGElement;
+  }
+}
 
-const SVG_VIEWBOX_LOCALS = new Set(["svg", "symbol", "marker", "pattern", "view"]);
-Object.defineProperty(Element.prototype, "viewBox", {
-  configurable: true,
-  get(this: Element) {
-    // Keep this attribute-backed because usvg reads viewBox during its next snapshot.
-    if (
-      !isSvgNsElement(this) ||
-      !SVG_VIEWBOX_LOCALS.has(String(this.localName || "").toLowerCase())
-    ) {
-      return undefined;
-    }
-    const el = this;
-    const parse = (): number[] => {
-      const raw = String(el.getAttribute("viewBox") ?? "");
-      const n = raw
-        .split(/[\s,]+/)
-        .filter(Boolean)
-        .map(Number);
-      return n.length === 4 && n.every(Number.isFinite) ? n : [0, 0, 0, 0];
-    };
-    const write = (i: number, v: unknown) => {
-      const n = parse();
-      n[i] = Number(v) || 0;
-      el.setAttribute("viewBox", n.join(" "));
-    };
-    const mkRect = () => ({
-      get x() {
-        return parse()[0];
-      },
-      set x(v: number) {
-        write(0, v);
-      },
-      get y() {
-        return parse()[1];
-      },
-      set y(v: number) {
-        write(1, v);
-      },
-      get width() {
-        return parse()[2];
-      },
-      set width(v: number) {
-        write(2, v);
-      },
-      get height() {
-        return parse()[3];
-      },
-      set height(v: number) {
-        write(3, v);
+function matrixOf(element: Element, toDocument: boolean): DOMMatrix {
+  return new DOMMatrix(measure(element, (dom, id) => dom.svgMatrix(id, toDocument)) ?? undefined);
+}
+
+class SVGGraphicsElement extends SVGElement {
+  getBBox(): DOMRect {
+    const [x = 0, y = 0, width = 0, height = 0] = measure(this, (dom, id) => dom.svgBox(id)) ?? [];
+    return makeDomRect(x, y, width, height);
+  }
+  getCTM(): DOMMatrix {
+    return matrixOf(this, false);
+  }
+  getScreenCTM(): DOMMatrix {
+    const { x, y } = scrollOffset();
+    return new DOMMatrix([1, 0, 0, 1, -x, -y]).multiply(matrixOf(this, true));
+  }
+  get transform(): SVGAnimatedTransformList {
+    return animatedTransformList(attributeSlot(this, "transform", ""));
+  }
+  get nearestViewportElement(): Element | null {
+    return this.ownerSVGElement;
+  }
+  get farthestViewportElement(): Element | null {
+    let farthest = this.ownerSVGElement;
+    for (let svg = farthest; svg; svg = svg.parentElement?.closest("svg") ?? null) farthest = svg;
+    return farthest;
+  }
+}
+
+function shapeContains(shape: Element, point: PointLike, inStroke: boolean): boolean {
+  const { x = 0, y = 0 } = point;
+  return measure(shape, (dom, id) => dom.svgShapeContains(id, x, y, inStroke)) ?? false;
+}
+
+class SVGGeometryElement extends SVGGraphicsElement {
+  getTotalLength(): number {
+    return measure(this, (dom, id) => dom.svgOutlineLength(id)) || 0;
+  }
+  getPointAtLength(distance: number): DOMPoint {
+    const length = Number(distance);
+    const point = measure(this, (dom, id) => dom.svgPointAtLength(id, length));
+    return new DOMPoint(point?.[0], point?.[1]);
+  }
+  isPointInFill(point: PointLike = {}): boolean {
+    return shapeContains(this, point, false);
+  }
+  isPointInStroke(point: PointLike = {}): boolean {
+    return shapeContains(this, point, true);
+  }
+}
+
+const ALL_CHARACTERS = 0xffffffff;
+
+function textLength(text: Element, first: number, count: number): readonly [number, number] {
+  const numbers = measure(text, (dom, id) => dom.svgTextLength(id, first, count));
+  return [numbers?.[0] ?? 0, numbers?.[1] ?? 0];
+}
+
+function noCharacter(index: number): DOMException {
+  return new DOMException(`The text has no character ${index}`, "IndexSizeError");
+}
+
+function characterOf(text: Element, index: number): Float32Array {
+  const numbers = measure(text, (dom, id) => dom.svgCharacter(id, index));
+  if (!numbers || numbers.length === 0) throw noCharacter(index);
+  return numbers;
+}
+
+class SVGTextContentElement extends SVGGraphicsElement {
+  static readonly LENGTHADJUST_UNKNOWN = 0;
+  static readonly LENGTHADJUST_SPACING = 1;
+  static readonly LENGTHADJUST_SPACINGANDGLYPHS = 2;
+  getNumberOfChars(): number {
+    return textLength(this, 0, 0)[0];
+  }
+  getComputedTextLength(): number {
+    return textLength(this, 0, ALL_CHARACTERS)[1];
+  }
+  getSubStringLength(first: number, count: number): number {
+    const [characters, length] = textLength(this, first, count);
+    if (first >>> 0 >= characters) throw noCharacter(first);
+    return length;
+  }
+  getStartPositionOfChar(index: number): DOMPoint {
+    const [x, y] = characterOf(this, index);
+    return new DOMPoint(x, y);
+  }
+  getEndPositionOfChar(index: number): DOMPoint {
+    const [, , x, y] = characterOf(this, index);
+    return new DOMPoint(x, y);
+  }
+  getExtentOfChar(index: number): DOMRect {
+    const [x, y, width, height] = characterOf(this, index).subarray(4);
+    return makeDomRect(x, y, width, height);
+  }
+  getRotationOfChar(index: number): number {
+    return characterOf(this, index)[8];
+  }
+  getCharNumAtPosition({ x = 0, y = 0 }: PointLike = {}): number {
+    return measure(this, (dom, id) => dom.svgCharacterAt(id, x, y)) ?? -1;
+  }
+}
+
+function viewBoxOf(element: Element): { baseVal: object; animVal: object } {
+  const parse = (): number[] => {
+    const raw = element.getAttribute("viewBox") ?? "";
+    const numbers = raw
+      .split(/[\s,]+/)
+      .filter(Boolean)
+      .map(Number);
+    return numbers.length === 4 && numbers.every(Number.isFinite) ? numbers : [0, 0, 0, 0];
+  };
+  const rect = {};
+  for (const [i, side] of ["x", "y", "width", "height"].entries()) {
+    Object.defineProperty(rect, side, {
+      enumerable: true,
+      get: () => parse()[i],
+      set: (value: unknown) => {
+        const numbers = parse();
+        numbers[i] = Number(value) || 0;
+        element.setAttribute("viewBox", numbers.join(" "));
       },
     });
-    return { baseVal: mkRect(), animVal: mkRect() };
-  },
-});
+  }
+  return { baseVal: rect, animVal: rect };
+}
 
 // TODO: animate SVG. The timing API exists so callers do not throw, but nothing
 // animates and the clock stays at zero.
-// https://www.w3.org/TR/SVG11/animation.html#InterfaceSVGSVGElement
-const assertSvgRoot = (receiver: unknown): void => {
-  const el = receiver as Element;
-  if (!isSvgNsElement(el) || String(el?.localName || "").toLowerCase() !== "svg") {
-    throw new TypeError("Illegal invocation");
+class SVGSVGElement extends SVGGraphicsElement {
+  createSVGPoint(): DOMPoint {
+    return new DOMPoint();
   }
-};
-for (const [name, body] of Object.entries({
-  pauseAnimations(this: unknown) {
-    assertSvgRoot(this);
-  },
-  unpauseAnimations(this: unknown) {
-    assertSvgRoot(this);
-  },
-  animationsPaused(this: unknown): boolean {
-    assertSvgRoot(this);
+  createSVGRect(): DOMRect {
+    return new DOMRect();
+  }
+  createSVGMatrix(): DOMMatrix {
+    return new DOMMatrix();
+  }
+  createSVGTransform(): SVGTransform {
+    return createTransform();
+  }
+  createSVGTransformFromMatrix(matrix: Matrix2D): SVGTransform {
+    const transform = createTransform();
+    transform.setMatrix(matrix);
+    return transform;
+  }
+  pauseAnimations(): void {}
+  unpauseAnimations(): void {}
+  animationsPaused(): boolean {
     return false;
-  },
-  getCurrentTime(this: unknown): number {
-    assertSvgRoot(this);
+  }
+  getCurrentTime(): number {
     return 0;
-  },
-  setCurrentTime(this: unknown, _seconds?: unknown): void {
-    assertSvgRoot(this);
-  },
-})) {
-  Reflect.set(Element.prototype, name, body);
+  }
+  setCurrentTime(_seconds?: number): void {}
 }
+
+type SvgElementClass = new (nodeId: number, info: WrapperInfo, token?: symbol) => SVGElement;
+
+function reflect(cls: SvgElementClass, name: string, get: (this: SVGElement) => unknown): void {
+  Object.defineProperty(cls.prototype, name, { get, enumerable: true, configurable: true });
+}
+
+function reflectLengths(cls: SvgElementClass, names: readonly string[], missing = "0"): void {
+  for (const name of names) {
+    reflect(cls, name, function () {
+      const slot = attributeSlot(this, name, missing);
+      return animatedLength(slot, (text) => lengthOf(this, name, text));
+    });
+  }
+}
+
+function defineSvgClass(
+  name: string,
+  base: SvgElementClass,
+  lengths: readonly string[] = [],
+): SvgElementClass {
+  const cls = { [name]: class extends base {} }[name];
+  reflectLengths(cls, lengths);
+  return cls;
+}
+
+const SVGTextPositioningElement = defineSvgClass(
+  "SVGTextPositioningElement",
+  SVGTextContentElement,
+);
+for (const name of ["x", "y", "dx", "dy"]) {
+  reflect(SVGTextPositioningElement, name, function () {
+    const slot = attributeSlot(this, name, "");
+    return animatedLengthList(slot, (text) => lengthOf(this, name, text));
+  });
+}
+reflectLengths(SVGSVGElement, ["x", "y"]);
+reflectLengths(SVGSVGElement, ["width", "height"], "100%");
+
+const FRAME = ["x", "y", "width", "height"];
+const shape = (name: string, lengths?: readonly string[]) =>
+  defineSvgClass(name, SVGGeometryElement, lengths);
+const graphics = (name: string, lengths?: readonly string[]) =>
+  defineSvgClass(name, SVGGraphicsElement, lengths);
+const other = (name: string) => defineSvgClass(name, SVGElement);
+
+const TAG_CLASSES = {
+  a: graphics("SVGAElement"),
+  circle: shape("SVGCircleElement", ["cx", "cy", "r"]),
+  clipPath: other("SVGClipPathElement"),
+  defs: graphics("SVGDefsElement"),
+  desc: other("SVGDescElement"),
+  ellipse: shape("SVGEllipseElement", ["cx", "cy", "rx", "ry"]),
+  foreignObject: graphics("SVGForeignObjectElement", FRAME),
+  g: graphics("SVGGElement"),
+  image: graphics("SVGImageElement", FRAME),
+  line: shape("SVGLineElement", ["x1", "y1", "x2", "y2"]),
+  linearGradient: other("SVGLinearGradientElement"),
+  marker: other("SVGMarkerElement"),
+  mask: other("SVGMaskElement"),
+  path: shape("SVGPathElement"),
+  pattern: other("SVGPatternElement"),
+  polygon: shape("SVGPolygonElement"),
+  polyline: shape("SVGPolylineElement"),
+  radialGradient: other("SVGRadialGradientElement"),
+  rect: shape("SVGRectElement", [...FRAME, "rx", "ry"]),
+  script: other("SVGScriptElement"),
+  stop: other("SVGStopElement"),
+  style: other("SVGStyleElement"),
+  svg: SVGSVGElement,
+  switch: graphics("SVGSwitchElement"),
+  symbol: graphics("SVGSymbolElement"),
+  text: defineSvgClass("SVGTextElement", SVGTextPositioningElement),
+  textPath: defineSvgClass("SVGTextPathElement", SVGTextContentElement),
+  title: other("SVGTitleElement"),
+  tspan: defineSvgClass("SVGTSpanElement", SVGTextPositioningElement),
+  use: graphics("SVGUseElement", FRAME),
+  view: other("SVGViewElement"),
+} satisfies Record<string, SvgElementClass>;
+
+for (const tag of ["marker", "pattern", "svg", "symbol", "view"] as const) {
+  reflect(TAG_CLASSES[tag], "viewBox", function () {
+    return viewBoxOf(this);
+  });
+}
+
+const classByTag = new Map<string, SvgElementClass>(Object.entries(TAG_CLASSES));
+
+function svgElementClass(localName: string): SvgElementClass {
+  return classByTag.get(localName) ?? SVGElement;
+}
+
+const SVG_INTERFACES = {
+  SVGElement,
+  SVGGraphicsElement,
+  SVGGeometryElement,
+  SVGTextContentElement,
+  SVGTextPositioningElement,
+  ...Object.fromEntries(Object.values(TAG_CLASSES).map((cls) => [cls.name, cls])),
+  SVGLength,
+  SVGLengthList,
+  SVGTransform,
+  SVGTransformList,
+  SVGAnimatedLength,
+  SVGAnimatedLengthList,
+  SVGAnimatedTransformList,
+};
+
+export {
+  SVGElement,
+  SVGGeometryElement,
+  SVGGraphicsElement,
+  SVGSVGElement,
+  SVGTextContentElement,
+  SVG_INTERFACES,
+  svgElementClass,
+};

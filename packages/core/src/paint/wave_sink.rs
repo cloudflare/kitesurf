@@ -2006,7 +2006,7 @@ fn collect_svg_clip_group(group: &usvg::Group, base: Affine, out: &mut BezPath) 
     }
 }
 
-fn usvg_transform(transform: usvg::Transform) -> Affine {
+pub(crate) fn usvg_transform(transform: usvg::Transform) -> Affine {
     Affine::new([
         f64::from(transform.sx),
         f64::from(transform.ky),
@@ -2017,7 +2017,7 @@ fn usvg_transform(transform: usvg::Transform) -> Affine {
     ])
 }
 
-fn usvg_path_to_bez(path: &usvg::tiny_skia_path::Path) -> BezPath {
+pub(crate) fn usvg_path_to_bez(path: &usvg::tiny_skia_path::Path) -> BezPath {
     use usvg::tiny_skia_path::PathSegment;
     let mut bez = BezPath::new();
     for segment in path.segments() {

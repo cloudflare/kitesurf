@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 17:57:03 +0000
+Subject: [PATCH] Keep the layout of text whose font has no outlines
+
+Pages first get fonts that only have metrics, and the outlines come once
+something has to draw them. Converting text to paths failed until then
+and dropped the text, so a script that measures a label right after it
+adds it would have read zero. Such text keeps its layout and an empty
+group of paths, so it draws nothing, as before.
+---
+ src/text/mod.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/text/mod.rs b/src/text/mod.rs
+index af90cf6..9853035 100644
+--- a/src/text/mod.rs
++++ b/src/text/mod.rs
+@@ -3,7 +3,7 @@
+
+ use std::sync::Arc;
+
+-use crate::{Cache, Font, Text};
++use crate::{Cache, Font, Group, Text};
+
+ pub(crate) mod cache;
+ pub(crate) mod flatten;
+@@ -121,7 +121,10 @@ pub(crate) fn convert(
+     text.bounding_box = bbox.to_rect();
+     text.abs_bounding_box = bbox.transform(text.abs_transform)?.to_rect();
+
+-    let (group, stroke_bbox) = flatten::flatten(text, &mut cache.fonts)?;
++    // A font can lack outlines, as one that was loaded for its metrics alone does. Its text shows
++    // nothing, but it still has a size.
++    let (group, stroke_bbox) =
++        flatten::flatten(text, &mut cache.fonts).unwrap_or_else(|| (Group::empty(), bbox));
+     text.flattened = Box::new(group);
+     text.stroke_bounding_box = stroke_bbox.to_rect();
+     text.abs_stroke_bounding_box = stroke_bbox.transform(text.abs_transform)?.to_rect();

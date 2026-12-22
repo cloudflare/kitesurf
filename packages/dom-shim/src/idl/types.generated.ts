@@ -584,18 +584,18 @@ export interface DOMMatrixReadOnly {
   // readonly isIdentity: boolean;
   translate(tx?: number, ty?: number, tz?: number): DOMMatrix;
   scale(scaleX?: number, scaleY?: number, scaleZ?: number, originX?: number, originY?: number, originZ?: number): DOMMatrix;
-  // scaleNonUniform(scaleX?: number, scaleY?: number): DOMMatrix;
+  scaleNonUniform(scaleX?: number, scaleY?: number): DOMMatrix;
   // scale3d(scale?: number, originX?: number, originY?: number, originZ?: number): DOMMatrix;
   rotate(rotX?: number, rotY?: number, rotZ?: number): DOMMatrix;
-  // rotateFromVector(x?: number, y?: number): DOMMatrix;
+  rotateFromVector(x?: number, y?: number): DOMMatrix;
   rotateAxisAngle(x?: number, y?: number, z?: number, angle?: number): DOMMatrix;
   skewX(sx?: number): DOMMatrix;
   skewY(sy?: number): DOMMatrix;
   multiply(other?: DOMMatrixInit): DOMMatrix;
-  // flipX(): DOMMatrix;
-  // flipY(): DOMMatrix;
-  // inverse(): DOMMatrix;
-  // transformPoint(point?: DOMPointInit): DOMPoint;
+  flipX(): DOMMatrix;
+  flipY(): DOMMatrix;
+  inverse(): DOMMatrix;
+  transformPoint(point?: DOMPointInit): DOMPoint;
   toFloat32Array(): unknown;
   toFloat64Array(): unknown;
   toString(): string;
@@ -615,7 +615,7 @@ export interface DOMPointReadOnly {
   // readonly y: number;
   // readonly z: number;
   // readonly w: number;
-  // matrixTransform(matrix?: DOMMatrixInit): DOMPoint;
+  matrixTransform(matrix?: DOMMatrixInit): DOMPoint;
   toJSON(): object;
 }
 export interface DOMQuad {

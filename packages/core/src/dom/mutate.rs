@@ -52,40 +52,34 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
         Op::SetAttribute { node, name, value } => {
             let node_id = resolve_op_target(node_handles, node, "setAttribute")?;
             let qname = attr_name_for_key(doc, node_id, &name);
-            let svg = svg_ancestors(doc, node_id);
+            doc.note_svg_change(node_id);
             doc.set_attribute_by_qname(node_id, &qname, &value);
             refresh_link_attr(doc, node_id, &name);
             refresh_image_attr(doc, node_id, &name);
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::RemoveAttribute { node, name } => {
             let node_id = resolve_op_target(node_handles, node, "removeAttribute")?;
             let qname = attr_name_for_key(doc, node_id, &name);
-            let svg = svg_ancestors(doc, node_id);
+            doc.note_svg_change(node_id);
             remove_attribute_in_order(doc, node_id, &qname);
             refresh_link_attr(doc, node_id, &name);
             refresh_image_attr(doc, node_id, &name);
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetTextContent { node, text } => {
             let nid = node_handles.resolve(node).unwrap();
-            let svg = svg_ancestors(doc, nid);
             remove_all_children(doc, nid);
             if !text.is_empty() && can_have_children(doc, nid) {
                 let tid = doc.create_text(&text);
                 doc.append_child(nid, tid);
             }
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetNodeText { node, text } => {
             let nid = node_handles.resolve(node).unwrap();
-            let svg = svg_ancestors(doc, nid);
             doc.set_text(nid, &text);
             doc.dom.release_scratch();
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::SetInnerHtml {
@@ -94,15 +88,12 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             scripting_off,
         } => {
             let node_id = node_handles.resolve(node).unwrap();
-            let svg = svg_ancestors(doc, node_id);
             let scripting = !scripting_off && doc.scripting();
             set_inner_html_detaching(doc, node_id, &html, scripting)?;
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
         Op::AppendChildHtml { parent, html } => {
             let parent_id = node_handles.resolve(parent).unwrap();
-            let svg = svg_ancestors(doc, parent_id);
             let tmp = doc.create_element(local_name!("div"), NamespaceId::Html, None);
             doc.set_inner_html(tmp, &html);
             if can_have_children(doc, parent_id) {
@@ -112,7 +103,6 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
                 }
             }
             doc.remove_node(tmp);
-            refresh_svg_ancestors(doc, &svg);
             Ok(())
         }
     }
@@ -372,30 +362,6 @@ fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
     attr_qname(key)
 }
 
-/// Every `<svg>` element on the ancestor-or-self chain of `node`, nearest first.
-fn svg_ancestors(doc: &Document, node: NodeId) -> Vec<NodeId> {
-    let mut found = Vec::new();
-    let mut current = Some(node);
-    while let Some(id) = current {
-        if let Some(el) = doc.element(id) {
-            if el.ns.is_svg() && &*el.local_name == "svg" {
-                found.push(id);
-            }
-        }
-        current = doc.links(id).and_then(|links| links.parent);
-    }
-    found
-}
-
-fn refresh_svg_ancestors(doc: &mut WaveDoc, svg_roots: &[NodeId]) {
-    for (index, &svg) in svg_roots.iter().enumerate() {
-        if svg_roots[..index].contains(&svg) {
-            continue;
-        }
-        doc.refresh_svg_snapshot(svg);
-    }
-}
-
 fn can_have_children(doc: &Document, node: NodeId) -> bool {
     doc.links(node).is_some_and(|links| {
         matches!(
@@ -468,11 +434,10 @@ impl DomHandle {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
-        let svg = svg_ancestors(&doc, node_id);
+        doc.note_svg_change(node_id);
         doc.set_attribute_by_qname(node_id, &qname, value);
         refresh_link_attr(&mut doc, node_id, name);
         refresh_image_attr(&mut doc, node_id, name);
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -500,13 +465,12 @@ impl DomHandle {
             return false;
         }
         let qname = qual_name_for(namespace_uri, qualified_name);
-        let svg = svg_ancestors(&doc, node_id);
+        doc.note_svg_change(node_id);
         doc.set_attribute_by_qname(node_id, &qname, value);
         if namespace_uri.is_empty() {
             refresh_link_attr(&mut doc, node_id, qualified_name);
             refresh_image_attr(&mut doc, node_id, qualified_name);
         }
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -524,11 +488,10 @@ impl DomHandle {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
-        let svg = svg_ancestors(&doc, node_id);
+        doc.note_svg_change(node_id);
         remove_attribute_in_order(&mut doc, node_id, &qname);
         refresh_link_attr(&mut doc, node_id, name);
         refresh_image_attr(&mut doc, node_id, name);
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -734,10 +697,7 @@ impl DomHandle {
         if !can_have_children(&doc, parent_id) || doc.links(child_id).is_none() {
             return false;
         }
-        let mut svg = svg_ancestors(&doc, parent_id);
-        svg.extend(svg_ancestors(&doc, child_id));
         doc.append_child(parent_id, child_id);
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -763,14 +723,11 @@ impl DomHandle {
         {
             return false;
         }
-        let mut svg = svg_ancestors(&doc, parent_id);
-        svg.extend(svg_ancestors(&doc, new_child_id));
         if ref_child_id == 0 {
             doc.append_child(parent_id, new_child_id);
         } else {
             doc.insert_before(ref_node_id.unwrap(), new_child_id);
         }
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -825,7 +782,6 @@ impl DomHandle {
         if doc.links(node_id).is_none() {
             return false;
         }
-        let svg = svg_ancestors(&doc, node_id);
         let is_style = doc
             .element(node_id)
             .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
@@ -833,7 +789,6 @@ impl DomHandle {
         if is_style {
             doc.dom.release_scratch();
         }
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -858,7 +813,6 @@ impl DomHandle {
         if node_id == root_id || doc.links(node_id).is_none() {
             return false;
         }
-        let svg = svg_ancestors(&doc, node_id);
         doc.on_subtree_detached(node_id);
         let mut node_handles = self.node_handles.borrow_mut();
         let mut template_contents = self.template_contents.borrow_mut();
@@ -869,7 +823,6 @@ impl DomHandle {
         drop(node_handles);
         drop(template_contents);
         doc.dom.release_scratch();
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -889,13 +842,10 @@ impl DomHandle {
         if doc.links(new_child_id).is_none() || doc.links(old_child_id).is_none() {
             return false;
         }
-        let mut svg = svg_ancestors(&doc, old_child_id);
-        svg.extend(svg_ancestors(&doc, new_child_id));
         if new_child_id != old_child_id {
             doc.insert_before(old_child_id, new_child_id);
             doc.detach_node(old_child_id);
         }
-        refresh_svg_ancestors(&mut doc, &svg);
         self.layout_dirty.set(true);
         true
     }
@@ -918,11 +868,9 @@ impl DomHandle {
         let Some(kind) = doc.links(nid).map(|links| links.kind) else {
             return false;
         };
-        let svg = svg_ancestors(&doc, nid);
         if kind == NodeKind::Text {
             doc.set_text(nid, text);
             doc.dom.release_scratch();
-            refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
             return true;
         }
@@ -935,7 +883,6 @@ impl DomHandle {
             doc.append_child(nid, tid);
         }
         doc.dom.release_scratch();
-        refresh_svg_ancestors(&mut doc, &svg);
         self.forget_dropped_templates(&doc);
         self.layout_dirty.set(true);
         true
@@ -955,11 +902,9 @@ impl DomHandle {
         if doc.links(nid).is_none() {
             return false;
         }
-        let svg = svg_ancestors(&doc, nid);
         let ok = doc.append_text_in_place(nid, text);
         if ok {
             doc.dom.release_scratch();
-            refresh_svg_ancestors(&mut doc, &svg);
             self.layout_dirty.set(true);
         }
         ok

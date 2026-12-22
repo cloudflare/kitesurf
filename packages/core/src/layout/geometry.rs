@@ -188,7 +188,7 @@ fn union_physical(mut rects: impl Iterator<Item = PhysicalRect>) -> Option<Physi
     Some(bounds)
 }
 
-fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
+pub(super) fn has_rendered_box_chain(doc: &Document, node: NodeId) -> bool {
     let Some(links) = doc.links(node) else {
         return false;
     };
@@ -587,7 +587,7 @@ fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> 
     out
 }
 
-fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
+pub(super) fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
     let element = doc.element(node)?;
     let pool = doc.attr_pool();
     let entry = element

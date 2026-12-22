@@ -16,6 +16,7 @@ import {
   DOCTYPE_NODE,
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
+  SVG_NS,
 } from "./constants.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
@@ -82,6 +83,7 @@ import {
   Element,
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
+  SVG_INTERFACES,
   ValidityStateImpl,
   resolveElementClass,
   runCloneSteps,
@@ -217,6 +219,10 @@ const peekMapGet = Map.prototype.get;
 const peekHasOwn = Object.prototype.hasOwnProperty;
 const peekApply = Reflect.apply;
 const peekGopd = Object.getOwnPropertyDescriptor;
+
+// SVG elements that keep the HTML interface of their name when they come from markup. Following
+// links and running scripts relies on the members of that.
+const SHARED_SVG_TAGS = new Set(["a", "script", "style", "title"]);
 
 // Members a form's named controls never override, though HTML lets them: the engine walks trees
 // and reads attributes through these, so a control named parentNode would loop every ancestor
@@ -470,7 +476,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
         const elemNsEntry = elemNs.get(nodeId);
-        const elemNsValue = elemNsEntry ? elemNsEntry.ns : HTML_NS;
+        const isSvgMarkup = info.namespaceURI === SVG_NS && !SHARED_SVG_TAGS.has(info.localName);
+        const markupNs = isSvgMarkup ? SVG_NS : HTML_NS;
+        const elemNsValue = elemNsEntry ? elemNsEntry.ns : markupNs;
         const Cls = resolveElementClass(info.localName, elemNsValue);
         node = new Cls(nodeId, info, InternalElementCtorToken);
         if (elemNsValue === HTML_NS && (info.localName === "form" || info.localName === "select")) {
@@ -765,6 +773,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    svgInterfaces: SVG_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
     Observable,
@@ -804,6 +813,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DOMRect,
     DOMRectReadOnly,
     DOMRectList,
+    SVGRect: DOMRect,
     AbstractRange: AbstractRangeImpl,
     Range: RangeImpl,
     StaticRange: StaticRangeImpl,

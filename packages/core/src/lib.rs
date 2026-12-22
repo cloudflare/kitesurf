@@ -1345,12 +1345,20 @@ impl DomHandle {
             if doc.dom.has_size_container() {
                 let _ = sync_container_sizes(&mut doc);
             }
-            let style_done = doc.resolve_style_only(now);
+            let holds_svgs = style_only && !doc.dom.has_size_container();
+            let style_done = if holds_svgs {
+                doc.resolve_style_holding_svgs(now)
+            } else {
+                doc.resolve_style_only(now)
+            };
             let has_container = doc.dom.has_size_container();
             let laid_out = !style_only || !style_done || has_container;
             if laid_out {
                 if style_only {
                     self.count_resolve(false);
+                }
+                if holds_svgs {
+                    let _ = doc.resolve_style_only(now);
                 }
                 self.pending_redraw.store(false, Ordering::Relaxed);
                 doc.layout_only();

@@ -40,6 +40,7 @@ use wave_text::TextContext;
 
 use crate::paint::damage::{damage_area, filter_reach, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
+use crate::layout::svg_geometry::SvgMeasurements;
 use crate::paint::wave_sink::{WaveRecordingSink, WaveResourceProvider};
 use crate::resources::net::{
     Bytes, Delivery, KitesurfNetProvider, NetHandler, Request, take_pending_image,
@@ -221,6 +222,11 @@ pub struct WaveDoc {
     /// These SVGs change when that content does, although nothing in them is dirty.
     svg_borrowed: FxHashMap<NodeId, Vec<(String, Option<NodeId>)>>,
     svg_viewport: Option<(f32, f32)>,
+    /// Nodes in inline SVGs that changed after the snapshots of those were made. Scripts change
+    /// hundreds in a row, and a snapshot costs as much as the whole SVG.
+    svg_changes: FxHashSet<NodeId>,
+    holds_svgs: bool,
+    pub(crate) svg_measurements: SvgMeasurements,
     marker_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
     pub pending_redraw: Arc<AtomicBool>,
@@ -386,6 +392,9 @@ impl WaveDoc {
             svg_image_cached_hrefs: FxHashSet::default(),
             svg_borrowed: FxHashMap::default(),
             svg_viewport: None,
+            svg_changes: FxHashSet::default(),
+            holds_svgs: false,
+            svg_measurements: SvgMeasurements::default(),
             marker_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
@@ -481,6 +490,7 @@ impl WaveDoc {
 
     /// Replace a node's text and record non-Latin writes for on-demand faces.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
+        self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
         let prior = if detached {
             self.dom.take_damage()
@@ -500,6 +510,7 @@ impl WaveDoc {
 
     /// Append text to a text node and record non-Latin writes.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
+        self.note_svg_change(node);
         let detached = !self.dom.is_in_document(node);
         let prior = if detached {
             self.dom.take_damage()
@@ -1015,6 +1026,15 @@ impl WaveDoc {
         self.resolve_style(now);
         self.flush_needed_font_faces();
         true
+    }
+
+    /// Like `resolve_style_only`, for readers that need no layout. The SVGs that changed keep
+    /// their snapshots, which are renewed before the next layout.
+    pub fn resolve_style_holding_svgs(&mut self, now: f64) -> bool {
+        self.holds_svgs = true;
+        let is_resolved = self.resolve_style_only(now);
+        self.holds_svgs = false;
+        is_resolved
     }
 
     /// Run incremental layout without resolving styles again, or only finish the restyles since
@@ -1744,6 +1764,7 @@ impl WaveDoc {
     /// Mark font-relative styles and SVG snapshots dirty after font changes.
     pub fn fonts_upgraded(&mut self) {
         self.pending_font_invalidation = true;
+        self.svg_measurements.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.layout.release_scratch();
@@ -1820,6 +1841,17 @@ impl WaveDoc {
             }
         }
         false
+    }
+
+    /// Note that `node` changes, comes or goes. In an inline SVG this outdates the snapshot, which
+    /// the next flush renews, and some of what was measured.
+    pub(crate) fn note_svg_change(&mut self, node: NodeId) {
+        let Some(root) = crate::svg_snapshot::inline_svg_root(&self.dom, node) else {
+            return;
+        };
+        self.svg_measurements.forget(&self.dom, root, node);
+        let parent = self.dom.links(node).and_then(|links| links.parent);
+        self.svg_changes.extend(parent.into_iter().chain([node]));
     }
 
     /// Serialize and re-parse an inline `<svg>` snapshot.
@@ -1914,14 +1946,36 @@ impl WaveDoc {
         mutated: &[NodeId],
         style_dirty: &[NodeId],
     ) -> SvgChanges {
+        self.forget_restyled_svg_elements(restyled);
+        if self.holds_svgs {
+            let restyled = restyled.iter().map(|&(node, _)| node);
+            let in_svg =
+                |node: &NodeId| crate::svg_snapshot::inline_svg_root(&self.dom, *node).is_some();
+            self.svg_changes.extend(restyled.filter(in_svg));
+            return SvgChanges::default();
+        }
+        let noted = std::mem::take(&mut self.svg_changes).into_iter();
+        let noted = noted.filter(|&node| self.dom.is_in_document(node));
+        let mutated: Vec<NodeId> = mutated.iter().copied().chain(noted).collect();
         let viewport = self.dom.viewport();
         let viewport = (viewport.width, viewport.height);
         let roots = if self.svg_viewport.replace(viewport) == Some(viewport) {
-            self.changed_svg_roots(restyled, mutated, style_dirty)
+            self.changed_svg_roots(restyled, &mutated, style_dirty)
         } else {
             self.all_svg_roots()
         };
         self.refresh_svg_snapshots(roots, false)
+    }
+
+    fn forget_restyled_svg_elements(&mut self, restyled: &[(NodeId, ElementStyles)]) {
+        if self.svg_measurements.is_empty() {
+            return;
+        }
+        for &(node, _) in restyled {
+            if let Some(root) = crate::svg_snapshot::inline_svg_root(&self.dom, node) {
+                self.svg_measurements.forget_around(&self.dom, root, node);
+            }
+        }
     }
 
     fn all_svg_roots(&self) -> Vec<NodeId> {
@@ -2413,6 +2467,7 @@ impl WaveDoc {
 
     /// Remove resource state for a subtree leaving the document tree.
     pub fn on_subtree_detached(&mut self, root: NodeId) {
+        self.note_svg_change(root);
         let mut stack = vec![root];
         let mut detached = FxHashSet::default();
         while let Some(id) = stack.pop() {
@@ -2432,6 +2487,7 @@ impl WaveDoc {
             self.svg_snapshot_hashes.remove(&id);
             self.svg_id_prefixes.remove(&id);
             self.svg_borrowed.remove(&id);
+            self.svg_measurements.drop_svg(id);
         }
         self.pending_images.retain(|_, waiting| {
             waiting.retain(|id| !detached.contains(id));
@@ -2445,6 +2501,7 @@ impl WaveDoc {
 
     /// Scan link, image, SVG, and text nodes in a subtree that just entered the document.
     pub fn scan_inserted_subtree(&mut self, root: NodeId) {
+        self.note_svg_change(root);
         if !self.dom.is_in_document(root) {
             return;
         }

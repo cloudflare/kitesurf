@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 17:56:47 +0000
+Subject: [PATCH] Tell callers where each character of a text is
+
+The SVG DOM measures text by character: getComputedTextLength,
+getSubStringLength, getExtentOfChar and others. The positioned glyphs do
+not say which characters they show or how far the next one is, so give
+them the cell of their cluster, and name the element that each span of
+text comes from, because a tspan can be measured by itself.
+
+svgtypes and convert_path_data become public for the same callers. They
+measure shapes from attributes and must read them as drawing does.
+---
+ src/lib.rs           |  1 +
+ src/parser/mod.rs    |  1 +
+ src/parser/shapes.rs |  3 ++-
+ src/parser/text.rs   |  1 +
+ src/text/layout.rs   | 34 ++++++++++++++++++++++++++++++++++
+ src/tree/text.rs     |  6 ++++++
+ 6 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 66292d8..bc89604 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -64,6 +64,7 @@ pub use text::*;
+ pub use tree::*;
+
+ pub use roxmltree;
++pub use svgtypes;
+
+ #[cfg(feature = "fontdb")]
+ pub use fontdb;
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index e174045..e15b4ba 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -22,6 +22,7 @@ mod text;
+ pub(crate) use converter::Cache;
+ pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
+ pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
++pub use shapes::convert_path_data;
+ #[cfg(feature = "writer")]
+ pub(crate) use svgtree::{AId, EId};
+
+diff --git a/src/parser/shapes.rs b/src/parser/shapes.rs
+index fc2d4a8..a375f1f 100644
+--- a/src/parser/shapes.rs
++++ b/src/parser/shapes.rs
+@@ -29,7 +29,8 @@ pub(crate) fn convert_path(node: SvgNode) -> Option<Arc<Path>> {
+     convert_path_data(value)
+ }
+
+-pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
++/// Converts the value of a `d` attribute as drawing it would, up to the first error in it.
++pub fn convert_path_data(value: &str) -> Option<Arc<Path>> {
+     let mut builder = tiny_skia_path::PathBuilder::new();
+     for segment in svgtypes::SimplifyingPathParser::from(value) {
+         let segment = match segment {
+diff --git a/src/parser/text.rs b/src/parser/text.rs
+index 34ed40f..1e96a6a 100644
+--- a/src/parser/text.rs
++++ b/src/parser/text.rs
+@@ -279,6 +279,7 @@ fn collect_text_chunks_impl(
+         let visibility: Visibility = parent.find_attribute(AId::Visibility).unwrap_or_default();
+
+         let span = TextSpan {
++            element_id: parent.element_id().to_string(),
+             start: 0,
+             end: 0,
+             fill: style::resolve_fill(parent, true, state, cache),
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index 1038115..4b7cf97 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -19,6 +19,19 @@ use crate::{
+     TextAnchor, TextChunk, TextDecorationStyle, TextFlow, TextPath, TextSpan, WritingMode,
+ };
+
++/// The room that a cluster of glyphs takes up on its line, before `cluster_transform`.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct ClusterCell {
++    /// The index of its first character in all the chunks of the text together.
++    pub first_char: usize,
++    /// The distance to the next cluster, with the letter and word spacing.
++    pub advance: f32,
++    /// The height of the font above the baseline.
++    pub ascent: f32,
++    /// The height of the font above the baseline at its lower edge, so usually negative.
++    pub descent: f32,
++}
++
+ /// A glyph that has already been positioned correctly.
+ ///
+ /// Note that the transform already takes the font size into consideration, so applying the
+@@ -33,6 +46,8 @@ pub struct PositionedGlyph {
+     cluster_ts: Transform,
+     /// Returns the transform of the span that the glyph is a part of.
+     span_ts: Transform,
++    /// The cell of the cluster that the glyph is part of.
++    cell: ClusterCell,
+     /// The units per em of the font the glyph belongs to.
+     units_per_em: u16,
+     /// The font size the glyph should be scaled to.
+@@ -52,6 +67,16 @@ impl PositionedGlyph {
+         self.font_size
+     }
+
++    /// Returns the cell of the cluster that the glyph is part of.
++    pub fn cell(&self) -> ClusterCell {
++        self.cell
++    }
++
++    /// Returns the transform from the cell of the cluster to the user space of the text.
++    pub fn cluster_transform(&self) -> Transform {
++        self.span_ts.pre_concat(self.cluster_ts)
++    }
++
+     /// Returns the transform of glyph.
+     pub fn transform(&self) -> Transform {
+         let sx = self.font_size / self.units_per_em as f32;
+@@ -329,9 +354,16 @@ pub(crate) fn layout_text(
+                     .into_iter()
+                     .flat_map(|mut gc| {
+                         let cluster_ts = gc.transform();
++                        let cell = ClusterCell {
++                            first_char: char_offset + gc.byte_idx.code_point_at(&chunk.text),
++                            advance: gc.advance,
++                            ascent: gc.ascent,
++                            descent: gc.descent,
++                        };
+                         gc.glyphs.iter_mut().for_each(|pg| {
+                             pg.cluster_ts = cluster_ts;
+                             pg.span_ts = span_ts;
++                            pg.cell = cell;
+                         });
+                         gc.glyphs
+                     })
+@@ -1191,6 +1223,8 @@ fn form_glyph_clusters(glyphs: &[Glyph], text: &str, font_size: f32) -> GlyphClu
+             cluster_ts: Transform::default(),
+             // Will be set later.
+             span_ts: Transform::default(),
++            // Will be set later.
++            cell: ClusterCell::default(),
+             units_per_em: glyph.font.units_per_em.get(),
+             font_size,
+             font: glyph.font.key,
+diff --git a/src/tree/text.rs b/src/tree/text.rs
+index f302748..1e9d30a 100644
+--- a/src/tree/text.rs
++++ b/src/tree/text.rs
+@@ -335,6 +335,7 @@ impl TextDecoration {
+ /// Spans do not overlap inside a text chunk.
+ #[derive(Clone, Debug)]
+ pub struct TextSpan {
++    pub(crate) element_id: String,
+     pub(crate) start: usize,
+     pub(crate) end: usize,
+     pub(crate) fill: Option<Fill>,
+@@ -357,6 +358,11 @@ pub struct TextSpan {
+ }
+
+ impl TextSpan {
++    /// The ID of the element whose own text this is: a `text`, `tspan` or `textPath`.
++    pub fn element_id(&self) -> &str {
++        &self.element_id
++    }
++
+     /// A span start in bytes.
+     ///
+     /// Offset is relative to the parent text chunk and not the parent text element.

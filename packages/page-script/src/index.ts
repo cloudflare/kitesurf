@@ -208,6 +208,7 @@ import {
   takePaintPrep,
   paintPrepStats,
   layoutResolveStats,
+  readGeometry,
   readViewportRects,
   rectWithScrollOffset,
   renderSceneRawPooled,
@@ -4358,6 +4359,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           readViewportRects((dom) => dom.clientRects(authId)),
         getRangeRects: (startId: number, startOffset: number, endId: number, endOffset: number) =>
           readViewportRects((dom) => dom.rangeRects(startId, startOffset, endId, endOffset)),
+        readGeometry,
         getScrollInfoByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
           const paint = geometryDom();

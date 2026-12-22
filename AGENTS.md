@@ -235,8 +235,9 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
   `contentDocument` supports a partial mutation subset.
 - Service and shared workers. Dedicated workers work, except module workers and `importScripts`
   with a computed URL, because only string-literal URLs are prefetched.
-- A live SVG DOM. Inline `<svg>` is painted from a usvg snapshot that DOM mutations refresh;
-  SVG-specific interfaces are `Element` aliases.
+- A live SVG DOM. Inline `<svg>` is painted from a usvg snapshot, which the first layout after a DOM
+  mutation renews. The geometry API (`packages/core/src/layout/svg_geometry.rs`) reads the elements
+  instead, so that measuring needs no snapshot. SVG does not animate.
 - Synchronous XHR. workerd has no way to block the JS thread on network I/O.
 - A fake `crypto.subtle`; Workers provide the real one.
 - WebGL, WebGPU, WebAudio, WebRTC, MediaStream and anti-bot fingerprinting.

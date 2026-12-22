@@ -119,6 +119,7 @@ mod subgrid_axes;
 mod subgrid_items;
 mod subgrid_orthogonal;
 mod svg_descendant_rect;
+mod svg_geometry;
 mod svg_natural_size;
 mod svg_serialize;
 mod svg_zero_axis_intrinsic;

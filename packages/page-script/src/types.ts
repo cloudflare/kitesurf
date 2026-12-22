@@ -195,7 +195,6 @@ export interface PageScriptGlobals extends DomShimGlobals {
   XMLHttpRequestUpload?: Function;
   HTMLImageElement?: Function;
   HTMLAudioElement?: Function;
-  DOMPoint?: Function;
   FontFace?: Function;
   CSS?: KsCssNamespace;
 

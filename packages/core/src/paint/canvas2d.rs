@@ -2235,7 +2235,7 @@ fn path_chord_length(path: &BezPath) -> f64 {
 
 /// Whether `p` is inside `path` or on its edge, using the non-zero rule unless
 /// `even_odd` selects the even-odd rule.
-fn path_contains_point(path: &BezPath, p: Point, even_odd: bool) -> bool {
+pub(crate) fn path_contains_point(path: &BezPath, p: Point, even_odd: bool) -> bool {
     // Canvas fills and stroke hit tests treat every subpath as closed, so close
     // them once and share the result between the winding and edge checks.
     let closed = close_all_subpaths(path);
