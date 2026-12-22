@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! A call reads its method before its arguments, and an iterator that fails is not closed.
+//! A call reads its method before its arguments, a template converts each value before the next
+//! one is evaluated, and an iterator that fails is not closed.
 
 fn check(rows: &[(&str, &str)]) {
     for (source, expected) in rows {
@@ -103,4 +104,24 @@ fn a_method_is_read_before_an_argument_that_throws() {
             assert_eq!(crate::eval_fresh(&source).unwrap(), "get,ReferenceError");
         }
     }
+}
+
+#[test]
+fn a_template_converts_each_value_before_it_evaluates_the_next() {
+    let object = "var o = { toString() { l.push('o'); return 's'; }, valueOf() { return 1; } };";
+    check(&[
+        ("var a = [1]; `${a}|${a.push(2)}|${a}`", "1|2|1,2"),
+        ("var a = [1]; `${a}|${a[0] = 5}`", "1|5"),
+        (
+            &format!("var l = []; {object} `${{o}}${{l.push('x')}}`; l.join()"),
+            "o,x",
+        ),
+        (&format!("var l = []; {object} `${{o}}-${{o}}`"), "s-s"),
+        // So many parts do not fit into registers, and are added one by one instead.
+        // An addition would call `valueOf`, which is wrong for a template.
+        (
+            &format!("var l = []; {object} `{}`", "${o}".repeat(300)),
+            &"s".repeat(300),
+        ),
+    ]);
 }
