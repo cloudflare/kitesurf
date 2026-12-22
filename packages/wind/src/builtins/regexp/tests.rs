@@ -5,6 +5,12 @@
 use super::*;
 use crate::DefaultHost;
 use crate::realm::Realm;
+
+mod differential;
+mod legacy_case;
+mod one_position;
+mod protocol;
+
 #[rustfmt::skip]
 fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected); }
 #[rustfmt::skip]
@@ -193,7 +199,9 @@ fn compile_reinitializes_direct_instances_only() {
 fn legacy_static_accessors_track_matches() {
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');[typeof d.get,d.set===undefined,d.enumerable,d.configurable].join('|')", "function|true|false|true");
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'input');var e=Object.getOwnPropertyDescriptor(RegExp,'$_');[typeof d.get,typeof d.set,d.enumerable,d.configurable,typeof e.get,typeof e.set].join('|')", "function|function|false|true|function|function");
-    check("/(a)(b)?/.exec('xab');var a=[RegExp.input,RegExp.$_,RegExp.lastMatch,RegExp['$&'],RegExp.leftContext,RegExp['$`'],RegExp.rightContext,RegExp[\"$'\"],RegExp.lastParen,RegExp['$+'],RegExp.$1,RegExp.$2].join('|');/(a)(b)?/.exec('xa');[a,RegExp.lastMatch,RegExp.lastParen,RegExp.$1,RegExp.$2].join('#')", "xab|xab|ab|ab|x|x|||b|b|a|b#a#a#a#");
+    check("/(a)(b)?/.exec('xab');var a=[RegExp.input,RegExp.$_,RegExp.lastMatch,RegExp['$&'],RegExp.leftContext,RegExp['$`'],RegExp.rightContext,RegExp[\"$'\"],RegExp.lastParen,RegExp['$+'],RegExp.$1,RegExp.$2].join('|');/(a)(b)?/.exec('xa');[a,RegExp.lastMatch,RegExp.lastParen,RegExp.$1,RegExp.$2].join('#')", "xab|xab|ab|ab|x|x|||b|b|a|b#a##a#");
+    check("var o=[];[[/(a)|(b)/,'a'],[/(a)|(b)/,'b'],[/(a)(b)?(c)?/,'ab'],[/a/,'a'],[/(?:(a)|b)*/,'ab'],[/(1)(2)(3)(4)(5)(6)(7)(8)(9)(x)/,'123456789x'],[/(a)(?!(b))/,'a']].forEach(function(c){c[0].exec(c[1]);o.push(RegExp.lastParen+RegExp['$+'])});o.join()", ",bb,,,,xx,");
+    check("'a1b'.replace(/(a)|(1)|(b)/g,'');var last=RegExp.lastParen;'a1'.match(/(a)|(1)|(b)/g);last+'|'+RegExp['$+']", "b|");
     check("RegExp.input='abc';var a=[RegExp.input,RegExp.$_].join('|');RegExp.$_='xyz';[a,RegExp.input,RegExp.$_].join('#')", "abc|abc#xyz#xyz");
     check("var d=Object.getOwnPropertyDescriptor(RegExp,'$1');var threw=0;for(var v of [undefined,null,23,true,'x',{},/x/,RegExp.prototype]){try{d.get.call(v)}catch(e){if(e instanceof TypeError)threw++}}threw", "8");
     check("/(a)/.exec('a');var before=RegExp.lastMatch;var sub=new (class extends RegExp{})('b');sub.exec('b');RegExp.lastMatch===before&&before==='a'", "true");

@@ -14,11 +14,12 @@ mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
-    ArgumentsData, ArrayBufferData, ClosureData, FinalizationRegistration,
+    ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, PromiseData, PromiseState, ProxyData,
     RegExpData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData,
     WeakSetData,
 };
+pub(crate) use data::RegExpLookups;
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
 
@@ -320,6 +321,7 @@ pub struct Heap {
     pub(crate) finalization_registries: Arena<FinalizationRegistryData>,
     pub(crate) proxies: Arena<ProxyData>,
     pub(crate) regexps: Arena<RegExpData>,
+    pub(crate) regexp_lookups: RegExpLookups,
     pub(crate) promises: Arena<PromiseData>,
     pub(crate) generators: Arena<GeneratorData>,
     pub(crate) arguments: Arena<ArgumentsData>,
@@ -370,6 +372,7 @@ impl Heap {
             finalization_registries: Arena::new(),
             proxies: Arena::new(),
             regexps: Arena::new(),
+            regexp_lookups: RegExpLookups::default(),
             promises: Arena::new(),
             generators: Arena::new(),
             arguments: Arena::new(),

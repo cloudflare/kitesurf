@@ -9,9 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::super::regexp_cache::RegExpMatch;
-use crate::heap::Heap;
 use crate::parser::RegExpFlags;
-use crate::value::StringId;
 
 const MAX_REPEAT: u32 = 64;
 const MAX_OWN_REGEX_INSTS: usize = 65_536;
@@ -110,46 +108,22 @@ impl OwnRegex {
         })
     }
 
-    /// Matches a heap string, returning UTF-16 indexed spans.
-    #[allow(dead_code)]
-    pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
-        self.exec_heap_budget(heap, input, start, u64::MAX).0
-    }
-
-    /// Matches within `budget` steps, returning the match, steps spent, and exhaustion.
-    pub fn exec_heap_budget(
-        &self,
-        heap: &mut Heap,
-        input: StringId,
-        start: u32,
-        budget: u64,
-    ) -> (Option<RegExpMatch>, u64, bool) {
-        let units = heap.strings.code_units(input);
-        let Ok(start_index) = usize::try_from(start) else {
-            return (None, 0, false);
-        };
+    /// Matches from `start` and returns UTF-16 indexed spans. Patterns with the unicode or
+    /// ignore-case flags never get here, so every unit is one character.
+    pub fn exec_units(&self, units: &[u16], start: u32) -> Option<RegExpMatch> {
+        let start_index = usize::try_from(start).ok()?;
         if start_index > units.len() {
-            return (None, 0, false);
+            return None;
         }
-        let mut remaining = budget;
-        let mut used = 0u64;
-        let end = if self.flags.0 & FLAG_STICKY != 0 {
-            start_index
-        } else {
-            units.len()
-        };
-        for candidate in start_index..=end {
-            let (matched, spent, exhausted) = self.run_at(&units, candidate, remaining);
-            used = used.saturating_add(spent);
-            remaining = remaining.saturating_sub(spent);
-            if let Some(matched) = matched {
-                return (Some(matched), used, false);
-            }
-            if exhausted {
-                return (None, used, true);
+        if self.flags.0 & FLAG_STICKY != 0 {
+            return self.run_at(units, start_index, u64::MAX).0;
+        }
+        for candidate in start_index..=units.len() {
+            if let Some(matched) = self.run_at(units, candidate, u64::MAX).0 {
+                return Some(matched);
             }
         }
-        (None, used, false)
+        None
     }
 
     fn run_at(
