@@ -66,6 +66,7 @@ pub use host_class::{HostClassIds, NativeFn, host_class_names};
 pub(crate) use host_class::{host_date_time, install as install_host_classes};
 pub use upvalue::OpenUpvalue;
 pub(crate) use upvalue::{materialize_closure_meta, observe_closure_meta};
+pub(crate) use ic::inherits_no_index;
 
 /// Returns whether `value` is callable through the canonical property helper.
 pub fn is_callable(vm: &Vm, value: Value) -> bool {
@@ -287,6 +288,7 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
     pub(crate) next_private_key: u32,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
@@ -346,6 +348,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            type_names: [None; ops::TYPE_NAMES.len()],
             next_private_key: 1,
             proposals: false,
         }
@@ -593,7 +596,11 @@ impl Vm {
         for binding in &self.globals {
             visit(binding.value);
         }
-        for &value in self.hidden_globals.values() {
+        for &value in self
+            .hidden_globals
+            .values()
+            .chain(self.type_names.iter().flatten())
+        {
             visit(value);
         }
         for &value in self

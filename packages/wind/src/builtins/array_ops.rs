@@ -199,6 +199,12 @@ pub fn index_of_dense(
 pub fn push_dense(elements: &mut ElementsKind, values: &[Value]) -> Option<u32> {
     let new_len = u32::try_from(elements.len() as usize + values.len()).ok()?;
     let len = elements.len();
+    if let [value] = values
+        && !matches!(elements, ElementsKind::Empty | ElementsKind::Sparse(_))
+    {
+        elements.set(len, *value);
+        return Some(new_len);
+    }
     splice_dense(elements, len, 0, values).map(|_| new_len)
 }
 

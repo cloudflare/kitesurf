@@ -19,7 +19,9 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use proto_cache::{ProtoCache, answered_by_kind, creates_on_first_use, describe, lookup};
+pub(crate) use proto_cache::{
+    ProtoCache, answered_by_kind, creates_on_first_use, describe, inherits_no_index, lookup,
+};
 pub(crate) use super::ic_cold::{get_elem_slow, get_global_ic, get_prop_ic, set_elem_slow, set_prop_ic};
 
 /// Raw pinned pointers used by the out-of-line cache-hit fast path.
@@ -434,7 +436,14 @@ pub(crate) fn fast_get_other(
         let length = vm.heap.strings.len(id);
         return Some(Value::from_number(f64::from(length)));
     }
-    None
+    let start = vm.intrinsics.string_proto?;
+    let inherited = kind == IcKind::StringMember as u32
+        || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
+    if inherited {
+        proto_cache::inherited(vm, start, cache.atom)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
