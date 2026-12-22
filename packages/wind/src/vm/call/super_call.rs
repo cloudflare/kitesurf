@@ -140,10 +140,12 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
     if vm.regs.len() < end {
         vm.regs.resize(end, Value::UNDEFINED);
     }
-    vm.regs[base..end].fill(Value::UNDEFINED);
-    vm.regs[base] = instance;
+    // An implicit constructor can have more arguments than registers, and they then reach into
+    // the new frame. So they move before the rest of it is cleared.
     vm.regs
         .copy_within(start.first..start.first + start.argc, base + 1);
+    vm.regs[base] = instance;
+    vm.regs[base + 1 + start.argc..end].fill(Value::UNDEFINED);
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = start.resume_pc;
     }
@@ -205,6 +207,8 @@ mod tests {
                 class C extends B {} const c = new C(1); return c.x === 2 && c.t === C && c.same && Object.getPrototypeOf(c) === C.prototype",
             "class A { constructor() { this.args = [...arguments].join() } } class B extends A {} class C extends B { constructor(...a) { super(...a, 'end') } }
                 return new B(1, 2, 3).args === '1,2,3' && new C(1, 2).args === '1,2,end' && new B().args === ''",
+            "class A { constructor(...a) { this.args = a.join() } } class B extends A { x = 1 } class C extends B { y = 2 } const list = [...Array(20).keys()];
+                return new B(...list).args === list.join() && new C(...list).args === list.join() && new C(1, 2, 3, 4, 5, 6).args === '1,2,3,4,5,6'",
             "class A { constructor(o) { return o } } class B extends A { constructor(o) { super(o); this.mark = 1 } } const o = {};
                 return new B(o) === o && o.mark === 1 && new B(5) instanceof B && new B(5).mark === 1",
             "class A { x = this.name(); name() { return 'A' } } class B extends A { y = this.x + 1; name() { return 'B' } } class C extends B { z = this.y + 1; constructor() { super(); this.w = this.z } }
