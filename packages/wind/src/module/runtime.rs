@@ -350,6 +350,7 @@ impl HostHooks<Vm> for EvalHooks<'_, '_> {
         host_is_extensible(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         host_is_array(vm: &mut Vm, h: HostHandle) -> Res<bool>;
         random_f64() -> f64;
+        queue_microtask(vm: &mut Vm, job: Value) -> Option<()>;
     }
     fn host_call_method(
         &mut self,

@@ -848,6 +848,29 @@ impl V8HostCallbacks for V8Host {
             .as_object()
             .ok_or_else(|| type_error("import() did not return a promise"))
     }
+
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> bool {
+        let (queue, callback) = {
+            let shared = self.shared.borrow();
+            (shared.v8_queue_microtask.clone(), shared.job_callback.clone())
+        };
+        let Ok(queue) = queue.dyn_into::<Function>() else {
+            return false;
+        };
+        if callback.is_undefined() {
+            return false;
+        }
+        vm.push_host_microtask(job);
+        let result = {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            queue.call1(&JsValue::UNDEFINED, &callback)
+        };
+        if result.is_err() {
+            vm.drop_last_host_microtask(job);
+            return false;
+        }
+        true
+    }
 }
 
 fn set_descriptor_field(

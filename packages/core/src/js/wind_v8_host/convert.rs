@@ -918,9 +918,8 @@ fn proxy_apply(
         let this_wind = v8_to_wind_in(vm, host, shared, this, 0);
         let args_wind = convert_args(vm, host, shared, args);
         let out = vm.call_value(value, this_wind, &args_wind, host);
-        // Convert before draining so the V8 proxy roots the result; a raw Wind value
-        // is unrooted while microtasks allocate and collect.
-        let converted = match out {
+        // Convert before returning so the V8 proxy roots the result before the host ends the job.
+        match out {
             Ok(v) => {
                 shared.borrow_mut().clear_v8_errors();
                 Ok(wind_to_v8_in(vm, host, shared, v, 0))
@@ -929,9 +928,7 @@ fn proxy_apply(
                 let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
                 Err(super::runtime::error_to_js(&rt))
             }
-        };
-        let _ = wind::builtins::promise::drain_microtasks(vm, host, 4096);
-        converted
+        }
     })
 }
 

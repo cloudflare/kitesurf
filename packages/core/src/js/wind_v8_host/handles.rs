@@ -116,6 +116,8 @@ pub(crate) struct Shared {
     pub v8_array_keys: JsValue,
     pub v8_array_values: JsValue,
     pub v8_array_for_each: JsValue,
+    pub v8_queue_microtask: JsValue,
+    pub job_callback: JsValue,
     pub v8_classes: Rc<V8Classes>,
     pub v8_errors: Vec<(JsError, JsValue)>,
 }
@@ -152,6 +154,7 @@ struct V8IntrinsicSnapshot {
     array_keys: JsValue,
     array_values: JsValue,
     array_for_each: JsValue,
+    queue_microtask: JsValue,
     classes: Rc<V8Classes>,
 }
 
@@ -184,6 +187,7 @@ impl V8IntrinsicSnapshot {
         let function_shim = global_value("Function");
         let error_ctor = global_value("Error");
         let error_ctors = V8_ERROR_NAMES.map(global_value);
+        let queue_microtask = global_value("queueMicrotask");
         let object_proto = prop_of(&object_ctor, "prototype");
         let array_proto = prop_of(&array_ctor, "prototype");
         let function_proto = prop_of(&function_shim, "prototype");
@@ -195,6 +199,7 @@ impl V8IntrinsicSnapshot {
             array_keys: prop_of(&array_proto, "keys"),
             array_values: prop_of(&array_proto, "values"),
             array_for_each: prop_of(&array_proto, "forEach"),
+            queue_microtask,
             object_ctor,
             array_ctor,
             function_ctor,
@@ -248,6 +253,11 @@ impl Shared {
         let shared = Rc::new(RefCell::new(Self::empty()));
         let finalizer = Finalizer::new(Rc::downgrade(&shared));
         shared.borrow_mut().finalizer = finalizer;
+        let job_callback = Closure::<dyn Fn() -> Result<(), JsValue>>::own_aborting({
+            let weak = Rc::downgrade(&shared);
+            move || run_host_microtask(&weak)
+        });
+        shared.borrow_mut().job_callback = job_callback.into_js_value();
         let handle = shared.borrow_mut().intern(&target);
         shared.borrow_mut().global_handle = handle;
         shared
@@ -297,6 +307,8 @@ impl Shared {
             v8_array_keys: snap.array_keys,
             v8_array_values: snap.array_values,
             v8_array_for_each: snap.array_for_each,
+            v8_queue_microtask: snap.queue_microtask,
+            job_callback: JsValue::UNDEFINED,
             v8_classes: snap.classes,
             v8_errors: Vec::new(),
         }
@@ -540,7 +552,7 @@ pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
     }
 }
 
-fn remove_native_object(vm: &mut Vm, value: Value) {
+pub(crate) fn remove_native_object(vm: &mut Vm, value: Value) {
     if let Some(index) = vm
         .native_objects
         .iter()
@@ -548,6 +560,30 @@ fn remove_native_object(vm: &mut Vm, value: Value) {
     {
         vm.native_objects.swap_remove(index);
     }
+}
+
+fn run_host_microtask(weak: &Weak<RefCell<Shared>>) -> Result<(), JsValue> {
+    let Some(shared) = weak.upgrade() else {
+        return Ok(());
+    };
+    super::convert::with_active_host(&shared, Ok(()), |vm, host| {
+        let Some(job) = vm.pop_host_microtask() else {
+            return Ok(());
+        };
+        match vm.call_value(job, Value::UNDEFINED, &[], host) {
+            Ok(_) => {
+                let _ = wind::end_microtask_job(vm, host);
+                Ok(())
+            }
+            Err(error) => {
+                let rt = super::runtime::RuntimeError::from_js(&error, None, Some(&shared));
+                let js = super::error::error_to_js(&rt);
+                let _ = wind::end_microtask_job(vm, host);
+                super::runtime::fire_exception(vm, &shared, js.clone());
+                Err(js)
+            }
+        }
+    })
 }
 
 impl Default for Shared {

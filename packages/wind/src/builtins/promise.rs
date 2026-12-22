@@ -513,7 +513,7 @@ pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: us
 
 fn queue_microtask(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -524,7 +524,9 @@ fn queue_microtask(
             "queueMicrotask callback is not callable",
         ));
     }
-    vm.microtasks.push_back(callback);
+    if host.queue_microtask(vm, callback).is_none() {
+        vm.microtasks.push_back(callback);
+    }
     Ok(Value::UNDEFINED)
 }
 

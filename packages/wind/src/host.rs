@@ -294,6 +294,11 @@ pub trait HostHooks<V = ()> {
         0.0
     }
 
+    /// Schedules a microtask on the embedder's queue. `None` keeps the VM queue.
+    fn queue_microtask(&mut self, _vm: &mut V, _job: Value) -> Option<()> {
+        None
+    }
+
     /// Resolves a module specifier to a canonical key.
     fn resolve_module(
         &mut self,

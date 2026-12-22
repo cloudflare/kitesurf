@@ -186,6 +186,10 @@ impl<H: HostHooks<Vm>> HostHooks<Vm> for CycleHost<H> {
         self.inner.random_f64()
     }
 
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> Option<()> {
+        self.inner.queue_microtask(vm, job)
+    }
+
     fn resolve_module(
         &mut self,
         spec: &str,

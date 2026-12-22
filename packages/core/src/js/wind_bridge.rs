@@ -231,6 +231,10 @@ pub trait V8HostCallbacks {
     fn random_f64(&mut self) -> f64 {
         0.0
     }
+    /// Schedules one Wind microtask job on the backend's job queue.
+    fn queue_microtask(&mut self, _vm: &mut Vm, _job: Value) -> bool {
+        false
+    }
     /// Resolves a module specifier against the page import map.
     fn resolve_module(
         &mut self,
@@ -970,6 +974,10 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
 
     fn random_f64(&mut self) -> f64 {
         self.backend.random_f64()
+    }
+
+    fn queue_microtask(&mut self, vm: &mut Vm, job: Value) -> Option<()> {
+        self.backend.queue_microtask(vm, job).then_some(())
     }
 
     fn resolve_module(

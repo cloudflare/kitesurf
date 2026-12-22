@@ -64,6 +64,15 @@ pub fn finish_job(
     })
 }
 
+/// Ends one microtask job: expires per-job roots and runs queued cleanup jobs.
+pub fn end_microtask_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    vm.end_job();
+    if vm.heap.pending_finalizations.is_empty() {
+        return Ok(());
+    }
+    builtins::collections::run_finalization_cleanup_jobs(vm, host).map(|_| ())
+}
+
 /// Script evaluation engine backed by one realm.
 pub struct Engine {
     realm: Realm,

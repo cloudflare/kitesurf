@@ -228,6 +228,17 @@ pub(crate) fn set_promise_rejection_hook(hook: Option<JsValue>) {
     REJECTION_HOOK.with(|cell| *cell.borrow_mut() = hook);
 }
 
+pub(crate) fn fire_exception(vm: &mut Vm, shared: &SharedRef, error: JsValue) {
+    let Some(hook) = crate::js::internals::get("reportException") else {
+        return;
+    };
+    let Some(function) = hook.dyn_ref::<Function>() else {
+        return;
+    };
+    let _swap = VmSwap::enter(vm, shared.clone());
+    let _ = function.call1(&JsValue::UNDEFINED, &error);
+}
+
 pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
     with_realm(&handle, |vm, host, shared, code| {

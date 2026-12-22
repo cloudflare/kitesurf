@@ -253,6 +253,8 @@ pub struct Vm {
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
     pub(crate) microtasks: std::collections::VecDeque<Value>,
+    // Jobs accepted by the embedder's queue; its callback pops them in order.
+    pub(crate) host_microtasks: std::collections::VecDeque<Value>,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_thrown_value: Option<Value>,
@@ -306,6 +308,7 @@ impl Vm {
             natives: Vec::new(),
             native_objects: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
+            host_microtasks: std::collections::VecDeque::new(),
             pending_error: None,
             pending_throw: None,
             pending_thrown_value: None,
@@ -367,6 +370,31 @@ impl Vm {
     pub(crate) fn end_job(&mut self) {
         self.kept_targets.clear();
         self.job_epoch = self.job_epoch.wrapping_add(1);
+    }
+
+    /// Queues a microtask accepted by the embedder's own queue.
+    pub fn push_host_microtask(&mut self, job: Value) {
+        self.host_microtasks.push_back(job);
+    }
+
+    /// Pops the oldest accepted microtask for the embedder callback to run.
+    pub fn pop_host_microtask(&mut self) -> Option<Value> {
+        let job = self.host_microtasks.pop_front();
+        if self.host_microtasks.is_empty() && self.host_microtasks.capacity() > 1024 {
+            self.host_microtasks.shrink_to_fit();
+        }
+        job
+    }
+
+    /// Drops the newest accepted job when the embedder could not schedule it.
+    pub fn drop_last_host_microtask(&mut self, job: Value) {
+        if self
+            .host_microtasks
+            .back()
+            .is_some_and(|queued| queued.to_bits() == job.to_bits())
+        {
+            self.host_microtasks.pop_back();
+        }
     }
 
     /// Allocates a native V8 host object or callable host function wrapper.
@@ -508,7 +536,12 @@ impl Vm {
         for &value in self.hidden_globals.values() {
             visit(value);
         }
-        for &value in self.native_objects.iter().chain(&self.microtasks) {
+        for &value in self
+            .native_objects
+            .iter()
+            .chain(&self.microtasks)
+            .chain(&self.host_microtasks)
+        {
             visit(value);
         }
         for upvalue in &self.open_upvals {
