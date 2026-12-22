@@ -923,19 +923,6 @@ pub fn get_own_property_desc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: 
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) { let value = read_own_slot(vm, id, header, slot.offset); return Ok(Some(PropDesc::data(value, slot.flags.is_writable(), slot.flags.contains(PropertyFlags::ENUMERABLE), slot.flags.contains(PropertyFlags::CONFIGURABLE)))); }
     synthetic_own_desc(vm, host, id, header, atom)
 }
-/// Builds an iterator result object `{ value, done }`.
-pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.proto = vm.intrinsics.object_proto;
-    let done = if done { Value::TRUE } else { Value::FALSE };
-    let properties = [(Atom::VALUE, value), (Atom::DONE, done)];
-    let flags = PropertyFlags::DEFAULT;
-    let id = super::iter::object_with(vm, SlabClass::Class1, header, flags, properties);
-    vm.exit_roots(base);
-    Ok(Value::from_object(id))
-}
 /// Implements the `in` operator with dense elements and proxy support.
 pub(crate) fn has_property_full(
     vm: &mut Vm,

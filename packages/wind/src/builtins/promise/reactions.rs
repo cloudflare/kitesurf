@@ -88,14 +88,14 @@ pub(crate) fn await_value(
     value: Value,
     reaction: Reaction,
 ) -> R<()> {
+    if !value.is_object() {
+        wait_for(vm, host, value, reaction);
+        return Ok(());
+    }
     with_roots(vm, |vm| {
         vm.root_temp(value);
         reaction.visit(&mut |value| vm.root_temp(value));
-        let operand = if value.is_object() {
-            resolve_intrinsic(vm, host, value)?
-        } else {
-            value
-        };
+        let operand = resolve_intrinsic(vm, host, value)?;
         wait_for(vm, host, operand, reaction);
         Ok(())
     })

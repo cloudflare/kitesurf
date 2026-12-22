@@ -128,7 +128,9 @@ pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::apply_arguments;
 pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
-pub(crate) use start::{Place, closure_payload, push_frame, push_suspended, restart_frame};
+pub(crate) use start::{
+    Place, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
+};
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,

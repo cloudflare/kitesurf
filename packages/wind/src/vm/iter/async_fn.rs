@@ -5,7 +5,7 @@
 //! Async functions. Many never wait, and those run like any other function: only an `await`
 //! makes a record for the registers, and the promise is created when somebody can get it.
 
-use super::resume::{close_captured, reopen_captured, restore};
+use super::resume::{close_captured, move_back, reopen_captured};
 use super::*;
 use crate::builtins::promise::{
     new_promise, reject_promise, resolve_intrinsic, resolve_promise, wait_for,
@@ -81,6 +81,7 @@ pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
 
 /// Runs an `await`. Looking at the operand can throw, which a `catch` around the `await` has
 /// to see, so that comes first. The frame then stays where it is, as only `run` can put it away.
+#[inline(never)]
 pub(crate) fn await_in_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -164,8 +165,9 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
     let task = task.unwrap_or_else(|| new_task(vm));
     let index = vm.heap.kind_payload_of(task.record).1;
     let end = (base + waiting.in_use).min(frame.reg_end as usize);
+    let captures = vm.open_upvals_top > frame.reg_base;
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
-        let registers = &vm.regs[base..end];
+        let registers = &mut vm.regs[base..end];
         // Later waits often need a few registers more than earlier ones.
         // The spare room saves most of them from moving the list again.
         let size = (POSITION + registers.len()).next_multiple_of(4);
@@ -177,9 +179,15 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
             Value::from_i32(frame.pc as i32),
             Value::from_i32((i32::from(frame.argc) << 8) | i32::from(waiting.dest)),
         ]);
-        data.saved.extend_from_slice(registers);
+        // Closing captured variables still reads them from the registers. All others are moved,
+        // for the reason that `move_values` gives.
+        if captures {
+            data.saved.extend_from_slice(registers);
+        } else {
+            data.saved.extend(registers.iter_mut().map(core::mem::take));
+        }
     }
-    if vm.open_upvals_top > frame.reg_base {
+    if captures {
         close_captured(vm, index, POSITION, frame.reg_base);
     }
     pop_frame_cleanup(vm, frame);
@@ -211,7 +219,10 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     let mut captures = false;
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
         let registers = &mut vm.regs[base..frame.reg_end as usize];
-        restore(registers, data.saved.get(POSITION..).unwrap_or_default());
+        move_back(
+            data.saved.get_mut(POSITION..).unwrap_or_default(),
+            registers,
+        );
         data.saved.clear();
         data.state = GeneratorState::Executing;
         captures = !data.saved_upvalues.is_empty();

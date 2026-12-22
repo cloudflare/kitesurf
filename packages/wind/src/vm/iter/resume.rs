@@ -11,7 +11,7 @@ use super::builtin::array_item;
 use super::gen_impl::*;
 use super::*;
 use crate::compiler::bytecode::decode_bx;
-use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_suspended};
+use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
 use crate::vm::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use crate::vm::{
@@ -38,6 +38,12 @@ struct Consumer {
     flags: u16,
     dest: u16,
 }
+
+/// A loop gets the value where its instruction says, and has no use for a result object.
+const LOOP: Consumer = Consumer {
+    flags: FRAME_FEEDS_LOOP,
+    dest: NO_RESULT,
+};
 
 /// Where a suspended generator goes on, as its buffer has it. The registers stay there until
 /// the frame has room for them.
@@ -100,9 +106,158 @@ pub(super) fn iterates_itself(vm: &mut Vm, source: Value) -> Option<Value> {
     unchanged.then_some(next)
 }
 
-/// Gives a frame back the registers that its function saved. It saves all of them again later,
-/// and one left out here would keep an old value alive until then.
-pub(super) fn restore(registers: &mut [Value], saved: &[Value]) {
+/// Moves registers into a frame or out of it. Most functions have only a few. Slice methods copy
+/// them with `memory.copy`, a call out of the compiled code that costs more than the values do.
+#[inline(always)]
+pub(super) fn move_values(from: &mut [Value], to: &mut [Value]) {
+    for (from, to) in from.iter_mut().zip(to) {
+        *to = core::mem::take(from);
+    }
+}
+
+/// Gives a frame back the registers that its function saved, and clears those it did not. The
+/// saved ones are gone afterwards, which leaves the list as long as the next suspension needs it.
+#[inline(always)]
+pub(super) fn move_back(saved: &mut [Value], registers: &mut [Value]) {
+    let count = saved.len();
+    move_values(saved, registers);
+    if count < registers.len() {
+        clear_rest(registers, count);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_rest(registers: &mut [Value], count: usize) {
+    registers[count..].fill(Value::UNDEFINED);
+}
+
+/// The generator of the loop whose iterator is in register `iter`, if it takes the usual steps. A
+/// loop over an array has a number there, so it finds out with one comparison.
+#[inline(always)]
+pub(crate) fn generator_of_loop(vm: &Vm, iter: usize) -> Option<ObjectId> {
+    let iterator = *vm.regs.get(iter)?;
+    if !iterator.is_object() {
+        return None;
+    }
+    original(vm, iterator, *vm.regs.get(iter + 1)?)
+}
+
+/// Takes the step of most generators: it starts or goes on after a `yield`, and no `yield*` waits.
+/// `None` leaves everything as it was, and then `step` looks at all that can be different.
+#[inline(always)]
+fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consumer) -> Option<()> {
+    let (kind, payload) = vm.heap.kind_payload_of(generator);
+    if kind != ObjectKind::Generator || vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let data = vm.heap.generators.get_raw(payload)?;
+    let started = match data.state {
+        GeneratorState::SuspendedYield => true,
+        GeneratorState::SuspendedStart => false,
+        _ => return None,
+    };
+    let captured = !data.saved_upvalues.is_empty();
+    let &[closure, argc, pc, reg, _, _, _, delegates, initial, _, ..] = data.saved.as_slice()
+    else {
+        return None;
+    };
+    if data.queue.is_some() || delegates != Value::FALSE || initial != Value::FALSE {
+        return None;
+    }
+    let dest = reg.as_i32()? as u8;
+    let base = vm.register_top() + 1;
+    let place = Place {
+        pc: pc.as_i32()? as u32,
+        ret_dst: consumer.dest,
+        flags: FRAME_IS_GENERATOR | consumer.flags,
+        ..Place::new(base, usize::from(argc.as_i32()? as u16))
+    };
+    let frame = push_generator(vm, closure.as_object()?, place)?;
+    vm.regs[base - 1] = Value::from_object(generator);
+    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+        let registers = &mut vm.regs[base..frame.reg_end as usize];
+        let saved = data.saved.get_mut(GEN_META..);
+        move_back(saved.unwrap_or_default(), registers);
+        data.state = GeneratorState::Executing;
+    }
+    if captured {
+        reopen_captured(vm, payload, base);
+    }
+    if started {
+        vm.regs[base + usize::from(dest)] = sent;
+    }
+    Some(())
+}
+
+/// Starts a step for the loop in the top frame, whose `IterStep` ends at `resume_pc`. False
+/// leaves the step to the instruction, which has done nothing yet.
+#[inline(never)]
+pub(crate) fn start_step(vm: &mut Vm, generator: ObjectId, resume_pc: u32) -> bool {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    resume_plain(vm, generator, Value::UNDEFINED, LOOP).is_some()
+}
+
+/// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
+/// and no closure shares a variable. `None` leaves everything as it was, for `handle_yield`.
+#[inline(never)]
+pub(crate) fn yield_plain(
+    vm: &mut Vm,
+    source: usize,
+    reg: u16,
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    let frame = vm.frames.last()?;
+    let (flags, dest, reg_base) = (frame.flags, frame.ret_dst, frame.reg_base);
+    if flags & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) != FRAME_IS_GENERATOR {
+        return None;
+    }
+    let base = reg_base as usize;
+    let value = *vm.regs.get(source)?;
+    if flags & FRAME_COLLECTS != 0 {
+        // A spread never sends anything back, so its generator need not stop. The `yield` gives
+        // `undefined` at once.
+        *vm.regs.get_mut(base + usize::from(reg as u8))? = Value::UNDEFINED;
+        vm.handle_stack.push(value);
+        return Some(ExtOutcome::Continue);
+    }
+    if flags & (FRAME_IS_DELEGATE | FRAME_IS_INVOKE) != 0 || vm.open_upvals_top > reg_base {
+        return None;
+    }
+    let generator = vm.regs.get(base.wrapping_sub(1))?.as_object()?;
+    let payload = vm.heap.kind_payload_of(generator).1;
+    let mut data = vm.heap.generators.get_raw_mut_same_bytes(payload)?;
+    let (position, saved) = data.saved.split_first_chunk_mut::<GEN_META>()?;
+    if saved.is_empty() {
+        // `resume` cuts the registers off, and only `store` makes the list longer again.
+        // The next step can then come here.
+        return None;
+    }
+    move_values(vm.regs.get_mut(base..base + saved.len())?, saved);
+    position[META_PC..META_INITIAL].copy_from_slice(&[
+        Value::from_i32(instr_pc as i32 + 2),
+        Value::from_i32(i32::from(reg)),
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::UNDEFINED,
+        Value::FALSE,
+    ]);
+    data.state = GeneratorState::SuspendedYield;
+    drop(data);
+    vm.frames.pop();
+    if flags & FRAME_FEEDS_LOOP != 0 {
+        feed(vm, Some(value));
+        return Some(ExtOutcome::Caught);
+    }
+    let result = gen_result(vm, value, false);
+    Some(settle(vm, dest, result))
+}
+
+/// Copies the registers of a generator to its frame. In a `yield*` it does not touch them, so the
+/// saved ones stay valid. One left out here would keep an old value alive until the next `store`.
+fn restore(registers: &mut [Value], saved: &[Value]) {
     let count = saved.len().min(registers.len());
     registers[..count].copy_from_slice(&saved[..count]);
     registers[count..].fill(Value::UNDEFINED);
@@ -142,6 +297,8 @@ fn resume(
     sent: Value,
     consumer: Consumer,
 ) -> Option<Option<Delegate>> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::UnusualStep);
     let payload = vm.heap.kind_payload_of(generator).1;
     let data = vm.heap.generators.get_raw(payload)?;
     let started = data.state == GeneratorState::SuspendedYield;
@@ -228,6 +385,8 @@ pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: 
 /// Copies the registers of a running generator to its buffer, along with where it continues.
 /// These are fewer than its frame can own: `apply` adds some, which are free after the call.
 fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Delegate>) {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::UnusualStep);
     let base = frame.reg_base as usize;
     let size = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
     let end = (base + size).min(vm.regs.len());
@@ -293,6 +452,7 @@ fn deliver(vm: &mut Vm, frame: CallFrame, value: Value, done: bool) -> ExtOutcom
 
 /// Completes the `IterStep` that the top frame waits in. The instruction itself names the
 /// registers and the jump, so the frame of the generator need not remember them.
+#[inline(always)]
 fn feed(vm: &mut Vm, item: Option<Value>) {
     let Some(caller) = vm.frames.last_mut() else {
         return;
@@ -335,8 +495,8 @@ fn settle(vm: &mut Vm, dest: u16, result: Result<Value, JsError>) -> ExtOutcome 
     }
 }
 
-/// Runs `yield value` in a frame of this file. For a spread the generator does not stop, and
-/// the `yield` gives `undefined`, as a spread never sends anything back.
+/// Runs `yield value` in a frame of this file when `yield_plain` cannot. A generator that runs
+/// for a spread never gets here.
 pub(super) fn yield_value(
     vm: &mut Vm,
     frame: CallFrame,
@@ -344,11 +504,6 @@ pub(super) fn yield_value(
     reg: u16,
     instr_pc: u32,
 ) -> ExtOutcome {
-    if frame.has_flag(FRAME_COLLECTS) {
-        vm.handle_stack.push(value);
-        set_register(vm, frame, u16::from(reg as u8), Value::UNDEFINED);
-        return ExtOutcome::Continue;
-    }
     store(vm, frame, instr_pc + 2, reg, None);
     let consumer = park(vm, frame);
     deliver(vm, consumer, value, false)
@@ -554,11 +709,7 @@ pub(super) fn step_loop(
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }
-    let consumer = Consumer {
-        flags: FRAME_FEEDS_LOOP,
-        dest: NO_RESULT,
-    };
-    step(vm, host, generator, Value::UNDEFINED, consumer)
+    step(vm, host, generator, Value::UNDEFINED, LOOP)
 }
 
 /// Runs a call of the original `next`. `window` is the register with the method, before the
@@ -577,7 +728,11 @@ pub(crate) fn call_next(
     let caller = vm.frames.last_mut()?;
     caller.pc = resume_pc;
     let dest = window.checked_sub(caller.reg_base as usize)? as u16;
-    let result = match step(vm, host, generator, sent, Consumer { flags: 0, dest }) {
+    let consumer = Consumer { flags: 0, dest };
+    if resume_plain(vm, generator, sent, consumer).is_some() {
+        return Some(CallOutcome::Pushed);
+    }
+    let result = match step(vm, host, generator, sent, consumer) {
         Ok(Step::Running) => return Some(CallOutcome::Pushed),
         Ok(Step::Call) => return None,
         Ok(Step::Unhandled) => return Some(CallOutcome::Unhandled),
