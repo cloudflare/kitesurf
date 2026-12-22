@@ -4,6 +4,8 @@
 
 //! Compact CLDR plural-rule table generated from CLDR 48 cardinal and ordinal rules.
 
+use std::cell::RefCell;
+
 pub(in crate::builtins::intl) struct Operands<'a> {
     pub integer: &'a str,
     pub fraction: &'a str,
@@ -149,6 +151,22 @@ fn decode_id(text: &str) -> usize {
 }
 
 pub(in crate::builtins::intl) fn ruleset_id(locale: &str, kind: &str) -> usize {
+    thread_local! {
+        /// The last answer for each kind: formatting asks for the same locale every time.
+        static LAST: RefCell<[(String, usize); 2]> = RefCell::default();
+    }
+    let slot = usize::from(kind == "ordinal");
+    LAST.with_borrow_mut(|last| {
+        let (name, id) = &mut last[slot];
+        if name != locale || name.is_empty() {
+            *id = find_ruleset(locale, slot == 1);
+            locale.clone_into(name);
+        }
+        *id
+    })
+}
+
+fn find_ruleset(locale: &str, ordinal: bool) -> usize {
     let parsed = crate::builtins::intl::canonicalize_tag(locale);
     let language = parsed
         .as_ref()
@@ -163,7 +181,6 @@ pub(in crate::builtins::intl) fn ruleset_id(locale: &str, kind: &str) -> usize {
     } else {
         language
     };
-    let ordinal = kind == "ordinal";
     let mut fallback = if ordinal { 2 } else { 1 };
     for entry in LOCALE_MAP.split_ascii_whitespace() {
         let mut fields = entry.split(':');
@@ -297,7 +314,11 @@ fn term_matches(term: &str, operands: &Operands<'_>) -> bool {
         }
         _ => false,
     };
-    if negated { !matched } else { matched }
+    if negated {
+        !matched
+    } else {
+        matched
+    }
 }
 
 fn condition_matches(condition: &str, operands: &Operands<'_>) -> bool {

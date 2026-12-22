@@ -30,6 +30,9 @@ pub(super) use format::{UnitFormatSpec, format_parts_for};
 const DIGITS: &str = "adlm=𞥐𞥑𞥒𞥓𞥔𞥕𞥖𞥗𞥘𞥙 ahom=𑜰𑜱𑜲𑜳𑜴𑜵𑜶𑜷𑜸𑜹 arab=٠١٢٣٤٥٦٧٨٩ arabext=۰۱۲۳۴۵۶۷۸۹ bali=᭐᭑᭒᭓᭔᭕᭖᭗᭘᭙ beng=০১২৩৪৫৬৭৮৯ deva=०१२३४५६७८९ fullwide=０１２３４５６７８９ gujr=૦૧૨૩૪૫૬૭૮૯ guru=੦੧੨੩੪੫੬੭੮੯ hanidec=〇一二三四五六七八九 khmr=០១២៣៤៥៦៧៨៩ knda=೦೧೨೩೪೫೬೭೮೯ laoo=໐໑໒໓໔໕໖໗໘໙ latn=0123456789 mlym=൦൧൨൩൪൫൬൭൮൯ mymr=၀၁၂၃၄၅၆၇၈၉ orya=୦୧୨୩୪୫୬୭୮୯ tamldec=௦௧௨௩௪௫௬௭௮௯ telu=౦౧౨౩౪౫౬౭౮౯ thai=๐๑๒๓๔๕๖๗๘๙ tibt=༠༡༢༣༤༥༦༧༨༩ bhks=𑱐𑱑𑱒𑱓𑱔𑱕𑱖𑱗𑱘𑱙 brah=𑁦𑁧𑁨𑁩𑁪𑁫𑁬𑁭𑁮𑁯 cakm=𑄶𑄷𑄸𑄹𑄺𑄻𑄼𑄽𑄾𑄿 cham=꩐꩑꩒꩓꩔꩕꩖꩗꩘꩙ diak=𑥐𑥑𑥒𑥓𑥔𑥕𑥖𑥗𑥘𑥙 gara=𐵀𐵁𐵂𐵃𐵄𐵅𐵆𐵇𐵈𐵉 gong=𑶠𑶡𑶢𑶣𑶤𑶥𑶦𑶧𑶨𑶩 gonm=𑵐𑵑𑵒𑵓𑵔𑵕𑵖𑵗𑵘𑵙 gukh=𖄰𖄱𖄲𖄳𖄴𖄵𖄶𖄷𖄸𖄹 hmng=𖭐𖭑𖭒𖭓𖭔𖭕𖭖𖭗𖭘𖭙 hmnp=𞅀𞅁𞅂𞅃𞅄𞅅𞅆𞅇𞅈𞅉 java=꧐꧑꧒꧓꧔꧕꧖꧗꧘꧙ kali=꤀꤁꤂꤃꤄꤅꤆꤇꤈꤉ kawi=𑽐𑽑𑽒𑽓𑽔𑽕𑽖𑽗𑽘𑽙 krai=𖵰𖵱𖵲𖵳𖵴𖵵𖵶𖵷𖵸𖵹 lana=᪀᪁᪂᪃᪄᪅᪆᪇᪈᪉ lanatham=᪐᪑᪒᪓᪔᪕᪖᪗᪘᪙ lepc=᱀᱁᱂᱃᱄᱅᱆᱇᱈᱉ limb=᥆᥇᥈᥉᥊᥋᥌᥍᥎᥏ mathbold=𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗 mathdbl=𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡 mathmono=𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿 mathsanb=𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵 mathsans=𝟢𝟣𝟤𝟥𝟦𝟧𝟨𝟩𝟪𝟫 modi=𑙐𑙑𑙒𑙓𑙔𑙕𑙖𑙗𑙘𑙙 mong=᠐᠑᠒᠓᠔᠕᠖᠗᠘᠙ mroo=𖩠𖩡𖩢𖩣𖩤𖩥𖩦𖩧𖩨𖩩 mtei=꯰꯱꯲꯳꯴꯵꯶꯷꯸꯹ mymrepka=𑛚𑛛𑛜𑛝𑛞𑛟𑛠𑛡𑛢𑛣 mymrpao=𑛐𑛑𑛒𑛓𑛔𑛕𑛖𑛗𑛘𑛙 mymrshan=႐႑႒႓႔႕႖႗႘႙ mymrtlng=꧰꧱꧲꧳꧴꧵꧶꧷꧸꧹ nagm=𞓰𞓱𞓲𞓳𞓴𞓵𞓶𞓷𞓸𞓹 newa=𑑐𑑑𑑒𑑓𑑔𑑕𑑖𑑗𑑘𑑙 nkoo=߀߁߂߃߄߅߆߇߈߉ olck=᱐᱑᱒᱓᱔᱕᱖᱗᱘᱙ onao=𞗱𞗲𞗳𞗴𞗵𞗶𞗷𞗸𞗹𞗺 osma=𐒠𐒡𐒢𐒣𐒤𐒥𐒦𐒧𐒨𐒩 outlined=𜳰𜳱𜳲𜳳𜳴𜳵𜳶𜳷𜳸𜳹 rohg=𐴰𐴱𐴲𐴳𐴴𐴵𐴶𐴷𐴸𐴹 saur=꣐꣑꣒꣓꣔꣕꣖꣗꣘꣙ segment=🯰🯱🯲🯳🯴🯵🯶🯷🯸🯹 shrd=𑇐𑇑𑇒𑇓𑇔𑇕𑇖𑇗𑇘𑇙 sind=𑋰𑋱𑋲𑋳𑋴𑋵𑋶𑋷𑋸𑋹 sinh=෦෧෨෩෪෫෬෭෮෯ sora=𑃰𑃱𑃲𑃳𑃴𑃵𑃶𑃷𑃸𑃹 sund=᮰᮱᮲᮳᮴᮵᮶᮷᮸᮹ sunu=𑯰𑯱𑯲𑯳𑯴𑯵𑯶𑯷𑯸𑯹 takr=𑛀𑛁𑛂𑛃𑛄𑛅𑛆𑛇𑛈𑛉 talu=᧐᧑᧒᧓᧔᧕᧖᧗᧘᧙ tirh=𑓐𑓑𑓒𑓓𑓔𑓕𑓖𑓗𑓘𑓙 tnsa=𖫀𖫁𖫂𖫃𖫄𖫅𖫆𖫇𖫈𖫉 tols=𑷠𑷡𑷢𑷣𑷤𑷥𑷦𑷧𑷨𑷩 vaii=꘠꘡꘢꘣꘤꘥꘦꘧꘨꘩ wara=𑣠𑣡𑣢𑣣𑣤𑣥𑣦𑣧𑣨𑣩 wcho=𞋰𞋱𞋲𞋳𞋴𞋵𞋶𞋷𞋸𞋹";
 
 pub(super) fn digit_map(system: &str) -> Vec<char> {
+    if system == "latn" {
+        return ('0'..='9').collect();
+    }
     let prefix = format!("{system}=");
     for entry in DIGITS.split_ascii_whitespace() {
         if let Some(rest) = entry.strip_prefix(&prefix)
