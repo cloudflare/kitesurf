@@ -507,7 +507,7 @@ fn proxy_for_value(
             | wind::heap::ObjectKind::NativeFn
             | wind::heap::ObjectKind::BoundFn
     ) {
-        proxy_traps::sync_function_shell_meta(vm, host, shared, &target, value, None);
+        proxy_traps::sync_function_shell_meta(vm, host, shared, &target, value);
     }
     let object: &Object = handler.unchecked_ref();
     let proxy = js_sys::Proxy::new(&target, object);

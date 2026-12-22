@@ -39,7 +39,6 @@ pub(super) fn sync_function_shell_meta(
     shared: &SharedRef,
     shell: &JsValue,
     fn_value: Value,
-    name_hint: Option<&str>,
 ) {
     let Some(shell_obj) = shell.dyn_ref::<Object>() else {
         return;
@@ -51,21 +50,6 @@ pub(super) fn sync_function_shell_meta(
             continue;
         };
         let mirror = descriptor_to_v8(desc, vm, &mut *host, shared);
-        if key_name == "name" {
-            if let Some(hint) = name_hint {
-                let current = Reflect::get(&mirror, &JsValue::from_str("value"))
-                    .unwrap_or(JsValue::UNDEFINED);
-                if current.is_undefined()
-                    || current.as_string().is_some_and(|value| value.is_empty())
-                {
-                    let _ = Reflect::set(
-                        &mirror,
-                        &JsValue::from_str("value"),
-                        &JsValue::from_str(hint),
-                    );
-                }
-            }
-        }
         if let Some(mirror_obj) = mirror.dyn_ref::<Object>() {
             let _ = Reflect::define_property(shell_obj, &key_js, mirror_obj);
         }
