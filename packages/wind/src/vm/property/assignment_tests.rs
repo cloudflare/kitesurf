@@ -206,3 +206,15 @@ fn global_writes_go_to_the_window_and_heir_writes_stay_on_the_heir() {
     assert!(write(vm, &mut host, child, true).expect("heir"));
     assert_eq!(host.writes.len(), 4);
 }
+
+#[test]
+fn a_function_on_the_prototype_chain_protects_its_name() {
+    let source = "(() => { const heir = Object.create(function f() {}); heir.name = 'x'; \
+        const failed = (() => { 'use strict'; \
+            try { Object.create(function g() {}).length = 1 } catch (e) { return e.name } })(); \
+        return [heir.name, heir.hasOwnProperty('name'), failed].join() })()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "f,false,TypeError"
+    );
+}

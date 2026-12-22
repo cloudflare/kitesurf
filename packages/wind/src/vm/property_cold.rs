@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold ordinary-object dictionary, definition, and key-enumeration helpers.
 use crate::atom::Atom;
-use crate::builtins::proxy;
+use crate::builtins::{boxed_string, proxy};
 use crate::error::JsError;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -149,7 +149,7 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         vm.heap.overflows.free_raw(header.aux);
     }
     if header.kind == ObjectKind::Array {
-        let length_atom = vm.atoms.intern("length");
+        let length_atom = Atom::LENGTH;
         if !dict.contains_key(length_atom) {
             let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
             let val = Value::from_number(f64::from(len));
@@ -411,6 +411,14 @@ pub(super) fn get_on_object(
         normalize_proxy(vm, id, header);
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
+    }
+    // Reading is the one thing that works without properties: scripts go through the characters
+    // of a boxed string, but hardly ever list or change them.
+    if header.kind == ObjectKind::BoxedString
+        && let Some(index) = atom_index(vm, atom)
+    {
+        let unit = boxed_string::character(vm, id, index);
+        return Ok(Some((unit, header.proto)));
     }
     let header = super::observe_closure_meta(vm, id, header, atom);
     if header.kind == ObjectKind::TypedArray
@@ -757,6 +765,8 @@ pub fn own_enumerable_keys(
         }
         return Ok(out);
     }
+    boxed_string::store_characters(vm, id);
+    let header = vm.heap.header(id);
     let mut keys: Vec<Value> = Vec::new();
     // Typed array elements live outside the element storage walked below, and an index past
     // a shrunken or detached buffer no longer names a property.

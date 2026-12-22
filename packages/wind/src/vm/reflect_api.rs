@@ -208,10 +208,9 @@ pub(super) fn is_array_length_writable(vm: &mut Vm, header: crate::heap::ObjHead
     if header.shape != crate::value::ShapeId::DICT {
         return true;
     }
-    let atom = vm.atoms.intern("length");
     !vm.heap
         .dicts
         .get_raw(header.aux)
-        .and_then(|d| d.get(atom))
+        .and_then(|d| d.get(crate::atom::Atom::LENGTH))
         .is_some_and(|e| !e.flags.is_writable())
 }

@@ -5,7 +5,7 @@
 //! Object members for the direct JSON serializer, in the order property enumeration uses:
 //! integer keys ascending, then names in insertion order.
 
-use super::{Ctx, Serializer, is_callable, write_json_key};
+use super::{Ctx, Serializer, is_callable, write_json_key, write_utf16_json};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
@@ -22,6 +22,9 @@ impl Serializer<'_> {
     ) -> Result<(), JsError> {
         self.out.push('{');
         let mut first = true;
+        if header.kind == ObjectKind::BoxedString {
+            self.write_characters(id, ctx, depth, &mut first);
+        }
         let named = named_members(ctx.heap, id, header);
         for (index, value) in indexed_members(ctx, header, &named) {
             self.write_entry(&index.to_string(), value, ctx, depth, &mut first)?;
@@ -56,6 +59,12 @@ impl Serializer<'_> {
         {
             return Ok(());
         }
+        self.write_key(key, depth, first);
+        self.write_value(value, ctx, depth + 1)?;
+        Ok(())
+    }
+
+    fn write_key(&mut self, key: &str, depth: usize, first: &mut bool) {
         self.write_member_separator(*first, depth);
         *first = false;
         write_json_key(&mut self.out, key);
@@ -63,8 +72,17 @@ impl Serializer<'_> {
         if !self.gap.is_empty() {
             self.out.push(' ');
         }
-        self.write_value(value, ctx, depth + 1)?;
-        Ok(())
+    }
+
+    /// The characters of a boxed string become properties when something lists them. Nothing
+    /// can be stored here, because this only reads the heap.
+    fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
+        let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
+        let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
+        for (index, &unit) in units.iter().enumerate() {
+            self.write_key(&index.to_string(), depth, first);
+            write_utf16_json(&mut self.out, &[unit]);
+        }
     }
 }
 

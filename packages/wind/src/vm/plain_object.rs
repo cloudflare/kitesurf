@@ -68,15 +68,13 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
 
 /// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
 /// the key needs a conversion.
-pub(crate) fn has_own(vm: &Vm, target: Value, key: Value) -> Option<bool> {
+pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
     let id = target.as_object()?;
     let header = vm.heap.header(id);
     let atom = if let Some(symbol) = key.as_symbol() {
         Some(Atom::from_symbol(symbol))
     } else {
-        let mut buffer = [0; 40];
-        let text = vm.heap.strings.short_ascii(key.as_string()?, &mut buffer)?;
-        vm.atoms.find(text)
+        super::ops::find_string_atom(vm, key.as_string()?)
     };
     let Some(atom) = atom else {
         // No object has a name that was never stored, but an element has no stored name.

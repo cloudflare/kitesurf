@@ -176,10 +176,12 @@ pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        let own = matches!(header.kind, ObjectKind::Arguments | ObjectKind::TypedArray)
-            || header
-                .elements
-                .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
+        let own = matches!(
+            header.kind,
+            ObjectKind::Arguments | ObjectKind::TypedArray | ObjectKind::BoxedString
+        ) || header
+            .elements
+            .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
         if own || computes_properties(header) {
             return false;
         }
@@ -300,7 +302,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         if computes_properties(header) || vm.global_object == Some(id) {
             return false;
         }
-        if creates_on_first_use(header, atom) {
+        if creates_on_first_use(vm, header, atom) {
             return false;
         }
         if is_length && header.kind != ObjectKind::Ordinary {
@@ -485,7 +487,7 @@ fn own_property_again(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) 
 
 fn judge(vm: &Vm, header: ObjHeader, atom: Atom, own: Option<OwnEntry>) -> Own {
     let Some((flags, value, setter)) = own else {
-        return if creates_on_first_use(header, atom) {
+        return if creates_on_first_use(vm, header, atom) {
             Own::Other
         } else {
             Own::Missing
@@ -540,7 +542,7 @@ pub(crate) fn find(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Found> {
 /// already rules out an own property, except where all shapes look alike to the site.
 pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -> Option<Accessor> {
     let header = vm.heap.header(id);
-    if computes_properties(header) || creates_on_first_use(header, atom) {
+    if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
     }
     if any_shape || header.shape == ShapeId::DICT {

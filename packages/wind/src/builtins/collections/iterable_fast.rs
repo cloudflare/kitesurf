@@ -85,7 +85,7 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
             .map(Value::from_object),
         Err(_) => None,
     };
-    let next_atom = vm.atoms.intern("next");
+    let next_atom = Atom::NEXT;
     let next_value = proto_value
         .and_then(Value::as_object)
         .and_then(|id| own_data_value(vm, id, next_atom));
@@ -129,7 +129,7 @@ pub(crate) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
     let Some(proto_id) = orig_proto.as_object() else {
         return false;
     };
-    let next_atom = vm.atoms.intern("next");
+    let next_atom = Atom::NEXT;
     let Some(current_next) = own_data_value(vm, proto_id, next_atom) else {
         return false;
     };
@@ -157,7 +157,7 @@ pub(super) fn string_fast_path_ok(vm: &mut Vm) -> bool {
     let Some(proto_id) = orig_proto.as_object() else {
         return false;
     };
-    let next_atom = vm.atoms.intern("next");
+    let next_atom = Atom::NEXT;
     let Some(current_next) = own_data_value(vm, proto_id, next_atom) else {
         return false;
     };

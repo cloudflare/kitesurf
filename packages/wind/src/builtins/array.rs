@@ -53,18 +53,7 @@ use generic::{
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
 const SYMBOL_ITERATOR: SymbolId = WELL_KNOWN_ITERATOR;
-pub(super) const ITER_PROTO_SLOT: &str = "\0ksArrayIterProto";
-pub(super) const ITER_TARGET_SLOT: &str = "\0ksArrayIterTarget";
-pub(super) const ITER_INDEX_SLOT: &str = "\0ksArrayIterIndex";
-pub(super) const ITER_KIND_SLOT: &str = "\0ksArrayIterKind";
-
-const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
-
 #[rustfmt::skip] pub(crate) fn create_array_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> { ops::make_array_iterator(vm, host, this, kind) }
-pub(super) fn hidden_iter_atom(vm: &mut Vm, name: &str) -> Atom {
-    let raw = vm.atoms.intern(name);
-    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
-}
 const CALLBACK_ERROR: &str = "callback is not a function";
 pub(super) const MAX_SAFE_LENGTH_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_LENGTH: u64 = MAX_SAFE_LENGTH_U64;
@@ -95,7 +84,7 @@ pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_values = crate::builtins::object::own_entry(vm, array_proto, values)
         .and_then(|entry| entry.value.as_object());
     vm.intrinsics.array_values = intrinsics.array_values;
-    let slot = hidden_iter_atom(vm, ITER_PROTO_SLOT);
+    let slot = Atom::ARRAY_ITER_PROTO;
     if let Some(entry) = crate::builtins::object::own_entry(vm, array_proto, slot)
         && let Some(proto) = entry.value.as_object()
     {
