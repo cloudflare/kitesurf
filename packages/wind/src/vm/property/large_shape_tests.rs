@@ -77,3 +77,32 @@ fn computed_keys_still_move_to_a_dictionary() {
     let created = engine.realm().vm.heap.shapes.len() - before;
     assert!(created <= 10 * 64 + 10, "{created} shapes");
 }
+
+#[test]
+fn maps_leave_few_shapes_and_records_share_theirs() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "const fill = (names) => { const o = {}; for (const name of names) o[name] = name; return o }; \
+             const names = (tag, count) => Array.from({ length: count }, (_, i) => tag + i); \
+             const record = names('field', 14); fill(record); fill(names('warm', 40)); 0",
+        )
+        .expect("setup");
+    let mut created = |source: &str| {
+        let before = engine.realm().vm.heap.shapes.len();
+        assert_eq!(
+            engine.eval_script(source).expect(source),
+            "true",
+            "{source}"
+        );
+        engine.realm().vm.heap.shapes.len() - before
+    };
+    let map = "(() => { const all = names('key', 40), o = fill(all); all.push('late', 'key1'); \
+        o.late = 1; o['key' + 1] = 2; delete o.key0; o.key0 = 3; \
+        return Object.keys(o).join() === [...all.slice(1, 41), 'key0'].join() \
+            && o.key1 === 2 && o.key39 === 'key39' && o.key0 === 3 })()";
+    assert!(created(map) <= 20);
+    let records = "(() => { let sum = 0; for (let i = 0; i < 10; i++) { const o = fill(record); \
+        o.field3 = i; sum += o.field3 } return sum === 45 })()";
+    assert!(created(records) <= 2);
+}

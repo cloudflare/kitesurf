@@ -108,8 +108,9 @@ pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> R<u32> {
     if header.shape == ShapeId::DICT {
         return Ok(header.aux);
     }
-    let mut dict = DictObject::new();
-    for (atom, offset, flags) in shape_props(vm, header.shape) {
+    let props = shape_props(vm, header.shape);
+    let mut dict = DictObject::with_capacity(props.len() + 1);
+    for (atom, offset, flags) in props {
         let value = read_slot(vm, id, header, offset);
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
@@ -241,6 +242,9 @@ pub(crate) fn object_get(
     receiver: Value,
 ) -> R<Value> {
     let id = object_id(target)?;
+    if let Some(found) = crate::vm::plain_object::read(vm, id, atom) {
+        return Ok(found.unwrap_or(Value::UNDEFINED));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(receiver);

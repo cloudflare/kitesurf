@@ -4,6 +4,7 @@
 
 //! ES2025 `Array` constructor and `Array.prototype` builtins.
 
+mod concat;
 mod extra;
 mod format;
 mod from;

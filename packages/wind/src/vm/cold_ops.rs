@@ -629,8 +629,8 @@ fn run_ext(
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             let count = (payload >> 8) as u8;
             let value = if op == ExtOp::NewArrayWithSpread {
-                match iter::spread_arguments(vm, host, base, args.b0(), count) {
-                    Ok(values) => iter::array_from_values(vm, &values),
+                match iter::array_from_spread(vm, host, base, args.b0(), count) {
+                    Ok(array) => array,
                     Err(error) => return error_outcome(vm, instr_pc, error),
                 }
             } else {
@@ -951,31 +951,20 @@ fn run_ext(
                 return ExtOutcome::Unhandled;
             };
             let argc = usize::from(frame.argc);
-            let values = if args.payload & (1 << 31) != 0 {
+            let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
-                let arguments_reg = ((args.payload >> 8) & 0xFF) as usize;
-                let arguments = vm
-                    .regs
-                    .get(base + arguments_reg)
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
-                arguments.as_object().map_or_else(Vec::new, |arguments_id| {
+                let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
+                let values = arguments.as_object().map_or_else(Vec::new, |arguments_id| {
                     (leading..argc)
                         .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
                         .collect()
-                })
+                });
+                iter::array_from_values(vm, &values)
             } else {
-                let leading = args.payload as usize;
-                (leading..argc)
-                    .map(|index| {
-                        vm.regs
-                            .get(base + index + 1)
-                            .copied()
-                            .unwrap_or(Value::UNDEFINED)
-                    })
-                    .collect()
+                let end = base + 1 + argc;
+                let start = base + 1 + args.payload as usize;
+                iter::array_from_registers(vm, start.min(end)..end)
             };
-            let value = iter::array_from_values(vm, &values);
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue
         }

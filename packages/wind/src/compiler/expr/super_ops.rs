@@ -331,15 +331,18 @@ impl<'a> Compiler<'a> {
         excluded: &[ExcludedKey],
         span: Span,
     ) -> Result<u8, JsError> {
+        // The second largest size, since most patterns leave only a few properties.
+        // Both objects would otherwise need a second allocation for the first one.
+        const ROOM: u16 = 2 << 14;
         let rest = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::NewObject, rest, 0, span);
+        self.emit_abx(Opcode::NewObject, rest, ROOM, span);
         let mark = self.temp_mark();
         let mut payload = u32::from(source);
         if !excluded.is_empty() {
             // A pattern can exclude more names than fit in a register window.
             // This private set only needs own keys, so each key doubles as its value.
             let set = self.alloc_temp(span)?;
-            self.emit_abx(Opcode::NewObject, set, 0, span);
+            self.emit_abx(Opcode::NewObject, set, ROOM, span);
             let literal = self.alloc_temp(span)?;
             for item in excluded {
                 let key = match *item {
