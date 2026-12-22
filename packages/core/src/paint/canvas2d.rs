@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f64::consts;
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use kurbo::{
     Affine, Arc as KurboArc, BezPath, Cap, Join, ParamCurveNearest, PathEl, PathSeg, Point, Rect,
@@ -2263,57 +2263,44 @@ fn path_contains_point(path: &BezPath, p: Point, even_odd: bool) -> bool {
     });
 }
 
-static UNPREMULTIPLY: LazyLock<Box<[[u8; 256]]>> = LazyLock::new(|| {
-    (0..256u32)
-        .map(|a| {
-            let mut row = [0u8; 256];
-            for c in 0..256u32 {
-                row[c as usize] = if a == 0 || a == 255 {
-                    c as u8
-                } else {
-                    ((c * 255 + a / 2) / a).min(255) as u8
-                };
-            }
-            row
-        })
-        .collect()
-});
+/// Raises a quotient just enough that a tie rounds up; other results are at least 7e-6 away.
+const TIES_UP: f32 = 1.0 + 1.0 / (1u32 << 20) as f32;
+/// Adding 2^23 to a smaller `f32` rounds it to an integer, held in the low mantissa bits.
+const ROUND_TO_MANTISSA: f32 = (1u32 << 23) as f32;
 
-fn unpremultiply_with(table: &[[u8; 256]], px: PremulRgba8) -> [u8; 4] {
-    let row = &table[px.a as usize];
-    [
-        row[px.r as usize],
-        row[px.g as usize],
-        row[px.b as usize],
-        px.a,
-    ]
+#[inline(always)]
+fn unpremultiply_channel(c: u32, scale: f32) -> u32 {
+    let value = c as f32 * scale;
+    // Not `f32::min`: its NaN rule keeps wasm from using one vector instruction.
+    let value = if value < 255.0 { value } else { 255.0 };
+    (value + ROUND_TO_MANTISSA).to_bits() & 0xff
 }
 
+/// `c * 255 / a`, rounded half up and at most 255. Free of tables and branches, so that a loop
+/// over pixels compiles to SIMD.
+#[inline(always)]
 fn unpremultiply(px: PremulRgba8) -> [u8; 4] {
-    unpremultiply_with(&UNPREMULTIPLY, px)
+    let a = u32::from(px.a);
+    let scale = 255.0 * TIES_UP / (if a == 0 { 255 } else { a }) as f32;
+    let px = u32::from_le_bytes([px.r, px.g, px.b, px.a]);
+    let r = unpremultiply_channel(px & 0xff, scale);
+    let g = unpremultiply_channel((px >> 8) & 0xff, scale);
+    let b = unpremultiply_channel((px >> 16) & 0xff, scale);
+    (r | (g << 8) | (b << 16) | (a << 24)).to_le_bytes()
 }
 
 fn unpremultiply_into(out: &mut [u8], src: &[PremulRgba8]) {
-    let table: &[[u8; 256]] = &UNPREMULTIPLY;
-    let (out_blocks, out_remainder) = out.as_chunks_mut::<16>();
-    let (src_blocks, src_remainder) = src.as_chunks::<4>();
-    for (out_block, src_block) in out_blocks.iter_mut().zip(src_blocks) {
-        let pass = src_block.iter().all(|p| matches!(p.a, 0 | 255));
-        for (o, p) in out_block.as_chunks_mut::<4>().0.iter_mut().zip(src_block) {
-            o.copy_from_slice(&if pass {
-                [p.r, p.g, p.b, p.a]
-            } else {
-                unpremultiply_with(table, *p)
-            });
+    let out = out.as_chunks_mut::<4>().0;
+    for (out, src) in out.chunks_mut(16).zip(src.chunks(16)) {
+        if src.iter().all(|p| matches!(p.a, 0 | 255)) {
+            for (o, p) in out.iter_mut().zip(src) {
+                *o = [p.r, p.g, p.b, p.a];
+            }
+        } else {
+            for (o, p) in out.iter_mut().zip(src) {
+                *o = unpremultiply(*p);
+            }
         }
-    }
-    for (o, p) in out_remainder
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src_remainder)
-    {
-        o.copy_from_slice(&unpremultiply_with(table, *p));
     }
 }
 
@@ -3389,7 +3376,7 @@ mod encode_png_tests {
     }
 
     #[test]
-    fn unpremultiply_table_matches_rounded_division() {
+    fn unpremultiply_matches_rounded_division() {
         for a in 0..=255u8 {
             for c in 0..=255u8 {
                 let want = if a == 0 || a == 255 {
