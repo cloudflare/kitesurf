@@ -230,14 +230,13 @@ impl<'a> LayoutCtx<'a> {
             .get(box_id)
             .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
         let exclusions_before = exclusions.len();
-        let exclusions_empty = exclusions_before == 0;
+        let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
         let cache_hash = self.cache_hash(box_id, style_id, space);
         let style_changed =
             self.cache_enabled && self.box_style_changed(box_id, node_id, style_id, cache_hash);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
-        let clean = exclusions_empty
+        let clean = clear_of_floats
             && self.cache_enabled
-            && !self.suppress_cache
             && !invalidate_descendants
             && self.doc.is_some_and(|doc| self.is_clean(doc, box_id));
         if clean {
@@ -310,7 +309,7 @@ impl<'a> LayoutCtx<'a> {
         let added_uncontained_floats = exclusions.len() > exclusions_before;
         if self.cache_enabled
             && !self.suppress_cache
-            && exclusions_empty
+            && clear_of_floats
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
@@ -386,7 +385,7 @@ impl<'a> LayoutCtx<'a> {
         if entry.style_id != style_id.0 {
             return None;
         }
-        self.try_reuse_cached(prev, entry, space)
+        self.try_reuse_cached(prev, box_id, entry, space)
     }
 
     fn box_style_changed(
@@ -434,6 +433,7 @@ impl<'a> LayoutCtx<'a> {
     fn try_reuse_cached(
         &mut self,
         prev: &FragmentTree,
+        box_id: BoxId,
         entry: LayoutCacheEntry,
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
@@ -444,8 +444,12 @@ impl<'a> LayoutCtx<'a> {
                 .get(prev_id)
                 .and_then(|fragment| fragment.node_id)
                 .is_some_and(|node| prev.fragments_for_node(node).len() > 1);
-            prev.get(prev_id).is_some()
-                && !sliced
+            // An entry used earlier in this pass points into the new tree instead.
+            prev.get(prev_id).is_some_and(|fragment| {
+                fragment.box_id == box_id
+                    && fragment.border_rect.width == entry.width
+                    && fragment.border_rect.height == entry.height
+            }) && !sliced
                 && !evicted_in_band
                 && entry.flags & CACHE_FLAG_UNRESOLVED_OOF == 0
                 && entry.flags
@@ -457,9 +461,12 @@ impl<'a> LayoutCtx<'a> {
         }
         let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
         let (root, mapping) = self.fragments.copy_subtree_from(prev, prev_id)?;
-        for (old, new) in &mapping {
-            if let Some(src) = prev.get(*old) {
-                self.cache.remap_fragment(src.box_id, *old, *new);
+        // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
+        if !self.suppress_cache {
+            for (old, new) in &mapping {
+                if let Some(src) = prev.get(*old) {
+                    self.cache.remap_fragment(src.box_id, *old, *new);
+                }
             }
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;

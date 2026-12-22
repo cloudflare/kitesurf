@@ -119,6 +119,12 @@ impl ExclusionSpace {
     pub fn is_empty(&self) -> bool {
         self.floats.is_empty()
     }
+    /// Whether every float ends at or above `offset` and stays there, so that none of them can
+    /// touch a box that starts at `offset`.
+    pub fn ends_above(&self, offset: f32) -> bool {
+        self.floats.is_empty()
+            || (self.open_from == self.floats.len() && self.max_float_block_end() <= offset)
+    }
     /// Return the number of tracked floats.
     pub fn len(&self) -> usize {
         self.floats.len()
