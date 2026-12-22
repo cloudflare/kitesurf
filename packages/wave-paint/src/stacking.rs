@@ -130,6 +130,7 @@ pub fn build_stacking_plan_with_elliptical_radii(
     build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn build_stacking_plan_with_context(
     tree: &FragmentTree,
     scroll: &ScrollState,

@@ -34,11 +34,11 @@ static NEXT_CHECK: AtomicUsize = AtomicUsize::new(0);
 // write to `TRIGGER` keeps it in sync.
 static REARM: AtomicBool = AtomicBool::new(false);
 
-#[cfg(ks_boa_counts)]
+#[cfg(any(ks_boa_counts, hotpath_wasm))]
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(ks_boa_counts)]
+#[cfg(any(ks_boa_counts, hotpath_wasm))]
 static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(ks_boa_counts)]
+#[cfg(any(ks_boa_counts, hotpath_wasm))]
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(ks_boa_counts)]
@@ -48,6 +48,12 @@ pub(crate) fn take_counts() -> [(&'static str, u64); 3] {
         ("reallocations", REALLOCATIONS.swap(0, Relaxed) as u64),
         ("requested_bytes", REQUESTED.swap(0, Relaxed) as u64),
     ]
+}
+
+#[cfg(hotpath_wasm)]
+pub(crate) fn alloc_counters() -> [u64; 3] {
+    let requests = ALLOCATIONS.load(Relaxed) + REALLOCATIONS.load(Relaxed);
+    [requests, REQUESTED.load(Relaxed), LIVE.load(Relaxed)].map(|value| value as u64)
 }
 
 struct SlabCell(UnsafeCell<Slabs>);
@@ -191,7 +197,7 @@ unsafe impl GlobalAlloc for SwapAlloc {
 
     #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        #[cfg(ks_boa_counts)]
+        #[cfg(any(ks_boa_counts, hotpath_wasm))]
         {
             REALLOCATIONS.fetch_add(1, Relaxed);
             REQUESTED.fetch_add(new_size, Relaxed);
@@ -228,7 +234,7 @@ unsafe impl GlobalAlloc for SwapAlloc {
 #[inline(always)]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
-    #[cfg(ks_boa_counts)]
+    #[cfg(any(ks_boa_counts, hotpath_wasm))]
     {
         ALLOCATIONS.fetch_add(1, Relaxed);
         REQUESTED.fetch_add(size, Relaxed);

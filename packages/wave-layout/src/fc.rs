@@ -12,6 +12,7 @@ pub mod fragmentation;
 pub mod grid;
 pub mod inline;
 mod inline_block_baseline;
+pub(crate) mod measure_cache;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;
@@ -60,7 +61,6 @@ pub struct LayoutCtx<'a> {
     pub oof_candidates: Vec<OofCandidate>,
     pub first_line_sources:
         rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
-    probes: rustc_hash::FxHashMap<(BoxId, u64), probe::Probed>,
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
@@ -95,7 +95,6 @@ impl<'a> LayoutCtx<'a> {
             cache_misses: 0,
             oof_candidates: Vec::new(),
             first_line_sources: rustc_hash::FxHashMap::default(),
-            probes: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,
@@ -143,8 +142,46 @@ impl<'a> LayoutCtx<'a> {
         self.measure_intrinsic(box_id, &space)
     }
 
+    fn cache_hash(&self, box_id: BoxId, style_id: StyleId, space: &ConstraintSpace) -> u64 {
+        let style_hash = self.boxes.style_hash(style_id);
+        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
+            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
+        });
+        combine_cache_hash(
+            combine_cache_hash(space.layout_cache_hash(), style_hash),
+            first_line_hash,
+        )
+    }
+
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let Some(node) = self.boxes.get(box_id) else {
+            return IntrinsicSizes::default();
+        };
+        if matches!(node.kind, BoxKind::Text | BoxKind::Replaced) {
+            return self.measure_intrinsic_uncached(box_id, space);
+        }
+        let hash = self.cache_hash(box_id, node.style_id, space);
+        if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, hash) {
+            return sizes;
+        }
+        #[cfg(test)]
+        {
+            self.cache.measures.misses += 1;
+        }
+        let sizes = self.measure_intrinsic_uncached(box_id, space);
+        self.cache.measures.insert_intrinsic(box_id, hash, sizes);
+        sizes
+    }
+
+    /// Measure `box_id` without consulting the cross-pass measurement cache.
+    #[inline(never)]
+    fn measure_intrinsic_uncached(
+        &mut self,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+    ) -> IntrinsicSizes {
         let Some(node) = self.boxes.get(box_id) else {
             return IntrinsicSizes::default();
         };
@@ -195,26 +232,14 @@ impl<'a> LayoutCtx<'a> {
             .get(box_id)
             .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
         let exclusions_before = exclusions.len();
-        let exclusions_empty = exclusions_before == 0;
-        let style_hash = self.boxes.style_hash(style_id);
-        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
-            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
-        });
-        let cache_hash = combine_cache_hash(
-            combine_cache_hash(space.layout_cache_hash(), style_hash),
-            first_line_hash,
-        );
+        let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
+        let cache_hash = self.cache_hash(box_id, style_id, space);
         let style_changed = self.cache_enabled && self.box_style_changed(node_id);
         let invalidate_descendants = self.invalidate_descendant_cache || style_changed;
-        let clean = exclusions_empty
+        let clean = clear_of_floats
             && self.cache_enabled
-            && !self.suppress_cache
             && !invalidate_descendants
-            && node_id.is_some_and(|node| {
-                self.doc.is_some_and(|doc| {
-                    !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node)
-                })
-            });
+            && self.doc.is_some_and(|doc| self.is_clean(doc, box_id));
         if clean {
             if let Some(root) = self.try_cache_hit(box_id, cache_hash, space) {
                 return root;
@@ -290,7 +315,7 @@ impl<'a> LayoutCtx<'a> {
         let added_uncontained_floats = exclusions.len() > exclusions_before;
         if self.cache_enabled
             && !self.suppress_cache
-            && exclusions_empty
+            && clear_of_floats
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
             let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
@@ -337,6 +362,15 @@ impl<'a> LayoutCtx<'a> {
         }
         self.invalidate_descendant_cache = prev_invalidate;
         frag_id
+    }
+
+    /// Whether nothing in the box needs layout. A box without a node of its own is as clean as
+    /// the boxes in it.
+    fn is_clean(&self, doc: &wave_dom::Document, box_id: BoxId) -> bool {
+        match self.boxes.get(box_id).and_then(|node| node.node_id) {
+            Some(node) => !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node),
+            None => self.boxes.children(box_id).all(|child| self.is_clean(doc, child)),
+        }
     }
 
     fn try_cache_hit(
@@ -409,9 +443,12 @@ impl<'a> LayoutCtx<'a> {
         }
         let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
         let (root, mapping) = self.fragments.copy_subtree_from(prev, prev_id)?;
-        for (old, new) in &mapping {
-            if let Some(src) = prev.get(*old) {
-                self.cache.remap_fragment(src.box_id, *old, *new);
+        // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
+        if !self.suppress_cache {
+            for (old, new) in &mapping {
+                if let Some(src) = prev.get(*old) {
+                    self.cache.remap_fragment(src.box_id, *old, *new);
+                }
             }
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;

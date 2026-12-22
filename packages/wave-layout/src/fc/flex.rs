@@ -226,6 +226,7 @@ fn non_pct_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSiz
 
 /// Lay out a flex container and its in-flow children into fragments.
 #[rustfmt::skip]
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()) };

@@ -536,6 +536,7 @@ impl DisplayListBuilder {
 
     /// Paint with host-supplied resources for replaced elements and backgrounds.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn paint_document_with_resources<S: PaintSink>(
         &mut self,
         doc: &Document,

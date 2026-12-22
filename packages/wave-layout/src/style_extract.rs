@@ -898,6 +898,31 @@ impl BoxStyle {
         self.font_families.feature_settings()
     }
 
+    /// Hash of every field that decides which font a piece of text gets.
+    pub fn font_choice_key(&self) -> u64 {
+        use wave_text::font_choice::fnv1a;
+        let (slant, degrees) = match self.font_style {
+            FontStyle::Normal => (0, 0.0),
+            FontStyle::Italic => (1, 0.0),
+            FontStyle::Oblique(degrees) => (2, degrees),
+        };
+        let mut key = fnv1a(
+            0xcbf2_9ce4_8422_2325,
+            [slant, self.generic_family as u8].into_iter(),
+        );
+        for value in [degrees, self.font_weight, self.font_stretch] {
+            key = fnv1a(key, value.to_bits().to_le_bytes().into_iter());
+        }
+        for family in self.font_families.iter() {
+            key = match family {
+                // No UTF-8 name contains 0xff.
+                FontFamilyEntry::Named(name) => fnv1a(key, name.bytes().chain([0xff])),
+                FontFamilyEntry::Generic(generic) => fnv1a(key, [0xfe, *generic as u8].into_iter()),
+            };
+        }
+        key
+    }
+
     /// Whether the element has any transform, translate, rotate, or scale.
     #[inline]
     pub fn has_transform(&self) -> bool {
@@ -2107,6 +2132,25 @@ pub fn paints_own_box(cv: &ComputedValues) -> bool {
         return true;
     }
     !cv.get_effects().box_shadow.0.is_empty()
+}
+
+/// Whether the element generates no box, without extracting its whole style.
+pub fn is_display_none(cv: &ComputedValues) -> bool {
+    display_mode(cv.get_box().display) == DisplayMode::None
+}
+
+fn is_inline(cv: &ComputedValues) -> bool {
+    display_mode(cv.get_box().display) == DisplayMode::Inline
+}
+
+/// Whether an inline element has a filter, even one that changes no pixels.
+pub(crate) fn is_filtered_inline(cv: &ComputedValues) -> bool {
+    let effects = cv.get_effects();
+    (!effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()) && is_inline(cv)
+}
+
+pub(crate) fn is_relative_inline(cv: &ComputedValues) -> bool {
+    cv.get_box().position == PositionProperty::Relative && is_inline(cv)
 }
 
 /// Extract concrete layout style values from a Stylo computed style.

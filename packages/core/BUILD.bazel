@@ -37,6 +37,13 @@ _WAVE_DEPS = [
     for cfg in ["ks_boa_counts", "ks_boa_phases"]
 ]
 
+# Compiles the probes of the Wave crates too, which the plain platform leaves out.
+platform(
+    name = "hotpath_wasm",
+    flags = ["--//scripts/hotpath:wasm=True"],
+    parents = ["//bazel/rust:wasm32_unwind"],
+)
+
 [
     rust_shared_library(
         name = name,
@@ -59,7 +66,7 @@ _WAVE_DEPS = [
     )
     for name, platform, cfg in [
         ("kitesurf_core", "//bazel/rust:wasm32_unwind", ""),
-        ("kitesurf_core_hotpath", "//bazel/rust:wasm32_unwind", "hotpath_wasm"),
+        ("kitesurf_core_hotpath", ":hotpath_wasm", "hotpath_wasm"),
         ("kitesurf_core_memprof", "//bazel/rust:wasm32_memprof", ""),
         ("kitesurf_core_counts", ":ks_boa_counts", "ks_boa_counts"),
         ("kitesurf_core_phases", ":ks_boa_phases", "ks_boa_phases"),

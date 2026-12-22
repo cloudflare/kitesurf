@@ -223,6 +223,7 @@ impl LayoutEngine {
     }
 
     /// Incremental layout pass that preserves clean subtrees and clears layout damage.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_document_incremental(
         &mut self,
         doc: &mut Document,
@@ -236,6 +237,7 @@ impl LayoutEngine {
         &self.fragments
     }
 
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn layout_pass(
         &mut self,
         doc: &Document,
@@ -271,11 +273,12 @@ impl LayoutEngine {
         let mut needs_boxes =
             structural || viewport_changed || style_epoch_changed || self.boxes.root().is_none();
         if !needs_boxes && reuse_allowed {
-            let restyled = sync_dirty_styles(&mut self.boxes, doc);
+            let restyled = sync_dirty_styles(&mut self.boxes, doc, Some(&text.fonts));
             needs_boxes = restyled.is_none();
             // No key finds the old layouts of a restyled box any more, and piling up they would
             // make the cache evict boxes that did not change.
             for id in restyled.into_iter().flatten() {
+                self.cache.prepared.forget_around(&self.boxes, id);
                 self.cache.invalidate_box(id);
             }
         }
@@ -322,6 +325,8 @@ impl LayoutEngine {
         let mut exclusions = ExclusionSpace::new();
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);
+        let has_measured = !self.cache.prepared.is_empty();
+        self.cache.measures.begin_pass(&self.boxes, doc, has_measured);
         let (root_frag, hits, misses) = {
             let boxes = &self.boxes;
             let fragments = &mut self.fragments;
@@ -340,6 +345,7 @@ impl LayoutEngine {
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
+        self.cache.prepared.end_pass();
         self.fragments.set_root(root_frag);
         round_grid::round_tree(
             &mut self.fragments,
@@ -477,6 +483,7 @@ impl LayoutEngine {
     }
 
     /// Re-shape evicted inline blocks that intersect the current visible band.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn ensure_visible_inline_shaped(
         &mut self,
         doc: &Document,
@@ -1603,7 +1610,7 @@ mod tests {
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
-        assert_eq!(engine.last_cache_hits(), 59, "clean list items are reused");
+        assert_eq!(engine.last_cache_hits(), 60, "clean boxes are reused");
         let measured = crate::fc::MARKER_STRUTS.with(|count| count.get());
         assert_eq!(measured, 1, "only the edited item measures its marker");
         assert_items_match_fresh(&doc, &engine, &["i0", "i29", "i30", "i31", "i59"]);
@@ -2244,7 +2251,7 @@ mod tests {
         markup5ever::LocalName::from("style")
     }
 
-    fn incremental_layout(html: &str) -> (Document, TextContext, LayoutEngine) {
+    pub(crate) fn incremental_layout(html: &str) -> (Document, TextContext, LayoutEngine) {
         let mut doc = Document::from_html(html);
         doc.resolve_styles();
         let mut text = TextContext::new();

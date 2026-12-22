@@ -1,0 +1,127 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The attributes that style sheets read with `attr()`.
+
+use markup5ever::LocalName;
+
+/// Attribute names found in `attr()`, so that changing any other attribute keeps the boxes.
+/// Names are never removed: a sheet that is gone only costs an extra rebuild.
+#[derive(Clone, Debug, Default)]
+pub struct AttrReferences {
+    /// Lower case, as HTML attribute names are compared.
+    names: Vec<Box<str>>,
+    /// Some reference is not a plain name, so it may read any attribute.
+    any: bool,
+}
+
+impl AttrReferences {
+    /// Find the references in the text of a style sheet. Comments and strings are not skipped,
+    /// so this can find too many, never too few.
+    pub(crate) fn in_css(css: &str) -> Self {
+        let mut found = Self::default();
+        let bytes = css.as_bytes();
+        for (start, _) in css.match_indices('(') {
+            let is_attr = start
+                .checked_sub(4)
+                .is_some_and(|at| bytes[at..start].eq_ignore_ascii_case(b"attr"));
+            if is_attr {
+                found.add(&css[start + 1..]);
+            }
+        }
+        found
+    }
+
+    /// Add the name at the start of `arguments`, the text after `attr(`.
+    fn add(&mut self, arguments: &str) {
+        let arguments = arguments.trim_start();
+        let is_name = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') || !ch.is_ascii();
+        let end = arguments.find(|ch| !is_name(ch)).unwrap_or(arguments.len());
+        // An escape, a namespace, a comment or a function such as `var()` follows no plain name.
+        let is_plain = arguments[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_ascii_whitespace() || matches!(ch, ')' | ','));
+        if end == 0 || !is_plain {
+            self.any = true;
+            return;
+        }
+        let name = arguments[..end].to_ascii_lowercase().into_boxed_str();
+        if !self.names.contains(&name) {
+            self.names.push(name);
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.any |= other.any;
+        for name in other.names {
+            if !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.any && self.names.is_empty()
+    }
+
+    pub(crate) fn may_name(&self, attr: &LocalName) -> bool {
+        self.any || self.names.iter().any(|name| name.eq_ignore_ascii_case(attr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::NamespaceId;
+    use crate::{Damage, Document};
+
+    #[test]
+    fn plain_names_are_told_apart_and_anything_else_may_name_every_attribute() {
+        let names = |css: &str, attr: &str| {
+            AttrReferences::in_css(css).may_name(&LocalName::from(attr))
+        };
+        for css in [
+            "a::after{content:attr(data-tip)}",
+            "a::after{content:ATTR( Data-Tip )}",
+            "a::after{content:attr(data-tip, 'none')}",
+            "a::after{content:attr(data-tip type(<length>))}",
+            "a::after{content:'x' attr(title) attr(data-tip",
+        ] {
+            assert!(names(css, "data-tip"), "{css}");
+            assert!(!names(css, "class"), "{css}");
+        }
+        for css in [
+            "a::after{content:attr(\\64 ata-tip)}",
+            "a::after{content:attr(data\\-tip)}",
+            "a::after{content:attr(svg|href)}",
+            "a::after{content:attr(/**/data-tip)}",
+            "a::after{content:attr(data-/**/tip)}",
+            "a::after{content:attr(var(--name))}",
+            "a::after{content:attr(",
+        ] {
+            assert!(names(css, "class"), "{css}");
+        }
+        for css in ["", "a{color:red}", "a[attr]{color:red}", "a{width:calc(1px)}"] {
+            assert!(AttrReferences::in_css(css).is_empty(), "{css}");
+        }
+    }
+
+    #[test]
+    fn only_a_referenced_attribute_rebuilds_generated_content() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>p::after{content:attr(data-tip)}</style><p data-tip=a>x</p>",
+        );
+        doc.resolve_styles();
+        let p = doc.query_selector(doc.root(), "p").ok().flatten().expect("p");
+        for (attr, expected) in [("title", false), ("data-tip", true)] {
+            let _ = doc.take_damage();
+            doc.set_attr(p, LocalName::from(attr), NamespaceId::None, None, "b");
+            assert_eq!(doc.damage().contains(Damage::COUNTERS), expected, "set {attr}");
+            let _ = doc.take_damage();
+            doc.remove_attr(p, &LocalName::from(attr), NamespaceId::None);
+            assert_eq!(doc.damage().contains(Damage::COUNTERS), expected, "remove {attr}");
+        }
+    }
+}

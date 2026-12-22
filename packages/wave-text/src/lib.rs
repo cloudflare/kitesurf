@@ -9,6 +9,7 @@
 pub mod bidi_segment;
 pub mod eviction;
 pub mod first_letter;
+pub mod font_choice;
 pub mod fonts;
 pub mod shape;
 
@@ -91,6 +92,7 @@ impl EvictionPolicy {
 pub struct TextContext {
     pub fonts: FontRegistry,
     pub shaper: Shaper,
+    pub font_choices: font_choice::FontChoices,
     policy: EvictionPolicy,
 }
 

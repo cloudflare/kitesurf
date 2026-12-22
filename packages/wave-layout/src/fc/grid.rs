@@ -494,6 +494,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
 }
 
 /// Lay out a grid container and its in-flow children into fragments.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let Some(container) = ctx.boxes.get(id) else {
         return ctx.layout_child(id, space, &mut ExclusionSpace::new());

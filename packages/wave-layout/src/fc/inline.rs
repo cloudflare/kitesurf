@@ -9,6 +9,9 @@ pub mod first_line;
 
 #[rustfmt::skip]
 mod inner {
+mod prepared;
+pub(crate) use prepared::PreparedInlines;
+use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{BaselineShift, BoxExtents, LineExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -32,89 +35,22 @@ use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{extract_box_style, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
+use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
+use wave_text::font_choice::FontChoices;
 pub(super) const FIT_SLACK: f32 = 1e-3;
 type NodeId = wave_dom::NodeId;
 
-const FONT_CACHE_SLOTS: usize = 256;
-const FONT_CACHE_NONE: u32 = u32::MAX - 1;
-const FONT_SLOT_EMPTY: u64 = u64::MAX;
-
-#[derive(Clone, Copy)]
-struct AsciiFontSlot { key: u64, style_id: u32, font: u32, weight: f32 }
-
-/// Fixed cache of per-style font resolutions, boxed to keep stack frames small.
-struct AsciiFontCache {
-    generation: u32,
-    len: usize,
-    slots: Box<[AsciiFontSlot; FONT_CACHE_SLOTS]>,
-}
-
-impl Default for AsciiFontCache {
-    #[cold]
-    #[inline(never)]
-    fn default() -> Self {
-        Self {
-            generation: u32::MAX,
-            len: usize::MAX,
-            slots: Box::new([AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 }; FONT_CACHE_SLOTS]),
-        }
+/// `resolve_style_font_text` through the choices kept in the text context. `font_key` is the
+/// style's `font_choice_key`, which the caller computes once for many pieces of text.
+#[inline]
+fn choose_font(choices: &mut FontChoices, fonts: &wave_text::fonts::FontRegistry, font_key: u64, style: &BoxStyle, text: &str, language: Option<&str>) -> Option<(FontId, f32)> {
+    if fonts.is_empty() {
+        return None;
     }
-}
-
-impl AsciiFontCache {
-    #[inline]
-    fn sync(&mut self, fonts: &wave_text::fonts::FontRegistry) {
-        let gen = fonts.generation();
-        let len = fonts.len();
-        if self.generation != gen || self.len != len {
-            self.generation = gen;
-            self.len = len;
-            self.clear_slots();
-        }
-    }
-
-    #[inline]
-    fn clear_slots(&mut self) {
-        self.slots.fill(AsciiFontSlot { key: FONT_SLOT_EMPTY, style_id: u32::MAX, font: FONT_CACHE_NONE, weight: 0.0 });
-    }
-
-    #[inline]
-    fn resolve(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, ch: Option<char>) -> Option<FontId> {
-        self.resolve_font(fonts, style_id, style, ch).map(|(font, _)| font)
-    }
-
-    #[inline]
-    fn resolve_font(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, ch: Option<char>) -> Option<(FontId, f32)> {
-        let mut buf = [0u8; 4];
-        let text: &str = match ch {
-            Some(c) => &*c.encode_utf8(&mut buf),
-            None => "",
-        };
-        self.resolve_text(fonts, style_id, style, text, None)
-    }
-
-    #[inline]
-    fn resolve_text(&mut self, fonts: &wave_text::fonts::FontRegistry, style_id: StyleId, style: &BoxStyle, text: &str, language: Option<&str>) -> Option<(FontId, f32)> {
-        if fonts.is_empty() {
-            return None;
-        }
-        if fonts.len() == 1 {
-            return resolve_style_font_text(fonts, style, text, language).map(|resolved| (resolved.id, resolved.weight));
-        }
-        let key = cluster_cache_key(style_id, text, language);
-        let index = (key as usize) & (FONT_CACHE_SLOTS - 1);
-        let slot = self.slots[index];
-        if slot.key == key && slot.style_id == style_id.0 {
-            return if slot.font == FONT_CACHE_NONE { None } else { FontId::from_index(slot.font).map(|font| (font, slot.weight)) };
-        }
-        let resolved = resolve_style_font_text(fonts, style, text, language);
-        let font = resolved.map(|resolved| resolved.id);
-        let weight = resolved.map_or(style.font_weight, |resolved| resolved.weight);
-        self.slots[index] = AsciiFontSlot { key, style_id: style_id.0, font: font.map_or(FONT_CACHE_NONE, FontId::index), weight };
-        font.map(|font| (font, weight))
-    }
+    choices.get_or_resolve(font_key, text, language, || {
+        resolve_style_font_text(fonts, style, text, language).map(|resolved| (resolved.id, resolved.weight))
+    })
 }
 
 #[cold]
@@ -127,6 +63,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, cut_start: bool, before: f32, plain: bool, counts_up: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
+#[derive(Clone)]
 struct RelativeOwner {
     style_id: StyleId,
     offset_y: f32,
@@ -157,7 +94,6 @@ struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, continue
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
-    ascii_font_cache: AsciiFontCache,
     pub(super) collapsed_buf: String,
     text_pieces: Vec<TextPiece>,
     /// Start in `collapsed_buf` and offset in its node of each text that does not begin its node,
@@ -206,6 +142,9 @@ pub struct InlineScratch {
     pub(super) dom_styles: Vec<BoxStyle>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
     central_baseline: bool,
+    size_use: SizeUse,
+    /// Words that `overflow-wrap: anywhere` may break inside, by item index, ascending.
+    breakable: Vec<(u32, Clusters)>,
     pub(super) first_line: Option<FirstLineRun>,
     pub(super) first_line_break_inserted: bool,
     pub(super) first_line_styles: FxHashMap<NodeId, StyleId>,
@@ -255,9 +194,10 @@ impl InlineScratch {
         self.active_spans.clear();
         self.relative_owners.clear();
         self.relative_line_owners.clear();
-        self.ascii_font_cache.clear_slots();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
+        self.size_use = SizeUse::default();
+        self.breakable.clear();
         self.first_line = None;
         self.first_line_break_inserted = false;
         self.first_line_styles.clear();
@@ -533,11 +473,11 @@ struct ShapeInput<'a> {
     source: &'a str,
     node_id: Option<NodeId>,
     style: &'a BoxStyle,
-    style_id: StyleId,
+    font_key: u64,
     level: u8,
     trim: usize,
     fonts: &'a wave_text::fonts::FontRegistry,
-    font_cache: &'a mut AsciiFontCache,
+    font_choices: &'a mut FontChoices,
     font_generation: u32,
     is_vertical: bool,
     shaper: &'a mut wave_text::shape::Shaper,
@@ -585,6 +525,7 @@ struct LineRenderInput<'a> {
 }
 
 /// Measure an inline formatting context's min-content and max-content sizes.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
     let boxes = ctx.boxes;
     let Some(style) = boxes.style(box_id) else { return IntrinsicSizes::default() };
@@ -619,8 +560,13 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
-    collect(ctx, box_id, space, None, &mut s);
-    shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
+    if ctx.first_line_sources.contains_key(&box_id) {
+        collect(ctx, box_id, space, None, &mut s);
+        shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
+    } else {
+        let key = ContentKey { mode: space.writing_mode, quirks: space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, basis, relative_block: None, available: None };
+        prepare(ctx, box_id, space, key, &mut s);
+    }
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;
     if let Some(node) = boxes.get(box_id) {
@@ -664,7 +610,7 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
         }
         s.items[idx] = Item::Atomic(atom);
     }
-    let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, indent, allow_wrap);
+    let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, &s.breakable, indent, allow_wrap);
     if style.has_inline_size_containment() {
         let intrinsic = style.contain_intrinsic_inline(mode);
         result.min_content = intrinsic;
@@ -730,6 +676,7 @@ fn quirks_fill_block(
     Some((basis - edges.margin_logical.block_start - edges.margin_logical.block_end - pb_block).max(0.0))
 }
 /// Lay out an inline formatting context into line fragments.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
     let boxes = ctx.boxes;
     let Some(root) = boxes.get(box_id) else { return ctx.layout_child(box_id, space, exclusions) };
@@ -965,10 +912,11 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             ..base_line
         });
         collect(ctx, box_id, &child_space, relative_block, &mut s);
+        shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     } else {
-        collect(ctx, box_id, &child_space, relative_block, &mut s);
+        let key = ContentKey { mode, quirks: child_space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, basis: inline.max(0.0), relative_block, available: Some(inline) };
+        prepare(ctx, box_id, &child_space, key, &mut s);
     }
-    shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
         let (id, owner, base, bidi_offset, (offset_x, offset_y), is_float) = match s.items[idx] {
             Item::Pending(id, owner, base, bidi_offset, offset) => (id, owner, base, bidi_offset, offset, false),
@@ -1434,6 +1382,7 @@ fn same_font_box(fonts: &wave_text::fonts::FontRegistry, a: &BoxStyle, b: &BoxSt
     alike || style_font_box(fonts, a) == style_font_box(fonts, b)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
     let style_id = ctx.boxes.get(root).map(|box_node| box_node.style_id);
     let (open, close) = root_bidi_wrap(ctx, root);
@@ -1551,6 +1500,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let style_id = first_line_style_at(ctx, s, node.node_id, original_style, offset);
                 let effective_style = (style_id != original_style).then(|| style_by_id(ctx.boxes, &s.dom_styles, style_id).clone());
                 let node_style = effective_style.as_ref().unwrap_or(node_style);
+                s.size_use.basis |= uses_basis(node_style);
                 let (rx, ry) = relative_inline_offset(node_style, basis, relative_block);
                 let (rx, ry) = if space.writing_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
@@ -1640,14 +1590,14 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
         if Some(anc) == root_node { break; }
         current = flat_parent(doc, anc);
         if doc.element(anc).is_none() { continue; }
-        let Some(style) = doc.with_computed_style(anc, extract_box_style) else { continue };
-        if style.display != DisplayMode::Inline { continue; }
         // A filter establishes a containing block even when its pixels are unchanged.
         // Relative positioning alone only captures absolutely positioned descendants.
-        let filtered = style.has_filter() || style.has_backdrop_filter();
-        if !filtered && (fixed || style.position != PositionKind::Relative) { continue; }
+        let owns = doc.with_computed_style(anc, |cv| {
+            is_filtered_inline(cv) || (!fixed && is_relative_inline(cv))
+        });
+        if owns != Some(true) { continue; }
         if !s.relative_owners.contains_key(&anc) {
-            let sid = resolve_dom_style(doc, ctx.boxes, s, anc).unwrap_or_else(|| s.push_dom_style(ctx.boxes, style));
+            let sid = resolve_dom_style(doc, ctx.boxes, s, anc)?;
             s.relative_owners.insert(anc, RelativeOwner::new(sid));
         }
         return Some(anc);
@@ -1655,6 +1605,11 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
     None
 }
 
+fn uses_basis(style: &BoxStyle) -> bool {
+    style.position == PositionKind::Relative
+        || style.margin.iter().any(|value| value.has_percentage())
+        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+}
 fn relative_inline_offset(style: &BoxStyle, basis: f32, block_basis: Option<f32>) -> (f32, f32) {
     if style.position != PositionKind::Relative { return (0.0, 0.0); }
     let [top, right, bottom, left] = style.inset;
@@ -1855,6 +1810,7 @@ fn collect_direct_dom(
                 } else {
                     sid
                 };
+                s.size_use.basis |= uses_basis(style_by_id(ctx.boxes, &s.dom_styles, sid));
                 let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
                 let (display, direction, rx, ry, base, start, end, skip_edges) = {
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
@@ -2048,12 +2004,14 @@ fn push_bidi_marker_parts(s: &mut InlineScratch, start: u32, len: u32, is_vertic
     (part_start, part_len)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: bool, available: Option<f32>, root_plaintext: bool, base_rtl: bool) {
     let boxes = ctx.boxes;
     let doc = ctx.doc;
     let fonts = &ctx.text.fonts;
     resolve_paragraph_bidi(s, root_plaintext, base_rtl);
-    s.ascii_font_cache.sync(fonts);
+    let choices = &mut ctx.text.font_choices;
+    choices.sync(fonts);
     let shaper = &mut ctx.text.shaper;
     let (mut carried, mut next_language) = (None, None);
     for ri in 0..s.raw.len() {
@@ -2079,7 +2037,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 let next = if boundary_break { None } else { joinable_text(boxes, s, ri) };
                 let next = next.map(|next| (next, node_language(doc, next.node_id)));
                 next_language = next.map(|(_, language)| language);
-                carried = shape_text(text, style, boxes, fonts, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -2230,7 +2188,7 @@ fn next_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: Sh
     let next_start = next.start as usize;
     let other = edge_grapheme(joins.flow.get(next_start..next_start + next.len as usize)?, true);
     if !input.shaper.graphemes_interact(params, own, other) { return None; }
-    let resolved = input.font_cache.resolve_text(input.fonts, next.style_id, style, other, language);
+    let resolved = choose_font(input.font_choices, input.fonts, style.font_choice_key(), style, other, language);
     let (font, weight) = resolved.map_or((None, style.font_weight), |(font, weight)| (Some(font), weight));
     let run = joins.levels.partition_point(|run| run.end <= next.start);
     let level = joins.levels.get(run).map_or(0, |run| run.level);
@@ -2403,6 +2361,7 @@ fn shape_text(
     style: &BoxStyle,
     boxes: &BoxTree,
     fonts: &wave_text::fonts::FontRegistry,
+    choices: &mut FontChoices,
     shaper: &mut wave_text::shape::Shaper,
     s: &mut InlineScratch,
     advance_only: bool,
@@ -2415,11 +2374,12 @@ fn shape_text(
 ) -> Option<JoinSpan> {
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
-    let font_generation = s.ascii_font_cache.generation;
+    let font_generation = fonts.generation();
+    let font_key = style.font_choice_key();
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let source_offset = s.source_offset(text.start);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, ascii_font_cache, items, dom_styles, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2483,11 +2443,11 @@ fn shape_text(
                     source,
                     node_id: text.node_id,
                     style,
-                    style_id: text.style_id,
+                    font_key,
                     level: $level,
                     trim,
                     fonts,
-                    font_cache: &mut *ascii_font_cache,
+                    font_choices: &mut *choices,
                     font_generation,
                     is_vertical,
                     shaper: &mut *shaper,
@@ -2543,10 +2503,18 @@ fn shape_text(
         }
         let word_advance = total_advance - hanging;
         let split_overflow = match style.overflow_wrap {
-            OverflowWrap::Anywhere => available.is_none_or(|avail| word_advance > avail),
+            OverflowWrap::Anywhere => available.map_or(advance_only, |avail| word_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
+        if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
+            size_use.widest_word = size_use.widest_word.max(word_advance);
+            size_use.split |= split_overflow;
+            if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
+                let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
+                breakable.push((u32::try_from(items.len()).unwrap_or(u32::MAX), clusters));
+            }
+        }
         if split_overflow
             && segment_chars > 1
             && !source[start..visible_end].chars().all(char::is_whitespace)
@@ -2643,7 +2611,7 @@ fn shape_text(
         if soft_hyphen {
             let hyphen_part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
             let level = single_level.unwrap_or(base_level);
-            if let Some((font, weight)) = ascii_font_cache.resolve_text(fonts, text.style_id, style, "-", language) {
+            if let Some((font, weight)) = choose_font(choices, fonts, font_key, style, "-", language) {
                 let (bytes, face) = fonts.font_data(font).unwrap_or((&[], 0));
                 let params = ShapeRunParams {
                     font_id: FontId::index(font),
@@ -2907,9 +2875,7 @@ fn resolve_piece_font(
 ) -> (Option<FontId>, f32) {
     let transformed = transform_text_for_style(text, input.style, word_start);
     let resolve_text = transformed.as_ref().map_or(text, |(value, _)| value.as_str());
-    let resolved = input
-        .font_cache
-        .resolve_text(input.fonts, input.style_id, input.style, resolve_text, input.language);
+    let resolved = choose_font(input.font_choices, input.fonts, input.font_key, input.style, resolve_text, input.language);
     (
         resolved.map(|(font, _)| font),
         resolved.map_or(input.style.font_weight, |(_, weight)| weight),
@@ -3222,11 +3188,31 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
     let baseline = logical.block + margin_logical.block_end;
     Atomic { fragment: None, size, padding, border, margin, inline: logical.inline, block: logical.block, margin_start: margin_logical.inline_start, margin_end: margin_logical.inline_end, margin_before: margin_logical.block_start, margin_after: margin_logical.block_end, baseline, level: 0, bidi_offset: 0, break_after, valign: style.vertical_align, line_height, offset_x: ox, offset_y: oy, span_owner: None, parent, base: BaselineShift::default(), annotation_over: 0.0, annotation_under: 0.0 }
 }
-fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], indent: f32, wrap: bool) -> IntrinsicSizes {
+/// Widths of the glyph clusters of a word: the pieces it can break into.
+#[derive(Clone, Copy, Default)]
+struct Clusters { first: f32, last: f32, widest: f32 }
+impl Clusters {
+    fn of(parts: &[Part], glyphs: &[ShapedGlyph]) -> Self {
+        let mut found: Option<Self> = None;
+        for part in parts {
+            let start = part.run.glyph_start as usize;
+            let run = glyphs.get(start..start + part.run.glyph_len as usize).unwrap_or(&[]);
+            for cluster in run.chunk_by(|a, b| a.cluster == b.cluster) {
+                let width = cluster.iter().map(|glyph| if part.run.is_vertical { glyph.y_advance } else { glyph.x_advance }).sum::<f32>();
+                let clusters = found.get_or_insert(Self { first: width, last: width, widest: width });
+                clusters.last = width;
+                clusters.widest = clusters.widest.max(width);
+            }
+        }
+        found.unwrap_or_default()
+    }
+}
+fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], breakable: &[(u32, Clusters)], indent: f32, wrap: bool) -> IntrinsicSizes {
+    let mut breakable = breakable.iter().peekable();
     let (mut min, mut max, mut segment, mut line, mut trailing) =
         (0.0f32, 0.0f32, 0.0f32, indent, 0.0f32);
     let (mut first, mut float_run) = (true, 0.0f32);
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         if let Item::Float(index) = item {
             let Some(sizes) = floats.get(*index as usize) else { continue };
             min = min.max(sizes.min_content);
@@ -3235,7 +3221,13 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], inden
         }
         let width = item.width(line, pool);
         line += width;
-        segment += width;
+        if let Some((_, clusters)) = breakable.next_if(|(at, _)| *at as usize == index) {
+            min = min.max(segment + clusters.first + (if first { indent } else { 0.0 })).max(clusters.widest);
+            segment = clusters.last;
+            first = false;
+        } else {
+            segment += width;
+        }
         if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(pool) {
             if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) && !item.keeps_trailing(width) {
                 trailing = item.trailing();
@@ -3333,6 +3325,7 @@ fn para_base_rtl(para_base: &[(u32, bool)], offset: u32) -> bool {
     para_base.get(index.saturating_sub(1)).is_some_and(|(_, rtl)| *rtl)
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, exclusion_container_inline, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby } = input;
     plans.clear();
@@ -4612,15 +4605,16 @@ fn collect_line_oofs(s: &mut InlineScratch, plan: Plan, origin: f32, block: f32,
     }
 }
 fn set_tab_advance(glyphs: &mut [ShapedGlyph], width: f32, vertical: bool) { if let Some(glyph) = glyphs.first_mut() { if vertical { glyph.y_advance = width; } else { glyph.x_advance = width; } } }
+/// `glyphs` may end before `start` where an ellipsis cut the run.
 fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool) {
-    let s = start as usize;
+    let s = (start as usize).min(glyphs.len());
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
 }
 fn justify_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, extra: f32, vertical: bool) {
     if len == 0 { return; }
     let each = extra / len as f32;
-    let s = start as usize;
+    let s = (start as usize).min(glyphs.len());
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance += each; } else { glyph.x_advance += each; } }
 }
@@ -4672,27 +4666,6 @@ fn build_visuals(items: &[Item], pool: &[Part], plan: Plan, align: TextAlign, ex
             _ => {}
         }
     }
-}
-fn cluster_cache_key(style_id: StyleId, text: &str, language: Option<&str>) -> u64 {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in style_id.0.to_le_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(FNV_PRIME);
-    if let Some(language) = language {
-        for byte in language.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
 }
 pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxStyle, value: &str) -> PhysicalSize {
     let fonts = &text.fonts;
@@ -5254,34 +5227,54 @@ mod tests {
         use wave_text::fonts::{FontStyle, GenericFamily};
         let bytes = real_font_bytes("Arimo.ttf");
         let style = BoxStyle { generic_family: GenericFamily::SansSerif, ..BoxStyle::default() };
-        let style_id = StyleId(0);
+        let choose = |cache: &mut FontChoices, fonts: &wave_text::fonts::FontRegistry, ch: char| {
+            cache.sync(fonts);
+            choose_font(cache, fonts, style.font_choice_key(), &style, ch.encode_utf8(&mut [0; 4]), None).map(|(font, _)| font)
+        };
         let direct = |registry: &wave_text::fonts::FontRegistry, ch: char| {
             registry.resolve_detailed(&[], GenericFamily::SansSerif, 400.0, FontStyle::Normal, 100.0, Some(ch)).map(|resolved| resolved.id)
         };
         let empty_registry = wave_text::fonts::FontRegistry::new();
-        let mut empty_cache = AsciiFontCache::default();
-        empty_cache.sync(&empty_registry);
-        assert_eq!(empty_cache.resolve(&empty_registry, style_id, &style, Some('a')), direct(&empty_registry, 'a'));
+        let mut empty_cache = FontChoices::default();
+        assert_eq!(choose(&mut empty_cache, &empty_registry, 'a'), direct(&empty_registry, 'a'));
         let mut single = wave_text::fonts::FontRegistry::new();
         single.register_font_bytes(bytes.clone(), Some("Only"), Vec::new()).expect("font registers");
         single.set_generic_family(GenericFamily::SansSerif, "Only");
-        let mut single_cache = AsciiFontCache::default();
-        single_cache.sync(&single);
+        let mut single_cache = FontChoices::default();
         for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
-            assert_eq!(single_cache.resolve(&single, style_id, &style, Some(ch)), direct(&single, ch), "single char={ch:?}");
+            assert_eq!(choose(&mut single_cache, &single, ch), direct(&single, ch), "single char={ch:?}");
         }
         let mut multi = wave_text::fonts::FontRegistry::new();
         multi.register_font_bytes(bytes.clone(), Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x61, end: 0x61 }]).expect("font registers");
         multi.register_font_bytes(bytes, Some("Sans"), vec![wave_text::fonts::UnicodeRange { start: 0x62, end: 0x62 }]).expect("font registers");
         multi.set_generic_family(GenericFamily::SansSerif, "Sans");
-        let mut cache = AsciiFontCache::default();
-        cache.sync(&multi);
+        let mut cache = FontChoices::default();
         for ch in ['a', 'b', ' ', 'a', 'b', ' '] {
-            assert_eq!(cache.resolve(&multi, style_id, &style, Some(ch)), direct(&multi, ch), "multi char={ch:?}");
+            assert_eq!(choose(&mut cache, &multi, ch), direct(&multi, ch), "multi char={ch:?}");
         }
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some('a')).map(FontId::index), Some(0));
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some('b')).map(FontId::index), Some(1));
-        assert_eq!(cache.resolve(&multi, style_id, &style, Some(' ')).map(FontId::index), None);
+        assert_eq!(choose(&mut cache, &multi, 'a').map(FontId::index), Some(0));
+        assert_eq!(choose(&mut cache, &multi, 'b').map(FontId::index), Some(1));
+        assert_eq!(choose(&mut cache, &multi, ' ').map(FontId::index), None);
+    }
+    #[test] fn font_choices_do_not_leak_between_styles_languages_or_registries() {
+        use wave_text::fonts::GenericFamily;
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut fonts = wave_text::fonts::FontRegistry::new();
+        for name in ["One", "Two"] { fonts.register_font_bytes(bytes.clone(), Some(name), Vec::new()).expect("font registers"); }
+        let named = |name: &str| BoxStyle { generic_family: GenericFamily::SansSerif, font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from(name))].into(), ..BoxStyle::default() };
+        let (one, two) = (named("One"), named("Two"));
+        let mut choices = FontChoices::default();
+        let mut choose = |fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle| {
+            choices.sync(fonts);
+            choose_font(&mut choices, fonts, style.font_choice_key(), style, "word", None).map(|(font, _)| font.index())
+        };
+        assert_eq!([choose(&fonts, &one), choose(&fonts, &two), choose(&fonts, &one)], [Some(0), Some(1), Some(0)]);
+        fonts.register_font_bytes(bytes, Some("One"), Vec::new()).expect("font registers");
+        assert_eq!(choose(&fonts, &one), Some(2), "a later face of the family must win");
+        for changed in [BoxStyle { font_weight: 700.0, ..one.clone() }, BoxStyle { font_stretch: 75.0, ..one.clone() }, BoxStyle { font_style: wave_text::fonts::FontStyle::Italic, ..one.clone() }, BoxStyle { generic_family: GenericFamily::Monospace, ..one.clone() }] {
+            assert_ne!(changed.font_choice_key(), one.font_choice_key());
+        }
+        assert_eq!(BoxStyle { font_size: 40.0, ..one.clone() }.font_choice_key(), one.font_choice_key());
     }
     #[test] fn different_nodes_or_font_sizes_do_not_coalesce() {
         let mut tree = BoxTree::new(); let node_root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() });
@@ -5746,11 +5739,11 @@ mod tests {
             fonts.register_font_with_descriptors(bytes.clone(), face).expect("face");
         }
         let style = BoxStyle { font_size: 10.0, font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Clamp"))].into(), font_weight: 750.0, ..BoxStyle::default() };
-        let mut cache = AsciiFontCache::default();
+        let mut cache = FontChoices::default();
         cache.sync(&fonts);
-        let (_, weight) = cache.resolve_font(&fonts, StyleId(0), &style, Some('a')).expect("font");
+        let (_, weight) = choose_font(&mut cache, &fonts, style.font_choice_key(), &style, "a", None).expect("font");
         assert!((weight - 700.0).abs() < 1e-3, "weight={weight}");
-        let (_, cached) = cache.resolve_font(&fonts, StyleId(0), &style, Some('a')).expect("font");
+        let (_, cached) = choose_font(&mut cache, &fonts, style.font_choice_key(), &style, "a", None).expect("font");
         assert!((cached - 700.0).abs() < 1e-3, "cached weight={cached}");
         assert!((shape_options(&style, weight).weight - 700.0).abs() < 1e-3);
     }
@@ -6107,6 +6100,7 @@ mod tests {
     }
 }
 }
+pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
     control_text_size, has_native_look, run_font_box, style_em_box, style_font_box,
     style_font_metrics, style_metrics, file_button_metrics, text_field_metrics,

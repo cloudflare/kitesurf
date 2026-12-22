@@ -6,6 +6,7 @@
 
 //! Wasm32-first DOM storage, HTML/XML parsing, Shadow flat-tree, and Stylo 0.25 bridge.
 
+mod attr_references;
 pub mod arena;
 pub mod counters;
 mod css_compat;
@@ -14,6 +15,7 @@ pub mod flat_tree;
 pub mod parse;
 mod presentational_hints;
 mod simple_query;
+mod style_snapshot;
 pub mod stylo_bridge;
 pub mod text_buf;
 pub mod ua_css;
@@ -108,6 +110,8 @@ pub const NODE_STYLE_DESCENDANT_DIRTY: u8 = 1 << 1;
 pub const NODE_LAYOUT_DIRTY: u8 = 1 << 2;
 pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = 1 << 3;
 pub const NODE_STYLE_SUBTREE_DIRTY: u8 = 1 << 4;
+pub const NODE_HAS_SNAPSHOT: u8 = 1 << 5;
+pub const NODE_HANDLED_SNAPSHOT: u8 = 1 << 6;
 
 const NODE_INDEX_BITS: u32 = 24;
 const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
@@ -213,6 +217,10 @@ impl TreeLinks {
     pub const NODE_LAYOUT_DESCENDANT_DIRTY: u8 = NODE_LAYOUT_DESCENDANT_DIRTY;
     /// Lazy whole-subtree style dirty bit expanded during collection.
     pub const NODE_STYLE_SUBTREE_DIRTY: u8 = NODE_STYLE_SUBTREE_DIRTY;
+    /// Whether the node has a pending style snapshot.
+    pub const NODE_HAS_SNAPSHOT: u8 = NODE_HAS_SNAPSHOT;
+    /// Whether the node's style snapshot was already processed.
+    pub const NODE_HANDLED_SNAPSHOT: u8 = NODE_HANDLED_SNAPSHOT;
 
     /// Create unlinked links for a node of `kind`.
     pub fn new(kind: NodeKind) -> Self {
@@ -351,7 +359,7 @@ pub(crate) struct RareDocumentData {
     pub selectedcontent_elements: u32,
     pub has_has_selector: bool,
     pub has_sibling_selector: bool,
-    pub has_attr_content: bool,
+    pub attr_references: attr_references::AttrReferences,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
@@ -398,7 +406,7 @@ impl Default for RareDocumentData {
             selectedcontent_elements: 0,
             has_has_selector: false,
             has_sibling_selector: false,
-            has_attr_content: false,
+            attr_references: attr_references::AttrReferences::default(),
             document_selector_flags: 0,
             fragment_scratch: None,
             shadow_sheet_features: Vec::new(),
@@ -497,6 +505,7 @@ pub struct Document {
     damage: Damage,
     pub(crate) inline_styles_dirty: bool,
     pub(crate) full_restyle_needed: bool,
+    pub(crate) style_snapshots: Option<Box<style::selector_parser::SnapshotMap>>,
     style_epoch: u32,
 }
 
@@ -581,6 +590,7 @@ impl Document {
             damage: Damage::ALL,
             inline_styles_dirty: false,
             full_restyle_needed: true,
+            style_snapshots: None,
             style_epoch: 0,
         }
     }
@@ -1930,6 +1940,15 @@ impl Document {
         }
     }
 
+    /// Flag `id` as having style-dirty descendants. Stylo goes from a host straight to the content
+    /// of its shadow tree, so the shadow root between them is flagged along with the host.
+    pub(crate) fn flag_style_dirty_descendants(&mut self, id: NodeId) {
+        self.set_node_flags(id, NODE_STYLE_DESCENDANT_DIRTY);
+        if let Some(shadow) = self.element(id).and_then(|el| el.shadow_root()) {
+            self.set_node_flags(shadow, NODE_STYLE_DESCENDANT_DIRTY);
+        }
+    }
+
     fn push_dirty_children(&self, id: NodeId, bits: u8, stack: &mut Vec<NodeId>) {
         let mut child = self.links(id).and_then(|links| links.first_child);
         while let Some(child_id) = child {
@@ -2237,16 +2256,10 @@ impl Document {
             .is_some_and(|rare| rare.has_sibling_selector)
     }
 
-    #[inline]
-    fn has_attr_content(&self) -> bool {
-        self.rare_doc
-            .as_ref()
-            .is_some_and(|rare| rare.has_attr_content)
-    }
-
-    fn note_stylesheet_attr_content(&mut self, css: &str) {
-        if stylesheet_has_attr_content(css) {
-            self.rare_doc_mut().has_attr_content = true;
+    fn note_stylesheet_attr_references(&mut self, css: &str) {
+        let found = attr_references::AttrReferences::in_css(css);
+        if !found.is_empty() {
+            self.rare_doc_mut().attr_references.extend(found);
         }
     }
 
@@ -2256,34 +2269,61 @@ impl Document {
         local: &LocalName,
         ns: NamespaceId,
     ) -> bool {
+        let references = self.rare_doc.as_deref().map(|rare| &rare.attr_references);
         if ns != NamespaceId::None {
-            return self.has_attr_content();
+            return references.is_some_and(|references| !references.is_empty());
         }
         (*local == local_name!("value") && self.is_html_tag(node, "li"))
             || ((*local == local_name!("start") || *local == local_name!("reversed"))
                 && self.is_html_tag(node, "ol"))
-            || self.has_attr_content()
+            || references.is_some_and(|references| references.may_name(local))
     }
 
-    // Layout hides a closed details' content whatever its display, so toggling `open` must
-    // rebuild boxes even when the restyle changes no computed display.
+    /// Whether layout reads the attribute itself. No computed style changes along with it, so the
+    /// cascade would find nothing to lay out and drop the damage.
     fn attr_changes_boxes(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        let local: &str = local;
         if ns != NamespaceId::None {
             return false;
         }
-        if *local == local_name!("contenteditable")
-            || (*local == local_name!("open") && self.is_html_tag(node, "details"))
-        {
+        if matches!(local, "contenteditable" | "lang") {
             return true;
         }
-        if !self.is_html_tag(node, "img") {
+        if matches!(local, "width" | "height") {
+            let is_svg_root = |el: &ElementData| el.ns.is_svg() && &*el.local_name == "svg";
+            if self.element(node).is_some_and(is_svg_root) {
+                return true;
+            }
+        }
+        let Some(el) = self.element(node).filter(|el| el.ns.is_html()) else {
             return false;
+        };
+        match &*el.local_name {
+            "details" => local == "open",
+            "img" => {
+                matches!(local, "src" | "srcset" | "sizes")
+                    || (matches!(local, "alt" | "title") && self.image_without_picture(node))
+            }
+            "td" | "th" => matches!(local, "colspan" | "rowspan"),
+            "select" => matches!(local, "size" | "multiple"),
+            "optgroup" => local == "label",
+            "input" => {
+                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(node))
+            }
+            "object" => matches!(local, "data" | "type"),
+            "canvas" => matches!(local, "width" | "height"),
+            "legend" => local == "align",
+            _ => false,
         }
-        if matches!(&**local, "src" | "srcset" | "sizes") {
-            return true;
-        }
-        (*local == local_name!("alt") || *local == local_name!("title"))
-            && self.image_without_picture(node)
+    }
+
+    /// Whether an `<input>` is as wide as the label that its attributes give it.
+    fn is_button_input(&self, node: NodeId) -> bool {
+        self.attr(node, &local_name!("type")).is_some_and(|kind| {
+            ["button", "image", "reset", "submit"]
+                .iter()
+                .any(|name| kind.eq_ignore_ascii_case(name))
+        })
     }
 
     fn image_without_picture(&self, node: NodeId) -> bool {
@@ -2342,7 +2382,9 @@ impl Document {
         };
         let parent = self.links(node).and_then(|links| links.parent);
         let old_empty = self.text_buf.get(old_span).trim().is_empty();
+        let old_is_empty = self.text_buf.get(old_span).is_empty();
         let new_empty = text.trim().is_empty();
+        let new_is_empty = text.is_empty();
         let Some(span) = self.text_spans.get_mut(idx) else {
             return false;
         };
@@ -2355,8 +2397,15 @@ impl Document {
             if old_empty != new_empty {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
-            self.refresh_element_state(parent);
-            self.mark_style_change_at(parent);
+            let state_changed = self.refresh_element_state(parent);
+            if old_is_empty != new_is_empty
+                || state_changed
+                || self.has_auto_dir_scope_above(parent)
+            {
+                self.mark_style_change_at(parent);
+            } else {
+                self.mark_node_dirty(parent, true, false);
+            }
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
             }
@@ -2374,8 +2423,10 @@ impl Document {
         };
         let parent = self.links(node).and_then(|links| links.parent);
         let old_empty = self.text_buf.get(old_span).trim().is_empty();
+        let old_is_empty = self.text_buf.get(old_span).is_empty();
         let new_span = self.text_buf.append_in_place(old_span, extra);
         let new_empty = self.text_buf.get(new_span).trim().is_empty();
+        let new_is_empty = self.text_buf.get(new_span).is_empty();
         if let Some(span) = self.text_spans.get_mut(idx) {
             *span = new_span;
         }
@@ -2387,8 +2438,15 @@ impl Document {
             if old_empty != new_empty {
                 self.damage.insert(Damage::CONSTRUCT_BOX);
             }
-            self.refresh_element_state(parent);
-            self.mark_style_change_at(parent);
+            let state_changed = self.refresh_element_state(parent);
+            if old_is_empty != new_is_empty
+                || state_changed
+                || self.has_auto_dir_scope_above(parent)
+            {
+                self.mark_style_change_at(parent);
+            } else {
+                self.mark_node_dirty(parent, true, false);
+            }
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
             }
@@ -2636,6 +2694,14 @@ impl Document {
         let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
         let updates_style_sheet = ns == NamespaceId::None
             && (local == local_name!("media") || local == local_name!("type"));
+        let precise = self.snapshot_before_attribute_change(
+            node,
+            &local,
+            ns,
+            custom_ns,
+            ns == NamespaceId::Custom,
+            Some(value),
+        );
         {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
@@ -2667,7 +2733,9 @@ impl Document {
         }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         if is_dir {
             self.mark_style_subtree_dirty(node);
         }
@@ -2687,22 +2755,8 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, &local, ns) {
             self.mark_preserve_damage();
         }
-        self.damage.insert(
-            Damage::STYLE
-                | Damage::CONSTRUCT_BOX
-                | Damage::LAYOUT
-                | Damage::PAINT
-                | if affects_slots {
-                    Damage::SLOTS
-                } else {
-                    Damage::NONE
-                }
-                | if affects_generated_content {
-                    Damage::COUNTERS
-                } else {
-                    Damage::NONE
-                },
-        );
+        self.damage
+            .insert(attr_damage(affects_slots, affects_generated_content));
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
@@ -2761,6 +2815,8 @@ impl Document {
             && self.is_html_tag(node, "option");
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
+        let precise =
+            self.snapshot_before_attribute_change(node, local, ns, custom_ns, exact_custom, None);
         let removed = {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
@@ -2791,7 +2847,9 @@ impl Document {
         }
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         if is_dir {
             self.mark_style_subtree_dirty(node);
         }
@@ -2809,7 +2867,8 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, local, ns) {
             self.mark_preserve_damage();
         }
-        self.damage.insert(Damage::ALL);
+        self.damage
+            .insert(attr_damage(affects_slots, affects_generated_content));
         if ns == NamespaceId::None
             && (local == &local_name!("media") || local == &local_name!("type"))
             && is_style_element(self, node)
@@ -2858,6 +2917,10 @@ impl Document {
             return false;
         }
         let depends = self.style_depends_on_state(state);
+        let state_changed = self
+            .element(node)
+            .is_some_and(|el| el.state.contains(state) != enabled);
+        let precise = depends && (!state_changed || self.snapshot_before_change(node, None));
         let remove_entry = {
             let rare = self.rare_doc_mut();
             let entry = rare
@@ -2886,7 +2949,9 @@ impl Document {
         }
         if depends {
             self.mark_node_dirty(node, true, true);
-            self.mark_style_change_at(node);
+            if !precise {
+                self.mark_style_change_at(node);
+            }
             self.damage
                 .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
@@ -3227,9 +3292,12 @@ impl Document {
     }
 
     fn refresh_form_control_state(&mut self, node: NodeId) {
+        let precise = self.snapshot_before_change(node, None);
         self.refresh_element_state(node);
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         self.mark_preserve_damage();
         self.damage
             .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
@@ -3244,12 +3312,8 @@ impl Document {
             return false;
         };
         let (is_toggle, changed) = match state {
-            FormControlState::Checkbox { checked: live, .. } => {
-                (true, std::mem::replace(live, checked) != checked)
-            }
-            FormControlState::Radio { checked: live } => {
-                (true, std::mem::replace(live, checked) != checked)
-            }
+            FormControlState::Checkbox { checked: live, .. } => (true, *live != checked),
+            FormControlState::Radio { checked: live } => (true, *live != checked),
             _ => (false, false),
         };
         if !is_toggle {
@@ -3259,10 +3323,20 @@ impl Document {
         if !changed {
             return true;
         }
+        let precise = self.snapshot_before_change(node, None);
+        if let Some(
+            FormControlState::Checkbox { checked: live, .. }
+            | FormControlState::Radio { checked: live },
+        ) = self.ensure_form_control_state(node)
+        {
+            *live = checked;
+        }
         self.refresh_element_state(node);
         // The layout bit feeds the style-only resolve's paint-node fallback.
         self.mark_node_dirty(node, true, true);
-        self.mark_style_change_at(node);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
         self.mark_damage(Damage::STYLE | Damage::PAINT);
         true
     }
@@ -4338,7 +4412,7 @@ impl Document {
 
     /// Parse and append an author CSS stylesheet into Stylo.
     pub fn add_author_stylesheet(&mut self, css: &str) {
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, None, None);
         let guard = self.shared_lock.read();
@@ -4482,7 +4556,7 @@ impl Document {
         index: usize,
         base_url: Option<&Url>,
     ) -> bool {
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let arc = self.build_stylesheet(css, media, base_url);
         let insert_at = index.min(self.author_stylesheets.len());
@@ -4559,7 +4633,7 @@ impl Document {
         let Some(payload) = self.shadow_payload_idx(shadow_root) else {
             return;
         };
-        self.note_stylesheet_attr_content(css);
+        self.note_stylesheet_attr_references(css);
         let (has_has, has_sibling) = stylesheet_selector_features(css);
         let sheet = DocumentStyleSheet(self.build_stylesheet(css, None, None));
         let guard = self.shared_lock.read();
@@ -4854,7 +4928,7 @@ impl Document {
         let containing_shadow = self.containing_shadow_root_for(node);
         let connected = self.is_connected_to_root(node);
         let css = self.collect_element_text(node);
-        let has_attr_content = stylesheet_has_attr_content(&css);
+        let attr_references = attr_references::AttrReferences::in_css(&css);
         let should_build = type_ok && (containing_shadow.is_some() || connected);
         let (has_has, has_sibling) = if should_build {
             stylesheet_selector_features(&css)
@@ -4863,8 +4937,8 @@ impl Document {
         };
         let arc = should_build.then(|| self.build_stylesheet(&css, media.as_deref(), None));
         drop(css);
-        if has_attr_content {
-            self.rare_doc_mut().has_attr_content = true;
+        if !attr_references.is_empty() {
+            self.rare_doc_mut().attr_references.extend(attr_references);
         }
         if let Some(shadow) = containing_shadow {
             let removed = self.remove_shadow_sheet_for_node(shadow, node);
@@ -5068,6 +5142,7 @@ impl Document {
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
+            self.drop_style_snapshots_in_subtree(child);
         }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
@@ -5195,6 +5270,7 @@ impl Document {
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, child));
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
+            self.drop_style_snapshots_in_subtree(child);
         }
         self.detach_links(child);
         self.purge_slot_maps_for_subtree(child);
@@ -5305,6 +5381,7 @@ impl Document {
         let old_parent = self.links(node).and_then(|links| links.parent);
         let old_range = old_parent.map(|old| self.child_list_range_for_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
+        self.drop_style_snapshots_in_subtree(node);
         self.subtract_connected_styles(node);
         self.detach_links(node);
         self.purge_slot_maps_for_subtree(node);
@@ -5373,6 +5450,14 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         self.free_subtree(node, on_drop);
+        if old_parent == Some(self.root)
+            && self
+                .links(self.root)
+                .and_then(|links| links.first_child)
+                .is_none()
+        {
+            self.clear_style_snapshots();
+        }
         if let Some(parent) = old_parent {
             if is_style_element(self, parent) {
                 self.update_style_element(parent);
@@ -6553,10 +6638,14 @@ impl Document {
     }
 
     fn refresh_state_and_mark(&mut self, node: NodeId) {
-        if self.refresh_element_state(node)
-            && self.links(node).is_some_and(|links| links.parent.is_some())
-        {
-            self.mark_style_change_at(node);
+        let mark = self.links(node).is_some_and(|links| links.parent.is_some());
+        let precise = mark && self.snapshot_before_change(node, None);
+        if self.refresh_element_state(node) && mark {
+            if precise {
+                self.mark_node_dirty(node, true, true);
+            } else {
+                self.mark_style_change_at(node);
+            }
         }
     }
 
@@ -6629,6 +6718,7 @@ impl Document {
                 stack.push(child_id);
                 child = next;
             }
+            self.drop_style_snapshot(node);
             let Some(freed) = self.nodes.free(node.index()) else {
                 continue;
             };
@@ -6774,10 +6864,16 @@ fn has_pseudo_rules(data: &CascadeData, pseudo: &PseudoElement) -> bool {
         || data.part_rules(pseudo).is_some()
 }
 
-fn stylesheet_has_attr_content(css: &str) -> bool {
-    css.as_bytes()
-        .windows(5)
-        .any(|window| window.eq_ignore_ascii_case(b"attr("))
+/// What a set or removed attribute can change, before the restyle narrows it down.
+fn attr_damage(affects_slots: bool, affects_generated_content: bool) -> Damage {
+    let mut damage = Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT;
+    if affects_slots {
+        damage.insert(Damage::SLOTS);
+    }
+    if affects_generated_content {
+        damage.insert(Damage::COUNTERS);
+    }
+    damage
 }
 
 fn stylesheet_selector_features(css: &str) -> (bool, bool) {
@@ -7954,8 +8050,8 @@ mod tests {
         let damage = doc.damage();
         assert!(damage.contains(Damage::STYLE));
         assert!(damage.contains(Damage::CONSTRUCT_BOX));
-        assert!(damage.contains(Damage::COUNTERS));
-        assert!(damage.contains(Damage::SLOTS));
+        assert!(!damage.contains(Damage::COUNTERS));
+        assert!(!damage.contains(Damage::SLOTS));
         let state = doc.element(input).expect("element").state;
         assert!(!state.contains(ElementState::REQUIRED));
         assert!(state.contains(ElementState::OPTIONAL_));
@@ -8507,6 +8603,8 @@ mod tests {
         doc.append_child(clean, clean_child);
         doc.add_author_stylesheet("#a.hot { color: red; }");
         doc.resolve_styles();
+        let clean_before = computed_color(&doc, clean);
+        let clean_child_before = computed_color(&doc, clean_child);
         doc.clear_style_dirty();
         doc.set_attr(changed, LocalName::from("id"), NamespaceId::None, None, "a");
         doc.set_attr(
@@ -8516,11 +8614,11 @@ mod tests {
             None,
             "hot",
         );
-        let dirty = doc.collect_style_dirty_elements();
-        assert!(dirty.contains(&changed));
-        assert!(dirty.contains(&changed_child));
-        assert!(!dirty.contains(&clean));
-        assert!(!dirty.contains(&clean_child));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, changed), red());
+        assert_eq!(computed_color(&doc, changed_child), red());
+        assert_eq!(computed_color(&doc, clean), clean_before);
+        assert_eq!(computed_color(&doc, clean_child), clean_child_before);
     }
 
     #[test]

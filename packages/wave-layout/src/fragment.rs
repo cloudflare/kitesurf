@@ -14,6 +14,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::context::ConstraintSpace;
+use crate::fc::measure_cache::MeasureCache;
+use crate::fc::inline::PreparedInlines;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 pub const DEFAULT_CACHE_CAP: usize = 16_384;
@@ -2261,6 +2263,8 @@ pub struct LayoutCache {
     rare_free: Vec<u32>,
     index: FxHashMap<(BoxId, u64), u32>,
     by_box: FxHashMap<BoxId, SmallVec<[u64; 2]>>,
+    pub(crate) measures: MeasureCache,
+    pub(crate) prepared: PreparedInlines,
     pass: u32,
 }
 impl LayoutCache {
@@ -2290,6 +2294,8 @@ impl LayoutCache {
     /// Move the entries of boxes to their new ids. The rest goes, and so do unusable old entries,
     /// which would add up: a flex item gets another width each time that its list grows.
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        self.measures.keep_boxes(&new_id);
+        self.prepared = PreparedInlines::default();
         self.by_box.clear();
         for ((box_id, hash), entry_index) in std::mem::take(&mut self.index) {
             let entry = self.entries.get(entry_index);
@@ -2345,6 +2351,7 @@ impl LayoutCache {
         }
     }
     pub fn invalidate_box(&mut self, box_id: BoxId) {
+        self.measures.invalidate(box_id);
         let Some(hashes) = self.by_box.remove(&box_id) else {
             return;
         };

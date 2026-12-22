@@ -61,6 +61,7 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 }
 
 /// Build a CSS box tree using `fonts` for form control intrinsic sizes.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
     let mut tree = BoxTree::new();
     let root_style = tree.push_style(BoxStyle {
@@ -2746,7 +2747,12 @@ fn is_anonymous_table_box(kind: BoxKind) -> bool {
 
 /// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
 /// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
-pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub fn sync_dirty_styles(
+    tree: &mut BoxTree,
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+) -> Option<Vec<BoxId>> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
         return None;
@@ -3319,7 +3325,7 @@ mod tests {
         doc.mark_node_dirty(text_node, true, true);
         let before = tree.style_count();
         let refresh = |tree: &mut BoxTree| {
-            if sync_dirty_styles(tree, &doc).is_none() {
+            if sync_dirty_styles(tree, &doc, None).is_none() {
                 *tree = build_box_tree(&doc);
             }
         };
