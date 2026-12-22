@@ -443,7 +443,7 @@ fn push_js_frame(
     }
     if construct {
         flags |= FRAME_IS_CONSTRUCT;
-        let needs_super = derived && body_of(vm, chunk).ok().is_some_and(|b| b.code.len() == 2);
+        let needs_super = derived;
         if needs_super {
             vm.regs[new_base] = Value::EMPTY;
         } else {

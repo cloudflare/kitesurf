@@ -252,6 +252,11 @@ impl<'a> Compiler<'a> {
             let payload = base as u32 | ((argc as u32) << 8);
             self.emit_ext(ExtOp::SuperConstruct, dst as u16, payload, span);
         }
+        if self.ctx().prove_this_initialized {
+            let ctx = self.ctx_mut();
+            ctx.this_initialized = true;
+            ctx.prove_this_initialized = false;
+        }
         if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
             && !self.pending_instance_fields.is_empty()
         {

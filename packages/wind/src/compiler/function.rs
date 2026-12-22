@@ -551,6 +551,11 @@ impl<'a> Compiler<'a> {
         if is_async {
             flags |= ChunkFlags::ASYNC;
         }
+        let parent_checks = is_arrow && self.funcs[parent].checks_uninitialized_this;
+        let checks_uninitialized_this = flags & ChunkFlags::DERIVED_CTOR != 0 || parent_checks;
+        let inherited_initialized = parent_checks && self.funcs[parent].this_initialized;
+        self.ctx_mut().checks_uninitialized_this = checks_uninitialized_this;
+        self.ctx_mut().this_initialized = inherited_initialized;
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         if !is_arrow {
@@ -811,6 +816,15 @@ impl<'a> Compiler<'a> {
             let fields = std::mem::take(&mut self.pending_instance_fields);
             self.emit_instance_fields(&fields, span)?;
         }
+        if checks_uninitialized_this
+            && flags & ChunkFlags::DERIVED_CTOR != 0
+            && expr_body.is_none()
+            && body_stmts
+                .first()
+                .is_some_and(|&stmt| Self::stmt_is_direct_super_call(arena, stmt))
+        {
+            self.ctx_mut().prove_this_initialized = true;
+        }
         if !expr_body.is_none() {
             let mark = self.temp_mark();
             if let Some(reg) = self.try_direct_local(expr_body)? {
@@ -835,6 +849,23 @@ impl<'a> Compiler<'a> {
             }
         }
         self.finalize_function(params_range)
+    }
+
+    fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {
+        let StmtKind::Expr { expr } = arena.stmt(stmt).kind else {
+            return false;
+        };
+        let expr = crate::compiler::expr::unwrap_paren(arena, expr);
+        let ExprKind::Call {
+            callee,
+            optional: false,
+            ..
+        } = arena.expr(expr).kind
+        else {
+            return false;
+        };
+        let callee = crate::compiler::expr::unwrap_paren(arena, callee);
+        matches!(arena.expr(callee).kind, ExprKind::Super)
     }
 
     fn push_variable_object_scope(&mut self, reg: Option<u8>) {

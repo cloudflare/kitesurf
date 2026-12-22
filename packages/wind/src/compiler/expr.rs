@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
 
     pub(crate) fn emit_this(&mut self, dst: u8, span: Span) -> Result<(), JsError> {
         let atom = self.atom_this;
-        match self.resolve_static(atom)? {
+        let result = match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => {
                 self.emit_mov(dst, reg, span);
                 Ok(())
@@ -160,7 +160,12 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             Resolved::Dynamic { .. } => Err(dynamic_error()),
+        };
+        result?;
+        if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
+            self.emit_ext(ExtOp::CheckTdz, u16::from(dst), 0, span);
         }
+        Ok(())
     }
 
     fn emit_identifier_into(
@@ -627,10 +632,15 @@ impl<'a> Compiler<'a> {
                 }
                 _ => Ok(None),
             },
-            ExprKind::This => match self.resolve_name(self.atom_this)? {
-                Resolved::Local { reg, .. } => Ok(Some(reg)),
-                _ => Ok(None),
-            },
+            ExprKind::This => {
+                if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
+                    return Ok(None);
+                }
+                match self.resolve_name(self.atom_this)? {
+                    Resolved::Local { reg, .. } => Ok(Some(reg)),
+                    _ => Ok(None),
+                }
+            }
             _ => Ok(None),
         }
     }

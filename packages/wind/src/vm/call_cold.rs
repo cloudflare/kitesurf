@@ -412,7 +412,7 @@ pub(crate) fn super_construct(
         .map(|cold| cold.new_target)
         .filter(|value| !value.is_undefined())
         .unwrap_or(Value::from_object(ctor_closure));
-    let bound_this = current_this.is_object().then_some(current_this);
+    let already_initialized = current_this.is_object();
     let parent = Value::from_object(parent_id);
     let implicit = vm.heap.header(ctor_closure).aux_u32 == 1;
     let forwarded: Vec<Value> = if implicit && args.is_empty() && ctor_frame.argc > 0 {
@@ -429,7 +429,13 @@ pub(crate) fn super_construct(
     } else {
         &forwarded
     };
-    let value = rooted_construct(vm, host, parent, args, new_target, bound_this)?;
+    let value = rooted_construct(vm, host, parent, args, new_target, None)?;
+    if already_initialized {
+        return Err(JsError::new(
+            ErrorKind::ReferenceError,
+            "Super constructor may only be called once",
+        ));
+    }
     if let Some(slot) = vm.regs.get_mut(ctor_frame.reg_base as usize) {
         *slot = value;
     }
@@ -724,16 +730,15 @@ fn construct_closure(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, strict, derived, empty_shape) = {
+    let (max_regs, strict, derived) = {
         let body = body_of(vm, chunk)?;
         (
             usize::from(body.max_regs).max(1),
             body.flags.has(ChunkFlags::STRICT),
             body.flags.has(ChunkFlags::DERIVED_CTOR),
-            body.code.len() == 2,
         )
     };
-    let instance = if derived && empty_shape {
+    let instance = if derived {
         existing.unwrap_or(Value::EMPTY)
     } else if let Some(existing) = existing {
         existing

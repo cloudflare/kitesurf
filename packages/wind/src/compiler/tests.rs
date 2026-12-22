@@ -9,6 +9,7 @@ mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
 mod completion;
+mod derived_this;
 mod dynamic_scope;
 mod eval_scope;
 mod eval_slots;

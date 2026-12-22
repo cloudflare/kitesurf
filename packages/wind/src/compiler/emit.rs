@@ -107,6 +107,12 @@ pub(crate) struct FuncCtx {
     pub const_scan_done: bool,
     /// Compiles a class field initializer or static block, or an arrow inside one.
     pub class_init: bool,
+    /// True when reading `this` must check that a derived constructor called `super()`.
+    pub checks_uninitialized_this: bool,
+    /// Compile-time proof that the current frame's `this` is already initialized.
+    pub this_initialized: bool,
+    /// Set for a derived constructor whose first statement is a direct `super()` call.
+    pub prove_this_initialized: bool,
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -156,6 +162,9 @@ impl FuncCtx {
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,
+            checks_uninitialized_this: false,
+            this_initialized: false,
+            prove_this_initialized: false,
         }
     }
 

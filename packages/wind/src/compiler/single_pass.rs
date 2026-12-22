@@ -328,6 +328,9 @@ impl<'a> SinglePass<'a> {
             const_regs: FxHashMap::default(),
             const_scan_done: false,
             class_init: false,
+            checks_uninitialized_this: false,
+            this_initialized: false,
+            prove_this_initialized: false,
         }
     }
 
