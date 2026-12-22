@@ -15,7 +15,7 @@ use crate::error::Span;
 use crate::parser::ast::*;
 use crate::value::Value;
 
-mod branches;
+pub(crate) mod branches;
 mod call;
 mod chains;
 mod ops;

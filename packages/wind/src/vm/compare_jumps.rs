@@ -7,7 +7,7 @@
 
 use super::dispatch_cold::{CompareVerdict, compare_fast, strict_eq_fast};
 use super::{OpResult, Vm, exception, ops};
-use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH};
+use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE};
 use crate::host::HostHooks;
 use crate::value::Value;
 
@@ -20,15 +20,17 @@ pub(super) fn second_word(ipc: *const u32) -> u32 {
     unsafe { *ipc.add(1) }
 }
 
-/// Whether `value` is the constant of a `CmpPrimJmp`. Each of them has only one bit pattern.
+/// Whether `value` is the constant of a `CmpPrimJmp`, which has only one bit pattern, or has the
+/// type that the instruction names.
 #[inline(always)]
-pub(super) fn is_prim(value: Value, prim: u16) -> bool {
+pub(super) fn is_prim(vm: &Vm, value: Value, prim: u16) -> bool {
     match prim {
         PRIM_NULLISH => value.is_nullish(),
         0 => value.is_undefined(),
         1 => value.is_null(),
         2 => value.to_bits() == Value::FALSE.to_bits(),
-        _ => value.to_bits() == Value::TRUE.to_bits(),
+        3 => value.to_bits() == Value::TRUE.to_bits(),
+        _ => ops::has_type(vm, value, prim.wrapping_sub(PRIM_TYPE)),
     }
 }
 

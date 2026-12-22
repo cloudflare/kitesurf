@@ -7,12 +7,25 @@
 
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PrimKind};
+use crate::compiler::bytecode::{
+    CompareTest, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind,
+};
 use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
 use crate::value::Value;
+use crate::vm::ops::TYPE_NAMES;
+
+/// The operand of `CmpPrimJmp` for the type with this name.
+pub(crate) fn type_operand(name: &[u16]) -> Option<u16> {
+    let units = || name.iter().copied();
+    let index = TYPE_NAMES
+        .iter()
+        .position(|known| known.encode_utf16().eq(units()))?;
+    Some(PRIM_TYPE + index as u16)
+}
 
 impl Compiler<'_> {
     /// Jumps to `label` when `expr` is falsy, and continues with the next instruction otherwise.
@@ -72,6 +85,9 @@ impl Compiler<'_> {
                 };
                 if matches!(test, CompareTest::StrictEq | CompareTest::LooseEq) {
                     for (value, constant) in [(left, right), (right, left)] {
+                        if let Some((value, prim)) = self.tested_type(value, constant)? {
+                            return self.emit_prim_jump(value, prim, label, when, span);
+                        }
                         if let Some(prim) = self.tested_prim(test, constant)? {
                             return self.emit_prim_jump(value, prim, label, when, span);
                         }
@@ -125,6 +141,38 @@ impl Compiler<'_> {
                 false => PrimKind::False as u16,
             }),
         })
+    }
+
+    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
+    /// `constant` names. A global stays out, because it may be missing.
+    fn tested_type(
+        &mut self,
+        test: ExprId,
+        constant: ExprId,
+    ) -> Result<Option<(ExprId, u16)>, JsError> {
+        let ExprKind::Unary {
+            op: UnaryOp::Typeof,
+            arg,
+        } = self.arena.expr(unwrap_paren(self.arena, test)).kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
+        else {
+            return Ok(None);
+        };
+        let Some(prim) = type_operand(self.strings.units(name)) else {
+            return Ok(None);
+        };
+        if let ExprKind::Identifier(atom) = self.arena.expr(unwrap_paren(self.arena, arg)).kind
+            && matches!(
+                self.resolve_name(atom)?,
+                Resolved::Global | Resolved::Dynamic { .. }
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some((arg, prim)))
     }
 
     fn emit_prim_jump(

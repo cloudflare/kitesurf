@@ -9,6 +9,7 @@ use smallvec::smallvec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::FixupKind;
+use crate::compiler::expr::branches::type_operand;
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 
@@ -416,22 +417,20 @@ impl SinglePass<'_> {
             let rhs = rhs?;
             if let Some(label) = fuse
                 && min_prec == 0
-                && matches!(op, Op::Lt | Op::Le | Op::StrictEq)
                 && matches!(self.cur.kind, Tk::Punct(P::RParen | P::Semicolon))
-                && !(matches!(pinned, Ev::Const(_)) && matches!(rhs, Ev::Const(_)))
+                && self.fuses(&pinned, op, &rhs)
             {
-                self.emit_fused_compare(pinned, op, rhs, label, span)?;
+                self.emit_condition(pinned, op, rhs, label, span)?;
                 self.cond_jumped = true;
                 return Ok(Ev::Const(CV::Undef));
             }
             if min_prec == 0
-                && matches!(op, Op::Lt | Op::Le | Op::StrictEq)
                 && matches!(self.cur.kind, Tk::Punct(P::Question))
-                && !(matches!(pinned, Ev::Const(_)) && matches!(rhs, Ev::Const(_)))
+                && self.fuses(&pinned, op, &rhs)
             {
                 let else_label = self.new_label();
                 let end_label = self.new_label();
-                self.emit_fused_compare(pinned, op, rhs, else_label, span)?;
+                self.emit_condition(pinned, op, rhs, else_label, span)?;
                 self.ternary_labels = Some((else_label, end_label));
                 return Ok(Ev::Const(CV::Undef));
             }
@@ -529,6 +528,41 @@ impl SinglePass<'_> {
         };
         self.emit_binary_regs(res, op, lreg, rreg, span)?;
         Ok(Ev::Temp(res))
+    }
+
+    /// Whether one instruction can compare these and jump when the result is false.
+    fn fuses(&self, left: &Ev, op: Op, right: &Ev) -> bool {
+        let constant = matches!(left, Ev::Const(_)) && matches!(right, Ev::Const(_));
+        (matches!(op, Op::Lt | Op::Le | Op::StrictEq) && !constant)
+            || self.typeof_test(left, op, right).is_some()
+    }
+
+    /// Recognizes `typeof x === "name"`, and returns the operand for that type and the result
+    /// of the test that makes the condition false.
+    fn typeof_test(&self, left: &Ev, op: Op, right: &Ev) -> Option<(u16, bool)> {
+        let when = match op {
+            Op::StrictEq | Op::Eq => false,
+            Op::StrictNeq | Op::Neq => true,
+            _ => return None,
+        };
+        let (Ev::Temp(dst), Ev::Const(CV::Str(name))) = (left, right) else {
+            return None;
+        };
+        let known = self.ctx().ends_with_typeof(*dst);
+        Some((type_operand(name).filter(|_| known)?, when))
+    }
+
+    /// Jumps to `label` when the comparison is false. Nothing else may need `left` afterwards.
+    fn emit_condition(&mut self, left: Ev, op: Op, right: Ev, label: usize, span: Span) -> R<()> {
+        let Some((prim, when)) = self.typeof_test(&left, op, &right) else {
+            return self.emit_fused_compare(left, op, right, label, span);
+        };
+        let reg = self.ctx_mut().take_typeof().ok_or(())?;
+        let pc = self.ctx().code.len();
+        self.emit_abx(Opcode::CmpPrimJmp, reg, prim, span);
+        self.emit(if when { JUMP_WHEN_TRUE } else { 0 }, span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        Ok(())
     }
 
     pub(super) fn emit_fused_compare(

@@ -768,7 +768,7 @@ impl Vm {
                     let left = pin.reg(usize::from(decode_a(word)));
                     let payload = second_word(ipc);
                     pc = ipc.wrapping_add(2);
-                    if is_prim(left, decode_bx(word)) == (payload & JUMP_WHEN_TRUE != 0) {
+                    if is_prim(self, left, decode_bx(word)) == (payload & JUMP_WHEN_TRUE != 0) {
                         let delta = super::sign_extend_24(payload) as i32;
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
@@ -792,9 +792,8 @@ impl Vm {
                             pc = ipc.wrapping_add(2);
                             continue;
                         }
-                    } else if (op_byte == ExtOp::NewClosure as u8
-                        || op_byte == ExtOp::CloseUpvals as u8)
-                        && super::upvalue::run_in_loop(self, word, payload)
+                    } else if super::loop_ops::runs_in_loop(op_byte)
+                        && super::loop_ops::run(self, word, payload)
                     {
                         pc = ipc.wrapping_add(2);
                         continue;
