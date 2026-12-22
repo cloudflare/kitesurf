@@ -22,7 +22,7 @@ pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
 pub(crate) use refscan::{
     Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
-    expr_references_any, visit_expr, visit_function,
+    expr_references_any, reads_class_name_early, visit_expr, visit_function,
 };
 
 /// Bound name with its source span.
@@ -54,10 +54,10 @@ impl BindingKind {
     }
 
     /// Returns `true` when a `needs_tdz` binding of this kind can be read before init.
-    /// Parameters qualify when an earlier or their own parameter expression reads them.
+    /// Parameters, also that of `catch`, qualify when one of their expressions reads them.
     #[inline]
     pub(crate) fn has_tdz(self) -> bool {
-        self.is_lexical() || self == Self::Param
+        self.is_lexical() || matches!(self, Self::Param | Self::Catch)
     }
 }
 
@@ -285,6 +285,23 @@ pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut NameList) {
         PatKind::Default { pat, .. } => pattern_names(arena, *pat, out),
         PatKind::Rest(inner) => pattern_names(arena, *inner, out),
     }
+}
+
+/// Lists the names of a parameter for `analyze_params`.
+pub(crate) fn declare_param_names(
+    arena: &AstArena,
+    pat: PatId,
+    kind: BindingKind,
+    out: &mut LexDecls,
+) {
+    let mut names = NameList::new();
+    pattern_names(arena, pat, &mut names);
+    out.extend(names.iter().map(|&(atom, _)| LexDecl {
+        atom,
+        kind,
+        init_pos: arena.pat(pat).span.end,
+        needs_tdz: false,
+    }));
 }
 
 /// Collects direct block-level lexical declarations.

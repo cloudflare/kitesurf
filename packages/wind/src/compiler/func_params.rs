@@ -11,7 +11,7 @@ use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
 use crate::compiler::emit::Compiler;
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
-    Binding, BindingKind, LexDecl, LexDecls, NameList, analyze_params, pattern_names,
+    Binding, BindingKind, LexDecls, NameList, analyze_params, declare_param_names, pattern_names,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -252,17 +252,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<SmallVec<[u8; 4]>, JsError> {
         let mut decls = LexDecls::new();
         for plan in plans {
-            let init_pos = self.arena.pat(plan.pat).span.end;
-            let mut names = NameList::new();
-            pattern_names(self.arena, plan.pat, &mut names);
-            for (atom, _) in names {
-                decls.push(LexDecl {
-                    atom,
-                    kind: BindingKind::Param,
-                    init_pos,
-                    needs_tdz: false,
-                });
-            }
+            declare_param_names(self.arena, plan.pat, BindingKind::Param, &mut decls);
         }
         analyze_params(
             self.arena,

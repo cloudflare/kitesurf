@@ -5,11 +5,15 @@
 //! Single-pass lexical reference scan for TDZ flags.
 
 mod early_functions;
+mod patterns;
+
+pub(crate) use patterns::reads_class_name_early;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{BindingKind, LexDecl};
+use patterns::drop_needless_checks;
 use crate::atom::Atom;
 use crate::parser::ast::*;
 
@@ -359,7 +363,11 @@ impl<V: Visit> BodyScanner<'_, V> {
                     self.function(*func);
                 }
                 PropAst::Spread { arg } => pending.push((*arg, false)),
-                PropAst::CoverInitialized { init, .. } => pending.push((*init, false)),
+                PropAst::CoverInitialized { name, init } => {
+                    // The name has no position of its own, and nothing stands between the two.
+                    self.tracker.identifier(*name, arena.expr(*init).span.start);
+                    pending.push((*init, false));
+                }
             }
         }
     }
@@ -603,6 +611,17 @@ pub(crate) fn analyze_lexicals(
         decl.needs_tdz |= eligible && scanner.tracker.min_start(decl.atom) < decl.init_pos;
     }
     early_functions::keep_checks(arena, stmts, decls, max_init, eval_atom);
+    if !decls.iter().any(|decl| decl.needs_tdz) {
+        return;
+    }
+    for &stmt in stmts {
+        if let StmtKind::VarDecl { decls: list, .. } = arena.stmt(stmt).kind {
+            for decl in arena.declarators(list) {
+                let pattern = (decl.pat, decl.init);
+                drop_needless_checks(arena, pattern, &scanner.tracker, decls, eval_atom);
+            }
+        }
+    }
 }
 
 /// Keeps TDZ checks until the switch ends at `end` for a declaration that a case test or
@@ -658,11 +677,11 @@ pub(crate) fn analyze_switch_lexicals(
     }
 }
 
-/// Sets TDZ flags for parameter names read before the parameter that binds them ends.
-/// Each `init_pos` is that parameter's end, so later names inside one pattern check at runtime.
+/// Sets TDZ flags for the names of parameters, or of the one of `catch`, that are read too early.
+/// Each `init_pos` has to be the end of the parameter that binds the name.
 pub(crate) fn analyze_params(
     arena: &AstArena,
-    params: impl Iterator<Item = PatId>,
+    params: impl Iterator<Item = PatId> + Clone,
     decls: &mut [LexDecl],
     eval_atom: Atom,
 ) {
@@ -676,11 +695,15 @@ pub(crate) fn analyze_params(
         max_pos,
         eval_atom,
     };
-    for param in params {
+    for param in params.clone() {
         scanner.binding_pat(param);
     }
     for decl in decls.iter_mut() {
         decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+    for param in params {
+        let pattern = (param, ExprId::NONE);
+        drop_needless_checks(arena, pattern, &scanner.tracker, decls, eval_atom);
     }
 }
 
@@ -709,5 +732,9 @@ pub(crate) fn analyze_for_decl_lexicals(
     }
     for decl in out.iter_mut() {
         decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+    for decl in arena.declarators(decls) {
+        let pattern = (decl.pat, decl.init);
+        drop_needless_checks(arena, pattern, &scanner.tracker, out, eval_atom);
     }
 }

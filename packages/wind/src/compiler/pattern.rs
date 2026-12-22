@@ -594,10 +594,12 @@ impl<'a> Compiler<'a> {
                 let key = ExcludedKey::Atom(name);
                 excluded.push(key);
                 let mark = self.temp_mark();
+                let at = self.arena.expr(init).span.start;
+                let lv = self.prepare_name(name, at, span)?;
                 let val = self.alloc_temp(span)?;
                 self.get_keyed_value(val, value_reg, key, span)?;
                 self.emit_default_if_undefined(init, val, Some(name), span)?;
-                self.store_name(name, val, span)?;
+                self.store_lvalue(&lv, val, span)?;
                 self.free_temps(mark);
                 Ok(())
             }
@@ -761,7 +763,7 @@ impl<'a> Compiler<'a> {
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
-                    return self.emit_throw_reference_error(span);
+                    self.emit_global_check(atom, span)?;
                 }
                 let immutable = self.lookup_binding_info(atom).map_or(
                     crate::compiler::expr::ImmutableAssign::Mutable,
