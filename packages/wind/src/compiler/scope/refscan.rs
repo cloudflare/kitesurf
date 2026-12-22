@@ -526,3 +526,31 @@ pub(crate) fn analyze_params(
         decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
     }
 }
+
+/// Sets TDZ flags for a declaration list from its initializer and pattern-default
+/// expressions. `decls` entries must already have `init_pos` set to the end of their
+/// declarator's initializer, or `pat.span.end` when there is no initializer.
+pub(crate) fn analyze_for_decl_lexicals(
+    arena: &AstArena,
+    decls: Range,
+    out: &mut [LexDecl],
+    eval_atom: Atom,
+) {
+    let Some(max_pos) = out.iter().map(|decl| decl.init_pos).max() else {
+        return;
+    };
+    let tracker = RefTracker::new(out.iter().map(|decl| decl.atom));
+    let mut scanner = BodyScanner {
+        arena,
+        tracker,
+        max_pos,
+        eval_atom,
+    };
+    for decl in arena.declarators(decls) {
+        scanner.binding_pat(decl.pat);
+        scanner.expr(decl.init);
+    }
+    for decl in out.iter_mut() {
+        decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
+    }
+}

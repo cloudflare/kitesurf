@@ -20,7 +20,9 @@ pub(crate) mod small_collections;
 
 pub(crate) use small_collections::{AtomSet, UpvalueCache};
 
-pub(crate) use refscan::{analyze_lexicals, analyze_params, analyze_switch_lexicals};
+pub(crate) use refscan::{
+    analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
+};
 
 /// Bound name with its source span.
 pub(crate) type NameList = SmallVec<[(Atom, Span); 8]>;

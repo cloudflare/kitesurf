@@ -70,12 +70,24 @@ impl<'a> Compiler<'a> {
         }
         self.restore_locals(saved_locals, saved_wide);
         compiled?;
-        let scope_exit = self.enter_for_head_scope(left, span)?;
+        let (scope_exit, resets) = match self.enter_for_head_scope(left, span)? {
+            Some((exit, resets)) => (Some(exit), resets),
+            None => (None, smallvec::SmallVec::new()),
+        };
         let per_iteration = scope_exit
             .as_ref()
             .map(|exit| (exit.scope_idx, exit.start_reg));
-        let result =
-            self.compile_for_iter_body(kind, left, obj, body, label, span, ctx, per_iteration);
+        let result = self.compile_for_iter_body(
+            kind,
+            left,
+            obj,
+            body,
+            label,
+            span,
+            ctx,
+            per_iteration,
+            &resets,
+        );
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -136,6 +148,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
         per_iteration: Option<(usize, u8)>,
+        resets: &smallvec::SmallVec<[(u8, Option<u16>); 4]>,
     ) -> R {
         let mut using = self.prepare_for_head_using(ctx, left, span)?;
         let iter = self.alloc_hidden_local(span)?;
@@ -212,6 +225,9 @@ impl<'a> Compiler<'a> {
             self.bind_label(val_ready);
         }
 
+        for &(reg, wide) in resets {
+            self.emit_reset_local(reg, wide, span)?;
+        }
         let assigned = self.assign_for_of_head(left, val, span, ctx);
         self.free_temps(iter_mark);
         if let Err(err) = assigned {

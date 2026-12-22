@@ -8,7 +8,8 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind, PendingHandler};
 use crate::compiler::scope::{
-    analyze_lexicals, collect_block_lexicals, pattern_names, BindingKind, NameList, Resolved,
+    analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, pattern_names,
+    BindingKind, LexDecl, LexDecls, NameList, Resolved,
 };
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -526,7 +527,10 @@ impl<'a> Compiler<'a> {
         if let Some((kind, decls)) = lexical {
             let start = self.ctx().locals_next as u8;
             let scope_idx = self.push_scope_frame(start);
-            self.declare_loop_lexicals(kind, decls, span)?;
+            let resets = self.declare_loop_lexicals(kind, decls, span)?;
+            for &(reg, wide) in resets.iter() {
+                self.emit_reset_local(reg, wide, span)?;
+            }
             per_iteration = Some((scope_idx, start));
             scope_exit = Some(BlockExit {
                 scope_idx,
@@ -561,27 +565,50 @@ impl<'a> Compiler<'a> {
         kind: VarKind,
         decls: Range,
         span: Span,
-    ) -> Result<(), JsError> {
+    ) -> Result<smallvec::SmallVec<[(u8, Option<u16>); 4]>, JsError> {
         let binding_kind = if kind == VarKind::Let {
             BindingKind::Let
         } else {
             BindingKind::Const
         };
-        let pats: Vec<PatId> = self
-            .arena
-            .declarators(decls)
-            .iter()
-            .map(|d| d.pat)
-            .collect();
-        for pat in pats {
-            let mut names = NameList::new();
+        let mut list: LexDecls = smallvec::SmallVec::new();
+        let mut names = NameList::new();
+        for decl in self.arena.declarators(decls) {
+            let pat = decl.pat;
+            let init_pos = if decl.init.is_none() {
+                self.arena.pat(pat).span.end
+            } else {
+                self.arena.expr(decl.init).span.end
+            };
+            names.clear();
             pattern_names(self.arena, pat, &mut names);
             for &(atom, _) in &names {
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                self.bind_local_slot(atom, binding_kind, reg, wide, 0, false, false)?;
+                list.push(LexDecl {
+                    atom,
+                    kind: binding_kind,
+                    init_pos,
+                    needs_tdz: false,
+                });
             }
         }
-        Ok(())
+        analyze_for_decl_lexicals(self.arena, decls, &mut list, self.atom_eval);
+        let mut resets = smallvec::SmallVec::new();
+        for decl in list {
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(
+                decl.atom,
+                decl.kind,
+                reg,
+                wide,
+                decl.init_pos,
+                decl.needs_tdz,
+                false,
+            )?;
+            if decl.needs_tdz {
+                resets.push((reg, wide));
+            }
+        }
+        Ok(resets)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -633,8 +660,11 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let scope_exit = self.enter_for_head_scope(left, span)?;
-        let result = self.compile_for_in_body(left, right, body, label, span, ctx);
+        let (scope_exit, resets) = match self.enter_for_head_scope(left, span)? {
+            Some((exit, resets)) => (Some(exit), resets),
+            None => (None, smallvec::SmallVec::new()),
+        };
+        let result = self.compile_for_in_body(left, right, body, label, span, ctx, &resets);
         if let Some(exit) = scope_exit {
             self.leave_lexical_scope(exit, span);
         }
@@ -645,7 +675,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         left: &ForHead,
         span: Span,
-    ) -> Result<Option<BlockExit>, JsError> {
+    ) -> Result<Option<(BlockExit, smallvec::SmallVec<[(u8, Option<u16>); 4]>)>, JsError> {
         let ForHead::Var(
             kind @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
             decls,
@@ -655,11 +685,14 @@ impl<'a> Compiler<'a> {
         };
         let start = self.ctx().locals_next as u8;
         let scope_idx = self.push_scope_frame(start);
-        self.declare_loop_lexicals(*kind, *decls, span)?;
-        Ok(Some(BlockExit {
-            scope_idx,
-            start_reg: start,
-        }))
+        let resets = self.declare_loop_lexicals(*kind, *decls, span)?;
+        Ok(Some((
+            BlockExit {
+                scope_idx,
+                start_reg: start,
+            },
+            resets,
+        )))
     }
 
     fn compile_for_in_body(
@@ -670,6 +703,7 @@ impl<'a> Compiler<'a> {
         label: Option<Atom>,
         span: Span,
         ctx: &mut Ctx,
+        resets: &smallvec::SmallVec<[(u8, Option<u16>); 4]>,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let obj = self.alloc_temp(span)?;
@@ -689,6 +723,9 @@ impl<'a> Compiler<'a> {
             span,
         );
         self.add_fixup(pc, done, FixupKind::ExtRel24);
+        for &(reg, wide) in resets {
+            self.emit_reset_local(reg, wide, span)?;
+        }
         let assigned = self.assign_for_head(left, val, span, ctx);
         if assigned.is_ok() {
             self.push_break_target(label, done, loop_label);

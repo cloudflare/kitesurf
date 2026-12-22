@@ -211,6 +211,45 @@ fn row24b_continue_outer_loop() {
     assert_eq!(eval(source), "a00,a10");
 }
 
+#[test]
+fn row25_for_head_initializer_reads_before_init() {
+    let source = "(function(){ try { for (let x = x; ; ) break; return 'no'; } catch(e){ return e.name; } })()";
+    assert_eq!(eval(source), "ReferenceError");
+}
+
+#[test]
+fn row26_pattern_default_reads_before_init() {
+    let source = "(function(){ try { for (let [a = b, b = 1] of [[]]) {} return 'no'; } catch(e){ return e.name; } })()";
+    assert_eq!(eval(source), "ReferenceError");
+}
+
+#[test]
+fn row27_pattern_default_reads_bound_name() {
+    let source = "(function(){ var out=[]; for (let [a, b = a] of [[3]]) out.push(a+':'+b); return out.join(','); })()";
+    assert_eq!(eval(source), "3:3");
+}
+
+#[test]
+fn row28_pattern_default_across_iterations() {
+    let source = "(function(){ for (let [a, b=a] of [[1,2],[3,4]]) {} return 'ok'; })()";
+    assert_eq!(eval(source), "ok");
+}
+
+#[test]
+fn row29_pattern_default_resets_each_iteration() {
+    let source = "(function(){ try { for (let [a = b, b = 1] of [[9,1],[undefined,1]]) {} return 'no'; } catch(e){ return e.name; } })()";
+    assert_eq!(eval(source), "ReferenceError");
+}
+
+#[test]
+fn pattern_without_defaults_emits_no_resets() {
+    let source = "function f(){ for (let [a, b] of [[1,2]]) {} return 0; } f();";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = function_body(&chunks, &atoms, "f");
+    assert_eq!(close_upvals(body), 0);
+    assert_eq!(body.max_regs, 49);
+}
+
 fn close_upvals(body: &ChunkBody) -> usize {
     let mut count = 0;
     let mut pc = 0;
