@@ -12,7 +12,8 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, creates_on_first_use, describe, lookup, may_add};
+use super::ic::{answered_by_kind, describe, lookup, may_add};
+use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -211,7 +212,7 @@ fn describe_get(
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
     }
-    if super::ic::creates_on_first_use(vm, header, atom) {
+    if creates_on_first_use(header, atom) {
         return None;
     }
     let (holder, offset) = describe(vm, header.proto?, atom)?;
@@ -586,7 +587,7 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
         ObjectKind::Array => atom == Atom::LENGTH,
         _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
     };
-    if special || !header.is_extensible() || creates_on_first_use(vm, header, atom) {
+    if special || !header.is_extensible() || creates_on_first_use(header, atom) {
         return false;
     }
     let existing = property::own_private(vm, id, atom);

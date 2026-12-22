@@ -10,8 +10,10 @@ use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_cold::private_raw_atom;
 use crate::vm::property::own_private;
-use crate::vm::property_cold::{atom_index, closure_has_prototype};
+use crate::vm::property_cold::atom_index;
 use crate::vm::Vm;
+use crate::vm::property_cold::closure_has_prototype;
+use crate::vm::upvalue::creates_on_first_use;
 
 const INDEX_BITS: u32 = 10;
 const ENTRIES: usize = 1 << INDEX_BITS;
@@ -226,7 +228,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         if computes_properties(header) || vm.global_object == Some(id) {
             return false;
         }
-        if creates_on_first_use(vm, header, atom) {
+        if creates_on_first_use(header, atom) {
             return false;
         }
         if is_length && header.kind != ObjectKind::Ordinary {
@@ -355,15 +357,9 @@ enum Own {
     Other,
 }
 
-/// A function creates its `length` and `name` when something first looks for them. Until then
-/// it only seems to lack them, and a cached answer would come from its prototype instead.
-pub(crate) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    header.kind == ObjectKind::Closure && matches!(vm.atoms.resolve(atom), Some("length" | "name"))
-}
-
 fn own_data(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Own {
     let Some((flags, value, _)) = own_private(vm, id, atom) else {
-        return if creates_on_first_use(vm, header, atom) {
+        return if creates_on_first_use(header, atom) {
             Own::Other
         } else {
             Own::Missing
