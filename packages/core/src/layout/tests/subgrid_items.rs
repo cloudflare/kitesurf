@@ -259,3 +259,97 @@ fn subgrid_row_contributions_size_auto_rows() {
     let r = rects(&html, "#item");
     assert_close(r[0][3], 168.0);
 }
+
+#[test]
+fn subgrid_edge_inset_competes_with_direct_item() {
+    let html = "\
+        <style>\
+        .g{display:inline-grid;grid-template-columns:auto auto auto;justify-content:start}\
+        .s{display:grid;grid-template-columns:subgrid;grid-column:1/span 3;\
+        border:0 solid;border-left:10px solid;border-right:20px solid}\
+        .i{height:10px}\
+        </style>\
+        <div class=g id=g><div class=s>\
+        <div class=i id=d style='grid-column:1;width:5px'></div>\
+        </div><div class=i id=n style='grid-column:3;width:30px'></div></div>";
+    let r = rects(html, "#g, #d, #n");
+    assert_close(r[0][2], 45.0);
+    assert_close(r[1][0], 10.0);
+    assert_close(r[1][2], 5.0);
+    assert_close(r[2][0], 15.0);
+    assert_close(r[2][2], 30.0);
+}
+
+#[test]
+fn subgrid_named_line_placement_uses_resolved_line() {
+    let html = "\
+        <style>\
+        .g{display:inline-grid;grid-template-rows:[y] 10px [y] 10px [y] 10px [y] 10px;\
+        grid-template-columns:10px 10px}\
+        .s{display:grid;grid-template:subgrid/subgrid;grid-row:1/span 4;\
+        grid-column:1/span 2;grid-auto-columns:8px}\
+        .i{height:10px}\
+        </style>\
+        <div class=g id=A><div class=s>\
+        <div class=i id=a0 style='grid-row:y 5'></div>\
+        <div class=i id=a1 style='grid-row:y 4'></div>\
+        <div class=i id=a2 style='grid-row:y -1'></div>\
+        </div></div>";
+    let r = rects(html, "#a0, #a1, #a2");
+    for item in &r[..2] {
+        assert_close(item[0], 0.0);
+        assert_close(item[1], 30.0);
+        assert_close(item[2], 10.0);
+        assert_close(item[3], 10.0);
+    }
+    assert_close(r[2][0], 10.0);
+    assert_close(r[2][1], 30.0);
+    assert_close(r[2][2], 10.0);
+    assert_close(r[2][3], 10.0);
+}
+
+#[test]
+fn subgrid_auto_placement_clamps_to_inherited_columns() {
+    let html = "\
+        <style>\
+        .g{display:inline-grid;grid-template-rows:[y] 10px [y] 10px [y] 10px [y] 10px;\
+        grid-template-columns:10px 10px}\
+        .s{display:grid;grid-template:subgrid/subgrid;grid-row:1/span 4;\
+        grid-column:1/span 2;grid-auto-columns:8px}\
+        .one{grid-column:2/span 1}\
+        .i{height:10px}\
+        </style>\
+        <div class=g id=B><div class='s one'>\
+        <div class=i id=b0 style='grid-row:y 1'></div>\
+        <div class=i id=b1 style='grid-row:y 1'></div>\
+        </div></div>";
+    let r = rects(html, "#b0, #b1");
+    for item in &r {
+        assert_close(item[0], 10.0);
+        assert_close(item[1], 0.0);
+        assert_close(item[2], 10.0);
+        assert_close(item[3], 10.0);
+    }
+}
+
+/// The edges of a subgrid without items hold the insets of every subgrid around it.
+#[test]
+fn nested_subgrids_without_items_add_up_their_insets() {
+    let html = "\
+        <style>\
+        .g{display:inline-grid;grid:repeat(3,auto)/repeat(5,auto)}\
+        .s{display:grid;grid-row:1/-1;grid-column:1/-1;grid-template:subgrid/subgrid;\
+        padding:11px 7px 20px 13px;border-width:14px 18px 5px 12px;border-style:solid}\
+        </style>\
+        <div class=g><div class=s><div class=s></div></div></div>";
+    let r = rects(html, ".g, .s");
+    for (item, expected) in r.iter().zip([
+        [0.0, 0.0, 100.0, 100.0],
+        [0.0, 0.0, 100.0, 100.0],
+        [25.0, 25.0, 50.0, 50.0],
+    ]) {
+        for (actual, expected) in item.iter().zip(expected) {
+            assert_close(*actual, expected);
+        }
+    }
+}

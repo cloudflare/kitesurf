@@ -86,10 +86,10 @@ struct SubgridFrame {
     row_gap_normal: bool,
     subgrid_cols: bool,
     subgrid_rows: bool,
-    insets_i: (f32, f32),
-    insets_b: (f32, f32),
     col_edge: Option<EdgeInset>,
     ancestors: Vec<EdgeInset>,
+    row_edge: Option<EdgeInset>,
+    ancestors_r: Vec<EdgeInset>,
     root_col_range: Option<(usize, usize)>,
     root_row_range: Option<(usize, usize)>,
 }
@@ -196,20 +196,25 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
     }
 }
 
-fn push_edge_insets(out: &mut Vec<Item>, id: BoxId, map: AxisMap, start: f32, end: f32) {
-    if start == 0.0 && end == 0.0 {
+/// The edge tracks of a subgrid hold its own insets and those of the subgrids around it that end
+/// at the same edge, even when it has no items there.
+fn push_edge_insets(
+    out: &mut Vec<Item>,
+    map: AxisMap,
+    ancestors: &[EdgeInset],
+    own: Option<EdgeInset>,
+) {
+    let Some(edge) = own else {
         return;
-    }
-    let s_idx = map.edge(true);
-    let e_idx = map.edge(false);
-    if s_idx == e_idx {
-        out.push(edge_item(id, map, s_idx, start + end));
-    } else {
-        if start != 0.0 {
-            out.push(edge_item(id, map, s_idx, start));
+    };
+    let id = synthetic_id();
+    for track in [edge.start_track, edge.end_track] {
+        let inset = item_inset(ancestors, own, track, 1);
+        if inset != 0.0 {
+            out.push(edge_item(id, map, track, inset));
         }
-        if end != 0.0 {
-            out.push(edge_item(id, map, e_idx, end));
+        if edge.start_track == edge.end_track {
+            break;
         }
     }
 }
@@ -231,24 +236,24 @@ fn frame_insets(style: &BoxStyle, mode: WritingMode, dir: Direction) -> ((f32, f
 }
 
 fn add_frame_insets(frame: &SubgridFrame, out: &mut Vec<Item>) {
-    let id = synthetic_id();
-    if let Some(map) = frame.map_c {
-        push_edge_insets(out, id, map, frame.insets_i.0, frame.insets_i.1);
-    }
-    if let Some(map) = frame.map_r {
-        push_edge_insets(out, id, map, frame.insets_b.0, frame.insets_b.1);
+    for map in [frame.map_c, frame.map_r].into_iter().flatten() {
+        match map.root {
+            Axis::Columns => push_edge_insets(out, map, &frame.ancestors, frame.col_edge),
+            Axis::Rows => push_edge_insets(out, map, &frame.ancestors_r, frame.row_edge),
+        }
     }
 }
 
-fn root_column_edge(
+fn root_axis_edge(
     map_c: Option<AxisMap>,
     map_r: Option<AxisMap>,
     insets_i: (f32, f32),
     insets_b: (f32, f32),
+    root: Axis,
 ) -> Option<EdgeInset> {
     let (map, insets) = match (map_c, map_r) {
-        (Some(m), _) if m.root == Axis::Columns => (m, insets_i),
-        (_, Some(m)) if m.root == Axis::Columns => (m, insets_b),
+        (Some(m), _) if m.root == root => (m, insets_i),
+        (_, Some(m)) if m.root == root => (m, insets_b),
         _ => return None,
     };
     if insets.0 == 0.0 && insets.1 == 0.0 {
@@ -455,12 +460,29 @@ fn build_child_frame(
         .max(1)
     };
     let (insets_i, insets_b) = frame_insets(child_style, mode, dir);
-    let col_edge = root_column_edge(axes.box_map_c, axes.box_map_r, insets_i, insets_b);
+    let col_edge = root_axis_edge(
+        axes.box_map_c,
+        axes.box_map_r,
+        insets_i,
+        insets_b,
+        Axis::Columns,
+    );
+    let row_edge = root_axis_edge(
+        axes.box_map_c,
+        axes.box_map_r,
+        insets_i,
+        insets_b,
+        Axis::Rows,
+    );
     let root_col_range = root_range(axes.box_map_c, axes.box_map_r, Axis::Columns);
     let root_row_range = root_range(axes.box_map_c, axes.box_map_r, Axis::Rows);
     let mut ancestors = parent.ancestors.clone();
     if let Some(edge) = parent.col_edge {
         ancestors.push(edge);
+    }
+    let mut ancestors_r = parent.ancestors_r.clone();
+    if let Some(edge) = parent.row_edge {
+        ancestors_r.push(edge);
     }
     Some(SubgridFrame {
         id: child_id,
@@ -479,27 +501,40 @@ fn build_child_frame(
         row_gap_normal: child_style.row_gap_normal(),
         subgrid_cols,
         subgrid_rows,
-        insets_i,
-        insets_b,
         col_edge,
         ancestors,
+        row_edge,
+        ancestors_r,
         root_col_range,
         root_row_range,
     })
 }
 
-fn item_inset_i(frame: &SubgridFrame, root_x: usize, root_col_span: usize) -> f32 {
-    let end = root_x.saturating_add(root_col_span);
+fn item_inset(
+    ancestors: &[EdgeInset],
+    own: Option<EdgeInset>,
+    root_start: usize,
+    root_span: usize,
+) -> f32 {
+    let end = root_start.saturating_add(root_span);
     let mut sum = 0.0;
-    for edge in frame.ancestors.iter().chain(frame.col_edge.iter()) {
-        if edge.start_track >= root_x && edge.start_track < end {
+    for edge in ancestors.iter().chain(own.iter()) {
+        if edge.start_track >= root_start && edge.start_track < end {
             sum += edge.start;
         }
-        if edge.end_track >= root_x && edge.end_track < end {
+        if edge.end_track >= root_start && edge.end_track < end {
             sum += edge.end;
         }
     }
     sum
+}
+
+fn item_inset_i(frame: &SubgridFrame, root_x: usize, root_col_span: usize) -> f32 {
+    item_inset(&frame.ancestors, frame.col_edge, root_x, root_col_span)
+}
+
+fn item_inset_b(frame: &SubgridFrame, root_y: usize, root_row_span: usize) -> f32 {
+    item_inset(&frame.ancestors_r, frame.row_edge, root_y, root_row_span)
 }
 
 fn build_contribution_item(
@@ -619,6 +654,17 @@ fn build_contribution_item(
         return None;
     }
     let inset_i = item_inset_i(frame, root_x, root_col_span);
+    if has_col {
+        contribution.min_i += inset_i;
+        contribution.max_i += inset_i;
+        contribution.zero_min_i = contribution.zero_min_i.map(|v| v + inset_i);
+    }
+    let inset_b = item_inset_b(frame, root_y, root_row_span);
+    if has_row {
+        contribution.min_b += inset_b;
+        contribution.max_b += inset_b;
+        contribution.zero_min_b = contribution.zero_min_b.map(|v| v + inset_b);
+    }
     Some(Item {
         id: child_id,
         col: Placement {
@@ -639,7 +685,7 @@ fn build_contribution_item(
     })
 }
 
-fn collect_frame_items(frame: &SubgridFrame, boxes: &BoxTree) -> Vec<Item> {
+fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &BoxTree) -> Vec<Item> {
     let mut raw: Vec<(i32, usize, Item)> = Vec::new();
     for (index, child_id) in boxes.children(frame.id).enumerate() {
         let Some(child_node) = boxes.get(child_id) else {
@@ -671,13 +717,26 @@ fn collect_frame_items(frame: &SubgridFrame, boxes: &BoxTree) -> Vec<Item> {
         if frame.subgrid_rows {
             row = clamp_to_subgrid(row, frame.nr);
         }
-        let overflow_line = if row.start != row_unclamped {
+        let flow_line = if frame_style.grid_auto_flow_column {
+            if frame.subgrid_cols {
+                col_unclamped
+            } else {
+                None
+            }
+        } else if frame.subgrid_rows {
             row_unclamped
-        } else if col.start != col_unclamped {
-            col_unclamped
         } else {
             None
         };
+        let overflow_line = flow_line.or_else(|| {
+            if row.start != row_unclamped {
+                row_unclamped
+            } else if col.start != col_unclamped {
+                col_unclamped
+            } else {
+                None
+            }
+        });
         raw.push((
             child_style.order,
             index,
@@ -778,10 +837,10 @@ pub(super) fn collect_subgrid_items(
         row_gap_normal: root.style.row_gap_normal(),
         subgrid_cols: matches!(root.style.grid_template_columns, GridTrackList::Subgrid),
         subgrid_rows: matches!(root.style.grid_template_rows, GridTrackList::Subgrid),
-        insets_i: (0.0, 0.0),
-        insets_b: (0.0, 0.0),
         col_edge: None,
         ancestors: Vec::new(),
+        row_edge: None,
+        ancestors_r: Vec::new(),
         root_col_range: Some((0, root.cols.max(1))),
         root_row_range: Some((0, root.rows.max(1))),
     };
@@ -793,7 +852,7 @@ pub(super) fn collect_subgrid_items(
         };
         let frame_style = boxes.style_by_id(frame_node.style_id);
         add_frame_insets(&frame, &mut out);
-        let mut child_items = collect_frame_items(&frame, boxes);
+        let mut child_items = collect_frame_items(&frame, frame_style, boxes);
         let (ro, co) = offsets(&child_items);
         let _ = place(&mut child_items, frame_style, frame.nr, frame.nc, ro, co);
         for child in &child_items {

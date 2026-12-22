@@ -30,7 +30,7 @@ const MAX_PROBE_DEPTH: u8 = 64;
 type E4 = [f32; 4];
 
 mod subgrid_items;
-use subgrid_items::{collect_subgrid_items, map_axis, synthetic_id, RootGrid, RootTracks};
+use subgrid_items::{collect_subgrid_items, map_axis, RootGrid, RootTracks};
 
 thread_local! {
     static PROBE_DEPTH: Cell<u8> = const { Cell::new(0) };
@@ -347,6 +347,12 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     );
     let (ro, co) = offsets(&items);
     let size = place(&mut items, style, nr, nc, ro, co);
+    if inherited.is_some() {
+        clamp_placed(&mut items, Axis::Columns, nc);
+    }
+    if inherited_r.is_some() {
+        clamp_placed(&mut items, Axis::Rows, nr);
+    }
     let extra = collect_subgrid_items(
         ctx,
         &mut items,
@@ -638,6 +644,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     );
     let (ro, co) = offsets(&items);
     let mut size = place(&mut items, style, nr, nc, ro, co);
+    if inherited_c.is_some() {
+        clamp_placed(&mut items, Axis::Columns, nc);
+    }
+    if inherited_r.is_some() {
+        clamp_placed(&mut items, Axis::Rows, nr);
+    }
     for item in &mut oof {
         item.x = item
             .col
@@ -1360,31 +1372,46 @@ fn collect(
         let subgridded = |list: &GridTrackList, inherited: Option<&SubgridTracks>| {
             !oof && matches!(list, GridTrackList::Subgrid) && inherited.is_some()
         };
-        let col_unclamped = col.start;
-        let row_unclamped = row.start;
-        let col = if subgridded(
+        let sub_cols = subgridded(
             &parent_style.grid_template_columns,
             space.subgrid_cols.as_ref(),
-        ) {
+        );
+        let sub_rows = subgridded(
+            &parent_style.grid_template_rows,
+            space.subgrid_rows.as_ref(),
+        );
+        let col_unclamped = col.start;
+        let row_unclamped = row.start;
+        let col = if sub_cols {
             clamp_to_subgrid(col, nc)
         } else {
             col
         };
-        let row = if subgridded(
-            &parent_style.grid_template_rows,
-            space.subgrid_rows.as_ref(),
-        ) {
+        let row = if sub_rows {
             clamp_to_subgrid(row, nr)
         } else {
             row
         };
-        let overflow_line = if row.start != row_unclamped {
+        let flow_line = if parent_style.grid_auto_flow_column {
+            if sub_cols {
+                col_unclamped
+            } else {
+                None
+            }
+        } else if sub_rows {
             row_unclamped
-        } else if col.start != col_unclamped {
-            col_unclamped
         } else {
             None
         };
+        let overflow_line = flow_line.or_else(|| {
+            if row.start != row_unclamped {
+                row_unclamped
+            } else if col.start != col_unclamped {
+                col_unclamped
+            } else {
+                None
+            }
+        });
         let row_start = row.start.map_or(0, |v| v.max(0) as usize);
         let block_basis =
             row_span_basis(row_fixed, row_start, row.span, row_gap).or(block_basis_fallback);
@@ -1800,6 +1827,20 @@ fn clamp_to_subgrid(placement: Placement, count: usize) -> Placement {
     Placement {
         start: Some(start),
         span: (end - start) as usize,
+    }
+}
+
+fn clamp_placed(items: &mut [Item], axis: Axis, count: usize) {
+    let count = count.max(1);
+    for i in items {
+        let (start, span) = if axis == Axis::Columns {
+            (&mut i.x, &mut i.col.span)
+        } else {
+            (&mut i.y, &mut i.row.span)
+        };
+        let end = start.saturating_add(*span).clamp(1, count);
+        *start = (*start).clamp(0, count - 1).min(end - 1);
+        *span = end - *start;
     }
 }
 
@@ -2313,14 +2354,36 @@ fn place(
 
 /// Place the items that have a line in the flow direction but no position along it.
 /// Sparse packing keeps them in order: each one follows the previous item of its line.
-fn overflow_slot(next: &mut Vec<(isize, usize)>, line: isize, span: usize) -> usize {
-    if let Some((_, slot)) = next.iter_mut().find(|(value, _)| *value == line) {
-        let index = *slot;
-        *slot += span;
-        return index;
+fn overflow_slot(
+    next: &mut Vec<(isize, usize)>,
+    line: isize,
+    span: usize,
+    blocked: Option<&Vec<(usize, usize)>>,
+) -> usize {
+    let slot = match next.iter_mut().find(|(value, _)| *value == line) {
+        Some((_, slot)) => slot,
+        None => {
+            next.push((line, 0));
+            &mut next.last_mut().expect("pushed").1
+        }
+    };
+    let mut index = *slot;
+    if let Some(blocked) = blocked {
+        loop {
+            let end = index.saturating_add(span);
+            let clash = blocked
+                .iter()
+                .filter(|&&(start, length)| index < start + length && start < end)
+                .map(|&(start, length)| start + length)
+                .max();
+            match clash {
+                Some(next) => index = next,
+                None => break,
+            }
+        }
     }
-    next.push((line, span));
-    0
+    *slot = index.saturating_add(span);
+    index
 }
 
 fn place_line_locked_items(
@@ -2330,6 +2393,21 @@ fn place_line_locked_items(
     dense: bool,
     (ro, co): (usize, usize),
 ) {
+    let mut fixed_slots: FxHashMap<isize, Vec<(usize, usize)>> = FxHashMap::default();
+    for i in items.iter() {
+        let (Some(r), Some(c)) = (i.row.start, i.col.start) else {
+            continue;
+        };
+        let Some(line) = i.overflow_line else {
+            continue;
+        };
+        let (start, span) = if column_flow {
+            (normalize(r, ro, i.row.span), i.row.span)
+        } else {
+            (normalize(c, co, i.col.span), i.col.span)
+        };
+        fixed_slots.entry(line).or_default().push((start, span));
+    }
     let mut next_free: FxHashMap<usize, usize> = FxHashMap::default();
     let mut overflow_next: Vec<(isize, usize)> = Vec::new();
     for i in items.iter_mut() {
@@ -2341,7 +2419,12 @@ fn place_line_locked_items(
         let line = fixed_row.or(fixed_column).unwrap_or(0);
         let (r, c) = if let Some(original) = i.overflow_line {
             let span = if column_flow { i.row.span } else { i.col.span };
-            let index = overflow_slot(&mut overflow_next, original, span);
+            let index = overflow_slot(
+                &mut overflow_next,
+                original,
+                span,
+                fixed_slots.get(&original),
+            );
             if column_flow {
                 (index, line)
             } else {
@@ -2702,9 +2785,6 @@ fn skipped_axis(i: &Item, axis: Axis) -> bool {
         Axis::Rows => i.skip_rows,
     }
 }
-fn is_edge_item(i: &Item) -> bool {
-    i.id == synthetic_id()
-}
 fn size_tracks(
     mut tracks: Vec<Track>,
     items: ItemSet<'_>,
@@ -2718,7 +2798,7 @@ fn size_tracks(
         .items
         .iter()
         .chain(items.extra.iter())
-        .filter(|i| span_of(i, axis) == 1 && !skipped_axis(i, axis) && !is_edge_item(i))
+        .filter(|i| span_of(i, axis) == 1 && !skipped_axis(i, axis))
     {
         let start = start_of(i, axis);
         if let Some(t) = tracks.get_mut(start) {
@@ -2729,7 +2809,7 @@ fn size_tracks(
         .items
         .iter()
         .chain(items.extra.iter())
-        .filter(|i| !skipped_axis(i, axis) && !is_edge_item(i))
+        .filter(|i| !skipped_axis(i, axis))
         .map(|i| span_of(i, axis))
         .max()
         .unwrap_or(1)
@@ -2739,7 +2819,7 @@ fn size_tracks(
             .items
             .iter()
             .chain(items.extra.iter())
-            .filter(|i| span_of(i, axis) == span && !skipped_axis(i, axis) && !is_edge_item(i))
+            .filter(|i| span_of(i, axis) == span && !skipped_axis(i, axis))
         {
             let start = start_of(i, axis);
             let end = start.saturating_add(span).min(tracks.len());
@@ -2786,21 +2866,6 @@ fn size_tracks(
             }
         }
         t.limit = t.limit.max(t.base);
-    }
-    for i in items
-        .extra
-        .iter()
-        .filter(|i| is_edge_item(i) && !skipped_axis(i, axis))
-    {
-        let start = start_of(i, axis);
-        let (min, _) = contribution_of(i, axis);
-        if let Some(t) = tracks.get_mut(start) {
-            let fixed = matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_));
-            if !fixed && min != 0.0 {
-                t.base += min;
-                t.limit = t.limit.max(t.base);
-            }
-        }
     }
     let Some(available) = available else {
         if intrinsic_max {
