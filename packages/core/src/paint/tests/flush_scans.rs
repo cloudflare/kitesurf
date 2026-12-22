@@ -146,7 +146,9 @@ fn a_reference_follows_a_shape_that_is_taken_out_of_it() {
     settle(&live);
     let emptied = view(&live);
     assert!(emptied != plain, "the shape was there");
-    assert!(emptied == view(&page("ref", "href", "#nothing")));
+    // The reference still clips to its symbol, which a scene records even if nothing is in it.
+    // So this is not the scene of a reference to nothing.
+    assert!(emptied == view(&page("shape", "d", "")));
 }
 
 #[test]
