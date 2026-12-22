@@ -791,6 +791,8 @@ fn internal_out_of_range_reads_and_writes() {
     assert_eq!(write, "4,true,false");
 }
 
+// The gc_zeal build frees each buffer before the next one, so the heap never fills up.
+#[cfg(not(feature = "gc_zeal"))]
 #[test]
 fn wrappers_of_large_host_buffers_lead_to_a_collection() {
     let mut vm = Vm::new();
