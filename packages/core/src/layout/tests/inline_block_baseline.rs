@@ -52,3 +52,38 @@ fn inline_block_with_block_child_aligns_on_its_last_line() {
         );
     }
 }
+
+#[test]
+fn a_scroll_container_or_table_inside_an_inline_block_sets_its_baseline() {
+    const BOX: &str =
+        "border:3px solid;padding:4px;margin:5px 0 9px;width:40px;height:40px;overflow:";
+    const TABLE: &str = "<table style=\"border-spacing:0\"><tr><td style=\"padding:0\">\
+                         <div style=\"width:20px;height:20px\"></div></table>";
+    // Content of a 120px high inline-block, and its baseline from its top.
+    let cases = [
+        (format!("<div style=\"{BOX}hidden\"></div>"), 68.0),
+        (format!("<div style=\"{BOX}auto\">text</div>"), 68.0),
+        (format!("q<div style=\"{BOX}hidden\"></div>"), 88.0),
+        (format!("<div style=\"{BOX}clip\"></div>"), 120.0),
+        (format!("<div style=\"{BOX}clip\">text</div>"), 28.0),
+        (TABLE.to_owned(), 120.0),
+        (format!("q{TABLE}"), 16.0),
+    ];
+    for (content, expected) in cases {
+        let dom = DomHandle::new(
+            &format!(
+                "<!DOCTYPE html><style>body{{margin:0;font:20px/20px Ahem}}</style>\
+                 <div><span id=m style=\"display:inline-block;width:1px;height:0\"></span>\
+                 <div id=g style=\"display:inline-block;width:70px;height:120px\">{content}</div></div>"
+            ),
+            "https://test.example/",
+        );
+        super::form_control_baseline::deliver_ahem(&dom);
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let rect = |selector| {
+            dom.test_get_inline_aware_rect(crate::test_support::query_selector_id(&dom, selector))
+        };
+        assert_eq!(rect("#m").1 - rect("#g").1, expected, "{content}");
+    }
+}

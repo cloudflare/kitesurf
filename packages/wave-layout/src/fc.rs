@@ -11,6 +11,7 @@ pub mod flex;
 pub mod fragmentation;
 pub mod grid;
 pub mod inline;
+mod inline_block_baseline;
 pub mod multicol;
 mod probe;
 pub mod replaced_oof;

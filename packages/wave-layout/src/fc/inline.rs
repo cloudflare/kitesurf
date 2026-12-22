@@ -28,6 +28,7 @@ use wave_text::shape::{ShapeContext, ShapedBuffer, ShapedGlyph, ShapedRun, Shape
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{clear_flags, logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
+use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
@@ -1049,9 +1050,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             if orthogonal || !overflow_visible {
                 fallback
             } else {
-                let line = ctx.fragments.get(fragment).is_some_and(|f| f.line_baseline());
                 let default = if empty_control { content_bottom } else { fallback };
-                if line { last_baseline.or(first_baseline).unwrap_or(default) } else { default }
+                match ctx.fragments.get(fragment) {
+                    Some(f) if f.baseline_in_children() => inline_block_baseline(ctx, fragment),
+                    _ => last_baseline.or(first_baseline),
+                }
+                .unwrap_or(default)
             }
         } else {
             first_baseline.or(last_baseline).unwrap_or(fallback)
@@ -1296,7 +1300,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .margin(edges.margin)
             .scroll_overflow(scroll)
             .baselines(first_baseline, last_baseline)
-            .line_baseline(first_baseline.is_some())
             .z_index(style.z_index)
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
