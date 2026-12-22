@@ -337,3 +337,34 @@ fn random_functions_never_see_an_old_value() {
     failures.truncate(4);
     assert!(failures.is_empty(), "{count} differ: {failures:#?}");
 }
+
+/// The analysis stops looking at code once every variable has its value or needs one. What it
+/// skips must not count later, and a function further down can still have run before.
+#[test]
+fn code_that_is_skipped_does_not_change_the_result() {
+    check(&[
+        ("var a = 1; q(a); { let a = 2; q(a) } q(a)", "1,2,1,"),
+        (
+            "g(); var a = 1; q(a); function g() { q(a) }",
+            "undefined,1,",
+        ),
+        (
+            "if (1) { g(); var a = 1; function g() { q(a) } } q(a)",
+            "undefined,1,",
+        ),
+        (
+            "var a; { switch (2) { case 1: q(a = 1); let a; default: } } q(a)",
+            "undefined,",
+        ),
+        (
+            "var a; { switch (2) { case 1: let a; default: try { a = 1 } catch (e) { q(1) } } } q(a)",
+            "1,undefined,",
+        ),
+        (
+            "var a, b, n = 0; x: while (n++ < 2) {
+                 while (1) { a = n; if (n < 2) continue x; b = a; break x }
+             } q(a, b)",
+            "2+2,",
+        ),
+    ]);
+}

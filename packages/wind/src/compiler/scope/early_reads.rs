@@ -5,8 +5,6 @@
 //! Finds the `var`s that can be read before they are written. Only those have to start as
 //! `undefined`, while most code gives a variable its value where it declares it.
 
-use rustc_hash::FxHashMap;
-
 use super::{NameList, pattern_names};
 use crate::atom::Atom;
 use crate::compiler::expr::unwrap_paren;
@@ -23,16 +21,15 @@ const UNREACHED: u64 = u64::MAX;
 /// Returns the first `TRACKED` of `vars` that need an initial value, as one bit for each. The
 /// function must not contain `eval` or `with`, whose accesses to variables are not visible.
 pub(crate) fn early_reads(arena: &AstArena, body: &[StmtId], vars: &[Atom]) -> u64 {
-    let mut bits: FxHashMap<Atom, u64> = FxHashMap::default();
-    for (index, &atom) in vars.iter().take(TRACKED).enumerate() {
-        *bits.entry(atom).or_default() |= 1 << index;
-    }
+    let tracked = &vars[..vars.len().min(TRACKED)];
+    let marks = tracked.iter().fold(0, |marks, &atom| marks | mark(atom));
     // The bits without a variable are set from the start, so that the search can stop as soon as
     // all of them are.
     let unused = UNREACHED.checked_shl(vars.len() as u32).unwrap_or(0);
     let mut flow = Flow {
         arena,
-        bits,
+        vars: tracked,
+        marks,
         written: 0,
         early: unused,
         breaks: UNREACHED,
@@ -45,11 +42,18 @@ pub(crate) fn early_reads(arena: &AstArena, body: &[StmtId], vars: &[Atom]) -> u
     flow.early
 }
 
+fn mark(atom: Atom) -> u64 {
+    1 << (atom.0 % u64::BITS)
+}
+
 /// Follows the code in the order in which it runs. Loops need no second look, because each
 /// further round starts with more variables written than the first one.
 struct Flow<'a> {
     arena: &'a AstArena,
-    bits: FxHashMap<Atom, u64>,
+    vars: &'a [Atom],
+    /// Has a bit for each variable, which others can share. Nearly all names in a script are
+    /// not among the variables, and this tells them apart without a search.
+    marks: u64,
     /// What every path to the current place has written, and what something may read too early.
     /// The second one only grows.
     written: u64,
@@ -63,7 +67,19 @@ struct Flow<'a> {
 
 impl Flow<'_> {
     fn bits_of(&self, atom: Atom) -> u64 {
-        self.bits.get(&atom).copied().unwrap_or(0)
+        if self.marks & mark(atom) == 0 {
+            return 0;
+        }
+        let vars = self.vars.iter().enumerate();
+        vars.fold(0, |bits, (index, &var)| {
+            bits | u64::from(var == atom) << index
+        })
+    }
+
+    /// Whether every variable has been written or needs its initial value anyway. The rest of the
+    /// code around this place cannot change that, so nobody has to look at it.
+    fn is_settled(&self) -> bool {
+        self.early | self.written == UNREACHED
     }
 
     fn read(&mut self, atom: Atom) {
@@ -91,6 +107,9 @@ impl Flow<'_> {
     /// Follows a condition and returns what has been written when it is true and when it is not.
     /// In `a && (b = c)`, only a true result shows that `b` has a value.
     fn condition(&mut self, id: ExprId) -> (u64, u64) {
+        if self.is_settled() {
+            return (self.written, self.written);
+        }
         self.deeper(|flow| flow.condition_kind(id))
             .unwrap_or((0, 0))
     }
@@ -136,8 +155,15 @@ impl Flow<'_> {
     }
 
     fn expr(&mut self, id: ExprId) {
-        if !id.is_none() && self.early != UNREACHED {
-            self.deeper(|flow| flow.expr_kind(id));
+        if id.is_none() || self.is_settled() {
+            return;
+        }
+        match self.arena.expr(id).kind {
+            ExprKind::Identifier(atom) => self.read(atom),
+            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::This => {}
+            _ => {
+                self.deeper(|flow| flow.expr_kind(id));
+            }
         }
     }
 
@@ -377,6 +403,10 @@ impl Flow<'_> {
     }
 
     fn bind(&mut self, kind: VarKind, pat: PatId) {
+        let arena = self.arena;
+        if let (VarKind::Var, PatKind::Ident(atom)) = (kind, &arena.pat(pat).kind) {
+            return self.write(*atom);
+        }
         self.pattern(pat);
         let mut names = NameList::new();
         pattern_names(self.arena, pat, &mut names);
@@ -406,7 +436,16 @@ impl Flow<'_> {
     }
 
     fn stmt(&mut self, id: StmtId) {
-        if !id.is_none() && self.early != UNREACHED {
+        if id.is_none() || self.early == UNREACHED {
+            return;
+        }
+        // A function exists before the statements above it. A `let` hides a variable in all
+        // cases of a `switch`, and the next case can start with less than this one ends with.
+        let declares = matches!(
+            self.arena.stmt(id).kind,
+            StmtKind::FunctionDecl { .. } | StmtKind::ClassDecl { .. } | StmtKind::VarDecl { .. }
+        );
+        if declares || !self.is_settled() {
             self.deeper(|flow| flow.stmt_kind(id));
         }
     }
