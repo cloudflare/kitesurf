@@ -52,7 +52,7 @@ test("a Boa class chain deeper than the bridge's bound still links its nearest p
   expect(out).toBe(true);
 });
 
-test("Boa async functions and generators keep V8's Function.prototype", async ({ page }) => {
+test("async functions and generators inherit from V8's Function.prototype as in Chrome", async ({ page }) => {
   await setContent(
     page,
     `<script>
@@ -72,13 +72,15 @@ test("Boa async functions and generators keep V8's Function.prototype", async ({
     generator: inspectFunction(function* () {}),
     asyncGenerator: inspectFunction(async function* () {}),
   })`);
-  const all = [true, true, true, true];
+  // Async functions and generators have a prototype of their own between them and Function's.
+  const direct = [true, true, true, true];
+  const inherited = [false, true, true, true];
   expect(out).toEqual({
-    plain: all,
-    arrow: all,
-    asyncFunction: all,
-    asyncArrow: all,
-    generator: all,
-    asyncGenerator: all,
+    plain: direct,
+    arrow: direct,
+    asyncFunction: inherited,
+    asyncArrow: inherited,
+    generator: inherited,
+    asyncGenerator: inherited,
   });
 });
