@@ -7,11 +7,13 @@
 
 use super::ops::fused_jump_op;
 use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PrimKind};
+use crate::compiler::bytecode::{CompareTest, Opcode, PRIM_NULLISH, PrimKind, encode_abc, encode_abx};
+use crate::compiler::const_fold::const_truthy;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
+use crate::tuning;
 use crate::value::Value;
 
 impl Compiler<'_> {
@@ -25,6 +27,28 @@ impl Compiler<'_> {
         self.emit_branch(expr, label, false, span)
     }
 
+    /// Tests at the end of a loop: jumps back to `start` when `expr` is truthy, and continues
+    /// behind this code otherwise, which is where `end` is bound next.
+    pub(crate) fn emit_loop_test(
+        &mut self,
+        expr: ExprId,
+        (start, end): (usize, usize),
+        span: Span,
+    ) -> Result<(), JsError> {
+        if tuning::LOOP_AT_END {
+            return self.emit_branch(expr, start, true, span);
+        }
+        self.emit_branch(expr, end, false, span)?;
+        self.emit_jmp_label(start, span);
+        Ok(())
+    }
+
+    /// Returns what a constant condition such as that of `while (true)` always is.
+    /// Reading one costs nothing, so it is neither loaded nor tested.
+    pub(crate) fn constant_truth(&mut self, expr: ExprId) -> Option<bool> {
+        self.const_expr_value(expr).map(const_truthy)
+    }
+
     /// Jumps to `label` when the truth of `expr` is `when`.
     fn emit_branch(
         &mut self,
@@ -34,6 +58,14 @@ impl Compiler<'_> {
         span: Span,
     ) -> Result<(), JsError> {
         let _guard = crate::nesting::guard()?;
+        if tuning::LOOP_AT_END
+            && let Some(truth) = self.constant_truth(expr)
+        {
+            if truth == when {
+                self.emit_jmp_label(label, span);
+            }
+            return Ok(());
+        }
         let id = unwrap_paren(self.arena, expr);
         let node = self.arena.expr(id);
         match node.kind {
@@ -76,6 +108,9 @@ impl Compiler<'_> {
                             return self.emit_prim_jump(value, prim, label, when, span);
                         }
                     }
+                }
+                if let Some((test, left, right)) = self.unsigned_test(test, (left, right))? {
+                    return self.emit_test_jump(test, (left, right), label, when, node.span);
                 }
                 let fused = fused_jump_op(op, false).filter(|_| !when);
                 if let Some(fused) = fused {
@@ -139,7 +174,7 @@ impl Compiler<'_> {
         let reg = self.operand_reg(value)?.0;
         let pc = self.ctx().code.len();
         self.emit_abx(Opcode::CmpPrimJmp, reg, prim, span);
-        self.emit(if when { JUMP_WHEN_TRUE } else { 0 }, span);
+        self.emit(CompareTest::StrictEq.payload(when), span);
         self.add_fixup(pc, label, FixupKind::ExtRel24);
         self.free_temps(mark);
         Ok(())
@@ -170,8 +205,32 @@ impl Compiler<'_> {
                 pc
             }
         };
-        let when = if when { JUMP_WHEN_TRUE } else { 0 };
-        self.emit(when | ((test as u32) << 24), span);
+        self.emit(test.payload(when), span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Jumps to `label` when `subject` equals the test of a `case`.
+    /// Every constant except a string or a large number is part of the instruction.
+    pub(crate) fn emit_case_jump(
+        &mut self,
+        subject: u8,
+        test: ExprId,
+        label: usize,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let header = if let Some(prim) = self.tested_prim(CompareTest::StrictEq, test)? {
+            encode_abx(Opcode::CmpPrimJmp, subject, prim)
+        } else if let Some(imm) = self.const_u16_operand(test) {
+            encode_abx(Opcode::CmpImmJmp, subject, imm)
+        } else {
+            encode_abc(Opcode::CmpJmp, subject, self.operand_reg(test)?.0, 0)
+        };
+        let pc = self.ctx().code.len();
+        self.emit_op(header, span);
+        self.emit(CompareTest::StrictEq.payload(true), span);
         self.add_fixup(pc, label, FixupKind::ExtRel24);
         self.free_temps(mark);
         Ok(())

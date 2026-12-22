@@ -217,7 +217,7 @@ fn destructuring_reads_after_the_inline_cache_table_is_full() {
 }
 
 #[test]
-fn far_compare_jump_falls_back_to_lt_and_jmp_if_false() {
+fn far_compare_jump_stays_one_instruction() {
     let mut source = String::from("function f(a, b) { if (a < b) { ");
     for _ in 0..200 {
         source.push_str("a = a + 1; ");
@@ -226,8 +226,8 @@ fn far_compare_jump_falls_back_to_lt_and_jmp_if_false() {
     let (chunks, atoms) = compile_chunks(&source);
     let f = body_named(&chunks, &atoms, "f");
     assert!(!has_op(f, Opcode::LtJmpFalse), "expected fallback");
-    assert!(has_op(f, Opcode::Lt));
-    assert!(has_op(f, Opcode::JmpIfFalse));
+    assert!(!has_op(f, Opcode::Lt) && !has_op(f, Opcode::JmpIfFalse));
+    assert_eq!(count_op(f, Opcode::CmpJmp), 1, "code={:?}", f.code);
     verify_chunk(f).expect("fallback verifies");
 }
 

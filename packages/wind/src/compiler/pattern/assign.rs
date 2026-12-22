@@ -6,7 +6,7 @@
 
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::expr::{compound_binary, unwrap_paren};
+use crate::compiler::expr::{TargetUse, compound_binary, unwrap_paren};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -73,12 +73,14 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, None)?;
+        let lv = self.prepare_lvalue(target, span, self.update_use(value))?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
-        let right = self.operand_reg(value)?.0;
-        let new_reg = self.alloc_temp(span)?;
-        self.emit_binary_regs(new_reg, binary, old, right, span);
+        let new_reg = match self.is_scratch_reg(dst) {
+            true => dst,
+            false => self.alloc_temp(span)?,
+        };
+        self.emit_binary_value(new_reg, binary, old, value, span)?;
         self.store_lvalue(&lv, new_reg, span)?;
         self.emit_mov(dst, new_reg, span);
         self.free_temps(mark);
@@ -157,7 +159,7 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
-            let lv = self.prepare_lvalue(target, span, Some(value))?;
+            let lv = self.prepare_lvalue(target, span, TargetUse::Store(value))?;
             let result = match self.try_direct_local(value)? {
                 Some(reg) => self.store_lvalue(&lv, reg, span),
                 None => {

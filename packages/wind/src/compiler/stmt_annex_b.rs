@@ -160,8 +160,18 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let disc = self.alloc_hidden_local(span)?;
-        self.compile_expr_to(discriminant, disc)?;
+        let local = match self.has_constant_cases(cases) {
+            true => self.try_direct_local(discriminant)?,
+            false => None,
+        };
+        let disc = match local {
+            Some(reg) => reg,
+            None => {
+                let reg = self.alloc_hidden_local(span)?;
+                self.compile_expr_to(discriminant, reg)?;
+                reg
+            }
+        };
         let arena = self.arena;
         let case_items: Vec<(ExprId, Range)> = arena
             .cases(cases)
@@ -202,20 +212,13 @@ impl Compiler<'_> {
                 default_label = Some(label);
             }
         }
-        for (index, (test, _)) in case_items.iter().enumerate() {
-            if test.is_none() {
-                continue;
-            }
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(*test, tmp)?;
-            let cmp = self.alloc_temp(span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, disc, tmp, span);
-            self.emit_jmp_if_true_label(cmp, labels[index], span);
-            self.free_temps(mark);
-        }
-        let fallthrough_label = default_label.unwrap_or(end);
-        self.emit_jmp_label(fallthrough_label, span);
+        self.emit_case_tests(
+            disc,
+            case_items,
+            &labels,
+            default_label.unwrap_or(end),
+            span,
+        )?;
         self.push_break_target(None, end, usize::MAX);
         let arena = self.arena;
         for (index, (_, consequent)) in case_items.iter().enumerate() {

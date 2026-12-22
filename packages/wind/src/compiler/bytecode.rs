@@ -8,12 +8,16 @@ mod source_text;
 
 use crate::atom::Atom;
 use crate::error::Span;
+use crate::tuning;
 use crate::value::{ChunkId, Value};
 
 mod cache;
 mod entry;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
+mod operands;
+pub use operands::CompareTest;
+pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
 
 /// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
 #[repr(u8)]
@@ -92,11 +96,33 @@ pub enum Opcode {
     /// more arguments than were kept free for it, the second when more than `apply` would see it.
     KeepArguments = 63,
     ApplyArguments = 64,
+    /// Move an element whose index is computed from a register and a constant, as in `a[i + 1]`,
+    /// `a[p >> 2]` and `a[i++]`. The second word is an `ElemIndex`.
+    GetElemAt = 65,
+    SetElemAt = 66,
+    /// `(b + c) | 0` or `(b + c) & 255`, also with `-` or a constant `c`. The second word is a
+    /// `WrapOperand`.
+    AddWrap = 67,
 }
+
+/// A number left out would cost every instruction of every program some time: decoding one then
+/// takes a branch and a load from a table, where the bytes otherwise are the numbers already.
+const _: () = {
+    let mut byte = 0;
+    while byte <= u8::MAX as usize {
+        let expected = if byte < Opcode::COUNT {
+            byte
+        } else {
+            Opcode::Invalid as usize
+        };
+        assert!(Opcode::from_u8(byte as u8) as usize == expected);
+        byte += 1;
+    }
+};
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 65;
+    pub const COUNT: usize = 68;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -166,6 +192,9 @@ impl Opcode {
             62 => Self::SetGlobalSlot,
             63 => Self::KeepArguments,
             64 => Self::ApplyArguments,
+            65 => Self::GetElemAt,
+            66 => Self::SetElemAt,
+            67 => Self::AddWrap,
             _ => Self::Invalid,
         }
     }
@@ -284,6 +313,11 @@ pub enum BinaryConstOp {
     /// `ToNumeric(left) - right` for `++`/`--`, which must not concatenate strings or mix
     /// BigInts like `+`; subtracting 0 is ToNumeric alone and keeps -0.
     NumericSub = 14,
+    Eq = 15,
+    NotEq = 16,
+    StrictNotEq = 17,
+    Gt = 18,
+    Ge = 19,
 }
 
 /// Header flag marking a `BinaryConst` whose constant is the left operand.
@@ -319,6 +353,11 @@ impl BinaryConstOp {
             12 => Self::Lt,
             13 => Self::Le,
             14 => Self::NumericSub,
+            15 if tuning::COMPARISONS => Self::Eq,
+            16 if tuning::COMPARISONS => Self::NotEq,
+            17 if tuning::COMPARISONS => Self::StrictNotEq,
+            18 if tuning::COMPARISONS => Self::Gt,
+            19 if tuning::COMPARISONS => Self::Ge,
             _ => return None,
         })
     }
@@ -426,36 +465,6 @@ pub enum ExtOp {
     IterSkipClose = 84,
 }
 
-/// How `CmpJmp` and `CmpImmJmp` compare their operands.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CompareTest {
-    StrictEq = 0,
-    LooseEq = 1,
-    Lt = 2,
-    Le = 3,
-    Gt = 4,
-    Ge = 5,
-}
-
-impl CompareTest {
-    /// Reads the comparison from the second word of an instruction.
-    #[inline(always)]
-    pub(crate) const fn from_payload(payload: u32) -> Option<Self> {
-        Some(match (payload >> 24) & 0x7F {
-            0 => Self::StrictEq,
-            1 => Self::LooseEq,
-            2 => Self::Lt,
-            3 => Self::Le,
-            4 => Self::Gt,
-            5 => Self::Ge,
-            _ => return None,
-        })
-    }
-}
-
-/// Set in the second word of a compare-and-jump instruction that jumps on a true result.
-pub(crate) const JUMP_WHEN_TRUE: u32 = 1 << 31;
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
 pub(crate) const PRIM_NULLISH: u16 = 6;
 
