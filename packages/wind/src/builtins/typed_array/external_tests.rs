@@ -864,3 +864,109 @@ fn wrappers_of_large_host_buffers_lead_to_a_collection() {
     assert_eq!(host.swept.borrow().len(), made as usize);
     assert_eq!(vm.heap.gc_threshold(), start);
 }
+
+/// Binds `ext`, a view of kind `kind` over bytes 2 to 10 of a buffer of the host.
+fn bind_external(realm: &mut Realm, host: &mut FakeHost, kind: Kind) {
+    host.set_bytes(8, (0..12).collect());
+    let ab_proto = realm.vm.intrinsics.array_buffer_proto;
+    let proto = typed_array_proto_for_kind(&mut realm.vm, host, kind);
+    let handle = HostHandle::new(8);
+    let buffer =
+        alloc_external_buffer(&mut realm.vm, handle, 12, 12, false, false, false, ab_proto);
+    keep(&mut realm.vm, buffer);
+    let length = 8 / kind.elem_size();
+    let view = HostHandle::new(50);
+    let view = alloc_external_typed_array(
+        &mut realm.vm,
+        buffer,
+        kind.code(),
+        2,
+        length,
+        proto,
+        view,
+        false,
+    );
+    keep(&mut realm.vm, view);
+    bind_global(realm, "ext", Value::from_object(view));
+    bind_global(realm, "extBuffer", Value::from_object(buffer));
+}
+
+#[test]
+fn bytes_of_the_host_are_a_source_like_any_other() {
+    let rows = [
+        (
+            Kind::Uint8,
+            "var a=new Uint8Array(10);a.set(ext,1);a.join()",
+            "0,2,3,4,5,6,7,8,9,0",
+        ),
+        (
+            Kind::Uint8,
+            "var a=new Float64Array(8);a.set(ext);a.join()",
+            "2,3,4,5,6,7,8,9",
+        ),
+        (Kind::Uint8, "new Uint8Array(ext).join()", "2,3,4,5,6,7,8,9"),
+        (Kind::Uint16, "new Uint8Array(ext).join()", "2,4,6,8"),
+        (
+            Kind::Uint16,
+            "new Uint32Array(ext).join()",
+            "770,1284,1798,2312",
+        ),
+        (
+            Kind::BigInt64,
+            "var a=new BigInt64Array(1);a.set(ext);String(a[0])",
+            "650777868590383874",
+        ),
+        (
+            Kind::BigInt64,
+            "try{new Uint8Array(ext)}catch(e){e.name}",
+            "TypeError",
+        ),
+        (
+            Kind::Uint8,
+            "var a=new Uint8Array(8);try{a.set(ext,1)}catch(e){e.name+a.join('')}",
+            "RangeError00000000",
+        ),
+        (Kind::Uint8, "ext.toBase64()", "AgMEBQYHCAk="),
+        (Kind::Uint8, "ext.toHex()", "0203040506070809"),
+        (
+            Kind::Uint8,
+            "var r=ext.setFromHex('ffee');r.written+':'+new Uint8Array(new Uint8Array(extBuffer)).join()",
+            "2:0,1,255,238,4,5,6,7,8,9,10,11",
+        ),
+    ];
+    for (kind, source, expected) in rows {
+        let mut realm = Realm::new_unshared().expect("realm");
+        let mut host = FakeHost::new();
+        bind_external(&mut realm, &mut host, kind);
+        assert_eq!(
+            eval_text(&mut realm, &mut host, source),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_subclass_over_bytes_of_the_host_creates_its_own_results() {
+    let rows = [
+        ("b.slice(1,3)", "true:3,4"),
+        ("b.subarray(1,3)", "true:3,4"),
+        ("b.map(x=>x*2)", "true:4,6,8,10,12,14,16,18"),
+        ("b.filter(x=>x>7)", "true:8,9"),
+    ];
+    for (call, expected) in rows {
+        let mut realm = Realm::new_unshared().expect("realm");
+        let mut host = FakeHost::new();
+        bind_external(&mut realm, &mut host, Kind::Uint8);
+        let source = format!(
+            "class B extends Uint8Array {{}} var b=new B(extBuffer,2,8), r={call}; \
+             (r instanceof B)+':'+new Uint8Array(r).join()"
+        );
+        assert_eq!(
+            eval_text(&mut realm, &mut host, &source),
+            expected,
+            "{call}"
+        );
+        assert!(host.ops.borrow().is_empty(), "{call}");
+    }
+}

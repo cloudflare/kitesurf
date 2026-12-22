@@ -41,6 +41,7 @@ pub(super) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 
 pub use super::external::*;
+use super::bytes::{copy_bytes, store_bytes};
 pub(super) use super::external::{external_buffer_call, external_typed_call};
 pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
 
@@ -617,22 +618,6 @@ pub(super) fn ta_elems(
     }
     Ok(out)
 }
-/// Writes a slice of elements into a typed array.
-pub(super) fn ta_store(
-    vm: &mut Vm,
-    parts: &ResolvedView,
-    start: u32,
-    elements: &[TypedElement],
-) -> R<()> {
-    let mut data = buffer_mut(vm, parts.buf)?;
-    for (offset, &element) in elements.iter().enumerate() {
-        let index = start + offset as u32;
-        if !ops::set_elem(&mut data, &parts.view, index, element)? {
-            return Err(te("TypedArray view is out of bounds"));
-        }
-    }
-    Ok(())
-}
 /// Allocates a new typed array of `kind` and fills it with `elements`.
 pub(super) fn alloc_ta_filled(
     vm: &mut Vm,
@@ -663,17 +648,6 @@ pub(super) fn alloc_ta_filled(
         }
         Ok(value)
     })
-}
-/// Converts source elements between two typed array kinds.
-pub(super) fn convert_elems(
-    source: Kind,
-    target: Kind,
-    elements: Vec<TypedElement>,
-) -> R<Vec<TypedElement>> {
-    if source.is_bigint() != target.is_bigint() {
-        return Err(te("cannot convert elements between kinds"));
-    }
-    Ok(elements)
 }
 /// Reads all elements of a typed array as rooted JS values.
 pub(super) fn read_values(vm: &mut Vm, parts: &ResolvedView) -> R<Vec<Value>> {
@@ -728,7 +702,9 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
     if parts.oob {
         return Err(te("TypedArray view is out of bounds"));
     }
-    ops::checked_view(data, &parts.view)?;
+    if external_buffer_handle(vm, parts.buf).is_none() {
+        ops::checked_view(data, &parts.view)?;
+    }
     Ok(parts)
 }
 
@@ -867,17 +843,9 @@ pub(super) fn ta_slice(
                 return Ok(result);
             }
         } else {
-            let bytes = buffer_ref(vm, current.buf)?
-                .bytes
-                .get(src_start..src_end)
-                .map(<[u8]>::to_vec);
-            if let Some(bytes) = bytes {
-                let mut data = buffer_mut(vm, result_parts.buf)?;
-                if dst_start + bytes.len() <= data.bytes.len() {
-                    data.bytes[dst_start..dst_start + bytes.len()].copy_from_slice(&bytes);
-                    return Ok(result);
-                }
-            }
+            let bytes = copy_bytes(vm, host, current.buf, src_start, byte_len)?;
+            store_bytes(vm, host, result_parts.buf, dst_start, &bytes)?;
+            return Ok(result);
         }
     }
     with_roots(vm, |vm| {
@@ -888,7 +856,7 @@ pub(super) fn ta_slice(
             if !super::has_iter_index(vm, this, source_index)? {
                 continue;
             }
-            let value = super::get_iter_value(vm, this, source_index)?;
+            let value = super::get_iter_value(vm, host, this, source_index)?;
             vm.root_temp(value);
             super::set_result_element(vm, host, result, offset, value)?;
         }

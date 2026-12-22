@@ -8,11 +8,13 @@ use core::cmp::Ordering;
 
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
+use super::bytes::{copy_view_as, load_element, store_bytes, store_element};
 use super::view::{
     TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
-    buffer_meta, buffer_mut, buffer_ref, convert_elems, ctor_id, element_to_value, from_end,
-    from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer, ta_checked,
-    ta_checked_write, ta_elems, ta_store, te, to_index, to_length, value_to_element,
+    buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
+    from_end, from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer,
+    sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index, to_length,
+    value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -281,14 +283,24 @@ pub(super) fn species_create(
     Ok(result)
 }
 
-pub(super) fn get_iter_value(vm: &mut Vm, this: Value, index: u32) -> R<Value> {
+pub(super) fn get_iter_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    index: u32,
+) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.detached || parts.oob || index >= parts.view.length {
         return Ok(Value::UNDEFINED);
     }
-    let Some(element) = typed_array_ops::get_elem(data, &parts.view, index)? else {
-        return Ok(Value::UNDEFINED);
+    let element = if external_buffer_handle(vm, parts.buf).is_some() {
+        load_element(vm, host, &parts, index)?
+    } else {
+        match typed_array_ops::get_elem(data, &parts.view, index)? {
+            Some(element) => element,
+            None => return Ok(Value::UNDEFINED),
+        }
     };
     element_to_value(vm, parts.kind, element)
 }
@@ -313,7 +325,7 @@ pub(super) fn set_result_element(
             return Ok(());
         }
     }
-    ta_store(vm, &current, index, &[element])
+    store_element(vm, host, &current, index, element)
 }
 
 fn super_ta_proto(
@@ -527,6 +539,9 @@ pub(super) fn ta_set(
     }
     let target = ta_checked_write(vm, this)?;
     let source = arg(args, 0);
+    if let Some(id) = source.as_object() {
+        sync_view_buffer(vm, host, id);
+    }
     if source.is_object()
         && let Ok(src_parts) = resolve_ta(vm, source)
     {
@@ -541,9 +556,9 @@ pub(super) fn ta_set(
             return Err(re("source is too large"));
         }
         let offset = offset_int as u32;
-        let raw = ta_elems(vm, &src_parts, 0, source_len)?;
-        let elems = convert_elems(src_parts.kind, target.kind, raw)?;
-        ta_store(vm, &target, offset, &elems)?;
+        let start = target.view.byte_offset + offset * target.kind.elem_size();
+        let bytes = copy_view_as(vm, host, &src_parts, target.kind)?;
+        store_bytes(vm, host, target.buf, start as usize, &bytes)?;
         return Ok(Value::UNDEFINED);
     }
     if source.is_nullish() {
@@ -633,7 +648,7 @@ pub(super) fn ta_copyin(
                 if !has_iter_index(vm, this, from)? {
                     continue;
                 }
-                let value = get_iter_value(vm, this, from)?;
+                let value = get_iter_value(vm, host, this, from)?;
                 let element = value_to_element(vm, host, parts.kind, value)?;
                 store_current(vm, this, target + k, element)?;
             }
@@ -761,7 +776,7 @@ pub(super) fn ta_with(
             if k == index {
                 elems.push(element);
             } else {
-                let value = get_iter_value(vm, this, k)?;
+                let value = get_iter_value(vm, host, this, k)?;
                 elems.push(value_to_element(vm, host, parts.kind, value)?);
             }
         }
@@ -804,7 +819,7 @@ pub(super) fn ta_index_of(
     let search = arg(args, 0);
     for index in from..len {
         if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, this, index)?;
+            let value = get_iter_value(vm, host, this, index)?;
             if values_equal(vm, value, search, false) {
                 return Ok(Value::from_number(f64::from(index)));
             }
@@ -834,7 +849,7 @@ pub(super) fn ta_rindex(
     let search = arg(args, 0);
     for index in (0..=start).rev() {
         if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, this, index)?;
+            let value = get_iter_value(vm, host, this, index)?;
             if values_equal(vm, value, search, false) {
                 return Ok(Value::from_number(f64::from(index)));
             }
@@ -856,7 +871,7 @@ pub(super) fn ta_includes(
     let from = from_start(vm, host, arg(args, 1), len)?;
     let search = arg(args, 0);
     for index in from..len {
-        let value = get_iter_value(vm, this, index)?;
+        let value = get_iter_value(vm, host, this, index)?;
         if values_equal(vm, value, search, true) {
             return Ok(TRUE);
         }
@@ -886,7 +901,7 @@ pub(super) fn ta_join(
             if !has_iter_index(vm, this, index)? {
                 continue;
             }
-            let value = get_iter_value(vm, this, index)?;
+            let value = get_iter_value(vm, host, this, index)?;
             vm.root_temp(value);
             out.push_str(&to_text(vm, host, value)?);
         }

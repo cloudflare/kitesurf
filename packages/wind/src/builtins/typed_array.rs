@@ -7,6 +7,7 @@
 pub mod view;
 
 mod buffer;
+mod bytes;
 mod construct;
 mod external;
 mod methods;
@@ -161,7 +162,7 @@ fn ta_to_locale_string(
             if !has_iter_index(vm, this, index)? {
                 continue;
             }
-            let value = get_iter_value(vm, this, index)?;
+            let value = get_iter_value(vm, host, this, index)?;
             if value.is_undefined() {
                 continue;
             }
@@ -215,7 +216,7 @@ fn run_reduce(
     let mut acc = if has_init {
         arg(args, 1)
     } else {
-        get_iter_value(vm, this, if reverse { len - 1 } else { 0 })?
+        get_iter_value(vm, host, this, if reverse { len - 1 } else { 0 })?
     };
     vm.root_temp(acc);
     while if reverse {
@@ -224,7 +225,7 @@ fn run_reduce(
         index < i64::from(len)
     } {
         let k = index as u32;
-        let value = get_iter_value(vm, this, k)?;
+        let value = get_iter_value(vm, host, this, k)?;
         vm.root_temp(value);
         let key = Value::from_number(f64::from(k));
         let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
@@ -251,7 +252,7 @@ fn run_predicate(
         Box::new(0..len)
     };
     for index in indices {
-        let value = get_iter_value(vm, this, index)?;
+        let value = get_iter_value(vm, host, this, index)?;
         vm.root_temp(value);
         let key = Value::from_number(f64::from(index));
         let result = vm.call_value(callback, this_arg, &[value, key, this], host)?;
@@ -348,7 +349,7 @@ fn ta_callback(
                 )?;
                 vm.root_temp(result);
                 for index in 0..len {
-                    let value = get_iter_value(vm, this, index)?;
+                    let value = get_iter_value(vm, host, this, index)?;
                     vm.root_temp(value);
                     let key = Value::from_number(f64::from(index));
                     let mapped = vm.call_value(callback, this_arg, &[value, key, this], host)?;
@@ -360,7 +361,7 @@ fn ta_callback(
             CbMode::Filter => {
                 let mut kept = Vec::new();
                 for index in 0..len {
-                    let value = get_iter_value(vm, this, index)?;
+                    let value = get_iter_value(vm, host, this, index)?;
                     vm.root_temp(value);
                     let key = Value::from_number(f64::from(index));
                     let selected = vm.call_value(callback, this_arg, &[value, key, this], host)?;

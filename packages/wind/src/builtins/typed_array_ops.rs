@@ -170,14 +170,14 @@ pub(super) fn element_to_bits(kind: TypedArrayKind, element: TypedElement) -> Re
     }
 }
 
-fn read_le(bytes: &[u8]) -> u64 {
+pub(super) fn read_le(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .rev()
         .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
 }
 
-fn write_le(bytes: &mut [u8], mut raw: u64) {
+pub(super) fn write_le(bytes: &mut [u8], mut raw: u64) {
     for slot in bytes {
         *slot = raw as u8;
         raw >>= 8;

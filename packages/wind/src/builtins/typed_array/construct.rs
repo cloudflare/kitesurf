@@ -12,13 +12,14 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
 use super::DETACHED;
+use super::bytes::{alloc_ta_from_bytes, copy_view_as};
 use super::methods::{
     collect_iterable_values, collect_source, convert_values, is_callable, source_length,
     ta_from_buffer,
 };
 use super::view::{
-    alloc_buffer, alloc_ta_filled, alloc_view, buffer_ref, convert_elems, ctor_proto, re,
-    resolve_ta, ta_elems, te, to_index,
+    alloc_buffer, alloc_ta_filled, alloc_view, buffer_ref, ctor_proto, re, resolve_ta,
+    sync_view_buffer, te, to_index,
 };
 
 #[derive(Clone, Copy)]
@@ -76,15 +77,19 @@ fn make_typed_array_with(
                 vm.root_temp(Value::from_object(proto));
                 return ta_from_buffer(vm, host, id, args, kind, proto);
             }
-            if let Ok(parts) = resolve_ta(vm, source) {
+            if resolve_ta(vm, source).is_ok() {
                 let proto = proto_source.resolve(vm, host)?;
                 vm.root_temp(Value::from_object(proto));
+                sync_view_buffer(vm, host, id);
+                let parts = resolve_ta(vm, source)?;
                 if buffer_ref(vm, parts.buf)?.detached || parts.oob {
                     return Err(te(DETACHED));
                 }
-                let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-                let elems = convert_elems(parts.kind, kind, elems)?;
-                return alloc_ta_filled(vm, kind, Some(proto), &elems);
+                if parts.kind.is_bigint() != kind.is_bigint() {
+                    return Err(te("cannot convert between BigInt and Number TypedArrays"));
+                }
+                let bytes = copy_view_as(vm, host, &parts, kind)?;
+                return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
             }
             let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
             let method = get_property(vm, host, source, iter_atom)?;

@@ -4,10 +4,8 @@
 
 //! ES2025 Uint8Array base64 and hex encoding builtins.
 
-use super::{
-    ResolvedView, alloc_buffer_parts, alloc_view, buffer_is_immutable, buffer_mut, buffer_ref, re,
-    resolve_ta, te,
-};
+use crate::builtins::typed_array::bytes::{alloc_ta_from_bytes, copy_view_as, store_bytes};
+use super::{ResolvedView, buffer_is_immutable, resolve_ta, sync_view_buffer, ta_checked, te};
 use crate::builtins::object::define_data;
 use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
 use crate::builtins::{arg, fresh_object, method, sval, to_bool, with_roots};
@@ -369,7 +367,14 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn uint8_kind(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
+fn uint8_kind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> crate::builtins::R<ResolvedView> {
+    if let Some(id) = this.as_object() {
+        sync_view_buffer(vm, host, id);
+    }
     let parts = resolve_ta(vm, this)?;
     if parts.kind != Kind::Uint8 {
         return Err(te("receiver is not a Uint8Array"));
@@ -377,25 +382,30 @@ fn uint8_kind(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
     Ok(parts)
 }
 
-fn uint8_attached(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
-    let parts = uint8_kind(vm, this)?;
-    let data = buffer_ref(vm, parts.buf)?;
-    if data.detached {
-        return Err(te("detached ArrayBuffer"));
-    }
-    let start = parts.view.byte_offset as usize;
-    let length = parts.view.length as usize;
-    let end = start
-        .checked_add(length)
-        .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-    if end > data.bytes.len() {
-        return Err(te("TypedArray view is out of bounds"));
-    }
-    Ok(parts)
+fn uint8_attached(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> crate::builtins::R<ResolvedView> {
+    uint8_kind(vm, host, this)?;
+    ta_checked(vm, this)
 }
 
-fn uint8_writable(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
-    let parts = uint8_attached(vm, this)?;
+fn uint8_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> crate::builtins::R<Vec<u8>> {
+    let parts = uint8_attached(vm, host, this)?;
+    copy_view_as(vm, host, &parts, Kind::Uint8)
+}
+
+fn uint8_writable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> crate::builtins::R<ResolvedView> {
+    let parts = uint8_attached(vm, host, this)?;
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
     }
@@ -403,26 +413,8 @@ fn uint8_writable(vm: &Vm, this: Value) -> crate::builtins::R<ResolvedView> {
 }
 
 fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> crate::builtins::R<Value> {
-    let length = u32::try_from(bytes.len()).map_err(|_| re("Uint8Array length too large"))?;
-    with_roots(vm, |vm| {
-        let ab_proto = vm.intrinsics.array_buffer_proto;
-        let buffer = alloc_buffer_parts(vm, bytes, length, false, false, false, ab_proto);
-        vm.root_temp(Value::from_object(buffer));
-        let proto = vm.intrinsics.uint8_array_proto;
-        let view = alloc_view(vm, buffer, 0, length, Kind::Uint8.code(), proto);
-        Ok(Value::from_object(view))
-    })
-}
-
-fn write_uint8(vm: &mut Vm, parts: &ResolvedView, bytes: &[u8]) -> crate::builtins::R<()> {
-    let start = parts.view.byte_offset as usize;
-    let mut data = buffer_mut(vm, parts.buf)?;
-    let end = start + bytes.len();
-    if end > data.bytes.len() {
-        return Err(te("TypedArray view is out of bounds"));
-    }
-    data.bytes[start..end].copy_from_slice(bytes);
-    Ok(())
+    let proto = vm.intrinsics.uint8_array_proto;
+    alloc_ta_from_bytes(vm, Kind::Uint8, proto, bytes)
 }
 
 fn result_pair(vm: &mut Vm, read: usize, written: usize) -> crate::builtins::R<Value> {
@@ -484,33 +476,23 @@ fn to_base64(
     this: Value,
     args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let _ = uint8_kind(vm, this)?;
+    let _ = uint8_kind(vm, host, this)?;
     let options = arg(args, 0);
     let alphabet = read_alphabet(vm, host, options)?;
     let omit_padding = read_omit_padding(vm, host, options)?;
-    let parts = uint8_attached(vm, this)?;
-    let start = parts.view.byte_offset as usize;
-    let end = start + parts.view.length as usize;
-    let text = {
-        let data = buffer_ref(vm, parts.buf)?;
-        encode_base64(&data.bytes[start..end], alphabet, omit_padding)
-    };
+    let bytes = uint8_bytes(vm, host, this)?;
+    let text = encode_base64(&bytes, alphabet, omit_padding);
     Ok(sval(vm, &text))
 }
 
 fn to_hex(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let parts = uint8_attached(vm, this)?;
-    let start = parts.view.byte_offset as usize;
-    let end = start + parts.view.length as usize;
-    let text = {
-        let data = buffer_ref(vm, parts.buf)?;
-        encode_hex(&data.bytes[start..end])
-    };
+    let bytes = uint8_bytes(vm, host, this)?;
+    let text = encode_hex(&bytes);
     Ok(sval(vm, &text))
 }
 
@@ -520,15 +502,16 @@ fn set_from_base64(
     this: Value,
     args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let _ = uint8_writable(vm, this)?;
+    uint8_writable(vm, host, this)?;
     let units = read_string(vm, arg(args, 0))?;
     let options = arg(args, 1);
     let alphabet = read_alphabet(vm, host, options)?;
     let handling = read_last_chunk(vm, host, options)?;
-    let parts = uint8_attached(vm, this)?;
+    let parts = uint8_attached(vm, host, this)?;
     let max_length = parts.view.length as usize;
     let decoded = decode_base64(&units, alphabet, handling, max_length);
-    write_uint8(vm, &parts, &decoded.bytes)?;
+    let start = parts.view.byte_offset as usize;
+    store_bytes(vm, host, parts.buf, start, &decoded.bytes)?;
     if decoded.failed {
         return Err(syntax_error());
     }
@@ -537,15 +520,16 @@ fn set_from_base64(
 
 fn set_from_hex(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> crate::builtins::R<Value> {
-    let parts = uint8_writable(vm, this)?;
+    let parts = uint8_writable(vm, host, this)?;
     let units = read_string(vm, arg(args, 0))?;
     let max_length = parts.view.length as usize;
     let decoded = decode_hex(&units, max_length);
-    write_uint8(vm, &parts, &decoded.bytes)?;
+    let start = parts.view.byte_offset as usize;
+    store_bytes(vm, host, parts.buf, start, &decoded.bytes)?;
     if decoded.failed {
         return Err(syntax_error());
     }

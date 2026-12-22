@@ -415,6 +415,11 @@ pub(super) fn external_typed_call(
     let parts = resolve_ta(vm, this).ok()?;
     let handle = external_buffer_handle(vm, parts.buf)?;
     sync_external_buffer(vm, host, parts.buf);
+    // The host does not know a subclass, whose constructor has to create the result.
+    let creates_result = matches!(method, "subarray" | "slice" | "map" | "filter");
+    if creates_result && parts.proto != typed_array_proto_for_kind(vm, host, parts.kind) {
+        return None;
+    }
     let parts = resolve_ta(vm, this).unwrap_or(parts);
     let spec = BufferViewSpec {
         kind: parts.view.kind,
