@@ -91,6 +91,8 @@ pub struct Intrinsics {
     pub data_view_proto: Option<ObjectId>,
     pub array_values: Option<ObjectId>,
     pub array_iterator: IteratorIds,
+    /// The shape of an array iterator that has only its three hidden fields.
+    pub array_iterator_shape: Option<crate::value::ShapeId>,
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
     pub error_ctor: Option<ObjectId>,
