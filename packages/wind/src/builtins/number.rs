@@ -6,6 +6,7 @@
 
 use super::bigint_ops;
 use super::object::{define_data, get_global};
+use crate::atom::Atom;
 use super::{arg, err, number_ops, sval, with_roots, FALSE, R, TRUE};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
@@ -69,28 +70,48 @@ fn boxed_payload(vm: &Vm, value: Value, tag: u32) -> Option<Value> {
 }
 /// Allocates a `String` exotic wrapper with own length and code-unit indices.
 pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: StringId) -> R<Value> {
+    let value = make_lazy_string_wrapper(vm, proto, id)?;
+    if let Some(object) = value.as_object() {
+        define_characters(vm, object);
+    }
+    Ok(value)
+}
+/// Like `make_string_wrapper`, but its characters become properties when one is looked up. A
+/// method of a page that is called on text rarely looks at them.
+pub(crate) fn make_lazy_string_wrapper(
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+    id: StringId,
+) -> R<Value> {
     with_roots(vm, |vm| {
         let value = boxed_wrapper(vm, proto, BOX_TAG_STRING, Value::from_string(id))?;
         vm.root_temp(value);
-        let Some(oid) = value.as_object() else {
+        let Some(object) = value.as_object() else {
             return Ok(value);
         };
-        let len = vm.heap.strings.len(id);
-        let length_atom = vm.atoms.intern("length");
-        define_data(
-            vm,
-            oid,
-            length_atom,
-            Value::from_number(f64::from(len)),
-            PropertyFlags::NONE,
-        )?;
-        for index in 0..len {
-            let atom = vm.atoms.intern(&index.to_string());
-            let unit = crate::builtins::object::str_idx(vm, id, index);
-            define_data(vm, oid, atom, unit, PropertyFlags::ENUMERABLE)?;
-        }
+        let length = Value::from_number(f64::from(vm.heap.strings.len(id)));
+        define_data(vm, object, Atom::LENGTH, length, PropertyFlags::NONE)?;
+        let mut header = vm.heap.header(object);
+        header.flags |= super::object::LAZY_TEXT_FLAG;
+        vm.heap.set_header(object, &header);
         Ok(value)
     })
+}
+/// Creates the properties that `make_lazy_string_wrapper` left out.
+pub(crate) fn define_characters(vm: &mut Vm, object: ObjectId) {
+    let mut header = vm.heap.header(object);
+    header.flags &= !super::object::LAZY_TEXT_FLAG;
+    vm.heap.set_header(object, &header);
+    let Some(id) = boxed_string_id(vm, Value::from_object(object)) else {
+        return;
+    };
+    for index in 0..vm.heap.strings.len(id) {
+        let atom = vm.atoms.intern(&index.to_string());
+        let unit = crate::builtins::object::str_idx(vm, id, index);
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+            dict.insert(atom, PropertyFlags::ENUMERABLE, unit, Value::UNDEFINED);
+        }
+    }
 }
 /// Allocates a `Number` wrapper with the given numeric value.
 pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: f64) -> R<Value> {
@@ -224,6 +245,13 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     crate::builtins::object::add_method(vm, proto_value, "valueOf", boolean_value_of, 0);
     mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, FALSE);
     Ok(())
+}
+/// Converts the primitive `this` of a non-strict function into its wrapper object.
+pub(crate) fn box_this(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<Value> {
+    match this.as_string() {
+        Some(id) => make_lazy_string_wrapper(vm, vm.intrinsics.string_proto, id),
+        None => box_primitive(vm, host, this),
+    }
 }
 /// Converts one primitive value into its boxed wrapper object.
 pub(crate) fn box_primitive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
