@@ -477,7 +477,7 @@ impl InitialMeta {
             body = code;
         }
         found.length = (i32::from(body.length) - given).max(0);
-        found.name = body.name;
+        found.name = body.property_name();
         found
     }
 }

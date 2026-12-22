@@ -351,14 +351,19 @@ impl<'a> SinglePass<'a> {
         true
     }
 
-    // The chunk cannot carry an inferred name: a page may pick "eval" or "script", which
-    // scope lookup takes for an eval frame, and stack traces would start to print it.
     pub(super) fn emit_define_function_name(
         &mut self,
         value_reg: u8,
         name: Atom,
         span: Span,
     ) -> R<()> {
+        let child = self.ctx().last_closure(value_reg);
+        let index = child.and_then(|child| child.0.get().checked_sub(self.base_chunk + 1));
+        if let Some(body) = index.and_then(|index| self.built.get_mut(index as usize))
+            && body.infer_name(name)
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let text = self.alloc_temp()?;
         self.emit_atom_key_const(name, text, span)?;

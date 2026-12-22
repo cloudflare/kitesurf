@@ -977,6 +977,7 @@ impl<'a> Compiler<'a> {
         }
         let mut body = ChunkBody {
             name: f.name,
+            inferred_name: Atom::INVALID,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
             length: f.param_count,

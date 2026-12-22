@@ -434,6 +434,7 @@ fn build_prologue_chunk(
     spans.push(body.source_span);
     let chunk = ChunkBody {
         name: body.name,
+        inferred_name: body.inferred_name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
         param_count: body.param_count,
         length: body.length,
