@@ -383,7 +383,10 @@ impl StringArena {
                 }
             };
             if !current.is_gc_managed() {
-                out.extend(static_units(current));
+                // Text built by appending has a piece for every character, so a vector for each
+                // piece would be an allocation per character.
+                let bytes = Self::static_latin1(current).unwrap_or(&[]);
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
                 continue;
             }
             let Some(data) = self.get(current) else {

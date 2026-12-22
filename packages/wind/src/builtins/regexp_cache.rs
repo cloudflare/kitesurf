@@ -17,6 +17,11 @@ use crate::string::TextView;
 use crate::value::{StringId, Value};
 
 mod decode;
+mod legacy_case;
+mod one_position;
+#[cfg(test)]
+pub(crate) use one_position::WORTH_COMPILING;
+use one_position::{OnePosition, Outline, without_added_group};
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
@@ -79,6 +84,8 @@ pub struct CompiledRegExp {
     flags: RegExpFlags,
     named_groups: Rc<[(Box<str>, u32)]>,
     needs_units: bool,
+    anchored: bool,
+    pub(super) one_position: Option<OnePosition>,
 }
 
 impl CompiledRegExp {
@@ -117,24 +124,57 @@ impl CompiledRegExp {
     }
 
     pub(crate) fn exec_view(&self, text: TextView<'_>, start: u32) -> Option<RegExpMatch> {
-        let mut start = start as usize;
-        if start > text.len() {
-            return None;
-        }
+        let left = text.len().checked_sub(start as usize)?;
+        let once = self.one_position.as_ref();
+        let once = once.filter(|_| left >= one_position::WORTH_COMPILING);
+        self.exec_with(once.and_then(OnePosition::program), text, start as usize)
+    }
+
+    /// Matches with `once`, the program for one position, if the caller has decided to use it.
+    /// `start` must be in the text.
+    pub(crate) fn exec_with(
+        &self,
+        once: Option<&regress::Regex>,
+        text: TextView<'_>,
+        mut start: usize,
+    ) -> Option<RegExpMatch> {
         if self.unicode_input() {
             start = text.character_start(start);
         }
-        let raw = match text {
-            TextView::Ascii(text) => self.regex.find_from(text, start).next()?,
-            TextView::Wide(units) if self.unicode_input() => {
-                self.regex.find_from_utf16(units, start).next()?
-            }
-            TextView::Wide(units) => self.regex.find_from_ucs2(units, start).next()?,
+        if self.anchored && start > 0 {
+            return None;
+        }
+        let raw = match once {
+            Some(program) => without_added_group(self.find(program, text, start)?)?,
+            None => self.find(&self.regex, text, start)?,
         };
         if self.is_sticky() && raw.range.start != start {
             return None;
         }
         Some(self.build_from_raw(raw))
+    }
+
+    fn find(
+        &self,
+        program: &regress::Regex,
+        text: TextView<'_>,
+        start: usize,
+    ) -> Option<regress::Match> {
+        let found = match text {
+            TextView::Ascii(text) => program.find_from(text, start).next(),
+            TextView::Wide(units) if self.unicode_input() => {
+                program.find_from_utf16(units, start).next()
+            }
+            TextView::Wide(units) => program.find_from_ucs2(units, start).next(),
+        };
+        // regress goes from position to position, so where it stopped says how many it tried.
+        // After a failure that is every one of them, the end of the text included.
+        #[cfg(test)]
+        POSITIONS_TRIED.with(|count| {
+            let last = found.as_ref().map_or(text.len(), |found| found.range.start);
+            count.set(count.get() + last - start + 1);
+        });
+        found
     }
 
     /// Matches a heap string from `start`. Offsets are UTF-16 code units, whichever way the heap
@@ -516,6 +556,18 @@ fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
 thread_local! {
     static FULL_REGEX_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VALIDATE_REGEXP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POSITIONS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The text positions at which regress tried a pattern on this thread, and the patterns it
+/// compiled, since the last call.
+#[cfg(test)]
+pub(crate) fn take_regress_work() -> (usize, usize) {
+    let positions = POSITIONS_TRIED.with(|count| count.replace(0));
+    (
+        positions,
+        FULL_REGEX_COMPILES.with(|count| count.replace(0)),
+    )
 }
 
 /// Validates a pattern and flags without optimizing or emitting the regex.
@@ -561,14 +613,19 @@ fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp,
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     let named = scan_named_groups(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0);
-    let mut lone = codepoints
+    let needs_units = codepoints
         .iter()
-        .filter(|&point| (0xD800..=0xDFFF).contains(point));
+        .any(|point| (0xD800..=0xDFFF).contains(point));
+    let outline = Outline::of(&codepoints, flags);
+    let once = outline.anchored || flags.0 & RegExpFlags::STICKY != 0;
+    let one_position = once.then(|| OnePosition::new(codepoints, &outline, regress_flags));
     Ok(CompiledRegExp {
         regex,
         flags,
         named_groups: named.into(),
-        needs_units: lone.next().is_some(),
+        needs_units,
+        anchored: outline.anchored,
+        one_position: one_position.flatten(),
     })
 }
 

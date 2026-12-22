@@ -222,10 +222,19 @@ fn compare(heap: &mut Heap, pattern: &str, bits: u16, subjects: &[Vec<u16>]) -> 
         for start in 0..=subject.len() {
             let expected = reference(&compiled, subject, start);
             let actual = compiled.exec_heap(heap, id, start as u32).map(spans);
-            assert_eq!(
-                actual, expected,
-                "/{pattern}/ {bits:#x} on {subject:x?} from {start}"
-            );
+            let context = format!("/{pattern}/ {bits:#x} on {subject:x?} from {start}");
+            assert_eq!(actual, expected, "{context}");
+            // These subjects are too short to be worth the program for one position, so it is
+            // asked directly here.
+            let once = compiled.one_position.as_ref();
+            let Some(once) = once.and_then(|once| once.program()) else {
+                continue;
+            };
+            let wide = compiled.needs_units();
+            let actual = heap
+                .strings
+                .with_view(id, wide, |text| compiled.exec_with(Some(once), text, start));
+            assert_eq!(actual.map(spans), expected, "one position: {context}");
         }
         let past_end = compiled.exec_heap(heap, id, subject.len() as u32 + 1);
         assert!(past_end.is_none());
@@ -246,6 +255,39 @@ fn random_patterns_match_like_the_reference() {
         valid += usize::from(compare(&mut heap, &pattern, bits, &subjects));
     }
     assert!(valid > 1500, "only {valid} patterns were valid");
+}
+
+#[test]
+fn random_patterns_match_like_the_reference_at_one_position() {
+    let mut dice = Dice(0x2545_f491_4f6c_dd1d);
+    let mut heap = Heap::new();
+    let (mut anchored, mut sticky) = (0, 0);
+    for round in 0..3000 {
+        let mut pattern = String::new();
+        dice.pattern(2, &mut pattern);
+        let mut bits = FLAGS[round % FLAGS.len()];
+        match round % 4 {
+            0 => pattern.insert(0, '^'),
+            1 => pattern = format!("^(?:{pattern})"),
+            2 => pattern = format!("^{pattern}|^{pattern}"),
+            _ => bits |= Flags::STICKY,
+        }
+        let subjects: Vec<Vec<u16>> = (0..5).map(|_| dice.subject()).collect();
+        if !compare(&mut heap, &pattern, bits, &subjects) {
+            continue;
+        }
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        let compiled = RegExpCache::new().compile(&units, Flags(bits));
+        let used = compiled.expect("pattern").one_position.is_some();
+        let group = if has(Flags(bits), Flags::STICKY) {
+            &mut sticky
+        } else {
+            &mut anchored
+        };
+        *group += usize::from(used);
+    }
+    let enough = anchored > 500 && sticky > 500;
+    assert!(enough, "only {anchored} anchored and {sticky} sticky");
 }
 
 #[test]

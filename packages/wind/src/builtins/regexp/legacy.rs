@@ -254,7 +254,7 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
         slots[slot + 1] = num(end);
     };
     put(SPAN_MATCH, Some(&matched.range));
-    put(SPAN_PAREN, matched.captures.iter().rev().flatten().next());
+    put(SPAN_PAREN, matched.captures.last().and_then(Option::as_ref));
     for index in 0..CAPTURE_LIMIT {
         let capture = matched.captures.get(index).and_then(Option::as_ref);
         put(SPAN_CAPTURES + 2 * index, capture);
