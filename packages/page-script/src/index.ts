@@ -469,6 +469,7 @@ import {
   stopModelContextToolWatch,
   setControlValueAsUser,
   decodeHtmlBytes,
+  parseFrameDocument,
   parseUrlForNode,
   detachedWrapperStats,
   resetInlineHandlerHydration,
@@ -1679,7 +1680,6 @@ function queueSrcdocLoad(
   iframeEl: object,
   srcdoc: string,
   win: unknown,
-  DOMParserConstructor: unknown,
   sandbox: string | null,
 ): void {
   const pendingLoad = {};
@@ -1687,15 +1687,7 @@ function queueSrcdocLoad(
   Promise.resolve().then(() => {
     if (pendingDocumentLoads.get(iframeEl) !== pendingLoad) return;
     pendingDocumentLoads.delete(iframeEl);
-    void loadDynamicIframe(
-      iframeEl,
-      SRCDOC_URL,
-      win,
-      DOMParserConstructor,
-      srcdoc,
-      undefined,
-      sandbox,
-    );
+    void loadDynamicIframe(iframeEl, SRCDOC_URL, win, srcdoc, undefined, sandbox);
   });
 }
 
@@ -1774,7 +1766,7 @@ function handleDynamicIframeInsert(iframeEl: any) {
       });
       return;
     }
-    queueSrcdocLoad(iframeEl, srcdoc, win, DOMParserConstructor, sandboxAttr);
+    queueSrcdocLoad(iframeEl, srcdoc, win, sandboxAttr);
     return;
   }
   if (isAboutBlankUrl(resolvedUrl) || !src) {
@@ -1790,15 +1782,7 @@ function handleDynamicIframeInsert(iframeEl: any) {
     });
     return;
   }
-  loadDynamicIframe(
-    iframeEl,
-    resolvedUrl,
-    win,
-    DOMParserConstructor,
-    undefined,
-    undefined,
-    sandboxAttr,
-  );
+  loadDynamicIframe(iframeEl, resolvedUrl, win, undefined, undefined, sandboxAttr);
 }
 
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
@@ -1825,7 +1809,7 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
       });
       return;
     }
-    queueSrcdocLoad(iframeEl, srcdoc, win, DOMParserConstructor, sandboxAttr);
+    queueSrcdocLoad(iframeEl, srcdoc, win, sandboxAttr);
     return;
   }
   let src = "";
@@ -1875,7 +1859,7 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
     });
     return;
   }
-  loadDynamicIframe(iframeEl, resolvedUrl, win, DOMParserConstructor, undefined, post, sandboxAttr);
+  loadDynamicIframe(iframeEl, resolvedUrl, win, undefined, post, sandboxAttr);
 }
 
 // The referrer a frame navigation from this document to `url` carries,
@@ -2033,7 +2017,6 @@ async function loadDynamicIframe(
   iframeEl: any,
   url: string,
   win: any,
-  DOMParserConstructor: any,
   srcdoc?: string,
   post?: IframePost,
   sandboxAttr?: string | null,
@@ -2085,9 +2068,7 @@ async function loadDynamicIframe(
   let newDoc: Record<string, unknown> | null = null;
   if (decodedResponse) {
     try {
-      const parser = new DOMParserConstructor();
-      const parserMime = pickDomParserMime(contentType);
-      const parsedDocument: unknown = parser.parseFromString(html, parserMime);
+      const parsedDocument: unknown = parseFrameDocument(html, pickDomParserMime(contentType));
       if (isObjectRecord(parsedDocument)) {
         parsedDocument._mutable = true;
         parsedDocument._characterSet = characterSet;
@@ -5491,9 +5472,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             ? "<html><head></head><body></body></html>"
             : "<!doctype html><html><head></head><body></body></html>";
       if (DOMParserConstructor) {
-        const parser = new DOMParserConstructor();
-        const parserMime = pickDomParserMime(mimeType);
-        contentDoc = parser.parseFromString(sourceHtml, parserMime);
+        contentDoc = parseFrameDocument(sourceHtml, pickDomParserMime(mimeType));
         if (contentDoc) (contentDoc as any)._mutable = true;
         // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
         // arrives separately for isEqualNode to compare.

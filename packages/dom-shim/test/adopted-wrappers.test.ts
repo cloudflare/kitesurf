@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { beforeEach, expect, it, vi } from "vitest";
-import { DOMParser, type ParsedElement } from "../src/parser.js";
+import { parseFrameDocument, type ParsedElement } from "../src/parser.js";
 import { installDetachedWrapperHooks, sweepDetachedWrappers } from "../src/detached-wrappers.js";
 import { adoptIntoDom, GenericNode, pageSource } from "../src/node-base.js";
 import { adoptedWrappers, cache, liveWrapper, resetRegistries } from "../src/registries.js";
@@ -26,8 +26,8 @@ const fake = vi.hoisted(() => {
     children: number[];
   }
   class FakeHandle {
-    static parseXml(): undefined {
-      return undefined;
+    static parseXml() {
+      return { error: "not well-formed", free() {} };
     }
     nodes = new Map<number, FakeNode>();
     nextId = 0;
@@ -119,11 +119,11 @@ beforeEach(() => {
   installDetachedWrapperHooks(dom);
 });
 
-// Replaces what the host shows with a tree of XML that is not well-formed, whose nodes keep parser
-// wrappers in the page. Reading the body makes a wrapper that keeps that document.
+// Replaces what the host shows with a tree of a frame's XML that the HTML parser read, whose nodes
+// keep parser wrappers in the page. Reading the body makes a wrapper that keeps that document.
 function swap(): ParsedElement {
   for (const id of dom.childIds(HOST)) dom.removeNode(id);
-  const section = new DOMParser().parseFromString("", "text/xml").body?.firstChild;
+  const section = parseFrameDocument("", "text/xml").body?.firstChild;
   if (!section) throw new Error("the parsed document has no tree");
   adoptIntoDom(pageSource(), section);
   dom.appendChildNode(HOST, section._id);

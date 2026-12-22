@@ -8,8 +8,10 @@ use crate::dom::xml_document::{
 };
 use crate::DomHandle;
 
+const XHTML: &str = "http://www.w3.org/1999/xhtml";
+
 fn well_formed(text: &str) -> bool {
-    parse_tree(text, leading_doctype(text).as_ref()).is_some()
+    parse_tree(text, leading_doctype(text).as_ref()).is_ok()
 }
 
 fn parse(text: &str) -> DomHandle {
@@ -109,10 +111,11 @@ fn undeclared_entities_pass_only_with_an_external_subset_and_no_standalone() {
     );
     assert!(matches!(
         parse_tree(xhtml, leading_doctype(xhtml).as_ref()),
-        Some(Parsed::Unchecked)
+        Ok(Parsed::Unchecked)
     ));
     let parsed = XmlDocument::parse(xhtml.as_bytes(), None, "https://example.test/").expect("doc");
-    assert!(!parsed.exact_names());
+    assert_eq!(parsed.error(), None);
+    assert_eq!(element_names(&parsed.into_handle()), [format!("{{{XHTML}}}html")]);
     assert!(well_formed("<!DOCTYPE r SYSTEM ''><r>&x;</r>"));
     assert!(!well_formed("<!DOCTYPE r [<!ENTITY y 'y'>]><r>&x;</r>"));
     assert!(!well_formed(
@@ -189,7 +192,6 @@ fn parse_builds_the_document_and_reports_its_encoding_and_doctype() {
         b"<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r SYSTEM 's'><r id='a'>\xe9</r>";
     let parsed = XmlDocument::parse(bytes, None, "https://example.test/doc.xml").expect("document");
     assert_eq!(parsed.encoding(), "windows-1252");
-    assert!(parsed.exact_names());
     assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
     assert_eq!(parsed.doctype_system_id(), "s");
     let dom = parsed.into_handle();
@@ -201,12 +203,54 @@ fn parse_builds_the_document_and_reports_its_encoding_and_doctype() {
 #[test]
 fn a_string_is_parsed_whatever_encoding_it_declares() {
     let text = "\u{feff}<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r><r>\u{e9}</r>";
-    let parsed = DomHandle::parse_xml(text, "https://example.test/").expect("document");
+    let parsed = DomHandle::parse_xml(text, "https://example.test/");
     assert_eq!(parsed.encoding(), "UTF-8");
-    assert!(parsed.exact_names());
+    assert_eq!(parsed.error(), None);
     assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
     assert_eq!(serialized(&parsed.into_handle()), ["<r>\u{e9}</r>"]);
-    assert!(DomHandle::parse_xml("<r>", "https://example.test/").is_none());
+}
+
+/// The names in the document of a string that is not well-formed, without the XHTML namespace.
+/// The error's text is in none of them.
+fn names_with_error(text: &str) -> String {
+    let parsed = DomHandle::parse_xml(text, "https://example.test/");
+    let message = parsed.error().expect("error");
+    let dom = parsed.into_handle();
+    let error = dom.query_selector("parsererror").expect("selector");
+    let error = u32::try_from(error).expect("element");
+    assert_eq!(dom.text_content(error), message, "{text:?}");
+    element_names(&dom)
+        .join(" ")
+        .replace(&format!("{{{XHTML}}}"), "")
+}
+
+#[test]
+fn a_string_that_is_not_well_formed_keeps_what_was_read_and_reports_the_error() {
+    let svg = "{http://www.w3.org/2000/svg}";
+    for (text, names) in [
+        ("<svg><broken", "{}svg parsererror".to_string()),
+        ("<r><a>t</b><c/></r>", "{}r parsererror {}a".to_string()),
+        ("<r>\n<a/>\u{e9}&nbsp;<c/></r>", "{}r parsererror {}a".to_string()),
+        ("<r><a/><b x=1/></r>", "{}r parsererror {}a".to_string()),
+        ("<r><a/>", "{}r parsererror {}a".to_string()),
+        ("<r><p:a/><b/></r>", "{}r parsererror p:{}a {}b".to_string()),
+        ("", "html head body parsererror".to_string()),
+        ("junk<r/>", "html head body parsererror".to_string()),
+        (
+            "<svg xmlns='http://www.w3.org/2000/svg'><use xlink:href='#a'/><g/></svg>",
+            format!("html head body parsererror {svg}svg {svg}use {svg}g"),
+        ),
+    ] {
+        assert_eq!(names_with_error(text), names, "{text:?}");
+    }
+}
+
+#[test]
+fn a_string_nested_too_deep_to_check_is_no_error() {
+    let deep = "<a>".repeat(MAX_NESTING + 1) + &"</a>".repeat(MAX_NESTING + 1);
+    let parsed = DomHandle::parse_xml(&deep, "https://example.test/");
+    assert_eq!(parsed.error(), None);
+    assert_eq!(element_names(&parsed.into_handle()).len(), MAX_NESTING + 1);
 }
 
 #[test]
