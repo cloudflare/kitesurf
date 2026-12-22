@@ -789,9 +789,6 @@ pub(super) fn fast_return(
     if frame.flags & (FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR) != 0 {
         return false;
     }
-    if vm.open_upvals_top >= frame.reg_base {
-        return false;
-    }
     if frame.has_cold() {
         let Some(cold) = vm.cold_frames.get(frame.cold_idx as usize) else {
             return false;
@@ -804,6 +801,12 @@ pub(super) fn fast_return(
     if frame.has_flag(FRAME_IS_CONSTRUCT) {
         let instance = pin.reg(frame.reg_base as usize);
         if !value.is_object() {
+            // A subclass may return nothing else than `undefined`, and only after `super()`.
+            // The slow path throws the errors for that.
+            let invalid = !value.is_undefined() || instance.is_empty();
+            if invalid && super::call::chunk_is_derived_ctor(vm, frame.chunk) {
+                return false;
+            }
             value = instance;
         }
         super::call::instance::learn(vm, instance);
@@ -815,6 +818,9 @@ pub(super) fn fast_return(
     pin.point_at(caller_body);
     let caller_has_upvals = !caller_body.upvalues.is_empty();
     let top = (caller.reg_base as usize).saturating_add(usize::from(caller_body.max_regs));
+    if vm.open_upvals_top > frame.reg_base {
+        super::upvalue::close_upvalues(vm, frame.reg_base);
+    }
     if let Some(entry) = vm.chunks.get_mut(frame.chunk) {
         entry.active_frames = entry.active_frames.saturating_sub(1);
     }

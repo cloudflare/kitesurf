@@ -34,14 +34,66 @@ pub struct ClosureData {
     pub home: Option<ObjectId>,
 }
 
+/// Room in a list that can be used again. Most closures capture fewer variables, and those
+/// that capture more are created too rarely for the extra memory to pay off.
+const LIST_ROOM: usize = 4;
+/// About as many small closures as a program creates between two collections. A burst of more
+/// must not keep its memory afterwards.
+const MAX_SPARE_LISTS: usize = 8192;
+
+/// The lists of captured variables that dead closures leave behind. Code that keeps creating
+/// closures would otherwise spend more time in `malloc` and `free` than on the closures.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpareLists(Vec<Vec<UpvalId>>);
+
+impl SpareLists {
+    /// Returns an empty list for `count` captured variables. It stays where it is while the
+    /// arena grows, which the interpreter relies on for the function it runs.
+    #[inline]
+    pub(crate) fn take(&mut self, count: usize) -> Vec<UpvalId> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count <= LIST_ROOM
+            && let Some(list) = self.0.pop()
+        {
+            return list;
+        }
+        Vec::with_capacity(count.max(LIST_ROOM))
+    }
+
+    /// Takes back the list of a closure that was freed. All spare lists have the same room,
+    /// so that `take` never has to look for one that is large enough.
+    #[inline]
+    pub(crate) fn keep(&mut self, mut list: Vec<UpvalId>) {
+        if list.capacity() == LIST_ROOM && self.0.len() < MAX_SPARE_LISTS {
+            list.clear();
+            self.0.push(list);
+        }
+    }
+}
+
 /// Closed upvalue cell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UpvalueCell {
-    /// Captured value.
+    /// Captured value, or the number of the register that has it while the cell is open. That
+    /// leaves one place to look at, whichever of the two a read finds.
     pub value: Value,
     /// The cell still aliases a live register. The VM hands it to the next closure that
     /// captures the register, so it has to outlive the closures that hold it now.
     pub open: bool,
+}
+
+impl UpvalueCell {
+    /// A cell for the variable that is still in register `slot`. A copy of its value would be
+    /// out of date after the next write, so there is none.
+    #[inline]
+    pub(crate) fn open_at(slot: u32) -> Self {
+        Self {
+            value: Value::from_i32(slot as i32),
+            open: true,
+        }
+    }
 }
 
 /// ArrayBuffer backing storage.

@@ -40,6 +40,7 @@ mod reclaim;
 mod reflect_api;
 mod stack_guard;
 pub(crate) use stack_guard::NativeCallGuard;
+mod instance_of;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
@@ -287,6 +288,7 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
     pub(crate) next_private_key: u32,
     /// Whether proposal builtins and syntax are available in this realm.
@@ -345,6 +347,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
             next_private_key: 1,
             proposals: false,

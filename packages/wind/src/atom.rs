@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 9] = [
+const KNOWN_NAMES: [&str; 10] = [
     "prototype",
     "length",
     "name",
@@ -25,6 +25,7 @@ const KNOWN_NAMES: [&str; 9] = [
     "done",
     "value",
     "return",
+    "__ks_async_func_proto",
 ];
 
 impl Atom {
@@ -39,6 +40,7 @@ impl Atom {
     pub(crate) const DONE: Self = Self(6);
     pub(crate) const VALUE: Self = Self(7);
     pub(crate) const RETURN: Self = Self(8);
+    pub(crate) const ASYNC_FUNCTION_PROTO: Self = Self(9);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -362,6 +364,7 @@ mod tests {
             (Atom::DONE, "done"),
             (Atom::VALUE, "value"),
             (Atom::RETURN, "return"),
+            (Atom::ASYNC_FUNCTION_PROTO, "__ks_async_func_proto"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

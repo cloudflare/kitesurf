@@ -381,9 +381,6 @@ fn push_js_frame(
         vm.regs[first_free..end].fill(Value::UNDEFINED);
     }
     pin_chunk(vm, chunk);
-    if derived && construct {
-        vm.open_upvals_top = vm.open_upvals_top.max(new_base as u32 + 1);
-    }
     vm.frames.push(CallFrame {
         chunk,
         closure: callee,
