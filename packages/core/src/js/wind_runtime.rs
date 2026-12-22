@@ -477,7 +477,7 @@ fn call_cdp_in(
     by_value: bool,
 ) -> CdpResult {
     let names: Vec<String> = (0..args.len())
-        .map(|index| format!("__ks_wind_call_arg_{index}"))
+        .map(|index| format!("$wind_call_arg_{index}"))
         .collect();
     for (name, &value) in names.iter().zip(args) {
         context.register_global(name, value);
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(direct(called).as_i32(), Some(42));
         let object = rt.call_cdp("function(a){return {v:a}}", &args[..1], true);
         assert_eq!(by_value(object).as_deref(), Some("{\"v\":6}"));
-        let cleaned = rt.eval_page("typeof __ks_wind_call_arg_0 === 'undefined'");
+        let cleaned = rt.eval_page("typeof $wind_call_arg_0 === 'undefined'");
         assert_eq!(cleaned.expect("clean").as_bool(), Some(true));
         let bad = rt.call_cdp("42", &[], false).expect_err("callable");
         assert_eq!(bad.kind, ErrorKind::TypeError);

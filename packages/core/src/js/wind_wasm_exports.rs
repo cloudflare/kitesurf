@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(direct(called).as_i32(), Some(42));
         let object = call_cdp("function(a){return {v:a}}", &args[..1], true).expect("object");
         assert_eq!(envelope(object), r#"{"k":"val","j":"{\"v\":6}"}"#);
-        let cleaned = eval_page("typeof __ks_wind_call_arg_0 === 'undefined'").expect("clean");
+        let cleaned = eval_page("typeof $wind_call_arg_0 === 'undefined'").expect("clean");
         assert_eq!(cleaned.as_bool(), Some(true));
         let bad = call_cdp("42", &[], false).expect_err("callable");
         assert_eq!(bad.kind, ErrorKind::TypeError);
