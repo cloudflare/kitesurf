@@ -771,6 +771,16 @@ pub(crate) struct PinnedRectsCacheEntry {
     pub(crate) rects: Option<Vec<f64>>,
 }
 
+/// What the rects on the screen followed from when `geometryEpoch` was last read. A scroll of a box
+/// inside the page starts no layout, so the offsets are compared.
+#[derive(Default)]
+struct SeenGeometry {
+    epoch: u32,
+    layout: u32,
+    moves: u32,
+    scroll: wave_layout::query::ScrollState,
+}
+
 type PinnedCandidatesCacheEntry = (u32, Option<Rc<[NodeId]>>);
 
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
@@ -802,6 +812,9 @@ pub struct DomHandle {
     /// Bumped by every resolve that can change geometry or overflow, so caches and size
     /// polls can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// What `geometryEpoch` saw last. The epoch only moves when somebody asks for it, so a scroll
+    /// does not have to report itself.
+    seen_geometry: RefCell<SeenGeometry>,
     /// Bumped only when box construction (`position`) or `background-attachment: fixed` changes.
     pinned_candidates_epoch: Cell<u32>,
     /// Cached `(layout_epoch, scale_bits, scroll_width, scroll_height)` for the root element so
@@ -1042,6 +1055,7 @@ impl DomHandle {
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            seen_geometry: RefCell::default(),
             pinned_candidates_epoch: Cell::new(0),
             root_scroll_excess: Cell::new(None),
             pinned_rects_cache: RefCell::new(None),
@@ -1648,6 +1662,28 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "layoutEpoch")]
     pub fn layout_epoch(&self) -> u32 {
         self.layout_epoch.get()
+    }
+
+    /// Another number after any layout, scroll or clip that can move a rect or what of it shows.
+    /// Like `layoutEpoch` it never resolves, so a caller can skip its reads while it stays.
+    #[wasm_bindgen(js_name = "geometryEpoch")]
+    pub fn geometry_epoch(&self) -> u32 {
+        let mut seen = self.seen_geometry.borrow_mut();
+        let Ok(doc) = self.doc.try_borrow() else {
+            seen.epoch = seen.epoch.wrapping_add(1);
+            return seen.epoch;
+        };
+        let (layout, moves) = (self.layout_epoch.get(), doc.moves_without_layout);
+        let scroll = doc.layout.scroll();
+        if (seen.layout, seen.moves) != (layout, moves) || seen.scroll != *scroll {
+            *seen = SeenGeometry {
+                epoch: seen.epoch.wrapping_add(1),
+                layout,
+                moves,
+                scroll: scroll.clone(),
+            };
+        }
+        seen.epoch
     }
 
     /// Deliberately does NOT resolve: IntersectionObserver samples the last committed layout.

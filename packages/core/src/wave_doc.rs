@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod font_demand;
+mod font_needs;
 
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -38,7 +39,8 @@ use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
 use wave_text::TextContext;
 
-use crate::paint::damage::{damage_area, filter_reach, placed_outside, DamageArea};
+use font_needs::FontNeeds;
+use crate::paint::damage::{damage_area, fills_screen, filter_reach, placed_outside, DamageArea};
 use crate::paint::scene_record::RecordingScene;
 use crate::layout::svg_geometry::SvgMeasurements;
 use crate::svg_snapshot::{
@@ -251,6 +253,9 @@ pub struct WaveDoc {
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
     seen_scroll: ScrollState,
+    /// Counts the restyles that cut or move something without a layout, as a new `clip-path` does.
+    /// Together with the layouts and the scroll offsets they tell whether a rect can be another.
+    pub(crate) moves_without_layout: u32,
     /// The text field that has to scroll to its caret. A caret that just moved has no place until
     /// the next layout, so that one does it.
     pub field_to_reveal: Option<NodeId>,
@@ -261,6 +266,9 @@ pub struct WaveDoc {
     pub pending_font_faces: Vec<PendingFontFace>,
     pub declared_font_faces: Vec<PendingFontFace>,
     pub seen_font_faces: FxHashSet<(String, String, u16, u16, u8)>,
+    /// `None` until a flush with faces on hold reads the page, and after a change that no restyle
+    /// told about.
+    font_needs: Option<FontNeeds>,
     pub loaded_stylesheets: FxHashMap<NodeId, usize>,
     pub loaded_stylesheet_media: FxHashMap<NodeId, Option<String>>,
     pub pending_link_stylesheets: FxHashMap<NodeId, (String, bool)>,
@@ -422,6 +430,7 @@ impl WaveDoc {
             moved_ink: DamageArea::Nothing,
             filter_reaches: FxHashMap::default(),
             seen_scroll: ScrollState::default(),
+            moves_without_layout: 0,
             field_to_reveal: None,
             background_attachment_changed: false,
             restyled: Restyled::default(),
@@ -430,6 +439,7 @@ impl WaveDoc {
             pending_font_faces: Vec::new(),
             declared_font_faces: Vec::new(),
             seen_font_faces: FxHashSet::default(),
+            font_needs: None,
             loaded_stylesheets: FxHashMap::default(),
             loaded_stylesheet_media: FxHashMap::default(),
             pending_link_stylesheets: FxHashMap::default(),
@@ -734,6 +744,7 @@ impl WaveDoc {
 
     /// Restyle the whole tree after a cascade panic.
     pub fn recover_from_layout_panic(&mut self) {
+        self.font_needs = None;
         let root = self.dom.root();
         self.dom
             .set_restyle_hint(root, RestyleHint::restyle_subtree());
@@ -812,10 +823,8 @@ impl WaveDoc {
         self.dom.settle_child_lists();
         let had_font_invalidation = self.pending_font_invalidation;
         let replaced_dirty = self.replaced_layout_dirty;
-        let style_dirty =
-            collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS, wave_dom::NODE_STYLE_DIRTY);
-        let layout_dirty_nodes =
-            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
+        let (style_dirty, layout_dirty_nodes) =
+            collect_dirty_nodes(&self.dom, STYLE_DIRTY_BITS | LAYOUT_DIRTY_BITS);
         self.reconcile_link_stylesheets();
         let font_generation = crate::resources::fonts::stylo_font_metrics_generation();
         if self.stylo_font_metrics_used && self.stylo_font_metrics_generation != font_generation {
@@ -836,6 +845,12 @@ impl WaveDoc {
             self.last_font_face_style_epoch = epoch;
             self.queue_font_faces_from_document();
         }
+        let needs = self.font_needs.take();
+        self.font_needs = needs.filter(|needs| !needs.has_outdated_markers(&self.dom));
+        if let Some(needs) = &mut self.font_needs {
+            let pending = &self.pending_font_faces;
+            needs.read_changes(&self.dom, pending, &restyled, &layout_dirty_nodes);
+        }
         let svgs = self.refresh_changed_svgs(&restyled, &layout_dirty_nodes, &style_dirty, update);
         let marker_images_changed = self.discover_css_images(&restyled);
         let mut damage = self.dom.damage();
@@ -849,6 +864,7 @@ impl WaveDoc {
         let mut effects_need_layout = false;
         let mut paints_outside_boxes = false;
         let mut has_untracked_mutation = false;
+        let mut moves = !svgs.repainted.is_empty();
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
         let mut compared = FxHashSet::default();
@@ -901,6 +917,7 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
             paints_outside_boxes |= pseudo == PseudoChange::Far;
+            moves |= old.get_svg().clip_path != new.get_svg().clip_path;
             let (change, mut effect) = style_change(old, new);
             if self.layout.is_resized_by_paint(id, old, new) {
                 effect = RestyleEffect::Layout;
@@ -917,7 +934,9 @@ impl WaveDoc {
             }
             let is_repaint = matches!(change, StyleChange::Paint | StyleChange::Ink);
             if is_repaint && !keeps_effects(old, new) {
-                let outside = placed_outside(&self.dom, id);
+                let is_full_frame = fills_screen(self, id);
+                let outside = (!is_full_frame).then(|| placed_outside(&self.dom, id));
+                let outside = outside.flatten();
                 paints_outside_boxes |= outside.is_none();
                 let outside = outside.unwrap_or_default();
                 changed_nodes.extend(&outside);
@@ -952,6 +971,7 @@ impl WaveDoc {
                 ink_nodes.push(id);
             }
         }
+        self.moves_without_layout = self.moves_without_layout.wrapping_add(u32::from(moves));
         for root in svgs.repainted {
             changed_nodes.push(root);
             paint_nodes.push(root);
@@ -964,8 +984,7 @@ impl WaveDoc {
         }
         let mut explained = compared;
         explained.extend(style_dirty);
-        let post_layout_dirty =
-            collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS, wave_dom::NODE_LAYOUT_DIRTY);
+        let (_, post_layout_dirty) = collect_dirty_nodes(&self.dom, LAYOUT_DIRTY_BITS);
         let mut marked = layout_dirty_nodes.iter().chain(&post_layout_dirty);
         // A layout mark on something that has no style is not about one: a text has other content,
         // or the document other style sheets.
@@ -1049,15 +1068,15 @@ impl WaveDoc {
     /// the inline SVGs that changed.
     pub(crate) fn flush_style(&mut self, now: f64, update: SvgUpdate) -> bool {
         self.handle_messages();
-        if self.has_pending_critical_resources() {
-            return false;
-        }
-        if self.dom.node_count() <= 1 {
+        if self.has_pending_critical_resources() || self.dom.node_count() <= 1 {
+            // The layout can go on without new styles, and takes the marks of the changed texts.
+            // So nothing tells the next flush about them.
+            self.font_needs = None;
             return false;
         }
         self.dom.flush_slot_assignments();
         self.resolve_style_and_svgs(now, update);
-        self.flush_needed_font_faces();
+        self.start_needed_font_faces();
         true
     }
 
@@ -1637,30 +1656,48 @@ impl WaveDoc {
     ) {
         #[cfg(test)]
         FONT_DEMANDS.set(FONT_DEMANDS.get() + 1);
+        let keys = self.wanted_faces(families, style, weight, text, load_all);
+        self.fetch_pending_keys(&keys);
+    }
+
+    /// The faces on hold that `text` in these families starts. The families after the first one
+    /// that covers the text, or has a face left on hold, only count with `load_all`.
+    fn wanted_faces(
+        &self,
+        families: &[String],
+        style: FontStyle,
+        weight: u16,
+        text: &str,
+        load_all: bool,
+    ) -> Vec<FaceKey> {
+        let mut wanted = Vec::new();
         let mut first = true;
         for family in families {
             let family_lc = family.to_ascii_lowercase();
-            let outcome = self.demand_font_family(family, &family_lc, style, weight, text, first);
+            let (outcome, keys) =
+                self.wanted_faces_of(family, &family_lc, style, weight, text, first);
+            wanted.extend(keys);
             if outcome != FamilyDemandOutcome::Absent && !load_all {
                 break;
             }
             first = false;
         }
+        wanted
     }
 
-    fn demand_font_family(
-        &mut self,
+    fn wanted_faces_of(
+        &self,
         family: &str,
         family_lc: &str,
         style: FontStyle,
         weight: u16,
         text: &str,
         allow_empty: bool,
-    ) -> FamilyDemandOutcome {
+    ) -> (FamilyDemandOutcome, Vec<FaceKey>) {
         let italic = matches!(style, FontStyle::Italic | FontStyle::Oblique(_));
         let family_declared = self.declared_styles(family_lc);
+        let mut keys = Vec::new();
         if !family_declared.is_empty() {
-            let mut keys = Vec::new();
             let mut pending_selected = false;
             for face in &self.pending_font_faces {
                 if face.family_lc != family_lc {
@@ -1686,23 +1723,16 @@ impl WaveDoc {
                     keys.push(face.key());
                 }
             }
-            self.fetch_pending_keys(&keys);
             if pending_selected {
-                return FamilyDemandOutcome::Pending;
+                return (FamilyDemandOutcome::Pending, keys);
             }
-            if self.family_registered(family)
-                && self.registered_family_covers(family, weight, style, text)
-            {
-                return FamilyDemandOutcome::Covered;
-            }
-            return FamilyDemandOutcome::Absent;
         }
         if self.family_registered(family)
             && self.registered_family_covers(family, weight, style, text)
         {
-            return FamilyDemandOutcome::Covered;
+            return (FamilyDemandOutcome::Covered, keys);
         }
-        FamilyDemandOutcome::Absent
+        (FamilyDemandOutcome::Absent, keys)
     }
 
     fn declared_styles(&self, family_lc: &str) -> Vec<(bool, (u16, u16))> {
@@ -1729,6 +1759,7 @@ impl WaveDoc {
         for face in ready {
             self.start_pending_font_face_fetch(face);
         }
+        self.recheck_font_needs();
     }
 
     fn family_registered(&self, family: &str) -> bool {
@@ -1781,6 +1812,7 @@ impl WaveDoc {
     /// Mark font-relative styles and SVG snapshots dirty after font changes.
     pub fn fonts_upgraded(&mut self) {
         self.pending_font_invalidation = true;
+        self.recheck_font_needs();
         self.svg_measurements.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
@@ -2268,6 +2300,7 @@ impl WaveDoc {
             let family_lc = family.to_ascii_lowercase();
             self.declared_font_faces
                 .retain(|face| face.family_lc != family_lc);
+            self.recheck_font_needs();
             if self.family_registered(family) {
                 self.pending_font_invalidation = true;
             }
@@ -2812,15 +2845,20 @@ impl WaveDoc {
             }
         }
         drop(guard);
+        let mut has_new = false;
         for face in faces {
             let key = face.key();
             if self.seen_font_faces.insert(key.clone()) {
                 self.pending_font_faces.push(face.clone());
                 self.declared_font_faces.push(face);
+                has_new = true;
                 continue;
             }
-            merge_face_ranges(&mut self.pending_font_faces, &key, &face.unicode_ranges);
+            has_new |= merge_face_ranges(&mut self.pending_font_faces, &key, &face.unicode_ranges);
             merge_face_ranges(&mut self.declared_font_faces, &key, &face.unicode_ranges);
+        }
+        if has_new {
+            self.recheck_font_needs();
         }
     }
 
@@ -2991,6 +3029,10 @@ enum FamilyDemandOutcome {
 /// stop at the first that a pending or registered face provides.
 type FontDemand = (Vec<String>, FontStyle, u16, bool);
 
+/// Family, address, weights and style of a declared face, which `PendingFontFace::key` returns.
+/// Faces that only differ in their characters share one.
+type FaceKey = (String, String, u16, u16, u8);
+
 // A layout costs as much for one restyled element as for the whole page, so tests count the
 // passes to show which changes do without.
 #[cfg(test)]
@@ -3091,24 +3133,28 @@ fn pseudo_content_text(style: &BoxStyle) -> String {
     text
 }
 
+/// Add the characters of a rule for a face that another rule declared. This returns whether the
+/// face has more of them than before.
 fn merge_face_ranges(
     faces: &mut [PendingFontFace],
     key: &(String, String, u16, u16, u8),
     ranges: &Option<Vec<(u32, u32)>>,
-) {
+) -> bool {
     let Some(face) = faces.iter_mut().find(|face| &face.key() == key) else {
-        return;
+        return false;
     };
     match (&mut face.unicode_ranges, ranges) {
         (Some(current), Some(added)) => {
+            let known = current.len();
             for &range in added {
                 if !current.contains(&range) {
                     current.push(range);
                 }
             }
+            current.len() > known
         }
-        (slot, None) => *slot = None,
-        (None, _) => {}
+        (slot, None) => slot.take().is_some(),
+        (None, _) => false,
     }
 }
 
@@ -3812,16 +3858,15 @@ fn in_id_order(nodes: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
     nodes
 }
 
-fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
+/// The nodes whose style is dirty and those whose layout is, as far as `bits` asks for them. One
+/// walk finds both, because it reads all siblings of each marked node.
+fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
     let root = dom.root();
-    let Some(root_links) = dom.links(root) else {
-        return Vec::new();
-    };
-    if root_links.flags & bits == 0 {
-        return Vec::new();
+    let (mut style, mut layout) = (Vec::new(), Vec::new());
+    if dom.links(root).is_none_or(|links| links.flags & bits == 0) {
+        return (style, layout);
     }
     let has_shadow_roots = dom.has_shadow_roots();
-    let mut out = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((id, forced)) = stack.pop() {
         let Some(links) = dom.links(id) else {
@@ -3833,8 +3878,12 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
         let descend_all = forced
             || (bits & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0
                 && links.flags & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0);
-        if links.flags & self_bit != 0 || (descend_all && dom.element(id).is_some()) {
-            out.push(id);
+        let marks = links.flags & bits;
+        if marks & wave_dom::NODE_STYLE_DIRTY != 0 || (descend_all && dom.element(id).is_some()) {
+            style.push(id);
+        }
+        if marks & wave_dom::NODE_LAYOUT_DIRTY != 0 {
+            layout.push(id);
         }
         // Inherited values reach slotted nodes through their slot, so a restyled subtree takes
         // them from there. Taking them from the host as well would double the walk per host.
@@ -3863,8 +3912,8 @@ fn collect_dirty_nodes(dom: &Document, bits: u8, self_bit: u8) -> Vec<NodeId> {
             }
         }
     }
-    count_visits(out.len());
-    out
+    count_visits(style.len() + layout.len());
+    (style, layout)
 }
 
 fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {

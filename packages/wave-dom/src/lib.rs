@@ -1983,6 +1983,17 @@ impl Document {
         );
     }
 
+    /// Clear the style and layout dirty bits together. Every walk for some reads all siblings of
+    /// each marked node, which a long list makes slow.
+    pub(crate) fn clear_all_dirty(&mut self) {
+        let style = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
+        let layout = NODE_LAYOUT_DIRTY | NODE_LAYOUT_DESCENDANT_DIRTY;
+        self.clear_dirty_bits(
+            style | layout,
+            NODE_STYLE_DESCENDANT_DIRTY | NODE_LAYOUT_DESCENDANT_DIRTY,
+        );
+    }
+
     pub(crate) fn collect_style_dirty_elements(&mut self) -> Vec<NodeId> {
         let root = self.root;
         let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
@@ -5161,7 +5172,6 @@ impl Document {
         let sheet = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
-        self.note_end_reach(features);
         let guard = self.shared_lock.read();
         let contents = sheet.contents.read_with(&guard);
         let rule_texts = match shadow {
@@ -5170,6 +5180,7 @@ impl Document {
         };
         drop(guard);
         drop(css);
+        self.note_end_reach(features);
         self.note_attr_references(references);
         self.trim_style_text(node);
         if let Some(shadow) = shadow {

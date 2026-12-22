@@ -197,6 +197,13 @@ fn the_area_holds_all_pixels_that_a_restyle_changes() {
             0.5,
         ),
         (
+            "a fade around a box that holds fixed content",
+            "#x.on{opacity:.3}section{transform:translate(90px,70px)}\
+             i{position:fixed;left:30px;top:20px}",
+            "<div id=x>near<section><i>far</i></section></div>",
+            0.5,
+        ),
+        (
             "a gray box",
             "#x{background:#0f0;filter:grayscale(0)}#x.on{filter:grayscale(1)}",
             "<div id=x></div>",

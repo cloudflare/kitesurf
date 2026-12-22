@@ -2243,9 +2243,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     // Overflow-only restyles keep layout dirty so wave-layout syncs the fragment style;
     // clearing here would drop that sync before layout runs.
     let is_unchanged = !any_layout && !had_restyled && !has_child_changes;
-    if should_traverse && !preserve_damage && is_unchanged {
-        doc.clear_all_layout_dirty();
-    }
+    let needs_no_layout = should_traverse && !preserve_damage && is_unchanged;
     // The layout finds the new elements in the lists of children that changed, and looks whether
     // there are any others.
     let has_unknown_elements = FIRST_STYLED.replace(false) && !has_child_changes;
@@ -2296,7 +2294,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
         }
     }
-    doc.clear_style_dirty();
+    if needs_no_layout {
+        doc.clear_all_dirty();
+    } else {
+        doc.clear_style_dirty();
+    }
     doc.full_restyle_needed = false;
     let mut remaining = prior_damage;
     remaining.remove(Damage::STYLE);

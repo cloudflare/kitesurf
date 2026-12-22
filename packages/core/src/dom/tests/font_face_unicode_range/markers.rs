@@ -156,7 +156,7 @@ fn a_long_list_asks_for_each_marker_font_once() {
         let mut doc = document_with_stylesheet(&format!("{subset}{rule}"), &list);
         doc.resolve(1);
         FONT_DEMANDS.set(0);
-        doc.resolve_style();
+        doc.doc.flush_needed_font_faces();
         assert_eq!(FONT_DEMANDS.get(), expected, "{rule}");
         assert!(doc.requests().is_empty(), "no icon to show: {rule}");
     }

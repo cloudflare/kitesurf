@@ -8,7 +8,7 @@
 use super::inline_eviction::{is_evicted, page, setup_with};
 use crate::layout::client_rects::{element_rects, range_rects};
 use crate::layout::geometry::{content_rects, Rect};
-use crate::test_support::query_selector_id;
+use crate::test_support::{intersection, query_selector_id};
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 use wave_layout::far_text::TEXT_BUDGET;
@@ -25,8 +25,8 @@ fn setup() -> (DomHandle, DomHandle) {
 fn read(dom: &DomHandle, id: &str) -> (f32, f32, f32, f32) {
     let node = dom.query_selector(&format!("#{id}"));
     let node = node.expect("selector parses") as u32;
-    let read = dom.intersection_geometry(node, -1, Vec::new(), Vec::new(), 0.0, 0.0, true);
-    assert!(read.is_ok(), "{id} has no geometry");
+    let read = intersection(dom, node, -1, [[0.0; 8]; 2]);
+    assert!(read["target"]["width"] != 0.0, "{id} has no geometry");
     dom.test_get_inline_aware_rect(node)
 }
 
@@ -117,8 +117,7 @@ fn numbers(rects: &[Rect]) -> String {
 
 const READS: [(&str, Read); 5] = [
     ("intersection", |dom, node| {
-        dom.intersection_geometry(node, -1, Vec::new(), Vec::new(), 0.0, 0.0, true)
-            .unwrap_or_else(|_| panic!("node {node} has no geometry"))
+        intersection(dom, node, -1, [[0.0; 8]; 2]).to_string()
     }),
     ("offset", |dom, node| {
         let offset = dom.offset_metrics_for(node).expect("offset metrics");

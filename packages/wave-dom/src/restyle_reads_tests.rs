@@ -7,7 +7,7 @@
 
 use markup5ever::LocalName;
 
-use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, LINK_READS};
+use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, LINK_READS, NODE_STYLE_DIRTY};
 
 const ROW: &str = "<p><b>b</b><i style='margin:1px'>i</i><u>u</u></p>";
 const ELEMENTS_PER_ROW: usize = 4;
@@ -77,6 +77,76 @@ fn a_change_of_one_element_reads_the_same_nodes_on_any_page() {
     let small = reads_per_change(2_000);
     assert!(!small.contains(&0), "{small:?}");
     assert_eq!(small, reads_per_change(8_000));
+}
+
+#[test]
+fn a_new_class_walks_the_siblings_no_more_often_than_a_hover() {
+    let reads = |siblings: usize| {
+        let rows = "<a>row</a>".repeat(siblings);
+        let mut doc = Document::from_html(&format!(
+            "<!doctype html><style>#box:hover,.hot{{color:red}}</style>\
+             <body><div>{rows}<a id=box>box</a></div></body>"
+        ));
+        doc.resolve_styles();
+        settle(&mut doc);
+        let found = doc.query_selector_all(doc.root(), "#box");
+        let node = found.expect("valid selector")[0];
+        [
+            (":hover", Some("")),
+            (":hover", None),
+            ("class", Some("hot")),
+        ]
+        .map(|(name, value)| {
+            let before = LINK_READS.get();
+            change(&mut doc, node, name, value);
+            doc.resolve_styles();
+            let reads = LINK_READS.get() - before;
+            settle(&mut doc);
+            reads
+        })
+    };
+    let (few, many) = (reads(100), reads(1_100));
+    let [hover, leave, class] = [0, 1, 2].map(|index| many[index] - few[index]);
+    assert!(hover >= 1_000, "the siblings are read to find the box");
+    assert_eq!([leave, class], [hover; 2]);
+}
+
+/// Frameworks write `value` again for each letter. A mark makes the next restyle look at all
+/// siblings of the field and of everything around it.
+#[test]
+fn a_shown_text_marks_its_field_only_if_a_style_reads_it() {
+    for (rules, shadow_rules, style, is_read) in [
+        (
+            "input,.value,[name]{color:red}",
+            ":host{color:red}",
+            "",
+            false,
+        ),
+        ("[value=b]{color:red}", "", "", true),
+        ("p:not(:has([value=b])){color:red}", "", "", true),
+        ("i::after{content:attr(value)}", "", "", true),
+        ("", ":host([value=b]){color:red}", "", true),
+        ("", "", "width:attr(value px)", true),
+    ] {
+        let mut doc = Document::from_html(&format!(
+            "<!doctype html><style>{rules}</style><div id=host></div>\
+             <input id=field value=a style='{style}'>"
+        ));
+        let [host, field] = ["host", "field"].map(|id| doc.get_element_by_id(id).expect(id));
+        let shadow = doc.attach_shadow(host, ShadowRootMode::Open);
+        doc.add_shadow_stylesheet(shadow.expect("a shadow root"), shadow_rules);
+        for value in [Some("b"), None] {
+            doc.resolve_styles();
+            settle(&mut doc);
+            change(&mut doc, field, "value", value);
+            let flags = doc.links(field).expect("the field").flags;
+            let is_marked = flags & NODE_STYLE_DIRTY != 0;
+            let case = format!("{rules} {shadow_rules} {style}, value: {value:?}");
+            assert_eq!(is_marked, is_read, "{case}");
+            assert_eq!(settle(&mut doc).contains(Damage::STYLE), is_read, "{case}");
+            assert_eq!(doc.take_changed_fields(), [field], "{case}");
+        }
+    }
 }
 
 #[test]

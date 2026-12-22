@@ -270,6 +270,35 @@ fn a_hover_costs_the_same_on_any_page_until_its_frame_is_done() {
     assert_eq!(small, hovers(8_000, ""));
 }
 
+/// How many nodes are looked at when a box with `style` around `elements` starts to fade.
+/// The content is in a `<section>`, which holds boxes that are placed in it.
+fn visits_per_fade(elements: usize, style: &str) -> usize {
+    let rows = "<p><b>b</b><i>i</i><u>u</u></p>".repeat(elements / 4);
+    let dom = laid_out(
+        &format!(
+            "<style>#box{{opacity:.9;{style}}}#box.on{{opacity:.5}}</style>\
+             <div id=box><section style='will-change:transform'>{rows}</section></div>"
+        ),
+        300,
+    );
+    let node = query_selector_id(&dom, "#box");
+    let before = FLUSH_VISITS.get();
+    assert!(dom.set_attribute(node, "class", "on"));
+    dom.resolve_layout();
+    FLUSH_VISITS.get() - before
+}
+
+#[test]
+fn a_fade_does_not_read_what_is_in_the_box() {
+    // The first box is most of the screen, and the second one is small but its content is held.
+    // Both are right without a look at any of the rows.
+    for style in ["", "height:20px"] {
+        let small = visits_per_fade(2_000, style);
+        assert!(small < 40, "{small} nodes with {style:?}");
+        assert_eq!(small, visits_per_fade(8_000, style), "{style:?}");
+    }
+}
+
 #[test]
 fn links_that_fade_together_do_not_order_the_page_on_every_frame() {
     for (visits, _) in hovers(2_000, ".item{transition:color 9s}") {

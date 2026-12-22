@@ -9,8 +9,10 @@ use std::iter::{once, successors};
 
 use ::style::data::ElementStyles;
 use ::style::properties::generated::longhands::position::computed_value::T as Position;
+use ::style::properties::ComputedValues;
 use ::style::selector_parser::PseudoElement;
 use ::style::values::computed::{Filter, Visibility};
+use ::style::values::specified::box_::DisplayOutside;
 use kurbo::{Affine, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::flat_tree::for_each_flat_child;
@@ -26,8 +28,9 @@ use super::render::{
     clamped_root_scroll, fragment_document_affine, fragment_local_ink, ink_bounds, outset_reach,
     root_scroll, transform_local_rect,
 };
+use crate::layout::geometry::establishes_fixed_containing_block;
 use crate::layout::scroll::flat_tree_parent;
-use crate::wave_doc::{clips_to_box, is_near_pseudo, WaveDoc};
+use crate::wave_doc::{clips_to_box, count_visits, is_near_pseudo, WaveDoc};
 
 /// What a frame may repaint of the screen before a full one is better, as in PageScript
 /// (`MAX_PARTIAL_DAMAGE_COVERAGE`), which decides. A longer search for the rest is of no use.
@@ -110,6 +113,14 @@ pub(crate) fn damage_area(
     found.unwrap_or_default()
 }
 
+/// Whether the box of `node` alone is too much of the screen for a partial frame. Nothing else that
+/// changes with it matters then, so there is no need to look for it.
+pub(crate) fn fills_screen(doc: &WaveDoc, node: NodeId) -> bool {
+    let mut walk = InkWalk::new(doc, &[]);
+    let boxes = doc.layout.fragments().fragments_for_node(node);
+    boxes.iter().any(|&id| walk.add_own_box(id).is_none())
+}
+
 /// How far the filters of an element or its pseudo-elements carry a change around them. Those
 /// that only recolor carry it nowhere.
 pub(crate) fn filter_reach(styles: &ElementStyles) -> f64 {
@@ -144,12 +155,20 @@ pub(super) fn spread(filters: &[Filter]) -> f64 {
     filters.iter().map(reach).sum()
 }
 
+/// Whether a box with these styles has all placed boxes in it inside, even fixed ones. A stacking
+/// context does not. Inline boxes are left out, as they can break into several.
+fn holds_placed_boxes(styles: &ComputedValues) -> bool {
+    styles.get_box().display.outside() == DisplayOutside::Block
+        && establishes_fixed_containing_block(styles)
+}
+
 /// The descendants that an effect on `node` changes although their boxes are not inside its own,
 /// because they are placed in a box further out. `None` if one is a pseudo-element, without id.
 pub(crate) fn placed_outside(dom: &Document, node: NodeId) -> Option<Vec<NodeId>> {
     let mut outside = Vec::new();
     let mut pending = vec![(node, false)];
     while let Some((id, is_contained)) = pending.pop() {
+        count_visits(1);
         let Some(data) = dom.element(id).map(|element| element.stylo_data.borrow()) else {
             continue;
         };
@@ -162,6 +181,9 @@ pub(crate) fn placed_outside(dom: &Document, node: NodeId) -> Option<Vec<NodeId>
         };
         if id != node && escapes(position, is_contained) {
             outside.push(id);
+        }
+        if holds_placed_boxes(primary) {
+            continue;
         }
         let contains = is_contained || position != Position::Static;
         let pseudos = BOX_PSEUDOS.iter();
@@ -304,6 +326,15 @@ impl<'a> InkWalk<'a> {
         }
         let matrix = fragment_document_affine(tree, id, &self.scroll);
         Some(Place { matrix, visible })
+    }
+
+    fn add_own_box(&mut self, id: FragmentId) -> Option<()> {
+        let fragment = self.tree.get(id);
+        let Some(fragment) = fragment.filter(|fragment| !fragment.visibility_hidden()) else {
+            return Some(());
+        };
+        let place = self.place(id)?;
+        self.add(&place, border_box(fragment), 0.0)
     }
 
     fn box_on_page(&self, id: FragmentId, fragment: &Fragment) -> Rect {
