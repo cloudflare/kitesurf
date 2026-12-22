@@ -14,23 +14,54 @@ pub(crate) enum StyleChange {
     Layout,
 }
 
+/// Which structs differ, for what else asks about them. Comparing them again would cost more than
+/// all the rest of what is done for an element that only inherits another color.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ChangedStructs {
+    /// One with values that boxes hold and a repaint can change.
+    pub box_values: bool,
+    /// One that can make a stacking context, or reach what is placed outside of the box.
+    pub effects: bool,
+}
+
+impl ChangedStructs {
+    #[inline(always)]
+    fn note(&mut self, getter: &str) {
+        let effects = matches!(
+            getter,
+            "get_box" | "get_effects" | "get_position" | "get_svg"
+        );
+        self.effects |= effects;
+        self.box_values |= effects
+            || matches!(
+                getter,
+                "get_inherited_box" | "get_inherited_ui" | "get_text"
+            );
+    }
+}
+
 /// Defines `classify`, which compares only the listed longhands of the style structs that differ.
 /// Logical longhands are absent: they share the value of a physical one, and a new writing mode
 /// is itself a layout change.
 macro_rules! classified_longhands {
     ($($getter:ident: layout [$($layout:ident)*], overflow [$($overflow:ident)*];)*) => {
-        fn classify(old_style: &ComputedValues, new_style: &ComputedValues) -> StyleChange {
+        fn classify(
+            old_style: &ComputedValues,
+            new_style: &ComputedValues,
+        ) -> (StyleChange, ChangedStructs) {
             let mut change = StyleChange::None;
+            let mut structs = ChangedStructs::default();
             $({
                 let (old, new) = (old_style.$getter(), new_style.$getter());
                 if !std::ptr::eq(old, new) && old != new {
+                    structs.note(stringify!($getter));
                     if change == StyleChange::None {
                         change = StyleChange::Paint;
                     }
                     $(if old.$layout != new.$layout
                         && serializes_differently(old_style, new_style, stringify!($layout))
                     {
-                        return StyleChange::Layout;
+                        return (StyleChange::Layout, structs);
                     })*
                     $(if change != StyleChange::Ink
                         && old.$overflow != new.$overflow
@@ -40,7 +71,7 @@ macro_rules! classified_longhands {
                     })*
                 }
             })*
-            change
+            (change, structs)
         }
 
         #[cfg(test)]
@@ -154,8 +185,16 @@ classified_longhands! {
 }
 
 pub(crate) fn classify_style_change(old: &ComputedValues, new: &ComputedValues) -> StyleChange {
+    compare_styles(old, new).0
+}
+
+/// The structs are only complete if the change is not one of layout.
+pub(crate) fn compare_styles(
+    old: &ComputedValues,
+    new: &ComputedValues,
+) -> (StyleChange, ChangedStructs) {
     if std::ptr::eq(old, new) {
-        return StyleChange::None;
+        return (StyleChange::None, ChangedStructs::default());
     }
     classify(old, new)
 }
