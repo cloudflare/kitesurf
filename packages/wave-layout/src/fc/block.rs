@@ -26,9 +26,9 @@ use crate::{BoxId, FragmentId};
 pub use inner::{layout_block, measure_block};
 
 pub(crate) use inner::{
-    intrinsic_block_basis, clear_flags, logical_place, ratio_block_from_inline, ratio_border_box,
-    ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
-    solve_auto_margins,
+    intrinsic_block_basis, clear_flags, logical_place, measure_orthogonal_block,
+    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, relative_offset,
+    reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 #[rustfmt::skip]
@@ -235,12 +235,19 @@ mod inner {
                 let Some(child_node) = boxes.get(child) else { continue };
                 let child_style = boxes.style_by_id(child_node.style_id);
                 if is_oof(child_style) { continue; }
-                let intrinsic = measure_box(ctx, child, &child_space);
                 let child_edges = resolve_edges(child_style, basis, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let outer_m = child_edges.logical.margin.inline_start.unwrap_or(0.0) + child_edges.logical.margin.inline_end.unwrap_or(0.0);
-                let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
-                let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
+                let (min, max) = if child_style.writing_mode.is_vertical() != mode.is_vertical() {
+                    let block = orthogonal_inline_contribution(ctx, child, child_style, &child_space) + outer_m;
+                    (block, block)
+                } else {
+                    let intrinsic = measure_box(ctx, child, &child_space);
+                    (
+                        intrinsic.min_content.max(0.0) + outer_pb + outer_m,
+                        intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m,
+                    )
+                };
                 accum.add(child_style, min, max);
             }
         }
@@ -1433,7 +1440,14 @@ mod inner {
         ctx.measure_intrinsic(box_id, space)
     }
 
-    fn measure_orthogonal_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> f32 {
+    /// A child on the other axis adds its border-box block size along the container's inline axis.
+    #[inline(never)]
+    fn orthogonal_inline_contribution(ctx: &mut LayoutCtx<'_>, child: BoxId, child_style: &BoxStyle, child_space: &ConstraintSpace) -> f32 {
+        let space = reproject_space(child_space, child_style.writing_mode, child_style.direction);
+        measure_orthogonal_block(ctx, child, child_style, &space)
+    }
+
+    pub(crate) fn measure_orthogonal_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> f32 {
         let intrinsic = ctx.measure_intrinsic(box_id, space);
         let inline = intrinsic.max_content.max(intrinsic.min_content).max(0.0);
         let mut cs = space.clone();

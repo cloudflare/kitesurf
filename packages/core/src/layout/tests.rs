@@ -81,6 +81,7 @@ mod nested_inline_abspos;
 mod nested_svg_rect;
 mod nowrap_leading_inline_box;
 mod offset_parent_fixed;
+mod orthogonal_contribution;
 mod position_inline_cb;
 mod quirks_layout;
 mod radar_grid_repro;

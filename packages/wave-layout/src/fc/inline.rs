@@ -3100,11 +3100,18 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], inden
 }
 /// The min-content and max-content size of the margin box of a float.
 fn float_contribution(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, mode: WritingMode) -> IntrinsicSizes {
-    let Some(style) = ctx.boxes.style(id) else { return IntrinsicSizes::default() };
+    let boxes = ctx.boxes;
+    let Some(style) = boxes.style(id) else { return IntrinsicSizes::default() };
     let basis = Some(space.pct_inline.unwrap_or(space.available.inline).max(0.0));
-    let (inner, _) = extents(phys_extent(padding(style, basis), phys(style.border), mode, style.direction));
     let margin = margins(style, basis).to_logical(mode, style.direction);
-    let outer = inner + margin.inline_start + margin.inline_end;
+    let outer_m = margin.inline_start + margin.inline_end;
+    if style.writing_mode.is_vertical() != mode.is_vertical() {
+        let child_space = reproject_space(space, style.writing_mode, style.direction);
+        let block = crate::fc::block::measure_orthogonal_block(ctx, id, style, &child_space) + outer_m;
+        return IntrinsicSizes { min_content: block, max_content: block };
+    }
+    let (inner, _) = extents(phys_extent(padding(style, basis), phys(style.border), mode, style.direction));
+    let outer = inner + outer_m;
     let sizes = ctx.measure_intrinsic(id, space);
     let min = sizes.min_content.max(0.0);
     IntrinsicSizes { min_content: min + outer, max_content: sizes.max_content.max(min) + outer }

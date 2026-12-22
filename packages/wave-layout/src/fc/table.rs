@@ -845,13 +845,7 @@ fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpac
         let Some(cn) = boxes.get(child) else { continue };
         let cs = boxes.style_by_id(cn.style_id);
         if matches!(cs.position, PositionKind::Absolute | PositionKind::Fixed) { continue; }
-        let m = ctx.measure_intrinsic(child, space);
-        let p = padding_edges(cs, basis);
-        let b = edges(cs.border);
-        let margin = margin_edges(cs.margin, basis);
-        let extra = p[1] + p[3] + b[1] + b[3] + margin[1] + margin[3];
-        let cmin = m.min_content.max(0.0) + extra;
-        let cmax = m.max_content.max(m.min_content).max(0.0) + extra;
+        let (cmin, cmax) = cell_child_contribution(ctx, child, cs, space, basis);
         min = min.max(cmin);
         let inline_child = inline_only || crate::box_tree::is_inline_level_box(cn.kind, cs.display);
         if inline_child {
@@ -866,6 +860,35 @@ fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpac
         }
     }
     IntrinsicSizes { min_content: min, max_content: max.max(min) }
+}
+/// Min-content and max-content margin-box size of a cell's child along the cell's inline axis. A
+/// child on the other axis adds its block size.
+#[inline(never)]
+fn cell_child_contribution(
+    ctx: &mut Ctx<'_>,
+    child: BoxId,
+    style: &BoxStyle,
+    space: &ConstraintSpace,
+    basis: f32,
+) -> (f32, f32) {
+    let margin = margin_edges(style.margin, basis);
+    if style.writing_mode.is_vertical() != space.writing_mode.is_vertical() {
+        let child_space =
+            crate::fc::block::reproject_space(space, style.writing_mode, style.direction);
+        let block = crate::fc::block::measure_orthogonal_block(ctx, child, style, &child_space);
+        let margins = if space.writing_mode.is_vertical() {
+            margin[0] + margin[2]
+        } else {
+            margin[1] + margin[3]
+        };
+        return (block + margins, block + margins);
+    }
+    let m = ctx.measure_intrinsic(child, space);
+    let p = padding_edges(style, basis);
+    let b = edges(style.border);
+    let extra = p[1] + p[3] + b[1] + b[3] + margin[1] + margin[3];
+    let min = m.min_content.max(0.0);
+    (min + extra, m.max_content.max(min) + extra)
 }
 #[rustfmt::skip]
 fn measure_inline_unclamped(ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> IntrinsicSizes {
