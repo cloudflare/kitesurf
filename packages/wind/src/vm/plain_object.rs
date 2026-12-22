@@ -35,11 +35,13 @@ pub(crate) struct NamedProperty {
 pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
 
 /// Whether only the shape or dictionary of this object can hold a property called `atom`. An
-/// element answers to an index as well, and it takes precedence over a name.
+/// element answers to an index as well, and it takes precedence over a name. So does a character
+/// of a `String` object that does not have its properties yet.
 fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    let named_only = header.elements.is_none() && header.flags & LAZY_TEXT_FLAG == 0;
     header.kind == ObjectKind::Ordinary
         && header.shape != ShapeId::PROXY
-        && (header.elements.is_none() || atom_index(vm, atom).is_none())
+        && (named_only || atom_index(vm, atom).is_none())
 }
 
 fn accepts_writes(flags: PropertyFlags) -> bool {
