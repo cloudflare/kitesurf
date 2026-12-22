@@ -173,16 +173,27 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     if second.is_finite() { second } else { first }
 }
 
-fn format_date_string(host: &dyn HostHooks<Vm>, t: f64) -> String {
+#[derive(Clone, Copy)]
+enum Shown {
+    Date,
+    Time,
+    Both,
+}
+
+/// The text of a time in the time zone of the user.
+fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
     if !t.is_finite() {
         return "Invalid Date".to_owned();
     }
-    let local = local_from_utc(host, t);
-    format!(
-        "{} {}",
-        dm::to_date_string(local),
-        dm::to_time_string(local)
-    )
+    let offset = host.local_tz_offset_ms(t);
+    let local = t + f64::from(offset);
+    let date = || dm::to_date_string(local);
+    let time = || dm::to_time_string(local, offset);
+    match shown {
+        Shown::Date => date(),
+        Shown::Time => time(),
+        Shown::Both => format!("{} {}", date(), time()),
+    }
 }
 
 fn arg_num(
@@ -224,9 +235,6 @@ fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc
 }
 
 fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    if value.is_undefined() {
-        return Ok(host.now_ms());
-    }
     if let Some(id) = value.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Date
     {
@@ -261,7 +269,7 @@ fn is_construct_call(vm: &Vm, this: Value) -> bool {
 fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this) {
         let now = dm::time_clip(host.now_ms());
-        return Ok(sval(vm, &format_date_string(host, now)));
+        return Ok(sval(vm, &format_local(host, now, Shown::Both)));
     }
     let time = if args.is_empty() {
         host.now_ms()
@@ -622,32 +630,36 @@ fn set_year(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
     Ok(store_time(vm, id, utc_from_local(host, built)))
 }
 
-fn get_string_method(
+fn to_utc_string(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     this: Value,
-    formatter: fn(f64) -> String,
+    _args: &[Value],
 ) -> R<Value> {
     let t = get_time_value(vm, this)?;
-    Ok(sval(vm, &formatter(t)))
+    Ok(sval(vm, &dm::to_utc_string(t)))
 }
 
-macro_rules! string_getter {
-    ($name:ident, $formatter:expr) => {
+macro_rules! local_string {
+    ($name:ident, $shown:expr) => {
         fn $name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,
             this: Value,
             _args: &[Value],
         ) -> R<Value> {
-            get_string_method(vm, host, this, $formatter)
+            let t = get_time_value(vm, this)?;
+            Ok(sval(vm, &format_local(host, t, $shown)))
         }
     };
 }
 
-string_getter!(to_utc_string, dm::to_utc_string);
-string_getter!(to_date_string, dm::to_date_string);
-string_getter!(to_time_string, dm::to_time_string);
+local_string!(to_string, Shown::Both);
+local_string!(to_date_string, Shown::Date);
+local_string!(to_time_string, Shown::Time);
+local_string!(to_locale_string, Shown::Both);
+local_string!(to_locale_date_string, Shown::Date);
+local_string!(to_locale_time_string, Shown::Time);
 
 fn to_iso_string(
     vm: &mut Vm,
@@ -657,36 +669,6 @@ fn to_iso_string(
 ) -> R<Value> {
     let t = get_time_value(vm, this)?;
     Ok(sval(vm, &dm::to_iso_string(t)?))
-}
-
-fn to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let t = get_time_value(vm, this)?;
-    Ok(sval(vm, &format_date_string(host, t)))
-}
-
-fn to_locale_date_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let t = get_time_value(vm, this)?;
-    Ok(sval(vm, &dm::to_date_string(t)))
-}
-
-fn to_locale_time_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let t = get_time_value(vm, this)?;
-    Ok(sval(vm, &dm::to_time_string(t)))
 }
 
 #[cfg(feature = "temporal")]
@@ -702,11 +684,6 @@ fn to_temporal_instant(
     }
     let ns = (t as i128) * 1_000_000;
     create_instant_value(vm, ns)
-}
-
-fn to_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
-    let t = get_time_value(vm, this)?;
-    Ok(sval(vm, &format_date_string(host, t)))
 }
 
 fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
@@ -968,5 +945,33 @@ mod tests {
             .expect("string");
         let id = string.as_string().expect("string value");
         assert!(realm.vm.heap.strings.to_rust_string_lossy(id).contains("01:00:00"));
+    }
+
+    #[test]
+    fn dates_are_shown_in_the_time_zone_of_the_user() {
+        let source = "const d = new Date(0); [d, d.toDateString(), d.toTimeString(), d.toUTCString()].join('|')";
+        for (offset, expected) in [
+            (0, "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|Thu Jan 01 1970|00:00:00 GMT+0000 (Coordinated Universal Time)"),
+            (3_600_000, "Thu Jan 01 1970 01:00:00 GMT+0100|Thu Jan 01 1970|01:00:00 GMT+0100"),
+            (-19_800_000, "Wed Dec 31 1969 18:30:00 GMT-0530|Wed Dec 31 1969|18:30:00 GMT-0530"),
+        ] {
+            let mut realm = Realm::new().expect("realm");
+            let mut host = ClockHost { now: 0.0, offset };
+            let shown = realm.eval_value(source, &mut host).expect("shown");
+            let shown = realm.vm.heap.strings.to_rust_string_lossy(shown.as_string().expect("text"));
+            assert_eq!(shown, format!("{expected}|Thu, 01 Jan 1970 00:00:00 GMT"), "{offset}");
+        }
+    }
+
+    /// Only a call without arguments means now.
+    #[test]
+    fn a_date_from_a_missing_value_is_invalid() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = ClockHost { now: 5.0, offset: 0 };
+        let source = "[new Date(), new Date(undefined), new Date({}.missing), new Date(null), new Date(undefined, 1), \
+            new Date(new Date(undefined)), new Date('')].map((d) => d.getTime()).join()";
+        let times = realm.eval_value(source, &mut host).expect("times");
+        let times = realm.vm.heap.strings.to_rust_string_lossy(times.as_string().expect("text"));
+        assert_eq!(times, "5,NaN,NaN,0,NaN,NaN,NaN");
     }
 }
