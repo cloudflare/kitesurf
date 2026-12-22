@@ -262,6 +262,10 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
     } else if lazy.min_bytes > 0 {
         vm.enable_lazy_compilation(lazy.min_bytes);
     }
+    #[cfg(test)]
+    if std::env::var_os("WIND_STORE_SCRIPTS").is_some() {
+        vm.store_every_script();
+    }
 }
 
 fn shrink_snapshot(vm: &mut Vm) {

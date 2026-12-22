@@ -11,7 +11,7 @@ use crate::error::{JsError, Span};
 use crate::realm::{Realm, RealmOptions};
 use crate::value::{ChunkId, Value};
 use crate::vm::Vm;
-use crate::DefaultHost;
+use crate::{DefaultHost, Engine};
 
 const HASH: SourceHash = [7; 32];
 const URL: &str = "https://example.test/a.js";
@@ -589,6 +589,17 @@ fn proposal_syntax_needs_the_option_on_both_sides() {
     let mut vm = realm.expect("realm").vm;
     assert_eq!(vm.check_stored(&source(text), &file), Ok(()));
     assert_eq!(run(&mut vm, file, text).expect("run"), "1");
+}
+
+#[test]
+fn the_test_mode_really_loads_scripts() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    vm.store_every_script();
+    let before = vm.stored_counts().functions;
+    let source = "function f() { return () => 5 } f()()";
+    assert_eq!(engine.eval_script(source).expect("run"), "5");
+    assert_eq!(engine.realm().vm.stored_counts().functions, before + 3);
 }
 
 /// The segment is a table of the test here, and a `memory.init` in Wasm.
