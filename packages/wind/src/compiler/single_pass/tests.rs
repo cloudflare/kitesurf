@@ -20,6 +20,7 @@ use crate::value::{ChunkId, Value};
 
 mod comments;
 mod full_compiler;
+mod generated;
 mod jumps;
 mod operands;
 mod redeclare;
