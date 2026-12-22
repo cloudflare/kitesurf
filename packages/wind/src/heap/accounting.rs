@@ -15,6 +15,44 @@ macro_rules! counts {
 }
 
 impl super::Heap {
+    /// How deep the stack may be for a call in the fast path, or zero after the heap has grown. A
+    /// function without a loop has no other place where it could notice that.
+    #[inline(always)]
+    pub(crate) fn call_limit(&self) -> usize {
+        self.strings.call_limit
+    }
+
+    /// Makes the next call take a slower path, which finds out whether a collection is due. Asking
+    /// too often costs little, so nobody has to add up the size of the heap for this.
+    #[inline]
+    pub(crate) fn ask_for_look(&mut self) {
+        self.strings.call_limit = 0;
+    }
+
+    /// For everyone who adds one of these. A few of them can be as large as thousands of objects,
+    /// whose cells already ask once per page.
+    #[inline]
+    pub(crate) fn notice_buffers(&mut self) {
+        let grown = self.dicts.has_grown()
+            | self.maps.has_grown()
+            | self.sets.has_grown()
+            | self.array_buffers.has_grown()
+            | self.bigints.has_grown();
+        if grown {
+            self.ask_for_look();
+        }
+    }
+
+    pub(super) fn expect_growth(&mut self) {
+        self.strings.dynamic.expect_growth();
+        self.elements.slots.expect_growth();
+        self.dicts.expect_growth();
+        self.maps.expect_growth();
+        self.sets.expect_growth();
+        self.array_buffers.expect_growth();
+        self.bigints.expect_growth();
+    }
+
     /// Returns live object cell bytes, owned buffers and the host memory that wrappers keep alive.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {

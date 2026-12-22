@@ -515,6 +515,29 @@ fn a_copied_arena_counts_its_own_buffers_and_knows_what_is_old() {
     assert_eq!((copy.buffer_bytes(), copy.live_len()), (0, 0));
 }
 
+/// Cells and the buffers of their properties are in pages of the same size. How much the memory
+/// for all of them grows at once makes no difference.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn every_new_page_asks_the_next_call_to_look_at_the_heap() {
+    let mut heap = Heap::new();
+    let mut looks = |cells: bool, bytes: usize, size: usize| {
+        let mut count = 0;
+        for _ in 0..(4 << 20) / bytes {
+            heap.strings.call_limit = 1;
+            if cells {
+                heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            } else {
+                heap.alloc_overflow(&vec![Value::NULL; size]);
+            }
+            count += usize::from(heap.call_limit() == 0);
+        }
+        count
+    };
+    assert_eq!(looks(true, 32, 0), 256);
+    assert_eq!(looks(false, 4096, 512), 256);
+}
+
 #[test]
 fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
     const MB: usize = 1024 * 1024 / GRANULE_BYTES;

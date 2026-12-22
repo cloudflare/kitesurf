@@ -144,6 +144,7 @@ pub(super) fn alloc_buffer_parts(
         bytes,
         detached: false,
     });
+    vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = proto;
     header.payload = u64::from(raw);

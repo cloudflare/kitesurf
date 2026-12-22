@@ -34,10 +34,6 @@ pub(super) fn resolve(vm: &mut Vm, callee: ObjectId, site: CallSite) -> (ObjectI
             None => break,
         }
     }
-    #[cfg(test)]
-    if call.0 == callee && vm.heap.kind_of(callee) == ObjectKind::Closure {
-        crate::counters::count(crate::counters::Event::SlowCall);
-    }
     call
 }
 
@@ -147,7 +143,8 @@ pub(crate) fn apply_arguments(
     let mut argc = site.argc;
     if let Some((target, site)) = forwarded_registers(vm, frame, site, list) {
         argc = site.argc;
-        if push_call(vm, target, site).is_some() {
+        let limit = vm.heap.call_limit();
+        if push_call(vm, limit, target, site).is_some() {
             return CallOutcome::Pushed;
         }
     } else {

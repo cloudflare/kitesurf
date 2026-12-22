@@ -10,6 +10,10 @@ use core::ops::{Deref, DerefMut};
 use super::bits::BitSet;
 use crate::value::Value;
 
+/// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
+/// a fraction of what a small heap may gain between two collections.
+const UNNOTICED_BYTES: usize = 128 * 1024;
+
 /// Owned buffers held by a value stored in an arena slot.
 /// The collector adds this to the heap live bytes so garbage with large buffers triggers GC.
 pub trait BufferBytes {
@@ -113,6 +117,7 @@ pub struct Arena<T: BufferBytes> {
     written: Vec<u32>,
     live: usize,
     bytes: usize,
+    notice_at: usize, // what `bytes` has to reach for `has_grown`
 }
 
 /// The copy of a buffer has no room to spare, so the total of the original is too high for it.
@@ -128,6 +133,7 @@ impl<T: BufferBytes + Clone> Clone for Arena<T> {
             written: self.written.clone(),
             live: self.live,
             bytes: 0,
+            notice_at: 0,
         };
         copy.bytes = copy.recompute_bytes();
         copy
@@ -152,6 +158,7 @@ impl<T: BufferBytes> Arena<T> {
             written: Vec::new(),
             live: 0,
             bytes: 0,
+            notice_at: 0,
         }
     }
 
@@ -384,6 +391,23 @@ impl<T: BufferBytes> Arena<T> {
     #[inline(always)]
     pub fn buffer_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Whether the buffers have gained a lot since this was last true. Garbage needs new slots, so
+    /// asking after each of those also finds what older buffers have gained.
+    #[inline(always)]
+    pub(crate) fn has_grown(&mut self) -> bool {
+        if self.bytes < self.notice_at {
+            return false;
+        }
+        self.expect_growth();
+        true
+    }
+
+    /// Starts over after a collection. The next one can be due long before the buffers are as
+    /// large again as they were before it.
+    pub(crate) fn expect_growth(&mut self) {
+        self.notice_at = self.bytes + UNNOTICED_BYTES;
     }
 
     /// Recomputes the buffer bytes by scanning live slots; used by the accounting check.
