@@ -355,9 +355,10 @@ pub(crate) fn call_async_fn(
         return Some(Err(JsError::new(ErrorKind::InternalError, "closure has no chunk")));
     };
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
+    let kept = kept_args(vm, chunk);
     let mut regs = vec![Value::UNDEFINED; max_regs];
     regs[0] = this;
-    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
+    for (index, &arg) in args.iter().enumerate().take(kept) { regs[index + 1] = arg; }
     let argc = args.len().min(u16::MAX as usize) as u16;
     let base = vm.enter_roots();
     vm.root_temp(runner);
@@ -386,6 +387,7 @@ enum GenRun { Return(Value), Throw(Value), Error(JsError) }
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); vm.global_binding(atom).map(|b| b.value) }
 fn chunk_is_async(vm: &Vm, chunk: ChunkId) -> bool { vm.chunks.get(chunk).and_then(|e| e.as_resident()).is_some_and(|b| b.flags.has(ChunkFlags::ASYNC)) }
 fn chunk_max_regs(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(1, |b| usize::from(b.max_regs).max(1)) }
+fn kept_args(vm: &Vm, chunk: ChunkId) -> usize { vm.chunks.get(chunk).and_then(|e| e.as_resident()).map_or(0, crate::vm::call::kept_args) }
 pub(super) fn bool_value(value: bool) -> Value { if value { Value::TRUE } else { Value::FALSE } }
 fn saved_get(saved: &[Value], index: usize) -> Value { saved.get(index).copied().unwrap_or(Value::UNDEFINED) }
 fn saved_argc(saved: &[Value]) -> u16 { saved_get(saved, META_ARGC).as_i32().unwrap_or(0).clamp(0, 65535) as u16 }
@@ -475,9 +477,10 @@ pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<V
     let header = vm.heap.header(closure);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))?;
     let max_regs = chunk_max_regs(vm, chunk).max(args.len() + 1);
+    let kept = kept_args(vm, chunk);
     let mut regs = vec![Value::UNDEFINED; max_regs];
     regs[0] = this;
-    for (index, &arg) in args.iter().enumerate() { regs[index + 1] = arg; }
+    for (index, &arg) in args.iter().enumerate().take(kept) { regs[index + 1] = arg; }
     let async_gen = chunk_is_async(vm, chunk);
     let (prologue_end, code_len) = {
         let body = vm.chunks.get(chunk).and_then(|e| e.as_resident()).ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;

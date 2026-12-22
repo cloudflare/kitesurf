@@ -9,7 +9,9 @@ use smallvec::SmallVec;
 use super::Ctx;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::scope::{analyze_switch_lexicals, collect_block_lexicals, has_annex_b_function};
+use crate::compiler::scope::{
+    BindingKind, analyze_switch_lexicals, collect_block_lexicals, has_annex_b_function,
+};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -72,6 +74,22 @@ impl Compiler<'_> {
                 self.free_temps(mark);
             }
             None => self.emit_ext(ExtOp::CreateArguments, reg as u16, 0, span),
+        }
+        self.clear_function_vars(span)
+    }
+
+    // The call left its extra arguments in place for the object above, so the variables that
+    // share those registers still hold them. Functions are already initialized.
+    fn clear_function_vars(&mut self, span: Span) -> Result<(), JsError> {
+        let ctx = self.ctx();
+        let vars: SmallVec<[_; 8]> = ctx.scopes[ctx.func_scope]
+            .bindings
+            .iter()
+            .filter(|binding| binding.kind == BindingKind::Var && !binding.global)
+            .map(|binding| (binding.reg, binding.wide_slot))
+            .collect();
+        for (reg, wide) in vars {
+            self.emit_prim_local(PrimKind::Undefined, reg, wide, span)?;
         }
         Ok(())
     }

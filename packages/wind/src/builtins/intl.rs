@@ -170,7 +170,8 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     vm.call_value(target, bound_this, &list, host)
 }
 #[rustfmt::skip] fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
-    let mut body = ChunkBody { flags: ChunkFlags(0), max_regs: 5, ..ChunkBody::default() };
+    let flags = ChunkFlags(ChunkFlags::NEEDS_ARGUMENTS);
+    let mut body = ChunkBody { flags, max_regs: 5, ..ChunkBody::default() };
     body.code.extend_from_slice(&encode_ext(ExtOp::CreateArguments, 4, 0));
     body.code.push(encode_abx(Opcode::GetUpval, 0, 2));
     body.code.push(encode_abx(Opcode::GetUpval, 2, 0));

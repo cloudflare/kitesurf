@@ -688,6 +688,12 @@ impl<'a> Compiler<'a> {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
+        if plans
+            .iter()
+            .any(|plan| matches!(plan.kind, ParamKind::Rest(_)))
+        {
+            flags |= ChunkFlags::NEEDS_ARGUMENTS;
+        }
         if separate {
             let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
             if arguments_reg.is_some() {
@@ -727,6 +733,8 @@ impl<'a> Compiler<'a> {
                         Some(slot) => self.emit_set_wide_local(param_reg, slot, span),
                         None => self.emit_mov(reg, param_reg, span),
                     }
+                } else {
+                    self.emit_prim_local(PrimKind::Undefined, reg, wide, span)?;
                 }
             }
             for decl in lexicals {
@@ -752,12 +760,14 @@ impl<'a> Compiler<'a> {
                 self.emit_reset_local(reg, wide, span)?;
             }
         } else {
+            let mut vars: SmallVec<[(u8, Option<u16>); 8]> = SmallVec::new();
             for (atom, kind) in hoisted {
                 if self.local_binding(atom).is_some() {
                     continue;
                 }
                 let (reg, wide) = self.alloc_local_slot(span)?;
                 self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+                vars.push((reg, wide));
             }
             for decl in lexicals {
                 if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
@@ -796,6 +806,11 @@ impl<'a> Compiler<'a> {
                 arguments_payload,
                 span,
             );
+            if arguments_reg.is_some() {
+                for (reg, wide) in vars {
+                    self.emit_prim_local(PrimKind::Undefined, reg, wide, span)?;
+                }
+            }
             for &(reg, wide) in resets.iter() {
                 self.emit_reset_local(reg, wide, span)?;
             }
@@ -879,8 +894,10 @@ impl<'a> Compiler<'a> {
             Atom::INVALID,
         );
         self.ctx_mut().source_span = span;
+        // The implicit constructor passes on every argument it was called with.
+        // It names none of them, so the call has to leave all of them in place.
         let mut flags = if derived {
-            ChunkFlags::DERIVED_CTOR
+            ChunkFlags::DERIVED_CTOR | ChunkFlags::NEEDS_ARGUMENTS
         } else {
             ChunkFlags::CONSTRUCTOR
         };

@@ -15,6 +15,7 @@ mod derived_this;
 mod dynamic_scope;
 mod eval_scope;
 mod eval_slots;
+mod extra_arguments;
 mod features;
 mod function_names;
 mod global_tdz;

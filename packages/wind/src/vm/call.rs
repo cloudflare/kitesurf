@@ -91,16 +91,26 @@ fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
         .get_raw(header.payload as u32)
         .and_then(|data| data.chunk)
 }
-fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<(usize, bool, bool, bool, bool, bool), JsError> {
+type Layout = (usize, usize, bool, bool, bool, bool, bool);
+fn chunk_layout(vm: &Vm, chunk: ChunkId) -> Result<Layout, JsError> {
     let body = body_of(vm, chunk)?;
     Ok((
         usize::from(body.max_regs).max(1),
+        kept_args(body),
         body.flags.has(ChunkFlags::STRICT),
         body.flags.has(ChunkFlags::ARROW),
         body.flags.has(ChunkFlags::GENERATOR),
         body.flags.has(ChunkFlags::ASYNC),
         body.flags.has(ChunkFlags::DERIVED_CTOR),
     ))
+}
+/// Arguments past the last parameter land in the registers of the callee's own variables.
+/// Only `arguments` and rest parameters may find them there; elsewhere they are dropped.
+pub(super) fn kept_args(body: &ChunkBody) -> usize {
+    if body.flags.has(ChunkFlags::NEEDS_ARGUMENTS) {
+        return usize::MAX;
+    }
+    usize::from(body.param_count)
 }
 fn coerce_sloppy_this(
     vm: &mut Vm,
@@ -167,7 +177,7 @@ pub(crate) fn push_closure_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
+    let (max_regs, kept, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk).ok()?;
     if generator || is_async || vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return None;
     }
@@ -181,7 +191,7 @@ pub(crate) fn push_closure_fast(
         }
     }
     pin_chunk(vm, chunk);
-    let first_free = new_base + 1 + usize::from(argc);
+    let first_free = new_base + 1 + usize::from(argc).min(kept);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
@@ -221,13 +231,13 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let chunk = closure_chunk(vm, callee)?;
-    let (max_regs, strict, _, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
+    let (max_regs, kept, strict, _, generator, is_async, derived) = chunk_layout(vm, chunk).ok()?;
     if generator || is_async || derived || !super::call_cold::closure_is_constructor(vm, callee) {
         return None;
     }
     let proto = fast_prototype(vm, callee, vm.atom_prototype)?.or(vm.intrinsics.object_proto);
     let new_base = caller_base + usize::from(a);
-    let first_free = new_base + 1 + usize::from(argc);
+    let first_free = new_base + 1 + usize::from(argc).min(kept);
     reserve_frame_regs(vm, new_base, max_regs, first_free);
     let mut instance_header = ObjHeader::new(ObjectKind::Ordinary);
     instance_header.shape = ShapeId::EMPTY;
@@ -290,11 +300,11 @@ pub(crate) fn push_entry_frame(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, param_count, strict) = {
+    let (max_regs, kept, strict) = {
         let body = body_of(vm, chunk)?;
         (
             usize::from(body.max_regs).max(1),
-            usize::from(body.param_count),
+            args.len().min(kept_args(body)),
             body.flags
                 .has(crate::compiler::bytecode::ChunkFlags::STRICT),
         )
@@ -308,11 +318,7 @@ pub(crate) fn push_entry_frame(
     let size = max_regs.max(args.len() + 1);
     ensure_regs(vm, base + size);
     vm.regs[base] = this;
-    vm.regs[base + 1..base + 1 + args.len()].copy_from_slice(args);
-    let required = 1 + param_count;
-    for slot in base + 1 + args.len()..base + required.min(size) {
-        vm.regs[slot] = Value::UNDEFINED;
-    }
+    vm.regs[base + 1..base + 1 + kept].copy_from_slice(&args[..kept]);
     let mut flags = FRAME_IS_ENTRY;
     if strict {
         flags |= FRAME_IS_STRICT;
@@ -366,10 +372,11 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (max_regs, strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
+    let layout = match chunk_layout(vm, chunk) {
         Ok(layout) => layout,
         Err(error) => return fail_call(vm, instr_pc, error),
     };
+    let (max_regs, kept, strict, arrow, generator, is_async, derived) = layout;
     if construct {
         if !super::call_cold::closure_is_constructor(vm, callee) {
             return fail_kind(vm, instr_pc, ErrorKind::TypeError, ERR_NOT_CONSTRUCTOR);
@@ -472,7 +479,7 @@ fn push_js_frame(
         vm.cold_frames.push(cold);
         flags |= FRAME_HAS_COLD;
     }
-    let first_free = new_base + 1 + usize::from(argc);
+    let first_free = new_base + 1 + usize::from(argc).min(kept);
     let end = new_base + max_regs;
     if first_free < end {
         vm.regs[first_free..end].fill(Value::UNDEFINED);
@@ -753,11 +760,12 @@ pub(super) fn push_invoke_frame(
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
     }
+    let kept = kept_args(body_of(vm, chunk)?);
     let base = vm.regs.len();
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
     vm.regs[base] = this;
-    for (index, &arg) in args.iter().enumerate() {
+    for (index, &arg) in args.iter().enumerate().take(kept) {
         vm.regs[base + 1 + index] = arg;
     }
     let flags = if strict {
@@ -795,7 +803,7 @@ fn invoke_closure_frame(
             "Class constructor cannot be invoked without 'new'",
         ));
     }
-    let (max_regs, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
+    let (max_regs, _, strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;
     if generator {
         let argc = args.len().min(u16::MAX as usize) as u16;

@@ -764,10 +764,11 @@ fn construct_closure(
             "Maximum call stack size exceeded",
         ));
     }
-    let (max_regs, strict, derived) = {
+    let (max_regs, kept, strict, derived) = {
         let body = body_of(vm, chunk)?;
         (
             usize::from(body.max_regs).max(1),
+            super::call::kept_args(body),
             body.flags.has(ChunkFlags::STRICT),
             body.flags.has(ChunkFlags::DERIVED_CTOR),
         )
@@ -794,7 +795,7 @@ fn construct_closure(
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
     vm.regs[base] = instance;
-    for (index, &arg) in args.iter().enumerate() {
+    for (index, &arg) in args.iter().enumerate().take(kept) {
         if base + 1 + index < vm.regs.len() {
             vm.regs[base + 1 + index] = arg;
         }

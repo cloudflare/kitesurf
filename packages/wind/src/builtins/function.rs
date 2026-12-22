@@ -331,7 +331,7 @@ fn bound_call_trampoline(
 
 fn bound_chunk(vm: &mut Vm) -> crate::value::ChunkId {
     let mut body = ChunkBody {
-        flags: ChunkFlags(BOUND_CHUNK_FLAG),
+        flags: ChunkFlags(BOUND_CHUNK_FLAG | ChunkFlags::NEEDS_ARGUMENTS),
         max_regs: 10,
         ..ChunkBody::default()
     };

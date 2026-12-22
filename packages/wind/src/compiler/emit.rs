@@ -460,13 +460,24 @@ impl<'a> Compiler<'a> {
         wide_slot: Option<u16>,
         span: Span,
     ) -> Result<(), JsError> {
+        self.emit_prim_local(PrimKind::Empty, reg, wide_slot, span)
+    }
+
+    /// Stores a primitive in a local, using a temp for wide slots.
+    pub(crate) fn emit_prim_local(
+        &mut self,
+        prim: PrimKind,
+        reg: u8,
+        wide_slot: Option<u16>,
+        span: Span,
+    ) -> Result<(), JsError> {
         let Some(slot) = wide_slot else {
-            self.emit_load_prim(PrimKind::Empty, reg, span);
+            self.emit_load_prim(prim, reg, span);
             return Ok(());
         };
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
-        self.emit_load_prim(PrimKind::Empty, tmp, span);
+        self.emit_load_prim(prim, tmp, span);
         self.emit_set_wide_local(tmp, slot, span);
         self.free_temps(mark);
         Ok(())
