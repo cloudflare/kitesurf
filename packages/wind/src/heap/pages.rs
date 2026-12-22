@@ -6,7 +6,8 @@
 //! pages that were in use since the last one, and new objects lie close together.
 
 use super::bits::take_highest;
-use super::{Heap, ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass};
+use super::trim::MIN_TRIM_BYTES;
+use super::{GRANULE_BYTES, Heap, ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass};
 use crate::value::{DEAD_POISON_BITS, ObjectId};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
@@ -130,6 +131,24 @@ impl Heap {
         self.live_bytes = self.live_bytes.saturating_sub(bytes);
         self.freed_count += swept.freed as u64;
         swept
+    }
+
+    /// Drops the pages behind the last live object, which only the marks of a full collection can
+    /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
+    pub(super) fn trim_pages(&mut self) {
+        let capacity = self.cells.capacity();
+        let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
+        let len = (last as usize + 1) * PAGE_GRANULES as usize;
+        if capacity * GRANULE_BYTES < MIN_TRIM_BYTES || len * 2 > capacity {
+            return;
+        }
+        self.cells.truncate(len);
+        self.cells.shrink_to_fit();
+        self.marks.truncate(len);
+        self.page_class.truncate(last as usize + 1);
+        for heads in &mut self.pages.free {
+            heads.retain(|head| head >> PAGE_SHIFT <= last);
+        }
     }
 
     fn free_cell(

@@ -87,6 +87,16 @@ pub(super) fn enqueue(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) {
     }
 }
 
+/// Takes the oldest job. A burst of jobs should not hold on to its memory once the queue is
+/// empty again.
+fn take_next(queue: &mut VecDeque<Job>) -> Option<Job> {
+    let job = queue.pop_front();
+    if queue.is_empty() && queue.capacity() > 1024 {
+        queue.shrink_to_fit();
+    }
+    job
+}
+
 fn is_callable(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -151,7 +161,7 @@ pub fn run_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, job: Job) -> R<()> {
 pub fn drain_microtasks(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, max_steps: usize) -> R<usize> {
     let mut count = 0usize;
     while count < max_steps {
-        let Some(job) = vm.microtasks.pop_front() else {
+        let Some(job) = take_next(&mut vm.microtasks) else {
             break;
         };
         run_job(vm, host, job)?;
@@ -184,14 +194,9 @@ impl Vm {
         self.host_microtasks.push_back(job);
     }
 
-    /// Pops the oldest accepted microtask for the embedder callback to run. A burst of jobs
-    /// should not hold on to its memory once the queue is empty again.
+    /// Pops the oldest accepted microtask for the embedder callback to run.
     pub fn pop_host_microtask(&mut self) -> Option<Job> {
-        let job = self.host_microtasks.pop_front();
-        if self.host_microtasks.is_empty() && self.host_microtasks.capacity() > 1024 {
-            self.host_microtasks.shrink_to_fit();
-        }
-        job
+        take_next(&mut self.host_microtasks)
     }
 
     /// Drops the newest accepted job when the embedder could not schedule it. Any other job

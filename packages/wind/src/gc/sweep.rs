@@ -24,6 +24,7 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         }
         heap.free_slots(id, header);
         if header.kind == ObjectKind::Host {
+            heap.external.remove_wrapper();
             host.on_host_object_swept(header.host_handle());
         }
     };

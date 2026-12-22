@@ -438,6 +438,79 @@ fn a_sweep_frees_what_was_not_reached_and_reuses_the_slots() {
 }
 
 #[test]
+fn an_arena_gives_back_the_slots_behind_the_last_live_one() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let slots: Vec<u32> = (0..10_000).map(|_| arena.alloc_raw(Vec::new())).collect();
+    let peak = arena.capacity_bytes();
+    let kept = [slots[1], slots[4], slots[6]];
+    let collect = |arena: &mut Arena<Vec<Value>>| {
+        arena.begin_collection(true, |_, _| {});
+        assert!(kept.iter().all(|&slot| arena.settle(slot).is_some()));
+        arena.sweep(true, drop);
+        arena.trim();
+    };
+    collect(&mut arena);
+    assert!(arena.capacity_bytes() < 1000 && peak > 200_000, "{peak}");
+    assert_eq!((arena.live_len(), arena.slots_len()), (3, slots[6] + 1));
+    assert!(kept.iter().all(|&slot| arena.get_raw(slot).is_some()));
+    assert_eq!(arena.held_bytes(), 3 * size_of::<Option<Vec<Value>>>());
+    let young: Vec<u32> = (0..6).map(|_| arena.alloc_raw(Vec::new())).collect();
+    assert_eq!(young, [slots[0], slots[2], slots[3], slots[5], 8, 9]);
+    arena.begin_collection(false, |_, _| panic!("nothing was written to"));
+    assert!(arena.settle(young[5]).is_some() && arena.settle(kept[0]).is_none());
+    assert_eq!((arena.sweep(false, drop), arena.live_len()), (5, 4));
+    assert!(arena.accounting_exact());
+    // An arena of which more than a quarter is in use stays as it is.
+    // Making it smaller would only mean to let it grow again.
+    for _ in 0..10_000 {
+        arena.alloc_raw(Vec::new());
+    }
+    let len = arena.slots_len();
+    arena.trim();
+    assert_eq!(arena.slots_len(), len);
+}
+
+#[test]
+fn a_heap_gives_back_the_pages_behind_the_last_live_object() {
+    let mut heap = Heap::new();
+    let hooks = &mut crate::host::NoopHostHooks;
+    let alloc = |heap: &mut Heap, count: i32| {
+        for index in 0..count {
+            let id = heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+            assert!(heap.set_inline(id, 0, Value::from_i32(index)));
+        }
+    };
+    let read = |heap: &Heap, at: usize| {
+        let id = heap.roots.values()[at].as_object().expect("object");
+        heap.get_inline(id, 0).and_then(Value::as_i32)
+    };
+    alloc(&mut heap, 1200);
+    let last = heap.roots.values()[1199].as_object().expect("object");
+    let peak = heap.capacity_bytes();
+    heap.roots.truncate(10);
+    crate::gc::collect(&mut heap, &[], hooks);
+    let trimmed = heap.capacity_bytes();
+    assert!(trimmed * 3 < peak, "{peak} then {trimmed}");
+    assert!(!heap.is_live(last));
+    assert_eq!(heap.kind_of(last), ObjectKind::Free);
+    assert_eq!((read(&heap, 0), read(&heap, 9)), (Some(0), Some(9)));
+    alloc(&mut heap, 1200);
+    assert_eq!((read(&heap, 9), read(&heap, 1209)), (Some(9), Some(1199)));
+    heap.roots.truncate(1000);
+    // The stress build has collected in between, so the dropped objects are old by now.
+    // A young collection would keep them.
+    let stats = if cfg!(feature = "gc_zeal") {
+        crate::gc::collect(&mut heap, &[], hooks)
+    } else {
+        crate::gc::collect_young(&mut heap, &[], hooks)
+    };
+    assert_eq!(stats.objects_live, 1000);
+    assert_eq!(read(&heap, 999), Some(989));
+    assert!(heap.accounting_exact());
+}
+
+#[test]
 fn a_young_sweep_only_looks_at_slots_that_were_handed_out() {
     let mut arena: Arena<Vec<Value>> = Arena::new();
     let slots: Vec<u32> = (0..6).map(|_| arena.alloc_raw(Vec::new())).collect();

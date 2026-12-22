@@ -449,6 +449,12 @@ impl ElementsArena {
         self.slots.buffer_bytes()
     }
 
+    /// Returns what the live elements buffers take, with their slots.
+    #[inline(always)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.slots.held_bytes()
+    }
+
     /// Returns `true` when the tracked total equals the sum over live buffers.
     pub fn accounting_exact(&self) -> bool {
         self.slots.accounting_exact()

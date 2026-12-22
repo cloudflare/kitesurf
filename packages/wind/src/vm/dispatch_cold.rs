@@ -86,8 +86,8 @@ impl Pin {
     #[inline]
     pub(super) fn reload_closure(&mut self, vm: &Vm, closure: ObjectId) {
         let base = cell_base(closure);
-        // SAFETY: the closure ObjectId comes from alloc_object cells, which
-        // never shrink; its payload word lies inside the cell.
+        // SAFETY: the running closure is alive, and the cells never shrink below
+        // the last live object; its payload word lies inside the cell.
         let payload = unsafe { *self.cells.add((base + 2) as usize) } as u32;
         if let Some(data) = vm.heap.closures.get_raw(payload) {
             self.upvals = data.upvalues.as_ptr();

@@ -12,6 +12,8 @@ use crate::value::{ObjectId, Value};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
 pub(crate) use mark::Work;
 
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod burst_tests;
 #[cfg(test)]
 mod check;
 mod gray;
@@ -71,6 +73,12 @@ impl RootStack {
     #[inline]
     pub fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
+    }
+
+    /// A built-in can root every element of a large array for a moment.
+    /// That is no reason to keep the room for them.
+    pub(crate) fn trim(&mut self) {
+        crate::heap::trim_list(&mut self.values);
     }
 
     /// Records a new root frame and returns its base depth.

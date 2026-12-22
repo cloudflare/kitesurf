@@ -15,6 +15,7 @@ mod pace;
 mod pages;
 pub mod promise;
 mod trace;
+mod trim;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,7 @@ pub(crate) use promise::{
 };
 pub use promise::{PromiseData, PromiseState};
 pub(crate) use trace::{Edges, Trace};
+pub(crate) use trim::{trim_list, trim_map};
 
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -450,6 +452,7 @@ impl Heap {
         self.allocs_since_gc = [0; 4];
         let live = self.live_bytes();
         if full {
+            self.trim();
             self.pace.after_full(live, self.external.bytes());
         } else {
             self.pace.after_young(bytes_before, live);

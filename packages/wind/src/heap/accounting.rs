@@ -5,34 +5,36 @@
 //! Heap live-byte accounting across object cells, strings, and owned buffers.
 
 impl super::Heap {
-    /// Returns live object cell bytes, owned buffers and the host memory that wrappers keep alive.
+    /// Returns live object cell bytes, arena slots, owned buffers and the host memory that
+    /// wrappers keep alive.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes
-            + self.strings.live_bytes()
-            + self.elements.buffer_bytes()
-            + self.overflows.buffer_bytes()
-            + self.dicts.buffer_bytes()
-            + self.closures.buffer_bytes()
-            + self.upvalues.buffer_bytes()
-            + self.array_buffers.buffer_bytes()
-            + self.typed_arrays.buffer_bytes()
-            + self.maps.buffer_bytes()
-            + self.sets.buffer_bytes()
-            + self.weak_maps.buffer_bytes()
-            + self.weak_sets.buffer_bytes()
-            + self.weak_refs.buffer_bytes()
-            + self.finalization_registries.buffer_bytes()
-            + self.proxies.buffer_bytes()
-            + self.regexps.buffer_bytes()
-            + self.promises.buffer_bytes()
-            + self.native_slots.buffer_bytes()
-            + self.generators.buffer_bytes()
-            + self.arguments.buffer_bytes()
-            + self.stack_traces.buffer_bytes()
-            + self.symbols.buffer_bytes()
-            + self.bigints.buffer_bytes()
+            + self.strings.dynamic.held_bytes()
+            + self.elements.held_bytes()
+            + self.overflows.held_bytes()
+            + self.dicts.held_bytes()
+            + self.closures.held_bytes()
+            + self.upvalues.held_bytes()
+            + self.array_buffers.held_bytes()
+            + self.typed_arrays.held_bytes()
+            + self.maps.held_bytes()
+            + self.sets.held_bytes()
+            + self.weak_maps.held_bytes()
+            + self.weak_sets.held_bytes()
+            + self.weak_refs.held_bytes()
+            + self.finalization_registries.held_bytes()
+            + self.proxies.held_bytes()
+            + self.regexps.held_bytes()
+            + self.promises.held_bytes()
+            + self.native_slots.held_bytes()
+            + self.generators.held_bytes()
+            + self.arguments.held_bytes()
+            + self.stack_traces.held_bytes()
+            + self.symbols.held_bytes()
+            + self.bigints.held_bytes()
             + self.external.bytes()
+            + self.external.wrapper_bytes()
     }
 
     /// Returns `true` when every arena's tracked buffer total matches its live slots.

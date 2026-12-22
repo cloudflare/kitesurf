@@ -10,12 +10,16 @@ use super::MIN_GC_THRESHOLD;
 /// Every collection has fixed costs, such as visiting the roots. In a small heap they would
 /// come up for each few hundred kilobytes if young objects had no room of their own.
 const MIN_YOUNG_BYTES: usize = 1024 * 1024;
+/// A small heap may double before the next full collection, because it is small enough. More
+/// than this much extra garbage would bring pages of about 100 MiB too close to the limit.
+const MAX_DOUBLING_BYTES: usize = 16 * 1024 * 1024;
 /// After this many disappointing attempts in a row, one young collection is tried for every
 /// fifteen full ones.
 const MAX_MISSES: u32 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Pace {
+    young_at: usize,
     full_at: usize,
     kept: usize,
     misses: u32,
@@ -29,11 +33,16 @@ impl Pace {
         self.kept >= self.full_at || self.skips > 0
     }
 
+    /// There is room for new objects even if the old part has grown too much already. Two
+    /// collections in a row would read all that is new twice, such as a script just loaded.
     pub(crate) fn next_at(&self) -> usize {
-        if self.wants_full() {
-            return self.full_at;
-        }
-        self.full_at.max(self.kept + MIN_YOUNG_BYTES)
+        let goal = if self.wants_full() {
+            self.full_at
+        } else {
+            let grown = self.kept + self.kept / 8;
+            self.young_at.max(grown).min(self.full_at)
+        };
+        goal.max(self.kept + MIN_YOUNG_BYTES)
     }
 
     /// `external` is the part of `live` that the host holds for wrappers. It counts as it is,
@@ -41,7 +50,9 @@ impl Pace {
     pub(crate) fn after_full(&mut self, live: usize, external: usize) {
         self.kept = live;
         let owned = live.saturating_sub(external);
-        self.full_at = (owned.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD) + external;
+        let room = (owned / 7 * 4).max(owned.min(MAX_DOUBLING_BYTES));
+        self.young_at = (owned.saturating_mul(10) / 7).max(MIN_GC_THRESHOLD) + external;
+        self.full_at = (owned + room).max(MIN_GC_THRESHOLD) + external;
         self.skips = self.skips.saturating_sub(1);
     }
 
@@ -92,15 +103,29 @@ mod tests {
     fn young_collections_go_on_until_the_old_part_has_grown() {
         let mut pace = Pace::default();
         pace.after_full(70 * MB, 0);
-        for kept in [75, 80, 85, 90, 95] {
-            pace.after_young(100 * MB, kept * MB);
+        for (before, kept, next) in [(100, 80, 100), (100, 88, 100), (112, 96, 108)] {
+            pace.after_young(before * MB, kept * MB);
             assert!(!pace.wants_full(), "{kept}");
-            assert_eq!(pace.next_at(), 100 * MB);
+            assert_eq!(pace.next_at(), next * MB);
         }
-        pace.after_young(110 * MB, 100 * MB);
+        pace.after_young(120 * MB, 104 * MB);
+        assert!(!pace.wants_full());
+        let full_at = pace.full_at;
+        assert_eq!(pace.next_at(), full_at);
+        pace.after_young(130 * MB, 110 * MB);
         assert_eq!(pace.misses, 0);
         assert!(pace.wants_full());
-        assert_eq!(pace.next_at(), 100 * MB);
+        assert_eq!(pace.next_at(), 110 * MB + MIN_YOUNG_BYTES);
+    }
+
+    #[test]
+    fn small_heaps_double_and_large_ones_grow_by_four_sevenths() {
+        for (live, full_at) in [(1, 2), (7, 14), (16, 32), (21, 37), (28, 44), (70, 110)] {
+            let mut pace = Pace::default();
+            pace.after_full(live * MB, 0);
+            assert_eq!(pace.full_at.div_ceil(MB), full_at, "{live}");
+            assert!(pace.young_at <= pace.full_at);
+        }
     }
 
     #[test]
@@ -113,7 +138,18 @@ mod tests {
         assert_eq!(pace.next_at(), MB / 8 + MIN_YOUNG_BYTES);
         pace.after_young(MB, MIN_GC_THRESHOLD);
         assert!(pace.wants_full());
-        assert_eq!(pace.next_at(), MIN_GC_THRESHOLD);
+        assert_eq!(pace.next_at(), MIN_GC_THRESHOLD + MIN_YOUNG_BYTES);
+    }
+
+    #[test]
+    fn a_young_collection_that_frees_too_little_is_not_followed_by_a_full_one_at_once() {
+        let mut pace = Pace::default();
+        pace.after_full(4 * MB, 0);
+        pace.after_young(7 * MB, 7 * MB);
+        assert!(pace.wants_full());
+        assert_eq!(pace.next_at(), 7 * MB + MIN_YOUNG_BYTES);
+        pace.after_full(5 * MB, 0);
+        assert!(!pace.wants_full());
     }
 
     #[test]
