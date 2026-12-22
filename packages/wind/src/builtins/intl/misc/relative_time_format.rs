@@ -4,15 +4,21 @@
 
 //! `Intl.RelativeTimeFormat` formatting, parts, and resolved options.
 
-use super::super::number_format::{UnitFormatSpec, format_parts_for};
+use std::rc::Rc;
+
+use super::super::formatter::{self, choice, word};
+use super::super::number_format::NumberFormatter;
+use super::super::number_format::decimal::{Decimal, Limits, Rounded};
+use super::super::parts::TaggedParts;
 use super::super::{
-    BRAND_RELATIVE_TIME_FORMAT, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method, brand_state,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    get_option_string, install_constructor, join_fields, make_array_owned, new_object,
-    object_proto, options_object, receiver_for_call, set_data_prop, sorted_list,
+    BRAND_RELATIVE_TIME_FORMAT, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method,
+    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_string,
+    install_constructor, new_object, object_proto, options_object, receiver_for_call,
+    set_data_prop, tables,
 };
-use super::{resolved_with_numbering, split_state, supported_locales_of_common, valid_numbering};
-use crate::builtins::{R, arg, err, sval, to_num, to_text, with_roots};
+use super::plural_operands::category;
+use super::{resolved_with_numbering, supported_locales_of_common, valid_numbering};
+use crate::builtins::{R, arg, err, sval, to_num, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -28,20 +34,15 @@ fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
     let numbering = get_option_string(vm, host, options, "numberingSystem")?;
-    let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow"])?
-        .unwrap_or_else(|| "long".to_owned());
-    let numeric = get_option_enum(vm, host, options, "numeric", &["always", "auto"])?
-        .unwrap_or_else(|| "always".to_owned());
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
+    let style = choice(vm, host, options, "style", &["long", "short", "narrow"])?;
+    let numeric = choice(vm, host, options, "numeric", &["always", "auto"])?;
+    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
+    let parsed = canonicalize_tag(requested).unwrap_or_default();
     let mut numbering_system = "latn".to_owned();
     if let Some(nu) = parsed.keyword("nu")
-        && sorted_list(NUMBERING_SYSTEMS).contains(&nu.as_str())
+        && tables::lists(NUMBERING_SYSTEMS, &nu)
     {
         numbering_system = nu;
     }
@@ -50,18 +51,51 @@ fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
         if !valid_numbering(&lower) {
             return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
         }
-        if sorted_list(NUMBERING_SYSTEMS).contains(&lower.as_str()) {
+        if tables::lists(NUMBERING_SYSTEMS, &lower) {
             numbering_system = lower;
         }
     }
-    let state = join_fields(&[
-        resolved_with_numbering(&parsed, &numbering_system),
-        style,
-        numeric,
-        numbering_system,
-    ]);
+    let state = [
+        resolved_with_numbering(&parsed, &numbering_system).as_str(),
+        style.unwrap_or("long"),
+        numeric.unwrap_or("always"),
+        &numbering_system,
+    ]
+    .join("\u{1f}");
     finish_instance(vm, receiver, BRAND_RELATIVE_TIME_FORMAT, &state)
 }
+
+/// The options, and what it takes to write a number in the locale.
+/// Both do not change after the formatter was created.
+struct RelativeFormatter {
+    locale: String,
+    style: &'static str,
+    numeric: &'static str,
+    numbering_system: String,
+    polish: bool,
+    numbers: NumberFormatter,
+}
+
+impl RelativeFormatter {
+    fn read(state: &str) -> Self {
+        let mut fields = state.split('\u{1f}');
+        let mut next = || fields.next().unwrap_or_default();
+        let (locale, style, numeric, numbering_system) = (next(), next(), next(), next());
+        Self {
+            locale: locale.to_owned(),
+            style: word(style),
+            numeric: word(numeric),
+            numbering_system: numbering_system.to_owned(),
+            polish: locale.split('-').next() == Some("pl"),
+            numbers: NumberFormatter::unsigned(locale, numbering_system),
+        }
+    }
+
+    fn of(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Rc<Self>> {
+        formatter::resolved(vm, host, this, BRAND_RELATIVE_TIME_FORMAT, Self::read)
+    }
+}
+
 fn relative_style_unit(unit: &str, plural: bool, style: &str) -> &'static str {
     if style == "short" || style == "narrow" {
         match (unit, plural) {
@@ -180,22 +214,8 @@ fn polish_relative_unit(unit: &str, category: &str, style: &str) -> &'static str
         }
     }
 }
-fn relative_parts(
-    vm: &mut Vm,
-    host: Host<'_>,
-    config: &[String],
-    value: Value,
-    unit_value: Value,
-) -> R<Vec<(String, String, Option<String>)>> {
-    let number = to_num(vm, host, value)?;
-    if !number.is_finite() {
-        return Err(err(
-            ErrorKind::RangeError,
-            "relative time value must be finite",
-        ));
-    }
-    let raw_unit = to_text(vm, host, unit_value)?;
-    let unit = match raw_unit.as_str() {
+fn relative_unit(name: &str) -> Option<&'static str> {
+    Some(match name {
         "year" | "years" => "year",
         "quarter" | "quarters" => "quarter",
         "month" | "months" => "month",
@@ -204,132 +224,85 @@ fn relative_parts(
         "hour" | "hours" => "hour",
         "minute" | "minutes" => "minute",
         "second" | "seconds" => "second",
-        _ => return Err(err(ErrorKind::RangeError, "invalid unit")),
-    };
-    let numeric = config.get(2).map(String::as_str).unwrap_or("always");
-    let style = config.get(1).map(String::as_str).unwrap_or("long");
-    let abs = number.abs();
-    if numeric == "auto" && (abs == 0.0 || abs == 1.0) {
-        let phrase = match (unit, abs == 0.0, number.is_sign_negative()) {
-            ("year", true, _) => Some("this year"),
-            ("year", false, true) => Some("last year"),
-            ("year", false, false) => Some("next year"),
-            ("quarter", true, _) => Some("this quarter"),
-            ("quarter", false, true) => Some("last quarter"),
-            ("quarter", false, false) => Some("next quarter"),
-            ("month", true, _) => Some("this month"),
-            ("month", false, true) => Some("last month"),
-            ("month", false, false) => Some("next month"),
-            ("week", true, _) => Some("this week"),
-            ("week", false, true) => Some("last week"),
-            ("week", false, false) => Some("next week"),
-            ("day", true, _) => Some("today"),
-            ("day", false, true) => Some("yesterday"),
-            ("day", false, false) => Some("tomorrow"),
-            ("hour", true, _) => Some("this hour"),
-            ("minute", true, _) => Some("this minute"),
-            ("second", true, _) => Some("now"),
-            _ => None,
-        };
-        if let Some(phrase) = phrase {
-            return Ok(vec![("literal".to_owned(), phrase.to_owned(), None)]);
-        }
-    }
-    let locale = config.first().map(String::as_str).unwrap_or("en");
-    let numbering = config.get(3).map(String::as_str).unwrap_or("latn");
-    let language = locale.split('-').next().unwrap_or("en");
-    let spec = UnitFormatSpec {
-        locale,
-        numbering_system: numbering,
-        unit: None,
-        unit_display: "short",
-        min_int: 1,
-        min_frac: 0,
-        max_frac: 3,
-        use_grouping: true,
-        rounding_mode: "halfExpand",
-        sign_display: "never",
-    };
-    let number_parts = format_parts_for(vm, host, &spec, Value::from_number(abs))?;
-    let negative = number.is_sign_negative();
-    let category = super::plural_operands::select_default(locale, "cardinal", number);
-    let plural = category != "one";
-    let (prefix_text, suffix_text) = if language == "pl" {
-        let unit_text = polish_relative_unit(unit, category, style);
-        (
-            if negative {
-                String::new()
-            } else {
-                "za ".to_owned()
-            },
-            if negative {
-                format!(" {unit_text} temu")
-            } else {
-                format!(" {unit_text}")
-            },
-        )
-    } else {
-        let unit_text = relative_style_unit(unit, plural, style);
-        (
-            if negative {
-                String::new()
-            } else {
-                "in ".to_owned()
-            },
-            if negative {
-                format!(" {unit_text} ago")
-            } else {
-                format!(" {unit_text}")
-            },
-        )
-    };
-    let mut parts: Vec<(String, String, Option<String>)> = Vec::new();
-    if !prefix_text.is_empty() {
-        parts.push(("literal".to_owned(), prefix_text, None));
-    }
-    for (kind, text) in number_parts {
-        parts.push((kind, text, Some(unit.to_owned())));
-    }
-    parts.push(("literal".to_owned(), suffix_text, None));
-    let _ = host;
-    Ok(parts)
-}
-fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
-    let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
-    Ok(sval(
-        vm,
-        &parts.iter().map(|(_, v, _)| v.as_str()).collect::<String>(),
-    ))
-}
-fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
-    let parts = relative_parts(vm, host, &split_state(&state), arg(args, 0), arg(args, 1))?;
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(parts.len());
-        for (kind, text, unit) in parts {
-            let id = new_object(vm, object_proto(vm));
-            let object = Value::from_object(id);
-            vm.root_temp(object);
-            let kind_value = sval(vm, &kind);
-            vm.root_temp(kind_value);
-            set_data_prop(vm, object, "type", kind_value)?;
-            let text_value = sval(vm, &text);
-            vm.root_temp(text_value);
-            set_data_prop(vm, object, "value", text_value)?;
-            if let Some(unit) = unit {
-                let unit_value = sval(vm, &unit);
-                vm.root_temp(unit_value);
-                set_data_prop(vm, object, "unit", unit_value)?;
-            }
-            values.push(object);
-        }
-        make_array_owned(vm, values)
+        _ => return None,
     })
 }
+fn relative_phrase(unit: &str, is_zero: bool, negative: bool) -> Option<&'static str> {
+    Some(match (unit, is_zero, negative) {
+        ("year", true, _) => "this year",
+        ("year", false, true) => "last year",
+        ("year", false, false) => "next year",
+        ("quarter", true, _) => "this quarter",
+        ("quarter", false, true) => "last quarter",
+        ("quarter", false, false) => "next quarter",
+        ("month", true, _) => "this month",
+        ("month", false, true) => "last month",
+        ("month", false, false) => "next month",
+        ("week", true, _) => "this week",
+        ("week", false, true) => "last week",
+        ("week", false, false) => "next week",
+        ("day", true, _) => "today",
+        ("day", false, true) => "yesterday",
+        ("day", false, false) => "tomorrow",
+        ("hour", true, _) => "this hour",
+        ("minute", true, _) => "this minute",
+        ("second", true, _) => "now",
+        _ => return None,
+    })
+}
+fn relative_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<TaggedParts> {
+    let formatter = RelativeFormatter::of(vm, host, this)?;
+    let number = to_num(vm, host, arg(args, 0))?;
+    if !number.is_finite() {
+        return Err(err(
+            ErrorKind::RangeError,
+            "relative time value must be finite",
+        ));
+    }
+    let unit = to_str(vm, host, arg(args, 1))?;
+    let unit = vm.heap.strings.with_text(unit, relative_unit);
+    let unit = unit.ok_or_else(|| err(ErrorKind::RangeError, "invalid unit"))?;
+    let (size, negative) = (number.abs(), number.is_sign_negative());
+    let mut out = TaggedParts::default();
+    if formatter.numeric == "auto"
+        && (size == 0.0 || size == 1.0)
+        && let Some(phrase) = relative_phrase(unit, size == 0.0, negative)
+    {
+        out.push("literal", phrase, None);
+        return Ok(out);
+    }
+    let numbers = &formatter.numbers;
+    let rounded = Rounded::new(Decimal::of(size), &Limits::DEFAULT, false);
+    let category = category(numbers.rules(), &rounded);
+    let (before, name) = if formatter.polish {
+        ("za ", polish_relative_unit(unit, category, formatter.style))
+    } else {
+        (
+            "in ",
+            relative_style_unit(unit, category != "one", formatter.style),
+        )
+    };
+    if !negative {
+        out.push("literal", before, None);
+    }
+    out.write(Some(unit), |parts| numbers.push_digits(&rounded, parts));
+    let after = match (negative, formatter.polish) {
+        (false, _) => "",
+        (true, true) => " temu",
+        (true, false) => " ago",
+    };
+    out.push("literal", &[" ", name, after].concat(), None);
+    Ok(out)
+}
+fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let parts = relative_parts(vm, host, this, args)?;
+    Ok(parts.into_value(vm))
+}
+fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    relative_parts(vm, host, this, args)?.to_array(vm, "unit")
+}
 fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_RELATIVE_TIME_FORMAT)?;
-    let fields = split_state(&state);
+    let formatter = RelativeFormatter::of(vm, host, this)?;
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
         let object = Value::from_object(id);
@@ -339,26 +312,10 @@ fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
             vm.root_temp(value);
             set_data_prop(vm, object, name, value)
         };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "style",
-            fields.get(1).map(String::as_str).unwrap_or("long"),
-        )?;
-        put(
-            vm,
-            "numeric",
-            fields.get(2).map(String::as_str).unwrap_or("always"),
-        )?;
-        put(
-            vm,
-            "numberingSystem",
-            fields.get(3).map(String::as_str).unwrap_or("latn"),
-        )?;
+        put(vm, "locale", &formatter.locale)?;
+        put(vm, "style", formatter.style)?;
+        put(vm, "numeric", formatter.numeric)?;
+        put(vm, "numberingSystem", &formatter.numbering_system)?;
         Ok(object)
     })
 }

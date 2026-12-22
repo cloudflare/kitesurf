@@ -4,45 +4,41 @@
 
 //! `Intl.ListFormat` formatting, parts, and resolved options.
 
+use super::super::formatter::{choice, fields};
+use super::super::parts::Parts;
 use super::super::{
-    BRAND_LIST_FORMAT, DEFAULT_LOCALE, Host, add_method, brand_state, canonicalize_locale_list,
-    canonicalize_tag, finish_instance, get_option_enum, install_constructor, join_fields,
-    make_array_owned, new_object, object_proto, options_object_strict, receiver_for_call,
-    set_data_prop,
+    BRAND_LIST_FORMAT, DEFAULT_LOCALE, Host, add_method, canonicalize_locale_list,
+    canonicalize_tag, finish_instance, install_constructor, new_object, object_proto,
+    options_object_strict, receiver_for_call, set_data_prop,
 };
-use super::{split_state, supported_locales_of_common};
+use super::supported_locales_of_common;
 use crate::atom::Atom;
+use crate::builtins::collections::array_fast_path_ok;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
-use crate::builtins::{R, arg, err, sval, to_text, with_roots};
+use crate::builtins::{R, arg, array_get, array_len, err, sval, to_text, with_roots};
 use crate::error::ErrorKind;
-use crate::value::Value;
+use crate::heap::ObjectKind;
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let kind = get_option_enum(
-        vm,
-        host,
-        options,
-        "type",
-        &["conjunction", "disjunction", "unit"],
-    )?
-    .unwrap_or_else(|| "conjunction".to_owned());
-    let style = get_option_enum(vm, host, options, "style", &["long", "short", "narrow"])?
-        .unwrap_or_else(|| "long".to_owned());
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let state = join_fields(&[
-        super::super::resolved_locale_id(&parsed).to_string(),
-        kind,
-        style,
-    ]);
+    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    let kinds = &["conjunction", "disjunction", "unit"];
+    let kind = choice(vm, host, options, "type", kinds)?;
+    let style = choice(vm, host, options, "style", &["long", "short", "narrow"])?;
+    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
+    let parsed = canonicalize_tag(requested).unwrap_or_default();
+    let state = [
+        super::super::resolved_locale_id(&parsed)
+            .to_string()
+            .as_str(),
+        kind.unwrap_or("conjunction"),
+        style.unwrap_or("long"),
+    ]
+    .join("\u{1f}");
     finish_instance(vm, receiver, BRAND_LIST_FORMAT, &state)
 }
 fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
@@ -53,25 +49,44 @@ fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
         let _ = vm.call_value(method, iterator, &[], host);
     }
 }
-fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
+/// Reads an array of strings that nothing in the page can observe. Such arrays are nearly all
+/// lists, and the iterator protocol takes several calls and an object for each element.
+fn collect_array(vm: &mut Vm, id: ObjectId) -> Option<Parts> {
+    if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
+        return None;
+    }
+    let mut out = Parts::default();
+    for index in 0..array_len(vm, id) {
+        let item = array_get(vm, id, index).as_string()?;
+        let strings = &vm.heap.strings;
+        strings.with_text(item, |text| out.push("element", text));
+    }
+    Some(out)
+}
+fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
+    let mut out = Parts::default();
     if value.is_undefined() {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     if value.is_null() {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
     }
     if value.is_string() {
-        let text = to_text(vm, host, value)?;
-        return Ok(text.chars().map(|ch| ch.to_string()).collect());
+        for ch in to_text(vm, host, value)?.chars() {
+            out.push("element", ch.encode_utf8(&mut [0; 4]));
+        }
+        return Ok(out);
     }
-    if value.as_object().is_none() {
+    let Some(id) = value.as_object() else {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
+    };
+    if let Some(list) = collect_array(vm, id) {
+        return Ok(list);
     }
     let method = crate::vm::get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))?;
     if !crate::vm::is_callable(vm, method) {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
     }
-    let mut out = Vec::new();
     with_roots(vm, |vm| {
         vm.root_temp(value);
         let iterator = vm.call_value(method, value, &[], host)?;
@@ -103,29 +118,23 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Vec<String>> {
                 close_list_iterator(vm, host, iterator);
                 return Err(err(ErrorKind::TypeError, "list element must be a string"));
             }
-            out.push(to_text(vm, host, item)?);
+            out.push("element", &to_text(vm, host, item)?);
         }
         Ok(())
     })?;
     Ok(out)
 }
-pub(in super::super) fn list_parts(
-    parts: &[String],
+/// The text before the elements in the middle of a list, and the text before the last one.
+/// Two elements have only the latter, so both are the same for them.
+fn list_separators(
+    count: usize,
     kind: &str,
     style: &str,
     locale: &str,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if parts.is_empty() {
-        return out;
-    }
-    if parts.len() == 1 {
-        out.push(("element".to_owned(), parts[0].clone()));
-        return out;
-    }
+) -> (&'static str, &'static str) {
     let language = locale.split('-').next().unwrap_or("en");
     let spanish_unit = language == "es" && kind == "unit";
-    let (middle, last) = if parts.len() == 2 {
+    if count == 2 {
         let pair = if spanish_unit && style != "narrow" {
             " y "
         } else {
@@ -150,63 +159,35 @@ pub(in super::super) fn list_parts(
             (_, "narrow") => (" ", " "),
             _ => (", ", ", "),
         }
-    };
-    for (index, part) in parts.iter().enumerate() {
+    }
+}
+pub(in super::super) fn list_parts(list: &Parts, kind: &str, style: &str, locale: &str) -> Parts {
+    let (middle, last) = list_separators(list.len(), kind, style, locale);
+    let mut out = Parts::default();
+    for (index, (_, element)) in list.iter().enumerate() {
         if index > 0 {
-            let separator = if index == parts.len() - 1 {
-                last
-            } else {
-                middle
-            };
-            out.push(("literal".to_owned(), separator.to_owned()));
+            let is_last = index == list.len() - 1;
+            out.push("literal", if is_last { last } else { middle });
         }
-        out.push(("element".to_owned(), part.clone()));
+        out.push("element", element);
     }
     out
 }
+fn formatted_list(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Parts> {
+    let fields = fields(vm, host, this, BRAND_LIST_FORMAT)?;
+    let list = collect_list(vm, host, arg(args, 0))?;
+    let field = |index: usize| fields.get(index).map_or("", String::as_str);
+    Ok(list_parts(&list, field(1), field(2), field(0)))
+}
 fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
-    let fields = split_state(&state);
-    let parts = collect_list(vm, host, arg(args, 0))?;
-    let rendered = list_parts(
-        &parts,
-        fields.get(1).map(String::as_str).unwrap_or("conjunction"),
-        fields.get(2).map(String::as_str).unwrap_or("long"),
-        fields.first().map(String::as_str).unwrap_or("en"),
-    );
-    let text: String = rendered.iter().map(|(_, v)| v.as_str()).collect();
-    Ok(sval(vm, &text))
+    let parts = formatted_list(vm, host, this, args)?;
+    Ok(parts.into_value(vm))
 }
 fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
-    let fields = split_state(&state);
-    let parts = collect_list(vm, host, arg(args, 0))?;
-    let rendered = list_parts(
-        &parts,
-        fields.get(1).map(String::as_str).unwrap_or("conjunction"),
-        fields.get(2).map(String::as_str).unwrap_or("long"),
-        fields.first().map(String::as_str).unwrap_or("en"),
-    );
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(rendered.len());
-        for (kind, text) in rendered {
-            let id = new_object(vm, object_proto(vm));
-            let object = Value::from_object(id);
-            vm.root_temp(object);
-            let kind_value = sval(vm, &kind);
-            vm.root_temp(kind_value);
-            set_data_prop(vm, object, "type", kind_value)?;
-            let text_value = sval(vm, &text);
-            vm.root_temp(text_value);
-            set_data_prop(vm, object, "value", text_value)?;
-            values.push(object);
-        }
-        make_array_owned(vm, values)
-    })
+    formatted_list(vm, host, this, args)?.to_array(vm)
 }
 fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
-    let (_, state) = brand_state(vm, host, this, BRAND_LIST_FORMAT)?;
-    let fields = split_state(&state);
+    let fields = fields(vm, host, this, BRAND_LIST_FORMAT)?;
     with_roots(vm, |vm| {
         let id = new_object(vm, object_proto(vm));
         let object = Value::from_object(id);
