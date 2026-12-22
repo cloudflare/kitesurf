@@ -6,6 +6,7 @@
 //! VM, in `vm::code`.
 
 use core::cell::RefCell;
+use std::sync::Arc;
 
 use super::{ChunkBody, ChunkId};
 use crate::DefaultHost;
@@ -183,4 +184,27 @@ fn the_store_drops_code_whose_chunk_was_freed() {
     assert!(!evict_chunk(&mut vm.chunks, &[], gone, &store).expect("evict nothing"));
     assert!(evict_chunk(&mut vm.chunks, &[], kept, &store).expect("evict"));
     assert_eq!(*store.released.borrow(), [1]);
+}
+
+#[test]
+fn all_functions_of_a_script_share_its_url() {
+    for lazy in [false, true] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        if lazy {
+            vm.enable_lazy_compilation_forced();
+        }
+        let source = "function outer() { return () => () => 1 } outer()()()";
+        let url = "https://example.test/app.js";
+        vm.eval_source_named(&mut DefaultHost, source, Some(url))
+            .expect("script");
+        let ids = (0..vm.chunks.len()).map(ChunkId::from_index);
+        let chunks = ids.filter_map(|id| vm.chunks.get(id));
+        let urls: Vec<_> = chunks
+            .filter_map(|chunk| chunk.source_url.as_ref())
+            .collect();
+        assert_eq!(urls.len(), 4, "lazy: {lazy}");
+        assert!(urls.iter().all(|other| Arc::ptr_eq(other, urls[0])));
+        assert_eq!(&**urls[0], url);
+    }
 }
