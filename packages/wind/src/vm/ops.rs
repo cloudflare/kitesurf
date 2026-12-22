@@ -15,6 +15,7 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
+pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
 use num_bigint::BigInt;
 use std::cmp::Ordering;
@@ -109,12 +110,11 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
         return Err(type_error("Cannot convert object to primitive value"));
     }
     let order = if hint == PrimitiveHint::String {
-        ["toString", "valueOf"]
+        [Atom::TO_STRING, Atom::VALUE_OF]
     } else {
-        ["valueOf", "toString"]
+        [Atom::VALUE_OF, Atom::TO_STRING]
     };
-    for name in order {
-        let atom = vm.atoms.intern(name);
+    for atom in order {
         let method = property::get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
             let result = vm.call_value(method, value, &[], host)?;
@@ -251,6 +251,9 @@ pub(crate) fn to_property_key(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Va
 }
 
 pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
+    if let Some(id) = key.as_string() {
+        return Ok(string_to_atom(vm, id));
+    }
     let key = to_property_key(vm, host, key)?;
     if let Some(symbol) = key.as_symbol() {
         return Ok(Atom::from_symbol(symbol));
@@ -259,17 +262,6 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
         return Err(type_error("property key is not a string or symbol"));
     };
     Ok(string_to_atom(vm, id))
-}
-
-pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
-    if let Some(text) = vm.heap.strings.ascii_text(id) {
-        return vm.atoms.intern_key(id, text);
-    }
-    let mut buffer = [0; 40];
-    if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
-        return vm.atoms.intern(text);
-    }
-    vm.atoms.intern(&vm.heap.strings.name_text(id))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {

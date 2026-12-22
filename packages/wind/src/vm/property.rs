@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Ordinary object [[Get]], [[Set]], [[Has]], [[Delete]] and element operations.
 use crate::atom::Atom;
+use crate::builtins::boxed_string;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
 use crate::host::HostHooks;
@@ -31,11 +32,15 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(symbol) = atom.symbol_id() {
         return Value::from_symbol(symbol);
     }
+    if let Some(id) = atom.static_text() {
+        return Value::from_string(id);
+    }
     if let Some(&id) = vm.heap.key_strings.get(&atom) {
         return Value::from_string(id);
     }
     let text = vm.atoms.resolve(atom).unwrap_or("");
     let id = vm.heap.strings.intern_name(text);
+    vm.heap.strings.remember_key(id, atom);
     vm.heap.key_strings.insert(atom, id);
     Value::from_string(id)
 }
@@ -536,8 +541,7 @@ fn to_bigint_set(
     let result = (|| {
         let mut primitive = value;
         if primitive.is_object() {
-            for name in ["valueOf", "toString"] {
-                let atom = vm.atoms.intern(name);
+            for atom in [Atom::VALUE_OF, Atom::TO_STRING] {
                 let method = get_property(vm, host, primitive, atom)?;
                 if is_callable(vm, method) {
                     vm.root_temp(method);
@@ -654,6 +658,9 @@ fn get_index(
         if header.kind == ObjectKind::Host {
             return host.host_get_elem(vm, header.host_handle(), index);
         }
+        if let Some(value) = boxed_string::character(vm, id, index) {
+            return Ok(value);
+        }
         if header.kind == ObjectKind::TypedArray {
             if let Some(value) = typed_array_get_with_host(vm, host, id, index) {
                 return Ok(value);
@@ -750,6 +757,7 @@ fn set_ordinary_index(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
+    boxed_string::store_characters(vm, id);
     let header = vm.heap.header(id);
     if super::arguments::write_mapped(vm, id, index, value) {
         return Ok(true);
@@ -778,7 +786,6 @@ fn set_ordinary_index(
         return Ok(true);
     }
     let atom = vm.atoms.intern(&index.to_string());
-    super::observe_closure_meta(vm, id, header, atom);
     if own_read_only(vm, id, atom) {
         if strict {
             return Err(property_errors::read_only(vm, recv, atom));

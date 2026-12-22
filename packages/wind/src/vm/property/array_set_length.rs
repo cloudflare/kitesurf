@@ -43,7 +43,7 @@ pub(super) fn set_array_length(
     if !super::super::reflect_api::is_array_length_writable(vm, header) {
         return Ok(false);
     }
-    let length_atom = vm.atoms.intern("length");
+    let length_atom = Atom::LENGTH;
     let stored_len = if header.shape == ShapeId::DICT {
         vm.heap
             .dicts

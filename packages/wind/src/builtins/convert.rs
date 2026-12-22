@@ -17,11 +17,10 @@ fn call_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    name: &str,
+    name: Atom,
     hint: Option<&str>,
 ) -> Result<Option<Value>, JsError> {
-    let atom = vm.atoms.intern(name);
-    let method = get_property(vm, host, value, atom)?;
+    let method = get_property(vm, host, value, name)?;
     if !is_callable(vm, method) {
         return Ok(None);
     }
@@ -77,10 +76,10 @@ fn to_primitive_object(
             "Cannot convert object to primitive value",
         ));
     }
-    let order: [&str; 2] = if hint_string {
-        ["toString", "valueOf"]
+    let order = if hint_string {
+        [Atom::TO_STRING, Atom::VALUE_OF]
     } else {
-        ["valueOf", "toString"]
+        [Atom::VALUE_OF, Atom::TO_STRING]
     };
     for name in order {
         if let Some(result) = call_method(vm, host, value, name, None)?

@@ -21,7 +21,6 @@ use crate::vm::Vm;
 type Offsets = Option<Rc<[u16]>>;
 
 struct Scan {
-    to_json: Atom,
     visited: FxHashSet<ObjectId>,
     pending: Vec<(ObjectId, usize)>,
     shapes: FxHashMap<ShapeId, Offsets>,
@@ -31,9 +30,8 @@ struct Scan {
 
 /// Returns true when writing `value` can run a script or needs more than its stored properties.
 /// Nothing here runs a script, so what is known about a shape or prototype holds for the scan.
-pub(super) fn needs_full_serializer(vm: &mut Vm, value: Value) -> R<bool> {
+pub(super) fn needs_full_serializer(vm: &Vm, value: Value) -> R<bool> {
     let mut scan = Scan {
-        to_json: vm.atoms.intern("toJSON"),
         visited: FxHashSet::default(),
         pending: Vec::new(),
         shapes: FxHashMap::default(),
@@ -73,7 +71,7 @@ impl Scan {
             return false;
         }
         if is_callable(&header) || header.kind == ObjectKind::Array {
-            return !has_own(vm, &header, self.to_json)
+            return !has_own(vm, &header, Atom::TO_JSON)
                 && (is_callable(&header) || self.elements(vm, &header, depth));
         }
         self.named(vm, id, &header, depth) && self.elements(vm, &header, depth)
@@ -89,7 +87,7 @@ impl Scan {
         let mut current = proto;
         while let Some(id) = current {
             let header = vm.heap.header(id);
-            if is_exotic(&header) || has_own(vm, &header, self.to_json) {
+            if is_exotic(&header) || has_own(vm, &header, Atom::TO_JSON) {
                 return false;
             }
             current = header.proto;
@@ -123,17 +121,16 @@ impl Scan {
             let Some(dict) = dict.and_then(|dict| vm.heap.dicts.get_raw(dict.raw())) else {
                 return true;
             };
-            return !dict.contains_key(self.to_json)
+            return !dict.contains_key(Atom::TO_JSON)
                 && dict.iter().all(|entry| {
                     !entry.flags.contains(PropertyFlags::ENUMERABLE)
                         || (!entry.flags.is_accessor() && self.add(entry.value, depth))
                 });
         }
-        let to_json = self.to_json;
         let offsets = self
             .shapes
             .entry(header.shape)
-            .or_insert_with(|| enumerable_offsets(vm, header.shape, to_json))
+            .or_insert_with(|| enumerable_offsets(vm, header.shape))
             .clone();
         offsets.is_some_and(|offsets| {
             offsets
@@ -158,14 +155,14 @@ fn has_own(vm: &Vm, header: &ObjHeader, atom: Atom) -> bool {
     vm.heap.shapes.lookup(header.shape, atom).is_some()
 }
 
-fn enumerable_offsets(vm: &Vm, shape: ShapeId, to_json: Atom) -> Offsets {
+fn enumerable_offsets(vm: &Vm, shape: ShapeId) -> Offsets {
     let mut offsets = Vec::new();
     let mut cursor = shape;
     while cursor.is_dynamic()
         && let Some(shape) = vm.heap.shapes.shape(cursor)
     {
         let slot = shape.last_slot();
-        if shape.last_atom() == to_json {
+        if shape.last_atom() == Atom::TO_JSON {
             return None;
         }
         if slot.flags.contains(PropertyFlags::ENUMERABLE) {

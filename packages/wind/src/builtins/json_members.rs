@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Ctx, Serializer, is_callable, write_json_key};
+use super::{Ctx, Serializer, is_callable, write_json_key, write_utf16_json};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
@@ -43,6 +43,9 @@ impl Serializer<'_> {
             }
             self.out.push('}');
             return Ok(());
+        }
+        if header.kind == ObjectKind::BoxedString {
+            self.write_characters(id, ctx, depth, &mut first);
         }
         let named = named_members(ctx.heap, id, header);
         for (index, value) in indexed_members(ctx, header, &named) {
@@ -106,14 +109,29 @@ impl Serializer<'_> {
         {
             return Ok(());
         }
+        self.write_quoted_key(key, depth, first);
+        self.write_value(value, ctx, depth + 1)?;
+        Ok(())
+    }
+
+    fn write_quoted_key(&mut self, key: &str, depth: usize, first: &mut bool) {
         self.write_member_separator(*first, depth);
         *first = false;
         self.out.push_str(key);
         if !self.gap.is_empty() {
             self.out.push(' ');
         }
-        self.write_value(value, ctx, depth + 1)?;
-        Ok(())
+    }
+
+    /// The characters of a boxed string become properties when something lists them. Nothing
+    /// can be stored here, because this only reads the heap.
+    fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
+        let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
+        let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
+        for (index, &unit) in units.iter().enumerate() {
+            self.write_quoted_key(&quoted_key(&index.to_string()), depth, first);
+            write_utf16_json(&mut self.out, &[unit]);
+        }
     }
 }
 
