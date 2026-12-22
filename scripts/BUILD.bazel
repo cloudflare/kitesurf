@@ -150,7 +150,7 @@ js_binary(
     name = "build_wasm",
     data = [
         ":wasm_build_helpers",
-        "//packages/page-script:node_modules/esbuild",
+        "//packages/dom-shim:minify",
     ],
     entry_point = "build-wasm.mjs",
     visibility = ["//packages/core/pkg:__pkg__"],
