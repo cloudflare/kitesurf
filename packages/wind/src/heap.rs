@@ -394,7 +394,7 @@ impl Heap {
     }
 
     /// Returns the current GC trigger threshold in bytes.
-    #[inline]
+    #[inline(always)]
     pub fn gc_threshold(&self) -> usize {
         self.gc_threshold
     }
@@ -704,6 +704,7 @@ impl Heap {
     }
 
     /// Allocates an elements buffer.
+    #[inline]
     pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
         self.elements.alloc(kind)
     }

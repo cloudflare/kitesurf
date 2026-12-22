@@ -157,7 +157,15 @@ pub(crate) fn key_kind(vm: &mut Vm, host: Host<'_>, key: Value) -> R<KeyKind> {
 pub(crate) fn key_value(vm: &mut Vm, key: KeyKind) -> Value {
     match key {
         KeyKind::Index(index) => sval(vm, &index.to_string()),
-        KeyKind::Atom(atom) => if let Some(symbol) = atom.symbol_id() { Value::from_symbol(symbol) } else { let text = vm.atoms.resolve(atom).unwrap_or("").to_owned(); let id = if text.is_ascii() { vm.heap.strings.intern_latin1(text.as_bytes()) } else { vm.heap.strings.intern_str(&text) }; Value::from_string(id) }
+        KeyKind::Atom(atom) => if let Some(symbol) = atom.symbol_id() { Value::from_symbol(symbol) } else {
+            let id = match vm.atoms.resolve(atom).unwrap_or("") {
+                "" => crate::value::StringId::EMPTY,
+                text if text.len() == 1 && text.as_bytes()[0] < 128 => crate::value::StringId(u32::from(text.as_bytes()[0]) + 1),
+                text if text.is_ascii() => vm.heap.strings.intern_latin1(text.as_bytes()),
+                text => { let text = text.to_owned(); vm.heap.strings.intern_str(&text) }
+            };
+            Value::from_string(id)
+        }
     }
 }
 /// Returns all own keys in spec order: indices, string names, then symbols.

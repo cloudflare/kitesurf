@@ -117,19 +117,7 @@ pub(super) fn set_array_length(
             data.resize(final_len as usize, Value::EMPTY)
         }
         crate::heap::ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
-        crate::heap::ElementsKind::Sparse(map) => {
-            let old_len = map.length();
-            if final_len < old_len {
-                if old_len - final_len <= 64 {
-                    for key in final_len..old_len {
-                        map.remove(&key);
-                    }
-                } else {
-                    map.retain(|key, _| *key < final_len);
-                }
-            }
-            map.set_length(final_len);
-        }
+        crate::heap::ElementsKind::Sparse(map) => map.shrink(final_len),
         crate::heap::ElementsKind::Empty => {
             if final_len > 0 && final_len <= MAX_DENSE_ARRAY_LEN {
                 *kind =

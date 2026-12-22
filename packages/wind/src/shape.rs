@@ -637,6 +637,7 @@ impl DictObject {
 }
 
 impl crate::heap::arena::BufferBytes for DictObject {
+    #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<DictEntry>()
             + self.index.capacity() * (core::mem::size_of::<(Atom, u32)>() + 1)

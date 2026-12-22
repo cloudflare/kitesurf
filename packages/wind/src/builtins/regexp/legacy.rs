@@ -223,8 +223,20 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     for &value in &values {
         vm.root_temp(value);
     }
-    for (index, &value) in values.iter().enumerate() {
-        vm.heap.elements.set_elem(elements, index as u32, value);
+    let mut written = false;
+    if let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
+        && let crate::heap::ElementsKind::PackedValues(slots) = &mut *kind
+        && slots.len() >= values.len()
+    {
+        for (index, &value) in values.iter().enumerate() {
+            slots[index] = value;
+        }
+        written = true;
+    }
+    if !written {
+        for (index, &value) in values.iter().enumerate() {
+            vm.heap.elements.set_elem(elements, index as u32, value);
+        }
     }
 }
 

@@ -43,6 +43,20 @@ impl SparseElements {
     pub fn set_length(&mut self, length: u32) {
         self.length = length;
     }
+
+    /// Drops entries beyond `length` and updates the logical array length.
+    pub fn shrink(&mut self, length: u32) {
+        if length < self.length {
+            if self.length - length <= 64 {
+                for key in length..self.length {
+                    self.entries.remove(&key);
+                }
+            } else {
+                self.entries.retain(|key, _| *key < length);
+            }
+        }
+        self.length = length;
+    }
 }
 
 impl Deref for SparseElements {
@@ -101,6 +115,7 @@ fn convert_f64_to_values(data: &[f64]) -> Vec<Value> {
 }
 
 impl super::arena::BufferBytes for ElementsKind {
+    #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -374,6 +389,7 @@ impl ElementsArena {
     }
 
     /// Allocates an elements buffer.
+    #[inline]
     pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
         ElementsId::new(self.slots.alloc_id(kind))
     }
@@ -400,6 +416,7 @@ impl ElementsArena {
     }
 
     /// Frees the elements buffer at `id`.
+    #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
         self.slots.free_raw(id.raw())
     }
@@ -410,6 +427,7 @@ impl ElementsArena {
     }
 
     /// Returns the tracked buffer bytes of every live elements buffer.
+    #[inline(always)]
     pub fn buffer_bytes(&self) -> usize {
         self.slots.buffer_bytes()
     }

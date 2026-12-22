@@ -93,6 +93,7 @@ pub(crate) struct OrderedTable<E> {
 }
 
 impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
+    #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         let entries = self.entries.capacity() * core::mem::size_of::<E>();
         match &self.side {

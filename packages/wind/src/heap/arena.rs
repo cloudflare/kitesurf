@@ -42,7 +42,9 @@ impl<T: BufferBytes> Drop for ArenaMut<'_, T> {
     #[inline]
     fn drop(&mut self) {
         let after = self.slot.buffer_bytes();
-        *self.bytes = self.bytes.saturating_sub(self.before) + after;
+        if after != self.before {
+            *self.bytes = self.bytes.saturating_sub(self.before) + after;
+        }
     }
 }
 
@@ -104,8 +106,16 @@ impl<T: BufferBytes> Arena<T> {
     }
 
     /// Allocates a slot and returns its one-based raw index.
+    #[inline(always)]
     pub fn alloc_raw(&mut self, value: T) -> u32 {
-        self.bytes += value.buffer_bytes();
+        let bytes = value.buffer_bytes();
+        self.alloc_raw_with_bytes(value, bytes)
+    }
+
+    /// Allocates a slot when the caller already knows the value's buffer bytes.
+    #[inline(always)]
+    pub fn alloc_raw_with_bytes(&mut self, value: T, bytes: usize) -> u32 {
+        self.bytes += bytes;
         if let Some(raw) = self.free.pop()
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
@@ -144,7 +154,7 @@ impl<T: BufferBytes> Arena<T> {
     }
 
     /// Mutably borrows a live slot whose buffer bytes stay the same.
-    #[inline]
+    #[inline(always)]
     pub fn get_raw_mut_same_bytes(&mut self, raw: u32) -> Option<ArenaMutFixed<'_, T>> {
         let slot = self.slots.get_mut(raw as usize)?.as_mut()?;
         #[cfg(debug_assertions)]
@@ -157,13 +167,28 @@ impl<T: BufferBytes> Arena<T> {
     }
 
     /// Frees the live slot at `raw` and returns its value.
+    #[inline(always)]
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
         let slot = self.slots.get_mut(raw as usize)?;
         let value = slot.take()?;
-        self.bytes = self.bytes.saturating_sub(value.buffer_bytes());
+        self.finish_free(raw, value.buffer_bytes());
+        Some(value)
+    }
+
+    /// Frees the live slot at `raw` when the caller already knows its buffer bytes.
+    #[inline(always)]
+    pub fn free_raw_with_bytes(&mut self, raw: u32, bytes: usize) -> Option<T> {
+        let slot = self.slots.get_mut(raw as usize)?;
+        let value = slot.take()?;
+        self.finish_free(raw, bytes);
+        Some(value)
+    }
+
+    #[inline(always)]
+    fn finish_free(&mut self, raw: u32, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
         self.live = self.live.saturating_sub(1);
         self.free.push(raw);
-        Some(value)
     }
 
     /// Returns the number of allocated slot entries including slot zero.
@@ -185,7 +210,7 @@ impl<T: BufferBytes> Arena<T> {
     }
 
     /// Returns the tracked buffer bytes of every live slot.
-    #[inline]
+    #[inline(always)]
     pub fn buffer_bytes(&self) -> usize {
         self.bytes
     }

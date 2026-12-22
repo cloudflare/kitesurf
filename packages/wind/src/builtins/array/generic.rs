@@ -415,9 +415,6 @@ pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
-    if proto_chain_clear(vm, id) {
-        return true;
-    }
     let atom = index_atom(vm, index);
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
@@ -480,7 +477,7 @@ pub(super) fn proto_range_clear(vm: &mut Vm, id: ObjectId, start: u32, count: u3
     if count == 0 {
         return true;
     }
-    if proto_chain_clear(vm, id) {
+    if count > 8 && proto_chain_clear(vm, id) {
         return true;
     }
     for offset in 0..count {

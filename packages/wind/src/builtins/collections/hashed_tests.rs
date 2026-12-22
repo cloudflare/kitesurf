@@ -282,10 +282,7 @@ fn hashing_a_rope_flattens_it_once_and_keeps_its_parts() {
     let bytes = heap.strings.live_bytes();
     let hash = heap.strings.hash_of(outer);
     let data = heap.strings.get(outer).expect("outer");
-    assert_eq!(
-        data.kind,
-        StringKind::Latin1(b"leftrightright".to_vec().into())
-    );
+    assert_eq!(data.kind, StringKind::Ascii("leftrightright".into()));
     assert_eq!(data.hash, hash);
     let kind = &heap.strings.get(inner).expect("inner").kind;
     assert!(matches!(kind, StringKind::Rope { .. }));

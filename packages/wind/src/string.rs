@@ -115,6 +115,7 @@ pub struct StringArena {
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
+    #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         payload_bytes(&self.kind)
     }
@@ -126,6 +127,7 @@ impl StringArena {
     }
 
     /// Returns total live payload bytes held by dynamic strings.
+    #[inline(always)]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes
     }
@@ -163,11 +165,14 @@ impl StringArena {
 
     fn alloc_with_ascii(&mut self, kind: StringKind, ascii: bool) -> StringId {
         let bytes = payload_bytes(&kind);
-        let raw = self.dynamic.alloc_raw(JsStringData {
-            hash: 0,
-            kind,
-            ascii,
-        });
+        let raw = self.dynamic.alloc_raw_with_bytes(
+            JsStringData {
+                hash: 0,
+                kind,
+                ascii,
+            },
+            bytes,
+        );
         self.live_bytes += bytes;
         Self::id_from_raw(raw)
     }
@@ -241,8 +246,8 @@ impl StringArena {
         if bytes.len() == 1 && bytes[0] < 128 {
             return StringId(u32::from(bytes[0]) + 1);
         }
-        if bytes.is_ascii() {
-            return self.alloc(ascii_kind(bytes));
+        if let Ok(text) = core::str::from_utf8(bytes) {
+            return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
         }
         self.alloc(StringKind::Latin1(bytes.to_vec().into_boxed_slice()))
     }
@@ -267,6 +272,13 @@ impl StringArena {
         if text.is_empty() {
             return StringId::EMPTY;
         }
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            if bytes.len() == 1 {
+                return StringId(u32::from(bytes[0]) + 1);
+            }
+            return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
+        }
         if let Some(bytes) = latin1_from_str(text) {
             return self.intern_latin1(&bytes);
         }
@@ -278,11 +290,36 @@ impl StringArena {
     /// Slice views compose onto one root. A Latin-1 view smaller than 64 units
     /// or 1/16 of a root longer than 64 units copies out, so a small slice keeps
     /// a large parent alive within that bound; UTF-16 roots always keep a view.
+    #[inline]
     pub fn slice(&mut self, parent: StringId, start: u32, len: u32) -> StringId {
+        if let Some(data) = self.get(parent)
+            && !matches!(
+                data.kind,
+                StringKind::Slice { .. } | StringKind::Rope { .. }
+            )
+        {
+            let parent_len = data.kind.len();
+            if start < parent_len && len > 0 {
+                let clamped = len.min(parent_len - start);
+                let small = !matches!(data.kind, StringKind::Utf16(_))
+                    && parent_len > 64
+                    && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+                if !small && !(start == 0 && clamped == parent_len) {
+                    let ascii = data.ascii;
+                    let kind = StringKind::Slice {
+                        parent,
+                        start,
+                        len: clamped,
+                    };
+                    return self.alloc_with_ascii(kind, ascii);
+                }
+            }
+        }
         self.slice_within(parent, start, len, true)
     }
 
     /// Creates a slice view without copying small views out of their parent.
+    #[inline]
     pub fn slice_view(&mut self, parent: StringId, start: u32, len: u32) -> StringId {
         self.slice_within(parent, start, len, false)
     }
@@ -316,6 +353,12 @@ impl StringArena {
                     && !matches!(kind, StringKind::Utf16(_))
                     && parent_len > 64
                     && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+                if small
+                    && clamped == 1
+                    && let Some(id) = single_ascii_id(kind, start as usize)
+                {
+                    return id;
+                }
                 let copied = if small {
                     let begin = start as usize;
                     let end = begin.saturating_add(clamped as usize);
@@ -382,6 +425,12 @@ impl StringArena {
             && !matches!(data.kind, StringKind::Utf16(_))
             && root_len > 64
             && (clamped < 64 || (clamped as usize) * 16 < root_len as usize);
+        if small
+            && clamped == 1
+            && let Some(id) = single_ascii_id(&data.kind, composed_start as usize)
+        {
+            return id;
+        }
         let copied = if small {
             let begin = composed_start as usize;
             let end = begin.saturating_add(clamped as usize);
@@ -440,12 +489,16 @@ impl StringArena {
 
     fn alloc_rope(&mut self, left: StringId, right: StringId, len: u32) -> StringId {
         let is_utf16 = self.is_utf16(left) || self.is_utf16(right);
-        self.alloc(StringKind::Rope {
-            left,
-            right,
-            len,
-            is_utf16,
-        })
+        let ascii = self.is_ascii_root(left) && self.is_ascii_root(right);
+        self.alloc_with_ascii(
+            StringKind::Rope {
+                left,
+                right,
+                len,
+                is_utf16,
+            },
+            ascii,
+        )
     }
 
     /// Creates a rope concatenating `left` and `right`.
@@ -707,7 +760,7 @@ impl StringArena {
                 .get_raw(raw)
                 .map_or(0, |data| payload_bytes(&data.kind));
             self.live_bytes = self.live_bytes.saturating_sub(bytes);
-            self.dynamic.free_raw(raw);
+            self.dynamic.free_raw_with_bytes(raw, bytes);
         }
     }
 }
@@ -729,9 +782,13 @@ fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
     out.extend_from_slice(&units[begin..end]);
 }
 
-fn ascii_kind(bytes: &[u8]) -> StringKind {
-    let text: String = bytes.iter().map(|&byte| char::from(byte)).collect();
-    StringKind::Ascii(text.into_boxed_str())
+fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
+    let byte = match kind {
+        StringKind::Ascii(text) => *text.as_bytes().get(index)?,
+        StringKind::Latin1(bytes) => *bytes.get(index)?,
+        _ => return None,
+    };
+    (byte < 128).then_some(StringId(u32::from(byte) + 1))
 }
 
 fn kind_from_units(units: &[u16]) -> StringKind {

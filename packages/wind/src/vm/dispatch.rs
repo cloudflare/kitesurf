@@ -115,7 +115,7 @@ macro_rules! backward_jump {
      $back_edges:expr, $threshold:expr) => {{
         let target = $target;
         if $vm.fuel != u64::MAX
-            || $vm.heap.live_bytes() >= $vm.heap.gc_threshold()
+            || ($back_edges & 3 == 0 && $vm.heap.live_bytes() >= $vm.heap.gc_threshold())
             || $back_edges.wrapping_add(1) >= $threshold
         {
             match backward_slow(

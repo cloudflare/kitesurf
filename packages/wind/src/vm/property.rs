@@ -653,7 +653,7 @@ fn set_ordinary_index(
             return Ok(false);
         }
         {
-            let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements_id) else {
+            let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
                 return Ok(true);
             };
             kind.set(index, value);

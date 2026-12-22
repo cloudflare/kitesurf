@@ -524,17 +524,7 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             false
         }
         ElementsKind::Sparse(map) => {
-            let old_len = map.length();
-            if length < old_len {
-                if old_len - length <= 64 {
-                    for key in length..old_len {
-                        map.remove(&key);
-                    }
-                } else {
-                    map.retain(|key, _| *key < length);
-                }
-            }
-            map.set_length(length);
+            map.shrink(length);
             false
         }
         ElementsKind::Empty => length > 0,
@@ -711,7 +701,7 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
             .as_object()
             .filter(|&id| dense_mutable(vm, id) && !elements_have_holes(vm, id))
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
             return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
@@ -741,7 +731,7 @@ fn array_shift(
         let len = length_of(vm, host, this)?;
         if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
             return Ok(array_ops::shift_dense(&mut kind).unwrap_or(Value::UNDEFINED));
         }
@@ -846,7 +836,7 @@ pub(super) fn array_reverse(
         let len = length_of(vm, host, this)?;
         if let Some(id) = charged_dense(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::reverse_dense(&mut kind)
         {
             return Ok(this);
@@ -939,7 +929,7 @@ fn array_copy_within(
             u32::try_from(count),
         ) && let Some(id) = charged_dense(vm, this, count)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::copy_within_dense(&mut kind, start32, target32, count32)
         {
             return Ok(this);

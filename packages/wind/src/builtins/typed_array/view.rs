@@ -966,13 +966,8 @@ pub(super) fn ta_fill(
     let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    ops::fill(
-        &mut *buffer_mut(vm, parts.buf)?,
-        &parts.view,
-        start,
-        end,
-        element,
-    )?;
+    let mut data = buffer_mut(vm, parts.buf)?;
+    ops::fill(&mut data, &parts.view, start, end, element)?;
     Ok(this)
 }
 

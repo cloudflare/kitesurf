@@ -65,7 +65,7 @@ fn array_pop(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[V
     if len == 0 {
         return Ok(Value::UNDEFINED);
     }
-    let Some(mut kind) = vm.heap.elements.get_mut(elements) else {
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
         return Ok(Value::UNDEFINED);
     };
     if let ElementsKind::Sparse(map) = &mut *kind {

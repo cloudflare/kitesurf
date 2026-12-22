@@ -96,10 +96,10 @@ pub(crate) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Val
     }
     let header = vm.heap.header(owner);
     if header.shape == ShapeId::DICT {
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) {
-            if let Some(slot) = dict.get_mut(a) {
-                slot.value = v;
-            }
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)
+            && let Some(slot) = dict.get_mut(a)
+        {
+            slot.value = v;
         }
     } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, a) {
         property::write_own_slot(vm, owner, slot.offset, v)?;

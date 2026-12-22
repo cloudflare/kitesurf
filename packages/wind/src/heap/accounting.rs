@@ -6,7 +6,7 @@
 
 impl super::Heap {
     /// Returns live object cell bytes plus every owned buffer's accounted bytes.
-    #[inline]
+    #[inline(always)]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes
             + self.strings.live_bytes()
