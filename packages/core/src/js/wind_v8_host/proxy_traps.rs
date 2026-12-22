@@ -4,8 +4,6 @@
 
 //! V8 Proxy traps and target-shell invariant sync for Wind objects exposed to V8.
 
-use std::cell::RefCell;
-
 use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wind::host::{HostHooks, PropDesc};
@@ -15,18 +13,11 @@ use wind::vm::{
     own_property_keys, prevent_extensions,
 };
 
-use super::construct_result::construct_result_to_v8;
 use super::convert::{
-    convert_args, global_value, key_to_wind, make_closure, make_fallible_closure,
-    make_fallible_closure2, prop_named, proxy_value_for_target, set_trap, v8_to_wind_in,
-    wind_to_v8_in, with_active_host,
+    global_value, key_to_wind, prop_named, proxy_value_for_target, v8_to_wind_in, wind_to_v8_in,
+    with_active_host,
 };
 use super::handles::{SharedRef, VmSwap};
-
-thread_local! {
-    static METHOD_TRAMPOLINES: RefCell<js_sys::WeakMap<JsValue, JsValue>> =
-        RefCell::new(js_sys::WeakMap::new_typed());
-}
 
 pub(super) fn reflect_call(
     vm: &mut Vm,
@@ -40,121 +31,6 @@ pub(super) fn reflect_call(
         return None;
     }
     vm.call_value(method_value, reflect, args, host).ok()
-}
-
-pub(super) fn is_wind_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    matches!(
-        vm.heap.kind_of(id),
-        wind::heap::ObjectKind::Closure
-            | wind::heap::ObjectKind::NativeFn
-            | wind::heap::ObjectKind::BoundFn
-    )
-}
-
-fn cached_method_trampoline(target: &JsValue, fn_value: Value) -> Option<JsValue> {
-    let key = JsValue::from_str(&format!("{:016x}", fn_value.to_bits()));
-    METHOD_TRAMPOLINES.with(|cell| {
-        let weak = cell.borrow();
-        let map_js = weak.get(target);
-        if !map_js.is_object() {
-            return None;
-        }
-        let map: js_sys::Map<JsValue, JsValue> = map_js.unchecked_into();
-        let found = map.get(&key);
-        found.is_function().then_some(found)
-    })
-}
-
-fn cache_method_trampoline(target: &JsValue, fn_value: Value, wrapper: &JsValue) {
-    let key = JsValue::from_str(&format!("{:016x}", fn_value.to_bits()));
-    METHOD_TRAMPOLINES.with(|cell| {
-        let weak = cell.borrow();
-        let map_js = weak.get(target);
-        if map_js.is_object() {
-            let map: js_sys::Map<JsValue, JsValue> = map_js.unchecked_into();
-            map.set(&key, wrapper);
-            return;
-        }
-        let map: js_sys::Map<JsValue, JsValue> = js_sys::Map::new_typed();
-        map.set(&key, wrapper);
-        let map_value: JsValue = map.into();
-        weak.set(target, &map_value);
-    });
-}
-
-fn trampoline_get(
-    shared: &SharedRef,
-    fn_value: Value,
-    key: &JsValue,
-    name_hint: Option<&str>,
-) -> JsValue {
-    if let Some(name) = key.as_string() {
-        if matches!(name.as_str(), "call" | "apply" | "bind" | "toString") {
-            let proto = shared.borrow().v8_function_proto.clone();
-            if let Ok(native) = Reflect::get(&proto, &JsValue::from_str(&name)) {
-                if !native.is_undefined() {
-                    return native;
-                }
-            }
-        }
-    }
-    with_active_host(shared, JsValue::UNDEFINED, |vm, host| {
-        let key_wind = key_to_wind(vm, host, shared, key);
-        let out = wind::vm::get_element(vm, host, fn_value, key_wind).unwrap_or(Value::UNDEFINED);
-        let converted = wind_to_v8_in(vm, host, shared, out, 0);
-        if key.as_string().as_deref() == Some("name") {
-            if let Some(hint) = name_hint {
-                if converted.as_string().is_some_and(|value| value.is_empty()) {
-                    return JsValue::from_str(hint);
-                }
-            }
-        }
-        converted
-    })
-}
-
-fn trampoline_apply(
-    shared: &SharedRef,
-    fn_value: Value,
-    holder: Value,
-    this: &JsValue,
-    args: &JsValue,
-) -> Result<JsValue, JsValue> {
-    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
-        let this_wind = if this.is_undefined() {
-            holder
-        } else {
-            v8_to_wind_in(vm, host, shared, this, 0)
-        };
-        let args_wind = convert_args(vm, host, shared, args);
-        let out = vm.call_value(fn_value, this_wind, &args_wind, host);
-        // Convert before returning so the V8 proxy roots the result before the host ends the job.
-        match out {
-            Ok(v) => {
-                shared.borrow_mut().clear_v8_errors();
-                Ok(wind_to_v8_in(vm, host, shared, v, 0))
-            }
-            Err(error) => {
-                let rt = super::runtime::RuntimeError::from_js(&error, None, Some(shared));
-                Err(super::runtime::error_to_js(&rt))
-            }
-        }
-    })
-}
-
-fn trampoline_construct(
-    shared: &SharedRef,
-    fn_value: Value,
-    args: &JsValue,
-) -> Result<JsValue, JsValue> {
-    with_active_host(shared, Ok(JsValue::UNDEFINED), |vm, host| {
-        let args_wind = convert_args(vm, host, shared, args);
-        let outcome = vm.construct_value(host, fn_value, &args_wind);
-        construct_result_to_v8(vm, host, shared, outcome)
-    })
 }
 
 pub(super) fn sync_function_shell_meta(
@@ -194,45 +70,6 @@ pub(super) fn sync_function_shell_meta(
             let _ = Reflect::define_property(shell_obj, &key_js, mirror_obj);
         }
     }
-}
-
-pub(super) fn bound_method(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    shared: &SharedRef,
-    holder: Value,
-    fn_value: Value,
-    target: &JsValue,
-    name_hint: Option<&str>,
-) -> JsValue {
-    if let Some(cached) = cached_method_trampoline(target, fn_value) {
-        return cached;
-    }
-    let shell = function_proxy_target();
-    sync_function_shell_meta(vm, host, shared, &shell, fn_value, name_hint);
-    let handler = Object::new();
-    let hint = name_hint.map(str::to_owned);
-    let s = shared.clone();
-    let get = make_closure(move |_t, k, _r| trampoline_get(&s, fn_value, &k, hint.as_deref()));
-    let s = shared.clone();
-    let apply = make_fallible_closure(move |_t, this, args| {
-        trampoline_apply(&s, fn_value, holder, &this, &args)
-    });
-    let s = shared.clone();
-    let construct =
-        make_fallible_closure2(move |_t, args| trampoline_construct(&s, fn_value, &args));
-    let s = shared.clone();
-    let define = make_closure(move |t, k, d| match t.dyn_ref::<Object>() {
-        Some(shell) => define_property_on(&s, fn_value, shell, &k, &d),
-        None => JsValue::FALSE,
-    });
-    set_trap(&handler, "get", &get);
-    set_trap(&handler, "apply", &apply);
-    set_trap(&handler, "construct", &construct);
-    set_trap(&handler, "defineProperty", &define);
-    let proxy: JsValue = js_sys::Proxy::new(&shell, &handler).into();
-    cache_method_trampoline(target, fn_value, &proxy);
-    proxy
 }
 
 fn define_function_meta(target: &JsValue, length: f64, name: &str) {

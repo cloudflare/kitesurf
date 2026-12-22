@@ -674,23 +674,6 @@ fn proxy_get(shared: &SharedRef, target: &JsValue, key: &JsValue, receiver: &JsV
             }
             return wind_to_v8_in(vm, host, shared, out, 0);
         }
-        if proxy_traps::is_wind_callable(vm, out) {
-            if let Some(id) = out.as_object() {
-                if let Some(intrinsic) = wind_intrinsic_to_v8(vm, host, shared, id) {
-                    return intrinsic;
-                }
-            }
-            let name_hint = key.as_string();
-            return proxy_traps::bound_method(
-                vm,
-                host,
-                shared,
-                value,
-                out,
-                target,
-                name_hint.as_deref(),
-            );
-        }
         wind_to_v8_in(vm, host, shared, out, 0)
     })
 }
