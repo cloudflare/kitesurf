@@ -545,14 +545,17 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     s.clear_for_pass();
     collect(ctx, box_id, space, &mut s);
     shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
+    let mut atomic_space = space.clone();
+    atomic_space.ignore_preferred_inline = false;
     for idx in 0..s.items.len() {
         let Item::Pending(id, owner, base, _) = s.items[idx] else { continue };
-        s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, space, mode) });
+        s.items[idx] = Item::Atomic(Atomic { span_owner: owner, base, ..atomic_dimensions(ctx, id, &atomic_space, mode) });
     }
     let mut result = measure_items(&s.items, &s.parts_pool, indent, allow_wrap);
     let min_w = bound_inline_height(min_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(0.0).max(0.0);
     let max_w = bound_inline_height(max_inline_value, space.pct_inline, pb_inline, sizing).unwrap_or(f32::INFINITY).max(min_w);
-    let (mut min, mut max) = match bound_inline_height(inline_value, space.pct_inline, pb_inline, sizing) {
+    let preferred = (!space.ignore_preferred_inline).then(|| bound_inline_height(inline_value, space.pct_inline, pb_inline, sizing)).flatten();
+    let (mut min, mut max) = match preferred {
         Some(width) => (width, width),
         None => (result.min_content, result.max_content.max(result.min_content)),
     };
@@ -703,6 +706,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.writing_mode = mode;
     child_space.direction = direction;
     child_space.orthogonal = false;
+    child_space.ignore_preferred_inline = false;
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
     child_space.fixed_inline = Some(inline);

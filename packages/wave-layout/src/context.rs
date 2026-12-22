@@ -346,6 +346,8 @@ pub struct ConstraintSpace {
     /// percentages only.
     pub quirk_pct_block: bool,
     pub orthogonal: bool,
+    /// Measure the content size without the root box's preferred inline size.
+    pub ignore_preferred_inline: bool,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
 }
@@ -385,6 +387,7 @@ impl ConstraintSpace {
             stretch_collapses: (false, false),
             quirk_pct_block: false,
             orthogonal: false,
+            ignore_preferred_inline: false,
             subgrid_cols: None,
             subgrid_rows: None,
         }
@@ -404,6 +407,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.quirk_pct_block);
         hasher.write_bool(self.orthogonal);
+        hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

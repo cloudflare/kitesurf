@@ -62,7 +62,7 @@ fn resolve_replaced_size_inner(
     };
     let sizing = style.box_sizing;
     let border_box = ratio_border_box(style);
-    let spec_w = resolve_size(style.width, wb, extra_w, sizing);
+    let spec_w = if space.ignore_preferred_inline { None } else { resolve_size(style.width, wb, extra_w, sizing) };
     let spec_h = resolve_size(style.height, hb, extra_h, sizing);
     let min_w = resolve_size(style.min_width, wb, extra_w, sizing);
     let max_w = resolve_size(style.max_width, wb, extra_w, sizing);

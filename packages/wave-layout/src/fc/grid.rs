@@ -576,6 +576,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let mut item_space = space.clone();
     item_space.pct_inline = Some(content_i);
     item_space.orthogonal = false;
+    item_space.ignore_preferred_inline = false;
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1252,6 +1253,7 @@ fn contribution(
         measure_space.pct_block = block_basis;
         measure_space.pct_inline = None;
         measure_space.orthogonal = false;
+        measure_space.ignore_preferred_inline = false;
         let size =
             crate::fc::replaced_oof::resolve_replaced_size(s, ctx.boxes.meta(id), &measure_space);
         let logical_size = PhysicalSize {
@@ -1309,6 +1311,7 @@ fn contribution(
     }
     measure_space.pct_inline = None;
     measure_space.orthogonal = false;
+    measure_space.ignore_preferred_inline = false;
     let intrinsic = ctx.measure_intrinsic(id, &measure_space);
     let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
     let (intrinsic_i_min, intrinsic_i_max, intrinsic_b_min, intrinsic_b_max) = if orthogonal {
@@ -2958,6 +2961,7 @@ fn probe_item_block(
     cs.bfc_inline_offset = 0.0;
     cs.orthogonal = false;
     cs.subgrid_cols = sub_c;
+    cs.ignore_preferred_inline = false;
     cs.subgrid_rows = None;
     let probed = ctx.probe(item.id, &cs);
     (
@@ -3332,6 +3336,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.used_block = width_definite.then_some(wi);
         cs.definite_block = width_definite;
         cs.orthogonal = false;
+        cs.ignore_preferred_inline = false;
     } else {
         cs.available = LogicalSize {
             inline: wi,
@@ -3345,6 +3350,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.used_block = height_definite.then_some(hb);
         cs.definite_block = height_definite;
         cs.orthogonal = false;
+        cs.ignore_preferred_inline = false;
     }
     cs.is_new_bfc = true;
     cs.fragmentainer_offset = 0.0;

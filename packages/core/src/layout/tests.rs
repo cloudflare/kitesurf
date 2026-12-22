@@ -21,6 +21,7 @@ mod float_placement;
 mod float_relative_insets;
 mod float_with_trailing_comment;
 mod flex_and_stretch_sizes;
+mod flex_item_sizes;
 mod grid_baseline;
 mod grid_abspos_areas;
 mod grid_auto_repeat;

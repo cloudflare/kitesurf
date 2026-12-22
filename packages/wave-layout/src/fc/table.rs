@@ -488,6 +488,7 @@ fn table_layout_space(
     out.writing_mode = mode;
     out.direction = dir;
     out.orthogonal = false;
+    out.ignore_preferred_inline = false;
     out.available = LogicalSize {
         inline: ai,
         block: ab,
@@ -588,6 +589,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.border_override = Some(b);
         child.is_new_bfc = true;
         child.orthogonal = false;
+        child.ignore_preferred_inline = false;
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
         let child_mode = match (node, style) {
@@ -677,6 +679,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.writing_mode = child_mode;
         child.direction = child_dir;
         child.orthogonal = false;
+        child.ignore_preferred_inline = false;
         child.available = LogicalSize { inline, block };
         child.pct_inline = Some(inline);
         child.fixed_inline = Some(inline);
@@ -1000,7 +1003,9 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     } else {
         table_style
     };
-    let owned_space = table_layout_space(space, table_mode, table_dir);
+    let ignore_preferred_inline = space.ignore_preferred_inline;
+    let mut owned_space = table_layout_space(space, table_mode, table_dir);
+    owned_space.ignore_preferred_inline = false;
     let space = &owned_space;
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
@@ -1010,7 +1015,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         BoxSizing::BorderBox => (v.max(0.0) - bp).max(0.0),
         BoxSizing::ContentBox => v.max(0.0),
     };
-    let explicit = if table_style.width.has_percentage() { None } else { table_style.width.resolve(Some(basis)).filter(|v| v.is_finite()) };
+    let explicit = if ignore_preferred_inline || table_style.width.has_percentage() { None } else { table_style.width.resolve(Some(basis)).filter(|v| v.is_finite()) };
     let definite = width_is_definite(table_style.width) && !(table_style.width.has_percentage() && space.pct_inline.is_none());
     let col_basis = explicit.map(to_content).unwrap_or(basis);
     let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };

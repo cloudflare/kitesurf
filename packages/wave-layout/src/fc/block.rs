@@ -150,6 +150,7 @@ mod inner {
         let mut child_space = space.clone();
         child_space.pct_block = explicit_block.or(definite_from_space).or(quirks_inherited);
         child_space.orthogonal = false;
+        child_space.ignore_preferred_inline = false;
         let mut accum = IntrinsicAccum::default();
         for child in boxes.children(box_id) {
             let Some(child_node) = boxes.get(child) else { continue };
@@ -169,7 +170,7 @@ mod inner {
             let inline = ratio_inline_from_block(ratio, block, pb_inline, pb_block, mode.is_vertical(), border_box);
             (accum.min, accum.max) = (inline, inline);
         }
-        finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum, mode)
+        finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum, mode, space.ignore_preferred_inline)
     }
 
     /// Lay out a block box in `space` and return its allocated fragment id.
@@ -437,7 +438,7 @@ mod inner {
         }
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
-        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode);
+        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode, false);
         let (rel_x, rel_y) = relative_offset(style, basis, height_basis(space));
         let border_phys = if vertical { PhysicalSize { width: border_block, height: border_inline } } else { PhysicalSize { width: border_inline, height: border_block } };
         let effective_logical_margins = LogicalMargins {
@@ -657,6 +658,7 @@ mod inner {
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
             space.orthogonal = false;
+            space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;
             if self.mode.is_vertical() {
                 space.available.block = self.definite_content_block.unwrap_or(self.content_phys.width);
@@ -1165,6 +1167,7 @@ mod inner {
         cs.definite_block = false;
         cs.is_new_bfc = true;
         cs.orthogonal = false;
+        cs.ignore_preferred_inline = false;
         cs.subgrid_cols = None;
         cs.subgrid_rows = None;
         ctx.probe(box_id, &cs).block_size(style.writing_mode)
@@ -1497,11 +1500,11 @@ mod inner {
         }
     }
 
-    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum, mode: WritingMode) -> IntrinsicSizes {
+    fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
         let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
-        let explicit = if inline_style.has_percentage() { None } else { bound_content(inline_style, basis, pb_inline, style.box_sizing) };
+        let explicit = if ignore_inline_style || inline_style.has_percentage() { None } else { bound_content(inline_style, basis, pb_inline, style.box_sizing) };
         let (mut min, mut max) = match explicit { Some(width) => (width, width), None => (accum.min, accum.max.max(accum.min)) };
         let min_w = if min_inline.has_percentage() { 0.0 } else { bound_content(min_inline, basis, pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) };
         let max_w = if max_inline.has_percentage() { f32::INFINITY } else { bound_content(max_inline, basis, pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w) };
