@@ -897,6 +897,10 @@ fn object_constructor_honours_subclass_new_target() {
         ),
     ];
     for (source, expected) in rows {
-        assert_eq!(crate::eval_fresh(source).expect(source), *expected, "{source}");
+        assert_eq!(
+            crate::eval_fresh(source).expect(source),
+            *expected,
+            "{source}"
+        );
     }
 }

@@ -389,6 +389,17 @@ fn ordinary_define_own(
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
         return reflect_ta::define_own(vm, host, id, atom, desc);
     }
+    if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
+        let desc = crate::builtins::object::Desc {
+            value: desc.value,
+            get: desc.get,
+            set: desc.set,
+            writable: desc.writable,
+            enumerable: desc.enumerable,
+            configurable: desc.configurable,
+        };
+        return crate::builtins::object::array_length::define_array_length(vm, id, atom, &desc);
+    }
     let current = ordinary_own_descriptor(vm, host, id, atom)?;
     if let Some(current) = &current {
         let configurable = current.configurable == Some(true);
@@ -396,10 +407,6 @@ fn ordinary_define_own(
             return Ok(false);
         }
         let merged = merge_descriptor(current, desc);
-        if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-            let value = merged.value.unwrap_or(Value::UNDEFINED);
-            return set_property(vm, host, Value::from_object(id), atom, value, false);
-        }
         write_descriptor(vm, id, atom, &merged)?;
         return Ok(true);
     }

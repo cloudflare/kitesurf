@@ -3,7 +3,11 @@
 
 fn eval_cases(cases: &[(&str, &str)]) {
     for (source, expected) in cases {
-        assert_eq!(crate::eval_fresh(source).expect(source), *expected, "{source}");
+        assert_eq!(
+            crate::eval_fresh(source).expect(source),
+            *expected,
+            "{source}"
+        );
     }
 }
 
