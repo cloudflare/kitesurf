@@ -141,6 +141,7 @@ pub struct InlineScratch {
     relative_owners: FxHashMap<NodeId, RelativeOwner>,
     relative_line_owners: Vec<NodeId>,
     pub(super) dom_styles: Vec<BoxStyle>,
+    dom_styles_by_computed: FxHashMap<usize, StyleId>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
     central_baseline: bool,
     size_use: SizeUse,
@@ -197,6 +198,7 @@ impl InlineScratch {
         self.relative_owners.clear();
         self.relative_line_owners.clear();
         self.dom_styles.clear();
+        self.dom_styles_by_computed.clear();
         self.dom_text_styles.clear();
         self.size_use = SizeUse::default();
         self.breakable.clear();
@@ -1388,7 +1390,7 @@ fn same_font_box(fonts: &wave_text::fonts::FontRegistry, a: &BoxStyle, b: &BoxSt
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
-fn collect(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
+fn collect(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
     let style_id = ctx.boxes.get(root).map(|box_node| box_node.style_id);
     let (open, close) = root_bidi_wrap(ctx, root);
     if let Some(style_id) = style_id {
@@ -1412,9 +1414,10 @@ fn root_bidi_wrap(ctx: &LayoutCtx<'_>, root: BoxId) -> (&'static str, &'static s
     bidi_wrap_chars(ub, style.direction == Direction::Rtl)
 }
 
-fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
+fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relative_block: Option<f32>, s: &mut InlineScratch) {
+    let boxes = ctx.boxes;
     let quirks = space.quirks_mode || ctx.doc.is_some_and(|doc| doc.quirks_mode() != style::context::QuirksMode::NoQuirks);
-    if let (Some(root_box), Some(doc)) = (ctx.boxes.get(root), ctx.doc) {
+    if let (Some(root_box), Some(doc)) = (boxes.get(root), ctx.doc) {
         if root_box.is_inline_dom_direct() {
             if let Some(root_node) = root_box.node_id {
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
@@ -1424,8 +1427,8 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             }
         }
     }
-    let root_node_id = ctx.boxes.get(root).and_then(|b| b.node_id);
-    if let Some(root_node) = ctx.boxes.get(root) {
+    let root_node_id = boxes.get(root).and_then(|b| b.node_id);
+    if let Some(root_node) = boxes.get(root) {
         if root_node.kind == BoxKind::Text {
             if root_node.is_placeholder_line() {
                 push_break(s, root_node.style_id, None);
@@ -1435,18 +1438,18 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
             first_line_break_before(s, offset);
             let style_id = first_line_style_at(ctx, s, root_node.node_id, original, offset);
-            let white_space = style_by_id(ctx.boxes, &s.dom_styles, style_id).white_space;
+            let white_space = style_by_id(boxes, &s.dom_styles, style_id).white_space;
             let first_line = first_line_marker(s, offset);
             let start = s.collapsed_buf.len();
             let (mut seen, mut prior_space) = (false, false);
-            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line, ctx.boxes.is_symbol_marker_text(root));
+            push_collapsed_text(s, ctx.box_text(root), root_node.node_id, Some(root), style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), first_line, boxes.is_symbol_marker_text(root));
             note_text_piece(ctx, s, root_node, ctx.box_text(root), start);
             split_first_line_text(s, original, start);
             return;
         }
     }
     s.child_buf.clear();
-    s.child_buf.extend(ctx.boxes.children(root));
+    s.child_buf.extend(boxes.children(root));
     for &id in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(id, 0.0, 0.0, BaselineShift::default())); }
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let (mut seen, mut prior_space) = (false, false);
@@ -1459,12 +1462,12 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
             }
             Visit::Enter(id, x, y, base) => (id, x, y, base),
         };
-        let Some(node) = ctx.boxes.get(id) else { continue };
+        let Some(node) = boxes.get(id) else { continue };
         let is_break = node.kind == BoxKind::Inline && is_br_node(ctx, node.node_id);
         if !is_break {
             first_line_break_before(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
         }
-        let node_style = ctx.boxes.style_by_id(node.style_id);
+        let node_style = boxes.style_by_id(node.style_id);
         if oof(node_style) {
             if node.is_outside_marker() { continue; }
             let fixed = node_style.position == PositionKind::Fixed;
@@ -1485,10 +1488,10 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let original = node.style_id;
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
                 let style_id = first_line_style_at(ctx, s, node.node_id, original, offset);
-                let white_space = style_by_id(ctx.boxes, &s.dom_styles, style_id).white_space;
+                let white_space = style_by_id(boxes, &s.dom_styles, style_id).white_space;
                 let first_line = first_line_marker(s, offset);
                 let start = s.collapsed_buf.len();
-                push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), style_id, white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base, first_line, ctx.boxes.is_symbol_marker_text(id));
+                push_collapsed_text(s, ctx.box_text(id), node.node_id, Some(id), style_id, white_space, &mut seen, &mut prior_space, off_x, off_y, owner, base, first_line, boxes.is_symbol_marker_text(id));
                 note_text_piece(ctx, s, node, ctx.box_text(id), start);
                 split_first_line_text(s, original, start);
             }
@@ -1503,7 +1506,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let original_style = node.style_id;
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
                 let style_id = first_line_style_at(ctx, s, node.node_id, original_style, offset);
-                let effective_style = (style_id != original_style).then(|| style_by_id(ctx.boxes, &s.dom_styles, style_id).clone());
+                let effective_style = (style_id != original_style).then(|| style_by_id(boxes, &s.dom_styles, style_id).clone());
                 let node_style = effective_style.as_ref().unwrap_or(node_style);
                 s.size_use.basis |= uses_basis(node_style);
                 let (rx, ry) = relative_inline_offset(node_style, basis, relative_block);
@@ -1517,13 +1520,13 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                     extents.under = under;
                 }
                 let base = base.child(node_style.vertical_align, extents, || {
-                    let parent = node.parent.and_then(|parent| ctx.boxes.get(parent)).map_or(node.style_id, |parent| parent.style_id);
-                    parent_metrics(&ctx.text.fonts, ctx.boxes.style_by_id(parent))
+                    let parent = node.parent.and_then(|parent| boxes.get(parent)).map_or(node.style_id, |parent| parent.style_id);
+                    parent_metrics(&ctx.text.fonts, boxes.style_by_id(parent))
                 });
                 let generated_by = node.node_id.is_none().then_some(id);
                 let central = s.central_baseline;
-                let piece_cut_start = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
-                let piece_cut_end = ctx.boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
+                let piece_cut_start = boxes.get(id).is_some_and(BoxNode::is_piece_cut_start);
+                let piece_cut_end = boxes.get(id).is_some_and(BoxNode::is_piece_cut_end);
                 // An alt-text image is a line box: its height follows line-height.
                 let line_box_height = node.node_id.is_some_and(|nid| {
                     ctx.doc.is_some_and(|doc| {
@@ -1542,7 +1545,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                     extents,
                     base,
                     plain: inline_is_plain(ctx, node.node_id, node_style),
-                    counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| ctx.boxes.get(parent)).map(|parent| ctx.boxes.style_by_id(parent.style_id)), quirks),
+                    counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)), quirks),
                     cut_start: start && piece_cut_start,
                     cut_end: !start && piece_cut_end,
                     ..inline_edge(node.node_id, node_style, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central)
@@ -1553,7 +1556,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 s.visit_stack.push(Visit::Exit(end, close, node.style_id));
                 push_bidi_open(s, open, node.style_id);
                 s.child_buf.clear();
-                s.child_buf.extend(ctx.boxes.children(id));
+                s.child_buf.extend(boxes.children(id));
                 for &cid in s.child_buf.iter().rev() { s.visit_stack.push(Visit::Enter(cid, cur_x, cur_y, base)); }
             }
             _ if node_style.float != FloatSide::None => s.raw.push(Raw::Float(id, off_x, off_y)),
@@ -1588,7 +1591,7 @@ fn is_br_node(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>) -> bool {
     ctx.doc.is_some_and(|doc| doc.element(node_id).is_some_and(|el| &*el.local_name == "br"))
 }
 
-fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Option<NodeId>, fixed: bool, s: &mut InlineScratch) -> Option<NodeId> {
+fn inline_cb_owner(ctx: &mut LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Option<NodeId>, fixed: bool, s: &mut InlineScratch) -> Option<NodeId> {
     let doc = ctx.doc?;
     let mut current = node_id.and_then(|id| flat_parent(doc, id));
     while let Some(anc) = current {
@@ -1602,7 +1605,7 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
         });
         if owns != Some(true) { continue; }
         if !s.relative_owners.contains_key(&anc) {
-            let sid = resolve_dom_style(doc, ctx.boxes, s, anc)?;
+            let sid = resolve_dom_style(ctx, s, anc)?;
             s.relative_owners.insert(anc, RelativeOwner::new(sid));
         }
         return Some(anc);
@@ -1757,7 +1760,7 @@ fn push_collapsed_text(
 }
 
 fn collect_direct_dom(
-    ctx: &LayoutCtx<'_>,
+    ctx: &mut LayoutCtx<'_>,
     doc: &wave_dom::Document,
     root_node: NodeId,
     root_style: StyleId,
@@ -1767,6 +1770,7 @@ fn collect_direct_dom(
     quirks: bool,
     s: &mut InlineScratch,
 ) {
+    let boxes = ctx.boxes;
     push_dom_children_rev(doc, root_node, root_style, 0.0, 0.0, BaselineShift::default(), s);
     let (mut seen, mut prior_space) = (false, false);
     while let Some(visit) = s.dom_stack.pop() {
@@ -1789,10 +1793,10 @@ fn collect_direct_dom(
         match links.kind {
             NodeKind::Text => {
                 if let Some(raw_text) = doc.text(nid) {
-                    let original_style = dom_inline_text_style(ctx.boxes, s, parent_style);
+                    let original_style = dom_inline_text_style(boxes, s, parent_style);
                     let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
                     let text_style = first_line_style_at(ctx, s, Some(nid), original_style, offset);
-                    let white_space = style_by_id(ctx.boxes, &s.dom_styles, text_style).white_space;
+                    let white_space = style_by_id(boxes, &s.dom_styles, text_style).white_space;
                     let first_line = first_line_marker(s, offset);
                     let start = s.collapsed_buf.len();
                     push_collapsed_text(s, raw_text, Some(nid), None, text_style, white_space, &mut seen, &mut prior_space, off_x, off_y, None, base, first_line, false);
@@ -1800,7 +1804,7 @@ fn collect_direct_dom(
                 }
             }
             NodeKind::Element => {
-                let sid = resolve_dom_style(doc, ctx.boxes, s, nid).unwrap_or(parent_style);
+                let sid = resolve_dom_style(ctx, s, nid).unwrap_or(parent_style);
                 if doc.element(nid).is_some_and(|el| &*el.local_name == "br") {
                     first_line_note_break(s, u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX));
                     push_break(s, sid, Some(nid));
@@ -1808,17 +1812,17 @@ fn collect_direct_dom(
                     prior_space = false;
                     continue;
                 }
-                let display = style_by_id(ctx.boxes, &s.dom_styles, sid).display;
+                let display = style_by_id(boxes, &s.dom_styles, sid).display;
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
                 let sid = if display == DisplayMode::Inline {
                     first_line_style_at(ctx, s, Some(nid), sid, offset)
                 } else {
                     sid
                 };
-                s.size_use.basis |= uses_basis(style_by_id(ctx.boxes, &s.dom_styles, sid));
+                s.size_use.basis |= uses_basis(style_by_id(boxes, &s.dom_styles, sid));
                 let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
                 let (display, direction, rx, ry, base, start, end, skip_edges) = {
-                    let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
+                    let st = style_by_id(boxes, &s.dom_styles, sid);
                     let metrics = style_font_metrics(&ctx.text.fonts, st);
                     let (rx, ry) = relative_inline_offset(st, basis, block_basis);
                     let (rx, ry) = if mode.is_vertical() { (ry, rx) } else { (rx, ry) };
@@ -1830,7 +1834,7 @@ fn collect_direct_dom(
                         extents.over = over;
                         extents.under = under;
                     }
-                    let base = base.child(st.vertical_align, extents, || parent_metrics(&ctx.text.fonts, style_by_id(ctx.boxes, &s.dom_styles, parent_style)));
+                    let base = base.child(st.vertical_align, extents, || parent_metrics(&ctx.text.fonts, style_by_id(boxes, &s.dom_styles, parent_style)));
                     let central = s.central_baseline;
                     // An alt-text image is a line box: its height follows line-height.
                     let line_box_height = doc.element(nid).is_some_and(|el| {
@@ -1841,7 +1845,7 @@ fn collect_direct_dom(
                     } else {
                         (metrics.ascent, metrics.descent)
                     };
-                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(ctx.boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
+                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
@@ -1860,14 +1864,31 @@ fn collect_direct_dom(
     }
 }
 
-fn resolve_dom_style(doc: &wave_dom::Document, boxes: &BoxTree, s: &mut InlineScratch, nid: NodeId) -> Option<StyleId> {
-    let (key, style) = doc.with_computed_style(nid, |cv| (cv as *const _ as usize, extract_box_style(cv)))?;
-    if let Some(id) = boxes.style_id_for_computed(key) {
-        if boxes.style_by_id(id) == &style {
+fn resolve_dom_style(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, nid: NodeId) -> Option<StyleId> {
+    let doc = ctx.doc?;
+    let boxes = ctx.boxes;
+    let pass = ctx.cache.measures.pass();
+    let prepared = &mut ctx.cache.prepared;
+    doc.with_computed_style(nid, |cv| {
+        let key = cv as *const _ as usize;
+        if let Some(id) = prepared.computed_style(pass, key) {
             return Some(id);
         }
-    }
-    Some(s.push_dom_style(boxes, style))
+        if let Some(&id) = s.dom_styles_by_computed.get(&key) {
+            return Some(id);
+        }
+        let style = extract_box_style(cv);
+        if let Some(id) = boxes.style_id_for_computed(key) {
+            if boxes.style_by_id(id) == &style {
+                prepared.remember_computed_style(pass, key, id);
+                return Some(id);
+            }
+        }
+        let id = s.push_dom_style(boxes, style);
+        s.dom_styles_by_computed.insert(key, id);
+        Some(id)
+    })
+    .flatten()
 }
 
 fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: StyleId) -> StyleId {
@@ -5784,7 +5805,9 @@ mod tests {
         let wrong = boxes.push_style(BoxStyle::default());
         boxes.cache_computed_style(key, wrong);
         let mut s = InlineScratch::default();
-        let id = resolve_dom_style(&doc, &boxes, &mut s, span).expect("style");
+        let (mut tx, mut frags, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let mut ctx = LayoutCtx::new(Some(&doc), &boxes, &mut tx, &mut frags, &mut cache);
+        let id = resolve_dom_style(&mut ctx, &mut s, span).expect("style");
         let style = style_by_id(&boxes, &s.dom_styles, id);
         assert!((style.padding[0].resolve(100.0) - 10.0).abs() < 1e-3, "padding={:?}", style.padding);
     }

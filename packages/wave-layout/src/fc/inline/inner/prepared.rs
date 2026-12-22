@@ -115,6 +115,8 @@ impl Store {
 pub(crate) struct PreparedInlines {
     kept: Store,
     recent: Store,
+    /// Pass and style ids in the box tree by computed style address.
+    computed_styles: (u32, FxHashMap<usize, StyleId>),
 }
 
 impl std::fmt::Debug for PreparedInlines {
@@ -124,6 +126,25 @@ impl std::fmt::Debug for PreparedInlines {
 }
 
 impl PreparedInlines {
+    pub(crate) fn computed_style(&mut self, pass: u32, key: usize) -> Option<StyleId> {
+        let (stamp, map) = &mut self.computed_styles;
+        if *stamp != pass {
+            *stamp = pass;
+            map.clear();
+            return None;
+        }
+        map.get(&key).copied()
+    }
+
+    pub(crate) fn remember_computed_style(&mut self, pass: u32, key: usize, id: StyleId) {
+        let (stamp, map) = &mut self.computed_styles;
+        if *stamp != pass {
+            *stamp = pass;
+            map.clear();
+        }
+        map.insert(key, id);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.kept.contents.is_empty()
     }
