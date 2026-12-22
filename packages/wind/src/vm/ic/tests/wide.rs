@@ -134,6 +134,15 @@ fn one_entry_serves_cells_of_different_sizes() {
     assert_eq!(pic_tables(&engine), tables);
 }
 
+/// A literal that follows many other literal properties in one chunk still keeps a shape.
+#[test]
+fn a_large_literal_after_many_others_keeps_a_shape() {
+    let pad = list(0..300, |i| format!("a{i}: 0"), ", ");
+    let keys = list(0..100, |i| format!("k{i}: {i}"), ", ");
+    let setup = format!("var pad = {{ {pad} }}; var big = {{ {keys} }};");
+    assert_fast(&setup, "big.k0; big.k50; big.k99");
+}
+
 /// The first property outside a cell needs a buffer, which can move all cells. A write to the
 /// cell right after that would get lost if the loop still pointed at the old place.
 #[test]
