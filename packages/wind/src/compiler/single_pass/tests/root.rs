@@ -10,7 +10,7 @@ use crate::compiler::verify::instruction_words;
 use crate::vm::Vm;
 
 #[track_caller]
-fn assert_single(cases: &[(&str, &str)]) {
+pub(super) fn assert_single(cases: &[(&str, &str)]) {
     let mut failures = Vec::new();
     for &(source, expected) in cases {
         let single = run_single(source);
