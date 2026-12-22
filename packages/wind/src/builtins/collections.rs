@@ -11,8 +11,8 @@ pub(crate) use iterable_fast::plain_array_values;
 mod iterable_tests;
 #[cfg(test)]
 mod hashed_tests;
-mod keyed;
-mod weak;
+pub(crate) mod keyed;
+pub(crate) mod weak;
 #[cfg(test)]
 mod weak_tests;
 

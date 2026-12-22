@@ -4,7 +4,8 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::builtins::array_ops::push_dense;
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{MAX_DENSE_ARRAY_LEN, Vm, ops};
@@ -76,14 +77,33 @@ pub(super) fn append_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
+    append(vm, id, Some(index), |kind| kind.set(index, value)).map(|_| true)
+}
+
+/// Does what `push` does with one value, and returns the new length. Everything that is not a
+/// plain array, or that a prototype could interfere with, is left to the function itself.
+pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Option<u32> {
+    append(vm, id, None, |kind| {
+        push_dense(kind, &[value]);
+    })
+}
+
+/// Runs `add` on the elements if a value can be added at the end without any other effect, and
+/// returns the new length. A caller that has an index in mind names it as `expected`.
+#[inline(always)]
+fn append(
+    vm: &mut Vm,
+    id: ObjectId,
+    expected: Option<u32>,
+    add: impl FnOnce(&mut ElementsKind),
+) -> Option<u32> {
     let header = vm.heap.header(id);
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let elements = header.elements?;
-    if header.shape != ShapeId::DENSE_ARRAY
-        || header.flags & checked != FLAG_EXTENSIBLE
-        || index >= MAX_DENSE_ARRAY_LEN
-        || vm.heap.elements.len(elements) != index
-        || !super::ic::inherits_no_index(vm, header.proto)
+    let length = vm.heap.elements.len(elements);
+    if !is_plain_array(header)
+        || length >= MAX_DENSE_ARRAY_LEN
+        || expected.is_some_and(|index| index != length)
+        || !super::ic::inherits_no_index_at(vm, header.proto, length)
     {
         return None;
     }
@@ -91,8 +111,34 @@ pub(super) fn append_array_element(
     if matches!(*kind, ElementsKind::Sparse(_)) {
         return None;
     }
-    kind.set(index, value);
-    Some(true)
+    add(&mut kind);
+    Some(length + 1)
+}
+
+/// Removes the last element as `pop` does. The prototypes decide what a hole reads as, so that
+/// is left to the function itself, like an array that is empty or protected.
+pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    let header = vm.heap.header(id);
+    if !is_plain_array(header) {
+        return None;
+    }
+    let mut kind = vm.heap.elements.get_mut_same_bytes(header.elements?)?;
+    match &mut *kind {
+        ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
+        ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
+        ElementsKind::PackedValues(data) if !data.last()?.is_empty() => data.pop(),
+        _ => None,
+    }
+}
+
+/// Whether elements can come and go without any other effect. Freezing and sealing also make
+/// an array inextensible, and a protected `length` gives it another shape.
+#[inline(always)]
+fn is_plain_array(header: ObjHeader) -> bool {
+    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    header.kind == ObjectKind::Array
+        && header.shape == ShapeId::DENSE_ARRAY
+        && header.flags & checked == FLAG_EXTENSIBLE
 }
 
 /// Scanners read text one character at a time. Every ASCII character has a permanent string,
