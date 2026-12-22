@@ -34,7 +34,7 @@ use crate::fc::block::{clear_flags, logical_place, ratio_block_from_inline, rati
 use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
-use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
+use crate::geometry::{ceil_to_layout_unit, Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
 use wave_text::font_choice::FontChoices;
@@ -613,6 +613,8 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let mut result = measure_items(&s.items, &s.parts_pool, &s.float_sizes, &s.breakable, indent, allow_wrap);
     if style.has_inline_size_containment() {
         let intrinsic = style.contain_intrinsic_inline(mode);
+    result.min_content = ceil_to_layout_unit(result.min_content);
+    result.max_content = ceil_to_layout_unit(result.max_content);
         result.min_content = intrinsic;
         result.max_content = intrinsic;
     }
@@ -3845,7 +3847,7 @@ fn emit_line_items(
     }
     s.item_extents.clear();
     s.item_extents.resize(plan.end.saturating_sub(plan.start), (f32::INFINITY, f32::NEG_INFINITY));
-    let line_used: f32 = s.visuals.iter().map(|entry| entry.width).sum();
+    let line_used = ceil_to_layout_unit(s.visuals.iter().map(|entry| entry.width).sum());
     let container_inline = if style.writing_mode.is_vertical() { container.height } else { container.width };
     let high_start = inline_start_is_high(style.writing_mode, style.direction);
     let mut cursor = if high_start { container_inline - origin - line_used - ellipsis_width } else { origin };
@@ -4931,7 +4933,8 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
     (ascent + extra, descent + extra)
 }
 fn align(style: &BoxStyle, plan: Plan) -> f32 {
-    let free = (plan.band.1 - plan.band.0 - plan.indent - (plan.used - plan.trailing).max(0.0)).max(0.0);
+    let used = ceil_to_layout_unit(plan.used - plan.trailing).max(0.0);
+    let free = (plan.band.1 - plan.band.0 - plan.indent - used).max(0.0);
     let rtl = plan.base_rtl;
     let vertical = style.writing_mode.is_vertical();
     let container_rtl = style.direction == Direction::Rtl;
@@ -5873,7 +5876,7 @@ mod tests {
     fn assert_atom_x(container: &str, content: &str, base: f32, text_ratio: f32) {
         let (atoms, _, text) = bidi_line(container, content);
         let (x, want) = (atoms[0], base + text_ratio * text);
-        assert!((x - want).abs() < 1e-2, "{container}: {content}: x={x} want={want} text={text}");
+        assert!((x - want).abs() < 1.0 / 32.0, "{container}: {content}: x={x} want={want} text={text}");
     }
     fn assert_atom_x_from_end(container: &str, content: &str, text_ratio: f32) {
         let (atoms, _, text) = bidi_line(container, content);
@@ -5954,7 +5957,7 @@ mod tests {
         assert_eq!(runs.len(), 2, "runs={runs:?}");
         assert!(runs[0].0.abs() < 1e-2, "first paragraph x={}", runs[0].0);
         let right = runs[1].0 + runs[1].1;
-        assert!((right - 400.0).abs() < 1e-2, "second paragraph right={right}");
+        assert!((right - 400.0).abs() < 1.0 / 32.0, "second paragraph right={right}");
     }
     #[test] fn plain_latin_paragraph_keeps_one_text_run() {
         let (doc, engine) = layout_document("<!doctype html><html><head><style>#root{width:400px;font:16px monospace}</style></head><body><div id='root'>abcdef</div></body></html>");
