@@ -61,3 +61,40 @@ fn await_reaction_and_for_await_async_values() {
         );
     }
 }
+
+#[test]
+fn promise_constructor_uses_new_target_prototype() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Promise.prototype;}}); Reflect.construct(Promise,[function(){log.push('executor');}],nt); log.join()",
+            "proto,executor",
+        ),
+        (
+            "var log=[]; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){log.push('proto'); return Promise.prototype;}}); try{Reflect.construct(Promise,[1],nt); 'no'}catch(e){e.name+'|'+log.join()}",
+            "TypeError|",
+        ),
+        (
+            "var calls=0; var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); try{Reflect.construct(Promise,[function(){}],nt); 'no'}catch(e){e.message+'|'+calls}",
+            "boom|1",
+        ),
+        (
+            "class P extends Promise{}; var p=new P(function(res){res(1);}); [p instanceof P, Object.getPrototypeOf(p)===P.prototype, typeof p.then].join()",
+            "true,true,function",
+        ),
+        (
+            "var p=new Promise(function(res){res(1);}); [p instanceof Promise, Object.getPrototypeOf(p)===Promise.prototype].join()",
+            "true,true",
+        ),
+        (
+            "var out='none'; class P extends Promise { constructor(ex){ super(ex); out=Object.getPrototypeOf(this)===P.prototype; } }; new P(function(res){res(2);}); out",
+            "true",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(
+            crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}")),
+            *expected,
+            "{source}"
+        );
+    }
+}

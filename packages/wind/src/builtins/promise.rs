@@ -123,7 +123,8 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
   var defProp = Object.defineProperty;
   function initPromise(executor) {
     if (!isCallable(executor)) { throw new TypeError("Promise executor is not a function"); }
-    var p = Object.create(Promise.prototype);
+    var proto = (this !== null && (typeof this === "object" || typeof this === "function")) ? this : Promise.prototype;
+    var p = Object.create(proto);
     defProp(p, "__ks_state", { value: 0, writable: true, enumerable: false, configurable: false });
     defProp(p, "__ks_value", { value: undefined, writable: true, enumerable: false, configurable: false });
     defProp(p, "__ks_handlers", { value: [], writable: true, enumerable: false, configurable: false });
@@ -601,17 +602,24 @@ fn promise_controller(
     if !super::object::is_callable(vm, arg(args, 0)) {
         return Err(err(ErrorKind::TypeError, "executor is not a function"));
     }
-    let atom = vm.atoms.intern(JS_CTOR_KEY);
-    let init = vm
-        .global_binding(atom)
-        .filter(|binding| binding.defined)
-        .map_or(Value::UNDEFINED, |binding| binding.value);
-    if init.as_object().is_none() {
-        return Err(err(ErrorKind::InternalError, "missing Promise initializer"));
-    }
     with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let atom = vm.atoms.intern(JS_CTOR_KEY);
+        let init = vm
+            .global_binding(atom)
+            .filter(|binding| binding.defined)
+            .map_or(Value::UNDEFINED, |binding| binding.value);
+        if init.as_object().is_none() {
+            return Err(err(ErrorKind::InternalError, "missing Promise initializer"));
+        }
         vm.root_temp(init);
-        vm.call_value(init, Value::UNDEFINED, args, host)
+        let proto_atom = vm.atoms.intern("prototype");
+        let proto = get_property(vm, host, this, proto_atom)?;
+        vm.root_temp(proto);
+        let proto_id = proto
+            .as_object()
+            .ok_or_else(|| err(ErrorKind::InternalError, "missing Promise prototype"))?;
+        vm.call_value(init, Value::from_object(proto_id), args, host)
     })
 }
 
