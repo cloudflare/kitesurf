@@ -383,6 +383,8 @@ pub(crate) struct RareDocumentData {
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
+    pub replaced_styles: Vec<(NodeId, style::data::ElementStyles)>,
+    pub keeps_replaced_styles: bool,
     pub id_index: FxHashMap<String, Vec<NodeId>>,
     pub anchor_name_index: FxHashMap<String, Vec<NodeId>>,
     pub url_fragment_names: Vec<String>,
@@ -398,6 +400,7 @@ pub(crate) struct RareDocumentData {
     pub size_container_nodes: Vec<NodeId>,
     pub container_sizes: FxHashMap<NodeId, (f32, f32)>,
     pub background_attachment_changed: bool,
+    pub has_unstyled_change: bool,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -441,6 +444,8 @@ impl Default for RareDocumentData {
             marker_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
+            replaced_styles: Vec::new(),
+            keeps_replaced_styles: false,
             id_index: FxHashMap::default(),
             anchor_name_index: FxHashMap::default(),
             url_fragment_names: Vec::new(),
@@ -456,6 +461,7 @@ impl Default for RareDocumentData {
             size_container_nodes: Vec::new(),
             container_sizes: FxHashMap::default(),
             background_attachment_changed: false,
+            has_unstyled_change: false,
         }
     }
 }
@@ -2352,6 +2358,33 @@ impl Document {
             && self.image_without_picture(node)
     }
 
+    /// Layout reads some attributes itself, such as spans and labels, so a restyle without any
+    /// effect does not show that it can be left out. These names only reach it through styles.
+    fn note_layout_attr_change(&mut self, local: &LocalName, ns: NamespaceId) {
+        let name: &str = local;
+        let only_styles = matches!(name, "class" | "id" | "style" | "role")
+            || name.starts_with("data-")
+            || name.starts_with("aria-");
+        if ns != NamespaceId::None || !only_styles {
+            self.rare_doc_mut().has_unstyled_change = true;
+        }
+    }
+
+    /// Whether anything besides styles that layout may read changed since the last layout: text,
+    /// children, the state of a control or an attribute.
+    pub fn has_unstyled_change(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.has_unstyled_change)
+    }
+
+    /// Forget the changes that `has_unstyled_change` reports, once a layout has read them.
+    pub fn clear_unstyled_change(&mut self) {
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.has_unstyled_change = false;
+        }
+    }
+
     fn image_without_picture(&self, node: NodeId) -> bool {
         if !self.is_html_tag(node, "img") {
             return false;
@@ -2652,6 +2685,7 @@ impl Document {
     /// were still waiting for construction or layout after the previous cascade.
     pub fn mark_preserve_damage(&mut self) {
         self.rare_doc_mut().preserve_damage = true;
+        self.rare_doc_mut().has_unstyled_change = true;
     }
 
     fn sync_url_target_if_dirty(&mut self) {
@@ -2780,6 +2814,7 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, &local, ns) {
             self.mark_preserve_damage();
         }
+        self.note_layout_attr_change(&local, ns);
         self.damage
             .insert(attr_damage(affects_slots, affects_generated_content));
         if updates_style_sheet && is_style_element(self, node) {
@@ -2892,6 +2927,7 @@ impl Document {
         if affects_generated_content || self.attr_changes_boxes(node, local, ns) {
             self.mark_preserve_damage();
         }
+        self.note_layout_attr_change(local, ns);
         self.damage
             .insert(attr_damage(affects_slots, affects_generated_content));
         if ns == NamespaceId::None
@@ -6187,6 +6223,29 @@ impl Document {
             return &[];
         };
         &rare.restyled_markers
+    }
+
+    pub(crate) fn note_replaced_styles(
+        &mut self,
+        styles: Vec<(NodeId, style::data::ElementStyles)>,
+    ) {
+        let rare = self.rare_doc_mut();
+        if rare.keeps_replaced_styles {
+            rare.replaced_styles.extend(styles);
+        }
+    }
+
+    /// Keep replaced styles for `take_replaced_styles`, which the caller then has to call after
+    /// each style resolution. A document that nobody asks would pile them up.
+    pub fn keep_replaced_styles(&mut self) {
+        self.rare_doc_mut().keeps_replaced_styles = true;
+    }
+
+    /// The elements that got new styles since the last call, each with the styles it had before.
+    /// An element can be in it more than once, and its first entry is then the oldest.
+    pub fn take_replaced_styles(&mut self) -> Vec<(NodeId, style::data::ElementStyles)> {
+        let rare = self.rare_doc.as_deref_mut();
+        rare.map_or_else(Vec::new, |rare| std::mem::take(&mut rare.replaced_styles))
     }
 
     /// Like `probe_pseudo_style`, for an eager pseudo-element whose box is not directly inside

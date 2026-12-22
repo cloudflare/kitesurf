@@ -39,6 +39,7 @@ mod rbi_image_cache;
 mod render_scene_resolve_loop;
 mod repeated_raster_background;
 mod repeated_svg_background_budget;
+mod restyle_without_layout;
 mod scene_determinism;
 mod pixel_snapping;
 mod select_label_paint;
