@@ -256,6 +256,10 @@ export interface KitesurfInternals {
   notifyConnected?: (root: object) => void;
   upgradeCustomElement?: (element: object, tagName: string) => void;
   upgradeParsedCustomElements?: (nodeIds: readonly number[]) => void;
+  // Present once a class with the callback is defined, so a page without one never looks for
+  // elements in what it removes. The elements are the upgraded ones, in tree order.
+  queueDisconnected?: (elements: readonly object[]) => void;
+  queueAdopted?: (elements: readonly object[], from: unknown, to: unknown) => void;
   customElementObservesAttribute?: (element: object, name: string) => boolean;
   notifyCustomElementAttributeChanged?: (
     element: object,
@@ -269,6 +273,9 @@ export interface KitesurfInternals {
   // custom-element upgrade, for page-script's HTMLElement constructor.
   createElementNoUpgrade?: (tag: string) => unknown;
   inScriptlessDocument?: (node: { _id: number }) => boolean;
+  // Runs an element's callbacks, in order, when the running DOM operation is done, or at once
+  // when none runs. They must not throw.
+  queueReactions?: (element: object, reactions: ReadonlyArray<() => void>) => void;
   reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;

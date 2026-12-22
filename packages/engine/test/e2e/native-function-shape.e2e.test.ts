@@ -115,3 +115,46 @@ test("WebIDL prototypes, patched globals, and ES intrinsics stringify as native 
     docBodyGet: "function get body() { [native code] }",
   });
 }, 60_000);
+
+test("DOM operations and setters are methods, not constructors", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><title>t</title><script>
+    var F = Function.prototype.toString;
+    function shape(fn) {
+      var constructible = true;
+      try { Reflect.construct(Object, [], fn); } catch (e) { constructible = false; }
+      return [fn.name, fn.length, Object.hasOwn(fn, "prototype"), constructible, F.call(fn)];
+    }
+    function setter(name) {
+      for (var p = HTMLElement.prototype; p; p = Object.getPrototypeOf(p)) {
+        var d = Object.getOwnPropertyDescriptor(p, name);
+        if (d) return d.set;
+      }
+    }
+    document.title = JSON.stringify([
+      shape(Node.prototype.appendChild),
+      shape(Element.prototype.replaceWith),
+      shape(CharacterData.prototype.replaceWith),
+      shape(Document.prototype.adoptNode),
+      shape(setter("textContent")),
+      shape(setter("innerText")),
+    ]);
+  </script>`,
+  );
+  const method = (name: string, length: number) => [
+    name,
+    length,
+    false,
+    false,
+    `function ${name}() { [native code] }`,
+  ];
+  expect(JSON.parse(await page.title())).toEqual([
+    method("appendChild", 1),
+    method("replaceWith", 0),
+    method("replaceWith", 0),
+    method("adoptNode", 1),
+    method("set textContent", 1),
+    method("set innerText", 1),
+  ]);
+}, 60_000);

@@ -39,7 +39,12 @@ it("connects an element when its class is defined and whenever it is inserted", 
 });
 
 it("reads the prototype and each callback once, in define, in the standard's order", () => {
-  const names = ["connectedCallback", "attributeChangedCallback"];
+  const names = [
+    "connectedCallback",
+    "disconnectedCallback",
+    "adoptedCallback",
+    "attributeChangedCallback",
+  ];
   class Traced extends UpgradeTarget {}
   for (const name of names) {
     Object.defineProperty(Traced.prototype, name, {

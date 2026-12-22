@@ -25,7 +25,11 @@ import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { getInternalState } from "./internal-state.js";
 import { markRuntimeCreatedScript } from "./mutations/observer.js";
-import { recordParsedChildren, withCustomElementReactions } from "./custom-element-reactions.js";
+import {
+  deferReactions,
+  recordParsedChildren,
+  withCustomElementReactions,
+} from "./custom-element-reactions.js";
 import {
   hasParsedHandle,
   nodeListGetters,
@@ -987,6 +991,12 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     return "Range";
   }
 }
+deferReactions(RangeImpl.prototype, [
+  "deleteContents",
+  "extractContents",
+  "insertNode",
+  "surroundContents",
+]);
 
 function selAssertNode(v: Idl.Node, opName: string): asserts v is BoundaryNode {
   // Duck-typed like the Range guards: anything with a numeric nodeType.

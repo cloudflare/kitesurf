@@ -29,7 +29,10 @@ Object.setPrototypeOf(UpgradeTarget.prototype, HTMLElement.prototype);
 // The page's registry over `fake`, without definitions. An earlier registry's hooks would answer
 // for this one until its first definition, so they go.
 export function openRegistry(fake: FakeDom): CustomElementRegistry {
-  getInternals().upgradeParsedCustomElements = undefined;
+  const internals = getInternals();
+  internals.upgradeParsedCustomElements = undefined;
+  internals.queueDisconnected = undefined;
+  internals.queueAdopted = undefined;
   return createCustomElementRegistry({
     tagNames: new WeakMap(),
     candidates: (...args) => fake.customElementCandidates(...args),
