@@ -9,6 +9,9 @@ pub mod first_line;
 
 #[rustfmt::skip]
 mod inner {
+mod prepared;
+pub(crate) use prepared::PreparedInlines;
+use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{BaselineShift, BoxExtents, LineExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -32,7 +35,7 @@ use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::geometry::{Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
-use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
+use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, OverflowMode, OverflowWrap, PositionKind, TextAlign, VerticalAlign};
 use crate::{BoxId, FragmentId};
 use wave_text::font_choice::FontChoices;
 pub(super) const FIT_SLACK: f32 = 1e-3;
@@ -60,6 +63,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, cut_start: bool, before: f32, plain: bool, counts_up: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
+#[derive(Clone)]
 struct RelativeOwner {
     style_id: StyleId,
     offset_y: f32,
@@ -135,6 +139,7 @@ pub struct InlineScratch {
     pub(super) dom_styles: Vec<BoxStyle>,
     dom_text_styles: Vec<(StyleId, StyleId)>,
     central_baseline: bool,
+    size_use: SizeUse,
     pub(super) first_line: Option<FirstLineRun>,
     pub(super) first_line_break_inserted: bool,
     pub(super) first_line_styles: FxHashMap<NodeId, StyleId>,
@@ -185,6 +190,7 @@ impl InlineScratch {
         self.relative_line_owners.clear();
         self.dom_styles.clear();
         self.dom_text_styles.clear();
+        self.size_use = SizeUse::default();
         self.first_line = None;
         self.first_line_break_inserted = false;
         self.first_line_styles.clear();
@@ -527,8 +533,14 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
-    collect(ctx, box_id, space, None, &mut s);
-    shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
+    // Words split without room given, so no layout could share them.
+    if ctx.first_line_sources.contains_key(&box_id) || style.overflow_wrap == OverflowWrap::Anywhere {
+        collect(ctx, box_id, space, None, &mut s);
+        shape_items(ctx, &mut s, true, None, root_plaintext, direction == Direction::Rtl);
+    } else {
+        let key = ContentKey { mode: space.writing_mode, quirks: space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, basis, relative_block: None, available: None };
+        prepare(ctx, box_id, space, key, &mut s);
+    }
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;
     if let Some(node) = boxes.get(box_id) {
@@ -874,10 +886,11 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             ..base_line
         });
         collect(ctx, box_id, &child_space, relative_block, &mut s);
+        shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     } else {
-        collect(ctx, box_id, &child_space, relative_block, &mut s);
+        let key = ContentKey { mode, quirks: child_space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, basis: inline.max(0.0), relative_block, available: Some(inline) };
+        prepare(ctx, box_id, &child_space, key, &mut s);
     }
-    shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     for idx in 0..s.items.len() {
         let (id, owner, base, bidi_offset, (offset_x, offset_y), is_float) = match s.items[idx] {
             Item::Pending(id, owner, base, bidi_offset, offset) => (id, owner, base, bidi_offset, offset, false),
@@ -1456,6 +1469,7 @@ fn collect_root(ctx: &LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, relat
                 let style_id = first_line_style_at(ctx, s, node.node_id, original_style, offset);
                 let effective_style = (style_id != original_style).then(|| style_by_id(ctx.boxes, &s.dom_styles, style_id).clone());
                 let node_style = effective_style.as_ref().unwrap_or(node_style);
+                s.size_use.basis |= uses_basis(node_style);
                 let (rx, ry) = relative_inline_offset(node_style, basis, relative_block);
                 let (rx, ry) = if space.writing_mode.is_vertical() { (ry, rx) } else { (rx, ry) };
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
@@ -1569,6 +1583,11 @@ fn inline_cb_owner(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, root_node: Opti
     None
 }
 
+fn uses_basis(style: &BoxStyle) -> bool {
+    style.position == PositionKind::Relative
+        || style.margin.iter().any(|value| value.has_percentage())
+        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+}
 fn relative_inline_offset(style: &BoxStyle, basis: f32, block_basis: Option<f32>) -> (f32, f32) {
     if style.position != PositionKind::Relative { return (0.0, 0.0); }
     let [top, right, bottom, left] = style.inset;
@@ -1755,6 +1774,7 @@ fn collect_direct_dom(
                 } else {
                     sid
                 };
+                s.size_use.basis |= uses_basis(style_by_id(ctx.boxes, &s.dom_styles, sid));
                 let is_li = doc.element(nid).is_some_and(|el| &*el.local_name == "li");
                 let (display, direction, rx, ry, base, start, end, skip_edges) = {
                     let st = style_by_id(ctx.boxes, &s.dom_styles, sid);
@@ -2327,7 +2347,7 @@ fn shape_text(
     let font_key = style.font_choice_key();
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
-    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, .. } = s;
+    let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
@@ -2445,6 +2465,11 @@ fn shape_text(
             OverflowWrap::BreakWord => available.is_some_and(|avail| total_advance > avail),
             OverflowWrap::Normal => false,
         };
+        if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
+            size_use.widest_word = size_use.widest_word.max(total_advance);
+            // Measured with no room given, `anywhere` splits every word.
+            size_use.split |= split_overflow || style.overflow_wrap == OverflowWrap::Anywhere;
+        }
         if split_overflow
             && segment_chars > 1
             && !source[start..visible_end].chars().all(char::is_whitespace)
@@ -5913,6 +5938,7 @@ mod tests {
     }
 }
 }
+pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
     control_text_size, has_native_look, style_em_box, style_font_box, style_font_metrics,
     style_metrics, file_button_metrics, text_field_metrics,
