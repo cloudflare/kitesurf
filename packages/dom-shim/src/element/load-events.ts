@@ -181,6 +181,10 @@ export function notifyImageResults(
   }
 }
 
+function linkedSheetLoad(id: number): number {
+  return typeof dom.linkedSheetLoad === "function" ? dom.linkedSheetLoad(id) : 0;
+}
+
 export function notifyStylesheetResults(url: unknown, ok: boolean): void {
   if (!url) return;
   let links: Idl.NodeList | null = null;
@@ -197,7 +201,7 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     try {
       rel = String(el.getAttribute("rel") || "");
     } catch {}
-    if (!rel.split(/\s+/).includes("stylesheet")) continue;
+    if (!rel.split(/\s+/).includes("stylesheet") || el.hasAttribute("disabled")) continue;
     let href = "";
     try {
       href = String(el.href || "");
@@ -205,8 +209,10 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     if (href !== String(url)) continue;
     const id = Number(el._id);
     if (!Number.isFinite(id)) continue;
-    if (linkLoadFired.get(id) === href) continue;
-    linkLoadFired.set(id, href);
+    const load = linkedSheetLoad(id);
+    const fired = linkLoadFired.get(id);
+    linkLoadFired.set(id, { href, load });
+    if (fired?.href === href && (fired.load === load || fired.load === 0)) continue;
     const type = ok ? "load" : "error";
     const attrName = ok ? "onload" : "onerror";
     try {

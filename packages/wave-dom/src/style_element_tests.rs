@@ -230,9 +230,9 @@ fn a_changed_sheet_is_enabled_and_can_be_disabled_while_pending() {
     let initial = color(&mut doc, "a");
     assert!(doc.set_stylesheet_disabled(style, true));
     append(&mut doc, text, "p { color: rgb(1, 1, 1) }");
-    assert!(!doc.stylesheet_disabled(style));
+    assert_eq!(doc.stylesheet_disabled(style), Some(false));
     assert!(doc.set_stylesheet_disabled(style, true));
-    assert!(doc.stylesheet_disabled(style));
+    assert_eq!(doc.stylesheet_disabled(style), Some(true));
     assert_eq!(color(&mut doc, "a"), initial);
     append(&mut doc, text, "p { color: rgb(2, 2, 2) }");
     assert_eq!(color(&mut doc, "a"), rgb(2, 2, 2));

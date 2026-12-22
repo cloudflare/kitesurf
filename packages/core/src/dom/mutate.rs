@@ -180,6 +180,9 @@ fn remove_attribute_in_order(doc: &mut WaveDoc, node_id: NodeId, qname: &QualNam
     for (q, value) in &entries[target + 1..] {
         doc.set_attribute_by_qname(node_id, q, value);
     }
+    if removed && qname.ns.is_empty() && &*qname.local == "disabled" {
+        doc.dom.note_enabled_link(node_id);
+    }
     removed
 }
 

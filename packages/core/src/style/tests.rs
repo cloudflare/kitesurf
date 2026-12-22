@@ -27,6 +27,7 @@ mod linked_sheet_edits;
 mod linked_sheet_media;
 mod pending_style_sheets;
 mod resolved_transform;
+mod sheet_sets;
 mod single_value_used;
 mod style_only_flush;
 mod stylesheet_anchor;

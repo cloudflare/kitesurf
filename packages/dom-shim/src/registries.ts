@@ -97,7 +97,9 @@ export function forgetNodeIds(ids: Iterable<number>): void {
 // update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
 export const activationListenerIds = new Set<number>();
 
-export const linkLoadFired = new Map<number, string>();
+// The URL whose event a link fired, and the load it was for: 0 if it fired before the sheet came.
+// The same URL loads again after the link was disabled, and then the event is due again.
+export const linkLoadFired = new Map<number, { href: string; load: number }>();
 
 export const formState = new Map<number, { value?: string; checked?: boolean }>();
 

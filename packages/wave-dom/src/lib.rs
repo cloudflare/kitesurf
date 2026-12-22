@@ -17,6 +17,7 @@ mod linked_rules;
 mod presentational_hints;
 mod rule_change;
 mod selector_features;
+mod sheet_sets;
 mod simple_query;
 mod style_snapshot;
 #[cfg(test)]
@@ -387,6 +388,8 @@ pub(crate) struct RareDocumentData {
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
     pub linked_loads: u32,
     pub edited_links: FxHashMap<NodeId, Vec<String>>,
+    pub enabled_links: FxHashSet<NodeId>,
+    pub preferred_sheet_set: Option<String>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
@@ -450,6 +453,8 @@ impl Default for RareDocumentData {
             linked_stylesheet_urls: FxHashMap::default(),
             linked_loads: 0,
             edited_links: FxHashMap::default(),
+            enabled_links: FxHashSet::default(),
+            preferred_sheet_set: None,
             marker_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
@@ -1321,6 +1326,9 @@ impl Document {
         self.style_epoch = self.style_epoch.wrapping_add(1);
         self.damage.insert(Damage::STYLE | Damage::LAYOUT);
         self.mark_layout_dirty(self.root);
+        // Often no element gets another style from this. The style resolution would then drop the
+        // damage and the mark, and the frame would not draw the new boxes.
+        self.mark_preserve_damage();
     }
 
     fn alloc_node(&mut self, links: TreeLinks) -> NodeId {
@@ -4695,17 +4703,15 @@ impl Document {
         true
     }
 
-    /// Whether the stylesheet owned by `node` is disabled.
-    pub fn stylesheet_disabled(&self, node: NodeId) -> bool {
-        // A changed `<style>` gets a new sheet, which starts out enabled. The entry in the list is
-        // the one that the pending parse replaces.
-        let starts_over = self.is_style_pending(node) && self.linked_sheet(node).is_none();
-        !starts_over
-            && self
-                .author_stylesheets
-                .iter()
-                .find(|entry| entry.owner == Some(node))
-                .is_some_and(|entry| entry.disabled)
+    /// Whether the stylesheet owned by `node` is disabled, `None` if it owns none. A changed
+    /// `<style>` gets a new sheet with a state of its own, so that one is made first.
+    pub fn stylesheet_disabled(&mut self, node: NodeId) -> Option<bool> {
+        self.settle_style_elements();
+        let mut entries = self.author_stylesheets.iter();
+        let entry = entries.find(|entry| entry.owner == Some(node));
+        entry
+            .map(|entry| entry.disabled)
+            .or_else(|| Some(self.shadow_sheet(node)?.1 .0.disabled()))
     }
 
     /// Enable or disable the stylesheet owned by `node` in the cascade.
@@ -4716,7 +4722,7 @@ impl Document {
             .iter()
             .position(|entry| entry.owner == Some(node))
         else {
-            return false;
+            return self.set_shadow_sheet_disabled(node, disabled);
         };
         let entry = &mut self.author_stylesheets[index];
         if entry.disabled == disabled {
@@ -4852,6 +4858,7 @@ impl Document {
         let base = self
             .linked_stylesheet_url(node)
             .and_then(|url| Url::parse(url).ok());
+        let is_disabled = self.starts_disabled(node);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
@@ -4862,6 +4869,8 @@ impl Document {
         let mut entries = self.author_stylesheets.iter_mut();
         if let Some(entry) = entries.find(|entry| entry.owner == Some(node)) {
             entry.load = load;
+            entry.disabled = is_disabled;
+            entry.sheet.set_disabled(is_disabled);
         }
     }
 
@@ -5248,6 +5257,7 @@ impl Document {
     }
 
     fn parse_owned_sheet(&mut self, node: NodeId) {
+        let starts_disabled = self.linked_sheet(node).is_none() && self.starts_disabled(node);
         let source = self.sheet_source(node);
         if let Some(change) = self.rule_change(node, &source) {
             drop(source);
@@ -5259,7 +5269,8 @@ impl Document {
         // An edit leaves a linked sheet what it was: disabled or not, and in the document's list
         // even if the link is in a shadow tree.
         let linked = self.linked_sheet(node);
-        let (load, is_disabled) = linked.map_or((0, false), |entry| (entry.load, entry.disabled));
+        let linked = linked.map(|entry| (entry.load, entry.disabled));
+        let (load, is_disabled) = linked.unwrap_or((0, starts_disabled));
         let shadow = match load {
             0 => self.containing_shadow_root_for(node),
             _ => None,
@@ -7183,6 +7194,7 @@ impl Document {
                         rare.dynamic_state.remove(&node);
                         rare.dirty_controls.remove(&node);
                         rare.linked_stylesheet_urls.remove(&node);
+                        rare.enabled_links.remove(&node);
                         rare.marker_styles.remove(&node);
                         if rare.focus_node == Some(node) {
                             rare.focus_node = None;
@@ -9564,9 +9576,9 @@ mod tests {
         let d = doc.get_element_by_id("d").expect("div");
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, d), red());
-        assert!(!doc.stylesheet_disabled(s));
+        assert_eq!(doc.stylesheet_disabled(s), Some(false));
         assert!(doc.set_stylesheet_disabled(s, true));
-        assert!(doc.stylesheet_disabled(s));
+        assert_eq!(doc.stylesheet_disabled(s), Some(true));
         doc.resolve_styles();
         assert_ne!(computed_color(&doc, d), red());
         assert!(doc.set_stylesheet_disabled(s, false));

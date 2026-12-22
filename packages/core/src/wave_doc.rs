@@ -1218,7 +1218,7 @@ impl WaveDoc {
             {
                 return;
             }
-            let critical = self.link_media_matches(node);
+            let critical = self.is_critical_link(node);
             self.dom.set_linked_stylesheet_url(node, &resolved);
             self.pending_link_stylesheets
                 .insert(node, (resolved.clone(), critical));
@@ -1977,7 +1977,11 @@ impl WaveDoc {
             self.dom.add_author_stylesheet(css);
         }
         self.queue_font_faces_from_document();
-        self.request_css_imports(url, css);
+        // An imported sheet applies on its own, whatever the state of the one that imports it.
+        // So one that is not in use must not bring any.
+        if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
+            self.request_css_imports(url, css);
+        }
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
@@ -2339,6 +2343,12 @@ impl WaveDoc {
         })
     }
 
+    /// Whether the page waits for the sheet of a link before it shows anything. It does not wait
+    /// for a sheet that it does not use.
+    fn is_critical_link(&mut self, node: NodeId) -> bool {
+        self.link_media_matches(node) && !self.dom.starts_disabled(node)
+    }
+
     fn link_media_matches(&self, node: NodeId) -> bool {
         let viewport = self.dom.viewport();
         media_query_matches(
@@ -2551,7 +2561,7 @@ impl WaveDoc {
             }
             self.clear_loaded_link(node);
         }
-        let critical = self.link_media_matches(node);
+        let critical = self.is_critical_link(node);
         if let Some((pending_url, pending_critical)) = self.pending_link_stylesheets.get_mut(&node)
         {
             if pending_url.as_str() == resolved.as_str() {
