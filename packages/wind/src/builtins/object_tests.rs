@@ -943,3 +943,35 @@ fn array_descriptors_agree_with_the_array() {
          2/true/false,1/true/false,2/false/false,1/true/true"
     );
 }
+
+#[test]
+fn reflect_define_property_respects_the_array() {
+    let source = "var out = [], f = Object.freeze([1, 2]), s = Object.seal([1, 2]), a = [1, 2]; \
+         out.push(Reflect.defineProperty(f, '0', { value: 9 }), f[0], \
+           Reflect.defineProperty(f, '0', { enumerable: false }), \
+           Reflect.defineProperty(f, '0', { value: 1 }), \
+           Reflect.defineProperty(s, '0', { value: 9 }), s[0], \
+           Reflect.defineProperty(s, '1', { configurable: true }), \
+           Reflect.defineProperty(s, '2', { value: 9 }), \
+           Reflect.defineProperty(a, '0', { enumerable: false }), Object.keys(a).join(), \
+           Reflect.defineProperty(a, '4', { value: 5 }), a.length, \
+           Object.getOwnPropertyDescriptor(a, '4').writable); \
+         var r = /x/; Reflect.defineProperty(r, '0', { value: 3 }); \
+         out.push(r[0], Object.keys(r).length); out.join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("reflect"),
+        "false,1,false,true,true,9,false,false,true,1,true,5,false,3,0"
+    );
+}
+
+#[test]
+fn push_respects_an_inherited_read_only_element() {
+    let source = "var p = []; Object.defineProperty(p, '0', { value: 1, configurable: true }); \
+         var a = Object.setPrototypeOf([], p), out = []; \
+         try { a.push(2); } catch (e) { out.push(e.name); } out.push(a.length, a.hasOwnProperty(0)); \
+         var b = Object.setPrototypeOf([], [1]); out.push(b.push(2), b[0]); out.join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("push"),
+        "TypeError,0,false,1,2"
+    );
+}

@@ -340,7 +340,7 @@ fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
     store_entry(vm, id, atom, entry)?;
     Ok(true)
 }
-fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
+pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -> R<bool> {
     if crate::vm::arguments::is_mapped(vm, id, index) {
         return define_mapped_index(vm, id, index, desc);
     }
@@ -999,9 +999,9 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, define_accessor, define_data,
-    define_mapped_index, define_own, get_global, install_stdlib_tags, is_callable, key_kind,
-    key_value, own_entry, own_keys, parse_index_string, property_key_atom, set_function_meta,
-    str_idx, typed_array_prevent_extensions_blocked,
+    define_index, define_own, get_global, install_stdlib_tags, is_callable, key_kind, key_value,
+    own_entry, own_keys, parse_index_string, property_key_atom, set_function_meta, str_idx,
+    typed_array_prevent_extensions_blocked,
 };
 #[path = "array_length.rs"]
 pub(crate) mod array_length;

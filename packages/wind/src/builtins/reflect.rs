@@ -377,23 +377,6 @@ fn write_descriptor(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &PropDesc) -> R
         }
         (desc.value.unwrap_or(Value::UNDEFINED), Value::UNDEFINED)
     };
-    if let Some(index) = atom_index(vm, atom)
-        && !desc_is_accessor(desc)
-        && (vm.heap.header(id).kind == ObjectKind::Array || vm.heap.header(id).elements.is_some())
-    {
-        let mut header = vm.heap.header(id);
-        let elements = match header.elements {
-            Some(elements) => elements,
-            None => {
-                let elements = vm.heap.alloc_elements(ElementsKind::Empty);
-                header.elements = Some(elements);
-                vm.heap.set_header(id, &header);
-                elements
-            }
-        };
-        vm.heap.elements.set_elem(elements, index, value);
-        return Ok(());
-    }
     let raw = ensure_dict(vm, id)?;
     {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
@@ -417,32 +400,23 @@ fn ordinary_define_own(
     if reflect_ta::is_typed_numeric_key(vm, id, atom) {
         return reflect_ta::define_own(vm, host, id, atom, desc);
     }
-    if vm.heap.kind_of(id) == ObjectKind::Arguments
-        && let Some(index) = atom_index(vm, atom)
-        && crate::vm::arguments::is_mapped(vm, id, index)
-    {
-        let desc = crate::builtins::object::Desc {
-            value: desc.value,
-            get: desc.get,
-            set: desc.set,
-            writable: desc.writable,
-            enumerable: desc.enumerable,
-            configurable: desc.configurable,
-        };
-        return crate::builtins::object::define_mapped_index(vm, id, index, &desc);
+    let object_desc = crate::builtins::object::Desc {
+        value: desc.value,
+        get: desc.get,
+        set: desc.set,
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+    };
+    if let Some(index) = atom_index(vm, atom) {
+        return crate::builtins::object::define_index(vm, id, index, &object_desc);
     }
-    if vm.heap.header(id).kind == ObjectKind::Array && atom_text_is(vm, atom, "length") {
-        let desc = crate::builtins::object::Desc {
-            value: desc.value,
-            get: desc.get,
-            set: desc.set,
-            writable: desc.writable,
-            enumerable: desc.enumerable,
-            configurable: desc.configurable,
-        };
-        return crate::builtins::object::array_length::define_array_length(
-            vm, host, id, atom, &desc,
-        );
+    if !matches!(
+        vm.heap.kind_of(id),
+        ObjectKind::TypedArray | ObjectKind::RegExp
+    ) {
+        let key = crate::builtins::object::KeyKind::Atom(atom);
+        return crate::builtins::object::define_own(vm, host, id, key, &object_desc);
     }
     let current = ordinary_own_descriptor(vm, host, id, atom)?;
     if let Some(current) = &current {

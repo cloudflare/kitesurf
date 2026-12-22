@@ -290,6 +290,8 @@ pub(super) fn has_at(
     Ok(false)
 }
 
+const NOT_WRITABLE: &str = "inherited property is not writable";
+
 fn proto_set_chain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -321,14 +323,14 @@ fn proto_set_chain(
                 vm.call_value(entry.setter, target, &[value], host)?;
                 return Ok(true);
             }
+            if !entry.flags.is_writable() {
+                return Err(err(ErrorKind::TypeError, NOT_WRITABLE));
+            }
             return Ok(false);
         }
         if own_has_element(vm, proto, header, index) {
             if header.flags & FLAG_FROZEN != 0 {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "inherited property is not writable",
-                ));
+                return Err(err(ErrorKind::TypeError, NOT_WRITABLE));
             }
             return Ok(false);
         }
