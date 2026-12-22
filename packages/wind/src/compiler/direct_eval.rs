@@ -8,6 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode};
 use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::Compiler;
+use crate::compiler::lazy_store::EvalLazy;
 use crate::compiler::scope::{
     Binding, BindingKind, analyze_lexicals, collect_block_lexicals, collect_function_vars,
 };
@@ -132,7 +133,7 @@ impl Program {
             .collect()
     }
 
-    /// Compiles direct eval source against caller bindings as an isolated scope.
+    /// Compiles eval source against caller bindings as an isolated scope.
     pub(crate) fn compile_direct_eval(
         &mut self,
         heap: &mut crate::heap::Heap,
@@ -140,23 +141,47 @@ impl Program {
         chunks: &mut crate::compiler::bytecode::ChunkArena,
         scope: &EvalScope,
         class_init: bool,
+        mut lazy: Option<&mut EvalLazy<'_>>,
     ) -> Result<ChunkId, JsError> {
         let _nesting = crate::nesting::start();
-        crate::compiler::spill::compile_or_spill(
+        if let Some(lazy) = lazy.as_deref_mut() {
+            lazy.store.begin();
+        }
+        let result = crate::compiler::spill::compile_or_spill(
             heap,
             atoms,
             chunks,
             |heap, atoms, chunks, spill| {
-                let compiler =
+                if let Some(lazy) = lazy.as_deref_mut() {
+                    lazy.store.undo_pending();
+                }
+                let mut compiler =
                     Compiler::new(&self.arena, &self.arena.strings, heap, atoms, chunks, spill);
-                self.compile_eval_body(compiler, scope, class_init)
+                if let Some(lazy) = lazy.as_deref_mut() {
+                    compiler.lazy_script = lazy.script;
+                    compiler.lazy_origin = 0;
+                    compiler.lazy_policy = lazy.policy;
+                    compiler.proposals = lazy.proposals;
+                    compiler.lazy_store = Some(std::mem::take(lazy.store));
+                }
+                let result = self.compile_eval_body(&mut compiler, scope, class_init);
+                if let Some(lazy) = lazy.as_deref_mut() {
+                    *lazy.store = compiler.lazy_store.take().unwrap_or_default();
+                }
+                result
             },
-        )
+        );
+        if result.is_err()
+            && let Some(lazy) = lazy
+        {
+            lazy.store.undo_pending();
+        }
+        result
     }
 
     fn compile_eval_body(
         &self,
-        mut c: Compiler<'_>,
+        c: &mut Compiler<'_>,
         scope: &EvalScope,
         class_init: bool,
     ) -> Result<ChunkId, JsError> {
@@ -201,7 +226,7 @@ impl Program {
             let frame_idx = c.funcs[0].scopes.len() - 1;
             c.funcs[0].scopes[frame_idx].own_vars = own;
             for binding in &bindings[start..end] {
-                push_eval_binding(&mut c, binding, binding_kind_from_eval(binding.kind))?;
+                push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
             }
             frame_depths.push(depth);
         }
