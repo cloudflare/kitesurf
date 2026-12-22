@@ -17,8 +17,7 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
-    Vm, delete_property, get_element, get_own_property_desc, get_property, ops,
-    own_enumerable_keys,
+    Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
 
 #[path = "json_scan.rs"]
