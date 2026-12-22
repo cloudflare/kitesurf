@@ -6,6 +6,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
 use js_sys::{Array, Function, Reflect};
@@ -585,14 +587,37 @@ impl Default for Shared {
 
 struct ParkedVm {
     shared: SharedRef,
-    vm: Vm,
+    vm: VmSlot,
 }
 
-const PLACEHOLDER_VM_LIMIT: usize = 4;
+/// A realm's Vm while no Rust code runs on it.
+enum VmSlot {
+    Idle(Box<Vm>),
+    /// The Vm of code that is calling V8. Its `VmSwap` keeps the borrow and removes this entry.
+    Calling(NonNull<Vm>),
+}
+
+impl VmSlot {
+    fn get(&self) -> &Vm {
+        match self {
+            Self::Idle(vm) => vm,
+            // SAFETY: the `VmSwap` that made the pointer has the only borrow of the Vm and does
+            // not use it before it removes this slot, which has one owner at any time.
+            Self::Calling(vm) => unsafe { vm.as_ref() },
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Vm {
+        match self {
+            Self::Idle(vm) => vm,
+            // SAFETY: as in `get`.
+            Self::Calling(vm) => unsafe { vm.as_mut() },
+        }
+    }
+}
 
 thread_local! {
     static PARKED_VMS: RefCell<Vec<ParkedVm>> = const { RefCell::new(Vec::new()) };
-    static PLACEHOLDER_VMS: RefCell<Vec<Vm>> = const { RefCell::new(Vec::new()) };
     static CTX_REENTRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_REENTRY_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CTX_UNCHAPERONED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -610,6 +635,10 @@ const DEFAULT_LOOP_FUEL: u64 = 50_000_000;
 
 /// Makes `vm` available to V8 callbacks for a realm's shared state.
 pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
+    park(VmSlot::Idle(Box::new(vm)), shared);
+}
+
+fn park(vm: VmSlot, shared: &SharedRef) {
     PARKED_VMS.with(|slot| {
         let mut stack = slot.borrow_mut();
         debug_assert!(
@@ -626,7 +655,7 @@ pub(crate) fn return_parked_vm(vm: Vm, shared: &SharedRef) {
 }
 
 /// Removes the parked Vm belonging to `shared`, if any.
-pub(crate) fn take_parked_vm(shared: &SharedRef) -> Option<Vm> {
+fn take_parked_vm(shared: &SharedRef) -> Option<VmSlot> {
     PARKED_VMS.with(|slot| {
         let mut stack = slot.borrow_mut();
         let index = stack
@@ -647,7 +676,7 @@ pub(crate) fn discard_parked_vm(shared: &SharedRef) {
 /// Owns a Vm borrowed from the parked slot and returns it on drop.
 pub(crate) struct VmLease {
     shared: SharedRef,
-    vm: Option<Vm>,
+    vm: Option<VmSlot>,
 }
 
 impl VmLease {
@@ -670,7 +699,7 @@ impl VmLease {
             cur
         });
         if prev == 0 {
-            vm.reset_fuel(DEFAULT_LOOP_FUEL);
+            vm.get_mut().reset_fuel(DEFAULT_LOOP_FUEL);
         }
         Some(Self {
             shared: shared.clone(),
@@ -679,11 +708,11 @@ impl VmLease {
     }
 
     pub(crate) fn vm(&mut self) -> &mut Vm {
-        self.vm.as_mut().expect("VmLease holds a Vm")
+        self.vm.as_mut().expect("VmLease holds a Vm").get_mut()
     }
 
     pub(crate) fn vm_ref(&self) -> &Vm {
-        self.vm.as_ref().expect("VmLease holds a Vm")
+        self.vm.as_ref().expect("VmLease holds a Vm").get()
     }
 }
 
@@ -691,7 +720,7 @@ impl Drop for VmLease {
     fn drop(&mut self) {
         if let Some(vm) = self.vm.take() {
             CTX_REENTRY_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-            return_parked_vm(vm, &self.shared);
+            park(vm, &self.shared);
         }
     }
 }
@@ -709,9 +738,11 @@ pub(crate) fn crossing_error() -> JsError {
     )
 }
 
-/// Moves the live Vm into the parked slot for the duration of a V8 call.
+/// Lends the live Vm to the parked slot for the duration of a V8 call. The Vm itself stays in
+/// place, because it is several kilobytes and calls into V8 are frequent.
 pub(crate) struct VmSwap<'a> {
-    vm: &'a mut Vm,
+    vm: NonNull<Vm>,
+    borrow: PhantomData<&'a mut Vm>,
     shared: SharedRef,
     weight: u32,
 }
@@ -733,30 +764,22 @@ impl<'a> VmSwap<'a> {
 
     fn finish_enter(vm: &'a mut Vm, shared: SharedRef, weight: u32) -> Self {
         super::buffers::before_v8_entry(&shared);
-        let placeholder = PLACEHOLDER_VMS
-            .with(|slot| slot.borrow_mut().pop())
-            .unwrap_or_default();
-        let real = std::mem::replace(vm, placeholder);
-        return_parked_vm(real, &shared);
-        Self { vm, shared, weight }
+        let vm = NonNull::from(vm);
+        park(VmSlot::Calling(vm), &shared);
+        Self {
+            vm,
+            borrow: PhantomData,
+            shared,
+            weight,
+        }
     }
 }
 
 impl Drop for VmSwap<'_> {
     fn drop(&mut self) {
-        if let Some(real) = take_parked_vm(&self.shared) {
-            let placeholder = std::mem::replace(self.vm, real);
-            debug_assert!(placeholder.is_empty(), "VmSwap placeholder was mutated");
-            if placeholder.is_empty() {
-                PLACEHOLDER_VMS.with(|slot| {
-                    let mut stack = slot.borrow_mut();
-                    if stack.len() < PLACEHOLDER_VM_LIMIT {
-                        stack.push(placeholder);
-                    }
-                });
-            }
-            self.vm.leave_stack_guard(self.weight);
-        }
+        drop(take_parked_vm(&self.shared));
+        // SAFETY: the slot with the other pointer is gone, so the borrow is exclusive again.
+        unsafe { self.vm.as_mut() }.leave_stack_guard(self.weight);
         super::buffers::after_v8_call(&self.shared);
     }
 }
