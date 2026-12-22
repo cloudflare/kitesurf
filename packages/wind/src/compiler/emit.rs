@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
@@ -122,7 +123,6 @@ pub(crate) struct FuncCtx {
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
-const CODE_HINT: usize = 24;
 
 impl FuncCtx {
     pub(crate) fn new(parent: Option<usize>, strict: bool, is_arrow: bool, name: Atom) -> Self {
@@ -130,8 +130,8 @@ impl FuncCtx {
         Self {
             parent,
             strict,
-            code: Vec::with_capacity(CODE_HINT),
-            spans: Vec::with_capacity(CODE_HINT),
+            code: Vec::new(),
+            spans: Vec::new(),
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
@@ -211,6 +211,7 @@ pub(crate) struct Compiler<'a> {
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
     scratch_jump: Vec<bool>,
+    pub(crate) buffers: BufferPool,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -255,6 +256,7 @@ impl<'a> Compiler<'a> {
             atom_push,
             const_atoms: FxHashSet::default(),
             scratch_jump: Vec::new(),
+            buffers: BufferPool::default(),
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -287,6 +289,7 @@ impl<'a> Compiler<'a> {
     ) {
         let index = self.funcs.len();
         let mut ctx = FuncCtx::new(parent, strict, arrow, name);
+        self.buffers.lend(&mut ctx);
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
@@ -918,21 +921,22 @@ impl<'a> Compiler<'a> {
                 is_finally: pending.is_finally,
             });
         }
+        let finished = self.buffers.finish(&mut f);
         let mut body = ChunkBody {
             name: f.name,
             flags: ChunkFlags(f.flags),
             param_count: f.param_count,
             length: f.param_count,
             max_regs,
-            code: f.code,
+            code: finished.code,
             consts: f.consts,
             atoms: f.chunk_atoms,
-            ics: f.ics,
+            ics: finished.ics,
             pics: Vec::new(),
             upvalues: f.upvalues,
             handlers,
             child_chunks: f.child_chunks,
-            spans: SpanTable::pack(&f.spans),
+            spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
             expected_slots: f.expected_slots,

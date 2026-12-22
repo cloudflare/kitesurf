@@ -866,7 +866,9 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.funcs.pop();
+        if let Some(mut stub) = self.funcs.pop() {
+            self.buffers.take_back(&mut stub);
+        }
         self.cur = parent;
         result?;
         let mut snapshot = self.capture_lazy_snapshot(parent, &refs);

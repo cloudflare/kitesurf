@@ -4,6 +4,7 @@
 
 //! Bytecode compiler pipeline: scope analysis, destination-driven emission, verifier, and swap.
 
+mod buffers;
 pub mod bytecode;
 
 mod class;
