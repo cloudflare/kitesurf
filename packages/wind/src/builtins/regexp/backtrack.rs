@@ -27,6 +27,8 @@ const FLAG_STICKY: u16 = RegExpFlags::STICKY;
 pub struct OwnRegex {
     insts: Vec<Inst>,
     group_count: usize,
+    /// One slot for each group, and then one for each quantifier with rounds it can leave out.
+    slot_count: usize,
     named_groups: Rc<[(Box<str>, u32)]>,
     flags: RegExpFlags,
 }
@@ -40,6 +42,10 @@ enum Inst {
     SaveStart(usize),
     SaveEnd(usize),
     Clear(usize, usize),
+    /// Notes in a slot where an optional round starts.
+    Enter(usize),
+    /// Fails if that round matched nothing, as the specification wants it.
+    Moved(usize),
     Split(usize, usize),
     Jmp(usize),
     Backref(Vec<usize>),
@@ -92,7 +98,10 @@ impl OwnRegex {
                 .or_default()
                 .push(*index as usize);
         }
-        let mut compiler = Compiler { insts: Vec::new() };
+        let mut compiler = Compiler {
+            insts: Vec::new(),
+            slots: parser.groups,
+        };
         compiler.emit(&root, &lookup)?;
         compiler.push(Inst::Match)?;
         let named_groups: Vec<(Box<str>, u32)> = parser
@@ -103,6 +112,7 @@ impl OwnRegex {
         Some(Self {
             insts: compiler.insts,
             group_count: parser.groups,
+            slot_count: compiler.slots,
             named_groups: named_groups.into(),
             flags,
         })
@@ -147,7 +157,7 @@ impl OwnRegex {
         let len = input.len();
         let multiline = self.flags.0 & FLAG_MULTILINE != 0;
         let dot_all = self.flags.0 & FLAG_DOT_ALL != 0;
-        let mut caps: Vec<Option<(usize, usize)>> = vec![None; self.group_count];
+        let mut caps: Vec<Option<(usize, usize)>> = vec![None; self.slot_count];
         let mut trail: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
         let mut choices: Vec<Choice> = Vec::new();
         let mut pc = 0usize;
@@ -227,6 +237,15 @@ impl OwnRegex {
                     }
                     pc += 1;
                 }
+                Inst::Enter(slot) => {
+                    trail.push((slot, caps[slot]));
+                    caps[slot] = Some((pos, pos));
+                    pc += 1;
+                }
+                Inst::Moved(slot) => {
+                    ok = caps[slot] != Some((pos, pos));
+                    pc += 1;
+                }
                 Inst::Split(first, second) => {
                     choices.push(Choice {
                         pc: second,
@@ -295,6 +314,7 @@ impl OwnRegex {
         let range = start as u32..end as u32;
         let captures: Vec<Option<Range<u32>>> = caps
             .into_iter()
+            .take(self.group_count)
             .map(|capture| capture.map(|(begin, finish)| begin as u32..finish as u32))
             .collect();
         let indices = if self.flags.0 & FLAG_HAS_INDICES != 0 {
@@ -554,6 +574,7 @@ impl Parser<'_> {
 
 struct Compiler {
     insts: Vec<Inst>,
+    slots: usize,
 }
 
 impl Compiler {
@@ -622,36 +643,30 @@ impl Compiler {
                     self.emit_clear(*clear)?;
                     self.emit(body, lookup)?;
                 }
-                match max {
-                    Some(max) => {
-                        for _ in *min..*max {
-                            let split = self.insts.len();
-                            self.push(Inst::Split(0, 0))?;
-                            let body_start = self.insts.len();
-                            self.emit_clear(*clear)?;
-                            self.emit(body, lookup)?;
-                            let after = self.insts.len();
-                            self.insts[split] = if *greedy {
-                                Inst::Split(body_start, after)
-                            } else {
-                                Inst::Split(after, body_start)
-                            };
-                        }
-                    }
-                    None => {
-                        let loop_start = self.insts.len();
-                        self.push(Inst::Split(0, 0))?;
-                        let body_start = self.insts.len();
-                        self.emit_clear(*clear)?;
-                        self.emit(body, lookup)?;
-                        self.push(Inst::Jmp(loop_start))?;
-                        let after = self.insts.len();
-                        self.insts[loop_start] = if *greedy {
-                            Inst::Split(body_start, after)
-                        } else {
-                            Inst::Split(after, body_start)
-                        };
-                    }
+                if *max == Some(*min) {
+                    return Some(());
+                }
+                let slot = self.slots;
+                self.slots += 1;
+                let mut splits = Vec::new();
+                for _ in 0..max.map_or(1, |max| max - *min) {
+                    splits.push(self.insts.len());
+                    self.push(Inst::Split(0, 0))?;
+                    self.push(Inst::Enter(slot))?;
+                    self.emit_clear(*clear)?;
+                    self.emit(body, lookup)?;
+                    self.push(Inst::Moved(slot))?;
+                }
+                if max.is_none() {
+                    self.push(Inst::Jmp(splits[0]))?;
+                }
+                let after = self.insts.len();
+                for split in splits {
+                    self.insts[split] = if *greedy {
+                        Inst::Split(split + 1, after)
+                    } else {
+                        Inst::Split(after, split + 1)
+                    };
                 }
             }
             Node::Backref(name) => {

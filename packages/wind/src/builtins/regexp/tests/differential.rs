@@ -125,8 +125,8 @@ impl Dice {
                 out.push_str(self.pick(GROUPS));
                 self.pattern(depth - 1, out);
                 out.push(')');
-                // regress never returns from some loops that repeat inside a repeated loop, as in
-                // `(?:(?:a?|b)?){2}c`, so an outer group is repeated at most once.
+                // Loops inside loops can take exponential time, so an outer group is repeated at
+                // most once.
                 if depth > 1 {
                     return out.push_str(self.pick(&["", "", "?", "??"]));
                 }
