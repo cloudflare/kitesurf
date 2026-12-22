@@ -45,6 +45,48 @@ fn duplicate_lexical_bindings_and_var_conflicts() {
 }
 
 #[test]
+fn early_errors_are_found_at_any_depth() {
+    let wrap = |inner: &str| format!("x = [f(a => ({{ m() {{ return `${{{inner}}}` }} }}))];");
+    for inner in [
+        "function () { let a; let a; }",
+        "function (a) { let a; }",
+        "() => { { let a; var a; } }",
+        "() => { switch (1) { case 1: let a; default: let a; } }",
+        "() => { for (let a of b) { var a; } }",
+        "() => { try {} catch ([a, a]) {} }",
+        "() => { 'use strict'; { function g() {} function g() {} } }",
+        "class { static { let a; let a; } }",
+        "class { static { { var a; let a; } } }",
+        "() => { try {} catch ({ a }) { { var a; } } }",
+        "class { m() { this.#a; } }",
+        "class { #a; m() { return class { m() { #b in o; } } } }",
+        "{ a = 1 }",
+        "[{ b: { a = 1 } }]",
+        "{ __proto__: 1, '__proto__': 2 }",
+        "({ a: { b = 1 } } = o, { c = 1 })",
+    ] {
+        parse_err(&wrap(inner));
+    }
+    for inner in [
+        "() => { { function g() {} function g() {} } }",
+        "function (a) { var a; { let a; } }",
+        "() => { try {} catch (a) { { var a; } } }",
+        "class { static { function g() {} var g; function g() {} } }",
+        "class { #a; m() { return class { m() { #a in o; } } } }",
+        "{ __proto__: 1, ['__proto__']: 2, __proto__() {} }",
+        "({ a: { b = 1 }, __proto__: c, __proto__: d } = o)",
+        "({ a = 1 }) => a",
+    ] {
+        parse_ok(&wrap(inner));
+    }
+    let names: Vec<String> = (0..40).map(|index| format!("a{index}")).collect();
+    let names = names.join(", ");
+    parse_ok(&format!("{{ let {names}; }} {{ var {names}; let b; }}"));
+    parse_err(&format!("{{ let {names}; let a7; }}"));
+    parse_err(&format!("{{ var {names}; let b, a7; }}"));
+}
+
+#[test]
 fn strict_mode_parameters_and_bindings() {
     for source in [
         "function f(a, a) { \"use strict\"; }",
