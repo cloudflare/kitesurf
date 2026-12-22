@@ -44,6 +44,9 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
         IteratorState::Done => Vec::new(),
     }
 }
+mod builtin;
+pub(crate) use builtin::iterator_ids;
+pub(super) use builtin::{BuiltinIter, run_builtin};
 mod delegate;
 mod protocol;
 use delegate::{decode_await, encode_await, DelegatePhase};

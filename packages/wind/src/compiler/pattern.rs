@@ -7,6 +7,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::expr::super_ops::ExcludedKey;
@@ -171,25 +172,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_get_iterator(&mut self, source: u8, span: Span) -> Result<IterState, JsError> {
-        let iter = self.alloc_hidden_local(span)?;
-        let next = self.alloc_hidden_local(span)?;
-        let done = self.alloc_hidden_local(span)?;
+        let iter = self.alloc_hidden_locals(3, span)?;
+        let (next, done) = (iter + 1, iter + 2);
         self.emit_bool(false, done, span);
+        let ready = self.new_label();
+        self.emit_iter_jump(ExtOp::IterOpen, source, iter, ready, span);
         let mark = self.temp_mark();
-        let symbol_atom = self.atoms.intern("Symbol");
-        let symbol_idx = self.chunk_atom_idx(symbol_atom)?;
-        let global = self.alloc_temp(span)?;
-        self.emit_abx(Opcode::GetGlobalIc, global, symbol_idx, span);
-        let sym = self.alloc_temp(span)?;
-        let iter_atom = self.atoms.intern("iterator");
-        self.emit_get_prop_atom(sym, global, iter_atom, span)?;
         let method = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::GetElem, method, source, sym, span);
+        self.emit_iterator_method(method, source, SYMBOL_ITERATOR, span)?;
         self.call0_into(method, source, iter, span)?;
         self.emit_check_object(iter, span);
-        let next_atom = self.atoms.intern("next");
-        self.emit_get_prop_atom(next, iter, next_atom, span)?;
+        self.emit_get_prop_atom(next, iter, Atom::NEXT, span)?;
         self.free_temps(mark);
+        self.bind_label(ready);
         let state = IterState { iter, next, done };
         self.push_yield_cleanup(super::stmt::YieldCleanup::Iterator(state));
         Ok(state)
@@ -206,6 +201,7 @@ impl<'a> Compiler<'a> {
         let handler = self.new_label();
         let after = self.new_label();
         self.bind_label(try_start);
+        self.emit_iter_jump(ExtOp::IterStep, val_reg, iter.iter, after, span);
         let step = self.alloc_temp(span)?;
         self.call0_into(iter.next, iter.iter, step, span)?;
         self.emit_check_object(step, span);
@@ -242,6 +238,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn emit_iter_close(&mut self, iter: &IterState, span: Span) -> Result<(), JsError> {
         let skip = self.new_label();
         self.emit_jmp_if_true_label(iter.done, skip, span);
+        self.emit_iter_jump(ExtOp::IterSkipClose, iter.iter, iter.iter, skip, span);
         // A return injected at a yield still lies inside the pattern's exception guard.
         // A throwing close must not make that guard call return a second time.
         self.emit_bool(true, iter.done, span);
@@ -274,6 +271,7 @@ impl<'a> Compiler<'a> {
         let swallow = self.new_label();
         let dummy = self.alloc_hidden_local(span)?;
         self.bind_label(try_start);
+        self.emit_iter_jump(ExtOp::IterSkipClose, iter.iter, iter.iter, rethrow, span);
         let return_atom = self.atoms.intern("return");
         let ret = self.alloc_temp(span)?;
         self.emit_get_prop_atom(ret, iter.iter, return_atom, span)?;

@@ -175,6 +175,8 @@ pub fn install_all(
     super::promise::install_promise_builtins(vm);
     super::generator::install_iterator_builtins(vm);
     super::collections::install_collections_builtins(vm);
+    intrinsics.map_iterator = vm.intrinsics.map_iterator;
+    intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
     super::atomics::install_atomics_builtins(vm);
     super::disposable::install_disposable_builtins(vm);

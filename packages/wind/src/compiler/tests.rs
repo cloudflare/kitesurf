@@ -8,6 +8,7 @@ mod arguments_map;
 mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
+mod builtin_iteration;
 mod call_order;
 mod class_scope;
 mod completion;
