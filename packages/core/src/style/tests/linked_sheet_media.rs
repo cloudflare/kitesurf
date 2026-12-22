@@ -57,3 +57,44 @@ fn a_removed_link_frees_its_sheet() {
     assert_eq!(color(&dom), "rgb(0, 0, 0)");
     assert!(sheet.is_unique());
 }
+
+#[test]
+fn an_attribute_removed_in_front_of_href_leaves_the_sheet_and_its_url() {
+    let html = r#"<!DOCTYPE html><html><head>
+<link id="x" title="" media="print" rel="stylesheet" href="css/a.css">
+</head><body><p>text</p></body></html>"#;
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    assert!(dom.deliver_resource(1, b"p { color: rgb(1, 2, 3) }".to_vec()));
+    let link = query_selector_id(&dom, "link");
+    let url = "https://test.example/css/a.css";
+    let load = dom.linked_sheet_load(link);
+    for name in ["id", "title", "media"] {
+        dom.remove_attribute(link, name);
+        assert_eq!(
+            dom.linked_stylesheet_url(link).as_deref(),
+            Some(url),
+            "{name}"
+        );
+        assert_eq!(dom.linked_sheet_load(link), load, "{name}");
+    }
+    assert_eq!(color(&dom), "rgb(1, 2, 3)", "the sheet has no media now");
+    assert!(
+        !dom.deliver_resource(2, Vec::new()),
+        "nothing was requested"
+    );
+
+    // The URLs in an edited rule are relative to that of the sheet. If it were forgotten, they
+    // would be relative to the page.
+    let rule = "p { background-image: url(b.png) }".to_owned();
+    assert!(dom.set_linked_rules(link, vec![rule]));
+    dom.resolve_layout();
+    let paragraph = query_selector_id(&dom, "p");
+    let image = dom.computed_style_value(paragraph, "background-image");
+    let image = image.unwrap_or_default();
+    assert!(image.contains("https://test.example/css/b.png"), "{image}");
+
+    dom.remove_attribute(link, "href");
+    assert_eq!(dom.linked_stylesheet_url(link), None);
+    assert_eq!(dom.linked_sheet_load(link), 0);
+}

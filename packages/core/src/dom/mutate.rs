@@ -172,6 +172,11 @@ fn remove_attribute_in_order(doc: &mut WaveDoc, node_id: NodeId, qname: &QualNam
     else {
         return false;
     };
+    // A write to `href` forgets the URL that a link requested. Here the attribute only goes and
+    // comes back, and the loaded sheet still is the one from that URL.
+    let keeps_sheet = !matches!(&*qname.local, "href" | "rel" | "disabled");
+    let url = doc.dom.linked_stylesheet_url(node_id).map(str::to_owned);
+    let url = url.filter(|_| keeps_sheet);
     // Removing from the tail keeps each removal at the end, so no swap moves the prefix.
     for (q, _) in entries[target + 1..].iter().rev() {
         doc.clear_attribute_by_qname(node_id, q);
@@ -179,6 +184,9 @@ fn remove_attribute_in_order(doc: &mut WaveDoc, node_id: NodeId, qname: &QualNam
     let removed = doc.clear_attribute_by_qname(node_id, &entries[target].0);
     for (q, value) in &entries[target + 1..] {
         doc.set_attribute_by_qname(node_id, q, value);
+    }
+    if let Some(url) = url {
+        doc.dom.set_linked_stylesheet_url(node_id, &url);
     }
     if removed && qname.ns.is_empty() && &*qname.local == "disabled" {
         doc.dom.note_enabled_link(node_id);
