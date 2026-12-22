@@ -58,6 +58,9 @@ pub struct LayoutCtx<'a> {
     pub invalidate_descendant_cache: bool,
     pub cache_hits: u32,
     pub cache_misses: u32,
+    /// Fragments of the last pass and their copies. The cache follows them once, after the pass,
+    /// because looking up the entries of each one costs more than the copy.
+    pub(crate) copied: Vec<(FragmentId, FragmentId)>,
     pub oof_candidates: Vec<OofCandidate>,
     pub first_line_sources:
         rustc_hash::FxHashMap<BoxId, crate::fc::inline::first_line::FirstLineSource>,
@@ -95,6 +98,7 @@ impl<'a> LayoutCtx<'a> {
             invalidate_descendant_cache: false,
             cache_hits: 0,
             cache_misses: 0,
+            copied: Vec::new(),
             oof_candidates: Vec::new(),
             first_line_sources: rustc_hash::FxHashMap::default(),
             last_block_is_solid: false,
@@ -251,6 +255,8 @@ impl<'a> LayoutCtx<'a> {
                 self.cache_misses += 1;
             }
         }
+        #[cfg(test)]
+        LAID_OUT.with(|count| count.set(count.get() + 1));
         let is_cb = self.boxes.get(box_id).is_some_and(|b| {
             let style = self.boxes.style_by_id(b.style_id);
             let is_split_block = self.boxes.split_block_node(box_id).is_some();
@@ -445,14 +451,10 @@ impl<'a> LayoutCtx<'a> {
             return None;
         }
         let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
-        let (root, mapping) = self.fragments.copy_subtree_from(prev, prev_id)?;
+        let (root, copied) = self.fragments.copy_subtree_from(prev, prev_id)?;
         // The copy a trial layout makes is thrown away, so the entries keep the old fragments.
         if !self.suppress_cache {
-            for (old, new) in &mapping {
-                if let Some(src) = prev.get(*old) {
-                    self.cache.remap_fragment(src.box_id, *old, *new);
-                }
-            }
+            self.copied.extend(copied);
         }
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
         self.cache_hits += 1;
@@ -1001,6 +1003,7 @@ struct MarkerStrut {
 #[cfg(test)]
 thread_local! {
     pub(crate) static MARKER_STRUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAID_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn border_size(fragment: &Fragment) -> PhysicalSize {

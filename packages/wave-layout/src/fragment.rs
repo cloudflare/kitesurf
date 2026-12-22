@@ -825,6 +825,27 @@ impl FragmentTree {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+    /// Make room for a tree about as large as `other`. After a small change most of it is copied,
+    /// and growing in steps would move and hash each part of it several times.
+    pub(crate) fn reserve_like(&mut self, other: &Self) {
+        let room = |len: usize| len + len / 8;
+        self.rare.reserve(room(other.rare.len()));
+        self.lines.reserve(room(other.lines.len()));
+        self.line_items.reserve(room(other.line_items.len()));
+        self.shaped_glyphs.reserve(room(other.shaped_glyphs.len()));
+        self.alloc_order.reserve(room(other.len()));
+        self.inline_log
+            .reserve(room(other.inline_node_fragment.len()));
+        self.node_first_fragment
+            .reserve(other.node_first_fragment.len());
+        self.inline_node_fragment
+            .reserve(other.inline_node_fragment.len());
+    }
+    /// The number of fragment ids given out so far, with those of dropped fragments. Every id is
+    /// below it, so it is the length of a table by fragment.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.fragments.len()
+    }
     #[inline]
     pub fn alloc_fragment(&mut self, init: FragmentInit) -> FragmentId {
         let mut fragment = Fragment::new(init.box_id, init.node_id, init.border_rect);
@@ -2333,21 +2354,28 @@ impl LayoutCache {
         self.index.insert(key, entry_index);
         self.by_box.entry(box_id).or_default().push(hash);
     }
-    pub fn remap_fragment(&mut self, box_id: BoxId, old: FragmentId, new: FragmentId) {
-        let Some(hashes) = self.by_box.get(&box_id).cloned() else {
-            return;
-        };
+    /// End a layout pass: give copied fragments their new ids, and drop the entries that the next
+    /// pass cannot use. They would add up, because an edited text gets another width each time.
+    pub(crate) fn finish_pass(&mut self, copy_of: impl Fn(FragmentId) -> Option<FragmentId>) {
         let last_pass = self.pass.wrapping_sub(1);
-        for hash in hashes {
-            let Some(&entry_index) = self.index.get(&(box_id, hash)) else {
+        let mut unusable = Vec::new();
+        for (&key, &entry_index) in &self.index {
+            let Some(entry) = self.entries.get_mut(entry_index) else {
                 continue;
             };
-            if let Some(entry) = self.entries.get_mut(entry_index) {
-                if entry.prev_frag_id == Some(old) && entry.pass == last_pass {
-                    entry.prev_frag_id = Some(new);
-                    entry.pass = self.pass;
-                }
+            if entry.pass == self.pass {
+                continue;
             }
+            let old = entry.prev_frag_id.filter(|_| entry.pass == last_pass);
+            let Some(copy) = old.and_then(&copy_of) else {
+                unusable.push(key);
+                continue;
+            };
+            entry.prev_frag_id = Some(copy);
+            entry.pass = self.pass;
+        }
+        for key in unusable {
+            self.remove_key(key);
         }
     }
     pub fn invalidate_box(&mut self, box_id: BoxId) {
@@ -2652,14 +2680,21 @@ mod tests {
         assert!(!is_usable(&cache, 1, 7));
         assert!(is_usable(&cache, 1, 8));
 
-        cache.remap_fragment(box_id(1), fragment(3), fragment(4));
-        let named = |hash| cache.lookup(box_id(1), hash).map(|(e, _)| e.prev_frag_id);
+        cache.insert(box_id(4), old(8), None);
+        cache.finish_pass(|id| (id == fragment(3)).then(|| fragment(4)));
+        let named = |id, hash| cache.lookup(box_id(id), hash).map(|(e, _)| e.prev_frag_id);
+        assert_eq!(named(1, 7), None, "fragment 3 of an older tree");
+        assert_eq!(named(1, 8), Some(Some(fragment(4))), "copied");
         assert_eq!(
-            named(7),
+            named(4, 8),
             Some(Some(fragment(3))),
-            "fragment 3 of an older tree"
+            "laid out in this pass"
         );
-        assert_eq!(named(8), Some(Some(fragment(4))));
+        cache.invalidate_box(box_id(4));
+        cache.begin_pass();
+        cache.finish_pass(|_| None);
+        assert!(cache.is_empty(), "fragment 4 was not copied");
+        cache.insert(box_id(1), old(8), None);
         cache.begin_pass();
         cache.insert(box_id(2), old(8), None);
         cache.begin_pass();

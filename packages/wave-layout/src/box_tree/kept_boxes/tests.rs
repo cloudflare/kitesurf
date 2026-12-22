@@ -13,6 +13,8 @@ use wave_dom::element::{NamespaceId, ShadowRootMode};
 use wave_dom::Document;
 use wave_text::TextContext;
 
+mod text_edits;
+
 const BASE_CSS: &str =
     "body{margin:0;font:10px/12px Arimo} p,ul,ol{margin:0} ol{padding:0 0 0 30px}";
 

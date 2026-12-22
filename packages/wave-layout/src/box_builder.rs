@@ -63,6 +63,8 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 /// Build a CSS box tree using `fonts` for form control intrinsic sizes.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
+    #[cfg(test)]
+    TREE_BUILDS.with(|count| count.set(count.get() + 1));
     let mut tree = BoxTree::new();
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
@@ -130,6 +132,11 @@ pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -
     builder.child_stack.truncate(mark);
     builder.tree.set_root(root);
     builder.tree
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TREE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 struct Builder<'a> {
@@ -2654,18 +2661,10 @@ pub fn form_control_metadata_changed(
     doc: &Document,
     fonts: Option<&FontRegistry>,
 ) -> bool {
-    let Some(root) = tree.root() else {
-        return false;
-    };
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    for &id in tree.form_controls() {
         let Some(node) = tree.get(id) else {
             continue;
         };
-        stack.extend(tree.children(id));
-        if node.kind != BoxKind::Replaced || !tree.meta_of(node).is_form_control {
-            continue;
-        }
         let Some(nid) = node.node_id else {
             continue;
         };
