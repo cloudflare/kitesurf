@@ -883,8 +883,9 @@ impl<'a> Compiler<'a> {
                 encode_abx(Opcode::Return, 0, 0),
             ],
             upvalues: plan.descs,
-            source_span: Span::new(full_start as u32, full_end as u32),
-            text_span: Span::new(full_start as u32, full_end as u32),
+            // `shift_chunk_spans` adds the offset of the outer function to these.
+            source_span: span,
+            text_span: span,
             ..ChunkBody::default()
         };
         verify_chunk(&body).map_err(|error| PError::new(error.kind, error.message))?;

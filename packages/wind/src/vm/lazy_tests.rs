@@ -409,3 +409,12 @@ fn lazy_function_with_three_hundred_locals_sums() {
         "44850"
     );
 }
+
+#[test]
+fn a_function_inside_a_late_one_has_its_own_text() {
+    let source = "/* first */ function outer() { function inner() { return () => 1 } return inner }
+        const inner = outer(); [String(inner), String(inner())].join('|')";
+    let text = lazy_engine().eval_script(source);
+    let expected = "function inner() { return () => 1 }|() => 1";
+    assert_eq!(text.as_deref(), Ok(expected));
+}
