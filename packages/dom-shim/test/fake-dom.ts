@@ -270,6 +270,9 @@ export class FakeDom {
     this.shadowRoots.set(host, root);
     return root;
   }
+  shadowRootsIn(root: number): number[] {
+    return this.withShadowTrees(root).filter((id) => this.shadowHostId(id) >= 0);
+  }
   shadowRootId(host: number): number {
     return this.shadowRoots.get(host) ?? -1;
   }

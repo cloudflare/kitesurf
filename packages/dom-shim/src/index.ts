@@ -953,6 +953,7 @@ export {
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
 export { parseFrameDocument, wrapXmlDocument } from "./parser.js";
+export { pageNodeId } from "./registries.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,

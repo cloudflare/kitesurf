@@ -138,6 +138,9 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   const connectedElements = new WeakSet<object>();
   const queuedAttributeChanges = new WeakMap<object, unknown[][]>();
   const whenDefinedResolvers = new Map<string, Array<(elementClass: ElementClass) => void>>();
+  // Elements that a script moved into a parsed document, where they have another prototype.
+  // Their class stays the same, and so do its callbacks.
+  const movedElements = new WeakMap<object, Definition>();
   // What an element's form callbacks last heard, so that they hear of a change once.
   // Elements with nothing to hear are not in it.
   const formStates = new WeakMap<object, FormState>();
@@ -160,12 +163,15 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
   };
 
   const expectedDefinitionOf = (element: object): Definition | undefined =>
-    definitionByName(element) ?? customizedBuiltins.get(Object.getPrototypeOf(element));
+    definitionByName(element) ??
+    customizedBuiltins.get(Object.getPrototypeOf(element)) ??
+    movedElements.get(element);
 
   const upgradedDefinitionOf = (element: object): Definition | undefined => {
     const definition = expectedDefinitionOf(element);
-    if (!definition?.prototype.isPrototypeOf(element)) return undefined;
-    return failedElements.has(element) ? undefined : definition;
+    if (!definition || failedElements.has(element)) return undefined;
+    const isUpgraded = definition.prototype.isPrototypeOf(element) || movedElements.has(element);
+    return isUpgraded ? definition : undefined;
   };
 
   const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
@@ -339,6 +345,12 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
     }
   };
 
+  const queueConnection = (element: object, definition: Definition): void => {
+    connectedElements.add(element);
+    queue(element, callbackReaction(element, definition, "connectedCallback"));
+    queue(element, formStateReaction(element, definition));
+  };
+
   const connect = (element: PageElement, upgradable: boolean): void => {
     const definition = definitionOf(element);
     if (!definition) return;
@@ -347,9 +359,7 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       return;
     }
     if (failedElements.has(element) || upgradingElements.has(element)) return;
-    connectedElements.add(element);
-    queue(element, callbackReaction(element, definition, "connectedCallback"));
-    queue(element, formStateReaction(element, definition));
+    queueConnection(element, definition);
   };
 
   const queueDisconnected = (elements: readonly object[], leavingId: number): void => {
@@ -412,6 +422,17 @@ export function createCustomElementRegistry(host: CustomElementHost): CustomElem
       queueAttributeChange(element, definition, change);
     }
     if (changesFormState(element, name)) queueFormStates(element as PageElement);
+  };
+  ksInternals.releaseUpgraded = (element) => {
+    const definition = upgradedDefinitionOf(element);
+    if (definition) movedElements.set(element, definition);
+    return definition !== undefined;
+  };
+  ksInternals.queueConnected = (elements) => {
+    for (const element of elements) {
+      const definition = upgradedDefinitionOf(element);
+      if (definition) queueConnection(element, definition);
+    }
   };
   ksInternals.isAutonomousElement = (element) => {
     const definition = upgradedDefinitionOf(element);

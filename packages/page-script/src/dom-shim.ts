@@ -7,6 +7,7 @@
 export {
   buildDocument,
   isDomNode,
+  pageNodeId,
   listModelContextTools,
   stopModelContextToolWatch,
   callModelContextTool,

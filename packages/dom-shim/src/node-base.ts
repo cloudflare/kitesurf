@@ -31,6 +31,8 @@ import {
   inScriptlessDocument,
   AttrCls,
   DOCUMENT_ID,
+  activeElement,
+  setActiveElement,
 } from "./state.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
@@ -45,10 +47,13 @@ import {
 import { hasNodeIterators, runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
 import {
+  carryIsValue,
   deferReactions,
   queueAdopted,
   queueDisconnected,
   queueDisconnectedChildren,
+  queueParsedAdoption,
+  queueParsedRemoval,
   upgradeCopied,
   withCustomElementReactions,
 } from "./custom-element-reactions.js";
@@ -67,6 +72,14 @@ import {
   nodeOwnerDoc,
   formBehindProxy,
   formPageProxy,
+  inputState,
+  optionSelected,
+  parsedInputState,
+  parsedOptionSelected,
+  customShapes,
+  tablesByNodeId,
+  liveWrapper,
+  weakWrappers,
   type NodeOwnerDocument,
   syntheticParent,
   fragmentIds,
@@ -119,6 +132,8 @@ import { XML_NS, XMLNS_NS } from "./util/validation.js";
 import { HAS_NAMES, HAS_RESOURCES } from "./mutations/attached.js";
 import { bumpMutationSeq, noteParsedChange } from "./mutations/seq.js";
 import {
+  adoptScript,
+  isCreatedScript,
   mutationObserverCount,
   recordChildListMutation,
   recordCharacterDataMutation,
@@ -129,6 +144,8 @@ import {
   hasSubtreeObserver,
   registerTransientObservers,
   moveObservers,
+  releaseObservers,
+  releaseScript,
 } from "./mutations/observer.js";
 import { addListener, noteAdoptedListeners, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
@@ -498,6 +515,7 @@ function copyOneNodeAcross(
       const newId = exact
         ? destDom.createElementNS(exact[0], qualifiedName(exact))
         : destDom.createElement(name);
+      carryIsValue(sourceDom, sourceId, destDom, newId);
       if (exact && destDom === dom) recordElementName(newId, exact);
       if (!exact && name !== info.localName.toLowerCase()) noteWasmNameHoldsPrefix();
       for (const a of parsedAttrs(sourceDom, sourceId)) {
@@ -547,13 +565,6 @@ function importXmlSubtree(
   return copied;
 }
 
-// The page moves a template's content to a fragment of its own when a script first reads it, and
-// the core lists nothing under the template from then on.
-function copiedChildIds(sourceDom: DomHandle, id: number): Uint32Array {
-  const content = sourceDom === dom ? templateContentFragment.get(id) : undefined;
-  return sourceDom.childIds(content ? content._id : id);
-}
-
 // A deep copy of `sourceId`'s subtree in `destDom`. The list doubles as the work queue, so a
 // deeply nested parsed document cannot overflow the call stack.
 export function copyNodeAcross(
@@ -570,15 +581,17 @@ export function copyNodeAcross(
   const copied: CopiedNodes = [[sourceId, rootId]];
   for (let next = 0; next < copied.length; next++) {
     const [fromId, toId] = copied[next];
-    for (const childId of copiedChildIds(sourceDom, fromId)) {
+    // Once a script has read a template's content, the page has that in a fragment of its own and
+    // nothing under the template. A parsed document has it in a node that the core makes.
+    const content = sourceDom === dom ? templateContentFragment.get(fromId) : undefined;
+    const contentsId = (destDom === dom ? undefined : destDom.templateContents(toId)) ?? toId;
+    if (content) copied.push([content._id, contentsId]);
+    for (const childId of sourceDom.childIds(fromId)) {
       const copyId = copyOneNodeAcross(sourceDom, childId, destDom);
       if (copyId === null) continue;
-      destDom.appendChildNode(toId, copyId);
+      destDom.appendChildNode(content ? toId : contentsId, copyId);
       copied.push([childId, copyId]);
     }
-    // In a parsed document the children of a template belong to its content.
-    // The call moves them there, before a script can see them elsewhere.
-    if (destDom !== dom) destDom.templateContents(toId);
   }
   return copied;
 }
@@ -610,7 +623,7 @@ function parserWrapper(
 
 // Points a wrapper at the copy of its node in `dest`. The source must forget the wrapper, or the
 // adopted tree could not be freed before the parsed document.
-function rebindWrapper(
+export function rebindWrapper(
   wrapper: AdoptableNode,
   source: ParsedSource,
   sourceId: number,
@@ -631,6 +644,9 @@ function rebindWrapper(
   for (const lists of [nodeListCache, childrenCache, attributesCache]) {
     lists.delete(wrapper);
     lists.delete(behind);
+  }
+  if (source.custom?.delete(wrapper) && dest.handle !== dom) {
+    (dest.custom ??= new Set()).add(wrapper);
   }
   if (dest.handle === dom) moveObservers(wrapper, newId);
   if (dest.handle === dom && becomesLive(source.handle)) {
@@ -657,6 +673,8 @@ export function adoptIntoDom(
   const sourceId = Number(wrapper._id);
   const copied = copyNodeAcross(source.handle, sourceId, dest.handle);
   if (copied === null) return;
+  queueParsedRemoval(source, sourceId);
+  if (destOwnerDoc) queueParsedAdoption(source, sourceId, wrapper.ownerDocument, destOwnerDoc);
   // Adoption moves the node out of its old tree. Leaving it there made
   // `while (src.firstChild) dest.appendChild(src.firstChild)` loop forever.
   try {
@@ -672,9 +690,36 @@ export function adoptIntoDom(
   }
   // A select reads its options, so this waits until every one of them is a page node.
   // Wrappers that adoption leaves to the parser keep their own state.
-  for (const node of adopted) runAdoptionStep(node);
+  for (const node of adopted) {
+    adoptScript(node, node._id);
+    runAdoptionStep(node);
+  }
   const [, newId] = copied[0];
   if (parsedHandle(wrapper) === dom && wrapper instanceof NodeBase) cache.set(newId, wrapper);
+}
+
+// Takes the wrapper of a page node out of the page, with what the page's tables have for the node.
+// What they have without a wrapper gets one here, as only that can take it along.
+export function releaseWrapper(id: number): NodeBase | null {
+  for (const table of tablesByNodeId) table.delete(id);
+  const [input, option] = [inputState.get(id), optionSelected.get(id)];
+  const isStored = input !== undefined || option !== undefined || isCreatedScript(id);
+  const wrapper = liveWrapper(id) ?? (isStored ? nodeFor(id) : null);
+  if (!wrapper) return null;
+  if (input) parsedInputState.set(wrapper, input);
+  if (option) parsedOptionSelected.set(wrapper, option);
+  releaseScript(wrapper, id);
+  releaseObservers(wrapper, id);
+  const templateId = templateOfContent.get(id);
+  if (templateId !== undefined) templateContentFragment.delete(templateId);
+  templateOfContent.delete(id);
+  if (activeElement === wrapper) setActiveElement(null);
+  for (const node of [wrapper, formBehindProxy(wrapper)]) {
+    for (const table of [nodeOwnerDoc, nodeListCache, childrenCache]) table.delete(node);
+  }
+  cache.delete(id);
+  weakWrappers.delete(id);
+  return wrapper;
 }
 
 // What a parser wrapper keeps as its own properties; the live classes have getters for them.
@@ -700,7 +745,9 @@ function becomeLiveWrapper(wrapper: object, id: number): void {
   const behind = formBehindProxy(wrapper);
   for (const node of [wrapper, behind]) unregisterParsedSource(node);
   for (const key of PARSER_FIELDS) Reflect.deleteProperty(wrapper, key);
-  Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
+  const shape = customShapes.get(behind);
+  Object.setPrototypeOf(wrapper, shape?.page ?? Object.getPrototypeOf(live));
+  customShapes.delete(behind);
   Object.assign(wrapper, live);
   noteAdoptedListeners(wrapper, id);
   cache.set(id, wrapper as NodeBase);

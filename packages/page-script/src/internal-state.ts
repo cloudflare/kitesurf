@@ -268,6 +268,10 @@ export interface KitesurfInternals {
   // elements in what it removes. The elements are the upgraded ones, in tree order.
   queueDisconnected?: (elements: readonly object[], leavingId: number) => void;
   queueAdopted?: (elements: readonly object[], from: unknown, to: unknown) => void;
+  // For elements that a script moves into a parsed document. The first tells whether an element is
+  // upgraded, and keeps it so there. The second is for those that are now in the document.
+  releaseUpgraded?: (element: object) => boolean;
+  queueConnected?: (elements: readonly object[]) => void;
   // Whether the element is an instance of the class that its own name was defined with.
   // attachInternals serves no other element.
   isAutonomousElement?: (element: object) => boolean;

@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, wrapXmlDocument } from "./dom-shim.js";
+import { isDomNode, pageNodeId, wrapXmlDocument } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import { createCustomElementRegistry, type ElementNames } from "./custom-elements.ts";
@@ -2222,9 +2222,8 @@ export function installGlobals(
         target: unknown,
         forceResolve: boolean,
       ): ResizeObserverSizes => {
-        const nodeId: unknown =
-          typeof target === "object" && target !== null ? Reflect.get(target, "_id") : undefined;
-        if (typeof nodeId === "number") {
+        const nodeId = pageNodeId(target);
+        if (nodeId >= 0) {
           const resolve = forceResolve || !resizeObserverLayoutCommitted();
           try {
             const dom = resolve ? ensurePaintDom() : state.dom;
@@ -3006,9 +3005,6 @@ export function installGlobals(
       Object.defineProperty(Patched, Symbol.hasInstance, {
         value: function (this: unknown, v: unknown) {
           if (v == null) return false;
-          if (this !== Patched && !shimElementClasses.has(this as object)) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
-          }
           // The shim's own test also knows the elements of parsed documents.
           // Their prototypes are not among the page's.
           return Reflect.apply(Base[Symbol.hasInstance], this === Patched ? Base : this, [v]);

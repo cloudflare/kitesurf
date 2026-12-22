@@ -6,6 +6,7 @@
 // reflections and accessors that page elements have.
 
 import { HTML_NS } from "./constants.js";
+import { ksInternals } from "./internals.js";
 import { Element } from "./element/element.js";
 import {
   htmlParseInteger,
@@ -51,11 +52,12 @@ import {
   HTMLTableRowElement,
   HTMLTableSectionElement,
 } from "./element/table.js";
-import { parsedClasses } from "./registries.js";
+import { customShapes, formBehindProxy, parsedClasses } from "./registries.js";
 import { shareMember } from "./webidl.js";
 import type { ParsedElement } from "./parser.js";
 
 type ParsedClass = typeof ParsedElement;
+type ElementNames = Pick<ParsedElement, "localName" | "namespaceURI">;
 interface PageInterface<P extends object = object> {
   readonly prototype: P;
 }
@@ -305,6 +307,8 @@ function showInterface(target: object, page: object): void {
   }
 }
 
+const classes = new Map<object, ParsedClass>();
+
 // The page's audio and video copy the members of a media element, where the standard has them
 // inherit those.
 function parentInterface(page: PageInterface): PageInterface {
@@ -316,7 +320,7 @@ function parentInterface(page: PageInterface): PageInterface {
 // prototype, and it extends the class for the interface that the page's extends.
 function classFor(base: ParsedClass, page: PageInterface): ParsedClass {
   if (page === Element) return base;
-  const known = parsedClasses.get(page);
+  const known = classes.get(page);
   if (known) return known;
   const made = class extends classFor(base, parentInterface(page)) {};
   const { prototype } = made;
@@ -331,6 +335,7 @@ function classFor(base: ParsedClass, page: PageInterface): ParsedClass {
   for (const [name, reflection] of reflectionsOf(page.prototype)) define(name, reflection);
   for (const [owner, name, reflection] of BY_HAND) if (owner === page) define(name, reflection);
   showInterface(prototype, page.prototype);
+  classes.set(page, made);
   parsedClasses.set(page, made);
   return made;
 }
@@ -344,4 +349,35 @@ export function parsedClassFor(
 ): ParsedClass {
   if (namespaceURI !== HTML_NS) return base;
   return classFor(base, resolveElementClass(localName, namespaceURI));
+}
+
+const classPrototypes = new Map<object, object>();
+
+// A custom element that a script moves here keeps the members of its class, before those of a
+// parsed element. The prototype of the class itself leads to the page's members.
+function withClassMembers(own: object | null, page: object, members: object): object {
+  // Scripts know HTMLElement as a class over the shim's, which adds nothing for a parsed element.
+  // The interfaces extend that one.
+  const { prototype: publicBase } = Object.getPrototypeOf(HTMLAnchorElement);
+  if (own === null || own === page || own === publicBase) return members;
+  const known = classPrototypes.get(own);
+  if (known) return known;
+  const base = withClassMembers(Object.getPrototypeOf(own), page, members);
+  const made: object = Object.create(base, Object.getOwnPropertyDescriptors(own));
+  classPrototypes.set(own, made);
+  parsedClasses.set(own.constructor, { prototype: made });
+  return made;
+}
+
+// The prototype for the wrapper of a page node that a script moves into a parsed document. Only a
+// custom element needs more than the parsed class.
+export function movedPrototype(
+  wrapper: object,
+  { prototype: members }: ParsedClass,
+  { localName, namespaceURI }: ElementNames,
+): object {
+  if (!ksInternals.releaseUpgraded?.(wrapper)) return members;
+  const page: object = Object.getPrototypeOf(wrapper);
+  customShapes.set(formBehindProxy(wrapper), { page, members });
+  return withClassMembers(page, resolveElementClass(localName, namespaceURI).prototype, members);
 }

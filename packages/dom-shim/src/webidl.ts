@@ -7,7 +7,7 @@
 import type { WebIdlRuntimeInterface } from "./idl/model.js";
 import { WEBIDL_RUNTIME } from "./idl/runtime.generated.js";
 import { notSupported } from "./constants.js";
-import { detachedDocuments, formBehindProxy, hasParsedHandle } from "./registries.js";
+import { customShapes, detachedDocuments, formBehindProxy, hasParsedHandle } from "./registries.js";
 
 // A class or interface object: a constructor, so its prototype is an object.
 type InterfaceObject = Function & { readonly prototype: object };
@@ -62,10 +62,17 @@ function makeBrandCheck(proto: object, duck: boolean | undefined): BrandCheck {
   };
 }
 
+// The object that has the shim's own member of a parsed node. For a form a control can come before
+// it by its name, and for a custom element a member of its class.
+function memberHolder(node: object, name: string): object {
+  const plain = formBehindProxy(node);
+  return hasOwn.call(plain, name) ? plain : (customShapes.get(plain)?.members ?? plain);
+}
+
 // A node of a parsed document answers with its own member. The page's would look its id up in the
 // page, where another node has it, and a sanitizer calls members of Element.prototype like that.
 function parsedOperation(receiver: object, name: string): Function {
-  const member: unknown = Reflect.get(formBehindProxy(receiver), name, receiver);
+  const member: unknown = Reflect.get(memberHolder(receiver, name), name, receiver);
   if (typeof member !== "function") throw notSupported(`${name} on a node of a parsed document`);
   return member;
 }
@@ -91,7 +98,7 @@ export function shareMember(source: object, name: string, target: object): void 
 
 function setParsedMember(receiver: object, name: string, value: unknown): void {
   if (!(name in receiver)) throw notSupported(`${name} on a node of a parsed document`);
-  Reflect.set(formBehindProxy(receiver), name, value, receiver);
+  Reflect.set(memberHolder(receiver, name), name, value, receiver);
 }
 
 const ANY_RECEIVER: BrandCheck = { own: () => true, other: isNodeLike };
@@ -158,7 +165,7 @@ function brandWrapAccessor(
       if (!check.other(this)) throw new TypeError("Illegal invocation");
       if (!hasParsedHandle(this) || sharedAccessors.has(wrapped)) return fn.call(this, v);
       if (kind === "set") return setParsedMember(this, key, v);
-      return Reflect.get(formBehindProxy(this), key, this);
+      return Reflect.get(memberHolder(this, key), key, this);
     },
   };
   Object.defineProperty(wrapped, "name", {

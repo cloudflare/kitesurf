@@ -4,6 +4,7 @@
 
 // Implements page IntersectionObserver callbacks from layout geometry and task scheduling.
 
+import { pageNodeId } from "./dom-shim.js";
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import { getInternalState } from "./internal-state.js";
 import { ksEventCtors, ksGlobal, ksGlobalByKey, state } from "./state.ts";
@@ -450,10 +451,11 @@ function checkTargets(watched: Iterable<[ObserverInstance, any[]]>, resolve: boo
   for (const [observer, targets] of watched) {
     const first = measurement.ids.length;
     for (const target of targets) {
+      const id = pageNodeId(target);
       if (observer._root == null && target.ownerDocument?.defaultView == null) {
         observer._targets.set(target, null);
-      } else if (typeof target._id === "number") {
-        measurement.ids.push(target._id);
+      } else if (id >= 0) {
+        measurement.ids.push(id);
         measurement.targets.push([observer, target]);
       } else if (resolve) {
         noteEntry(observer, target, emptyEntry(observer, target));

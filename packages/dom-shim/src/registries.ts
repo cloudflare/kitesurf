@@ -68,6 +68,10 @@ export function hasLiveWrapper(nodeId: number): boolean {
   return liveWrapper(nodeId) !== undefined || liveAdoptedWrapper(nodeId) !== undefined;
 }
 
+// What other modules keep by the id of a page node. No later node gets the id, so it only matters
+// for a node that lives on elsewhere.
+export const tablesByNodeId: Array<{ delete(id: number): unknown }> = [];
+
 export function forgetNodeIds(ids: Iterable<number>): void {
   for (const id of ids) {
     weakWrappers.delete(id);
@@ -340,6 +344,9 @@ export function registerFinalizationHeld(
 export interface ParsedSource {
   readonly handle: DomHandle;
   readonly wrappers: Map<number, ParsedElement | ParsedFragment>;
+  // The custom elements of the page that scripts moved here. Only they have callbacks, and a
+  // document without one never looks for any.
+  custom?: Set<object>;
 }
 
 // A parser wrapper's source, kept off the page-visible object: page code can
@@ -368,7 +375,22 @@ export function unregisterParsedSource(node: object): void {
 
 // The classes of parsed elements, by the page interface that each stands for. Their prototypes are
 // not the page's, so `instanceof` finds a parsed element here.
-export const parsedClasses = new Map<object, typeof ParsedElement>();
+export const parsedClasses = new Map<object, { readonly prototype: object }>();
+
+// A custom element in a parsed document has the members of its class before those of a parsed
+// element. `members` are the latter, and `page` is the prototype that it had in the page.
+export const customShapes = new WeakMap<
+  object,
+  { readonly page: object; readonly members: object }
+>();
+
+// The id of a node in the page, or -1. A script can move a node into a parsed document while an
+// observer still has it, and the id that it has there is another node's in the page.
+export function pageNodeId(node: unknown): number {
+  if (typeof node !== "object" || node === null || hasParsedHandle(node)) return -1;
+  const id: unknown = Reflect.get(node, "_id");
+  return typeof id === "number" ? id : -1;
+}
 
 export const boundFromGlobal = new WeakMap<object, Function>();
 

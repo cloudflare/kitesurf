@@ -10,6 +10,7 @@ import { KsEvent, setEventCurrentTarget, setEventTarget } from "./events/event.j
 import { isEventListenerAllowed } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { dom, ksGlobal } from "./state.js";
+import { pageNodeId } from "./registries.js";
 import { ksInternals } from "./internals.js";
 
 type TaskScheduler = (fn: () => void, ms: number) => unknown;
@@ -995,7 +996,7 @@ export class KsAnimation implements Idl.Animation {
           const t = effect._timing;
           dom.waapiSetEffect(
             this._ksId,
-            nodeIdOf(effect.target),
+            Math.max(pageNodeId(effect.target), 0),
             keyframesJson(effect._keyframes),
             new Float64Array(timingArray(t)),
             t.easing,

@@ -5,9 +5,10 @@
 // Custom element callbacks and the upgrades of parsed elements wait for the end of the operation
 // that caused them, so they see the finished tree. Each element runs all of its own in one go.
 
+import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { ELEMENT_NODE } from "./constants.js";
 import { ksInternals } from "./internals.js";
-import { hasParsedHandle, liveWrapper } from "./registries.js";
+import { hasParsedHandle, liveWrapper, type ParsedSource } from "./registries.js";
 import { dom, inScriptlessDocument } from "./state.js";
 
 type Reaction = () => void;
@@ -131,6 +132,13 @@ export function setIsValue(id: number, is: string): void {
   dom.setIsValue(id, is);
 }
 
+// A node that moves into another document is a copy to the core, made from its name and attributes.
+// The value is in neither.
+export function carryIsValue(from: DomHandle, fromId: number, to: DomHandle, toId: number): void {
+  const is = hasIsValues ? from.isValue(fromId) : undefined;
+  if (is !== undefined) to.setIsValue(toId, is);
+}
+
 interface CopiedElement {
   readonly _id: number;
   readonly localName: string;
@@ -187,4 +195,32 @@ export function queueAdopted(node: TreeNode, from: object | null, to: object): v
   const hook = ksInternals.queueAdopted;
   if (!hook || from === to || !(node._id >= 0)) return;
   attempt(() => hook(wrappedCandidates(node._id), from, to));
+}
+
+// The page's custom elements in a parsed document, from a node down. The walks above only know the
+// nodes of the page.
+function customUnder({ handle, custom }: ParsedSource, rootId: number): object[] {
+  const isUnder = (element: object): boolean =>
+    handle.isInclusiveAncestor(rootId, Number(Reflect.get(element, "_id")));
+  return Array.from(custom ?? []).filter(isUnder);
+}
+
+export function queueParsedRemoval(source: ParsedSource, rootId: number): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueDisconnected?.(customUnder(source, rootId), rootId));
+}
+
+export function queueParsedAdoption(
+  source: ParsedSource,
+  rootId: number,
+  from: unknown,
+  to: object,
+): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueAdopted?.(customUnder(source, rootId), from, to));
+}
+
+export function queueParsedInsertion(source: ParsedSource, rootId: number): void {
+  if (!source.custom) return;
+  attempt(() => ksInternals.queueConnected?.(customUnder(source, rootId)));
 }

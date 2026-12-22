@@ -7,9 +7,18 @@
 
 import type { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, nodeFor, pageUrl, opts, withNamedAccess } from "./state.js";
+import {
+  deferReactions,
+  queueAdopted,
+  queueParsedInsertion,
+  queueParsedRemoval,
+} from "./custom-element-reactions.js";
 import { noteParsedChange } from "./mutations/seq.js";
 import {
+  attrInstances,
   childrenCache,
+  customShapes,
+  formBehindProxy,
   hasParsedHandle,
   liveAdoptedWrapper,
   nodeListCache,
@@ -20,6 +29,7 @@ import {
   parsedSource,
   registerFinalizationHeld,
   registerParsedSource,
+  templateOfContent,
   weakSetContains,
   weakSetInsert,
   type ParsedSource,
@@ -60,7 +70,7 @@ import {
 } from "./collections.js";
 import { installIdlHandlersOn } from "./element/event-handlers.js";
 import { copyControlState } from "./element/forms/input-state.js";
-import { parsedClassFor } from "./parsed-elements.js";
+import { movedPrototype, parsedClassFor } from "./parsed-elements.js";
 import { RangeImpl } from "./range.js";
 import { isInclusiveAncestor, runIteratorPreRemove } from "./traversal.js";
 import {
@@ -68,11 +78,15 @@ import {
   assertCanHaveChildren,
   compareDocumentPosition,
   copyNodeAcross,
+  dropUnwrappedSubtree,
   isEqualNode,
   KEYED_BY_OBJECT,
   KsEventTarget,
   nodeHandle,
+  pageSource,
   parsedAttrs,
+  rebindWrapper,
+  releaseWrapper,
   usableBaseURL,
   type AdoptableNode,
   type NodeBase,
@@ -283,8 +297,67 @@ function runParsedQuery<T>(selectorArg: unknown, none: T, query: (selector: stri
   }
 }
 
-// Moves `child` out of its tree into `source` and returns its id there. A page wrapper's class only
-// works on the page, so it keeps the removed original and the parsed document gets a copy.
+// Turns the wrapper of a page node into that of its copy in a parsed document. What goes by the
+// object stays with it: its listeners, and what the page has stored on it.
+function takeWrapper(
+  wrapper: NodeBase,
+  source: ParsedSource,
+  id: number,
+  ownerDoc: ParsedOwnerDocumentValue,
+): void {
+  const { nodeType, nodeName } = wrapper;
+  const isFragment = nodeType === DOCUMENT_FRAGMENT_NODE;
+  const names = isFragment
+    ? { nodeType, nodeName, parentNode: null }
+    : namesOf(source.handle, id, ownerDoc);
+  const prototype =
+    "localName" in names
+      ? movedPrototype(wrapper, classOf(names), names)
+      : ParsedFragment.prototype;
+  const element = wrapper as Element;
+  for (const attribute of attrInstances.get(element)?.values() ?? []) {
+    Object.setPrototypeOf(attribute, ParsedAttr.prototype);
+  }
+  attrInstances.delete(element);
+  Object.setPrototypeOf(wrapper, prototype);
+  // Defined and not assigned, because a CDATA section of the page has its nodeType as a property
+  // that is read-only.
+  const fields = { ...names, _id: id, ownerDocument: ownerDoc };
+  Object.defineProperties(wrapper, Object.getOwnPropertyDescriptors(fields));
+  const behind = formBehindProxy(wrapper);
+  for (const node of [wrapper, behind]) registerParsedSource(node, source);
+  if (customShapes.has(behind)) (source.custom ??= new Set()).add(wrapper);
+  const taken: object = wrapper;
+  source.wrappers.set(id, taken as ParsedElement);
+}
+
+// Moves a page node that has no parent, with its subtree, and frees its nodes in the page. A shadow
+// tree cannot come along, so a subtree with one is only copied.
+function takeFromPage(
+  source: ParsedSource,
+  node: NodeBase,
+  ownerDoc: ParsedOwnerDocumentValue,
+): number | undefined {
+  const isCopied = dom.shadowRootsIn(node._id).length > 0;
+  if (ownerDoc && !isCopied) queueAdopted(node, node.ownerDocument, ownerDoc);
+  const copied = copyNodeAcross(dom, node._id, source.handle);
+  if (!copied || isCopied) return copied?.[0][1];
+  // The page has the content that a script has read of a template in a tree of its own, apart from
+  // the node.
+  const contents = copied.filter(([pageId]) => templateOfContent.has(pageId));
+  const roots = [copied[0], ...contents];
+  for (const [pageId, id] of copied) {
+    const adopted = liveAdoptedWrapper(pageId);
+    if (adopted) rebindWrapper(adopted, pageSource(), pageId, source, id, ownerDoc);
+    const wrapper = releaseWrapper(pageId);
+    if (wrapper) takeWrapper(wrapper, source, id, ownerDoc);
+  }
+  for (const [pageId] of roots) dropUnwrappedSubtree(pageId);
+  return copied[0][1];
+}
+
+// Moves `child` out of its tree into `source` and returns its id there. A page node leaves the page
+// like any that is removed, and then changes its document.
 function moveIntoParsed(
   source: ParsedSource,
   child: AdoptableNode,
@@ -301,12 +374,14 @@ function moveIntoParsed(
     const parent = isParserWrapper ? nodeFor(dom.parentId(node._id)) : node.parentNode;
     parent?.removeChild(node);
   }
-  if (!isParserWrapper) {
-    const copied = copyNodeAcross(dom, child._id, source.handle);
-    if (copied) return copied[0][1];
-  } else {
+  if (isParserWrapper) {
     adoptIntoDom(source, child, ownerDoc);
     if (parsedSource(child) === source) return child._id;
+  } else {
+    // SAFETY: a wrapper without a parsed handle is one of the page.
+    // The check above left out what has no id there.
+    const id = takeFromPage(source, child as NodeBase, ownerDoc);
+    if (id !== undefined) return id;
   }
   throw notSupported("appendChild: this node cannot move between documents");
 }
@@ -505,6 +580,7 @@ function assertCanInsert(
 function removeParsed(child: ParsedElement): void {
   const { source, id } = changeablePlaceOf(child);
   runIteratorPreRemove(asNode(child));
+  queueParsedRemoval(source, id);
   source.handle.removeNode(id);
   noteParsedChange();
 }
@@ -516,11 +592,16 @@ function placeParsed(
 ): void {
   const { source, id, ownerDoc } = changeablePlaceOf(parent);
   for (const node of nodesToInsert(child)) {
-    if (parsedHandle(node) && node.parentNode) runIteratorPreRemove(asNode(node));
+    const from = parsedSource(node);
+    if (from && node.parentNode) {
+      runIteratorPreRemove(asNode(node));
+      queueParsedRemoval(from, Number(node._id));
+    }
     const nodeId = moveIntoParsed(source, node, ownerDoc);
     source.handle.insertBeforeNode(id, nodeId, before ? before._id : 0);
     if (parsedHandle(node)) node.ownerDocument = ownerDoc;
     noteParsedChange();
+    if (source.custom && parent.isConnected) queueParsedInsertion(source, nodeId);
   }
 }
 
@@ -1610,8 +1691,6 @@ class ParsedDocument extends ParsedTreeNode {
     copyControls(node, copy, Boolean(deep));
     return copy;
   }
-  // A node of the page gets a new wrapper here, so the page has to use what this returns.
-  // Nodes of parsed documents keep theirs.
   adoptNode(node: unknown): ParsedElement | ParsedFragment {
     if (!isParsedNamespaceNode(node)) throw new TypeError("adoptNode: argument is not a Node");
     if (node.nodeType === DOCUMENT_NODE) {
@@ -1664,6 +1743,25 @@ class ParsedDocument extends ParsedTreeNode {
     return impl;
   }
 }
+
+// Each of these is one operation for the callbacks of custom elements, which scripts can move here
+// from the page.
+deferReactions(ParsedTreeNode.prototype, [
+  "append",
+  "appendChild",
+  "insertBefore",
+  "prepend",
+  "removeChild",
+  "replaceChild",
+  "replaceChildren",
+]);
+deferReactions(ParsedElement.prototype, [
+  "after",
+  "before",
+  "insertAdjacentElement",
+  "remove",
+  "replaceWith",
+]);
 
 // A handler is a listener that the wrapper holds, so it moves into the page with it. An attribute
 // of the markup makes none here, as a parsed document runs no scripts.

@@ -238,6 +238,15 @@ function parsedRegistrations(target: object): ObserverRegistration[] | undefined
   return registrations;
 }
 
+// For a page node that moves into a parsed document. From there on its id must not match one of the
+// page.
+export function releaseObservers(node: object, nodeId: number): void {
+  const own = mutationObservers.filter((entry) => entry.targetId === nodeId);
+  if (own.length === 0) return;
+  for (const entry of own) entry.targetId = NO_PAGE_NODE;
+  parsedTargets.set(node, own);
+}
+
 export function moveObservers(adopted: object, nodeId: number): void {
   if (mutationObservers.length === 0) return;
   for (const entry of parsedTargets.get(adopted) ?? []) entry.targetId = nodeId;
@@ -560,6 +569,30 @@ export function markWrittenScript(id: number): void {
   if (id < 0) return;
   runtimeCreatedScriptIds.add(id);
   writtenScriptIds.add(id);
+}
+
+// A script that the page made runs when it first gets into the page, also by way of a parsed
+// document. One that the parser made there never runs.
+const releasedScripts = new WeakMap<object, { hasRun: boolean; isAsync: boolean }>();
+
+export function isCreatedScript(id: number): boolean {
+  return runtimeCreatedScriptIds.has(id);
+}
+
+export function releaseScript(node: object, id: number): void {
+  const isAsync = forceAsyncScriptIds.delete(id);
+  const hasRun = executedScriptIds.delete(id);
+  writtenScriptIds.delete(id);
+  if (runtimeCreatedScriptIds.delete(id)) releasedScripts.set(node, { hasRun, isAsync });
+}
+
+export function adoptScript(node: object, id: number): void {
+  const released = releasedScripts.get(node);
+  if (!released) return;
+  releasedScripts.delete(node);
+  runtimeCreatedScriptIds.add(id);
+  if (released.hasRun) executedScriptIds.add(id);
+  if (released.isAsync) forceAsyncScriptIds.add(id);
 }
 
 export function copyScriptStartedFlag(src: LinkishNode, clone: LinkishNode): void {

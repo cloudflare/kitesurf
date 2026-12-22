@@ -5,7 +5,7 @@
 // Converts image and stylesheet resource results into DOM load and error events.
 
 import { dom, pageUrl, elementFor, liveDocument } from "../state.js";
-import { linkLoadFired } from "../registries.js";
+import { linkLoadFired, tablesByNodeId } from "../registries.js";
 import { KsEvent } from "../events/event.js";
 import { installAttrEventHandler } from "./event-handlers.js";
 import type { Element } from "./element.js";
@@ -25,6 +25,7 @@ const pendingImageReloads = new Set<number>();
 
 // Advancing on every src/srcset write rejects queued results from older requests.
 const imageRequestGen = new Map<number, number>();
+tablesByNodeId.push(imageLoadResults, pendingImageReloads, imageRequestGen);
 function bumpImageRequestGen(id: number) {
   const next = (imageRequestGen.get(id) || 0) + 1;
   imageRequestGen.set(id, next);
@@ -127,12 +128,7 @@ function invalidateImageLoadStateFor(el: HTMLImageElement): void {
       }
     } catch {}
     const srcUnusable = src === null || src === "" || !isFetchableImageUrl(resolveImageUrl(src));
-    if (
-      srcUnusable &&
-      srcset !== null &&
-      srcset !== "" &&
-      srcsetHasNoFetchableCandidate(srcset)
-    ) {
+    if (srcUnusable && srcset !== null && srcset !== "" && srcsetHasNoFetchableCandidate(srcset)) {
       pendingImageReloads.delete(id);
       queueImageTerminalEvent(id, gen);
       return;
