@@ -2712,6 +2712,26 @@ mod tests {
     }
 
     #[test]
+    fn a_flex_container_sized_by_its_parent_applies_its_own_height_and_limits_once() {
+        let check = check_nested_percentage_height;
+        for direction in ["row", "column"] {
+            let flex = format!("display:flex;flex-direction:{direction}");
+            let half = [210.0, 200.0, 100.0];
+            check(&format!("{flex};height:50%"), "height:100%", half);
+            check(&format!("{flex};max-height:50%"), "height:100%", half);
+            let tall = [510.0, 500.0, 250.0];
+            check(&format!("{flex};min-height:125%"), "height:100%", tall);
+        }
+        check("display:flex;max-height:50%", "", [210.0, 200.0, 100.0]);
+        check("display:flex;min-height:125%", "", [510.0, 500.0, 250.0]);
+
+        let column = "display:flex;flex-direction:column";
+        check(column, "display:flex;height:50%", [200.0, 190.0, 95.0]);
+        let shrunk = "display:flex;height:250px;min-height:0";
+        check(column, shrunk, [510.0, 380.0, 190.0]);
+    }
+
+    #[test]
     fn items_of_a_nested_flex_row_that_do_not_stretch_keep_their_natural_size() {
         let natural = [610.0, 600.0, 300.0];
         let start = "height:100%;align-items:start";
