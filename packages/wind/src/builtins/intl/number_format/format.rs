@@ -191,8 +191,9 @@ pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<
         return parts;
     }
     let negative = parsed.negative;
+    let original_approx = parsed.approx.abs();
     let mut working_dec = parsed.dec.clone();
-    let mut working_approx = parsed.approx.abs();
+    let mut working_approx = original_approx;
     let mut prefix: Vec<(String, String)> = Vec::new();
     let mut suffix: Vec<(String, String)> = Vec::new();
     let mut notation_parts: Vec<(String, String)> = Vec::new();
@@ -220,12 +221,22 @@ pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<
         if language == "de" {
             if config.compact_display == "long" {
                 let exponent = ((working_approx.log10() / 3.0).floor() as i32 * 3).clamp(3, 12);
+                let scaled_value = original_approx / 10f64.powi(exponent);
                 working_approx /= 10f64.powi(exponent);
                 working_dec.point -= exponent;
+                let category = super::super::misc::plural_operands::select_default(
+                    &config.locale,
+                    "cardinal",
+                    scaled_value,
+                );
+                let singular = category == "one";
                 let long = match exponent {
                     3 => "Tausend",
+                    6 if singular => "Million",
                     6 => "Millionen",
+                    9 if singular => "Milliarde",
                     9 => "Milliarden",
+                    _ if singular => "Billion",
                     _ => "Billionen",
                 };
                 suffix.push(("literal".to_owned(), " ".to_owned()));
@@ -396,7 +407,8 @@ pub(super) fn format_parsed_parts(config: &Config, parsed: &ParsedValue) -> Vec<
             before_sign = before;
             suffix.extend(unit_suffix);
         } else {
-            let (unit_text, space) = unit_display_text(config, parsed.approx.abs() == 1.0);
+            let category = plural_category(config, original_approx);
+            let (unit_text, space) = unit_display_text(config, category == "one");
             if space {
                 suffix.push(("literal".to_owned(), " ".to_owned()));
             }
@@ -521,6 +533,29 @@ fn currency_display_text(config: &Config) -> (String, bool) {
     };
     (symbol.to_owned(), false)
 }
+fn plural_category(config: &Config, value: f64) -> &'static str {
+    let compact_auto = config.notation == "compact"
+        && config.min_sig == 0
+        && config.max_sig == 0
+        && config.min_frac == 0
+        && config.max_frac == 3
+        && config.rounding_priority == "auto"
+        && config.rounding_increment == 1;
+    let options = super::super::misc::plural_operands::OperandOptions {
+        notation: &config.notation,
+        min_frac: config.min_frac,
+        max_frac: config.max_frac,
+        min_sig: config.min_sig,
+        max_sig: config.max_sig,
+        rounding_increment: config.rounding_increment,
+        rounding_mode: &config.rounding_mode,
+        rounding_priority: &config.rounding_priority,
+        trailing_zero: &config.trailing_zero,
+        compact_auto,
+    };
+    super::super::misc::plural_operands::select(&config.locale, "cardinal", value, &options)
+}
+
 fn unit_display_text(config: &Config, one: bool) -> (String, bool) {
     let plural = |name: &str| -> String {
         if one {

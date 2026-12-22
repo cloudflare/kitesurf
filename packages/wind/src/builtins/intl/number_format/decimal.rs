@@ -14,11 +14,11 @@ pub(super) fn zero_decimal() -> Decimal {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Decimal {
-    pub(super) digits: Vec<u8>,
-    pub(super) point: i32,
+pub(in crate::builtins::intl) struct Decimal {
+    pub(in crate::builtins::intl) digits: Vec<u8>,
+    pub(in crate::builtins::intl) point: i32,
 }
-pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
+pub(in crate::builtins::intl) fn parse_decimal_text(text: &str) -> Option<Decimal> {
     let text = text.trim();
     let rest = text
         .strip_prefix('-')
@@ -57,7 +57,12 @@ pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
     }
     Some(Decimal { digits, point })
 }
-fn round_decimal(dec: &mut Decimal, keep: i32, mode: &str, positive: bool) {
+pub(in crate::builtins::intl) fn round_decimal(
+    dec: &mut Decimal,
+    keep: i32,
+    mode: &str,
+    positive: bool,
+) {
     if dec.digits.len() == 1 && dec.digits[0] == 0 {
         return;
     }
@@ -159,7 +164,7 @@ pub(super) fn format_number_parts(
                 }
             }
             "lessPrecision" => {
-                if sig <= frac {
+                if sig < frac {
                     (Some(sig), true)
                 } else {
                     (Some(frac), false)
@@ -328,7 +333,7 @@ fn decimal_scaled_int(dec: &Decimal, max_frac: u32) -> Option<i128> {
     }
     text.parse::<i128>().ok()
 }
-fn quantize_increment(
+pub(in crate::builtins::intl) fn quantize_increment(
     dec: &mut Decimal,
     increment: u32,
     max_frac: u32,

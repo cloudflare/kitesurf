@@ -4,7 +4,7 @@
 
 //! `Intl.NumberFormat`, `format`, `formatToParts`, and `formatRange`.
 
-mod decimal;
+pub(in crate::builtins::intl) mod decimal;
 mod duration;
 mod format;
 #[cfg(test)]

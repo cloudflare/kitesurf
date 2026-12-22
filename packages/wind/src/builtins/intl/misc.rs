@@ -10,7 +10,9 @@ mod display_names;
 mod duration;
 mod list_format;
 mod locale_data;
-mod plural_rules;
+mod plural_data;
+pub(in crate::builtins::intl) mod plural_operands;
+pub(in crate::builtins::intl) mod plural_rules;
 mod relative_time_format;
 mod segmenter;
 

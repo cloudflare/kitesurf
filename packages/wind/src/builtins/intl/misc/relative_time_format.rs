@@ -109,21 +109,6 @@ fn relative_style_unit(unit: &str, plural: bool, style: &str) -> &'static str {
         }
     }
 }
-fn polish_category(number: f64) -> &'static str {
-    if number.fract() != 0.0 {
-        return "other";
-    }
-    let n = number.abs().trunc() as i64;
-    let mod10 = n % 10;
-    let mod100 = n % 100;
-    if n == 1 {
-        "one"
-    } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
-        "few"
-    } else {
-        "many"
-    }
-}
 fn polish_relative_unit(unit: &str, category: &str, style: &str) -> &'static str {
     if style == "long" {
         match (unit, category) {
@@ -224,7 +209,6 @@ fn relative_parts(
     let numeric = config.get(2).map(String::as_str).unwrap_or("always");
     let style = config.get(1).map(String::as_str).unwrap_or("long");
     let abs = number.abs();
-    let plural = abs != 1.0;
     if numeric == "auto" && (abs == 0.0 || abs == 1.0) {
         let phrase = match (unit, abs == 0.0, number.is_sign_negative()) {
             ("year", true, _) => Some("this year"),
@@ -268,8 +252,9 @@ fn relative_parts(
     };
     let number_parts = format_parts_for(vm, host, &spec, Value::from_number(abs))?;
     let negative = number.is_sign_negative();
+    let category = super::plural_operands::select_default(locale, "cardinal", number);
+    let plural = category != "one";
     let (prefix_text, suffix_text) = if language == "pl" {
-        let category = polish_category(number);
         let unit_text = polish_relative_unit(unit, category, style);
         (
             if negative {

@@ -10,6 +10,8 @@ use super::super::{
     join_fields, make_array_owned, new_object, object_proto, options_object, receiver_for_call,
     set_data_prop,
 };
+use super::plural_data::{categories_into as ruleset_categories, ruleset_id};
+use super::plural_operands::{OperandOptions, select as select_plural};
 use super::{split_state, supported_locales_of_common};
 use crate::builtins::{R, arg, err, sval, to_num, with_roots};
 use crate::error::ErrorKind;
@@ -131,6 +133,8 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     } else {
         String::new()
     };
+    let compact_auto = if compact_rounding { "1" } else { "0" };
+    let ruleset = ruleset_id(&locale, &kind).to_string();
     let state = join_fields(&[
         locale,
         kind,
@@ -139,85 +143,51 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
         format!("{min_frac}:{max_frac}:{min_sig}:{max_sig}"),
         format!("{rounding_increment}:{rounding_mode}:{rounding_priority}:{trailing}"),
         compact,
+        compact_auto.to_owned(),
+        ruleset,
     ]);
     finish_instance(vm, receiver, BRAND_PLURAL_RULES, &state)
 }
-fn plural_categories(locale: &str, kind: &str) -> Vec<&'static str> {
-    let language = locale.split('-').next().unwrap_or("en");
-    if kind == "ordinal" {
-        return match language {
-            "en" | "fa" => vec!["one", "two", "few", "other"],
-            "fr" => vec!["one", "other"],
-            _ => vec!["other"],
-        };
-    }
-    match language {
-        "ar" => vec!["zero", "one", "two", "few", "many", "other"],
-        "fr" => vec!["one", "many", "other"],
-        "gv" => vec!["one", "two", "few", "many", "other"],
-        "ko" => vec!["other"],
-        "sl" => vec!["one", "two", "few", "other"],
-        _ => vec!["one", "other"],
+fn operand_options(fields: &[String]) -> OperandOptions<'_> {
+    let digits = fields.get(4).map(String::as_str).unwrap_or("0:3:0:0");
+    let d: Vec<&str> = digits.split(':').collect();
+    let min_frac = d.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let max_frac = d.get(1).and_then(|v| v.parse().ok()).unwrap_or(3);
+    let min_sig = d.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let max_sig = d.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let rounding = fields
+        .get(5)
+        .map(String::as_str)
+        .unwrap_or("1:halfExpand:auto:auto");
+    let r: Vec<&str> = rounding.split(':').collect();
+    let rounding_increment = r.first().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let rounding_mode = r.get(1).copied().unwrap_or("halfExpand");
+    let rounding_priority = r.get(2).copied().unwrap_or("auto");
+    let trailing_zero = r.get(3).copied().unwrap_or("auto");
+    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
+    let compact_auto = fields.get(7).is_some_and(|value| value == "1");
+    OperandOptions {
+        notation,
+        min_frac,
+        max_frac,
+        min_sig,
+        max_sig,
+        rounding_increment,
+        rounding_mode,
+        rounding_priority,
+        trailing_zero,
+        compact_auto,
     }
 }
-fn plural_select(kind: &str, locale: &str, notation: &str, number: f64) -> &'static str {
-    if number.is_nan() || number.is_infinite() {
-        return "other";
-    }
-    let lang = locale.split('-').next().unwrap_or("en");
-    if lang == "fr" {
-        if kind == "cardinal" {
-            if notation == "compact" {
-                let abs = number.abs();
-                let exponent = if abs >= 1.0 {
-                    (abs.log10().floor() as i32 / 3) * 3
-                } else {
-                    -1
-                };
-                if exponent >= 6 {
-                    return "many";
-                }
-            } else if number != 0.0 && number.fract() == 0.0 {
-                let n = number.abs() as i64;
-                if n % 1_000_000 == 0 {
-                    return "many";
-                }
-            }
-            let truncated = number.abs().floor();
-            return if truncated == 0.0 || truncated == 1.0 {
-                "one"
-            } else {
-                "other"
-            };
-        }
-        return if number == 1.0 { "one" } else { "other" };
-    }
-    if lang != "en" && lang != "fa" {
-        return if number == 1.0 { "one" } else { "other" };
-    }
-    if kind == "ordinal" {
-        let n = number.abs().trunc() as i64;
-        let mod10 = n % 10;
-        let mod100 = n % 100;
-        if mod10 == 1 && mod100 != 11 {
-            return "one";
-        } else if mod10 == 2 && mod100 != 12 {
-            return "two";
-        } else if mod10 == 3 && mod100 != 13 {
-            return "few";
-        }
-        return "other";
-    }
-    if number == 1.0 { "one" } else { "other" }
-}
+
 fn plural_select_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_PLURAL_RULES)?;
     let fields = split_state(&state);
     let number = to_num(vm, host, arg(args, 0))?;
     let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
     let locale = fields.first().map(String::as_str).unwrap_or("en");
-    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
-    let category = plural_select(kind, locale, notation, number);
+    let options = operand_options(&fields);
+    let category = select_plural(locale, kind, number, &options);
     Ok(sval(vm, category))
 }
 fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -233,20 +203,12 @@ fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value])
     if start.is_nan() || end.is_nan() {
         return Err(err(ErrorKind::RangeError, "selectRange cannot accept NaN"));
     }
-    let (lo, hi) = if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    };
     let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
     let locale = fields.first().map(String::as_str).unwrap_or("en");
-    let notation = fields.get(2).map(String::as_str).unwrap_or("standard");
-    let category =
-        if plural_select(kind, locale, notation, lo) == plural_select(kind, locale, notation, hi) {
-            plural_select(kind, locale, notation, hi)
-        } else {
-            "other"
-        };
+    let options = operand_options(&fields);
+    let start_category = select_plural(locale, kind, start, &options);
+    let end_category = select_plural(locale, kind, end, &options);
+    let category = super::plural_data::select_range(locale, start_category, end_category);
     Ok(sval(vm, category))
 }
 fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
@@ -317,10 +279,14 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
                 Value::from_i32(d.get(1).and_then(|v| v.parse().ok()).unwrap_or(3)),
             )?;
         }
-        let categories = plural_categories(
-            fields.first().map(String::as_str).unwrap_or("en"),
-            fields.get(1).map(String::as_str).unwrap_or("cardinal"),
-        );
+        let locale = fields.first().map(String::as_str).unwrap_or("en");
+        let kind = fields.get(1).map(String::as_str).unwrap_or("cardinal");
+        let ruleset = fields
+            .get(8)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| ruleset_id(locale, kind));
+        let mut categories = Vec::new();
+        ruleset_categories(ruleset, &mut categories);
         let mut values = Vec::with_capacity(categories.len());
         for category in categories {
             let value = sval(vm, category);
@@ -372,4 +338,98 @@ pub(in super::super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
         1,
     );
     super::super::define_to_string_tag(vm, proto, "Intl.PluralRules");
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn plural_rules_match_cldr_categories_and_ranges() {
+        assert_eq!(
+            eval(
+                "(function(){var v=[0,1,2,3,5,11,21,1.5];return v.map(function(n){return new Intl.PluralRules('ru').select(n)}).join(',')})()"
+            ),
+            "many,one,few,few,many,many,one,other"
+        );
+        assert_eq!(
+            eval(
+                "(function(){return ['ru','en','ar','fr','pt-PT'].map(function(l){return l+':'+new Intl.PluralRules(l).resolvedOptions().pluralCategories.join('+')}).join('|')})()"
+            ),
+            "ru:one+few+many+other|en:one+other|ar:zero+one+two+few+many+other|fr:one+many+other|pt-PT:one+many+other"
+        );
+        assert_eq!(
+            eval(
+                "(function(){return new Intl.PluralRules('en',{type:'ordinal'}).resolvedOptions().pluralCategories.join('+')})()"
+            ),
+            "one+two+few+other"
+        );
+        assert_eq!(
+            eval(
+                "(function(){var p=new Intl.PluralRules('ru');return [p.selectRange(1,2),p.selectRange(2,1),p.selectRange(1,1),new Intl.PluralRules('en').selectRange(1,1),new Intl.PluralRules('en',{type:'ordinal'}).selectRange(1,2)].join('|')})()"
+            ),
+            "few|one|one|other|other"
+        );
+    }
+
+    #[test]
+    fn plural_rules_operands_follow_number_format_options() {
+        let cases = [
+            (
+                "(function(){var p=new Intl.PluralRules('ru',{minimumFractionDigits:1});return [1,1.5,2].map(function(n){return p.select(n)}).join(',')})()",
+                "other,other,other",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('ru',{minimumSignificantDigits:3});return [1,10,100].map(function(n){return p.select(n)}).join(',')})()",
+                "other,other,many",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('ru',{trailingZeroDisplay:'stripIfInteger',minimumFractionDigits:2});return [1,1.5,2].map(function(n){return p.select(n)}).join(',')})()",
+                "one,other,few",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('en',{type:'ordinal',maximumFractionDigits:0});return [1.1,2.2,3.3].map(function(n){return p.select(n)}).join(',')})()",
+                "one,two,few",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('ru',{notation:'scientific',maximumFractionDigits:0});return [9.9,99.9,0.99,0.099].map(function(n){return p.select(n)}).join(',')})()",
+                "many,many,one,other",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('fr',{notation:'compact'});return [999,999.5,999500,1000000].map(function(n){return p.select(n)}).join(',')})()",
+                "other,other,many,many",
+            ),
+            (
+                "(function(){var p=new Intl.PluralRules('ru',{roundingPriority:'lessPrecision',minimumFractionDigits:1,maximumFractionDigits:1,maximumSignificantDigits:2});return [1,1.2,12.34].map(function(n){return p.select(n)}).join(',')})()",
+                "other,other,many",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn plural_rules_feed_consumers() {
+        assert_eq!(
+            eval(
+                "(function(){return new Intl.RelativeTimeFormat('pl',{numeric:'always'}).format(21,'second')+'|'+new Intl.RelativeTimeFormat('pl',{numeric:'always'}).format(5,'second')})()"
+            ),
+            "za 21 sekund|za 5 sekund"
+        );
+        assert_eq!(
+            eval(
+                "(function(){return new Intl.NumberFormat('de',{notation:'compact',compactDisplay:'long'}).format(1000000)+'|'+new Intl.NumberFormat('de',{notation:'compact',compactDisplay:'long'}).format(2000000)})()"
+            ),
+            "1 Million|2 Millionen"
+        );
+        assert_eq!(
+            eval(
+                "(function(){return new Intl.NumberFormat('en',{style:'unit',unit:'meter',unitDisplay:'long'}).format(1)+'|'+new Intl.NumberFormat('en',{style:'unit',unit:'meter',unitDisplay:'long'}).format(2)})()"
+            ),
+            "1 meter|2 meters"
+        );
+    }
 }
