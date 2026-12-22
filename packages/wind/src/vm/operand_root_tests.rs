@@ -22,7 +22,7 @@ fn run_dropping_x(x: &str, converted: &str, expr: &str) -> String {
         function churn() {{ var big = 'w'.repeat(1048576), j; for (var i = 0; i < 64; i++) \
             {{ j = 'a' + i; j = -BigInt(i) - 1n; j = {{}}; }} }} \
         function run() {{ var x; function hit() {{ x = 0; churn(); return {converted}; }} \
-            var o = {{ valueOf: hit }}; \
+            var o = {{ valueOf: hit }}; var k = {{ toString: hit }}; \
             var F = Object.defineProperty(Math.max, 'prototype', {{ get: hit }}); \
             x = {x}; pad(1, 2, 3, 4, 5, 6, 7, 8); return {expr}; }} run()"
     );
@@ -46,6 +46,7 @@ fn operand_root_survives_user_code_that_drops_its_variable() {
         (big, "2n", "o * x", "2361183241434822606850"),
         (big, "3n", "o & x", "1"),
         ("Object.create(P)", "P", "x instanceof F", "true"),
+        ("Object.create(P)", "'toString'", "k in x", "true"),
     ] {
         let actual = run_dropping_x(x, converted, expr);
         if actual != expected {
@@ -154,4 +155,60 @@ fn operand_root_keeps_an_equality_operand_across_a_collection() {
         let equal = ops::loose_eq(&mut vm, &mut host, left, right);
         assert_eq!(equal.ok(), Some(true), "object left: {object_left}");
     }
+}
+
+struct RootedInstanceHost {
+    proto: Value,
+}
+
+impl HostHooks<Vm> for RootedInstanceHost {
+    fn host_instanceof(
+        &mut self,
+        vm: &mut Vm,
+        _lhs: Value,
+        _h: HostHandle,
+    ) -> Option<Result<bool, JsError>> {
+        let _ = vm.collect_garbage(&mut crate::DefaultHost);
+        None
+    }
+
+    fn host_get_prop(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+        _recv: Value,
+        _key: Atom,
+    ) -> Result<Value, JsError> {
+        let _ = vm.collect_garbage(&mut crate::DefaultHost);
+        Ok(self.proto)
+    }
+
+    fn host_get_proto(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+    ) -> Result<Option<crate::value::ObjectId>, JsError> {
+        let _ = vm.collect_garbage(&mut crate::DefaultHost);
+        Ok(self.proto.as_object())
+    }
+}
+
+#[test]
+fn instance_of_roots_operands_across_host_hooks() {
+    let mut vm = Vm::new();
+    let proto = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+    vm.root_temp(proto);
+    let host_obj = vm.alloc_host_object(HostHandle::new(10), false);
+    vm.root_temp(host_obj);
+    let ctor = vm.alloc_host_object(HostHandle::new(9), true);
+    vm.root_temp(ctor);
+    let left = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+    let left_id = left.as_object().expect("left");
+    let mut header = vm.heap.header(left_id);
+    header.proto = host_obj.as_object();
+    vm.heap.set_header(left_id, &header);
+    let mut host = RootedInstanceHost { proto };
+    let result = ops::instance_of(&mut vm, &mut host, left, ctor);
+    assert_eq!(result.ok(), Some(true));
+    assert_eq!(vm.heap.kind_of(left_id), crate::heap::ObjectKind::Ordinary);
 }

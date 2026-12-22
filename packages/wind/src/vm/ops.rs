@@ -780,44 +780,57 @@ pub(crate) fn instance_of(
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
+    let base = vm.enter_roots();
+    vm.root_temp(left);
+    vm.root_temp(right);
+    let outcome = instance_of_rooted(vm, host, left, right);
+    vm.exit_roots(base);
+    outcome
+}
+
+fn instance_of_rooted(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+) -> Result<bool, JsError> {
     let Some(ctor) = right.as_object() else {
         return Err(type_error("right-hand side of instanceof is not callable"));
     };
     let header = vm.heap.header(ctor);
-    if header.kind == ObjectKind::Host {
-        let callable = header.flags & FLAG_CALLABLE != 0;
-        if !callable {
-            return Err(type_error("right-hand side of instanceof is not callable"));
-        }
-        if let Some(result) = host.host_instanceof(vm, left, header.host_handle()) {
-            return result;
-        }
-        let proto_atom = vm.atoms.intern("prototype");
-        let proto_value = vm.with_root(left, |vm| {
-            property::get_property(vm, host, right, proto_atom)
-        })?;
-        let Some(proto_id) = proto_value.as_object() else {
-            return Err(type_error("instanceof prototype is not an object"));
-        };
-        let mut current = match left.as_object() {
-            Some(id) => prototype_of(vm, host, id)?,
-            None => None,
-        };
-        let mut steps = 0u32;
-        while let Some(id) = current {
-            if id == proto_id {
-                return Ok(true);
-            }
-            if steps >= 256 {
-                break;
-            }
-            steps += 1;
-            current = prototype_of(vm, host, id)?;
-        }
-        return Ok(false);
+    if header.kind != ObjectKind::Host {
+        let value = crate::builtins::function::instance_of_operator(vm, host, left, right)?;
+        return Ok(value.as_bool().unwrap_or(false));
     }
-    let value = crate::builtins::function::instance_of_operator(vm, host, left, right)?;
-    Ok(value.as_bool().unwrap_or(false))
+    let callable = header.flags & FLAG_CALLABLE != 0;
+    if !callable {
+        return Err(type_error("right-hand side of instanceof is not callable"));
+    }
+    if let Some(result) = host.host_instanceof(vm, left, header.host_handle()) {
+        return result;
+    }
+    let proto_atom = vm.atoms.intern("prototype");
+    let proto_value = property::get_property(vm, host, right, proto_atom)?;
+    vm.root_temp(proto_value);
+    let Some(proto_id) = proto_value.as_object() else {
+        return Err(type_error("instanceof prototype is not an object"));
+    };
+    let mut current = match left.as_object() {
+        Some(id) => prototype_of(vm, host, id)?,
+        None => None,
+    };
+    let mut steps = 0u32;
+    while let Some(id) = current {
+        if id == proto_id {
+            return Ok(true);
+        }
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        current = prototype_of(vm, host, id)?;
+    }
+    Ok(false)
 }
 
 fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<ObjectId>, JsError> {
@@ -982,17 +995,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod shift_tests {
-    #[test]
-    fn unsigned_shift_results_are_unsigned() {
-        let source = "((x, y, s) => { let z = x; z >>>= 0; \
-            return [x >>> 0, x >>> y, x >>> 1, x >>> 32, s >>> 0, s >>> y, z, (x >>> 0) | 0].join() \
-            })(-1, 0, '-2')";
-        let expected =
-            "4294967295,4294967295,2147483647,4294967295,4294967294,4294967294,4294967295,-1";
-        for prefix in ["", "[...[]]; "] {
-            let got = crate::eval_fresh(&format!("{prefix}{source}")).expect("eval");
-            assert_eq!(got, expected, "{prefix:?}");
-        }
-    }
-}
+#[path = "ops_shift_tests.rs"]
+mod shift_tests;

@@ -414,10 +414,13 @@ fn typed_set_fast(pin: &Pin, vm: &mut Vm, payload: u32, index: u32, value: Value
     if (!is_float && !value.is_i32()) || (!value.is_i32() && !value.is_f64()) {
         return None;
     }
+    let buffer = view.buffer?;
+    if crate::builtins::typed_array::view::buffer_is_immutable(vm, buffer) {
+        return Some(false);
+    }
     if index >= view.length {
         return Some(true);
     }
-    let buffer = view.buffer?;
     let bbase = cell_base(buffer);
     // SAFETY: the buffer ObjectId comes from alloc_object cells, which never
     // shrink; its header words lie inside the cell.

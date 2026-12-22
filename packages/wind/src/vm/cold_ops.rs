@@ -478,11 +478,11 @@ fn run_ext(
                 );
                 return error_outcome(vm, instr_pc, error);
             }
-            let atom = match ops::value_to_atom(vm, host, key) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            match property_cold::has_property_full(vm, host, target, atom) {
+            let result = vm.with_root(target, |vm| {
+                let atom = ops::value_to_atom(vm, host, key)?;
+                property_cold::has_property_full(vm, host, target, atom)
+            });
+            match result {
                 Ok(result) => {
                     set_dest(vm, base + usize::from(args.reg0()), bool_value(result));
                     ExtOutcome::Continue

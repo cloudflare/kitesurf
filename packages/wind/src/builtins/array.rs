@@ -268,7 +268,7 @@ pub(super) fn symbol_property_atom(
     }
 }
 
-fn array_ctor(
+pub(crate) fn array_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -276,7 +276,9 @@ fn array_ctor(
 ) -> R<Value> {
     let proto = if crate::builtins::number::is_construct_call(vm, this, array_ctor) {
         let atom = vm.atoms.intern("prototype");
-        get_property(vm, host, this, atom)?.as_object().or(vm.intrinsics.array_proto)
+        get_property(vm, host, this, atom)?
+            .as_object()
+            .or(vm.intrinsics.array_proto)
     } else {
         vm.intrinsics.array_proto
     };

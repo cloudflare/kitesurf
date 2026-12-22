@@ -8,10 +8,10 @@ use std::cell::RefCell;
 
 use super::array_ops::{self, IndexEqMode};
 use super::{
-    FALSE, R, TRUE, alloc_proto, append_string_utf8, arg, array_get, array_id, array_len,
-    array_with_len, ctor, dataview_buffer, dataview_offset, err, ensure_elements, fresh_object,
-    global_fn, make_array, make_array_owned, method, normalize_index, set_array_values, set_prop,
-    to_bool, to_i32, to_num, to_str, to_text, with_roots,
+    FALSE, R, TRUE, alloc_proto, append_string_utf8, arg, array_get, array_id, array_len, ctor,
+    dataview_buffer, dataview_offset, err, ensure_elements, fresh_object, global_fn,
+    make_array_owned, method, normalize_index, set_array_values, set_prop, to_bool, to_i32, to_num,
+    to_str, to_text, with_roots,
 };
 use crate::error::ErrorKind;
 use crate::heap::{ArrayBufferData, ElementsKind, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
@@ -24,27 +24,6 @@ use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, ops, set_element};
 
 const NON_REGEXP_ERROR: &str = "RegExp.prototype.test called on non-RegExp";
-
-fn array_ctor(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    if args.len() == 1
-        && let Some(number) = args[0].as_f64()
-    {
-        if !number.is_finite()
-            || number < 0.0
-            || number.fract() != 0.0
-            || number > f64::from(u32::MAX)
-        {
-            return Err(err(ErrorKind::RangeError, "invalid array length"));
-        }
-        return array_with_len(vm, number as u32);
-    }
-    make_array(vm, args)
-}
 
 fn array_is_array(
     vm: &mut Vm,
@@ -793,7 +772,13 @@ pub(crate) fn install(
     method(vm, host, fn_proto_value, "call", super::function_call);
     method(vm, host, fn_proto_value, "apply", super::function_apply);
 
-    let array_ctor_value = ctor(vm, host, "Array", array_ctor, Some(array_proto));
+    let array_ctor_value = ctor(
+        vm,
+        host,
+        "Array",
+        super::array::array_ctor,
+        Some(array_proto),
+    );
     method(vm, host, array_ctor_value, "isArray", array_is_array);
     method(vm, host, arr_proto_value, "push", array_push);
     method(vm, host, arr_proto_value, "pop", array_pop);

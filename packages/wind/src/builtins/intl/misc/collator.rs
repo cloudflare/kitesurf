@@ -181,107 +181,108 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let proto = proto_for_call(vm, this, collator_ctor, "Collator")?;
     with_roots(vm, |vm| {
-    vm.root_temp(Value::from_object(proto));
-    let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
-    let usage = get_option_enum(vm, host, options, "usage", &["sort", "search"])?
-        .unwrap_or_else(|| "sort".to_owned());
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let language = parsed.language.clone();
-    let supported = collator_collations(&requested);
-    let ext_co = parsed.keyword("co").filter(|value| {
-        value != "standard" && value != "search" && supported.contains(&value.as_str())
-    });
-    let option_co = get_option_string(vm, host, options, "collation")?
-        .map(|value| value.to_ascii_lowercase())
-        .filter(|value| {
+        vm.root_temp(Value::from_object(proto));
+        let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
+        let options = options_object(vm, arg(args, 1))?;
+        let usage = get_option_enum(vm, host, options, "usage", &["sort", "search"])?
+            .unwrap_or_else(|| "sort".to_owned());
+        let _matcher =
+            get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+        let requested = locales
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
+        let parsed = canonicalize_tag(&requested).unwrap_or_default();
+        let language = parsed.language.clone();
+        let supported = collator_collations(&requested);
+        let ext_co = parsed.keyword("co").filter(|value| {
             value != "standard" && value != "search" && supported.contains(&value.as_str())
         });
-    let numeric_option = get_option_bool(vm, host, options, "numeric")?;
-    let case_first_option =
-        get_option_enum(vm, host, options, "caseFirst", &["upper", "lower", "false"])?;
-    let sensitivity = get_option_enum(
-        vm,
-        host,
-        options,
-        "sensitivity",
-        &["base", "accent", "case", "variant"],
-    )?
-    .unwrap_or_else(|| "variant".to_owned());
-    let ignore_option = get_option_bool(vm, host, options, "ignorePunctuation")?;
-    let ignore_punctuation = ignore_option.unwrap_or(language == "th");
-    let collation = match (&option_co, &ext_co) {
-        (Some(option), _) => option.clone(),
-        (None, Some(ext)) => ext.clone(),
-        _ => "default".to_owned(),
-    };
-    let numeric = numeric_option.or_else(|| parsed.keyword("kn").map(|value| value != "false"));
-    let case_first = case_first_option.clone().or_else(|| {
-        parsed.keyword("kf").map(|value| {
-            if value == "true" {
-                String::new()
-            } else {
-                value
-            }
-        })
-    });
-    let mut resolved = super::super::resolved_locale_id(&parsed);
-    if parsed.keyword("co").is_some() {
-        if collation == ext_co.clone().unwrap_or_default() && ext_co.is_some() {
-            resolved.set_keyword("co", collation.clone());
-        } else {
-            resolved.remove_keyword("co");
-        }
-    }
-    if parsed.keyword("kn").is_some() {
-        match &numeric {
-            Some(value) => resolved.set_keyword(
-                "kn",
-                if *value {
-                    "true".to_owned()
+        let option_co = get_option_string(vm, host, options, "collation")?
+            .map(|value| value.to_ascii_lowercase())
+            .filter(|value| {
+                value != "standard" && value != "search" && supported.contains(&value.as_str())
+            });
+        let numeric_option = get_option_bool(vm, host, options, "numeric")?;
+        let case_first_option =
+            get_option_enum(vm, host, options, "caseFirst", &["upper", "lower", "false"])?;
+        let sensitivity = get_option_enum(
+            vm,
+            host,
+            options,
+            "sensitivity",
+            &["base", "accent", "case", "variant"],
+        )?
+        .unwrap_or_else(|| "variant".to_owned());
+        let ignore_option = get_option_bool(vm, host, options, "ignorePunctuation")?;
+        let ignore_punctuation = ignore_option.unwrap_or(language == "th");
+        let collation = match (&option_co, &ext_co) {
+            (Some(option), _) => option.clone(),
+            (None, Some(ext)) => ext.clone(),
+            _ => "default".to_owned(),
+        };
+        let numeric = numeric_option.or_else(|| parsed.keyword("kn").map(|value| value != "false"));
+        let case_first = case_first_option.clone().or_else(|| {
+            parsed.keyword("kf").map(|value| {
+                if value == "true" {
+                    String::new()
                 } else {
-                    "false".to_owned()
-                },
-            ),
-            None => resolved.remove_keyword("kn"),
-        }
-        if numeric_option.is_some() && numeric != parsed.keyword("kn").map(|v| v != "false") {
-            resolved.remove_keyword("kn");
-        }
-    }
-    if parsed.keyword("kf").is_some() {
-        let ext_value = parsed.keyword("kf").map(|value| {
-            if value == "true" {
-                String::new()
-            } else {
-                value
-            }
+                    value
+                }
+            })
         });
-        if let Some(opt) = &case_first_option
-            && ext_value.as_deref() != Some(opt.as_str())
-        {
-            resolved.remove_keyword("kf");
+        let mut resolved = super::super::resolved_locale_id(&parsed);
+        if parsed.keyword("co").is_some() {
+            if collation == ext_co.clone().unwrap_or_default() && ext_co.is_some() {
+                resolved.set_keyword("co", collation.clone());
+            } else {
+                resolved.remove_keyword("co");
+            }
         }
-    }
-    for key in ["ka", "kb", "kc", "kh", "kk", "kr", "ks", "vt", "hc"] {
-        resolved.remove_keyword(key);
-    }
-    let state = join_fields(&[
-        resolved.to_string(),
-        sensitivity,
-        ignore_punctuation.to_string(),
-        collation,
-        usage,
-        numeric.map(|v| v.to_string()).unwrap_or_default(),
-        language,
-        case_first.unwrap_or_default(),
-    ]);
-    alloc_intl_instance(vm, proto, BRAND_COLLATOR, &state)
+        if parsed.keyword("kn").is_some() {
+            match &numeric {
+                Some(value) => resolved.set_keyword(
+                    "kn",
+                    if *value {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    },
+                ),
+                None => resolved.remove_keyword("kn"),
+            }
+            if numeric_option.is_some() && numeric != parsed.keyword("kn").map(|v| v != "false") {
+                resolved.remove_keyword("kn");
+            }
+        }
+        if parsed.keyword("kf").is_some() {
+            let ext_value = parsed.keyword("kf").map(|value| {
+                if value == "true" {
+                    String::new()
+                } else {
+                    value
+                }
+            });
+            if let Some(opt) = &case_first_option
+                && ext_value.as_deref() != Some(opt.as_str())
+            {
+                resolved.remove_keyword("kf");
+            }
+        }
+        for key in ["ka", "kb", "kc", "kh", "kk", "kr", "ks", "vt", "hc"] {
+            resolved.remove_keyword(key);
+        }
+        let state = join_fields(&[
+            resolved.to_string(),
+            sensitivity,
+            ignore_punctuation.to_string(),
+            collation,
+            usage,
+            numeric.map(|v| v.to_string()).unwrap_or_default(),
+            language,
+            case_first.unwrap_or_default(),
+        ]);
+        alloc_intl_instance(vm, proto, BRAND_COLLATOR, &state)
     })
 }
 fn collator_compare_call(vm: &mut Vm, _host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

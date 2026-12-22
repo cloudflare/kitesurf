@@ -122,6 +122,7 @@ const PROMISE_PRELUDE: &str = r#"(function(hostThen) {
   }
   var defProp = Object.defineProperty;
   function initPromise(executor) {
+    "use strict";
     if (!isCallable(executor)) { throw new TypeError("Promise executor is not a function"); }
     var proto = (this !== null && (typeof this === "object" || typeof this === "function")) ? this : Promise.prototype;
     var p = Object.create(proto);
