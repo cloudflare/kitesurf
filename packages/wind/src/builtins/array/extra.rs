@@ -292,7 +292,7 @@ fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<
 /// Makes the array of the values that `filter` kept as the roots from `start` on.
 #[inline(never)]
 fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
-    let results = vm.heap.roots[start..].to_vec();
+    let results = vm.heap.roots.values()[start..].to_vec();
     make_array_owned(vm, results)
 }
 
