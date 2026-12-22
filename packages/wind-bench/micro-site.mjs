@@ -11,6 +11,9 @@ const WORDS =
     " ",
   );
 
+/** A generator with a fixed sequence.
+ * @returns {{int: (max: number) => number, pick: (list: string[]) => string,
+ * words: (count: number) => string}} */
 export function random(seed) {
   let state = seed >>> 0 || 1;
   const next = () => {
@@ -22,11 +25,12 @@ export function random(seed) {
   const int = (max) => Math.floor(next() * max);
   const pick = (list) => list[int(list.length)];
   const words = (count) => Array.from({ length: count }, () => pick(WORDS)).join(" ");
-  return { next, int, pick, words };
+  return { int, pick, words };
 }
 
 const times = (count, make) => Array.from({ length: count }, (_, i) => make(i)).join("\n");
 
+/** @type {Record<string, (count: number, other?: number) => string>} */
 export const html = {
   article(count, seed = 1) {
     const r = random(seed);
@@ -102,6 +106,7 @@ aria-label="${r.words(2)}">${r.words(2)}</button></div></div></div>`,
   },
 };
 
+/** @type {{utilities: (count: number) => string} & Record<string, any>} */
 export const css = {
   base: `*{box-sizing:border-box}body{margin:0;font:16px/1.5 Arial,sans-serif;color:#222}
 a{color:#06c;text-decoration:none}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
@@ -156,7 +161,8 @@ article:is(.c${i},.z${i}) li:last-child::after{content:"${i}";opacity:.${i % 9};
 .post:nth-child(3n){position:relative;left:4px;z-index:2;display:inline-block;vertical-align:middle}`,
 };
 
-/** A library as bundlers write them: many small modules, classes, closures and minified names. */
+/** A library as bundlers write them: many small modules, classes, closures and minified names.
+ * @returns {string} */
 export function library(modules, seed = 8) {
   const r = random(seed);
   const module = (i) => `${i}:function(e,t,n){"use strict";n.r(t);n.d(t,{a:()=>u${i},b:()=>C${i}});

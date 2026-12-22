@@ -19,6 +19,21 @@ export const OPS = {
     `root.innerHTML = markup; root.insertAdjacentHTML("beforeend", "<b>x</b>"); sink = root.outerHTML.length + root.innerText.length;`,
     `const markup = document.querySelector("#post-1").outerHTML + document.querySelector("#post-2").outerHTML;`,
   ),
+  "dom-set-html": dom(
+    `root.innerHTML = markup;`,
+    `const markup = document.querySelector("#post-1").outerHTML;`,
+  ),
+  "dom-insert-html": dom(
+    `root.insertAdjacentHTML("beforeend", "<b>x</b>"); root.lastChild.remove();`,
+  ),
+  "dom-outer-html": dom(
+    `sink += post.outerHTML.length;`,
+    `const post = document.querySelector("#post-1");`,
+  ),
+  "dom-inner-text": dom(
+    `sink += post.innerText.length;`,
+    `const post = document.querySelector("#post-1");`,
+  ),
   "dom-clone": dom(
     `const c = card.cloneNode(true); root.appendChild(c); sink = document.importNode(tpl.content, true).childNodes.length; root.removeChild(c);`,
     `const card = document.querySelector(".card"); const tpl = document.createElement("template"); tpl.innerHTML = "<p>a<b>b</b></p><p>c</p>";`,
