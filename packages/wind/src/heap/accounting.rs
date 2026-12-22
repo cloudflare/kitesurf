@@ -4,6 +4,16 @@
 
 //! Heap live-byte accounting across object cells, strings, and owned buffers.
 
+macro_rules! counts {
+    ($heap:ident: $($arena:ident)*) => {
+        vec![$((
+            stringify!($arena),
+            $heap.$arena.buffer_bytes(),
+            $heap.$arena.recompute_bytes(),
+        )),*]
+    };
+}
+
 impl super::Heap {
     /// Returns live object cell bytes, owned buffers and the host memory that wrappers keep alive.
     #[inline(always)]
@@ -35,31 +45,17 @@ impl super::Heap {
             + self.external.bytes()
     }
 
-    /// Returns `true` when every arena's tracked buffer total matches its live slots.
-    pub fn accounting_exact(&self) -> bool {
-        self.elements.accounting_exact()
-            && self.overflows.accounting_exact()
-            && self.dicts.accounting_exact()
-            && self.closures.accounting_exact()
-            && self.upvalues.accounting_exact()
-            && self.array_buffers.accounting_exact()
-            && self.typed_arrays.accounting_exact()
-            && self.maps.accounting_exact()
-            && self.sets.accounting_exact()
-            && self.weak_maps.accounting_exact()
-            && self.weak_sets.accounting_exact()
-            && self.weak_refs.accounting_exact()
-            && self.finalization_registries.accounting_exact()
-            && self.proxies.accounting_exact()
-            && self.regexps.accounting_exact()
-            && self.promises.accounting_exact()
-            && self.native_slots.accounting_exact()
-            && self.generators.accounting_exact()
-            && self.arguments.accounting_exact()
-            && self.stack_traces.accounting_exact()
-            && self.symbols.accounting_exact()
-            && self.bigints.accounting_exact()
-            && self.external.accounting_exact()
-            && self.strings.dynamic.accounting_exact()
+    /// Lists the arenas whose counted bytes are not those of their contents, with both numbers.
+    /// Knowing only that some count is off would leave two dozen arenas to search.
+    pub fn miscounted(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut counts = counts!(self: elements overflows dicts closures upvalues array_buffers
+            typed_arrays maps sets weak_maps weak_sets weak_refs finalization_registries proxies
+            regexps promises native_slots generators arguments stack_traces symbols bigints);
+        let external = &self.external;
+        counts.push(("external", external.bytes(), external.recompute_bytes()));
+        let text = self.strings.dynamic.recompute_bytes();
+        counts.push(("strings", self.strings.live_bytes(), text));
+        counts.retain(|(_, counted, held)| counted != held);
+        counts
     }
 }
