@@ -9,7 +9,6 @@ use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
-use super::dispatch_cold::Pin;
 use super::property::{typed_view, write_own_slot};
 use super::Vm;
 
@@ -106,7 +105,7 @@ fn store_own(
 pub(crate) fn fast_pic_set(
     vm: &mut Vm,
     view: RawView,
-    cache: InlineCache,
+    cache: &InlineCache,
     id: ObjectId,
     value: Value,
     defines: bool,
@@ -164,7 +163,7 @@ pub(crate) fn fast_pic_set(
                     slot_or_pic: entry.slot_or_target,
                     aux: entry.aux,
                 };
-                if set_elsewhere(vm, outside, id, value, defines) {
+                if set_elsewhere(vm, &outside, id, value, defines) {
                     return true;
                 }
             }
@@ -181,8 +180,8 @@ fn view_cell_base(id: ObjectId) -> u32 {
 #[inline(always)]
 fn fast_transition_set(
     vm: &mut Vm,
-    pin: &Pin,
-    cache: InlineCache,
+    view: RawView,
+    cache: &InlineCache,
     id: ObjectId,
     value: Value,
     defines: bool,
@@ -193,11 +192,11 @@ fn fast_transition_set(
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; the shape check and inline_cap bound the slot inside the cell.
     let (word0, word3) = unsafe {
-        let word0 = *pin.cells.add(base as usize);
+        let word0 = *view.cells.add(base as usize);
         if (word0 as u32) != cache.shape.0 {
             return false;
         }
-        let word3 = *pin.cells.add((base + 3) as usize);
+        let word3 = *view.cells.add((base + 3) as usize);
         (word0, word3)
     };
     let flags = word3 & u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
@@ -215,8 +214,8 @@ fn fast_transition_set(
     // never reallocates or moves the cell.
     unsafe {
         let next_shape = u64::from(cache.slot_or_pic);
-        *pin.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
-        *pin.cells.add(word_index as usize) = value.to_bits();
+        *view.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
+        *view.cells.add(word_index as usize) = value.to_bits();
     }
     true
 }
@@ -232,8 +231,8 @@ pub(super) fn may_add(vm: &mut Vm, proto: Option<ObjectId>, atom: crate::atom::A
 #[inline(always)]
 pub(super) fn fast_set_prop(
     vm: &mut Vm,
-    pin: &mut Pin,
-    cache: InlineCache,
+    view: RawView,
+    cache: &InlineCache,
     target: Value,
     value: Value,
     defines: bool,
@@ -243,19 +242,13 @@ pub(super) fn fast_set_prop(
     };
     let kind = cache.aux & 0xFF;
     if is_own(cache.aux) {
-        fast_own_set(vm, pin.raw(), cache, id, value)
+        fast_own_set(vm, view, cache, id, value)
     } else if kind == IcKind::TransitionInline as u32 {
-        fast_transition_set(vm, pin, cache, id, value, defines)
+        fast_transition_set(vm, view, cache, id, value, defines)
+    } else if kind == IcKind::Polymorphic as u32 {
+        fast_pic_set(vm, view, cache, id, value, defines)
     } else {
-        // A new property outside the cell can need a larger buffer, and then the cells move.
-        // The loop goes on with this pin, so it has to follow them.
-        let written = if kind == IcKind::Polymorphic as u32 {
-            fast_pic_set(vm, pin.raw(), cache, id, value, defines)
-        } else {
-            set_elsewhere(vm, cache, id, value, defines)
-        };
-        pin.reload_cells(vm);
-        written
+        set_elsewhere(vm, cache, id, value, defines)
     }
 }
 
@@ -264,7 +257,7 @@ pub(super) fn fast_set_prop(
 #[inline(never)]
 fn set_elsewhere(
     vm: &mut Vm,
-    cache: InlineCache,
+    cache: &InlineCache,
     id: ObjectId,
     value: Value,
     defines: bool,
@@ -282,7 +275,13 @@ fn set_elsewhere(
 
 /// The new shape is stored last, when the value is already in its place. Objects whose kind
 /// has rules of its own for new properties are left to the slow path.
-fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
+fn add_outside(
+    vm: &mut Vm,
+    cache: &InlineCache,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
     let header = vm.heap.header(id);
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let plain =
@@ -322,7 +321,7 @@ fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: 
 fn fast_own_set(
     vm: &mut Vm,
     view: RawView,
-    cache: InlineCache,
+    cache: &InlineCache,
     id: ObjectId,
     value: Value,
 ) -> bool {
@@ -336,7 +335,7 @@ fn fast_own_set(
 /// Reads a property that the site found in the object itself. Large objects keep most of their
 /// state outside their cell, which costs three more loads here and no call.
 #[inline(always)]
-pub(super) fn view_own(vm: &Vm, view: RawView, cache: InlineCache, id: ObjectId) -> Option<Value> {
+pub(super) fn view_own(vm: &Vm, view: RawView, cache: &InlineCache, id: ObjectId) -> Option<Value> {
     if header_word(view, id, 0) as u32 != cache.shape.0 {
         return None;
     }
@@ -345,7 +344,7 @@ pub(super) fn view_own(vm: &Vm, view: RawView, cache: InlineCache, id: ObjectId)
 }
 
 #[inline(never)]
-fn view_array_length(view: RawView, vm: &Vm, cache: InlineCache, id: ObjectId) -> Option<Value> {
+fn view_array_length(view: RawView, vm: &Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
     let base = view_cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
@@ -395,7 +394,7 @@ fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectI
 /// While the first prototype keeps the shape the site saw, the slot holds the current value,
 /// so that needs neither an epoch nor a mark that would slow writes to the prototype.
 #[inline(always)]
-fn view_proto_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) -> Option<Value> {
+fn view_proto_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
     let shape_word = header_word(view, id, 0);
     if (shape_word as u32) != cache.shape.0 {
         return None;
@@ -409,7 +408,7 @@ fn view_proto_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) 
 }
 
 #[inline(always)]
-fn view_pic_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) -> Option<Value> {
+fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
     let table_index = cache.slot_or_pic;
     let (shape_word, word3) = (header_word(view, id, 0), header_word(view, id, 3));
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
@@ -467,7 +466,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: InlineCache, id: ObjectId) ->
 pub(crate) fn fast_get_other(
     vm: &mut Vm,
     view: RawView,
-    cache: InlineCache,
+    cache: &InlineCache,
     obj: Value,
 ) -> Option<Value> {
     let kind = cache.aux & 0xFF;

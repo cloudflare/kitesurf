@@ -465,14 +465,17 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 #[allow(clippy::too_many_arguments)]
 /// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
 /// the loop continue there.
+#[inline(never)]
 pub(crate) fn read_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     obj: Value,
     instr_pc: u32,
 ) -> OpResult {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
     let dest = decode_a(word);
     if let Some(cache) = load_ic(vm, chunk, ic_index) {
@@ -577,6 +580,7 @@ pub(crate) fn get_prop_ic(
     }
 }
 
+#[inline(never)]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -609,7 +613,7 @@ pub(crate) fn get_elem_slow(
 }
 
 /// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
-/// be converted. `get_elem_slow` is part of the loop, so proxies are only noticed here.
+/// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
 #[inline(never)]
 fn read_element(
     vm: &mut Vm,
@@ -658,6 +662,7 @@ fn write_element(
     }
 }
 
+#[inline(never)]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -694,8 +699,8 @@ pub(crate) fn set_elem_slow(
     write_element(vm, host, target, key, value, strict, instr_pc)
 }
 
-/// Assigns to an object of the embedder or to a proxy. `set_prop_ic` is part of the loop, and
-/// none of this is needed by the assignments that run there.
+/// Assigns to an object of the embedder or to a proxy. The assignments to all other objects need
+/// none of this, and should not have to make room for it on the stack.
 #[inline(never)]
 fn set_elsewhere(
     vm: &mut Vm,
@@ -756,16 +761,19 @@ fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
     existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
+#[inline(never)]
 pub(crate) fn set_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
     word: u32,
     target: Value,
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+        return OpResult::Unhandled;
+    };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
