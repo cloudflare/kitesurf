@@ -169,7 +169,7 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
         return StringKind::Latin1(bytes.into_boxed_slice());
     }
     match String::from_utf8(bytes) {
-        Ok(text) => StringKind::Ascii(text.into_boxed_str()),
+        Ok(text) => StringKind::Ascii(text.into()),
         Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
     }
 }
