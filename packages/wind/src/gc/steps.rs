@@ -6,14 +6,18 @@
 //! written to after it was read is reported in the same way as an old one, and then read again.
 
 use super::mark::{Begin, Work, add_roots, hold_shared};
-use super::{GcStats, sweep, weak};
-use crate::heap::Heap;
+use super::sweep::{self, Sweep};
+use super::{GcStats, weak};
+use crate::heap::{ENTRIES_PER_PART, Heap};
 use crate::host::HostHooks;
 use crate::value::Value;
 
-/// How many references one step follows, which should take about half a millisecond. The length of
-/// a pause depends on this alone, and all other numbers here only decide how many there are.
-pub(crate) const MARK_STEP: usize = 10_000;
+/// How many references one step follows, which should take about 1 ms. Shorter steps would cost
+/// more in total, because each of them drives the program out of the caches of the processor.
+pub(crate) const MARK_STEP: usize = 40_000;
+/// With fewer objects than this, marking all of them does not take longer than a step. Most
+/// objects have two or three references.
+const MIN_OBJECTS: usize = MARK_STEP / 2;
 
 /// The part of the heap that the program may allocate while marking is under way. Marking begins
 /// earlier by as much, so the heap does not become larger than with a collection in one go.
@@ -26,7 +30,7 @@ const EXTRA_ROOM: usize = 16;
 const MAX_EXTRA_BYTES: usize = 80 * 1024 * 1024;
 /// Allocation is only looked at every few rounds of a loop, so smaller distances between two steps
 /// would not come true. A larger step makes up for it.
-const MIN_INTERVAL: usize = 8 * 1024;
+pub(crate) const MIN_INTERVAL: usize = 8 * 1024;
 
 /// A full collection that has begun. Everything it knows about single objects is in the marks and
 /// in the flags that writes test anyway.
@@ -84,7 +88,8 @@ impl Marking {
     fn plan(&mut self, live_bytes: usize) {
         let done = self.work.followed;
         let left = self.expected.saturating_sub(done);
-        let queued = self.work.values.len() + self.work.again.len();
+        let lists = self.work.rests.len() * ENTRIES_PER_PART;
+        let queued = self.work.values.len() + self.work.again.len() + lists;
         let overdue = (done - self.round_began) / 8;
         let left = left.max(queued).max(overdue).max(MARK_STEP);
         let room = self.goal.saturating_sub(live_bytes);
@@ -127,7 +132,7 @@ impl Heap {
     /// Returns when marking has to begin so that it is done at `due`. A small heap is marked in
     /// one step anyway, so it need not begin early.
     pub(crate) fn first_step_at(&self, due: usize) -> usize {
-        match self.object_count() > MARK_STEP {
+        match self.object_count() > MIN_OBJECTS {
             true => due - due / HEADROOM,
             false => due,
         }
@@ -139,7 +144,7 @@ impl Heap {
         let live = self.live_bytes();
         let extra = (live + live / EXTRA_ROOM).min(MAX_EXTRA_BYTES);
         let limit = self.next_collection_at().max(extra);
-        let is_worth_it = self.object_count() > MARK_STEP
+        let is_worth_it = self.object_count() > MIN_OBJECTS
             && limit.saturating_sub(live) >= live / (2 * EXTRA_ROOM);
         is_worth_it.then_some(limit)
     }
@@ -161,6 +166,7 @@ impl Heap {
 /// Begins to mark. The caller passes all roots that are not in the heap, but this only puts them in
 /// the queue.
 pub(crate) fn start(heap: &mut Heap, roots: &[Value], limit: usize) {
+    heap.complete_sweep();
     let mut marking = Marking::new(heap, limit);
     add_roots(heap, &mut marking.work, Begin::Afresh, roots);
     put_back(heap, Box::new(marking));
@@ -209,8 +215,8 @@ fn put_back(heap: &mut Heap, mut marking: Box<Marking>) {
     heap.marking = Some(marking);
 }
 
-/// Marks whatever is left without a stop, and then does all that comes after marking. Nothing runs
-/// between the last look at the roots and the sweep, so what has no mark then is dead.
+/// Marks whatever is left without a stop. Nothing runs between the last look at the roots and the
+/// begin of the sweep, so what has no mark then is dead. Most of it is freed later.
 pub(crate) fn finish<V>(heap: &mut Heap, roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
     // The caller has left out the roots with a mark, so without marking there is nothing that this
     // could do with the others.
@@ -227,20 +233,27 @@ pub(crate) fn finish<V>(heap: &mut Heap, roots: &[Value], host: &mut dyn HostHoo
     #[cfg(test)]
     super::step_check::everything_reachable_is_marked(heap, roots);
     weak::forget_dead(heap, work);
-    let mut stats = sweep::sweep(heap, work, host);
+    let mut stats = sweep::sweep(heap, work, host, live_bytes, Sweep::InPieces);
     marking.note_length(objects);
     stats.steps = marking.steps;
     stats.longest_step = marking.longest;
     heap.longest_step = heap.longest_step.max(marking.longest);
-    heap.finish_collection(true, live_bytes);
     stats
 }
 
-/// Marks in steps during half of all allocations. Most steps follow a handful of references, and
+/// Marks and sweeps in steps during half of all allocations. Most steps do a handful of things, and
 /// every eighth a part of the heap, or no test would run long enough to see the end.
 #[cfg(feature = "gc_zeal")]
 pub(super) fn take_tiny_step<V>(heap: &mut Heap, host: &mut dyn HostHooks<V>) -> bool {
     let count = heap.alloc_count() as usize;
+    let budget = match count % 8 {
+        0 => heap.object_count() / 4,
+        rest => rest,
+    };
+    if heap.is_sweeping() {
+        heap.sweep_pieces(budget);
+        return true;
+    }
     if heap.marking.is_none() {
         // The tests with a handful of objects count what a collection does with each of them.
         let begins = count.is_multiple_of(128) && heap.object_count() > 1000;
@@ -249,10 +262,6 @@ pub(super) fn take_tiny_step<V>(heap: &mut Heap, host: &mut dyn HostHooks<V>) ->
         }
         return begins;
     }
-    let budget = match count % 8 {
-        0 => heap.object_count() / 4,
-        rest => rest,
-    };
     match advance(heap, budget) {
         Progress::More => {}
         Progress::NeedsRoots => next_round(heap, &[]),

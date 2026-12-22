@@ -57,22 +57,16 @@ impl BitSet {
         }
     }
 
-    /// Visits the numbers below `len` that are missing, from the highest down. A free list
-    /// that is filled in this order hands out the lowest first, so new values lie together.
-    pub(crate) fn each_absent(&self, len: usize, mut visit: impl FnMut(u32)) {
-        for at in (0..len.div_ceil(64)).rev() {
-            let mut absent = !self.word(at);
-            let rest = len - at * 64;
-            if rest < 64 {
-                absent &= (1 << rest) - 1;
-            }
-            while let Some(bit) = take_highest(&mut absent) {
-                visit(at as u32 * 64 + bit);
-            }
-        }
+    pub(crate) fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
     }
 }
 
+/// A free list that is filled from the highest number down hands out the lowest first, so that new
+/// values lie together.
 pub(crate) fn take_highest(word: &mut u64) -> Option<u32> {
     let bit = word.checked_ilog2()?;
     *word ^= 1 << bit;
@@ -92,26 +86,10 @@ mod tests {
         set.remove(0);
         set.remove(200);
         assert!(!set.contains(0) && set.contains(69));
+        assert_eq!(set.count(), 1);
         set.resize(300);
         assert!(set.contains(69) && set.insert(200));
         set.clear();
         assert!(!set.contains(69) && !set.contains(200));
-    }
-
-    #[test]
-    fn missing_numbers_come_from_the_highest_down() {
-        for len in [0, 1, 63, 64, 65, 130] {
-            let mut set = BitSet::with_len(len);
-            set.insert(1);
-            set.insert(64);
-            let mut absent = Vec::new();
-            set.each_absent(len, |index| absent.push(index));
-            let all = (0..len as u32).rev();
-            let expected: Vec<u32> = all.filter(|index| ![1, 64].contains(index)).collect();
-            assert_eq!(absent, expected, "{len}");
-        }
-        let mut absent = Vec::new();
-        BitSet::default().each_absent(3, |index| absent.push(index));
-        assert_eq!(absent, [2, 1, 0]);
     }
 }

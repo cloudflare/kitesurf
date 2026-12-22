@@ -823,11 +823,21 @@ impl StringArena {
     }
 
     pub(crate) fn sweep(&mut self, full: bool) -> usize {
-        let freed = self.dynamic.sweep(full, drop);
-        if self.get(self.view.id()).is_none() {
+        self.forget_dead_view();
+        self.dynamic.sweep(full, drop)
+    }
+
+    pub(crate) fn begin_sweep(&mut self, full: bool) {
+        self.forget_dead_view();
+        self.dynamic.begin_sweep(full);
+    }
+
+    /// Another string can get the id at any time during a sweep. The view would then show the text
+    /// of the dead one.
+    fn forget_dead_view(&mut self) {
+        if !self.is_settled(self.view.id()) {
             self.view = view::ViewCache::default();
         }
-        freed
     }
 }
 

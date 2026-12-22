@@ -47,6 +47,14 @@ pub(crate) struct Swept {
     pub(crate) freed: usize,
 }
 
+impl Swept {
+    /// In the unit of `SWEEP_STEP`. Freeing an object is more work than linking a cell, as most
+    /// of them own something outside of it.
+    pub(super) fn cost(self) -> usize {
+        1 + self.cells + self.freed
+    }
+}
+
 impl Heap {
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
@@ -69,6 +77,7 @@ impl Heap {
     #[inline(never)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
+        self.sweep_for_page(class);
         if let Some(head) = self.pages.free[index].pop() {
             self.pages.used.push(head >> PAGE_SHIFT);
             self.free_heads[index] = self.cells[head as usize][0] as u32;
@@ -130,6 +139,22 @@ impl Heap {
         self.live_bytes = self.live_bytes.saturating_sub(bytes);
         self.freed_count += swept.freed as u64;
         swept
+    }
+
+    /// Frees one dead object before its page is swept. The cell only becomes one of the free ones
+    /// there, like those that were never used.
+    pub(super) fn free_early(
+        &mut self,
+        id: ObjectId,
+        dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
+    ) {
+        if let Some(class) = self.class_of_granule(id.raw())
+            && self.free_cell(id.raw(), class, dispose)
+        {
+            let bytes = class.cell_bytes() as usize;
+            self.live_bytes = self.live_bytes.saturating_sub(bytes);
+            self.freed_count += 1;
+        }
     }
 
     fn free_cell(

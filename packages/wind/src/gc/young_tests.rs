@@ -568,8 +568,12 @@ fn the_interpreter_only_looks_at_young_objects_while_they_die() {
         full = vm.collect_garbage(&mut DefaultHost);
     }
     run(&mut engine, "for (let i = 0; i < 2000; i++) ({ i }); 0");
-    let due = engine.realm_mut().vm.collect_due(&mut DefaultHost);
-    assert!((!due.full && due.objects_freed >= 2000) || ZEAL);
+    let vm = &mut engine.realm_mut().vm;
+    let before = vm.heap.object_count();
+    let due = vm.collect_due(&mut DefaultHost);
+    vm.heap.complete_sweep();
+    let freed = before - vm.heap.object_count();
+    assert!((!due.full && freed >= 2000) || ZEAL);
     assert!(due.objects_visited < full.objects_visited / 4 || ZEAL);
 }
 

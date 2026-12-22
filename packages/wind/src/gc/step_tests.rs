@@ -26,17 +26,18 @@ fn begin(vm: &mut Vm, _host: Host<'_>, _this: Value, _args: &[Value]) -> R {
     Ok(Value::UNDEFINED)
 }
 
-/// Follows the given number of references, and returns whether the collection still goes on. It
-/// does nothing when none is under way.
+/// Follows the given number of references or sweeps as much, and returns whether the collection
+/// still goes on. It does nothing when none is under way.
 fn step(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R {
     let count = args.first().and_then(|count| count.as_i32()).unwrap_or(1);
-    if vm.heap.marking.is_some() {
-        vm.mark_some(host, count.max(1) as usize);
+    let count = count.max(1) as usize;
+    if vm.heap.is_sweeping() {
+        vm.heap.sweep_pieces(count);
+    } else if vm.heap.marking.is_some() {
+        vm.mark_some(host, count);
     }
-    Ok(match vm.heap.marking {
-        Some(_) => Value::TRUE,
-        None => Value::FALSE,
-    })
+    let goes_on = vm.heap.marking.is_some() || vm.heap.is_sweeping();
+    Ok(if goes_on { Value::TRUE } else { Value::FALSE })
 }
 
 fn end(vm: &mut Vm, host: Host<'_>, _this: Value, _args: &[Value]) -> R {
@@ -240,6 +241,37 @@ fn a_target_that_is_fetched_from_a_weak_place_survives() {
     assert!(seen == "7,7" || (ZEAL && seen == "gone,7"), "{seen}");
 }
 
+/// Marking stops in the middle of long lists here. Then values move from the part that it has not
+/// read to the one that it has.
+#[test]
+fn values_that_move_within_a_long_list_survive() {
+    if ZEAL {
+        return;
+    }
+    let source = "{
+        const size = 10000, last = size - 1, bad = [];
+        for (let at = 2000; at < 90000; at += 8000) {
+            const list = [], map = new Map(), set = new Set(), dict = {};
+            for (let i = 0; i < size; i++) {
+                list.push({ i }); map.set(i, { i }); set.add({ i }); dict['k' + i] = { i };
+            }
+            begin(); step(at);
+            list.reverse(); map.set(0, map.get(last)); map.delete(last);
+            dict.k0 = dict['k' + last]; delete dict['k' + last];
+            const tail = [...set].slice(-10); set.clear(); tail.forEach((v) => set.add(v));
+            for (let n = 0; n < 9; n++) step(300);
+            end(); churn();
+            const kept = [...set].every(({ i }, n) => i === size - 10 + n) && set.size === 10;
+            if (!list.every(({ i }, n) => i === last - n) || !kept) bad.push(at);
+            if (map.get(0).i !== last || dict.k0.i !== last) bad.push(-at);
+            for (let i = 1; i < last; i++)
+                if (map.get(i).i !== i || dict['k' + i].i !== i) bad.push(at + ':' + i);
+        }
+        bad.join()
+    }";
+    assert_eq!(run(&mut engine(), source), "");
+}
+
 #[test]
 fn the_interpreter_marks_a_large_heap_in_steps() {
     if ZEAL {
@@ -263,7 +295,7 @@ fn the_interpreter_marks_a_large_heap_in_steps() {
     // There are at least 120,000 objects. No pause may have read more than a part of them, and
     // that includes what was left for the end.
     let longest = take(Event::LongestMarkStep) as usize;
-    assert!(longest > 0 && longest <= 3 * MARK_STEP, "{longest}");
+    assert!(longest > 0 && longest <= 2 * MARK_STEP, "{longest}");
     assert_eq!(heap.miscounted(), []);
 }
 
@@ -292,7 +324,7 @@ fn chain(heap: &mut Heap, len: usize) -> ObjectId {
 fn mark_while_allocating(burst: usize) -> (GcStats, usize) {
     let mut heap = Heap::new();
     let hooks = &mut NoopHostHooks;
-    let holder = chain(&mut heap, 40_000);
+    let holder = chain(&mut heap, 4 * MARK_STEP);
     collect(&mut heap, &[], hooks);
     let limit = heap.next_collection_at();
     while heap.live_bytes() < heap.first_step_at(limit) {
@@ -319,6 +351,10 @@ fn mark_while_allocating(burst: usize) -> (GcStats, usize) {
             Progress::CanFinish => {
                 let stats = finish(&mut heap, &[], hooks);
                 assert!(heap.is_live(holder) && heap.is_live(last));
+                let before = heap.object_count();
+                heap.complete_sweep();
+                assert!(heap.object_count() < before || beyond > 0, "{stats:?}");
+                assert!(heap.is_live(holder) && heap.is_live(last));
                 assert_eq!(heap.miscounted(), []);
                 return (stats, beyond);
             }
@@ -331,12 +367,11 @@ fn marking_ends_before_the_heap_reaches_its_limit() {
     if ZEAL {
         return;
     }
-    for burst in [10, 200, 1000] {
+    for burst in [40, 800, 4000] {
         let (stats, beyond) = mark_while_allocating(burst);
         assert_eq!(beyond, 0, "{burst}");
         assert!(stats.full && stats.steps >= 4, "{burst}: {stats:?}");
         assert!(stats.longest_step <= 2 * MARK_STEP, "{burst}: {stats:?}");
-        assert!(stats.objects_freed > 0, "{burst}: {stats:?}");
     }
 }
 
@@ -347,10 +382,10 @@ fn a_heap_that_grows_too_fast_is_collected_in_one_go() {
     if ZEAL {
         return;
     }
-    let (stats, beyond) = mark_while_allocating(30_000);
+    let (stats, beyond) = mark_while_allocating(3 * MARK_STEP);
     assert!(beyond > 0);
     assert_eq!(stats.steps, 1);
-    assert!(stats.longest_step >= 40_000, "{stats:?}");
+    assert!(stats.longest_step >= 4 * MARK_STEP, "{stats:?}");
 }
 
 /// Someone who asks for a collection gets the same result as without steps. What was marked before

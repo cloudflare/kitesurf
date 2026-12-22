@@ -16,6 +16,8 @@ mod pace;
 mod pages;
 pub mod promise;
 mod trace;
+mod unswept;
+mod watched;
 #[cfg(test)]
 mod tests;
 
@@ -33,7 +35,9 @@ pub(crate) use promise::{
     NativeSlots, Phase, Reaction, ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
-pub(crate) use trace::{Edges, Trace};
+pub(crate) use trace::{ENTRIES_PER_PART, Edges, RestOfList, Trace};
+#[cfg(test)]
+pub(crate) use unswept::SWEEP_STEP;
 
 use num_bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -365,6 +369,11 @@ pub struct Heap {
     /// a mark only says that it has reached the object, and not that the object is old.
     pub(crate) marking: Option<Box<crate::gc::Marking>>,
     pub(crate) longest_step: usize,
+    watched: watched::Watched,
+    /// What the last collection has found dead and not freed yet. The marks have to stay as they
+    /// are until this is `None`.
+    unswept: Option<Box<unswept::Unswept>>,
+    longest_sweep_step: usize,
 }
 
 impl Default for Heap {
@@ -426,6 +435,9 @@ impl Heap {
             pace: pace::Pace::default(),
             marking: None,
             longest_step: 0,
+            watched: watched::Watched::default(),
+            unswept: None,
+            longest_sweep_step: 0,
         }
     }
 
@@ -457,11 +469,19 @@ impl Heap {
     }
 
     pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize) {
+        self.note_collection();
+        let (live, external) = (self.live_bytes(), self.external.bytes());
+        self.set_pace(full, bytes_before, live, external);
+    }
+
+    fn note_collection(&mut self) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
-        let live = self.live_bytes();
+    }
+
+    fn set_pace(&mut self, full: bool, bytes_before: usize, live: usize, external: usize) {
         if full {
-            self.pace.after_full(live, self.external.bytes());
+            self.pace.after_full(live, external);
         } else {
             self.pace.after_young(bytes_before, live);
         }
@@ -742,12 +762,13 @@ impl Heap {
         Some(class)
     }
 
-    /// Returns `true` when `id` refers to a live, aligned object header.
+    /// Returns `true` when `id` refers to a live, aligned object header. An object that is dead
+    /// and only waits to be freed does not count.
     pub fn is_live(&self, id: ObjectId) -> bool {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     fn reserve_granules(&mut self, additional: usize) {
@@ -861,6 +882,11 @@ impl Heap {
 
     /// Allocates a closure data slot.
     pub fn alloc_closure(&mut self, data: ClosureData) -> u32 {
+        if self.closures.needs_sweep() {
+            let spare = &mut self.spare_lists;
+            self.closures
+                .make_room_with(|closure| spare.keep(closure.upvalues));
+        }
         self.closures.alloc_raw(data)
     }
 

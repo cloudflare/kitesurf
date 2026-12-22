@@ -29,13 +29,67 @@ pub(crate) trait Edges {
     fn weak(&mut self, _target: Value) {}
 }
 
-/// Content of an arena slot that can refer to other values.
-/// It has no default, so that a new kind of slot cannot forget to say what it holds.
+/// Content of an arena slot that can refer to other values. `trace` has no default, so that a new
+/// kind of slot cannot forget to say what it holds.
 pub(crate) trait Trace {
+    /// Set for content that can be long enough to be read in parts.
+    /// It says where marking finds the slot again.
+    const LIST: Option<LongList> = None;
+
     fn trace(&self, edges: &mut impl Edges);
+
+    /// Reads one part of the content, and returns where the next one begins if there is another.
+    /// The content can have changed since the part before, but then it is read again later.
+    fn trace_part(&self, _from: usize, edges: &mut impl Edges) -> Option<usize> {
+        self.trace(edges);
+        None
+    }
+}
+
+/// The arenas with content that marking reads in parts. Weak maps are missing, because a hash
+/// table has no position to go on from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LongList {
+    Elements,
+    Dict,
+    Map,
+    Set,
+}
+
+/// What marking has not read yet of a long list. The slot counts as read already, so that every
+/// write to it is reported.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestOfList {
+    list: LongList,
+    raw: u32,
+    from: usize,
+}
+
+/// How many entries make a part. Everything a part refers to is queued before the next one is
+/// read, and that queue would otherwise be as long as the largest array.
+pub(crate) const ENTRIES_PER_PART: usize = 4096;
+
+fn part_of<T>(list: &[T], from: usize) -> (&[T], Option<usize>) {
+    let rest = list.get(from..).unwrap_or(&[]);
+    match rest.get(..ENTRIES_PER_PART) {
+        Some(part) if rest.len() > ENTRIES_PER_PART => (part, Some(from + ENTRIES_PER_PART)),
+        _ => (rest, None),
+    }
 }
 
 impl Trace for ElementsKind {
+    const LIST: Option<LongList> = Some(LongList::Elements);
+
+    fn trace_part(&self, from: usize, edges: &mut impl Edges) -> Option<usize> {
+        let Self::PackedValues(values) = self else {
+            self.trace(edges);
+            return None;
+        };
+        let (part, next) = part_of(values, from);
+        part.iter().for_each(|&value| edges.value(value));
+        next
+    }
+
     fn trace(&self, edges: &mut impl Edges) {
         match self {
             Self::PackedValues(values) => values.trace(edges),
@@ -54,6 +108,17 @@ impl Trace for Vec<Value> {
 }
 
 impl Trace for DictObject {
+    const LIST: Option<LongList> = Some(LongList::Dict);
+
+    fn trace_part(&self, from: usize, edges: &mut impl Edges) -> Option<usize> {
+        let (part, next) = part_of(self.slots(), from);
+        for entry in part {
+            edges.value(entry.value);
+            edges.value(entry.setter);
+        }
+        next
+    }
+
     fn trace(&self, edges: &mut impl Edges) {
         for entry in self.iter() {
             edges.value(entry.value);
@@ -112,6 +177,17 @@ impl Trace for TypedArrayData {
 }
 
 impl Trace for MapData {
+    const LIST: Option<LongList> = Some(LongList::Map);
+
+    fn trace_part(&self, from: usize, edges: &mut impl Edges) -> Option<usize> {
+        let (part, next) = part_of(self.entries(), from);
+        for &(key, value) in part {
+            edges.value(key);
+            edges.value(value);
+        }
+        next
+    }
+
     fn trace(&self, edges: &mut impl Edges) {
         for &(key, value) in self.entries() {
             edges.value(key);
@@ -121,6 +197,14 @@ impl Trace for MapData {
 }
 
 impl Trace for SetData {
+    const LIST: Option<LongList> = Some(LongList::Set);
+
+    fn trace_part(&self, from: usize, edges: &mut impl Edges) -> Option<usize> {
+        let (part, next) = part_of(self.entries(), from);
+        part.iter().for_each(|&value| edges.value(value));
+        next
+    }
+
     fn trace(&self, edges: &mut impl Edges) {
         for &value in self.entries() {
             edges.value(value);
@@ -250,12 +334,43 @@ fn visit<T: BufferBytes + Trace>(arena: &Arena<T>, raw: u32, edges: &mut impl Ed
 
 /// Returns whether this is the first visit of the collection.
 /// If it is not, the references in the slot are known already.
-fn settle<T: BufferBytes + Trace>(arena: &mut Arena<T>, raw: u32, edges: &mut impl Edges) -> bool {
+fn settle<T: BufferBytes + Trace>(arena: &mut Arena<T>, raw: u32, work: &mut Work) -> bool {
     let content = arena.settle(raw);
     if let Some(content) = content {
-        content.trace(edges);
+        read(content, raw, 0, work);
     }
     content.is_some()
+}
+
+fn read<T: Trace>(content: &T, raw: u32, from: usize, work: &mut Work) {
+    let next = content.trace_part(from, work);
+    if let Some((list, from)) = T::LIST.zip(next) {
+        work.rests.push(RestOfList { list, raw, from });
+    }
+}
+
+/// Runs `$body` with the arena that has the rest of a list.
+macro_rules! with_list_arena {
+    ($heap:ident, $rest:expr, |$arena:ident| $body:expr) => {
+        match $rest.list {
+            LongList::Elements => {
+                let $arena = &$heap.elements.slots;
+                $body
+            }
+            LongList::Dict => {
+                let $arena = &$heap.dicts;
+                $body
+            }
+            LongList::Map => {
+                let $arena = &$heap.maps;
+                $body
+            }
+            LongList::Set => {
+                let $arena = &$heap.sets;
+                $body
+            }
+        }
+    };
 }
 
 fn begin_arena<T: BufferBytes>(arena: &mut Arena<T>, begin: Begin, written: impl FnMut(u32, &T)) {
@@ -331,21 +446,31 @@ impl Heap {
         &mut self,
         id: ObjectId,
         header: &ObjHeader,
-        edges: &mut impl Edges,
+        work: &mut Work,
     ) -> bool {
         if let Some(elements) = header.elements {
-            settle(&mut self.elements.slots, elements.raw(), edges);
+            settle(&mut self.elements.slots, elements.raw(), work);
         }
         if let Some(dict) = self.dict_of(header) {
-            settle(&mut self.dicts, dict.raw(), edges);
+            settle(&mut self.dicts, dict.raw(), work);
         }
         if let Some(slot) = self.stack_trace_of(id, header) {
-            settle(&mut self.stack_traces, slot, edges);
+            settle(&mut self.stack_traces, slot, work);
         }
         let payload = payload_index(header);
         with_payload_arena!(
-            [&mut] self, header, |arena| settle(arena, payload, edges), else false
+            [&mut] self, header, |arena| settle(arena, payload, work), else false
         )
+    }
+
+    /// Reads the next part of a list. If the slot has a new owner by now, this may read something
+    /// that nobody has reached yet, which keeps too much alive and never too little.
+    pub(crate) fn read_rest(&self, rest: RestOfList, work: &mut Work) {
+        with_list_arena!(self, rest, |arena| {
+            if let Some(content) = arena.get_raw(rest.raw) {
+                read(content, rest.raw, rest.from, work);
+            }
+        });
     }
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
@@ -430,10 +555,15 @@ impl Heap {
             pace: _,
             marking: _,
             longest_step: _,
+            watched: _,
+            unswept,
+            longest_sweep_step: _,
         } = self;
+        // The marks also tell a sweep in pieces what is alive.
+        debug_assert!(unswept.is_none());
         macro_rules! revisit {
             ($($arena:expr),*) => {
-                $(begin_arena($arena, begin, |_, content| content.trace(work));)*
+                $(begin_arena($arena, begin, |raw, content| read(content, raw, 0, work));)*
             };
         }
         revisit!(
@@ -520,6 +650,16 @@ impl Heap {
         clean(&self.generators, edges);
         clean(&self.arguments, edges);
         clean(&self.stack_traces, edges);
+    }
+
+    pub(crate) fn trace_rest(&self, rest: RestOfList, edges: &mut impl Edges) {
+        with_list_arena!(self, rest, |arena| {
+            let content = arena.get_raw(rest.raw);
+            let mut from = content.map(|_| rest.from);
+            while let Some((content, at)) = content.zip(from) {
+                from = content.trace_part(at, edges);
+            }
+        });
     }
 
     /// Whether a young collection reads the slots of `id` or knows that it need not. If neither,

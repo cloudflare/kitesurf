@@ -11,7 +11,23 @@ use crate::heap::{Heap, ObjHeader, ObjectKind, payload_index};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::ObjectId;
 
-pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>) -> GcStats {
+/// Whether the program may go on before everything is freed. Who asks for a collection, like an
+/// embedder that is short of memory, wants to have it done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sweep {
+    AtOnce,
+    InPieces,
+}
+
+/// Has to follow `weak::forget_dead` at once. When this returns, nothing can find a dead object any
+/// more, even if it has not been freed yet.
+pub(super) fn sweep<V>(
+    heap: &mut Heap,
+    work: &Work,
+    host: &mut dyn HostHooks<V>,
+    bytes_before: usize,
+    how: Sweep,
+) -> GcStats {
     let full = work.full;
     let mut stats = GcStats {
         full,
@@ -19,14 +35,20 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         ..GcStats::default()
     };
     let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
-        if let Some(handle) = release_external(heap, id, header) {
+        if let Some(handle) = free_contents(heap, id, header) {
             host.on_external_object_swept(handle);
         }
-        heap.free_slots(id, header);
         if header.kind == ObjectKind::Host {
             host.on_host_object_swept(header.host_handle());
         }
     };
+    stats.objects_freed = heap.release_watched(full, &mut dispose);
+    if how == Sweep::InPieces && heap.begin_sweep(full, bytes_before) {
+        stats.total_freed = stats.objects_freed;
+        stats.objects_live = heap.object_count();
+        stats.live_bytes = heap.live_bytes();
+        return stats;
+    }
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
         stats.cells_swept += swept.cells;
@@ -51,7 +73,20 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         + stats.closures_freed;
     stats.objects_live = heap.object_count();
     stats.live_bytes = heap.live_bytes();
+    heap.finish_collection(full, bytes_before);
     stats
+}
+
+/// Frees what the dead object `id` owns, except for its cell. Returns a handle when the embedder
+/// has the bytes of it and has to be told.
+pub(crate) fn free_contents(
+    heap: &mut Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+) -> Option<HostHandle> {
+    let handle = release_external(heap, id, header);
+    heap.free_slots(id, header);
+    handle
 }
 
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
@@ -75,8 +110,8 @@ fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option
     Some(entry.handle)
 }
 
-/// The buffer can be dead too. If it was swept first, its list of views is gone already.
-/// Nothing has taken its place yet, so its cell is still free.
+/// The buffer can be dead too, and then its list of views is gone already. Another object can have
+/// its cell by now, but no other buffer has this view, so there is nothing to remove.
 fn unlink_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
     let (kind, slot) = heap.kind_payload_of(buffer);
     if kind == ObjectKind::ArrayBuffer {

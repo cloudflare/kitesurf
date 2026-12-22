@@ -50,6 +50,17 @@ impl Edges for OnlyKnown<'_> {
     }
 }
 
+/// Collects what is still to come from lists that have been read in part.
+struct Queued<'a>(&'a mut FxHashSet<Value>);
+
+impl Edges for Queued<'_> {
+    fn value(&mut self, value: Value) {
+        self.0.insert(value);
+    }
+
+    fn upvalue(&mut self, _: UpvalId) {}
+}
+
 /// Runs before a step. Even if marking would still find the value in another way, this tells which
 /// write was not reported.
 pub(super) fn no_write_was_missed(heap: &Heap) {
@@ -61,9 +72,13 @@ pub(super) fn no_write_was_missed(heap: &Heap) {
     }
     let work = &marking.work;
     let listed: FxHashSet<ObjectId> = heap.written.iter().chain(&work.again).copied().collect();
+    let mut queued: FxHashSet<Value> = work.values.iter().copied().collect();
+    for &rest in &work.rests {
+        heap.trace_rest(rest, &mut Queued(&mut queued));
+    }
     let mut edges = OnlyKnown {
         heap,
-        queued: work.values.iter().copied().collect(),
+        queued,
         upvalues: work.upvalues.iter().copied().collect(),
         holder: None,
     };

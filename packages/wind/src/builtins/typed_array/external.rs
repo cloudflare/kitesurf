@@ -255,7 +255,9 @@ pub fn alloc_external_buffer(
     if growable {
         header.flags |= AB_GROWABLE;
     }
-    vm.rooted_alloc_object(SlabClass::Class0, header)
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    vm.heap.watch(id);
+    id
 }
 
 /// Allocates an external TypedArray view over `buffer`.
@@ -362,6 +364,7 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
     vm.heap
         .external
         .insert_buffer(payload, ExternalBuffer { handle, len, views });
+    vm.heap.watch(id);
 }
 
 /// Stores the V8 wrapper handle of a Wind view.
@@ -386,6 +389,7 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
             buffer,
         },
     );
+    vm.heap.watch(view);
     register_buffer_view(vm, buffer, view);
 }
 
@@ -529,7 +533,9 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
             let Some(id) = ObjectId::from_raw(granule) else {
                 continue;
             };
-            if vm.heap.kind_of(id) != ObjectKind::TypedArray {
+            // A dead view can name a buffer that had this id before. It is still in its cell until
+            // a sweep has been there.
+            if vm.heap.kind_of(id) != ObjectKind::TypedArray || !vm.heap.is_live(id) {
                 continue;
             }
             let payload = vm.heap.header(id).payload as u32;
@@ -588,7 +594,7 @@ fn collect_view_target(
     id: ObjectId,
     targets: &mut Vec<(ObjectId, u32, u32, bool, TypedArrayData)>,
 ) {
-    if vm.heap.kind_of(id) != ObjectKind::TypedArray {
+    if vm.heap.kind_of(id) != ObjectKind::TypedArray || !vm.heap.is_live(id) {
         return;
     }
     let header = vm.heap.header(id);

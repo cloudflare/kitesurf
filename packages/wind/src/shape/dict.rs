@@ -159,6 +159,12 @@ impl DictObject {
             .filter(|entry| entry.atom != REMOVED_ATOM)
     }
 
+    /// All entries with the removed ones, which hold no values. Unlike `iter` this lets the
+    /// collector stop at a position and go on from there.
+    pub(crate) fn slots(&self) -> &[DictEntry] {
+        &self.entries
+    }
+
     /// Iterates live entries mutably in insertion order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut DictEntry> {
         self.entries

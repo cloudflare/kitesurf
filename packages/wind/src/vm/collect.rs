@@ -17,11 +17,16 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.is_sweeping() {
+            self.heap.sweep_step();
+            return GcStats::default();
+        }
         if let Some(count) = self.heap.next_step() {
             return self.mark_some(host, count);
         }
         if !self.heap.wants_full_collection() {
-            return self.collect_young(host);
+            let roots = self.roots_of_young(host);
+            return crate::gc::mark_young(&mut self.heap, &roots, host);
         }
         let Some(limit) = self.heap.limit_of_steps() else {
             return self.collect_garbage(host);
@@ -30,16 +35,21 @@ impl Vm {
         GcStats::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         // Only tests ask for this while marking is under way, and they expect that everything
         // young without a reference is gone afterwards.
         if self.heap.marking.is_some() {
             return self.collect_garbage(host);
         }
+        let roots = self.roots_of_young(host);
+        crate::gc::collect_young(&mut self.heap, &roots, host)
+    }
+
+    fn roots_of_young(&mut self, host: &mut dyn HostHooks<Vm>) -> Vec<Value> {
         host.before_gc(self);
         self.drop_unused_registers();
-        let roots = self.unmarked_roots();
-        crate::gc::collect_young(&mut self.heap, &roots, host)
+        self.unmarked_roots()
     }
 
     pub(crate) fn start_marking(&mut self, limit: usize) {

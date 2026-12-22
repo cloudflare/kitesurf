@@ -439,6 +439,7 @@ impl Vm {
             header.shape = ShapeId::HOST_OBJ;
         }
         let id = self.rooted_alloc_object(SlabClass::Class0, header);
+        self.heap.watch(id);
         Value::from_object(id)
     }
 

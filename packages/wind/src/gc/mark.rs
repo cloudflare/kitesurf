@@ -8,7 +8,10 @@
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::heap::{Edges, FLAG_CLEAN, Heap, ObjHeader, ObjectKind, Trace, payload_index};
+use crate::heap::{
+    ENTRIES_PER_PART, Edges, FLAG_CLEAN, Heap, ObjHeader, ObjectKind, RestOfList, Trace,
+    payload_index,
+};
 use crate::value::{ObjectId, SymbolId, UpvalId, Value};
 
 /// What marking does with the marks and with the lists of what was written to, before it follows
@@ -42,6 +45,9 @@ pub(crate) struct Work {
     pub(super) followed: usize,
     pub(super) values: Vec<Value>,
     pub(super) upvalues: Vec<UpvalId>,
+    /// Long lists that have been read in part.
+    /// The next part has to wait until everything in `values` has been followed.
+    pub(crate) rests: Vec<RestOfList>,
     /// Objects that were written to after they had been read.
     pub(super) again: Vec<ObjectId>,
 }
@@ -143,6 +149,10 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
             if let Some(cell) = heap.upvalues.settle(id.raw()) {
                 cell.trace(work);
             }
+        } else if let Some(rest) = work.rests.pop() {
+            heap.read_rest(rest, work);
+            // Numbers in a list are never queued, but looking at them takes some time as well.
+            work.followed += ENTRIES_PER_PART / 16;
         } else if let Some(id) = work.again.pop() {
             read_again(heap, work, id);
         } else {

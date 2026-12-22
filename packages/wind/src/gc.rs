@@ -12,6 +12,8 @@ use crate::value::{ObjectId, Value};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
 pub(crate) use mark::{Begin, Work};
 pub(crate) use steps::Marking;
+use sweep::Sweep;
+pub(crate) use sweep::free_contents;
 
 #[cfg(test)]
 mod check;
@@ -23,6 +25,8 @@ mod step_check;
 mod step_tests;
 pub(crate) mod steps;
 mod sweep;
+#[cfg(test)]
+mod sweep_tests;
 mod weak;
 #[cfg(test)]
 mod young_job_tests;
@@ -162,7 +166,8 @@ pub struct GcStats {
     pub cells_swept: usize,
     /// Live object cells remaining after sweep.
     pub objects_live: usize,
-    /// Object cells returned to free lists.
+    /// Object cells returned to free lists. A sweep in pieces frees most of them later, and those
+    /// are not counted here or in the numbers below.
     pub objects_freed: usize,
     /// Dynamic strings freed.
     pub strings_freed: usize,
@@ -186,22 +191,42 @@ pub struct GcStats {
 
 /// Runs a full stop-the-world mark-sweep collection.
 pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHooks<V>) -> GcStats {
-    run(heap, extra_roots, host, true)
+    run(heap, extra_roots, host, true, Sweep::AtOnce)
 }
 
 /// Frees only what was created since the last collection, and keeps everything older. That is
 /// always safe, but a dead old object stays until the next full collection.
+#[cfg(test)]
 pub(crate) fn collect_young<V>(
     heap: &mut Heap,
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
+) -> GcStats {
+    young(heap, extra_roots, host, Sweep::AtOnce)
+}
+
+/// Finds out what has died since the last collection, and keeps everything older. If there is a
+/// lot of it, the steps after that free it.
+pub(crate) fn mark_young<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+) -> GcStats {
+    young(heap, extra_roots, host, Sweep::InPieces)
+}
+
+fn young<V>(
+    heap: &mut Heap,
+    extra_roots: &[Value],
+    host: &mut dyn HostHooks<V>,
+    how: Sweep,
 ) -> GcStats {
     // Marking in steps has forgotten which objects are old. Doing nothing is always safe, and a
     // complete collection would not be, because the caller left out the roots with a mark.
     if heap.marking.is_some() {
         return GcStats::default();
     }
-    let stats = run(heap, extra_roots, host, false);
+    let stats = run(heap, extra_roots, host, false, how);
     #[cfg(test)]
     check::nothing_reachable_was_freed(heap, extra_roots);
     stats
@@ -217,10 +242,10 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
         return;
     }
     if count.is_multiple_of(2) {
-        run::<()>(heap, &[], host, true);
+        run::<()>(heap, &[], host, true, Sweep::AtOnce);
         return;
     }
-    run::<()>(heap, &[], host, false);
+    run::<()>(heap, &[], host, false, Sweep::AtOnce);
     // Reading the whole heap again each time would make the tests take twice as long. The check
     // of the writes runs every time, and finds a mistake before anything is freed.
     #[cfg(test)]
@@ -234,7 +259,9 @@ fn run<V>(
     extra_roots: &[Value],
     host: &mut dyn HostHooks<V>,
     full: bool,
+    how: Sweep,
 ) -> GcStats {
+    heap.complete_sweep();
     #[cfg(test)]
     if !full {
         check::every_write_was_noted(heap);
@@ -255,9 +282,7 @@ fn run<V>(
     mark::hold_shared(heap, &mut work);
     weak::mark_all(heap, &mut work);
     weak::forget_dead(heap, &work);
-    let stats = sweep::sweep(heap, &work, host);
-    heap.finish_collection(full, bytes_before);
-    stats
+    sweep::sweep(heap, &work, host, bytes_before, how)
 }
 
 impl Heap {
