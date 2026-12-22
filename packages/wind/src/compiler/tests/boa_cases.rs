@@ -176,7 +176,7 @@ fn reports_instruction_counts_for_boa_kernels() {
                     .code
                     .iter()
                     .filter(|&&word| {
-                        crate::compiler::bytecode::decode_op(word)
+                        crate::compiler::pairs::single_op(word)
                             == crate::compiler::bytecode::Opcode::Mov
                     })
                     .count();

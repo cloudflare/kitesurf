@@ -73,7 +73,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
+        let lv = self.prepare_lvalue(target, span, None)?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
         let right = self.operand_reg(value)?.0;
@@ -157,8 +157,7 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
-            let inert = self.is_inert(value)?;
-            let lv = self.prepare_lvalue(target, span, inert)?;
+            let lv = self.prepare_lvalue(target, span, Some(value))?;
             let result = match self.try_direct_local(value)? {
                 Some(reg) => self.store_lvalue(&lv, reg, span),
                 None => {

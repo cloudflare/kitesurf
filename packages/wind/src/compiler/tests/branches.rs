@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A condition jumps without computing a value, and must decide the same as its value does.
+
+use super::*;
+use crate::compiler::bytecode::{Opcode, decode_op};
+
+/// Records every operand that is evaluated, so that a condition cannot skip or repeat one.
+const SETUP: &str = "const log = []; const v = (name, value) => { log.push(name); return value };
+    const values = [0, 1, NaN, '', 'a', null, undefined, {}, -0, 2, true, false, 1.5, 1n, '1'];";
+
+const CONDITIONS: [&str; 44] = [
+    "A && B",
+    "A || B",
+    "!A",
+    "!!A",
+    "!(A && B)",
+    "!(A || B)",
+    "!A && !B",
+    "!A || B",
+    "(A && B) || C",
+    "(A || B) && C",
+    "A && B && C",
+    "A || B || C",
+    "A ? B : C",
+    "(A && B) || (!A && C)",
+    "A ?? B",
+    "(A ?? B) || C",
+    "A === B",
+    "A !== B",
+    "!(A !== B) || C",
+    "A < B && B <= C",
+    "!(A < B) || !(B <= C)",
+    "A !== 1 && !(A === 2) && !(A < 0)",
+    "A == null",
+    "A != null",
+    "undefined == A",
+    "A === undefined",
+    "A !== undefined || B",
+    "null !== A && void 0 !== B",
+    "A === true",
+    "!(A === false)",
+    "A == true",
+    "A == B",
+    "A != B",
+    "!(A == B) && C",
+    "A == 1",
+    "A != 0 || B == 2",
+    "'a' == A",
+    "A > B",
+    "A >= B",
+    "!(A > B)",
+    "A > 1",
+    "!(A >= 1) || B <= 1",
+    "A < 1 || B === 1",
+    "!(A === 1) && !(B < 2)",
+];
+
+#[test]
+fn conditions_decide_as_their_values_do() {
+    // Zeal collects before every allocation and is too slow for all values. Every seventh is a
+    // number, an object and a string, which are the kinds that convert in different ways.
+    let step = if cfg!(feature = "gc_zeal") { 7 } else { 1 };
+    for condition in CONDITIONS {
+        let expr = condition
+            .replace('A', "v('a', a)")
+            .replace('B', "v('b', b)")
+            .replace('C', "v('c', c)");
+        // The compiler treats plain locals as operands, and calls as code that has to run.
+        for (form, a, b) in [(expr.as_str(), "a", "b"), (condition, "A", "B")] {
+            let source = format!(
+                "[...[]]; {SETUP} let bad = [];
+                 function byValue({a}, {b}, c, C = c) {{ const r = {form}; return r ? 1 : 2 }}
+                 function byIf({a}, {b}, c, C = c) {{ if ({form}) return 1; else return 2 }}
+                 function byLoop({a}, {b}, c, C = c) {{ while ({form}) return 1; return 2 }}
+                 function byDo({a}, {b}, c, C = c) {{ let n = 0; do {{ if (n++) return 1 }} while ({form}); return 2 }}
+                 function byArm({a}, {b}, c, C = c) {{ return ({form}) ? 1 : 2 }}
+                 const some = values.filter((_, i) => i % {step} === 0);
+                 for (const x of some) for (const y of some) for (const z of [0, 1]) {{
+                     const results = [byValue, byIf, byLoop, byDo, byArm].map((f) => {{
+                         log.length = 0; const r = f(x, y, z); return r + log.join('')
+                     }});
+                     if (new Set(results).size !== 1) bad.push(String(x) + '/' + String(y) + '/' + z + ':' + results);
+                 }}
+                 bad.slice(0, 5).join(' ')"
+            );
+            let result = crate::eval_fresh(&source).unwrap_or_else(|error| error.to_string());
+            assert_eq!(result, "", "{form}");
+        }
+    }
+}
+
+#[test]
+fn comparisons_convert_objects_in_order_and_once() {
+    let source = "[...[]]; const log = []; let out = [];
+        const make = (name, value) => ({ valueOf() { log.push(name); return value } });
+        for (const [test, value] of [
+            [(a, b) => { if (a > b) return 1; return 0 }, '1ab'],
+            [(a, b) => { if (!(a >= b)) return 1; return 0 }, '0ab'],
+            [(a, b) => { if (a < b) return 1; return 0 }, '0ab'],
+            [(a) => { if (a == 2) return 1; return 0 }, '1a'],
+            [(a) => { if (a != 2) return 1; return 0 }, '0a'],
+            [(a) => { if (a > 1) return 1; return 0 }, '1a'],
+            [(a) => { if (a == null) return 1; return 0 }, '0'],
+            [(a) => { if (a === undefined) return 1; return 0 }, '0'],
+        ]) { log.length = 0; out.push(test(make('a', 2), make('b', 1)) + log.join('') === value) }
+        const bad = { valueOf() { throw 'thrown' } };
+        for (const test of [(a) => { if (a == 1) return 1 }, (a) => { while (a > 1) return 1 }])
+            try { test(bad) } catch (e) { out.push(e === 'thrown') }
+        try { if (Symbol() < 1); } catch (e) { out.push(e.name === 'TypeError') }
+        out.every(Boolean) + ':' + out.length";
+    assert_eq!(crate::eval_fresh(source).expect("eval"), "true:11");
+}
+
+#[test]
+fn a_shadowed_undefined_is_an_ordinary_variable() {
+    let source = "[...[]]; const f = (undefined) => { if (undefined === 5) return undefined; return 0 };
+        const g = () => { eval('var undefined = 6'); if (undefined === 6) return undefined; return 0 };
+        const h = (o) => { with (o) { if (7 === undefined) return undefined } return 0 };
+        [f(5), g(), h({ undefined: 7 }), typeof undefined, ((x) => x === undefined)()].join()";
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval"),
+        "5,6,7,undefined,true"
+    );
+}
+
+#[test]
+fn a_test_against_a_constant_is_one_instruction() {
+    let source = "[...[]]; function f(a) {
+        if (a == null) return; if (a !== undefined) return; if (a === true) return; if (null != a) return;
+        if (a == 3) return; if (a >= 3) return; if (!(a < 3)) return; if (a !== 3) return }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let mut ops = Vec::new();
+    for index in 1..=chunks.len() {
+        let id = ChunkId::new(core::num::NonZeroU32::new(index as u32).expect("nonzero"));
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
+            && atoms.resolve(body.name) == Some("f")
+        {
+            let mut pc = 0;
+            while pc < body.code.len() {
+                ops.push(decode_op(body.code[pc]));
+                pc += instruction_words(body.code[pc]);
+            }
+        }
+    }
+    ops.retain(|op| !matches!(op, Opcode::Return | Opcode::LoadPrim));
+    let expected = [[Opcode::CmpPrimJmp; 4], [Opcode::CmpImmJmp; 4]].concat();
+    assert_eq!(ops.len(), expected.len(), "{ops:?}");
+    assert!(
+        ops.iter().zip(&expected).all(|(op, want)| op == want
+            || *op == Opcode::LtJmpFalseImm
+            || *op == Opcode::EqJmpFalseImm),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn conditions_leave_no_value_in_a_register() {
+    let source = "[...[]]; function f(a, b, c) {
+        if (a && b) return 1; if (!a || (b && !c)) return 2; if (a !== b) return 3; while (a) return 4 }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let mut words = Vec::new();
+    for index in 1..=chunks.len() {
+        let id = ChunkId::new(core::num::NonZeroU32::new(index as u32).expect("nonzero"));
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
+            && atoms.resolve(body.name) == Some("f")
+        {
+            words.clone_from(&body.code);
+        }
+    }
+    let mut pc = 0;
+    while pc < words.len() {
+        let op = decode_op(words[pc]);
+        assert!(
+            !matches!(op, Opcode::Mov | Opcode::Not | Opcode::Ext),
+            "{op:?} at {pc}"
+        );
+        pc += instruction_words(words[pc]);
+    }
+}
+
+#[test]
+fn long_and_nested_conditions_compile() {
+    let ands = vec!["a"; 400].join(" && ");
+    let nots = "!".repeat(200);
+    let nested = "(".repeat(100) + "a" + &" && b) || c".repeat(50) + &")".repeat(50);
+    for (condition, expected) in [(ands, "yes"), (format!("{nots}a"), "yes"), (nested, "yes")] {
+        let source =
+            format!("[...[]]; const a = 1, b = 0, c = 1; if ({condition}) 'yes'; else 'no'");
+        assert_eq!(crate::eval_fresh(&source).expect("eval"), expected);
+    }
+}

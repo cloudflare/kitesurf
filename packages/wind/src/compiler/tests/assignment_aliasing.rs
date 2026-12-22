@@ -39,7 +39,7 @@ fn count_op(body: &ChunkBody, op: Opcode) -> usize {
     let mut pc = 0usize;
     while pc < body.code.len() {
         let word = body.code[pc];
-        if decode_op(word) == op {
+        if crate::compiler::pairs::single_op(word) == op {
             count += 1;
         }
         pc += instruction_words(word);
@@ -227,6 +227,56 @@ fn unchanged_left_operands_are_not_copied() {
 }
 
 #[test]
+fn element_accesses_name_their_locals() {
+    let source = "[...[]]; function g(a,i,j,x){ a[i] = a[j] + x; a[j] = x; a[i] = a[i][j]; \
+        if (x) a.p = a[i]; if (!i) return j }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let g = body_named(&chunks, &atoms, "g");
+    assert_eq!(count_op(g, Opcode::Mov), 0, "{:?}", g.code);
+}
+
+#[test]
+fn element_accesses_keep_operands_that_change_before_their_use() {
+    check_both_compilers(&[
+        ("let a=[1,2],i=0; return a[i] + a[i=1] + a[i]", "5"),
+        (
+            "let a=[1,2],b=a; a[(a=[9],1)]=7; return b.join()+a.join()",
+            "1,79",
+        ),
+        ("let a=[1,2],i=0; a[i]=i=1; return a.join()+i", "1,21"),
+        ("let a=[1,2],i=0; a[i]=(i++,5); return a.join()+i", "5,21"),
+        (
+            "let a=[1,2],b=a; a[0]=(a=[8],3); return b.join()+a.join()",
+            "3,28",
+        ),
+        (
+            "let a=[1,2],i=0; const f=()=>i++; a[i]=f()+5; return a.join()+i",
+            "5,21",
+        ),
+        (
+            "let a=[1,2],b=a; const f=()=>{a=[8];return 3}; a[0]=f(); return b.join()+a",
+            "3,28",
+        ),
+        ("let a=[[1],[2]],i=1; return a[i][i=0]+''+i", "20"),
+        ("let a={x:1},k='x'; a[k]=a[k]+a[k='x']; return a.x+k", "2x"),
+        (
+            "let i=0; const a=[5,6]; a[i]+=(i=1); a[i]++; return a.join()",
+            "6,7",
+        ),
+        (
+            "let k={toString(){n++;return 'p'}},n=0,o={p:1}; o[k]=o[k]+1; return o.p+','+n",
+            "2,2",
+        ),
+        (
+            "let k={toString(){n++;return 'p'}},n=0,o={p:1}; o[k]+=1; return typeof k+n",
+            "object1",
+        ),
+        ("let a=[3]; a=a[0]; return a", "3"),
+        ("let i=0; const a=[1,0]; i=a[i]; i=a[i]; return i", "0"),
+    ]);
+}
+
+#[test]
 fn assigned_function_is_named_before_the_local_changes() {
     let source = "[...[]]; (() => { let f=1; f = () => 2; return f.name })()";
     assert_eq!(crate::eval_fresh(source).expect("eval"), "f");
@@ -239,8 +289,8 @@ fn local_assignment_retarget_keeps_bytecode_zero_extra_mov() {
     let g = body_named(&chunks, &atoms, "g");
     assert_eq!(
         count_op(g, Opcode::Mov),
-        3,
-        "expected the Mov from x = y plus the two member temp Movs in {:?}",
+        1,
+        "expected only the Mov from x = y in {:?}",
         g.code
     );
     let mut words = Vec::new();
@@ -255,15 +305,13 @@ fn local_assignment_retarget_keeps_bytecode_zero_extra_mov() {
         vec![
             Opcode::AddIntImm,
             Opcode::Mov,
-            Opcode::Mov,
-            Opcode::Mov,
             Opcode::GetElem,
             Opcode::Mul,
             Opcode::Return,
         ],
         "unexpected opcode sequence"
     );
-    for index in [0usize, 1, 4, 5] {
+    for index in [0usize, 1, 2, 3] {
         assert_eq!(
             decode_a(words[index]),
             1,

@@ -73,11 +73,20 @@ pub enum Opcode {
     GetElemRef = 54,
     DefinePropIc = 55,
     Invalid = 56,
+    /// Compares two registers and jumps. The top byte of the second word of these three says
+    /// how to compare and which result jumps; the rest is the distance.
+    CmpJmp = 57,
+    CmpImmJmp = 58,
+    CmpPrimJmp = 59,
+    /// These do what the name says and then the same for the next instruction, which is always
+    /// of that kind. It keeps its own place in the code, so jumps to it still work.
+    MovPair = 60,
+    GetPropPair = 61,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 57;
+    pub const COUNT: usize = 62;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -139,6 +148,11 @@ impl Opcode {
             53 => Self::UpdateNumericJmp,
             54 => Self::GetElemRef,
             55 => Self::DefinePropIc,
+            57 => Self::CmpJmp,
+            58 => Self::CmpImmJmp,
+            59 => Self::CmpPrimJmp,
+            60 => Self::MovPair,
+            61 => Self::GetPropPair,
             _ => Self::Invalid,
         }
     }
@@ -393,6 +407,39 @@ pub enum ExtOp {
     IterStep = 83,
     IterSkipClose = 84,
 }
+
+/// How `CmpJmp` and `CmpImmJmp` compare their operands.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompareTest {
+    StrictEq = 0,
+    LooseEq = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+}
+
+impl CompareTest {
+    /// Reads the comparison from the second word of an instruction.
+    #[inline(always)]
+    pub(crate) const fn from_payload(payload: u32) -> Option<Self> {
+        Some(match (payload >> 24) & 0x7F {
+            0 => Self::StrictEq,
+            1 => Self::LooseEq,
+            2 => Self::Lt,
+            3 => Self::Le,
+            4 => Self::Gt,
+            5 => Self::Ge,
+            _ => return None,
+        })
+    }
+}
+
+/// Set in the second word of a compare-and-jump instruction that jumps on a true result.
+pub(crate) const JUMP_WHEN_TRUE: u32 = 1 << 31;
+/// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
+pub(crate) const PRIM_NULLISH: u16 = 6;
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]

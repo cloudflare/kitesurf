@@ -13,11 +13,14 @@ pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use call_cold::is_private_atom;
 mod cold_ops;
 pub(crate) use cold_ops::sync_global_definition;
+#[macro_use]
+mod compare_jumps;
 mod dispatch;
 mod dispatch_cold;
 pub(crate) mod eval_scope;
 mod exception;
 mod fast_ops;
+mod pairs;
 mod frame;
 mod global_cache;
 mod host_class;

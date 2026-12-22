@@ -38,7 +38,7 @@ impl Compiler<'_> {
             return self.emit_update_local(dst, reg, imm, prefix, span);
         }
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
+        let lv = self.prepare_lvalue(target, span, None)?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
         let new_reg = self.alloc_temp(span)?;

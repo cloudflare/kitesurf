@@ -54,7 +54,10 @@ pub(super) fn instruction_width(word: u32) -> usize {
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
         | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp => 2,
+        | Opcode::UpdateNumericJmp
+        | Opcode::CmpJmp
+        | Opcode::CmpImmJmp
+        | Opcode::CmpPrimJmp => 2,
         _ => 1,
     }
 }
@@ -70,7 +73,10 @@ fn jump_target(old_code: &[u32], pc: usize, word: u32) -> Option<i64> {
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
         | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
+        | Opcode::UpdateNumericJmp
+        | Opcode::CmpJmp
+        | Opcode::CmpImmJmp
+        | Opcode::CmpPrimJmp => Some(pc as i64 + 2 + sign_extend_24(old_code[pc + 1])),
         Opcode::Ext => {
             let sub = decode_a(word);
             if (ExtOp::IterOpen as u8..=ExtOp::IterSkipClose as u8).contains(&sub)
@@ -158,7 +164,10 @@ pub(super) fn insert_fields_after_super(
             | Opcode::LeJmpFalseImm
             | Opcode::EqJmpFalseImm
             | Opcode::AddIntImmJmp
-            | Opcode::UpdateNumericJmp => {
+            | Opcode::UpdateNumericJmp
+            | Opcode::CmpJmp
+            | Opcode::CmpImmJmp
+            | Opcode::CmpPrimJmp => {
                 let delta = (target - (new_pc as i64 + 2)) as i32;
                 if new_pc + 1 < new_code.len() {
                     new_code[new_pc + 1] =

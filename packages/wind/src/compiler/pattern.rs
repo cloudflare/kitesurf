@@ -462,7 +462,7 @@ impl<'a> Compiler<'a> {
                 let lv = if self.is_pattern_target(arg) {
                     None
                 } else {
-                    Some(self.prepare_lvalue(arg, span, false)?)
+                    Some(self.prepare_lvalue(arg, span, None)?)
                 };
                 self.collect_iter_rest(array, &iter, span)?;
                 match lv {
@@ -490,7 +490,7 @@ impl<'a> Compiler<'a> {
             let lv = if self.is_pattern_target(target) {
                 None
             } else {
-                Some(self.prepare_lvalue(target, span, false)?)
+                Some(self.prepare_lvalue(target, span, None)?)
             };
             self.emit_iter_step(&iter, val, span)?;
             if let Some(init) = default_init {
@@ -576,7 +576,7 @@ impl<'a> Compiler<'a> {
                 let lv = if self.is_pattern_target(target) {
                     None
                 } else {
-                    Some(self.prepare_lvalue(target, span, false)?)
+                    Some(self.prepare_lvalue(target, span, None)?)
                 };
                 let val = self.alloc_temp(span)?;
                 self.get_keyed_value(val, value_reg, key, span)?;
@@ -606,7 +606,7 @@ impl<'a> Compiler<'a> {
                 let lv = if self.is_pattern_target(arg) {
                     None
                 } else {
-                    Some(self.prepare_lvalue(arg, span, false)?)
+                    Some(self.prepare_lvalue(arg, span, None)?)
                 };
                 let rest = self.emit_object_rest(value_reg, excluded, span)?;
                 match lv {
@@ -847,8 +847,7 @@ impl<'a> Compiler<'a> {
             return result;
         }
         let mark = self.temp_mark();
-        let inert = self.is_inert(value)?;
-        let lv = self.prepare_lvalue(target, span, inert)?;
+        let lv = self.prepare_lvalue(target, span, Some(value))?;
         let result = self.compile_named_initializer(value, dst, name, span);
         if result.is_ok() {
             self.store_lvalue(&lv, dst, span)?;
@@ -867,7 +866,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let end = self.new_label();
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(unwrap_paren(self.arena, target), span, false)?;
+        let lv = self.prepare_lvalue(unwrap_paren(self.arena, target), span, None)?;
         self.load_lvalue(&lv, dst, span)?;
         match op {
             AssignOp::And => self.emit_jmp_if_false_label(dst, end, span),

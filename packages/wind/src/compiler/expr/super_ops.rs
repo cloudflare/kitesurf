@@ -492,17 +492,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let lv = self.prepare_lvalue(target, span, false)?;
+        let lv = self.prepare_lvalue(target, span, None)?;
         let result = self.store_lvalue(&lv, value_reg, span);
         self.free_temps(mark);
         result
     }
 
+    /// Evaluates the parts of an assignment target. `value` is the only code that runs before
+    /// the store; without it, every part is copied in case something changes a local.
     pub(crate) fn prepare_lvalue(
         &mut self,
         target: ExprId,
         span: Span,
-        allow_direct: bool,
+        value: Option<ExprId>,
     ) -> Result<super::LValue, JsError> {
         let node = self.arena.expr(super::unwrap_paren(self.arena, target));
         match &node.kind {
@@ -554,7 +556,8 @@ impl<'a> Compiler<'a> {
                     MemberProp::Expr(key) => self.may_change_local(*object, key)?,
                     _ => false,
                 };
-                let obj = match (allow_direct && !key_changes_object) || immutable_object {
+                let direct = !key_changes_object && self.stays_until_store(*object, value)?;
+                let obj = match direct || immutable_object {
                     true => self.try_direct_local(*object)?,
                     false => None,
                 };
@@ -582,13 +585,30 @@ impl<'a> Compiler<'a> {
                     }
                     MemberProp::Private(atom) => Ok(super::LValue::Private { obj, atom: *atom }),
                     MemberProp::Expr(key_expr) => {
-                        let key = self.alloc_temp(span)?;
-                        self.compile_expr_to(*key_expr, key)?;
+                        let direct = match self.stays_until_store(*key_expr, value)? {
+                            true => self.try_direct_local(*key_expr)?,
+                            false => None,
+                        };
+                        let key = match direct {
+                            Some(reg) => reg,
+                            None => {
+                                let key = self.alloc_temp(span)?;
+                                self.compile_expr_to(*key_expr, key)?;
+                                key
+                            }
+                        };
                         Ok(super::LValue::Elem { obj, key })
                     }
                 }
             }
             _ => Err(JsError::syntax("invalid assignment target", node.span)),
+        }
+    }
+
+    fn stays_until_store(&mut self, part: ExprId, value: Option<ExprId>) -> Result<bool, JsError> {
+        match value {
+            Some(value) => Ok(!self.may_change_local(part, value)?),
+            None => Ok(false),
         }
     }
 

@@ -5,8 +5,8 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ExtOp, IcKind, Opcode, PrimKind, decode_a, decode_b,
-    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, IcKind, JUMP_WHEN_TRUE, Opcode, PrimKind,
+    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -18,8 +18,10 @@ use super::dispatch_cold::{
     fast_read_upval, fast_return, fast_set_elem, fast_sub, fast_write_upval, mod_op,
     own_inline_get, strict_eq_fast,
 };
+use super::compare_jumps::{compare_slow, compare_values, is_prim};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop};
+use super::pairs::{get_prop_pair, move_pair};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 impl Pin {
@@ -225,72 +227,6 @@ macro_rules! bit_imm {
     }};
 }
 
-macro_rules! fused_cmp_arm {
-    ($vm:expr, $host:expr, $pin:expr, $cmp:expr, $word:expr, $ipc:expr, $pc:expr, $chunk:expr,
-     $base:expr, $back_edges:expr, $threshold:expr) => {{
-        let left = $pin.reg($base + usize::from(decode_a($word)));
-        let right = $pin.reg($base + usize::from(decode_b($word)));
-        match compare_verdict($vm, $host, $cmp, left, right, $ipc) {
-            CompareVerdict::Bool(result) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                if !result {
-                    let imm = i32::from(decode_imm8($word));
-                    jump_delta!(
-                        $vm,
-                        $host,
-                        $pin,
-                        $ipc,
-                        imm,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                }
-            }
-            CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
-        }
-    }};
-}
-
-macro_rules! imm_cmp_arm {
-    ($cmp:expr, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr, $chunk:expr,
-     $base:expr, $back_edges:expr, $threshold:expr) => {{
-        let left = $pin.reg($base + usize::from(decode_a($word)));
-        let imm = i32::from(decode_bx($word));
-        // SAFETY: verify_chunk bounds both words of every fused compare and
-        // the active frame pins chunk code.
-        let payload = unsafe { *$pin.code.add($ipc as usize + 1) };
-        let delta = super::sign_extend_24(payload) as i32;
-        $pc = $ipc + 2;
-        match compare_verdict($vm, $host, $cmp, left, Value::from_i32(imm), $ipc) {
-            CompareVerdict::Bool(result) => {
-                $pin.reload_regs($vm);
-                $pin.reload_cells($vm);
-                if !result {
-                    jump_delta!(
-                        $vm,
-                        $host,
-                        $pin,
-                        $ipc,
-                        delta,
-                        $pc,
-                        $chunk,
-                        $base,
-                        $back_edges,
-                        $threshold
-                    );
-                }
-            }
-            CompareVerdict::Caught => reload_top!($vm, $pin, $pc, $chunk, $base),
-            CompareVerdict::Unhandled => return RunStep::Return(Value::UNDEFINED),
-        }
-    }};
-}
-
 #[inline]
 pub(super) fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
@@ -333,6 +269,9 @@ impl Vm {
                     let source = usize::from(decode_bx(word));
                     let value = pin.reg(reg_base + source);
                     pin.set_reg(reg_base + usize::from(a), value);
+                }
+                Opcode::MovPair => {
+                    move_pair(&pin, word, reg_base, &mut pc);
                 }
                 Opcode::LoadConst => {
                     let a = decode_a(word);
@@ -616,6 +555,20 @@ impl Vm {
                         super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
+                Opcode::GetPropPair => {
+                    if get_prop_pair(&pin, word, reg_base, &mut pc) {
+                        continue;
+                    }
+                    let (a, c) = (decode_a(word), decode_c(word));
+                    let obj = pin.reg(reg_base + usize::from(decode_b(word)));
+                    if let Some(value) = fast_get_other(self, pin.raw(), pin.ic_at(c), obj) {
+                        pin.set_reg(reg_base + usize::from(a), value);
+                        continue;
+                    }
+                    let result =
+                        super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
                 Opcode::SetPropIc | Opcode::DefinePropIc => {
                     let a = decode_a(word);
                     let c = decode_c(word);
@@ -818,9 +771,7 @@ impl Vm {
                     let a = decode_a(word);
                     let b = decode_b(word);
                     let sub = decode_c(word);
-                    // SAFETY: verify_chunk bounds both words of every
-                    // BinaryConst and the active frame pins chunk code.
-                    let payload = unsafe { *pin.code.add(ipc as usize + 1) };
+                    let payload = pin.second_word(ipc);
                     let constant = pin.const_at(payload as u16);
                     let operand = pin.reg(reg_base + usize::from(b));
                     let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
@@ -842,9 +793,7 @@ impl Vm {
                     let a = decode_a(word);
                     let source = pin.reg(reg_base + usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
-                    // SAFETY: verify_chunk bounds both words of every fused
-                    // increment and the active frame pins chunk code.
-                    let payload = unsafe { *pin.code.add(ipc as usize + 1) };
+                    let payload = pin.second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
                     pc = ipc + 2;
                     let mut did_jump = true;
@@ -918,9 +867,7 @@ impl Vm {
                 Opcode::EqJmpFalseImm => {
                     let left = pin.reg(reg_base + usize::from(decode_a(word)));
                     let imm = Value::from_i32(i32::from(decode_bx(word)));
-                    // SAFETY: verify_chunk bounds both words of every fused
-                    // compare and the active frame pins chunk code.
-                    let payload = unsafe { *pin.code.add(ipc as usize + 1) };
+                    let payload = pin.second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
                     pc = ipc + 2;
                     let equal = match strict_eq_fast(left, imm) {
@@ -942,12 +889,62 @@ impl Vm {
                         );
                     }
                 }
+                Opcode::CmpJmp => {
+                    let right = pin.reg(reg_base + usize::from(decode_b(word)));
+                    test_jump_arm!(
+                        self,
+                        host,
+                        pin,
+                        right,
+                        word,
+                        ipc,
+                        pc,
+                        chunk_id,
+                        reg_base,
+                        back_edges,
+                        tier_threshold
+                    );
+                }
+                Opcode::CmpImmJmp => {
+                    let right = Value::from_i32(i32::from(decode_bx(word)));
+                    test_jump_arm!(
+                        self,
+                        host,
+                        pin,
+                        right,
+                        word,
+                        ipc,
+                        pc,
+                        chunk_id,
+                        reg_base,
+                        back_edges,
+                        tier_threshold
+                    );
+                }
+                Opcode::CmpPrimJmp => {
+                    let left = pin.reg(reg_base + usize::from(decode_a(word)));
+                    let payload = pin.second_word(ipc);
+                    pc = ipc + 2;
+                    if is_prim(left, decode_bx(word)) == (payload & JUMP_WHEN_TRUE != 0) {
+                        let delta = super::sign_extend_24(payload) as i32;
+                        jump_delta!(
+                            self,
+                            host,
+                            pin,
+                            ipc,
+                            delta,
+                            pc,
+                            chunk_id,
+                            reg_base,
+                            back_edges,
+                            tier_threshold
+                        );
+                    }
+                }
                 Opcode::Invalid => return RunStep::Return(Value::UNDEFINED),
                 Opcode::Ext => {
                     let op_byte = decode_a(word);
-                    // SAFETY: verify_chunk bounds both words of every Ext
-                    // instruction and the active frame pins the chunk code.
-                    let payload = unsafe { *pin.code.add(ipc as usize + 1) };
+                    let payload = pin.second_word(ipc);
                     if op_byte == ExtOp::CheckTdz as u8 {
                         let value = pin.reg(reg_base + usize::from(decode_bx(word) as u8));
                         if !value.is_empty() {

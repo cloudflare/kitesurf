@@ -7,9 +7,9 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, ExtOp, IcKind, Opcode, PrimKind,
-    SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
-    decode_imm8, decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, IcKind, Opcode, PRIM_NULLISH,
+    PrimKind, SCOPE_FROM_CLOSURE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
+    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError};
 use crate::parser::PError as JsError;
@@ -26,7 +26,10 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         | Opcode::LeJmpFalseImm
         | Opcode::EqJmpFalseImm
         | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp => 2,
+        | Opcode::UpdateNumericJmp
+        | Opcode::CmpJmp
+        | Opcode::CmpImmJmp
+        | Opcode::CmpPrimJmp => 2,
         _ => 1,
     }
 }
@@ -73,7 +76,10 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
             | Opcode::LeJmpFalseImm
             | Opcode::EqJmpFalseImm
             | Opcode::AddIntImmJmp
-            | Opcode::UpdateNumericJmp => {
+            | Opcode::UpdateNumericJmp
+            | Opcode::CmpJmp
+            | Opcode::CmpImmJmp
+            | Opcode::CmpPrimJmp => {
                 let payload = body.code.get(pc + 1).copied().unwrap_or(0);
                 let delta = i64::from((payload as i32) << 8 >> 8);
                 target = Some((pc as i64) + 2 + delta);
@@ -130,6 +136,15 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
 
 fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
+}
+
+/// The first half of a pair reads the operands of the second without looking at its opcode.
+/// The second is an instruction of its own, so its operands are checked when its turn comes.
+fn check_next(body: &ChunkBody, pc: usize, expected: Opcode) -> Result<(), JsError> {
+    match body.code.get(pc + 1) {
+        Some(&next) if decode_op(next) == expected => Ok(()),
+        _ => Err(invalid("incomplete instruction pair")),
+    }
 }
 
 #[inline]
@@ -475,6 +490,15 @@ fn verify_instruction(
         Opcode::Mov => {
             check_reg2(a, b, max)?;
         }
+        Opcode::MovPair => {
+            check_reg2(a, b, max)?;
+            check_next(body, pc, Opcode::Mov)?;
+        }
+        Opcode::GetPropPair => {
+            check_reg2(a, b, max)?;
+            check_index(u32::from(c), body.ics.len(), "ic")?;
+            check_next(body, pc, Opcode::GetPropIc)?;
+        }
         Opcode::LoadConst => {
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
@@ -580,6 +604,21 @@ fn verify_instruction(
             check_reg(a, max)?;
             let delta = sign_extend_24(body.code[pc + 1]);
             jumps.push((pc, (pc as i64) + 2 + delta));
+            return Ok(pc + 2);
+        }
+        Opcode::CmpJmp | Opcode::CmpImmJmp | Opcode::CmpPrimJmp => {
+            let Some(&payload) = body.code.get(pc + 1) else {
+                return Err(invalid("truncated compare-and-jump instruction"));
+            };
+            check_reg(a, max)?;
+            if op == Opcode::CmpJmp {
+                check_reg(b, max)?;
+            }
+            let prim = matches!(decode_bx(word), 0..=3 | PRIM_NULLISH);
+            if CompareTest::from_payload(payload).is_none() || (op == Opcode::CmpPrimJmp && !prim) {
+                return Err(invalid("invalid comparison"));
+            }
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
         }
         Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
