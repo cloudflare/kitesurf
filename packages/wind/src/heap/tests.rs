@@ -516,6 +516,26 @@ fn a_copied_arena_counts_its_own_buffers_and_knows_what_is_old() {
 }
 
 #[test]
+fn growing_a_heap_copies_little_of_it_and_never_adds_much_at_once() {
+    const MB: usize = 1024 * 1024 / GRANULE_BYTES;
+    let page = PAGE_GRANULES as usize;
+    // Megabytes of cells, how often they moved on the way there and how many were copied.
+    // The last one took 31 moves and 602 MiB when a large heap grew in steps of 2 MiB.
+    for (goal, moves, copied) in [(2, 7, 2), (16, 10, 16), (48, 12, 64), (49, 13, 112)] {
+        let (mut len, mut times, mut sum) = (page, 0, 0);
+        while len < goal * MB {
+            let added = growth(len, page);
+            assert!(added >= page && added <= 16 * MB, "{len}");
+            times += 1;
+            sum += len;
+            len += added;
+        }
+        assert_eq!((times, sum.div_ceil(MB)), (moves, copied), "{goal}");
+    }
+    assert_eq!(growth(0, page), page);
+}
+
+#[test]
 fn numbers_in_an_old_array_do_not_concern_the_collector() {
     let mut arena = ElementsArena::new();
     let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
