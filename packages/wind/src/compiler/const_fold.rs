@@ -58,7 +58,7 @@ pub(crate) fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
     }
 }
 
-fn const_truthy(value: Value) -> bool {
+pub(crate) fn const_truthy(value: Value) -> bool {
     if value.is_i32() {
         return value.as_i32_unchecked() != 0;
     }

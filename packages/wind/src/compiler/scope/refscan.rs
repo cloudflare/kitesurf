@@ -13,6 +13,21 @@ use super::{BindingKind, LexDecl};
 use crate::atom::Atom;
 use crate::parser::ast::*;
 
+/// Receives what a walk over statements and expressions finds. Nested functions and classes are
+/// walked like the code around them.
+pub(crate) trait Visit {
+    fn identifier(&mut self, _: Atom, _start: u32) {}
+    fn eval_call(&mut self, _start: u32) {}
+    fn expr(&mut self, _: &AstArena, _: ExprId) {}
+    fn declarator(&mut self, _: &AstArena, _: VarKind, _: &VarDeclarator) {}
+    fn loop_head(&mut self, _: &AstArena, _: &ForHead) {}
+    fn catch_param(&mut self, _: &AstArena, _: PatId) {}
+    fn with_statement(&mut self) {}
+    fn closure(&mut self) {}
+    fn enter_loop(&mut self) {}
+    fn leave_loop(&mut self) {}
+}
+
 #[derive(Clone)]
 enum RefTracker {
     Small(SmallVec<[(Atom, u32); 16]>),
@@ -108,19 +123,24 @@ impl RefTracker {
     }
 }
 
-struct BodyScanner<'a> {
+impl Visit for RefTracker {
+    fn identifier(&mut self, atom: Atom, start: u32) {
+        self.note(atom, start);
+    }
+
+    fn eval_call(&mut self, start: u32) {
+        self.note_all(start);
+    }
+}
+
+struct BodyScanner<'a, V> {
     arena: &'a AstArena,
-    tracker: RefTracker,
+    tracker: V,
     max_pos: u32,
     eval_atom: Atom,
 }
 
-impl BodyScanner<'_> {
-    #[inline]
-    fn note_identifier(&mut self, atom: Atom, start: u32) {
-        self.tracker.note(atom, start);
-    }
-
+impl<V: Visit> BodyScanner<'_, V> {
     fn stmt(&mut self, id: StmtId) {
         if id.is_none() {
             return;
@@ -137,12 +157,7 @@ impl BodyScanner<'_> {
                 }
             }
             StmtKind::Expr { expr } => self.expr(*expr),
-            StmtKind::VarDecl { decls, .. } => {
-                for d in arena.declarators(*decls) {
-                    self.binding_pat(d.pat);
-                    self.expr(d.init);
-                }
-            }
+            StmtKind::VarDecl { kind, decls } => self.declarators(*kind, *decls),
             StmtKind::If { .. } => self.if_chain(id),
             StmtKind::For {
                 init,
@@ -152,17 +167,14 @@ impl BodyScanner<'_> {
             } => {
                 match init {
                     ForInit::Expr(e) => self.expr(*e),
-                    ForInit::Var(_, decls) => {
-                        for d in arena.declarators(*decls) {
-                            self.binding_pat(d.pat);
-                            self.expr(d.init);
-                        }
-                    }
+                    ForInit::Var(kind, decls) => self.declarators(*kind, *decls),
                     ForInit::None => {}
                 }
+                self.tracker.enter_loop();
                 self.expr(*test);
                 self.expr(*update);
                 self.stmt(*body);
+                self.tracker.leave_loop();
             }
             StmtKind::ForIn { left, right, body }
             | StmtKind::ForOf {
@@ -170,15 +182,21 @@ impl BodyScanner<'_> {
             } => {
                 self.head(left);
                 self.expr(*right);
+                self.tracker.enter_loop();
                 self.stmt(*body);
+                self.tracker.leave_loop();
             }
             StmtKind::While { test, body } => {
+                self.tracker.enter_loop();
                 self.expr(*test);
                 self.stmt(*body);
+                self.tracker.leave_loop();
             }
             StmtKind::DoWhile { body, test } => {
+                self.tracker.enter_loop();
                 self.stmt(*body);
                 self.expr(*test);
+                self.tracker.leave_loop();
             }
             StmtKind::Switch {
                 discriminant,
@@ -199,6 +217,7 @@ impl BodyScanner<'_> {
             } => {
                 self.stmt(*block);
                 if let Some(clause) = handler {
+                    self.tracker.catch_param(arena, clause.param);
                     self.binding_pat(clause.param);
                     self.stmt(clause.body);
                 }
@@ -206,6 +225,7 @@ impl BodyScanner<'_> {
             }
             StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg),
             StmtKind::With { object, body } => {
+                self.tracker.with_statement();
                 self.expr(*object);
                 self.stmt(*body);
             }
@@ -232,6 +252,15 @@ impl BodyScanner<'_> {
             | StmtKind::Break { .. }
             | StmtKind::Continue { .. }
             | StmtKind::Debugger => {}
+        }
+    }
+
+    fn declarators(&mut self, kind: VarKind, decls: Range) {
+        let arena = self.arena;
+        for decl in arena.declarators(decls) {
+            self.tracker.declarator(arena, kind, decl);
+            self.binding_pat(decl.pat);
+            self.expr(decl.init);
         }
     }
 
@@ -264,6 +293,7 @@ impl BodyScanner<'_> {
     }
 
     fn head(&mut self, head: &ForHead) {
+        self.tracker.loop_head(self.arena, head);
         match head {
             ForHead::Var(_, decls) => {
                 for d in self.arena.declarators(*decls) {
@@ -335,6 +365,11 @@ impl BodyScanner<'_> {
     }
 
     fn function(&mut self, id: FnId) {
+        self.tracker.closure();
+        self.function_parts(id);
+    }
+
+    fn function_parts(&mut self, id: FnId) {
         let arena = self.arena;
         let node = &arena.functions[id.0 as usize];
         for &p in arena.pat_items(node.params) {
@@ -347,6 +382,7 @@ impl BodyScanner<'_> {
     }
 
     fn class(&mut self, id: ClassId) {
+        self.tracker.closure();
         let arena = self.arena;
         let node = &arena.classes[id.0 as usize];
         self.expr(node.heritage);
@@ -388,8 +424,9 @@ impl BodyScanner<'_> {
             if node.span.start >= self.max_pos {
                 continue;
             }
+            self.tracker.expr(arena, id);
             match &node.kind {
-                ExprKind::Identifier(atom) => self.note_identifier(*atom, node.span.start),
+                ExprKind::Identifier(atom) => self.tracker.identifier(*atom, node.span.start),
                 ExprKind::Array { elems } => {
                     for elem in arena.array_elems(*elems) {
                         if let ArrayElem::Expr(e) = elem {
@@ -445,7 +482,7 @@ impl BodyScanner<'_> {
                     }
                     if matches!(arena.expr(id).kind, ExprKind::Identifier(atom) if atom == self.eval_atom)
                     {
-                        self.tracker.note_all(node.span.start);
+                        self.tracker.eval_call(node.span.start);
                     }
                     for &a in arena.expr_items(*args).iter().rev() {
                         pending.push((a, false));
@@ -474,6 +511,40 @@ impl BodyScanner<'_> {
     }
 }
 
+/// Shows `visitor` the parameters and the body of a function.
+/// The function itself does not count as a closure.
+pub(crate) fn visit_function<V: Visit>(
+    arena: &AstArena,
+    id: FnId,
+    eval_atom: Atom,
+    visitor: V,
+) -> V {
+    let mut scanner = BodyScanner {
+        arena,
+        tracker: visitor,
+        max_pos: u32::MAX,
+        eval_atom,
+    };
+    scanner.function_parts(id);
+    scanner.tracker
+}
+
+pub(crate) fn visit_expr<V: Visit>(
+    arena: &AstArena,
+    expr: ExprId,
+    eval_atom: Atom,
+    visitor: V,
+) -> V {
+    let mut scanner = BodyScanner {
+        arena,
+        tracker: visitor,
+        max_pos: u32::MAX,
+        eval_atom,
+    };
+    scanner.expr(expr);
+    scanner.tracker
+}
+
 /// Returns true when `expr` reads any of `atoms` or performs a direct eval.
 pub(crate) fn expr_references_any(
     arena: &AstArena,
@@ -485,16 +556,10 @@ pub(crate) fn expr_references_any(
         return false;
     }
     let tracker = RefTracker::new(atoms.iter().copied());
-    let mut scanner = BodyScanner {
-        arena,
-        tracker,
-        max_pos: u32::MAX,
-        eval_atom,
-    };
-    scanner.expr(expr);
+    let tracker = visit_expr(arena, expr, eval_atom, tracker);
     atoms
         .iter()
-        .any(|&atom| scanner.tracker.min_start(atom) != u32::MAX)
+        .any(|&atom| tracker.min_start(atom) != u32::MAX)
 }
 
 /// Sets TDZ flags for lexical declarations from one statement list.

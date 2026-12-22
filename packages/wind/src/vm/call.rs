@@ -474,6 +474,7 @@ pub(crate) fn call_ic(
     outcome
 }
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
+#[inline(never)]
 pub(crate) fn construct_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

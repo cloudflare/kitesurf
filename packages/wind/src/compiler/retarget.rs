@@ -7,11 +7,11 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FuncCtx};
-use crate::compiler::expr::unwrap_paren;
+use crate::compiler::expr::{TargetUse, unwrap_paren};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp};
+use crate::parser::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, MemberProp};
 
 impl FuncCtx {
     /// Makes the last instruction write `to` instead of the temp `from`.
@@ -32,7 +32,7 @@ impl FuncCtx {
         };
         let op = decode_op(word);
         let width = match op {
-            Opcode::BinaryConst | Opcode::Ext => 2,
+            Opcode::BinaryConst | Opcode::Ext | Opcode::GetElemAt | Opcode::AddWrap => 2,
             _ => 1,
         };
         if pc + width != end {
@@ -81,6 +81,8 @@ impl FuncCtx {
                 | Opcode::Le
                 | Opcode::GetPropIc
                 | Opcode::GetElem
+                | Opcode::GetElemAt
+                | Opcode::AddWrap
                 | Opcode::GetGlobalIc
                 | Opcode::GetUpval
                 | Opcode::NewObject
@@ -128,6 +130,17 @@ impl Compiler<'_> {
                 self.bind_label(end_label);
                 return Ok(());
             }
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                target,
+                value: stored,
+            } if self.locals_are_private()
+                && !self.in_try_statement()
+                && self.is_plain_member(target) =>
+            {
+                let inner = arena.expr(unwrap_paren(arena, value)).span;
+                return self.compile_shared_store((target, stored), reg, inner);
+            }
             // The right side cannot read `reg` or throw, so the early write is unobservable.
             ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
                 let end_label = self.new_label();
@@ -170,10 +183,43 @@ impl Compiler<'_> {
             left = self.alloc_temp(span)?;
             self.emit_mov(left, reg, span);
         }
-        let right = self.operand_reg(value)?.0;
-        self.emit_binary_regs(reg, op, left, right, span);
+        self.emit_binary_value(reg, op, left, value, span)?;
         self.free_temps(mark);
         Ok(())
+    }
+
+    /// Compiles `local = o[k] = value` so that the value goes straight to the local. The write to
+    /// the object can fail or run code, but neither shows what a private local holds.
+    fn compile_shared_store(
+        &mut self,
+        (target, value): (ExprId, ExprId),
+        reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let lv = self.prepare_lvalue(target, span, TargetUse::Store(value))?;
+        if lv.names_register(reg) {
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(value, tmp)?;
+            self.store_lvalue(&lv, tmp, span)?;
+            self.emit_mov(reg, tmp, span);
+        } else {
+            self.compile_local_store(value, reg, None, span)?;
+            self.store_lvalue(&lv, reg, span)?;
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn is_plain_member(&self, target: ExprId) -> bool {
+        let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(unwrap_paren(self.arena, target)).kind
+        else {
+            return false;
+        };
+        !matches!(property, MemberProp::Private(_))
+            && !matches!(self.arena.expr(object).kind, ExprKind::Super)
     }
 
     fn is_inert_leaf(&mut self, value: ExprId, reg: u8) -> Result<bool, JsError> {

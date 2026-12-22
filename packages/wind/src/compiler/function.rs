@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::dynamic_scope::DynamicScope;
-use crate::compiler::emit::Compiler;
+use crate::compiler::emit::{Compiler, MAX_FAST_LOCAL};
 use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
@@ -16,6 +16,7 @@ use smallvec::SmallVec;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
+use crate::tuning;
 use crate::value::ChunkId;
 
 #[path = "direct_eval.rs"]
@@ -697,11 +698,19 @@ impl<'a> Compiler<'a> {
             self.bind_variable_object(func_has_direct_eval && !strict, span)?;
         let separate = Self::has_parameter_expressions(&plans);
         let sloppy = !strict;
-        let hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
+        self.note_private_locals(
+            fn_id,
+            uses_arguments && arguments_use == ArgumentsUse::Mapped,
+        );
+        let mut hoisted: SmallVec<[(Atom, BindingKind); 8]> = if func_has_var {
             collect_function_vars(arena, body_stmts, sloppy)
         } else {
             SmallVec::new()
         };
+        let variables = usize::from(param_count) + hoisted.len();
+        if tuning::MANY_LOCALS && variables > usize::from(MAX_FAST_LOCAL) {
+            self.order_by_use(fn_id, &mut hoisted);
+        }
         // Extra arguments and old temporaries may still sit in the registers of these variables.
         // Not a SmallVec: nested functions recurse here, so inline space lowers the nesting limit.
         let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();

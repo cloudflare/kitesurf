@@ -55,6 +55,28 @@ fn for_in_has_a_fresh_binding_per_iteration() {
 }
 
 #[test]
+fn a_body_that_ends_in_a_jump_target_still_closes_its_variables() {
+    // An update that makes closures closes the variables of the round before it. A body whose end
+    // is the target of a jump, or which is empty, has to reach that as well.
+    for body in [
+        "",
+        "{ if (i > 9) f.pop() }",
+        "{ if (i === 1) continue }",
+        "{ while (0); }",
+        "{ switch (i) { case 1: break } }",
+        "{ i > 9 && f.pop() }",
+    ] {
+        for update in ["f.push(() => i), i++", "i = (f.push(() => i), i + 1)"] {
+            let source = format!(
+                "(function () {{ var f = []; for (let i = 0; i < 3; {update}) {body};
+                 return f.map(g => g()).join() }})()"
+            );
+            check(&source, "1,2,3");
+        }
+    }
+}
+
+#[test]
 fn classic_for_has_a_fresh_binding_per_iteration() {
     let cases = [
         (

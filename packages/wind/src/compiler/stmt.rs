@@ -7,6 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
+use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
     analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, expr_references_any,
     pattern_names, BindingKind, LexDecl, LexDecls, NameList, Resolved,
@@ -36,10 +37,22 @@ mod stmt_try;
 #[path = "stmt_labels.rs"]
 mod stmt_labels;
 
+#[path = "stmt_switch.rs"]
+mod stmt_switch;
+
 use stmt_using::{collect_using_range_entries, collect_using_stmt_entries, UsingScope};
 
 type R = Result<(), JsError>;
 type LoopResets = smallvec::SmallVec<[(u8, Option<u16>); 4]>;
+
+/// Labels of a `while` or `for` loop. `start` is only bound when the test comes last.
+/// The body jumps to `end` for `break`.
+struct LoopHead {
+    start: usize,
+    test: usize,
+    end: usize,
+    tests_last: bool,
+}
 
 struct BlockExit {
     scope_idx: usize,
@@ -528,17 +541,78 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let start = self.new_label();
-        let end = self.new_label();
-        self.bind_label(start);
-        self.emit_branch_false(test, end, span)?;
-        self.push_loop_targets(labels, end, start);
+        let head = self.open_loop(test, false, span)?;
+        self.push_loop_targets(labels, head.end, head.test);
         let result = self.compile_stmt_with(body, ctx);
         self.pop_loop_targets(labels);
         result?;
-        self.emit_jmp_label(start, span);
-        self.bind_label(end);
+        self.close_loop(&head, test, span)
+    }
+
+    /// Starts a loop. Testing at the end saves a jump in every round, unless `jumps_anyway` says
+    /// that the last instruction before the test includes one.
+    fn open_loop(
+        &mut self,
+        test: ExprId,
+        jumps_anyway: bool,
+        span: Span,
+    ) -> Result<LoopHead, JsError> {
+        let [start, test_label, end] = [(); 3].map(|()| self.new_label());
+        // A closure in the test may exist while the body runs, and the code of the body depends on
+        // what closures share with it. So the test has to come first then.
+        let tests_last = crate::tuning::LOOP_AT_END
+            && !test.is_none()
+            && !jumps_anyway
+            && (self.locals_are_private() || !self.makes_closures(test));
+        let head = LoopHead {
+            start,
+            test: test_label,
+            end,
+            tests_last,
+        };
+        if tests_last {
+            if self.constant_truth(test) != Some(true) {
+                self.emit_jmp_label(head.test, span);
+            }
+            self.bind_label(head.start);
+            return Ok(head);
+        }
+        self.bind_label(head.test);
+        if !test.is_none() {
+            self.emit_branch_false(test, head.end, span)?;
+        }
+        Ok(head)
+    }
+
+    fn close_loop(&mut self, head: &LoopHead, test: ExprId, span: Span) -> R {
+        if head.tests_last {
+            self.bind_label(head.test);
+            self.emit_loop_test(test, (head.start, head.end), span)?;
+        } else {
+            self.emit_jmp_label(head.test, span);
+        }
+        self.bind_label(head.end);
         Ok(())
+    }
+
+    /// Whether `update` ends in a step of a local, which one instruction does together with the
+    /// jump that follows it.
+    fn steps_and_jumps(&mut self, update: ExprId) -> Result<bool, JsError> {
+        if update.is_none() {
+            return Ok(false);
+        }
+        let update = unwrap_paren(self.arena, update);
+        let target = match self.arena.expr(update).kind {
+            ExprKind::Update { arg, .. } => arg,
+            ExprKind::Assign {
+                op: AssignOp::Add,
+                target,
+                value,
+            } if self.add_imm(BinaryOp::Add, value).is_some() => target,
+            _ => return Ok(false),
+        };
+        let target = unwrap_paren(self.arena, target);
+        Ok(self.writable_local(target)?.is_some())
     }
 
     fn compile_do_while(
@@ -558,8 +632,7 @@ impl<'a> Compiler<'a> {
         self.pop_loop_targets(labels);
         result?;
         self.bind_label(cont);
-        self.emit_branch_false(test, end, span)?;
-        self.emit_jmp_label(start, span);
+        self.emit_loop_test(test, (start, end), span)?;
         self.bind_label(end);
         Ok(())
     }
@@ -691,14 +764,10 @@ impl<'a> Compiler<'a> {
         if let Some((scope_idx, start_reg)) = per_iteration {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
         }
-        let test_label = self.new_label();
         let update_label = self.new_label();
-        let end = self.new_label();
-        self.bind_label(test_label);
-        if !test.is_none() {
-            self.emit_branch_false(test, end, span)?;
-        }
-        self.push_loop_targets(labels, end, update_label);
+        let jumps_anyway = self.steps_and_jumps(update)?;
+        let head = self.open_loop(test, jumps_anyway, span)?;
+        self.push_loop_targets(labels, head.end, update_label);
         let result = self.compile_stmt_with(body, ctx);
         self.pop_loop_targets(labels);
         result?;
@@ -723,11 +792,9 @@ impl<'a> Compiler<'a> {
             && frame.bindings.iter().any(|binding| binding.captured)
         {
             let wide_start = frame.wide_start;
-            self.insert_close_upvals_at(update_start, update_label, start_reg, wide_start, span);
+            self.insert_close_upvals_at(update_start, start_reg, wide_start, span);
         }
-        self.emit_jmp_label(test_label, span);
-        self.bind_label(end);
-        Ok(())
+        self.close_loop(&head, test, span)
     }
 
     fn compile_for_in(

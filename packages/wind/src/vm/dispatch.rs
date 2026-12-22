@@ -23,6 +23,9 @@ use super::call::fast_return;
 use super::compare_jumps::{compare_slow, compare_values, is_prim, second_word};
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
+use super::indexed_ops::{
+    Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
+};
 use super::{CallOutcome, OpResult, ReturnOutcome, RunStep, Vm};
 
 /// Continues in the top frame, whatever it is by now. The loop copies what comes back, as none of
@@ -492,6 +495,30 @@ impl Vm {
                             pin.index(ipc),
                         );
                         apply_void_result!(self, pin, pc, result);
+                    }
+                }
+                Opcode::GetElemAt => {
+                    let index = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_get_at(self, pin, word, index) {
+                        let ran = get_at_rest(self, word, index, pin.index(ipc), host);
+                        after_rest!(self, pin, pc, ran);
+                    }
+                }
+                Opcode::SetElemAt => {
+                    let index = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_set_at(self, pin, word, index) {
+                        let ran = set_at_rest(self, word, index, pin.index(ipc), host);
+                        after_rest!(self, pin, pc, ran);
+                    }
+                }
+                Opcode::AddWrap => {
+                    let operand = second_word(ipc);
+                    pc = ipc.wrapping_add(2);
+                    if !fast_add_wrap(pin, word, operand) {
+                        let ran = add_wrap_rest(self, word, operand, pin.index(ipc), host);
+                        after_rest!(self, pin, pc, ran);
                     }
                 }
                 Opcode::GetGlobalSlot => {

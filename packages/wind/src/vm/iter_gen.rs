@@ -15,6 +15,7 @@ use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, Prologue, decode_a, decode_bx, decode_c,
     decode_op, decode_sbx, decode_sjx, encode_abx,
 };
+use crate::compiler::instruction_words;
 use crate::error::Span;
 use crate::shape::PropertyFlags;
 
@@ -289,23 +290,6 @@ fn span_at(spans: &[Span], index: usize) -> Span {
     spans.get(index).copied().unwrap_or_default()
 }
 
-fn instruction_words(op: Opcode) -> usize {
-    match op {
-        Opcode::Ext
-        | Opcode::BinaryConst
-        | Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp
-        | Opcode::SetGlobalSlot => 2,
-        _ => 1,
-    }
-}
-
 fn default_guard_end(body: &ChunkBody, pc: usize, cmp: u8) -> Option<usize> {
     let func_span = body.source_span;
     let code = &body.code;
@@ -343,11 +327,11 @@ fn next_func_span_pc(body: &ChunkBody, start: usize) -> Option<usize> {
     let func_span = body.source_span;
     let mut pc = start;
     while pc < body.code.len() {
-        let op = decode_op(body.code[pc]);
+        let word = body.code[pc];
         if span_at(&body.spans, pc) == func_span {
             return Some(pc);
         }
-        pc += instruction_words(op);
+        pc += instruction_words(word);
     }
     None
 }
@@ -404,7 +388,7 @@ fn prologue_end_pc(body: &ChunkBody) -> usize {
                 continue;
             }
         }
-        pc += instruction_words(op);
+        pc += instruction_words(word);
     }
     len
 }

@@ -323,7 +323,7 @@ impl<'a> SinglePass<'a> {
             max_regs: 1,
             scopes: SmallVec::new(),
             func_scope: 0,
-            used_scratch: false,
+            locals: Default::default(),
             name,
             flags: 0,
             param_count: 0,
@@ -678,11 +678,7 @@ impl<'a> SinglePass<'a> {
         self.pending_dst = self.dst_stack.pop().unwrap_or(None);
         self.fresh_dst = self.fresh_stack.pop().unwrap_or(None);
         crate::compiler::resolve_jumps(&mut f).map_err(|_| ())?;
-        let max_regs = if f.used_scratch {
-            f.max_regs.max(256)
-        } else {
-            f.max_regs.max(1)
-        };
+        let max_regs = f.max_regs.max(1);
         if f.source_span.end != u32::MAX {
             let end = self.cur_span().end;
             if end > f.source_span.end {

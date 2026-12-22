@@ -35,6 +35,9 @@ pub(super) fn instruction_width(word: u32) -> usize {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
+        | Opcode::GetElemAt
+        | Opcode::SetElemAt
+        | Opcode::AddWrap
         | Opcode::CmpPrimJmp => 2,
         _ => 1,
     }
