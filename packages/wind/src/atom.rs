@@ -6,7 +6,7 @@
 
 use hashbrown::HashTable;
 
-use crate::value::SymbolId;
+use crate::value::{StringId, SymbolId};
 
 /// Compact interned identifier or property key.
 #[repr(transparent)]
@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 11] = [
+const KNOWN_NAMES: [&str; 17] = [
     "prototype",
     "length",
     "name",
@@ -27,6 +27,12 @@ const KNOWN_NAMES: [&str; 11] = [
     "return",
     "\0ks_fields",
     "then",
+    "__ks_async_func_proto",
+    "enumerable",
+    "configurable",
+    "writable",
+    "get",
+    "set",
 ];
 
 impl Atom {
@@ -44,6 +50,12 @@ impl Atom {
     /// Hidden property of a class prototype: the function that sets the fields of an instance.
     pub(crate) const FIELD_INIT: Self = Self(9);
     pub(crate) const THEN: Self = Self(10);
+    pub(crate) const ASYNC_FUNCTION_PROTO: Self = Self(11);
+    pub(crate) const ENUMERABLE: Self = Self(12);
+    pub(crate) const CONFIGURABLE: Self = Self(13);
+    pub(crate) const WRITABLE: Self = Self(14);
+    pub(crate) const GET: Self = Self(15);
+    pub(crate) const SET: Self = Self(16);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -170,9 +182,12 @@ fn hash_entry(buf: &str, offsets: &[(u32, u32)], id: u32) -> u64 {
     hash_bytes(entry_bytes(buf, offsets, id))
 }
 
+const RECENT_KEYS: usize = 256;
+
 /// String interner shared by the parser, compiler, and VM.
 #[derive(Clone, Default, Debug)]
 pub struct AtomTable {
+    recent_keys: Vec<Atom>,
     buf: String,
     offsets: Vec<(u32, u32)>,
     table: HashTable<u32>,
@@ -249,6 +264,33 @@ impl AtomTable {
         Atom(id)
     }
 
+    /// Returns the atom of a name that is already known. A page can ask for any number of
+    /// names that no object has, and none of them needs to be stored for the answer.
+    pub(crate) fn find(&self, name: &str) -> Option<Atom> {
+        let bytes = name.as_bytes();
+        let found = self.table.find(hash_bytes(bytes), |&id| {
+            bytes_equal(entry_bytes(&self.buf, &self.offsets, id), bytes)
+        })?;
+        Some(Atom(*found))
+    }
+
+    /// Interns the text of the string `id`. Programs look one key up in several objects, and to
+    /// compare its text with that of the last atom takes less than to hash and search it.
+    pub(crate) fn intern_key(&mut self, id: StringId, text: &str) -> Atom {
+        let slot = id.0 as usize % RECENT_KEYS;
+        if let Some(&atom) = self.recent_keys.get(slot)
+            && self.resolve(atom) == Some(text)
+        {
+            return atom;
+        }
+        let atom = self.intern(text);
+        if self.recent_keys.is_empty() {
+            self.recent_keys.resize(RECENT_KEYS, Atom::INVALID);
+        }
+        self.recent_keys[slot] = atom;
+        atom
+    }
+
     /// Resolves an `Atom` back to its UTF-8 text.
     #[inline]
     pub fn resolve(&self, atom: Atom) -> Option<&str> {
@@ -302,6 +344,7 @@ impl AtomTable {
             free,
             live_count,
             reclaims,
+            ..
         } = self;
         let mut freed = 0usize;
         for id in 0..offsets.len() {
@@ -354,6 +397,7 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counters::{Event, total};
 
     #[test]
     fn known_names_have_their_fixed_atoms() {
@@ -369,12 +413,30 @@ mod tests {
             (Atom::RETURN, "return"),
             (Atom::FIELD_INIT, "\0ks_fields"),
             (Atom::THEN, "then"),
+            (Atom::ASYNC_FUNCTION_PROTO, "__ks_async_func_proto"),
+            (Atom::ENUMERABLE, "enumerable"),
+            (Atom::CONFIGURABLE, "configurable"),
+            (Atom::WRITABLE, "writable"),
+            (Atom::GET, "get"),
+            (Atom::SET, "set"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());
         for (atom, name) in known {
             assert_eq!(table.intern(name), atom, "{name}");
         }
+    }
+
+    #[test]
+    fn finding_a_name_does_not_store_it() {
+        let mut table = AtomTable::with_known_names();
+        let known = table.len();
+        assert_eq!(table.find("value"), Some(Atom::VALUE));
+        assert_eq!(table.find("other"), None);
+        assert_eq!(table.len(), known);
+        let other = table.intern("other");
+        assert_eq!(table.find("other"), Some(other));
+        assert_eq!(table.find(""), None);
     }
 
     #[test]
@@ -407,6 +469,47 @@ mod tests {
         assert_eq!(table.intern("λ取值"), unicode);
         assert_eq!(table.intern(""), empty);
         assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn a_key_is_interned_once_while_its_string_stays_the_same() {
+        let mut table = AtomTable::new();
+        let id = StringId(300);
+        let first = table.intern_key(id, "alpha");
+        let before = total(Event::Intern);
+        assert_eq!(table.intern_key(id, "alpha"), first);
+        assert_eq!(total(Event::Intern), before);
+        let second = table.intern_key(id, "beta");
+        assert_ne!(second, first);
+        assert_eq!(table.resolve(second), Some("beta"));
+        assert_eq!(table.reclaim(&[]), 2);
+        table.intern("gamma");
+        table.intern("delta");
+        let third = table.intern_key(id, "beta");
+        assert_eq!(table.resolve(third), Some("beta"));
+        assert_eq!(table.live_len(), 3);
+    }
+
+    #[test]
+    fn a_loop_over_keys_and_arrays_interns_nothing() {
+        // A collection makes the engine search the prototypes of an array for indices again,
+        // and that needs the name of an index. With zeal there is one in every round.
+        if cfg!(feature = "gc_zeal") {
+            return;
+        }
+        let mut engine = crate::Engine::new().expect("engine");
+        let mut interned = |source: &str| {
+            let before = total(Event::Intern);
+            engine.eval_script(source).expect(source);
+            total(Event::Intern) - before
+        };
+        interned(
+            "var list = [], table = { alpha: 1 }, other = {}, key = ['al', 'pha'].join(''); \
+             function spin(n) { for (let i = 0; i < n; i++) { \
+                 list.push(i); list.pop(); table[key]; other[key]; new Array() } } spin(3)",
+        );
+        let (few, many) = (interned("spin(9)"), interned("spin(900)"));
+        assert!(many < few + 20, "{few} {many}");
     }
 
     #[test]

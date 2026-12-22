@@ -11,6 +11,8 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod array_set_length;
 mod spread;
+mod store;
+pub(crate) use store::{add_property, change_attributes, store_in_shape};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -86,6 +88,12 @@ pub(crate) use super::is_callable_inner as is_callable;
 /// Returns the numeric value when `atom` is a canonical numeric index string.
 pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     let text = vm.atoms.resolve(atom)?;
+    // Every name used on a typed array gets here, and converting it to a number and back takes
+    // longer than the access. No other text comes back the same: `Infinity` and `NaN` do.
+    let numeric = |first: char| first.is_ascii_digit() || matches!(first, '-' | 'I' | 'N');
+    if !text.starts_with(numeric) {
+        return None;
+    }
     if text == "-0" {
         return Some(-0.0);
     }
@@ -151,6 +159,8 @@ pub(super) fn is_window_backed(vm: &Vm, global: ObjectId, atom: Atom) -> bool {
     proto.is_some_and(|proto| vm.heap.header(proto).kind == ObjectKind::Host)
         && own_private(vm, global, atom).is_none()
 }
+/// Tells whether an assignment to an own property has to fail. That includes accessors without a
+/// setter, because `Reflect.set` reports the failure even where sloppy code ignores it.
 fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     let header = vm.heap.header(id);
     if header.shape == ShapeId::DICT {
@@ -159,7 +169,13 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
             .dicts
             .get_raw(header.aux)
             .and_then(|dict| dict.get(atom).copied())
-            .is_some_and(|entry| !entry.flags.is_accessor() && !entry.flags.is_writable());
+            .is_some_and(|entry| {
+                if entry.flags.is_accessor() {
+                    !is_callable(vm, entry.setter)
+                } else {
+                    !entry.flags.is_writable()
+                }
+            });
     }
     vm.heap
         .shapes
@@ -181,8 +197,9 @@ pub(crate) fn write_own_slot(
     let overflow_index = (offset - u16::from(header.inline_cap)) as usize;
     let mut header = header;
     let vec_handle = if header.aux == 0 {
-        super::call::instance::outgrown(vm, id, offset + 1);
-        let mut values = Vec::with_capacity(overflow_index + 1);
+        let expected = super::call::instance::outgrown(vm, id, offset + 1);
+        let room = expected.saturating_sub(u16::from(header.inline_cap));
+        let mut values = Vec::with_capacity(usize::from(room).max(overflow_index + 1));
         values.resize(overflow_index + 1, Value::UNDEFINED);
         let overflow = vm.heap.alloc_overflow(values);
         header.aux = overflow.raw();
@@ -260,6 +277,9 @@ pub fn set_property(
     let Some(id) = target.as_object() else {
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
+    if super::plain_object::assign(vm, id, atom, value) {
+        return Ok(true);
+    }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         let result = host.host_set_prop(vm, header.host_handle(), target, atom, value)?;
@@ -416,7 +436,13 @@ pub fn get_element(
         return get_index(vm, host, recv, index);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
-    get_property(vm, host, recv, atom)
+    let plain = recv
+        .as_object()
+        .and_then(|id| super::plain_object::read(vm, id, atom));
+    match plain {
+        Some(found) => Ok(found.unwrap_or(Value::UNDEFINED)),
+        None => get_property(vm, host, recv, atom),
+    }
 }
 #[inline]
 pub(crate) fn typed_view(vm: &Vm, id: ObjectId) -> Option<crate::heap::TypedArrayData> {
@@ -649,6 +675,9 @@ pub fn set_element(
         return set_index(vm, host, target, index, value, strict);
     }
     let atom = super::ops::value_to_atom(vm, host, key)?;
+    if let Some(id) = target.as_object() {
+        store::leave_shape_of_map(vm, id, atom)?;
+    }
     set_property(vm, host, target, atom, value, strict)
 }
 fn set_index(
@@ -814,7 +843,9 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
-    if excluded.is_none() && spread::copy_plain(vm, dest_id, id) {
+    if excluded.is_none() && spread::copy_plain(vm, dest_id, id)
+        || spread::copy_listed(vm, host, dest_id, id, excluded)?
+    {
         return Ok(());
     }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;

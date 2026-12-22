@@ -117,23 +117,54 @@ pub(super) fn install_extra(
     );
 }
 
-fn find_match(
+/// What a method that calls a function for each element works with. The length is the one at
+/// the start, because elements that the function adds are not visited.
+struct Elements<'a> {
+    source: Value,
+    len: u64,
+    callback: &'a Callback,
+}
+
+impl Elements<'_> {
+    #[inline]
+    fn call(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        index: u64,
+        value: Value,
+    ) -> R<Value> {
+        let args = [value, index_key(index), self.source];
+        self.callback.call(vm, host, args)
+    }
+}
+
+#[inline]
+fn with_elements<T>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    callback: Value,
-    this_arg: Value,
     this: Value,
-    index: u64,
-) -> R<Option<Value>> {
-    let value = get_at(vm, host, this, index)?;
-    vm.root_temp(value);
-    let key = index_key(index);
-    let this_arg = coerce_callback_this(vm, host, callback, this_arg)?;
-    let result = vm.call_value(callback, this_arg, &[value, key, this], host)?;
-    if to_bool(vm, result) {
-        return Ok(Some(value));
-    }
-    Ok(None)
+    args: &[Value],
+    this_arg: Value,
+    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<T>,
+) -> R<T> {
+    let source = to_object(vm, host, this)?;
+    let callback = arg(args, 0);
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        vm.root_temp(callback);
+        vm.root_temp(this_arg);
+        let len = length_of(vm, host, source)?;
+        require_callable(vm, callback)?;
+        with_callback(vm, host, callback, this_arg, |vm, host, callback| {
+            let list = Elements {
+                source,
+                len,
+                callback,
+            };
+            body(vm, host, list)
+        })
+    })
 }
 
 fn find_impl(
@@ -144,26 +175,22 @@ fn find_impl(
     from_end: bool,
     return_index: bool,
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let mut cursor: i64 = if from_end { len as i64 - 1 } else { 0 };
-        let step: i64 = if from_end { -1 } else { 1 };
-        while cursor >= 0 && cursor < len as i64 {
-            let index = cursor as u64;
-            if let Some(value) = find_match(vm, host, callback, this_arg, this, index)? {
-                if return_index {
-                    return Ok(index_key(index));
-                }
-                return Ok(value);
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        for step in 0..list.len {
+            let index = if from_end { list.len - 1 - step } else { step };
+            let value = value_at(vm, host, list.source, index)?;
+            let roots = vm.heap.roots.len();
+            vm.root_temp(value);
+            let found = list.call(vm, host, index, value)?;
+            if to_bool(vm, found) {
+                return Ok(if return_index {
+                    index_key(index)
+                } else {
+                    value
+                });
             }
-            cursor += step;
+            vm.heap.roots.truncate(roots);
         }
         Ok(if return_index {
             Value::from_i32(-1)
@@ -204,87 +231,49 @@ fn array_find_last_index(
     find_impl(vm, host, this, args, true, true)
 }
 
-fn invoke_callback(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callback: Value,
-    this_arg: Value,
-    this: Value,
-    value: Value,
-    index: u64,
-) -> R<Value> {
-    let key = index_key(index);
-    let this_arg = coerce_callback_this(vm, host, callback, this_arg)?;
-    vm.call_value(callback, this_arg, &[value, key, this], host)
-}
-
 fn array_for_each(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
-                continue;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        for index in 0..list.len {
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                list.call(vm, host, index, value)?;
             }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let _ = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
         }
         Ok(Value::UNDEFINED)
     })
 }
 
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let species = species_info(vm, host, this)?;
-        let target = construct_species(vm, host, species, len)?;
-        if target.is_none() && len > MAX_ARRAY_MATERIALIZE_LEN {
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let species = species_info(vm, host, list.source)?;
+        let target = construct_species(vm, host, species, list.len)?;
+        if target.is_none() && list.len > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "invalid array length"));
         }
         if let Some(value) = target {
             vm.root_temp(value);
         }
-        let mut results = if target.is_none() {
-            let mut results: Vec<Value> = Vec::new();
+        let mut results: Vec<Value> = Vec::new();
+        if target.is_none() {
             results
-                .try_reserve_exact(len as usize)
+                .try_reserve_exact(list.len as usize)
                 .map_err(|_| err(ErrorKind::RangeError, "invalid array length"))?;
-            results.resize(len as usize, Value::EMPTY);
-            results
-        } else {
-            Vec::new()
-        };
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
+            results.resize(list.len as usize, Value::EMPTY);
+        }
+        for index in 0..list.len {
+            let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
-            }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let mapped = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
+            };
+            let mapped = list.call(vm, host, index, value)?;
             vm.root_temp(mapped);
             match target {
-                Some(result) => {
-                    create_data_property_or_throw(vm, host, result, index, mapped)?;
-                }
+                Some(result) => create_data_property_or_throw(vm, host, result, index, mapped)?,
                 None => results[index as usize] = mapped,
             }
         }
@@ -301,38 +290,31 @@ fn array_filter(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let species = species_info(vm, host, this)?;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let species = species_info(vm, host, list.source)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {
             vm.root_temp(value);
         }
         let mut results: Vec<Value> = Vec::new();
         let mut count = 0u64;
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
+        for index in 0..list.len {
+            let Some(value) = present_at(vm, host, list.source, index)? else {
+                continue;
+            };
+            let roots = vm.heap.roots.len();
+            vm.root_temp(value);
+            let keep = list.call(vm, host, index, value)?;
+            if !to_bool(vm, keep) {
+                vm.heap.roots.truncate(roots);
                 continue;
             }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let keep = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
-            if to_bool(vm, keep) {
-                match target {
-                    Some(result) => {
-                        create_data_property_or_throw(vm, host, result, count, value)?;
-                        count += 1;
-                    }
-                    None => results.push(value),
-                }
+            match target {
+                Some(result) => create_data_property_or_throw(vm, host, result, count, value)?,
+                None => results.push(value),
             }
+            count += 1;
         }
         match target {
             Some(result) => Ok(result),
@@ -341,54 +323,38 @@ fn array_filter(
     })
 }
 
-fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
+/// Whether the function answers `wanted` for an element. The methods `some` and `every` stop
+/// at the first such answer, and differ only in which one they look for.
+fn any_answers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    wanted: bool,
+) -> R<bool> {
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        for index in 0..list.len {
+            let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
-            }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let result = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
-            if !to_bool(vm, result) {
-                return Ok(FALSE);
+            };
+            let answer = list.call(vm, host, index, value)?;
+            if to_bool(vm, answer) == wanted {
+                return Ok(true);
             }
         }
-        Ok(TRUE)
+        Ok(false)
     })
 }
 
+fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let fails = any_answers(vm, host, this, args, false)?;
+    Ok(if fails { FALSE } else { TRUE })
+}
+
 fn array_some(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
-    let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
-                continue;
-            }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let result = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
-            if to_bool(vm, result) {
-                return Ok(TRUE);
-            }
-        }
-        Ok(FALSE)
-    })
+    let holds = any_answers(vm, host, this, args, true)?;
+    Ok(if holds { TRUE } else { FALSE })
 }
 
 fn reduce_initial(
@@ -443,25 +409,17 @@ fn array_reduce(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let (mut acc, mut cursor) = reduce_initial(vm, host, this, args, len)?;
-        vm.root_temp(acc);
-        while cursor < len {
-            if has_at(vm, host, this, cursor)? {
-                let value = get_at(vm, host, this, cursor)?;
-                vm.root_temp(value);
-                let key = index_key(cursor);
-                let this_arg = coerce_callback_this(vm, host, callback, Value::UNDEFINED)?;
-                acc = vm.call_value(callback, this_arg, &[acc, value, key, this], host)?;
-                vm.root_temp(acc);
+    let this_arg = Value::UNDEFINED;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len)?;
+        let roots = vm.heap.roots.len();
+        for index in start..list.len {
+            vm.heap.roots.truncate(roots);
+            vm.root_temp(acc);
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                let args = [acc, value, index_key(index), list.source];
+                acc = list.callback.call(vm, host, args)?;
             }
-            cursor += 1;
         }
         Ok(acc)
     })
@@ -473,24 +431,16 @@ fn array_reduce_right(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let (mut acc, mut cursor) = reduce_right_initial(vm, host, this, args, len)?;
-        vm.root_temp(acc);
-        while cursor > 0 {
-            cursor -= 1;
-            if has_at(vm, host, this, cursor)? {
-                let value = get_at(vm, host, this, cursor)?;
-                vm.root_temp(value);
-                let key = index_key(cursor);
-                let this_arg = coerce_callback_this(vm, host, callback, Value::UNDEFINED)?;
-                acc = vm.call_value(callback, this_arg, &[acc, value, key, this], host)?;
-                vm.root_temp(acc);
+    let this_arg = Value::UNDEFINED;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let (mut acc, end) = reduce_right_initial(vm, host, list.source, args, list.len)?;
+        let roots = vm.heap.roots.len();
+        for index in (0..end).rev() {
+            vm.heap.roots.truncate(roots);
+            vm.root_temp(acc);
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                let args = [acc, value, index_key(index), list.source];
+                acc = list.callback.call(vm, host, args)?;
             }
         }
         Ok(acc)
@@ -595,28 +545,19 @@ fn array_flat_map(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    let callback = arg(args, 0);
     let this_arg = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(callback);
-        vm.root_temp(this_arg);
-        let len = length_of(vm, host, this)?;
-        require_callable(vm, callback)?;
-        let species = species_info(vm, host, this)?;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let species = species_info(vm, host, list.source)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {
             vm.root_temp(value);
         }
         let mut out: Vec<Value> = Vec::new();
-        for index in 0..len {
-            if !has_at(vm, host, this, index)? {
+        for index in 0..list.len {
+            let Some(value) = present_at(vm, host, list.source, index)? else {
                 continue;
-            }
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            let mapped = invoke_callback(vm, host, callback, this_arg, this, value, index)?;
+            };
+            let mapped = list.call(vm, host, index, value)?;
             vm.root_temp(mapped);
             if is_array_value(vm, host, mapped)? {
                 let mapped_len = length_of(vm, host, mapped)?;
@@ -783,6 +724,9 @@ fn array_concat(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
+        if let Some(joined) = super::concat::concat_plain(vm, this, args) {
+            return Ok(joined);
+        }
         let species = species_info(vm, host, this)?;
         let target = construct_species(vm, host, species, 0)?;
         if let Some(value) = target {

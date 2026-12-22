@@ -47,7 +47,7 @@ fn state_root_values(state: &IteratorState) -> Vec<Value> {
 mod async_fn;
 mod async_gen;
 mod builtin;
-pub(crate) use builtin::iterator_ids;
+pub(crate) use builtin::{advance_builtin, iterator_ids};
 pub(super) use builtin::{BuiltinIter, run_builtin};
 mod delegate;
 mod for_in;
@@ -284,8 +284,8 @@ pub(crate) fn iter_next_register(
 #[path = "iter_gen.rs"]
 mod iter_gen;
 pub(crate) use iter_gen::{
-    array_from_values, array_from_window, collect_window_values, object_with, spread_arguments,
-    template_concat_values,
+    array_from_registers, array_from_spread, array_from_values, array_from_window,
+    collect_window_values, new_array, object_with, spread_arguments, template_concat_window,
 };
 
 #[rustfmt::skip] mod gen_impl {

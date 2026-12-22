@@ -7,6 +7,8 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::scope::BindingKind;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -179,9 +181,20 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let target = self.array_target_reg(dst, span)?;
-        self.emit_empty_array(target, span)?;
         let index = self.alloc_temp(span)?;
-        self.emit_number(index, 0.0, span)?;
+        // A copy such as `[...list]` is complete after one instruction. Any later element is
+        // stored on its own.
+        let items = if let Some(arg) = self.leading_spread(items) {
+            self.emit_spread_array(target, arg, span)?;
+            if items.len() > 1 {
+                self.emit_array_length(index, target, span)?;
+            }
+            &items[1..]
+        } else {
+            self.emit_empty_array(target, span)?;
+            self.emit_number(index, 0.0, span)?;
+            items
+        };
         for elem in items {
             let elem_mark = self.temp_mark();
             match elem {
@@ -214,6 +227,40 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn leading_spread(&self, items: &[ArrayElem]) -> Option<ExprId> {
+        let Some(ArrayElem::Expr(id)) = items.first() else {
+            return None;
+        };
+        match self.arena.expr(*id).kind {
+            ExprKind::Spread { arg } => Some(arg),
+            _ => None,
+        }
+    }
+
+    fn emit_spread_array(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let win = self.alloc_temps(1, span)?;
+        self.compile_expr_to(arg, win)?;
+        let payload = u32::from(win) | (1u32 << 8);
+        self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(dst), payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_array_length(&mut self, dst: u8, array: u8, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let length_atom = self.atoms.intern("length");
+        if let Some(slot) = self.reusable_ic_slot(length_atom) {
+            self.emit_abc(Opcode::GetPropIc, dst, array, slot, span);
+        } else {
+            let key = self.alloc_temp(span)?;
+            self.emit_atom_key_const(length_atom, key, span)?;
+            self.emit_abc(Opcode::GetElem, dst, array, key, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
     fn emit_spread_append(
         &mut self,
         dst: u8,
@@ -221,20 +268,10 @@ impl<'a> Compiler<'a> {
         arg: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
-        let win = self.alloc_temps(1, span)?;
-        self.compile_expr_to(arg, win)?;
         let chunk = self.alloc_temp(span)?;
-        let payload = u32::from(win) | (1u32 << 8);
-        self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(chunk), payload, span);
+        self.emit_spread_array(chunk, arg, span)?;
         let length = self.alloc_temp(span)?;
-        let length_atom = self.atoms.intern("length");
-        if let Some(slot) = self.reusable_ic_slot(length_atom) {
-            self.emit_abc(Opcode::GetPropIc, length, chunk, slot, span);
-        } else {
-            let key = self.alloc_temp(span)?;
-            self.emit_atom_key_const(length_atom, key, span)?;
-            self.emit_abc(Opcode::GetElem, length, chunk, key, span);
-        }
+        self.emit_array_length(length, chunk, span)?;
         let cursor = self.alloc_temp(span)?;
         self.emit_number(cursor, 0.0, span)?;
         let cond = self.alloc_temp(span)?;
@@ -348,6 +385,63 @@ impl<'a> Compiler<'a> {
             self.emit_mov(dst, base, span);
         }
         self.free_temps(mark);
+        Ok(())
+    }
+
+    /// Returns the register of the `arguments` object that `x.apply(y, arguments)` may have to
+    /// make. `Scan` has to refuse every function with a use that this does not recognize.
+    pub(crate) fn applied_arguments(&self, callee: ExprId, args: &[ExprId]) -> Option<u8> {
+        if self.ctx().kept_arguments == 0 || !self.is_method_call(callee) {
+            return None;
+        }
+        let &[this, list] = args else { return None };
+        let ExprKind::Member {
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return None;
+        };
+        let list = unwrap_paren(self.arena, list);
+        let applied = self.atoms.resolve(name) == Some("apply")
+            && !matches!(self.arena.expr(this).kind, ExprKind::Spread { .. })
+            && matches!(self.arena.expr(list).kind,
+                ExprKind::Identifier(atom) if atom == self.atom_arguments);
+        let binding = self
+            .local_binding(self.atom_arguments)
+            .filter(|_| applied)?;
+        (binding.kind == BindingKind::Arguments).then_some(binding.reg)
+    }
+
+    /// Reads `apply` before `this` is evaluated, like any call whose arguments can run code. The
+    /// last register of the window is for the object, if the call turns out to need one.
+    pub(crate) fn emit_apply_arguments(
+        &mut self,
+        base: u8,
+        list: u8,
+        callee: ExprId,
+        this: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+        };
+        let window = self.alloc_temps(3, span)?;
+        debug_assert_eq!(window, base + 1);
+        self.compile_expr_to(object, base + 1)?;
+        if let Some(slot) = self.reusable_ic_slot(name) {
+            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+        } else {
+            self.emit_atom_key_const(name, base + 2, span)?;
+            self.emit_abc(Opcode::GetElem, base, base + 1, base + 2, span);
+        }
+        self.compile_expr_to(this, base + 2)?;
+        self.emit_abc(Opcode::ApplyArguments, base, list, 0, span);
         Ok(())
     }
 

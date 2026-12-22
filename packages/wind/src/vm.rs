@@ -6,7 +6,7 @@
 
 mod call;
 mod call_cold;
-pub(crate) use call::fast_prototype;
+pub(crate) use call::{Callback, fast_prototype, with_callback};
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
@@ -24,12 +24,14 @@ pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
 mod global_cache;
+pub use global_cache::GlobalBinding;
 mod host_class;
 mod ic;
 mod ic_cold;
 mod inherited_set;
 mod iter;
-pub(crate) use iter::{GenOp, generator_method, iterator_ids};
+pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
+pub(crate) use iter::{array_from_values, new_array, object_with};
 pub(crate) mod lazy;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
@@ -43,6 +45,7 @@ mod reflect_api;
 mod stack_guard;
 mod super_construct;
 pub(crate) use stack_guard::NativeCallGuard;
+mod instance_of;
 mod upvalue;
 mod wide_ops;
 #[cfg(test)]
@@ -105,7 +108,6 @@ pub(crate) fn is_callable_inner(vm: &Vm, value: Value) -> bool {
         || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
 }
 
-use core::panic::AssertUnwindSafe;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
@@ -198,6 +200,8 @@ impl TierUpState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OpResult {
     Value(Value),
+    /// The loop continues in the top frame, wherever that is: at the handler of an exception,
+    /// or at the start of an accessor.
     Caught,
     Unhandled,
 }
@@ -231,14 +235,6 @@ pub(crate) enum ReturnOutcome {
 /// Native function signature registered in the VM native table.
 pub type NativeFnPtr =
     fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
-
-/// One global environment binding.
-#[derive(Clone, Copy, Debug)]
-pub struct GlobalBinding {
-    pub atom: Atom,
-    pub value: Value,
-    pub defined: bool,
-}
 
 /// Owned VM state for one isolate.
 #[derive(Clone)]
@@ -302,6 +298,7 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
     pub(crate) next_private_key: u32,
     /// Whether proposal builtins and syntax are available in this realm.
@@ -369,6 +366,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
             next_private_key: 1,
             proposals: false,
@@ -662,27 +660,6 @@ impl Vm {
         crate::gc::collect(&mut self.heap, &roots, host)
     }
 
-    /// Creates or updates a global binding.
-    pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) {
-            self.hidden_globals.insert(atom, value);
-            return;
-        }
-        if let Some(&slot) = self.global_index.get(&atom) {
-            let binding = &mut self.globals[slot as usize];
-            binding.value = value;
-            binding.defined = defined;
-            return;
-        }
-        let slot = self.globals.len() as u32;
-        self.globals.push(GlobalBinding {
-            atom,
-            value,
-            defined,
-        });
-        self.global_index.insert(atom, slot);
-    }
-
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
         if let Some(&slot) = self.global_index.get(&atom)
@@ -690,22 +667,9 @@ impl Vm {
         {
             return Some(*binding);
         }
-        self.hidden_globals.get(&atom).map(|&value| GlobalBinding {
-            atom,
-            value,
-            defined: true,
-        })
-    }
-
-    /// Removes a temporary bootstrap global binding.
-    pub(crate) fn remove_global(&mut self, atom: Atom) {
-        self.hidden_globals.remove(&atom);
-        if let Some(slot) = self.global_index.remove(&atom)
-            && let Some(binding) = self.globals.get_mut(slot as usize)
-        {
-            binding.value = Value::UNDEFINED;
-            binding.defined = false;
-        }
+        self.hidden_globals
+            .get(&atom)
+            .map(|&value| GlobalBinding::new(atom, value, true))
     }
 
     pub(crate) fn is_hidden_global_atom(&self, atom: Atom) -> bool {
@@ -829,21 +793,37 @@ impl Vm {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
-        let mut guard = VmRunGuard::new(self);
-        let run = std::panic::catch_unwind(AssertUnwindSafe(|| guard.run_loop(host)));
-        match run {
-            Ok(result) => {
-                guard.armed = false;
-                if result.is_ok() {
-                    guard.vm.clear_pending_thrown();
-                }
-                result
+        let callers = self.frames.len().saturating_sub(1);
+        let mut guard = VmRunGuard::new(self, callers);
+        let result = guard.vm.run_top_frame(host);
+        guard.armed = false;
+        result
+    }
+
+    /// Runs the frame pushed last until it returns or throws. The caller holds the guard that
+    /// cleans up after a panic, because one guard can cover many calls.
+    #[inline]
+    fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        loop {
+            let RunStep::Return(value) = self.run_u32(host) else {
+                continue;
+            };
+            if self.pending_error.is_some() || self.pending_throw.is_some() {
+                return Err(self.take_failure(host));
             }
-            Err(payload) => {
-                drop(guard);
-                std::panic::resume_unwind(payload);
-            }
+            self.clear_pending_thrown();
+            return Ok(value);
         }
+    }
+
+    #[cold]
+    fn take_failure(&mut self, host: &mut dyn HostHooks<Vm>) -> JsError {
+        let thrown = self.pending_throw.take();
+        if let Some(error) = self.pending_error.take() {
+            self.clear_pending_thrown();
+            return error;
+        }
+        exception::thrown_to_error(self, host, thrown.unwrap_or(Value::UNDEFINED))
     }
 
     /// Returns the top frame or `None` when no frame is active.
@@ -895,6 +875,7 @@ impl Vm {
     }
 
     /// Drops any JS thrown value preserved across a Rust call boundary.
+    #[inline]
     pub(crate) fn clear_pending_thrown(&mut self) {
         self.pending_thrown_error = None;
         self.pending_thrown_value = None;
@@ -909,52 +890,30 @@ impl Vm {
 /// Unwind-safety guard restoring frame and root state on a Rust panic.
 pub struct VmRunGuard<'a> {
     vm: &'a mut Vm,
-    frames_len: usize,
+    frames_len: usize, // without the frames that the guarded code pushes
     handle_len: usize,
-    owns_top_frame: bool,
     armed: bool,
 }
 
 impl<'a> VmRunGuard<'a> {
-    fn new(vm: &'a mut Vm) -> Self {
-        let frames_len = vm.frames.len();
+    fn new(vm: &'a mut Vm, frames_len: usize) -> Self {
         let handle_len = vm.handle_stack.len();
         Self {
             vm,
             frames_len,
             handle_len,
-            owns_top_frame: true,
             armed: true,
         }
     }
 
-    /// Runs `f` so that a panic in it leaves no frames behind. Embedders keep the VM after a
+    /// Runs \`f\` so that a panic in it leaves no frames behind. Embedders keep the VM after a
     /// panic, and frames that never finish would stop every later microtask checkpoint.
     pub(crate) fn run<T>(vm: &'a mut Vm, f: impl FnOnce(&mut Vm) -> T) -> T {
-        let mut guard = Self::new(vm);
-        guard.owns_top_frame = false;
+        let frames = vm.frames.len();
+        let mut guard = Self::new(vm, frames);
         let result = f(guard.vm);
         guard.armed = false;
         result
-    }
-
-    fn run_loop(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        loop {
-            match self.vm.run_u32(host) {
-                RunStep::Return(value) => {
-                    if let Some(error) = self.vm.pending_error.take() {
-                        self.vm.clear_pending_thrown();
-                        self.vm.pending_throw = None;
-                        return Err(error);
-                    }
-                    if let Some(thrown) = self.vm.pending_throw.take() {
-                        return Err(exception::thrown_to_error(self.vm, host, thrown));
-                    }
-                    return Ok(value);
-                }
-                RunStep::TierUpYield => continue,
-            }
-        }
     }
 }
 
@@ -964,12 +923,6 @@ impl Drop for VmRunGuard<'_> {
             return;
         }
         while self.vm.frames.len() > self.frames_len {
-            call::pop_frame_after_panic(self.vm);
-        }
-        if self.owns_top_frame
-            && let Some(frame) = self.vm.frames.last().copied()
-            && (frame.is_entry() || frame.is_invoke())
-        {
             call::pop_frame_after_panic(self.vm);
         }
         if let Some(caller) = self.vm.frames.last().copied() {

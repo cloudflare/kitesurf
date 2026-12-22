@@ -2,7 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{FLAG_EXTENSIBLE, ObjectId, ObjectKind, PropertyFlags, ShapeId, Vm, read_own_slot};
+use super::{
+    FLAG_EXTENSIBLE, HostHooks, JsError, ObjectId, ObjectKind, PropertyFlags, ShapeId, Vm,
+    define_data_property, read_own_slot,
+};
+use crate::vm::plain_object::own_properties;
 
 pub(super) fn excludes(vm: &Vm, set: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
     set.is_some_and(|id| crate::builtins::object::own_entry(vm, id, atom).is_some())
@@ -56,4 +60,32 @@ pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool 
     dst.shape = src.shape;
     vm.heap.set_header(dest, &dst);
     true
+}
+
+/// Copies a plain object to one that may have properties already. Without a getter nothing can
+/// change the source in between, so one list of its properties is enough.
+pub(super) fn copy_listed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    dest: ObjectId,
+    source: ObjectId,
+    excluded: Option<ObjectId>,
+) -> Result<bool, JsError> {
+    let listed = own_properties(vm, source).filter(|properties| {
+        properties
+            .iter()
+            .all(|property| !property.flags.is_accessor())
+    });
+    let Some(properties) = listed else {
+        return Ok(false);
+    };
+    for property in properties {
+        let copied = property.flags.contains(PropertyFlags::ENUMERABLE)
+            && !excludes(vm, excluded, property.name);
+        if copied {
+            let flags = PropertyFlags::DEFAULT;
+            define_data_property(vm, host, dest, property.name, property.value, flags)?;
+        }
+    }
+    Ok(true)
 }

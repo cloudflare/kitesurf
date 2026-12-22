@@ -76,7 +76,6 @@ pub(crate) fn lookup_global(
     if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
         && let Some(binding) = vm.global_binding(atom)
     {
-        vm.remember_global(atom);
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
         } else {
@@ -199,8 +198,8 @@ pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, at
         _ => clear_global_identifier(vm, atom),
     }
 }
-/// Keeps a binding for a written global, except when the value went to the page's window. It can
-/// change there without a write that Wind sees.
+/// Keeps a binding for a written global, except when the value went to the page's window or to a
+/// setter. A read then has to ask again, because either can answer with something else.
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     let on_window = vm
         .global_object
@@ -219,14 +218,7 @@ fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
 #[rustfmt::skip]
 pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
     if is_lexical_global(vm, atom) { return; }
-    let Some(slot) = vm.global_index.remove(&atom) else { return; };
-    let index = slot as usize;
-    if index >= vm.globals.len() { return; }
-    vm.globals.swap_remove(index);
-    if index < vm.globals.len() {
-        let moved = vm.globals[index].atom;
-        vm.global_index.insert(moved, slot);
-    }
+    vm.remove_binding(atom);
 }
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
@@ -544,6 +536,14 @@ mod tests {
             eval_fresh("Object.defineProperty(globalThis, 'g', { get() { return 7; } }); g")
                 .expect("global getter"),
             "7"
+        );
+        assert_eq!(
+            eval_fresh(
+                "Object.defineProperty(globalThis, 'g', { get() { return 7 }, set() {} }); \
+                 g = 1; globalThis.g = 2; [g, globalThis.g].join()"
+            )
+            .expect("write to a global setter"),
+            "7,7"
         );
     }
 

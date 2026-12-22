@@ -5,20 +5,30 @@
 //! Strings read in place. Comparing two strings or using one as a property key needs no copy,
 //! and scripts do both far more often than they build new text.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::value::StringId;
 
-use super::{StringArena, StringKind};
+use super::{Pending, StringArena, StringKind};
 
 #[derive(Clone, Copy)]
-enum Text<'a> {
+pub(crate) enum Text<'a> {
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
 }
 
 impl<'a> Text<'a> {
-    fn part(self, start: u32, len: u32) -> Self {
+    pub(crate) const EMPTY: Self = Self::Latin1(&[]);
+
+    pub(crate) fn units(self) -> Cow<'a, [u16]> {
+        match self {
+            Self::Latin1(bytes) => bytes.iter().map(|&byte| u16::from(byte)).collect(),
+            Self::Utf16(units) => Cow::Borrowed(units),
+        }
+    }
+
+    pub(crate) fn part(self, start: u32, len: u32) -> Self {
         let bounds = |size: usize| {
             let begin = (start as usize).min(size);
             begin..begin.saturating_add(len as usize).min(size)
@@ -42,7 +52,8 @@ impl<'a> Text<'a> {
 
 impl StringArena {
     /// The characters of a string whose text is in one piece, or `None` for a rope.
-    fn text(&self, id: StringId) -> Option<Text<'_>> {
+    #[inline]
+    pub(crate) fn text(&self, id: StringId) -> Option<Text<'_>> {
         if !id.is_gc_managed() {
             return Self::static_latin1(id).map(Text::Latin1);
         }
@@ -57,18 +68,113 @@ impl StringArena {
         }
     }
 
+    /// The characters of any string. Only a rope has to be put together for that, so a slice
+    /// that is searched or converted does not turn into a copy of its text.
+    pub(crate) fn read(&mut self, id: StringId) -> Text<'_> {
+        self.join_rope(id);
+        self.text(id).unwrap_or(Text::EMPTY)
+    }
+
+    pub(crate) fn read_pair(&mut self, left: StringId, right: StringId) -> (Text<'_>, Text<'_>) {
+        self.join_rope(left);
+        self.join_rope(right);
+        let text = |id| self.text(id).unwrap_or(Text::EMPTY);
+        (text(left), text(right))
+    }
+
+    fn join_rope(&mut self, id: StringId) {
+        if matches!(self.pending_of(id), Pending::Rope(..)) {
+            self.flatten(id);
+        }
+    }
+
+    /// Reads one unit. Text that a loop appends to is a new rope each time, so putting a long
+    /// one together for every read would copy all of it again and again.
+    pub(crate) fn unit_at(&mut self, id: StringId, index: u32) -> Option<u16> {
+        const SHORT: u32 = 256;
+        if self.len(id) <= SHORT {
+            self.join_rope(id);
+        }
+        match self.text(id) {
+            Some(Text::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
+            Some(Text::Utf16(units)) => units.get(index as usize).copied(),
+            None => self.code_unit_for_index(id, index),
+        }
+    }
+
+    /// The string of the ASCII character at `index`, which exists already. Everything that is
+    /// more than a look, such as a rope or another character, returns `None`.
+    #[inline]
+    pub(crate) fn ascii_char(&self, id: StringId, index: u32) -> Option<StringId> {
+        let unit = match self.text(id)? {
+            Text::Latin1(bytes) => u16::from(*bytes.get(index as usize)?),
+            Text::Utf16(units) => *units.get(index as usize)?,
+        };
+        (unit < 128).then_some(StringId(u32::from(unit) + 1))
+    }
+
+    /// Runs `read` on the string as Rust text. Numbers are parsed out of short ASCII strings all
+    /// the time, and copying those would cost more than the parsing.
+    pub(crate) fn with_text<T>(&self, id: StringId, read: impl FnOnce(&str) -> T) -> T {
+        match self.ascii_text(id) {
+            Some(text) => read(text),
+            None => read(&self.to_rust_string_lossy(id)),
+        }
+    }
+
     /// Returns the string as ASCII text when no copy is needed for that. Other Latin-1 text
     /// stays out: its bytes can happen to be valid UTF-8 for different characters.
     pub(crate) fn ascii_text(&self, id: StringId) -> Option<&str> {
+        let (root, part) = match self.get(id).map(|data| &data.kind) {
+            Some(&StringKind::Slice { parent, start, len }) => {
+                (parent, start as usize..start as usize + len as usize)
+            }
+            _ => (id, 0..self.len(id) as usize),
+        };
+        if let Some(StringKind::Ascii(text)) = self.get(root).map(|data| &data.kind) {
+            return text.get(part);
+        }
         match self.text(id)? {
             Text::Latin1(bytes) if bytes.is_ascii() => std::str::from_utf8(bytes).ok(),
             _ => None,
         }
     }
 
+    /// Returns the string as ASCII text, copied to `buffer` when it is a short rope. A script
+    /// often joins a key right before its use, and to flatten that takes three allocations.
+    pub(crate) fn short_ascii<'a>(&'a self, id: StringId, buffer: &'a mut [u8]) -> Option<&'a str> {
+        let kind = self.get(id).map(|data| &data.kind);
+        if !matches!(kind, Some(StringKind::Rope { .. })) {
+            return self.ascii_text(id);
+        }
+        let copy = buffer.get_mut(..self.len(id) as usize)?;
+        self.copy_ascii(id, copy)?;
+        std::str::from_utf8(copy).ok()
+    }
+
+    /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
+    /// cannot call itself more often than there are characters.
+    fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
+        if let Some(text) = self.ascii_text(id) {
+            if text.len() != out.len() {
+                return None;
+            }
+            out.copy_from_slice(text.as_bytes());
+            return Some(());
+        }
+        let StringKind::Rope { left, right, .. } = self.get(id)?.kind else {
+            return None;
+        };
+        let (start, end) = out.split_at_mut_checked(self.len(left) as usize)?;
+        self.copy_ascii(left, start)?;
+        self.copy_ascii(right, end)
+    }
+
     pub(crate) fn same_text(&self, left: StringId, right: StringId) -> bool {
-        left == right
-            || self.len(left) == self.len(right) && self.compare(left, right) == Ordering::Equal
+        if left == right || !(left.is_gc_managed() || right.is_gc_managed()) {
+            return left == right;
+        }
+        self.len(left) == self.len(right) && self.compare(left, right) == Ordering::Equal
     }
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
@@ -134,6 +240,31 @@ mod tests {
             }
             if let Some(text) = arena.ascii_text(a) {
                 assert_eq!(text, arena.to_rust_string_lossy(a));
+            }
+        }
+    }
+
+    #[test]
+    fn short_ropes_are_read_through_a_buffer() {
+        let (mut arena, samples) = arena_with_samples();
+        let key = arena.intern_latin1(b"key");
+        let digits = arena.intern_latin1(b"123");
+        let mut rope = arena.rope(key, digits);
+        let mut buffer = [0; 16];
+        assert_eq!(arena.short_ascii(rope, &mut buffer), Some("key123"));
+        assert_eq!(arena.ascii_text(rope), None);
+        rope = arena.rope(digits, rope);
+        rope = arena.rope(rope, rope);
+        assert_eq!(arena.short_ascii(rope, &mut buffer), None);
+        let mut buffer = [0; 18];
+        let text = arena.short_ascii(rope, &mut buffer);
+        assert_eq!(text, Some("123key123123key123"));
+        for id in samples {
+            let mut buffer = [0; 32];
+            let copied = arena.to_rust_string_lossy(id);
+            match arena.short_ascii(id, &mut buffer) {
+                Some(text) => assert_eq!(text, copied),
+                None => assert_eq!(arena.ascii_text(id), None, "{copied}"),
             }
         }
     }

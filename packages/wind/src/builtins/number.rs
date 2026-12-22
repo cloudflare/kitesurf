@@ -100,8 +100,10 @@ pub(crate) fn make_number_wrapper(vm: &mut Vm, proto: Option<ObjectId>, number: 
 fn make_boolean_wrapper(vm: &mut Vm, proto: Option<ObjectId>, flag: bool) -> R<Value> {
     boxed_wrapper(vm, proto, BOX_TAG_BOOLEAN, if flag { TRUE } else { FALSE })
 }
-/// Tags an existing dictionary prototype object as a boxed wrapper value.
+/// Tags a prototype as a boxed value. The payload takes a slot of the object itself, so none
+/// of its properties may live there.
 pub(crate) fn mark_boxed_prototype(vm: &mut Vm, proto: ObjectId, tag: u32, payload: Value) {
+    let _ = crate::builtins::reflect::ensure_dict(vm, proto);
     let mut header = vm.heap.header(proto);
     header.aux_u32 = tag;
     vm.heap.set_header(proto, &header);
@@ -262,9 +264,8 @@ fn bigint_f64(vm: &Vm, value: Value) -> f64 {
 }
 
 fn to_number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(number_ops::string_to_number(&text));
+    if let Some(int) = value.as_i32() {
+        return Ok(f64::from(int));
     }
     super::to_num(vm, host, value)
 }
@@ -334,9 +335,6 @@ fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
             number
         } else if source.is_bigint() {
             bigint_f64(vm, source)
-        } else if source.is_string() {
-            let text = js_to_string(vm, host, source)?;
-            number_ops::string_to_number(&text)
         } else {
             super::to_num(vm, host, source)?
         }
@@ -398,8 +396,26 @@ fn number_parse_float(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = js_to_string(vm, host, arg(args, 0))?;
+    let source = arg(args, 0);
+    if let Some(id) = source.as_string() {
+        let number = vm.heap.strings.with_text(id, number_ops::parse_float);
+        return Ok(Value::from_number(number));
+    }
+    // The text of a number always reads back as that number. Only the sign of zero is not
+    // printed, and adding zero drops it.
+    if let Some(number) = source.as_f64() {
+        return Ok(Value::from_number(number + 0.0));
+    }
+    let text = js_to_string(vm, host, source)?;
     Ok(Value::from_number(number_ops::parse_float(&text)))
+}
+
+/// The number that `parseInt` finds in the decimal text of another number. An exponent ends the
+/// digits early, so numbers that are printed with one go through their text.
+fn whole_part(value: Value) -> Option<f64> {
+    let number = value.as_f64()?;
+    let plain = value.is_i32() || (1e-6..1e15).contains(&number.abs());
+    plain.then(|| number.trunc())
 }
 
 fn number_parse_int(
@@ -408,7 +424,20 @@ fn number_parse_int(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let text = js_to_string(vm, host, arg(args, 0))?;
+    let source = arg(args, 0);
+    let radix = match arg(args, 1) {
+        radix if radix.is_undefined() => Some(0),
+        radix => radix.as_i32(),
+    };
+    if let (Some(id), Some(radix)) = (source.as_string(), radix) {
+        let parse = |text: &str| number_ops::parse_int(text, radix);
+        let number = vm.heap.strings.with_text(id, parse);
+        return Ok(Value::from_number(number));
+    }
+    if let (Some(number), Some(0 | 10)) = (whole_part(source), radix) {
+        return Ok(Value::from_number(number));
+    }
+    let text = js_to_string(vm, host, source)?;
     let radix = if args.len() > 1 {
         let number = to_number_arg(vm, host, args[1])?;
         number_ops::to_int32(number)
@@ -437,6 +466,17 @@ fn number_to_string_method(
         }
         radix as u8
     };
+    let number = Value::from_number(value);
+    if radix == 10
+        && let Some(id) = vm.heap.strings.primitive_text(number)
+    {
+        return Ok(Value::from_string(id));
+    }
+    if let Some(int) = number.as_i32() {
+        let mut buffer = [0; number_ops::INT_DIGITS];
+        let text = number_ops::int_digits(int, u32::from(radix), &mut buffer);
+        return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
+    }
     let text = number_ops::number_to_string(value, radix);
     Ok(sval(vm, &text))
 }
@@ -453,6 +493,10 @@ fn number_to_fixed(
         return Err(range_error(
             "toFixed() digits argument must be between 0 and 100",
         ));
+    }
+    let mut buffer = [0; number_ops::FIXED_DIGITS];
+    if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
+        return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
     }
     let text = number_ops::to_fixed(value, digits as u32)?;
     Ok(sval(vm, &text))
@@ -697,6 +741,64 @@ mod tests {
         assert_eq!(eval("Number.length"), "1");
         assert_eq!(eval("Number.name"), "Number");
         assert_eq!(eval("Number.prototype.constructor === Number"), "true");
+    }
+
+    #[test]
+    fn parsers_read_numbers_like_their_text() {
+        let source = "const values = [0, -0, 7, -7, 2147483647, 1.9, -1.9, 0.5, -0.5, 1e-6, 1e-7, \
+                -2.5e-9, 999999999999999.5, 1e15, 1e20, 1e21, 1.5e300, NaN, Infinity, -Infinity, \
+                4294967296.75, 0.000123]; \
+            const same = (a, b) => Object.is(a, b); \
+            values.every((v) => same(parseInt(v), parseInt(String(v))) \
+                && same(parseInt(v, 10), parseInt(String(v), 10)) \
+                && same(parseInt(v, 16), parseInt(String(v), 16)) \
+                && same(parseFloat(v), parseFloat(String(v))))";
+        assert_eq!(eval(source), "true");
+        let text = "[parseInt('42', 10), parseInt(' -0x1F'), parseInt('0x1F', 10), \
+            parseInt('z', 36), parseInt('12', undefined), parseInt('12', 1), parseInt('12', '3'), \
+            parseInt('9' + '9', 10), parseInt('x42y'.slice(1, 3)), parseInt('\\u20034é'), \
+            parseFloat('é'), parseFloat('1.5é'), +'\\u20037', +' 12 ', +'1é', '3' * '4'].join()";
+        assert_eq!(
+            eval(text),
+            "42,-31,0,35,12,NaN,5,99,42,4,NaN,1.5,7,12,NaN,12"
+        );
+    }
+
+    #[test]
+    fn parse_int_converts_the_text_before_the_radix() {
+        let source = "const log = []; const n = parseInt(\
+                { toString() { log.push('text'); return '1' + '1' } }, \
+                { valueOf() { log.push('radix'); for (let i = 0; i < 9; i++) log.concat([i]); \
+                    return 2 } }); \
+            let thrown = 0; try { parseInt(Symbol()) } catch (e) { thrown = e instanceof TypeError } \
+            [n, thrown, ...log].join()";
+        assert_eq!(eval(source), "3,true,text,radix");
+    }
+
+    #[test]
+    fn number_text_has_one_form_everywhere() {
+        let source = "const values = [0, -0, 5, -5, 10, 2147483647, -2147483648, 4294967296, 0.1, \
+                -1.25, 1e21, 1e-7, NaN, Infinity, -Infinity, true, false, null, undefined]; \
+            const name = (v) => Object.keys({ [v]: 1 })[0]; \
+            values.map((v) => [String(v), '' + v, v + '', `${v}`, name(v), `<${v}>`.slice(1, -1)]) \
+                .map((texts) => texts.every((t) => t === texts[0]) ? texts[0] : texts.join('!')) \
+                .join()";
+        assert_eq!(
+            eval(source),
+            "0,0,5,-5,10,2147483647,-2147483648,4294967296,0.1,-1.25,1e+21,1e-7,NaN,Infinity,\
+             -Infinity,true,false,null,undefined"
+        );
+        let radix = "[(255).toString(16), (-255).toString(2), (35).toString(36), (0).toString(2), \
+            (-0).toString(8), (4294967295).toString(16), (0.5).toString(2), (NaN).toString(2), \
+            new Number(10).toString(3)].join()";
+        assert_eq!(eval(radix), "ff,-11111111,z,0,0,ffffffff,0.1,NaN,101");
+        let fixed = "[(1.005).toFixed(2), (1.45).toFixed(1), (-0.0001).toFixed(2), (0).toFixed(2), \
+            (-1.5).toFixed(0), (2.5).toFixed(0), (1e21).toFixed(2), (3).toFixed(), \
+            (123.456).toFixed(20), (0.000001).toFixed(7), new Number(1 / 3).toFixed('3')].join()";
+        assert_eq!(
+            eval(fixed),
+            "1.00,1.4,-0.00,0.00,-2,3,1e+21,3,123.45600000000000306954,0.0000010,0.333"
+        );
     }
 
     #[test]

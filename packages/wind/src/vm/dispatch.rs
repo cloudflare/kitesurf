@@ -520,8 +520,7 @@ impl Vm {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
-                    let result =
-                        super::ic::get_prop_ic(self, host, chunk_id, usize::from(c), obj, ipc);
+                    let result = super::ic::read_prop_ic(self, host, chunk_id, word, obj, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::SetPropIc | Opcode::DefinePropIc => {
@@ -560,15 +559,30 @@ impl Vm {
                         apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
                     }
                 }
-                Opcode::GetGlobalIc => {
+                Opcode::GetGlobalSlot => {
                     let a = decode_a(word);
-                    let bx = decode_bx(word);
-                    if let Some(value) = self.cached_global(chunk_id, bx) {
+                    let value = self.global_at(decode_bx(word));
+                    if !value.is_empty() {
                         pin.set_reg(reg_base + usize::from(a), value);
                         continue;
                     }
-                    let result = super::ic::get_global_ic(self, host, chunk_id, bx, ipc);
+                    let result = cold_ops::read_global(self, host, word, ipc);
                     apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::GetGlobalIc => {
+                    let a = decode_a(word);
+                    let result = cold_ops::read_global(self, host, word, ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::SetGlobalSlot => {
+                    let a = decode_a(word);
+                    let value = pin.reg(reg_base + usize::from(a));
+                    pc = ipc + 2;
+                    if !self.set_global_at(decode_bx(word), value) {
+                        let name = pin.second_word(ipc) as u16;
+                        let result = cold_ops::write_global(self, host, a, name, ipc);
+                        apply_void_result!(self, pin, result, pc, chunk_id, reg_base);
+                    }
                 }
                 Opcode::GetUpval => {
                     let a = decode_a(word);
@@ -654,6 +668,17 @@ impl Vm {
                     }
                     pin.set_reg(reg_base + usize::from(a), callee);
                     let result = super::call::call_known(self, host, callee, a, argc, ipc, pc);
+                    apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::KeepArguments => {
+                    let a = decode_a(word);
+                    let result = super::arguments::keep(self, host, decode_b(word), ipc);
+                    apply_op_result!(self, pin, result, pc, chunk_id, reg_base, a);
+                }
+                Opcode::ApplyArguments => {
+                    let (a, list) = (decode_a(word), decode_b(word));
+                    let result =
+                        super::call::apply_arguments(self, host, &mut pin, a, list, ipc, pc);
                     apply_call_result!(self, pin, result, pc, chunk_id, reg_base, a);
                 }
                 Opcode::Construct => {
@@ -918,6 +943,13 @@ impl Vm {
                             pc = ipc + 2;
                             continue;
                         }
+                    } else if (op_byte == ExtOp::NewClosure as u8
+                        || op_byte == ExtOp::CloseUpvals as u8)
+                        && super::upvalue::run_in_loop(self, reg_base, word, payload)
+                    {
+                        pc = ipc + 2;
+                        pin.reload_cells(self);
+                        continue;
                     } else if let Some(result) = match op_byte {
                         op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
                             let left = pin.reg(reg_base + usize::from(payload as u8));
@@ -934,6 +966,11 @@ impl Vm {
                             let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
                             loose_eq_fast(self, left, right)
                                 .map(|equal| equal == (op == ExtOp::Eq as u8))
+                        }
+                        op if op == ExtOp::InstanceOf as u8 => {
+                            let left = pin.reg(reg_base + usize::from(payload as u8));
+                            let right = pin.reg(reg_base + usize::from((payload >> 8) as u8));
+                            super::instance_of::instance_of_function(self, left, right)
                         }
                         _ => None,
                     } {

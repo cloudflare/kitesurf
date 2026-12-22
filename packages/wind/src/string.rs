@@ -4,16 +4,24 @@
 
 //! JavaScript strings: static ASCII, Latin-1, UTF-16, slices, ropes, and cached hashes.
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
+pub(crate) use build::TextBuilder;
+pub(crate) use text::Text;
+
+mod build;
 mod text;
+mod view;
+pub(crate) use view::TextView;
 
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
-pub(crate) fn push_units(out: &mut Vec<u16>, units: &[u16]) -> Result<(), JsError> {
+pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), JsError> {
     if out
         .len()
         .checked_add(units.len())
@@ -114,6 +122,7 @@ enum Piece {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     live_bytes: usize,
+    view: view::ViewCache,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -248,13 +257,7 @@ impl StringArena {
         if bytes.len() == 1 && bytes[0] < 128 {
             return StringId(u32::from(bytes[0]) + 1);
         }
-        // Bytes above 0x7F are characters of their own here, even where they look like UTF-8.
-        if bytes.is_ascii()
-            && let Ok(text) = core::str::from_utf8(bytes)
-        {
-            return self.alloc(StringKind::Ascii(text.to_owned().into_boxed_str()));
-        }
-        self.alloc(StringKind::Latin1(bytes.to_vec().into_boxed_slice()))
+        self.alloc_latin1(bytes.to_vec())
     }
 
     /// Interns UTF-16 code units, narrowing to Latin-1 when every unit fits.
@@ -266,8 +269,7 @@ impl StringArena {
             return StringId(u32::from(units[0]) + 1);
         }
         if units.iter().all(|&unit| unit <= 0xFF) {
-            let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
-            return self.intern_latin1(&bytes);
+            return self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect());
         }
         self.alloc(StringKind::Utf16(units.to_vec().into_boxed_slice()))
     }
@@ -297,6 +299,15 @@ impl StringArena {
     /// a large parent alive within that bound; UTF-16 roots always keep a view.
     #[inline]
     pub fn slice(&mut self, parent: StringId, start: u32, len: u32) -> StringId {
+        if len == 1 {
+            if let Some(id) = self.ascii_char(parent, start) {
+                return id;
+            }
+            if matches!(self.pending_of(parent), Pending::Rope(..)) {
+                let unit = self.unit_at(parent, start);
+                return unit.map_or(StringId::EMPTY, |unit| self.unit_text(unit));
+            }
+        }
         if let Some(data) = self.get(parent)
             && !matches!(
                 data.kind,
@@ -552,7 +563,7 @@ impl StringArena {
         if matches!(self.pending_of(id), Pending::None) {
             return;
         }
-        let kind = kind_from_units(&self.code_units(id));
+        let kind = self.flat_kind(id);
         self.replace_kind(id, kind);
     }
 
@@ -643,7 +654,7 @@ impl StringArena {
     /// Resolves `id` into UTF-16 code units without mutating the arena.
     pub fn code_units(&self, id: StringId) -> Vec<u16> {
         let mut out = Vec::with_capacity(self.len(id) as usize);
-        let mut stack = vec![Piece::Text(id)];
+        let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
         while let Some(piece) = stack.pop() {
             let current = match piece {
                 Piece::Text(current) => current,
@@ -653,7 +664,10 @@ impl StringArena {
                 }
             };
             if !current.is_gc_managed() {
-                out.extend(static_units(current));
+                // Text built by appending has a piece for every character, so a vector for each
+                // piece would be an allocation per character.
+                let bytes = Self::static_latin1(current).unwrap_or(&[]);
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
                 continue;
             }
             let Some(data) = self.get(current) else {
@@ -686,7 +700,7 @@ impl StringArena {
     fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {
         if !parent.is_gc_managed() {
             let units = static_units(parent);
-            extend_slice(out, &units, start, len);
+            out.extend_from_slice(clip(&units, start, len));
             return;
         }
         match self.get(parent).map(|data| &data.kind) {
@@ -699,14 +713,12 @@ impl StringArena {
                 out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
             }
             Some(StringKind::Latin1(bytes)) => {
-                let begin = (start as usize).min(bytes.len());
-                let end = begin.saturating_add(len as usize).min(bytes.len());
-                out.extend(bytes[begin..end].iter().map(|&byte| u16::from(byte)));
+                out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
             }
-            Some(StringKind::Utf16(units)) => extend_slice(out, units, start, len),
+            Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
             _ => {
                 let units = self.code_units(parent);
-                extend_slice(out, &units, start, len);
+                out.extend_from_slice(clip(&units, start, len));
             }
         }
     }
@@ -720,6 +732,11 @@ impl StringArena {
 
     /// Returns a lossy Rust string; lone surrogates become U+FFFD.
     pub fn to_rust_string_lossy(&self, id: StringId) -> String {
+        if self.is_ascii(id)
+            && let Some(Ok(text)) = self.latin1_bytes(id).map(String::from_utf8)
+        {
+            return text;
+        }
         String::from_utf16_lossy(&self.code_units(id))
     }
 
@@ -753,9 +770,8 @@ impl StringArena {
             StringKind::Latin1(bytes) => hash_latin1(bytes),
             StringKind::Utf16(units) => hash_units(units),
             StringKind::Slice { .. } | StringKind::Rope { .. } => {
-                let units = self.code_units(id);
-                self.replace_kind(id, kind_from_units(&units));
-                hash_units(&units)
+                self.flatten(id);
+                return self.hash_of(id);
             }
         };
         if let Some(mut data) = self.get_mut(id) {
@@ -787,6 +803,7 @@ impl StringArena {
                 .map_or(0, |data| payload_bytes(&data.kind));
             self.live_bytes = self.live_bytes.saturating_sub(bytes);
             self.dynamic.free_raw_with_bytes(raw, bytes);
+            self.view.forget(id);
         }
     }
 }
@@ -802,10 +819,10 @@ fn payload_bytes(kind: &StringKind) -> usize {
     }
 }
 
-fn extend_slice(out: &mut Vec<u16>, units: &[u16], start: u32, len: u32) {
+fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
     let begin = (start as usize).min(units.len());
     let end = begin.saturating_add(len as usize).min(units.len());
-    out.extend_from_slice(&units[begin..end]);
+    &units[begin..end]
 }
 
 fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
@@ -818,13 +835,8 @@ fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
 }
 
 fn kind_from_units(units: &[u16]) -> StringKind {
-    if units.iter().all(|&unit| unit <= 0x7F) {
-        let text: String = units.iter().map(|&unit| char::from(unit as u8)).collect();
-        return StringKind::Ascii(text.into_boxed_str());
-    }
     if units.iter().all(|&unit| unit <= 0xFF) {
-        let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
-        return StringKind::Latin1(bytes.into_boxed_slice());
+        return build::latin1_kind(units.iter().map(|&unit| unit as u8).collect());
     }
     StringKind::Utf16(units.to_vec().into_boxed_slice())
 }

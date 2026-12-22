@@ -5,14 +5,17 @@
 //! Inline-cache population, slow property reads/writes, and metadata helpers.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_c, decode_op};
+use crate::compiler::bytecode::{
+    IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
+};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{answered_by_kind, describe, lookup, may_add};
+use super::ic::{Found, answered_by_kind, cached_getter, cached_setter, describe, find, may_add};
+use super::call::{enter_getter, enter_setter};
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -82,6 +85,9 @@ fn entry_kind(entry: &PicEntry) -> IcKind {
         9 => IcKind::Megamorphic,
         10 => IcKind::Dictionary,
         11 => IcKind::StringMember,
+        12 => IcKind::Accessor,
+        13 => IcKind::TypedLength,
+        14 => IcKind::TransitionOverflow,
         _ => IcKind::Uninitialized,
     }
 }
@@ -146,7 +152,10 @@ fn add_pic_entry(vm: &mut Vm, chunk: ChunkId, cache: InlineCache, entry: PicEntr
         next.aux = pack_kind(IcKind::Megamorphic) | (named << 8);
         return next;
     }
-    table.entries[position] = entry;
+    // A site often runs while objects are being filled, and sees their final shape last. That is
+    // the one it goes on to meet, so the newest entry is the first one to be compared.
+    table.entries[..=position].rotate_right(1);
+    table.entries[0] = entry;
     table.len = table.len.max(position as u8 + 1);
     if polymorphic {
         store_pic(vm, chunk, cache.slot_or_pic, &table);
@@ -201,13 +210,20 @@ fn describe_get(
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));
     }
+    if atom == Atom::LENGTH && header.shape != ShapeId::DICT && property::is_integer_indexed(vm, id)
+    {
+        let aux = pack_kind(IcKind::TypedLength);
+        return Some(make_entry(header.shape, 0, aux));
+    }
     if header.shape == ShapeId::DICT {
         if answered_by_kind(vm, atom) {
             return None;
         }
-        lookup(vm, id, atom)?;
-        let aux = pack_kind(IcKind::Dictionary);
-        return Some(make_entry(ShapeId::DICT, 0, aux));
+        let kind = match find(vm, id, atom)? {
+            Found::Data(_) => IcKind::Dictionary,
+            Found::Accessor(_) => IcKind::Accessor,
+        };
+        return Some(make_entry(ShapeId::DICT, 0, pack_kind(kind)));
     }
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
@@ -215,9 +231,26 @@ fn describe_get(
     if creates_on_first_use(header, atom) {
         return None;
     }
-    let (holder, offset) = describe(vm, header.proto?, atom)?;
-    let aux = pack_kind(IcKind::ProtoConst) | (u32::from(offset) << 8);
+    let (kind, holder, offset) = describe(vm, header.proto?, atom)?;
+    // A function shares its shape with other objects until something asks for one of these. The
+    // site would then find the property of a prototype, or none, where the function has its own.
+    let created_later = atom == Atom::NAME || atom == Atom::PROTOTYPE;
+    if created_later && kind == IcKind::ProtoConst {
+        return None;
+    }
+    let aux = pack_kind(kind) | (u32::from(offset) << 8);
     Some(make_entry(header.shape, holder.0, aux))
+}
+
+/// Describes the setter that an assignment has just called. Every write to a dictionary gets
+/// here too, so own data is ruled out before anything that takes longer.
+fn describe_setter(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<PicEntry> {
+    let own = property::own_private(vm, id, atom);
+    let stored = own.is_some_and(|(flags, _, _)| !flags.is_accessor());
+    if stored || atom == Atom::LENGTH || vm.global_object == Some(id) {
+        return None;
+    }
+    describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
 }
 
 fn populate_get_ic(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache, id: ObjectId) {
@@ -269,7 +302,7 @@ fn try_mono_set(
             if offset >= u16::from(header.inline_cap) {
                 return false;
             }
-            if !defines && !may_add(vm, id, cache.atom) {
+            if !defines && !may_add(vm, header.proto, cache.atom) {
                 return false;
             }
             let mut next_header = header;
@@ -317,7 +350,7 @@ fn try_pic_set(
                 {
                     continue;
                 }
-                if !defines && !may_add(vm, id, atom) {
+                if !defines && !may_add(vm, header.proto, atom) {
                     return false;
                 }
                 let mut next_header = header;
@@ -340,6 +373,37 @@ fn is_strict_frame(vm: &Vm) -> bool {
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
 
+/// Describes the property that an assignment has just added, if that is all it did. A setter
+/// could have added others as well, and a site that skipped to the same shape would lose them.
+fn describe_addition(
+    vm: &Vm,
+    before: ShapeId,
+    before_inline: u8,
+    header: ObjHeader,
+    atom: Atom,
+) -> Option<PicEntry> {
+    if !header.shape.is_dynamic() || header.flags & crate::heap::FLAG_IS_PROTO != 0 {
+        return None;
+    }
+    let shape = vm.heap.shapes.shape(header.shape)?;
+    let slot = shape.last_slot();
+    if shape.parent() != Some(before)
+        || shape.last_atom() != atom
+        || slot.flags != PropertyFlags::DEFAULT
+    {
+        return None;
+    }
+    let kind = if slot.offset < u16::from(before_inline) {
+        IcKind::TransitionInline
+    } else if matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array) {
+        IcKind::TransitionOverflow
+    } else {
+        return None;
+    };
+    let aux = pack_kind(kind) | (u32::from(slot.offset) << 8);
+    Some(make_entry(before, header.shape.0, aux))
+}
+
 fn populate_set_ic(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -351,22 +415,11 @@ fn populate_set_ic(
 ) -> InlineCache {
     let header = vm.heap.header(id);
     let atom = cache.atom;
-    let transitionable = before_shape != header.shape
-        && before_shape != ShapeId::DICT
-        && before_shape != ShapeId::HOST_OBJ
-        && before_shape != ShapeId::HOST_FN
-        && before_shape != ShapeId::PROXY
-        && header.shape.is_dynamic()
-        && header.flags & crate::heap::FLAG_IS_PROTO == 0
-        && !property::shape_has_prop(vm, before_shape, atom);
-    if transitionable
-        && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
-        && !slot.flags.is_accessor()
-        && slot.flags == PropertyFlags::DEFAULT
-        && slot.offset < u16::from(before_inline)
+    // A new property of the global object is also a new binding, which only the slow path makes.
+    // No other object has a shape like it, so it is enough not to remember any for this one.
+    if vm.global_object != Some(id)
+        && let Some(entry) = describe_addition(vm, before_shape, before_inline, header, atom)
     {
-        let aux = IcKind::TransitionInline as u32 | (u32::from(slot.offset) << 8);
-        let entry = make_entry(before_shape, header.shape.0, aux);
         let next = add_pic_entry(vm, chunk, cache, entry);
         store_ic(vm, chunk, ic_index, next);
         return next;
@@ -388,6 +441,11 @@ fn populate_set_ic(
         store_ic(vm, chunk, ic_index, next);
         return next;
     }
+    if let Some(entry) = describe_setter(vm, id, header, atom) {
+        let next = add_pic_entry(vm, chunk, cache, entry);
+        store_ic(vm, chunk, ic_index, next);
+        return next;
+    }
     cache
 }
 
@@ -396,6 +454,25 @@ pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpRes
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
+/// the loop continue there.
+pub(crate) fn read_prop_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    word: u32,
+    obj: Value,
+    instr_pc: u32,
+) -> OpResult {
+    let ic_index = usize::from(decode_c(word));
+    if let Some(cache) = load_ic(vm, chunk, ic_index)
+        && enter_getter(vm, cache, obj, decode_a(word), instr_pc)
+    {
+        return OpResult::Caught;
+    }
+    get_prop_ic(vm, host, chunk, ic_index, obj, instr_pc)
+}
+
 pub(crate) fn get_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -443,6 +520,15 @@ pub(crate) fn get_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
+        if let Some(getter) = cached_getter(vm, cache, obj) {
+            if !property::is_callable(vm, getter) {
+                return OpResult::Value(Value::UNDEFINED);
+            }
+            return match vm.call_value(getter, obj, &[], host) {
+                Ok(value) => OpResult::Value(value),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
         return match property::get_property(vm, host, obj, cache.atom) {
             Ok(value) => {
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
@@ -468,55 +554,6 @@ pub(crate) fn get_prop_ic(
     }
 }
 
-fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<crate::atom::Atom, JsError> {
-    vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.as_resident())
-        .and_then(|body| body.atoms.get(usize::from(index)).copied())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
-}
-
-fn get_global_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    atom: crate::atom::Atom,
-    instr_pc: u32,
-) -> Result<Value, OpResult> {
-    match super::cold_ops::lookup_global(vm, host, atom) {
-        Ok(super::cold_ops::GlobalLookup::Value(value)) => Ok(value),
-        Ok(super::cold_ops::GlobalLookup::Tdz) => {
-            let error = super::cold_ops::tdz_error(vm, atom);
-            Err(exception::raise_error(vm, instr_pc, error))
-        }
-        Ok(super::cold_ops::GlobalLookup::Missing) => {
-            let name = vm.atoms.resolve(atom).unwrap_or("<global>").to_owned();
-            Err(exception::raise_error(
-                vm,
-                instr_pc,
-                JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined")),
-            ))
-        }
-        Err(error) => Err(exception::raise_error(vm, instr_pc, error)),
-    }
-}
-
-pub(crate) fn get_global_ic(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    chunk: ChunkId,
-    atom_index: u16,
-    instr_pc: u32,
-) -> OpResult {
-    let atom = match chunk_atom(vm, chunk, atom_index) {
-        Ok(atom) => atom,
-        Err(error) => return exception::raise_error(vm, instr_pc, error),
-    };
-    match get_global_value(vm, host, atom, instr_pc) {
-        Ok(value) => OpResult::Value(value),
-        Err(result) => result,
-    }
-}
-
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -525,6 +562,11 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    // The main loop does not try this itself, as even an unused check there slows down code
+    // that only reads arrays.
+    if let Some(value) = super::fast_ops::string_char(vm, obj, key) {
+        return OpResult::Value(value);
+    }
     if let Some(slot) = key_slot
         && key.is_object()
         && !obj.is_nullish()
@@ -603,8 +645,6 @@ pub(crate) fn set_prop_ic(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
-    #[cfg(test)]
-    crate::counters::count(crate::counters::Event::WriteMiss);
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return error_outcome(
@@ -615,6 +655,12 @@ pub(crate) fn set_prop_ic(
     };
     let strict = is_strict_frame(vm);
     let defines = decode_op(word) == Opcode::DefinePropIc;
+    // A definition replaces an accessor, but it can share its cache with an assignment.
+    if !defines && enter_setter(vm, cache, target, value, instr_pc) {
+        return OpResult::Caught;
+    }
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::WriteMiss);
     if defines && !defines_in_place(vm, target, cache.atom) {
         let key = property::atom_key_value(vm, cache.atom);
         let flags = PropertyFlags::DEFAULT.0;
@@ -641,6 +687,15 @@ pub(crate) fn set_prop_ic(
                     JsError::new(ErrorKind::TypeError, "cannot set property on host object"),
                 ),
                 Ok(false) => OpResult::Value(Value::FALSE),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
+        if !defines
+            && let Some(setter) = cached_setter(vm, cache, target)
+            && property::is_callable(vm, setter)
+        {
+            return match vm.call_value(setter, target, &[value], host) {
+                Ok(_) => OpResult::Value(Value::TRUE),
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }

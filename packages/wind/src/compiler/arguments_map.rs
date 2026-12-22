@@ -2,46 +2,41 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Decides whether a sloppy function needs a parameter-mapped `arguments` object.
+//! Decides how a function gets its `arguments`: from its registers, as an object, or as an object
+//! that shares its elements with the parameters.
 
-use super::{ParamKind, ParamPlan};
+use super::ParamPlan;
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
-use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgumentsUse {
+    /// Something may change a parameter, change the object, or keep it. A sloppy function has to
+    /// connect the two.
+    Mapped,
+    Object,
+    /// Every use is `x.apply(y, arguments)` in the function itself, and the parameters keep
+    /// their values, so the registers always hold what the object would.
+    Applied,
+}
+
 impl Compiler<'_> {
-    /// Returns the `CreateArguments` payload: 0 unmapped, or `(const_index << 1) | 1` mapped.
-    pub(super) fn arguments_map_payload(
-        &mut self,
-        fn_id: FnId,
-        plans: &[ParamPlan],
-        span: Span,
-    ) -> Result<u32, JsError> {
-        let _ = span;
-        if plans.is_empty() {
-            return Ok(0);
-        }
-        let mut params: Vec<Atom> = Vec::with_capacity(plans.len());
-        for plan in plans {
-            if !matches!(plan.kind, ParamKind::Simple) {
-                return Ok(0);
-            }
-            match &self.arena.pat(plan.pat).kind {
-                PatKind::Ident(atom) => params.push(*atom),
-                _ => return Ok(0),
-            }
-        }
+    pub(super) fn arguments_use(&mut self, fn_id: FnId, plans: &[ParamPlan]) -> ArgumentsUse {
+        let arena = self.arena;
+        let Some(params) = simple_names(arena, plans) else {
+            return ArgumentsUse::Object;
+        };
+        let Some(func) = arena.functions.get(fn_id.0 as usize) else {
+            return ArgumentsUse::Object;
+        };
         let length_atom = self.atoms.intern("length");
         let apply_atom = self.atoms.intern("apply");
         let call_atom = self.atoms.intern("call");
         let slice_atom = self.atoms.intern("slice");
-        let arena = self.arena;
-        let Some(func) = arena.functions.get(fn_id.0 as usize) else {
-            return Ok(0);
-        };
         let scan = Scan {
+            compiler: self,
             arena,
             params: &params,
             args_atom: self.atom_arguments,
@@ -50,10 +45,16 @@ impl Compiler<'_> {
             call_atom,
             slice_atom,
             mapped: false,
+            read: false,
+            nested: 0,
         };
-        if !scan.run(func) {
-            return Ok(0);
-        }
+        scan.run(func)
+    }
+
+    /// Returns the `CreateArguments` payload of a mapped object, `(const_index << 1) | 1`, or 0
+    /// when there is no parameter to map.
+    pub(super) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
+        let params = simple_names(self.arena, plans).unwrap_or_default();
         let mut units: Vec<u16> = Vec::with_capacity(params.len());
         for (index, atom) in params.iter().enumerate() {
             let duplicated_later = params[index + 1..].iter().any(|other| other == atom);
@@ -77,7 +78,16 @@ impl Compiler<'_> {
     }
 }
 
+fn simple_names(arena: &AstArena, plans: &[ParamPlan]) -> Option<Vec<Atom>> {
+    let name = |plan: &ParamPlan| match arena.pat(plan.pat).kind {
+        PatKind::Ident(atom) => Some(atom),
+        _ => None,
+    };
+    plans.iter().map(name).collect()
+}
+
 struct Scan<'a> {
+    compiler: &'a Compiler<'a>,
     arena: &'a AstArena,
     params: &'a [Atom],
     args_atom: Atom,
@@ -86,12 +96,22 @@ struct Scan<'a> {
     call_atom: Atom,
     slice_atom: Atom,
     mapped: bool,
+    /// Reads the object in a way that works the same whether it is mapped or not, but does not
+    /// work without one.
+    read: bool,
+    /// Counts the functions and classes around the current node, because the registers belong to
+    /// the scanned function alone.
+    nested: u32,
 }
 
 impl Scan<'_> {
-    fn run(mut self, func: &FunctionAst) -> bool {
+    fn run(mut self, func: &FunctionAst) -> ArgumentsUse {
         self.function(func, true);
-        self.mapped
+        match (self.mapped, self.read) {
+            (true, _) => ArgumentsUse::Mapped,
+            (false, true) => ArgumentsUse::Object,
+            (false, false) => ArgumentsUse::Applied,
+        }
     }
 
     fn is_param(&self, atom: Atom) -> bool {
@@ -149,7 +169,9 @@ impl Scan<'_> {
             return;
         };
         let nested_visible = visible && func.is_arrow;
+        self.nested += 1;
         self.function(func, nested_visible);
+        self.nested -= 1;
     }
 
     fn template(&mut self, parts: Range, visible: bool) {
@@ -182,7 +204,7 @@ impl Scan<'_> {
         }
     }
 
-    fn safe_call(&mut self, callee: ExprId, args: Range) -> bool {
+    fn safe_call(&mut self, call: ExprId, callee: ExprId, args: Range) -> bool {
         let arena = self.arena;
         let callee = self.strip(callee);
         let ExprKind::Member {
@@ -207,6 +229,11 @@ impl Scan<'_> {
             {
                 return false;
             }
+            // An optional chain is compiled elsewhere, and `super.apply` is not a method call.
+            // Those get an object, like everything that `applied_arguments` refuses.
+            self.read |= self.nested > 0
+                || !self.compiler.is_method_call(callee)
+                || self.compiler.chain_needs_optional(call);
             self.expr(object, true, false);
             self.expr(first, true, false);
             return true;
@@ -229,6 +256,7 @@ impl Scan<'_> {
                 return false;
             }
             let slice_object = *slice_object;
+            self.read = true;
             self.expr(slice_object, true, false);
             return true;
         }
@@ -367,6 +395,7 @@ impl Scan<'_> {
             return;
         };
         let (heritage, elems) = (class.heritage, class.elems);
+        self.nested += 1;
         if !heritage.is_none() {
             self.expr(heritage, visible, false);
         }
@@ -390,15 +419,26 @@ impl Scan<'_> {
                 }
             }
         }
+        self.nested -= 1;
     }
 
-    fn expr(&mut self, id: ExprId, visible: bool, write: bool) {
+    fn expr(&mut self, mut id: ExprId, visible: bool, write: bool) {
         if id.is_none() {
             return;
         }
         let arena = self.arena;
+        // A sum of thousands of terms is nested as deeply on its left, and the parser accepts it
+        // because it does not recurse there either.
+        while let ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } =
+            &arena.expr(id).kind
+        {
+            self.expr(*right, visible, false);
+            id = *left;
+        }
         match &arena.expr(id).kind {
-            ExprKind::Number(_)
+            ExprKind::Binary { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Number(_)
             | ExprKind::BigInt(_)
             | ExprKind::String(_)
             | ExprKind::RegExp { .. }
@@ -436,11 +476,6 @@ impl Scan<'_> {
                 } else {
                     self.expr(arg, visible, false);
                 }
-            }
-            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                let (left, right) = (*left, *right);
-                self.expr(left, visible, false);
-                self.expr(right, visible, false);
             }
             ExprKind::Conditional {
                 test,
@@ -513,6 +548,7 @@ impl Scan<'_> {
                         self.expr(key, visible, false);
                     }
                 } else if visible && self.is_args(object) {
+                    self.read = true;
                     match property {
                         MemberProp::Ident(atom) if atom == self.length_atom => {}
                         MemberProp::Expr(key) => self.expr(key, visible, false),
@@ -527,7 +563,10 @@ impl Scan<'_> {
             }
             ExprKind::Call { callee, args, .. } => {
                 let (callee, args) = (*callee, *args);
-                if visible && self.safe_call(callee, args) {
+                if self.compiler.is_direct_eval_callee(callee) {
+                    self.mapped = true;
+                }
+                if visible && self.safe_call(id, callee, args) {
                     return;
                 }
                 self.expr(callee, visible, false);

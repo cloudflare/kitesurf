@@ -4,9 +4,12 @@
 
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
+use core::ops::Range;
+
+use smallvec::SmallVec;
+
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
-use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, decode_a, decode_bx, decode_c, decode_op,
@@ -76,67 +79,45 @@ fn flatten_iterator(
     next: Value,
     out: &mut Vec<Value>,
 ) -> Result<(), JsError> {
+    vm.root_temp(iterator);
+    vm.root_temp(next);
     loop {
-        let (item, done) = protocol_step(vm, host, iterator, next)?;
-        if done {
+        let item = match builtin::advance_builtin(vm, host, iterator, next)? {
+            Some(item) => item,
+            None => {
+                let (item, done) = protocol_step(vm, host, iterator, next)?;
+                (!done).then_some(item)
+            }
+        };
+        let Some(item) = item else {
             return Ok(());
-        }
+        };
         push_rooted(vm, out, item);
     }
 }
 
-fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
-    let (flags, value, _) = property::own_private(vm, id, atom)?;
-    if flags.is_accessor() {
+/// The elements of a plain array that has them all. A missing one may be inherited, and an
+/// array without a shape can have some of them as properties.
+fn complete_elements(vm: &Vm, id: ObjectId) -> Option<&ElementsKind> {
+    let header = vm.heap.header(id);
+    if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
         return None;
     }
-    Some(value)
+    let kind = vm.heap.elements.get(header.elements?)?;
+    match kind {
+        ElementsKind::Sparse(_) => None,
+        ElementsKind::PackedValues(data) if data.iter().any(|item| item.is_empty()) => None,
+        _ => Some(kind),
+    }
 }
 
-fn is_array_values_native(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::NativeFn {
-        return false;
-    }
-    vm.natives
-        .get(header.aux_u32 as usize)
-        .is_some_and(|native| vm.atoms.resolve(native.name) == Some("values"))
-}
-
-fn has_default_array_iterator(vm: &mut Vm, id: ObjectId) -> bool {
-    let Some(array_proto) = vm.intrinsics.array_proto else {
-        return false;
-    };
-    if vm.heap.header(id).proto != Some(array_proto) {
-        return false;
-    }
-    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-    if property::own_private(vm, id, iter_atom).is_some() {
-        return false;
-    }
-    let Some(iter_value) = own_data_value(vm, array_proto, iter_atom) else {
-        return false;
-    };
-    let values_atom = vm.atoms.intern("values");
-    let Some(values_value) = own_data_value(vm, array_proto, values_atom) else {
-        return false;
-    };
-    if iter_value.to_bits() != values_value.to_bits() {
-        return false;
-    }
-    is_array_values_native(vm, iter_value)
-}
-
-pub(crate) fn flatten_values(
+fn flatten_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
+    values: &[Value],
 ) -> Result<Vec<Value>, JsError> {
     let base = vm.enter_roots();
-    for &value in &values {
+    for &value in values {
         vm.root_temp(value);
     }
     let outcome = flatten_values_inner(vm, host, values);
@@ -147,24 +128,31 @@ pub(crate) fn flatten_values(
 fn flatten_values_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
+    values: &[Value],
 ) -> Result<Vec<Value>, JsError> {
     let mut out = Vec::new();
-    for value in values {
+    for &value in values {
         if let Some(id) = value.as_string() {
             flatten_string(vm, id, &mut out);
             continue;
         }
-        if let Some(id) = value.as_object() {
-            if vm.heap.header(id).kind == ObjectKind::Array && has_default_array_iterator(vm, id) {
-                flatten_array(vm, host, value, id, &mut out)?;
-                continue;
+        let Some(id) = value.as_object() else {
+            return Err(JsError::new(ErrorKind::TypeError, "value is not iterable"));
+        };
+        if let Some(kind) = complete_elements(vm, id) {
+            let start = out.len();
+            kind.append_to(&mut out);
+            // The iterator of a later value may remove these from the array.
+            // Until then the array keeps them alive.
+            for &item in out[start..].iter().filter(|_| values.len() > 1) {
+                vm.root_temp(item);
             }
+        } else if builtin::is_plain_array(vm, id) {
+            flatten_array(vm, host, value, id, &mut out)?;
+        } else {
             let (iterator, next) = get_iterator(vm, host, value)?;
             flatten_iterator(vm, host, iterator, next, &mut out)?;
-            continue;
         }
-        return Err(JsError::new(ErrorKind::TypeError, "value is not iterable"));
     }
     Ok(out)
 }
@@ -176,8 +164,29 @@ pub(crate) fn spread_arguments(
     start: u8,
     count: u8,
 ) -> Result<Vec<Value>, JsError> {
-    let values = collect_window_values(vm, base, start, count);
-    flatten_values(vm, host, values)
+    let start = base + usize::from(start);
+    let window = vm.regs.get(start..start + usize::from(count));
+    let values: SmallVec<[Value; 8]> = window.unwrap_or(&[]).into();
+    flatten_values(vm, host, &values)
+}
+
+/// Creates an array from what the registers iterate over. The copy of a single plain array
+/// keeps the compact form of its elements.
+pub(crate) fn array_from_spread(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    start: u8,
+    count: u8,
+) -> Result<Value, JsError> {
+    let only = (count == 1).then(|| vm.regs.get(base + usize::from(start)));
+    let source = only.flatten().and_then(|value| value.as_object());
+    if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
+        let kind = kind.clone();
+        return Ok(new_array(vm, kind));
+    }
+    let values = spread_arguments(vm, host, base, start, count)?;
+    Ok(array_from_values(vm, &values))
 }
 
 /// Creates an object with `properties` on a shape that all objects made this way share. The
@@ -213,16 +222,17 @@ pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
 /// array holds them, so they need neither a copy nor roots of their own.
 pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) -> Value {
     let start = base + usize::from(start);
-    match vm.regs.get(start..start + usize::from(count)) {
-        Some(values) => {
-            let kind = kind_from_values(values);
-            new_array(vm, kind)
-        }
-        None => array_from_values(vm, &[]),
-    }
+    array_from_registers(vm, start..start + usize::from(count))
 }
 
-fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
+pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
+    let kind = kind_from_values(vm.regs.get(range).unwrap_or(&[]));
+    new_array(vm, kind)
+}
+
+/// Creates an array of `kind`. Something else must keep the values alive until this returns,
+/// because the array is allocated after its elements.
+pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Array);
     header.shape = ShapeId::DENSE_ARRAY;
     header.proto = vm.intrinsics.array_proto;
@@ -231,11 +241,20 @@ fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     Value::from_object(object)
 }
 
-pub(crate) fn template_concat_values(
+pub(crate) fn template_concat_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: Vec<Value>,
+    base: usize,
+    start: u8,
+    count: u8,
 ) -> Result<Value, JsError> {
+    let first = base + usize::from(start);
+    if let Some(parts) = vm.regs.get(first..first + usize::from(count))
+        && let Some(text) = vm.heap.strings.short_template(parts)
+    {
+        return Ok(Value::from_string(text));
+    }
+    let values = collect_window_values(vm, base, start, count);
     let mut result: Option<StringId> = None;
     for value in values {
         let base = vm.enter_roots();
@@ -253,7 +272,7 @@ pub(crate) fn template_concat_values(
             ));
         };
         result = Some(match result {
-            Some(left) => vm.heap.strings.try_rope(left, id)?,
+            Some(left) => vm.heap.strings.concat(left, id)?,
             None => id,
         });
     }
@@ -276,7 +295,8 @@ fn instruction_words(op: Opcode) -> usize {
         | Opcode::UpdateNumericJmp
         | Opcode::CmpJmp
         | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp => 2,
+        | Opcode::CmpPrimJmp
+        | Opcode::SetGlobalSlot => 2,
         _ => 1,
     }
 }

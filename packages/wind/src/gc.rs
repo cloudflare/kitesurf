@@ -9,8 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use smallvec::SmallVec;
 
 use crate::heap::{
-    payload_index, Arena, Heap, ObjectKind, ObjHeader, SlabClass, FLAG_EXOTIC, PAGE_GRANULES,
-    PAGE_SHIFT,
+    payload_index, Heap, ObjectKind, ObjHeader, SlabClass, FLAG_EXOTIC, PAGE_GRANULES, PAGE_SHIFT,
 };
 use crate::host::HostHooks;
 use crate::value::{ObjectId, StringId, SymbolId, UpvalId, Value};
@@ -56,6 +55,13 @@ impl RootStack {
     #[inline]
     pub fn pop(&mut self) -> Option<Value> {
         self.values.pop()
+    }
+
+    /// Drops the values rooted since there were `len`. A loop can do this in every step, where
+    /// opening and closing a frame would cost more than the step itself.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
     }
 
     /// Records a new root frame and returns its base depth.
@@ -271,10 +277,14 @@ pub fn collect<V>(heap: &mut Heap, extra_roots: &[Value], host: &mut dyn HostHoo
         heap.shapes.bump_all_proto_epochs();
     }
     stats.strings_freed = sweep_strings(heap, &marks);
-    stats.symbols_freed = sweep_arena(&mut heap.symbols, &marks.symbols);
-    stats.bigints_freed = sweep_arena(&mut heap.bigints, &marks.bigints);
-    stats.upvalues_freed = sweep_arena(&mut heap.upvalues, &marks.upvalues);
-    stats.closures_freed = sweep_arena(&mut heap.closures, &marks.closures);
+    stats.symbols_freed = heap.symbols.sweep(|raw| marks.symbols.test(raw), drop);
+    stats.bigints_freed = heap.bigints.sweep(|raw| marks.bigints.test(raw), drop);
+    stats.upvalues_freed = heap.upvalues.sweep(|raw| marks.upvalues.test(raw), drop);
+    let spare = &mut heap.spare_lists;
+    stats.closures_freed = heap.closures.sweep(
+        |raw| marks.closures.test(raw),
+        |closure| spare.keep(closure.upvalues),
+    );
     stats.total_freed = stats.objects_freed
         + stats.strings_freed
         + stats.symbols_freed
@@ -730,18 +740,6 @@ fn sweep_strings(heap: &mut Heap, marks: &Marks) -> usize {
         .collect();
     for id in &doomed {
         heap.strings.free_dynamic(*id);
-    }
-    doomed.len()
-}
-
-fn sweep_arena<T: crate::heap::BufferBytes>(arena: &mut Arena<T>, marks: &BitSet) -> usize {
-    let doomed: Vec<u32> = arena
-        .iter_live()
-        .filter(|(raw, _)| !marks.test(*raw))
-        .map(|(raw, _)| raw)
-        .collect();
-    for raw in &doomed {
-        arena.free_raw(*raw);
     }
     doomed.len()
 }

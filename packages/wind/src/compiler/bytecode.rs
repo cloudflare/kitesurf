@@ -81,11 +81,19 @@ pub enum Opcode {
     CmpImmJmp = 58,
     CmpPrimJmp = 59,
     CompileLazy = 60,
+    /// Global accesses that have resolved their name. Only the running VM writes these two over
+    /// `GetGlobalIc` and `SetGlobalIc`, because their operand is a slot of its global table.
+    GetGlobalSlot = 61,
+    SetGlobalSlot = 62,
+    /// These spare `x.apply(y, arguments)` an object. The first still makes one when a call passes
+    /// more arguments than were kept free for it, the second when more than `apply` would see it.
+    KeepArguments = 63,
+    ApplyArguments = 64,
 }
 
 impl Opcode {
     /// Total number of hot dispatch arms in `run_u32`.
-    pub const COUNT: usize = 61;
+    pub const COUNT: usize = 65;
 
     /// Decodes the opcode byte from a 32-bit instruction word.
     #[inline]
@@ -151,6 +159,10 @@ impl Opcode {
             58 => Self::CmpImmJmp,
             59 => Self::CmpPrimJmp,
             60 => Self::CompileLazy,
+            61 => Self::GetGlobalSlot,
+            62 => Self::SetGlobalSlot,
+            63 => Self::KeepArguments,
+            64 => Self::ApplyArguments,
             _ => Self::Invalid,
         }
     }
@@ -543,6 +555,15 @@ pub enum IcKind {
     /// A name that a string never has itself, unlike `length` and its indices. Every string
     /// shares one prototype, so the lookup needs nothing but the name.
     StringMember = 11,
+    /// The object has or inherits an accessor. The site keeps no function, because the getter
+    /// and the setter share it, and either can be replaced while the shape stays the same.
+    Accessor = 12,
+    /// The `length` of a typed array, which is not among its properties. The shape only says
+    /// that nobody has given the object another one.
+    TypedLength = 13,
+    /// Adds a property that does not fit in the cell of its object. Constructors with many
+    /// fields do this for all but the first few.
+    TransitionOverflow = 14,
 }
 
 /// 16-byte power-of-2 inline cache slot (zero STLF stalls).
@@ -584,6 +605,9 @@ impl InlineCache {
             9 => IcKind::Megamorphic,
             10 => IcKind::Dictionary,
             11 => IcKind::StringMember,
+            12 => IcKind::Accessor,
+            13 => IcKind::TypedLength,
+            14 => IcKind::TransitionOverflow,
             _ => IcKind::Uninitialized,
         }
     }
@@ -918,6 +942,10 @@ impl ChunkArena {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
+    }
+
+    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
+        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
     }
 
     pub(crate) fn visit_constants(&self, visit: &mut impl FnMut(Value)) {

@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
+mod accessor;
+mod callback;
 mod enter;
 mod forward;
 pub(crate) mod instance;
@@ -153,7 +155,10 @@ pub(super) fn restore_regs(vm: &mut Vm, top: usize) {
         vm.regs.truncate(top);
     }
 }
+pub(crate) use accessor::{enter_getter, enter_setter};
+pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
+pub(crate) use forward::apply_arguments;
 pub(crate) use super_call::push_super;
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
@@ -377,9 +382,6 @@ fn push_js_frame(
         vm.regs[first_free..end].fill(Value::UNDEFINED);
     }
     pin_chunk(vm, chunk);
-    if derived && construct {
-        vm.open_upvals_top = vm.open_upvals_top.max(new_base as u32 + 1);
-    }
     vm.frames.push(CallFrame {
         chunk,
         closure: callee,
@@ -659,9 +661,7 @@ pub(super) fn push_invoke_frame(
     vm.regs
         .resize(base + max_regs.max(args.len() + 1), Value::UNDEFINED);
     vm.regs[base] = this;
-    for (index, &arg) in args.iter().enumerate() {
-        vm.regs[base + 1 + index] = arg;
-    }
+    vm.regs[base + 1..=base + args.len()].copy_from_slice(args);
     let flags = if strict {
         FRAME_IS_INVOKE | FRAME_IS_STRICT | FRAME_IS_GUARDED
     } else {

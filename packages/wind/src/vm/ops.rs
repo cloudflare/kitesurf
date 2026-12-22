@@ -170,8 +170,8 @@ pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
         return Ok(f64::NAN);
     }
     if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        return Ok(number_ops::string_to_number(&text));
+        let strings = &vm.heap.strings;
+        return Ok(strings.with_text(id, number_ops::string_to_number));
     }
     if value.is_symbol() {
         return Err(type_error("cannot convert a Symbol value to a number"));
@@ -212,37 +212,11 @@ pub(crate) fn to_int32_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> R
 
 /// Converts `value` to a string value, interning the result.
 pub(crate) fn to_string_value_with_host(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
-    if value.is_string() {
-        return Ok(value);
+    if let Some(id) = vm.heap.strings.primitive_text(value) {
+        return Ok(Value::from_string(id));
     }
     if value.is_object() {
         let id = crate::builtins::to_str(vm, host, value)?;
-        return Ok(Value::from_string(id));
-    }
-    if value.is_undefined() {
-        return Ok(Value::from_string(
-            vm.heap.strings.intern_latin1(b"undefined"),
-        ));
-    }
-    if value.is_null() {
-        return Ok(Value::from_string(vm.heap.strings.intern_latin1(b"null")));
-    }
-    if value.is_bool() {
-        let text: &[u8] = if value.to_bits() == Value::TRUE.to_bits() {
-            b"true"
-        } else {
-            b"false"
-        };
-        return Ok(Value::from_string(vm.heap.strings.intern_latin1(text)));
-    }
-    if let Some(int) = value.as_i32() {
-        let text = int.to_string();
-        let id = vm.heap.strings.intern_latin1(text.as_bytes());
-        return Ok(Value::from_string(id));
-    }
-    if value.is_f64() {
-        let text = number_ops::number_to_string(value.as_f64_unchecked(), 10);
-        let id = vm.heap.strings.intern_latin1(text.as_bytes());
         return Ok(Value::from_string(id));
     }
     if value.is_symbol() {
@@ -281,10 +255,18 @@ pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom
     let Some(id) = key.as_string() else {
         return Err(type_error("property key is not a string or symbol"));
     };
+    Ok(string_to_atom(vm, id))
+}
+
+pub(crate) fn string_to_atom(vm: &mut Vm, id: StringId) -> Atom {
     if let Some(text) = vm.heap.strings.ascii_text(id) {
-        return Ok(vm.atoms.intern(text));
+        return vm.atoms.intern_key(id, text);
     }
-    Ok(vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id)))
+    let mut buffer = [0; 40];
+    if let Some(text) = vm.heap.strings.short_ascii(id, &mut buffer) {
+        return vm.atoms.intern(text);
+    }
+    vm.atoms.intern(&vm.heap.strings.to_rust_string_lossy(id))
 }
 
 fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
@@ -386,8 +368,8 @@ pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -
         };
         (number, id)
     };
-    let text = vm.heap.strings.to_rust_string_lossy(id);
-    Ok(number == number_ops::string_to_number(&text))
+    let text = vm.heap.strings.with_text(id, number_ops::string_to_number);
+    Ok(number == text)
 }
 
 /// The caller roots `other`: user code in ToPrimitive can drop the register that held it.
@@ -480,12 +462,22 @@ fn string_arg(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> OpRes<Strin
         .ok_or_else(|| exception::raise_error(vm, pc, type_error("invalid string operand")))
 }
 
+fn text_result(vm: &mut Vm, pc: u32, text: Res<StringId>) -> OpResult {
+    match text {
+        Ok(id) => OpResult::Value(Value::from_string(id)),
+        Err(error) => exception::raise_error(vm, pc, error),
+    }
+}
+
 fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
     exception::raise_error(vm, pc, type_error("cannot mix BigInt and other types"))
 }
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if let Some(text) = vm.heap.strings.add_primitives(left, right) {
+        return text_result(vm, pc, text);
+    }
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Default, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -499,11 +491,8 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
             Ok(id) => id,
             Err(result) => return result,
         };
-        let id = match vm.heap.strings.try_rope(a, b) {
-            Ok(id) => id,
-            Err(error) => return exception::raise_error(vm, pc, error),
-        };
-        return OpResult::Value(Value::from_string(id));
+        let text = vm.heap.strings.concat(a, b);
+        return text_result(vm, pc, text);
     }
     if left.is_bigint() || right.is_bigint() {
         let Some((a, b)) = bigint_pair(vm, left, right) else {
@@ -765,6 +754,8 @@ pub(crate) fn instance_of(
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::SlowInstanceOf);
     let base = vm.enter_roots();
     vm.root_temp(left);
     vm.root_temp(right);

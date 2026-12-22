@@ -134,3 +134,44 @@ fn collection_and_array_iterator_prototypes_have_tags_and_ancestry() {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
 }
+
+#[test]
+fn collection_iterators_keep_their_state_to_themselves() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var next=new Map().entries().next,stale={a:new Map([[1,2]]),b:0,c:1};delete stale.c;stale.d=1;delete stale.a;return [{},stale,new Set([1]).values(),new Map(),[].values(),1,null].map(function(v){try{next.call(v);return 'ran'}catch(e){return e.name}}).join()})()"#,
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+        ),
+        (
+            r#"(function(){var it=new Map([[1,2],[3,4]]).entries();it.a=5;it.b=6;delete it.a;Object.defineProperty(it,'c',{value:7});var first=it.next().value.join(':');return [first,it.next().value.join(':'),it.next().done,it.b,it.c,Object.keys(it)].join()})()"#,
+            "1:2,3:4,true,6,7,b",
+        ),
+        (
+            r#"(function(){var it=Object.freeze(new Set([1,2]).values());it.next();return [it.next().value,it.next().done,Object.isFrozen(it)].join()})()"#,
+            "2,true,true",
+        ),
+        (
+            r#"(function(){var M=Map;Map=null;var m=new M([['a',1]]);var out=[...m.keys(),...m,...m.values()].join('|');Map=M;return out})()"#,
+            "a|a,1|1",
+        ),
+        (
+            r#"(function(){var m=new Map([['a',1],['b',2]]);var copy=new Map(m);m.delete('a');return [copy.size,JSON.stringify(Object.fromEntries(copy)),[...new Set(copy.values())].join('')].join()})()"#,
+            r#"2,{"a":1,"b":2},12"#,
+        ),
+        (
+            r#"(function(){var m=new Map([[1,'x']]),n=0;for(var [k,v] of m){if(n++<3)m.set(k+1,v+k)}return [...m].join(';')})()"#,
+            "1,x;2,x1;3,x12;4,x123",
+        ),
+        (
+            r#"(function(){var pairs=[...new Map([[1,2]])],again=[...new Set([1]).entries()];pairs[0].push(9);return pairs.concat(again).join(';')})()"#,
+            "1,2,9;1,1",
+        ),
+        (
+            r#"(function(){var proto=Object.getPrototypeOf(new Map().entries()),next=proto.next,calls=0;proto.next=function(){calls++;return next.call(this)};var size=[...new Map([[1,2]])].length+new Map(new Map([[3,4]])).size;proto.next=next;return size+','+calls})()"#,
+            "2,4",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}

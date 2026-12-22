@@ -7,7 +7,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
+use crate::atom::Atom;
+use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
 
 /// Dynamic symbol payload.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -34,14 +35,66 @@ pub struct ClosureData {
     pub home: Option<ObjectId>,
 }
 
+/// Room in a list that can be used again. Most closures capture fewer variables, and those
+/// that capture more are created too rarely for the extra memory to pay off.
+const LIST_ROOM: usize = 4;
+/// About as many small closures as a program creates between two collections. A burst of more
+/// must not keep its memory afterwards.
+const MAX_SPARE_LISTS: usize = 8192;
+
+/// The lists of captured variables that dead closures leave behind. Code that keeps creating
+/// closures would otherwise spend more time in `malloc` and `free` than on the closures.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpareLists(Vec<Vec<UpvalId>>);
+
+impl SpareLists {
+    /// Returns an empty list for `count` captured variables. It stays where it is while the
+    /// arena grows, which the interpreter relies on for the function it runs.
+    #[inline]
+    pub(crate) fn take(&mut self, count: usize) -> Vec<UpvalId> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count <= LIST_ROOM
+            && let Some(list) = self.0.pop()
+        {
+            return list;
+        }
+        Vec::with_capacity(count.max(LIST_ROOM))
+    }
+
+    /// Takes back the list of a closure that was freed. All spare lists have the same room,
+    /// so that `take` never has to look for one that is large enough.
+    #[inline]
+    pub(crate) fn keep(&mut self, mut list: Vec<UpvalId>) {
+        if list.capacity() == LIST_ROOM && self.0.len() < MAX_SPARE_LISTS {
+            list.clear();
+            self.0.push(list);
+        }
+    }
+}
+
 /// Closed upvalue cell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UpvalueCell {
-    /// Captured value.
+    /// Captured value, or the number of the register that has it while the cell is open. That
+    /// leaves one place to look at, whichever of the two a read finds.
     pub value: Value,
     /// The cell still aliases a live register. The VM hands it to the next closure that
     /// captures the register, so it has to outlive the closures that hold it now.
     pub open: bool,
+}
+
+impl UpvalueCell {
+    /// A cell for the variable that is still in register `slot`. A copy of its value would be
+    /// out of date after the next write, so there is none.
+    #[inline]
+    pub(crate) fn open_at(slot: u32) -> Self {
+        Self {
+            value: Value::from_i32(slot as i32),
+            open: true,
+        }
+    }
 }
 
 /// ArrayBuffer backing storage.
@@ -125,6 +178,14 @@ pub struct ProxyData {
     pub revoked: bool,
 }
 
+/// Names a slot of the compiled-pattern cache. Stamps are unique in the process, because a cloned
+/// heap can reach a thread whose cache holds other patterns in the same slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledHandle {
+    pub slot: u32,
+    pub stamp: u32,
+}
+
 /// `RegExp` source and flag strings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegExpData {
@@ -132,8 +193,33 @@ pub struct RegExpData {
     pub source: StringId,
     /// Canonical flag string.
     pub flags: StringId,
-    /// Parsed flag bits.
+    /// Parsed flag bits. Without `PARSED` they are unknown, because the bootstrap constructor
+    /// stores its flags unchecked.
     pub flags_bits: u32,
+    pub compiled: CompiledHandle,
+}
+
+impl RegExpData {
+    pub const PARSED: u32 = 1 << 16;
+
+    pub fn new(source: StringId, flags: StringId, bits: u16) -> Self {
+        Self {
+            source,
+            flags,
+            flags_bits: u32::from(bits) | Self::PARSED,
+            compiled: CompiledHandle::default(),
+        }
+    }
+}
+
+/// RegExp lookups that every match would otherwise repeat. A host can run several realms on one
+/// heap, so each answer that depends on the realm names the prototype it is for.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RegExpLookups {
+    pub(crate) last_index: Option<Atom>,
+    pub(crate) match_shape: Option<ShapeId>,
+    pub(crate) protocol: Option<(u32, ObjectId, bool)>,
+    pub(crate) legacy: Option<(ObjectId, ObjectId)>,
 }
 
 /// Generator execution state.

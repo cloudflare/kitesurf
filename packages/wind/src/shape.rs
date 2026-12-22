@@ -2,15 +2,20 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Hidden-class transition tree, prototype-epoch buckets, and insertion-ordered dictionaries.
+//! Hidden classes in a transition tree, and the epochs that tell when a prototype changed.
+//! Objects that no shape can describe keep their properties in a dictionary.
 
 use core::ops::BitOr;
 
 use hashbrown::HashMap;
 use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId};
+
+mod dict;
+pub use dict::{DictEntry, DictObject};
 
 impl ShapeId {
     /// Empty ordinary object with no own properties.
@@ -46,6 +51,9 @@ pub const MAX_SHAPE_PROPS: u16 = 64;
 /// The same limit for names in the source, which are few. A computed key can take any number
 /// of values, and the shape made for each of them would never be freed.
 const MAX_NAMED_SHAPE_PROPS: u16 = 512;
+/// Number of properties from which a new computed key suggests a map. Sharing a shape is then
+/// unlikely, and named writes to a few properties still want one.
+const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
 /// Property count above which a shape lazily caches its lookup map.
 pub const MAX_FAST_LOOKUP_PROPS: u16 = 8;
 /// Property count above which a shape caches a flat lookup slice.
@@ -403,6 +411,17 @@ impl ShapeTable {
         }
     }
 
+    /// Whether an object with `shape` that gets the computed key `atom` should keep a shape. It
+    /// does when it is small, and when another object took the same way before.
+    pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {
+        self.shape(shape)
+            .is_none_or(|data| data.prop_count < MAX_COMPUTED_SHAPE_PROPS)
+            || self.lookup(shape, atom).is_some()
+            || self
+                .find_transition(shape, atom, PropertyFlags::DEFAULT)
+                .is_some()
+    }
+
     fn add_transition(
         &mut self,
         parent: ShapeId,
@@ -464,6 +483,27 @@ impl ShapeTable {
             cursor = current.parent.unwrap_or(ShapeId::EMPTY);
         }
         None
+    }
+
+    /// Returns a shape with the same names in the same slots and with changed attributes, or
+    /// `DICT`. `change` gets each name with its current attributes.
+    pub(crate) fn with_attributes(
+        &mut self,
+        shape: ShapeId,
+        change: impl Fn(Atom, PropertyFlags) -> PropertyFlags,
+    ) -> ShapeId {
+        let mut names = SmallVec::<[(Atom, PropertyFlags); 16]>::new();
+        let mut cursor = shape;
+        while cursor.is_dynamic() {
+            let Some(data) = self.shape(cursor) else {
+                return ShapeId::DICT;
+            };
+            names.push((data.atom, data.slot.flags));
+            cursor = data.parent.unwrap_or(ShapeId::EMPTY);
+        }
+        names.into_iter().rev().fold(cursor, |parent, (atom, old)| {
+            self.transition(parent, atom, change(atom, old))
+        })
     }
 
     /// Returns the shape after deleting `atom`, falling back to `DICT` unless it is the last prop.
@@ -528,144 +568,6 @@ impl ShapeTable {
     }
 }
 
-/// One insertion-ordered dictionary property entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DictEntry {
-    /// Property key atom.
-    pub atom: Atom,
-    /// Property attributes.
-    pub flags: PropertyFlags,
-    /// Data value, or accessor getter when `flags` has `ACCESSOR`.
-    pub value: Value,
-    /// Accessor setter; ignored for data properties.
-    pub setter: Value,
-}
-
-/// Insertion-ordered property dictionary used by `ShapeId::DICT` objects.
-#[derive(Clone, Debug, Default)]
-pub struct DictObject {
-    entries: Vec<DictEntry>,
-    index: HashMap<Atom, u32, FxBuildHasher>,
-    live: usize,
-}
-
-/// Slot atom marking a removed entry whose order position is no longer used.
-const REMOVED_ATOM: Atom = Atom::INVALID;
-/// Smallest slot array that is compacted after removals.
-const DICT_COMPACT_MIN: usize = 32;
-
-impl DictObject {
-    /// Creates an empty dictionary.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the number of properties.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.live
-    }
-
-    /// Returns `true` when no properties are present.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.live == 0
-    }
-
-    /// Returns the entry for `atom`.
-    #[inline]
-    pub fn get(&self, atom: Atom) -> Option<&DictEntry> {
-        let position = *self.index.get(&atom)? as usize;
-        self.entries.get(position)
-    }
-
-    /// Returns a mutable entry for `atom`.
-    #[inline]
-    pub fn get_mut(&mut self, atom: Atom) -> Option<&mut DictEntry> {
-        let position = *self.index.get(&atom)? as usize;
-        self.entries.get_mut(position)
-    }
-
-    /// Returns `true` when `atom` is present.
-    #[inline]
-    pub fn contains_key(&self, atom: Atom) -> bool {
-        self.index.contains_key(&atom)
-    }
-
-    /// Iterates live entries in insertion order.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DictEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.atom != REMOVED_ATOM)
-    }
-
-    /// Iterates live entries mutably in insertion order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut DictEntry> {
-        self.entries
-            .iter_mut()
-            .filter(|entry| entry.atom != REMOVED_ATOM)
-    }
-
-    /// Inserts or replaces a property, preserving the original position on replace.
-    pub fn insert(
-        &mut self,
-        atom: Atom,
-        flags: PropertyFlags,
-        value: Value,
-        setter: Value,
-    ) -> Option<DictEntry> {
-        let entry = DictEntry {
-            atom,
-            flags,
-            value,
-            setter,
-        };
-        if let Some(&position) = self.index.get(&atom) {
-            let old = self.entries[position as usize];
-            self.entries[position as usize] = entry;
-            return Some(old);
-        }
-        let position = self.entries.len() as u32;
-        self.entries.push(entry);
-        self.index.insert(atom, position);
-        self.live += 1;
-        None
-    }
-
-    /// Removes `atom` while keeping the insertion order of remaining entries.
-    pub fn remove(&mut self, atom: Atom) -> Option<DictEntry> {
-        let position = self.index.remove(&atom)? as usize;
-        let slot = self.entries.get_mut(position)?;
-        let removed = *slot;
-        *slot = DictEntry {
-            atom: REMOVED_ATOM,
-            flags: PropertyFlags::NONE,
-            value: Value::UNDEFINED,
-            setter: Value::UNDEFINED,
-        };
-        self.live = self.live.saturating_sub(1);
-        if self.entries.len() >= DICT_COMPACT_MIN && self.live * 2 < self.entries.len() {
-            self.compact();
-        }
-        Some(removed)
-    }
-
-    fn compact(&mut self) {
-        self.entries.retain(|entry| entry.atom != REMOVED_ATOM);
-        self.index.clear();
-        for (position, entry) in self.entries.iter().enumerate() {
-            self.index.insert(entry.atom, position as u32);
-        }
-    }
-}
-
-impl crate::heap::arena::BufferBytes for DictObject {
-    #[inline(always)]
-    fn buffer_bytes(&self) -> usize {
-        self.entries.capacity() * core::mem::size_of::<DictEntry>()
-            + self.index.capacity() * (core::mem::size_of::<(Atom, u32)>() + 1)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,42 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn dict_object_preserves_insertion_order_and_reindexes_removals() {
-        let mut dict = DictObject::new();
-        let flags = PropertyFlags::DEFAULT;
-        assert!(dict.is_empty());
-        assert_eq!(
-            dict.insert(atom(1), flags, Value::from_i32(1), Value::UNDEFINED),
-            None
-        );
-        assert_eq!(
-            dict.insert(atom(2), flags, Value::from_i32(2), Value::UNDEFINED),
-            None
-        );
-        assert_eq!(
-            dict.insert(atom(3), flags, Value::from_i32(3), Value::UNDEFINED),
-            None
-        );
-        let replaced = dict.insert(atom(1), flags, Value::from_i32(9), Value::UNDEFINED);
-        assert_eq!(replaced.map(|e| e.value), Some(Value::from_i32(1)));
-        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
-        assert_eq!(order, vec![1, 2, 3]);
-        assert_eq!(dict.get_mut(atom(2)).map(|e| e.atom), Some(atom(2)));
-        assert!(dict.contains_key(atom(3)));
-        let removed = dict.remove(atom(2));
-        assert_eq!(removed.map(|e| e.value), Some(Value::from_i32(2)));
-        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
-        assert_eq!(order, vec![1, 3]);
-        assert_eq!(dict.get(atom(3)).map(|e| e.value), Some(Value::from_i32(3)));
-        assert_eq!(dict.len(), 2);
-        assert_eq!(dict.remove(atom(99)), None);
-        for entry in dict.iter_mut() {
-            entry.value = Value::TRUE;
-        }
-        assert_eq!(dict.get(atom(1)).map(|e| e.value), Some(Value::TRUE));
-    }
-
-    #[test]
     fn flags_cover_attributes_and_prototype_ic_invalidation() {
         let combined = PropertyFlags::WRITABLE | PropertyFlags::ENUMERABLE;
         assert!(combined.contains(PropertyFlags::WRITABLE));
@@ -921,37 +787,30 @@ mod tests {
         assert!(PropertyFlags::ENUMERABLE.invalidates_prototype_ic());
         assert!(PropertyFlags::DEFAULT.contains(PropertyFlags::CONFIGURABLE));
     }
+
     #[test]
-    fn dict_object_removal_keeps_order_and_compacts() {
-        let mut dict = DictObject::new();
-        let flags = PropertyFlags::DEFAULT;
-        for index in 1..=200u32 {
-            dict.insert(
-                atom(index),
-                flags,
-                Value::from_i32(index as i32),
-                Value::UNDEFINED,
-            );
+    fn changed_attributes_keep_every_name_in_its_slot() {
+        let mut table = ShapeTable::new();
+        for count in [1u32, 3, 9, 64] {
+            let shapes = chain(&mut table, ShapeId::DENSE_ARRAY, 0..count);
+            let shape = shapes[shapes.len() - 1];
+            let frozen = table.with_attributes(shape, |_, _| PropertyFlags::ENUMERABLE);
+            let again = table.with_attributes(shape, |_, _| PropertyFlags::ENUMERABLE);
+            assert_eq!(frozen, again);
+            assert_ne!(frozen, shape);
+            assert_eq!(table.with_attributes(shape, |_, old| old), shape);
+            for name in 0..count {
+                let slot = table.lookup(frozen, atom(name)).expect("name");
+                assert_eq!(u32::from(slot.offset), name);
+                assert_eq!(slot.flags, PropertyFlags::ENUMERABLE);
+                let old = table.lookup(shape, atom(name)).expect("name");
+                assert_eq!(old.flags, PropertyFlags::DEFAULT);
+            }
         }
-        assert_eq!(dict.len(), 200);
-        for index in 1..=150u32 {
-            assert!(dict.remove(atom(index)).is_some());
-        }
-        assert_eq!(dict.len(), 50);
-        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
-        assert_eq!(order, (151..=200u32).collect::<Vec<_>>());
-        assert_eq!(dict.get(atom(150)), None);
-        assert_eq!(
-            dict.get(atom(151)).map(|e| e.value),
-            Some(Value::from_i32(151))
-        );
-        dict.insert(atom(201), flags, Value::from_i32(201), Value::UNDEFINED);
-        let all: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
-        assert_eq!(&all[all.len() - 2..], &[200, 201]);
-        assert_eq!(dict.len(), 51);
-        for entry in dict.iter_mut() {
-            entry.value = Value::TRUE;
-        }
-        assert_eq!(dict.get(atom(201)).map(|e| e.value), Some(Value::TRUE));
+        let shapes = chain(&mut table, ShapeId::EMPTY, 0..100);
+        let changed = table.with_attributes(shapes[100], |_, _| PropertyFlags::NONE);
+        assert_eq!(changed, ShapeId::DICT);
+        let same = table.with_attributes(ShapeId::DICT, |_, old| old);
+        assert_eq!(same, ShapeId::DICT);
     }
 }

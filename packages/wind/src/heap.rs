@@ -16,10 +16,11 @@ mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
-    ArgumentsData, ArrayBufferData, ClosureData, FinalizationRegistration,
+    ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackTraceData,
     SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
+pub(crate) use data::RegExpLookups;
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
 pub(crate) use promise::{
@@ -316,6 +317,7 @@ pub struct Heap {
     pub(crate) dicts: Arena<DictObject>,
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
+    pub(crate) spare_lists: data::SpareLists,
     pub(crate) array_buffers: Arena<ArrayBufferData>,
     pub(crate) typed_arrays: Arena<TypedArrayData>,
     pub(crate) maps: Arena<MapData>,
@@ -326,6 +328,7 @@ pub struct Heap {
     pub(crate) finalization_registries: Arena<FinalizationRegistryData>,
     pub(crate) proxies: Arena<ProxyData>,
     pub(crate) regexps: Arena<RegExpData>,
+    pub(crate) regexp_lookups: RegExpLookups,
     pub(crate) promises: Arena<PromiseData>,
     pub(crate) native_slots: Arena<NativeSlots>,
     pub(crate) generators: Arena<GeneratorData>,
@@ -368,6 +371,7 @@ impl Heap {
             dicts: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
+            spare_lists: data::SpareLists::default(),
             array_buffers: Arena::new(),
             typed_arrays: Arena::new(),
             maps: Arena::new(),
@@ -378,6 +382,7 @@ impl Heap {
             finalization_registries: Arena::new(),
             proxies: Arena::new(),
             regexps: Arena::new(),
+            regexp_lookups: RegExpLookups::default(),
             promises: Arena::new(),
             native_slots: Arena::new(),
             generators: Arena::new(),

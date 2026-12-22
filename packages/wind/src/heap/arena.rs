@@ -184,6 +184,27 @@ impl<T: BufferBytes> Arena<T> {
         Some(value)
     }
 
+    /// Frees every live slot that `keep` rejects, hands its value to `freed` and returns how
+    /// many there were. Short-lived values die by the thousands, so this is a single pass.
+    pub(crate) fn sweep(&mut self, keep: impl Fn(u32) -> bool, mut freed: impl FnMut(T)) -> usize {
+        let mut count = 0;
+        for (raw, slot) in self.slots.iter_mut().enumerate() {
+            let raw = raw as u32;
+            if slot.is_none() || keep(raw) {
+                continue;
+            }
+            let Some(value) = slot.take() else {
+                continue;
+            };
+            self.bytes = self.bytes.saturating_sub(value.buffer_bytes());
+            self.free.push(raw);
+            count += 1;
+            freed(value);
+        }
+        self.live = self.live.saturating_sub(count);
+        count
+    }
+
     #[inline(always)]
     fn finish_free(&mut self, raw: u32, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);

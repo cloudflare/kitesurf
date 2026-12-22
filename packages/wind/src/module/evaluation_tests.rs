@@ -7,6 +7,7 @@
 use super::runtime::{ImportProgress, ModuleRuntime};
 use super::runtime_tests::{Loader, TestHost, as_text, drive, realm, run_module};
 use crate::builtins::promise::drain_microtasks;
+use crate::counters::{Event, total};
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::realm::Realm;
@@ -519,4 +520,23 @@ fn host_later_resolved_promise_keeps_module_waiting() {
         eval_text_simple(&mut r, &mut host, "globalThis.log.join(',')"),
         "7"
     );
+}
+
+#[test]
+fn functions_resolve_the_variables_of_their_module_once() {
+    let sources = [
+        (
+            "counter.js",
+            "let own=0; export let sum=0; export function bump(){own=own+1; sum=sum+own;}",
+        ),
+        (
+            "entry.js",
+            "import {sum,bump} from './counter.js'; globalThis.run=()=>{for(let i=0;i<10;i++) bump(); return sum;}; run();",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    host.load(&mut r, "entry.js").expect("entry");
+    let before = total(Event::GlobalMiss);
+    assert_eq!(eval_text_simple(&mut r, &mut host, "run()"), "210");
+    assert_eq!(total(Event::GlobalMiss) - before, 1);
 }

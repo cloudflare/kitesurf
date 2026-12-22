@@ -4,14 +4,21 @@
 
 //! Join formatting, splice and sort, searching, ES2023 copies, and iterators.
 
+use smallvec::SmallVec;
+
 use super::array_ops::IndexEqMode;
 use super::sort_host::{sort_defined_values, sort_generic};
 use super::*;
-use super::join::{self, COMMA, JoinText, Sep};
+use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
+use crate::string::{Text, TextBuilder};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
+
+/// The arrays that one join is inside of, to notice cycles.
+/// Kept off the heap, because hardly any join nests.
+pub(super) type Active = SmallVec<[ObjectId; 4]>;
 
 pub(super) fn to_string_id_value(
     vm: &mut Vm,
@@ -37,17 +44,17 @@ pub(super) fn join_to_value(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         let len = length_of(vm, host, target)?;
-        let mut sep = JoinText::default();
+        let mut sep = TextBuilder::default();
         if separator.is_undefined() {
-            sep.push_sep(COMMA);
+            sep.push_text(COMMA);
         } else {
             let id = to_string_id_value(vm, host, separator)?;
             sep.push_string(&vm.heap.strings, id);
         }
-        let mut out = JoinText::default();
-        let mut active: Vec<ObjectId> = target.as_object().into_iter().collect();
-        write_join_parts(vm, host, target, len, sep.as_sep(), &mut out, &mut active)?;
-        Ok(out.finish(&mut vm.heap.strings))
+        let mut out = TextBuilder::default();
+        let mut active: Active = target.as_object().into_iter().collect();
+        write_join_parts(vm, host, target, len, sep.as_text(), &mut out, &mut active)?;
+        Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
     })
 }
 
@@ -55,8 +62,8 @@ fn join_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
-    out: &mut JoinText,
-    active: &mut Vec<ObjectId>,
+    out: &mut TextBuilder,
+    active: &mut Active,
 ) -> R<()> {
     let object_id = target.as_object();
     if let Some(id) = object_id
@@ -80,9 +87,9 @@ fn write_join_parts(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     len: u64,
-    separator: Sep<'_>,
-    out: &mut JoinText,
-    active: &mut Vec<ObjectId>,
+    separator: Text<'_>,
+    out: &mut TextBuilder,
+    active: &mut Active,
 ) -> R<()> {
     let dense = target
         .as_object()
@@ -99,7 +106,7 @@ fn write_join_parts(
         }
         let written = out.len();
         if index > 0 {
-            out.push_sep(separator);
+            out.push_text(separator);
         }
         let value = get_at(vm, host, target, index)?;
         append_join_element(vm, host, value, out, active)?;
@@ -113,10 +120,10 @@ pub(super) fn append_join_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    out: &mut JoinText,
-    active: &mut Vec<ObjectId>,
+    out: &mut TextBuilder,
+    active: &mut Active,
 ) -> R<()> {
-    if out.push_plain(&vm.heap.strings, value) {
+    if value.is_nullish() || out.push_primitive(&vm.heap.strings, value) {
         return Ok(());
     }
     if let Some(object_id) = value.as_object() {
@@ -137,8 +144,8 @@ fn append_object_text(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    out: &mut JoinText,
-    active: &mut Vec<ObjectId>,
+    out: &mut TextBuilder,
+    active: &mut Active,
 ) -> R<()> {
     for name in ["toString", "valueOf"] {
         let atom = vm.atoms.intern(name);
@@ -160,8 +167,8 @@ fn append_object_text(
 
 pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
     if let Some(id) = value.as_object() {
-        let mut out = JoinText::default();
-        let mut active = Vec::new();
+        let mut out = TextBuilder::default();
+        let mut active = Active::new();
         if vm.heap.kind_of(id) == ObjectKind::Array {
             join_into(vm, host, value, &mut out, &mut active)?;
         } else {
@@ -766,7 +773,7 @@ pub(super) fn make_array_iterator(
         let id = fresh_object(
             vm,
             ObjectKind::Ordinary,
-            SlabClass::Class0,
+            SlabClass::Class2,
             ShapeId::EMPTY,
             proto_value.as_object(),
         );

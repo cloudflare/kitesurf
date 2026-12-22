@@ -2,20 +2,26 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The names of plain objects, read straight from their shape or dictionary. Listing them in
-//! general needs a key and a descriptor for each, which costs far more than most loops do.
+//! Shortcuts for objects that keep all their properties in a shape or dictionary. Most objects
+//! do, and the general paths first rule out everything else at every step.
+
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::heap::ObjectKind;
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
-use super::call_cold::private_raw_atom;
-use super::property::read_own_slot;
+use super::call_cold::{is_private_atom, private_raw_atom};
+use super::property::{add_property, own_private, read_own_slot, write_own_slot};
 use super::property_cold::atom_index;
 
-/// An own property with a string name. The value of an accessor is its getter.
+#[cfg(test)]
+mod tests;
+
+/// An own property. The value of an accessor is its getter.
+/// It is a snapshot: a call can change the object before the property is used.
 #[derive(Clone, Copy)]
 pub(crate) struct NamedProperty {
     pub(crate) name: Atom,
@@ -23,9 +29,153 @@ pub(crate) struct NamedProperty {
     pub(crate) value: Value,
 }
 
-/// Visits the own properties of `id` from last to first. Returns false for an object that has
-/// elements, numeric names or internal slots, or whose keys something else decides.
-pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
+/// The properties of one object. Lists of up to eight, which most are, need no allocation.
+/// The values are not rooted, so they are only valid while the object holds them.
+pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
+
+/// Whether only the shape or dictionary of this object can hold a property called `atom`. An
+/// element answers to an index as well, and it takes precedence over a name.
+fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+    header.kind == ObjectKind::Ordinary
+        && header.shape != ShapeId::PROXY
+        && (header.elements.is_none() || atom_index(vm, atom).is_none())
+}
+
+fn accepts_writes(flags: PropertyFlags) -> bool {
+    flags.is_writable() && !flags.is_accessor()
+}
+
+/// Reads a property of `id` or its prototypes, or finds that there is none. The outer `None`
+/// means that a getter or an exotic object has to decide.
+pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
+    if is_private_atom(atom) {
+        return None;
+    }
+    let mut current = Some(id);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if !holds_by_name(vm, header, atom) {
+            return None;
+        }
+        if let Some((flags, value, _)) = own_private(vm, id, atom) {
+            let plain = !flags.is_accessor() && !value.is_empty();
+            return plain.then_some(Some(value));
+        }
+        current = header.proto;
+    }
+    Some(None)
+}
+
+/// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
+/// the key needs a conversion.
+pub(crate) fn has_own(vm: &Vm, target: Value, key: Value) -> Option<bool> {
+    let id = target.as_object()?;
+    let header = vm.heap.header(id);
+    let atom = if let Some(symbol) = key.as_symbol() {
+        Some(Atom::from_symbol(symbol))
+    } else {
+        let mut buffer = [0; 40];
+        let text = vm.heap.strings.short_ascii(key.as_string()?, &mut buffer)?;
+        vm.atoms.find(text)
+    };
+    let Some(atom) = atom else {
+        // No object has a name that was never stored, but an element has no stored name.
+        // Without elements there is nothing left that could answer.
+        let named_only = header.elements.is_none() && holds_by_name(vm, header, Atom::VALUE);
+        return named_only.then_some(false);
+    };
+    holds_by_name(vm, header, atom).then(|| own_private(vm, id, atom).is_some())
+}
+
+/// Whether the own property `atom` of `target` leaves a proxy trap free to answer anything.
+/// Only properties that cannot be configured restrict the answer.
+pub(crate) fn allows_any_answer(vm: &Vm, target: Value, atom: Atom) -> bool {
+    target.as_object().is_some_and(|id| {
+        holds_by_name(vm, vm.heap.header(id), atom)
+            && own_private(vm, id, atom)
+                .is_none_or(|(flags, _, _)| flags.contains(PropertyFlags::CONFIGURABLE))
+    })
+}
+
+/// Assigns `value` when that calls nothing and is allowed. Otherwise it returns false and has
+/// changed nothing, and the caller has to find out why.
+pub(crate) fn assign(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) -> bool {
+    let header = vm.heap.header(id);
+    if !holds_by_name(vm, header, atom) || is_private_atom(atom) || vm.global_object == Some(id) {
+        return false;
+    }
+    if let Some(written) = overwrite(vm, id, header, atom, value) {
+        return written;
+    }
+    header.is_extensible()
+        && adds_freely(vm, header.proto, atom)
+        && add_property(vm, id, atom, PropertyFlags::DEFAULT, value).is_ok()
+}
+
+/// Writes an own property if it accepts that, and tells whether it did. Returns `None` when
+/// the object has no property called `atom`.
+fn overwrite(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+    value: Value,
+) -> Option<bool> {
+    let written = if header.shape == ShapeId::DICT {
+        let mut dict = vm.heap.dicts.get_raw_mut_same_bytes(header.aux)?;
+        let entry = dict.get_mut(atom)?;
+        let writable = accepts_writes(entry.flags);
+        if writable {
+            entry.value = value;
+        }
+        writable
+    } else {
+        let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+        accepts_writes(slot.flags) && write_own_slot(vm, id, slot.offset, value).is_ok()
+    };
+    if written && header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    Some(written)
+}
+
+/// Whether no object from `start` up has a say in adding `atom` to one that inherits from it.
+/// A setter, a read-only value or an exotic object has.
+fn adds_freely(vm: &Vm, start: Option<ObjectId>, atom: Atom) -> bool {
+    let mut current = start;
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if !holds_by_name(vm, header, atom) {
+            return false;
+        }
+        if let Some((flags, _, _)) = own_private(vm, id, atom) {
+            return accepts_writes(flags);
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Deletes a property of an object without a shape and tells whether it is gone. Returns
+/// `None` for other objects.
+pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
+    let header = vm.heap.header(id);
+    if header.shape != ShapeId::DICT || !holds_by_name(vm, header, atom) {
+        return None;
+    }
+    let configurable = |flags: PropertyFlags| flags.contains(PropertyFlags::CONFIGURABLE);
+    let mut dict = vm.heap.dicts.get_raw_mut(header.aux)?;
+    let removed = dict.remove_if(atom, configurable);
+    drop(dict);
+    if matches!(removed, Some(Ok(_))) && header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    Some(!matches!(removed, Some(Err(_))))
+}
+
+/// Visits own properties from last to first until `visit` returns false, and tells whether it
+/// saw them all. Objects with elements and exotic objects have others, too.
+fn visit_own(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty) -> bool) -> bool {
     let header = vm.heap.header(id);
     let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
     if header.kind != ObjectKind::Ordinary
@@ -35,20 +185,16 @@ pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProp
     {
         return false;
     }
-    let mut take = |name: Atom, flags: PropertyFlags, value: Value| {
-        if name.is_symbol() {
-            return private_raw_atom(name).is_none();
-        }
-        if atom_index(vm, name).is_some() {
-            return false;
-        }
-        visit(NamedProperty { name, flags, value });
-        true
-    };
     if header.shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw(header.aux);
         let mut entries = dict.into_iter().flat_map(|dict| dict.iter()).rev();
-        return entries.all(|entry| take(entry.atom, entry.flags, entry.value));
+        return entries.all(|entry| {
+            visit(NamedProperty {
+                name: entry.atom,
+                flags: entry.flags,
+                value: entry.value,
+            })
+        });
     }
     let mut cursor = header.shape;
     while cursor.is_dynamic() {
@@ -56,8 +202,12 @@ pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProp
             return false;
         };
         let slot = shape.last_slot();
-        let value = read_own_slot(vm, id, header, slot.offset);
-        if !take(shape.last_atom(), slot.flags, value) {
+        let property = NamedProperty {
+            name: shape.last_atom(),
+            flags: slot.flags,
+            value: read_own_slot(vm, id, header, slot.offset),
+        };
+        if !visit(property) {
             return false;
         }
         cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
@@ -65,13 +215,44 @@ pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProp
     true
 }
 
+/// Visits the own properties with a string name from last to first. Returns false for an object
+/// that has elements, numeric names or internal slots, or whose keys something else decides.
+pub(crate) fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> bool {
+    visit_own(vm, id, |property| {
+        if property.name.is_symbol() {
+            return private_raw_atom(property.name).is_none();
+        }
+        if atom_index(vm, property.name).is_some() {
+            return false;
+        }
+        visit(property);
+        true
+    })
+}
+
 /// Returns the enumerable own properties of `id` in order, or `None` when it is not plain.
-pub(crate) fn enumerable_properties(vm: &Vm, id: ObjectId) -> Option<Vec<NamedProperty>> {
-    let mut found = Vec::new();
+/// Symbols are left out.
+pub(crate) fn enumerable_properties(vm: &Vm, id: ObjectId) -> Option<Properties> {
+    let mut found = Properties::new();
     let plain = visit_plain(vm, id, |property| {
         if property.flags.contains(PropertyFlags::ENUMERABLE) {
             found.push(property);
         }
+    });
+    found.reverse();
+    plain.then_some(found)
+}
+
+/// Returns all own properties of `id` in the order of its keys, for a copy. Returns `None` when
+/// that order is another one than they were added in, or when the object is not plain.
+pub(crate) fn own_properties(vm: &Vm, id: ObjectId) -> Option<Properties> {
+    let mut found = Properties::new();
+    let plain = visit_own(vm, id, |property| {
+        if is_private_atom(property.name) {
+            return true;
+        }
+        found.push(property);
+        !property.name.is_symbol() && atom_index(vm, property.name).is_none()
     });
     found.reverse();
     plain.then_some(found)

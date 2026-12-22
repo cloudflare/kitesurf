@@ -2,192 +2,19 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `Array.prototype.join` output kept as JS code units, with a reader that appends runs of
-//! primitive dense elements without the property protocol or temporary heap strings.
+//! The part of `Array.prototype.join` that appends runs of primitive dense elements without
+//! the property protocol or temporary heap strings.
 
 use crate::heap::Heap;
-use crate::string::{StringArena, StringKind};
-use crate::value::{ObjectId, StringId, Value};
+use crate::string::{Text, TextBuilder};
+use crate::value::{ObjectId, Value};
 use crate::vm::ELEMENT_ACCESS_WORK;
 
 /// Work a dense run does before returning to be charged, so a join overruns its fuel by at
 /// most this much plus one element instead of the one element its per-element charge allowed.
 const RUN_WORK: u64 = 4096;
 
-#[derive(Clone, Copy)]
-pub(super) enum Sep<'a> {
-    Latin1(&'a [u8]),
-    Utf16(&'a [u16]),
-}
-
-pub(super) const COMMA: Sep<'static> = Sep::Latin1(b",");
-
-enum Units {
-    Latin1(Vec<u8>),
-    Utf16(Vec<u16>),
-}
-
-/// Join output in JS code units, one byte each until a unit above U+00FF arrives; nothing
-/// round-trips through UTF-8, so lone surrogates survive.
-pub(super) struct JoinText {
-    units: Units,
-    ropes: Vec<StringId>,
-}
-
-impl Default for JoinText {
-    fn default() -> Self {
-        Self {
-            units: Units::Latin1(Vec::new()),
-            ropes: Vec::new(),
-        }
-    }
-}
-
-impl JoinText {
-    pub(super) fn len(&self) -> usize {
-        match &self.units {
-            Units::Latin1(bytes) => bytes.len(),
-            Units::Utf16(units) => units.len(),
-        }
-    }
-
-    pub(super) fn as_sep(&self) -> Sep<'_> {
-        match &self.units {
-            Units::Latin1(bytes) => Sep::Latin1(bytes),
-            Units::Utf16(units) => Sep::Utf16(units),
-        }
-    }
-
-    pub(super) fn push_sep(&mut self, sep: Sep<'_>) {
-        match sep {
-            Sep::Latin1(bytes) => self.push_latin1(bytes),
-            Sep::Utf16(units) => self.push_utf16(units),
-        }
-    }
-
-    pub(super) fn finish(self, strings: &mut StringArena) -> Value {
-        let id = match &self.units {
-            Units::Latin1(bytes) => strings.intern_latin1(bytes),
-            Units::Utf16(units) => strings.intern_utf16(units),
-        };
-        Value::from_string(id)
-    }
-
-    pub(super) fn into_lossy_string(self) -> String {
-        match self.units {
-            Units::Latin1(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
-            Units::Utf16(units) => String::from_utf16_lossy(&units),
-        }
-    }
-
-    /// Appends `value` when its `ToString` runs no user code and allocates nothing; holes,
-    /// objects, symbols and BigInts return false unwritten, and nullish values write nothing.
-    pub(super) fn push_plain(&mut self, strings: &StringArena, value: Value) -> bool {
-        if let Some(id) = value.as_string() {
-            self.push_string(strings, id);
-        } else if let Some(int) = value.as_i32() {
-            self.push_i32(int);
-        } else if value.is_f64() {
-            let mut buffer = ryu_js::Buffer::new();
-            self.push_latin1(buffer.format(value.as_f64_unchecked()).as_bytes());
-        } else if let Some(flag) = value.as_bool() {
-            let text: &[u8] = if flag { b"true" } else { b"false" };
-            self.push_latin1(text);
-        } else {
-            return value.is_nullish();
-        }
-        true
-    }
-
-    pub(super) fn push_string(&mut self, strings: &StringArena, id: StringId) {
-        let mut ropes = core::mem::take(&mut self.ropes);
-        let mut next = Some(id);
-        while let Some(current) = next {
-            self.push_leaf(strings, current, &mut ropes);
-            next = ropes.pop();
-        }
-        self.ropes = ropes;
-    }
-
-    fn push_leaf(&mut self, strings: &StringArena, id: StringId, ropes: &mut Vec<StringId>) {
-        if !id.is_gc_managed() {
-            if id != StringId::EMPTY {
-                self.push_latin1(&[(id.0 - 1) as u8]);
-            }
-            return;
-        }
-        match strings.get(id).map(|data| &data.kind) {
-            Some(StringKind::Ascii(text)) => self.push_latin1(text.as_bytes()),
-            Some(StringKind::Latin1(bytes)) => self.push_latin1(bytes),
-            Some(StringKind::Utf16(units)) => self.push_utf16(units),
-            Some(&StringKind::Slice { parent, start, len }) => {
-                let range = start as usize..(start as usize).saturating_add(len as usize);
-                match strings.get(parent).map(|data| &data.kind) {
-                    Some(StringKind::Ascii(text)) => {
-                        self.push_latin1(clamp(text.as_bytes(), range));
-                    }
-                    Some(StringKind::Latin1(bytes)) => self.push_latin1(clamp(bytes, range)),
-                    Some(StringKind::Utf16(units)) => self.push_utf16(clamp(units, range)),
-                    _ => self.push_utf16(clamp(&strings.code_units(parent), range)),
-                }
-            }
-            Some(&StringKind::Rope { left, right, .. }) => {
-                ropes.push(right);
-                ropes.push(left);
-            }
-            None => {}
-        }
-    }
-
-    fn push_latin1(&mut self, bytes: &[u8]) {
-        match &mut self.units {
-            Units::Latin1(out) => out.extend_from_slice(bytes),
-            Units::Utf16(out) => out.extend(bytes.iter().map(|&byte| u16::from(byte))),
-        }
-    }
-
-    fn push_utf16(&mut self, units: &[u16]) {
-        if let Units::Latin1(bytes) = &self.units {
-            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + units.len()));
-            wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
-            self.units = Units::Utf16(wide);
-        }
-        if let Units::Utf16(out) = &mut self.units {
-            out.extend_from_slice(units);
-        }
-    }
-
-    fn push_i32(&mut self, value: i32) {
-        let mut digits = [0u8; 11];
-        let mut start = digits.len();
-        let mut rest = value.unsigned_abs();
-        loop {
-            start -= 1;
-            digits[start] = b'0' + (rest % 10) as u8;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
-        if value < 0 {
-            start -= 1;
-            digits[start] = b'-';
-        }
-        self.push_latin1(&digits[start..]);
-    }
-
-    fn truncate(&mut self, len: usize) {
-        match &mut self.units {
-            Units::Latin1(bytes) => bytes.truncate(len),
-            Units::Utf16(units) => units.truncate(len),
-        }
-    }
-}
-
-fn clamp<T>(items: &[T], range: core::ops::Range<usize>) -> &[T] {
-    let end = range.end.min(items.len());
-    &items[range.start.min(end)..end]
-}
+pub(super) const COMMA: Text<'static> = Text::Latin1(b",");
 
 /// Appends array `id`'s stored primitives from `start`, where no user code can run, and returns
 /// the next index and the work done; a hole or an object stops it for the `[[Get]]` path.
@@ -196,8 +23,8 @@ pub(super) fn push_dense_run(
     id: ObjectId,
     start: u64,
     len: u64,
-    sep: Sep<'_>,
-    out: &mut JoinText,
+    sep: Text<'_>,
+    out: &mut TextBuilder,
 ) -> (u64, u64) {
     let Some(elements) = heap.elements_of(id) else {
         return (start, 0);
@@ -211,10 +38,10 @@ pub(super) fn push_dense_run(
     while index < end && work < RUN_WORK {
         let before = out.len();
         if index > 0 {
-            out.push_sep(sep);
+            out.push_text(sep);
         }
         let value = kind.get(index as u32).unwrap_or(Value::EMPTY);
-        if !out.push_plain(&heap.strings, value) {
+        if !value.is_nullish() && !out.push_primitive(&heap.strings, value) {
             out.truncate(before);
             break;
         }

@@ -24,8 +24,6 @@ pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
-pub(super) const HIDDEN_TARGET: &str = "\0ksCollTarget";
-pub(super) const HIDDEN_INDEX: &str = "\0ksCollIndex";
 pub(super) const HIDDEN_ITER_PROTO: &str = "\0ksCollIterProto";
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
@@ -38,11 +36,13 @@ pub(super) const METHOD_FLAGS: PropertyFlags =
     PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 pub(super) const ACCESSOR_FLAGS: PropertyFlags =
     PropertyFlags::ACCESSOR.union(PropertyFlags::CONFIGURABLE);
-pub(super) const MAP_KEYS: u32 = 0;
-pub(super) const MAP_VALUES: u32 = 1;
-pub(super) const MAP_ENTRIES: u32 = 2;
-pub(super) const SET_VALUES: u32 = 3;
-pub(super) const SET_ENTRIES: u32 = 4;
+// These mark an object as an iterator whose state no script can reach. The tags of boxed
+// primitives start with the same bytes, and other objects have none.
+pub(super) const MAP_KEYS: u32 = 0x4b53_6301;
+pub(super) const MAP_VALUES: u32 = 0x4b53_6302;
+pub(super) const MAP_ENTRIES: u32 = 0x4b53_6303;
+pub(super) const SET_VALUES: u32 = 0x4b53_6304;
+pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
 
 fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
@@ -86,24 +86,6 @@ pub(super) fn set_dict_entry(
         && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
     {
         dict.insert(atom, flags, value, Value::UNDEFINED);
-    }
-}
-
-pub(super) fn get_dict_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
-    let raw = dict_raw(vm, id)?;
-    vm.heap
-        .dicts
-        .get_raw(raw)
-        .and_then(|dict| dict.get(atom))
-        .map(|e| e.value)
-}
-
-pub(super) fn update_dict_value(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value) {
-    if let Some(raw) = dict_raw(vm, id)
-        && let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
-        && let Some(entry) = dict.get_mut(atom)
-    {
-        entry.value = value;
     }
 }
 
@@ -227,13 +209,12 @@ pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<V
 }
 #[rustfmt::skip]
 pub(super) fn iterator_step_value(vm: &mut Vm, host: Host<'_>, iterator: Value, next: Value) -> R<Option<Value>> {
+    if let Some(item) = crate::vm::advance_builtin(vm, host, iterator, next)? { return Ok(item); }
     let result = vm.call_value(next, iterator, &[], host)?;
     if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not object")); }
-    let done_atom = vm.atoms.intern("done");
-    let done = get_property(vm, host, result, done_atom)?;
+    let done = get_property(vm, host, result, Atom::DONE)?;
     if to_bool(vm, done) { return Ok(None); }
-    let value_atom = vm.atoms.intern("value");
-    Ok(Some(get_property(vm, host, result, value_atom)?))
+    Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
 }
 #[rustfmt::skip]
 pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f: &mut Sink<'_, '_>) -> R<()> {

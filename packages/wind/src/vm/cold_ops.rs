@@ -21,6 +21,8 @@ use super::{
 
 mod call_spread;
 mod define;
+mod globals;
+pub(super) use globals::{read_global, write_global};
 
 #[path = "direct_eval.rs"]
 mod direct_eval;
@@ -34,8 +36,7 @@ mod with_env;
 use define::{define_accessor_prop, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
-    GlobalLookup, clear_global_identifier, is_global_object, lookup_global, sync_global_write,
-    tdz_error,
+    GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
 
@@ -440,23 +441,8 @@ fn run_ext(
             }
         }
         ExtOp::SetGlobalIc => {
-            let chunk = match top_chunk(vm) {
-                Some(chunk) => chunk,
-                None => return ExtOutcome::Unhandled,
-            };
-            let value = read_reg(vm, base, args.reg0());
-            let atom = match chunk_atom(vm, chunk, args.atom16()) {
-                Ok(atom) => atom,
-                Err(error) => return error_outcome(vm, instr_pc, error),
-            };
-            let strict = vm
-                .frames
-                .last()
-                .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
-            match direct_eval::assign_global_identifier(vm, host, atom, value, strict) {
-                Ok(_) => ExtOutcome::Continue,
-                Err(error) => error_outcome(vm, instr_pc, error),
-            }
+            let result = write_global(vm, host, args.reg0(), args.atom16(), instr_pc);
+            from_op_result(result)
         }
         ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex => {
             let chunk = match top_chunk(vm) {
@@ -475,6 +461,8 @@ fn run_ext(
                 }
                 direct_eval::declare_global_var(vm, host, atom, args.arg0 == 1)
             });
+            // A lexical declaration can take over a name that was a property until then.
+            vm.forget_place(atom);
             match declared {
                 Ok(()) => ExtOutcome::Continue,
                 Err(error) => error_outcome(vm, instr_pc, error),
@@ -498,8 +486,8 @@ fn run_ext(
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             let count = (payload >> 8) as u8;
             let value = if op == ExtOp::NewArrayWithSpread {
-                match iter::spread_arguments(vm, host, base, args.b0(), count) {
-                    Ok(values) => iter::array_from_values(vm, &values),
+                match iter::array_from_spread(vm, host, base, args.b0(), count) {
+                    Ok(array) => array,
                     Err(error) => return error_outcome(vm, instr_pc, error),
                 }
             } else {
@@ -811,31 +799,20 @@ fn run_ext(
                 return ExtOutcome::Unhandled;
             };
             let argc = usize::from(frame.argc);
-            let values = if args.payload & (1 << 31) != 0 {
+            let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
-                let arguments_reg = ((args.payload >> 8) & 0xFF) as usize;
-                let arguments = vm
-                    .regs
-                    .get(base + arguments_reg)
-                    .copied()
-                    .unwrap_or(Value::UNDEFINED);
-                arguments.as_object().map_or_else(Vec::new, |arguments_id| {
+                let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
+                let values = arguments.as_object().map_or_else(Vec::new, |arguments_id| {
                     (leading..argc)
                         .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32))
                         .collect()
-                })
+                });
+                iter::array_from_values(vm, &values)
             } else {
-                let leading = args.payload as usize;
-                (leading..argc)
-                    .map(|index| {
-                        vm.regs
-                            .get(base + index + 1)
-                            .copied()
-                            .unwrap_or(Value::UNDEFINED)
-                    })
-                    .collect()
+                let end = base + 1 + argc;
+                let start = base + 1 + args.payload as usize;
+                iter::array_from_registers(vm, start.min(end)..end)
             };
-            let value = iter::array_from_values(vm, &values);
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue
         }
@@ -873,8 +850,7 @@ fn run_ext(
             }
         }
         ExtOp::TemplateConcat => {
-            let values = iter::collect_window_values(vm, base, args.b0(), args.b1());
-            match iter::template_concat_values(vm, host, values) {
+            match iter::template_concat_window(vm, host, base, args.b0(), args.b1()) {
                 Ok(value) => {
                     set_dest(vm, base + usize::from(args.reg0()), value);
                     ExtOutcome::Continue

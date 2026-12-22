@@ -145,6 +145,17 @@ impl ElementsKind {
         self.len() == 0
     }
 
+    /// Appends the elements of packed storage to `out`. Sparse storage has no place for its
+    /// missing elements there, so callers handle it themselves.
+    pub(crate) fn append_to(&self, out: &mut Vec<Value>) {
+        match self {
+            Self::PackedValues(data) => out.extend_from_slice(data),
+            Self::PackedI32(data) => out.extend(data.iter().map(|&item| Value::from_i32(item))),
+            Self::PackedF64(data) => out.extend(data.iter().map(|&item| Value::from_f64(item))),
+            Self::Empty | Self::Sparse(_) => {}
+        }
+    }
+
     /// Reads the element at `index`.
     #[inline(always)]
     pub fn get(&self, index: u32) -> Option<Value> {

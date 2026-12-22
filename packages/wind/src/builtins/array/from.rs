@@ -5,7 +5,7 @@
 //! `Array.from` and `Array.of` constructors over iterables and array-likes.
 
 use super::*;
-use crate::vm::construct_value_inner;
+use crate::vm::{advance_builtin, construct_value_inner};
 
 pub(super) fn array_of(
     vm: &mut Vm,
@@ -101,6 +101,7 @@ fn close_iterator(
     error: &crate::error::JsError,
 ) {
     let thrown = vm.take_thrown_value(error);
+    vm.root_temp(thrown.unwrap_or(Value::UNDEFINED));
     let return_atom = vm.atoms.intern("return");
     if let Ok(method) = get_property(vm, host, iterator, return_atom)
         && is_callable(vm, method)
@@ -110,6 +111,38 @@ fn close_iterator(
     if let Some(value) = thrown {
         vm.record_thrown_value(error.clone(), value);
     }
+}
+
+fn next_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> R<Option<Value>> {
+    if let Some(item) = advance_builtin(vm, host, iterator, next)? {
+        return Ok(item);
+    }
+    let step = vm.call_value(next, iterator, &[], host)?;
+    if !step.is_object() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "iterator result is not an object",
+        ));
+    }
+    vm.root_temp(step);
+    let done = get_property(vm, host, step, Atom::DONE)?;
+    if to_bool(vm, done) {
+        return Ok(None);
+    }
+    get_property(vm, host, step, Atom::VALUE).map(Some)
+}
+
+fn set_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, length: u64) -> R<()> {
+    let length = Value::from_number(length as f64);
+    if set_property(vm, host, target, Atom::LENGTH, length, true)? {
+        return Ok(());
+    }
+    Err(err(ErrorKind::TypeError, "cannot set array length"))
 }
 
 fn from_iterable(
@@ -123,65 +156,29 @@ fn from_iterable(
     if !iterator.is_object() {
         return Err(err(ErrorKind::TypeError, "iterator is not an object"));
     }
-    let next_atom = vm.atoms.intern("next");
-    let next = get_property(vm, host, iterator, next_atom)?;
+    let next = get_property(vm, host, iterator, Atom::NEXT)?;
     if !is_callable(vm, next) {
         return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
     }
     vm.root_temp(next);
-    let done_atom = vm.atoms.intern("done");
-    let value_atom = vm.atoms.intern("value");
-    let mut index = 0u64;
-    loop {
-        let base = vm.enter_roots();
-        let step_result = (|| -> R<bool> {
-            let step = vm.call_value(next, iterator, &[], host)?;
-            if !step.is_object() {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    "iterator result is not an object",
-                ));
-            }
-            vm.root_temp(step);
-            let done = get_property(vm, host, step, done_atom)?;
-            if to_bool(vm, done) {
-                let length_atom = vm.atoms.intern("length");
-                if !set_property(
-                    vm,
-                    host,
-                    target,
-                    length_atom,
-                    Value::from_number(index as f64),
-                    true,
-                )? {
-                    return Err(err(ErrorKind::TypeError, "cannot set array length"));
-                }
-                return Ok(true);
-            }
-            let value = get_property(vm, host, step, value_atom)?;
-            vm.root_temp(value);
-            let mapped = match map_argument(vm, host, mapfn, this_arg, value, index) {
-                Ok(value) => value,
-                Err(error) => {
-                    close_iterator(vm, host, iterator, &error);
-                    return Err(error);
-                }
+    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+        let mapper = (!mapfn.is_undefined()).then_some(mapper);
+        let mut index = 0u64;
+        loop {
+            let roots = vm.heap.roots.len();
+            let Some(value) = next_item(vm, host, iterator, next)? else {
+                return set_length(vm, host, target, index);
             };
-            vm.root_temp(mapped);
-            if let Err(error) = create_data_property_or_throw(vm, host, target, index, mapped) {
+            if let Err(error) = store_mapped(vm, host, mapper, target, index, value) {
                 close_iterator(vm, host, iterator, &error);
                 return Err(error);
             }
-            Ok(false)
-        })();
-        vm.exit_roots(base);
-        if step_result? {
-            return Ok(());
+            vm.heap.roots.truncate(roots);
+            index = index
+                .checked_add(1)
+                .ok_or_else(|| err(ErrorKind::RangeError, "invalid array length"))?;
         }
-        index = index
-            .checked_add(1)
-            .ok_or_else(|| err(ErrorKind::RangeError, "invalid array length"))?;
-    }
+    })
 }
 
 fn from_array_like(
@@ -205,46 +202,37 @@ fn from_array_like(
         )?
     };
     vm.root_temp(target);
-    for index in 0..len {
-        let base = vm.enter_roots();
-        let outcome = (|| -> R<()> {
-            let value = get_at(vm, host, items, index)?;
-            vm.root_temp(value);
-            let mapped = map_argument(vm, host, mapfn, this_arg, value, index)?;
-            vm.root_temp(mapped);
-            create_data_property_or_throw(vm, host, target, index, mapped)
-        })();
-        vm.exit_roots(base);
-        outcome?;
-    }
-    let length_atom = vm.atoms.intern("length");
-    if !set_property(
-        vm,
-        host,
-        target,
-        length_atom,
-        Value::from_number(len as f64),
-        true,
-    )? {
-        return Err(err(ErrorKind::TypeError, "cannot set array length"));
-    }
+    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+        let mapper = (!mapfn.is_undefined()).then_some(mapper);
+        for index in 0..len {
+            let roots = vm.heap.roots.len();
+            let value = value_at(vm, host, items, index)?;
+            store_mapped(vm, host, mapper, target, index, value)?;
+            vm.heap.roots.truncate(roots);
+        }
+        Ok(())
+    })?;
+    set_length(vm, host, target, len)?;
     Ok(target)
 }
 
-fn map_argument(
+/// Stores what the function makes of `value`, or `value` itself without one. The result stays
+/// rooted for the caller, because defining it can run code of the page.
+#[inline]
+fn store_mapped(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    mapfn: Value,
-    this_arg: Value,
-    value: Value,
+    mapper: Option<&Callback>,
+    target: Value,
     index: u64,
-) -> R<Value> {
-    if mapfn.is_undefined() {
-        return Ok(value);
-    }
-    let key = index_key(index);
-    let this_arg = coerce_callback_this(vm, host, mapfn, this_arg)?;
-    vm.call_value(mapfn, this_arg, &[value, key], host)
+    value: Value,
+) -> R<()> {
+    let mapped = match mapper {
+        Some(mapper) => mapper.call(vm, host, [value, index_key(index)])?,
+        None => value,
+    };
+    vm.root_temp(mapped);
+    create_data_property_or_throw(vm, host, target, index, mapped)
 }
 
 #[cfg(test)]
