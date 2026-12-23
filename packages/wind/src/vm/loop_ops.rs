@@ -8,7 +8,7 @@
 use core::num::NonZeroI32;
 
 use super::{Vm, iter, ops, upvalue};
-use crate::compiler::bytecode::{ExtOp, decode_a, decode_bx};
+use crate::compiler::bytecode::{ExtOp, REST_LENGTH_ONLY, REST_MATERIALIZE, decode_a, decode_bx};
 use crate::value::Value;
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
@@ -18,6 +18,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::NewClosure,
     ExtOp::CloseUpvals,
     ExtOp::NewArray,
+    ExtOp::RestParams,
     ExtOp::TemplateConcat,
     ExtOp::ForInStart,
     ExtOp::ForInNext,
@@ -58,6 +59,9 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
         return upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO);
     }
+    if op == ExtOp::RestParams as u8 {
+        return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
+    }
     let (first, count) = (payload as u8, (payload >> 8) as u8);
     let result = if op == ExtOp::NewArray as u8 {
         iter::array_from_window(vm, base, first, count)
@@ -71,4 +75,33 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         *slot = result;
     }
     Some(STEP_TWO)
+}
+
+fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
+    let bx = decode_bx(word);
+    let mode = (bx >> 8) as u8;
+    if mode == 0 {
+        return false;
+    }
+    let Some(frame) = vm.frames.last().copied() else {
+        return false;
+    };
+    let slot = frame.reg_base as usize + usize::from(bx as u8);
+    if mode == REST_LENGTH_ONLY {
+        let len = frame.argc.saturating_sub(payload as u16) as i32;
+        if let Some(reg) = vm.regs.get_mut(slot) {
+            *reg = Value::from_i32(len);
+        }
+        return true;
+    }
+    if mode == REST_MATERIALIZE {
+        return vm.regs.get(slot).is_some_and(|v| !v.is_undefined());
+    }
+    if frame.argc <= u16::from(mode) {
+        if let Some(reg) = vm.regs.get_mut(slot) {
+            *reg = Value::UNDEFINED;
+        }
+        return true;
+    }
+    false
 }

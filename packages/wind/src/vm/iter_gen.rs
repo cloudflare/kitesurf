@@ -174,6 +174,14 @@ pub(crate) fn spread_arguments(
     flatten_values(vm, host, &values)
 }
 
+pub(crate) fn spread_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Vec<Value>, JsError> {
+    flatten_values(vm, host, &[value])
+}
+
 /// Creates an array from what the registers iterate over. The copy of a single plain array
 /// keeps the compact form of its elements.
 pub(crate) fn array_from_spread(
