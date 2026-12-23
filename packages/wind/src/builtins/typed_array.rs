@@ -38,10 +38,13 @@ use crate::realm::Intrinsics;
 use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
-    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom, re,
-    ta_at, ta_buffer, ta_byte_length, ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse,
-    ta_reversed, ta_slice, tag_ctor, te,
+    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom,
+    install_method_with_length, lock_ctor_prototype, re, ta_at, ta_buffer, ta_byte_length,
+    ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse, ta_reversed, ta_slice, tag_ctor,
+    te,
 };
+
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
@@ -74,11 +77,11 @@ fn kind_name(kind: Kind) -> &'static str {
         .map_or("", |spec| spec.0)
 }
 
-fn ta_intrinsic_ctor(_vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> R<Value> {
+fn ta_intrinsic_ctor(_vm: &mut Vm, _: HostRef<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
 }
 
-fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Ok(Value::UNDEFINED);
     };
@@ -95,29 +98,24 @@ fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Va
     }
 }
 
-fn ta_make_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> {
+fn ta_make_iterator(vm: &mut Vm, host: HostRef<'_>, this: Value, kind: i32) -> R<Value> {
     ta_checked(vm, this)?;
     super::array::create_array_iterator(vm, host, this, kind)
 }
 
-fn ta_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_keys(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 0)
 }
 
-fn ta_values(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_values(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 1)
 }
 
-fn ta_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_entries(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 2)
 }
 
-fn ta_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn ta_to_locale_string(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
     if len == 0 {
@@ -166,7 +164,7 @@ enum CbMode {
 
 fn run_reduce(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     len: u32,
     callback: Value,
@@ -177,6 +175,7 @@ fn run_reduce(
     if !has_init && len == 0 {
         return Err(te("Reduce of empty typed array with no initial value"));
     }
+    let step: i64 = if reverse { -1 } else { 1 };
     let mut index: i64 = if has_init {
         if reverse { i64::from(len) - 1 } else { 0 }
     } else if reverse {
@@ -190,11 +189,8 @@ fn run_reduce(
         get_iter_value(vm, host, this, if reverse { len - 1 } else { 0 })?
     };
     vm.root_temp(acc);
-    while if reverse {
-        index >= 0
-    } else {
-        index < i64::from(len)
-    } {
+    let limit = if reverse { -1 } else { i64::from(len) };
+    while index != limit {
         let k = index as u32;
         let value = get_iter_value(vm, host, this, k)?;
         vm.root_temp(value);
@@ -202,14 +198,14 @@ fn run_reduce(
         let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
         vm.root_temp(next);
         acc = next;
-        index += if reverse { -1 } else { 1 };
+        index += step;
     }
     Ok(acc)
 }
 
 fn run_predicate(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     len: u32,
     callback: Value,
@@ -217,12 +213,14 @@ fn run_predicate(
     mode: CbMode,
 ) -> R<Value> {
     let reverse = matches!(mode, CbMode::FindLast | CbMode::FindLastIndex);
-    let indices: Box<dyn Iterator<Item = u32>> = if reverse {
-        Box::new((0..len).rev())
+    let (mut cursor, limit, step) = if reverse {
+        (i64::from(len) - 1, -1, -1)
     } else {
-        Box::new(0..len)
+        (0, i64::from(len), 1)
     };
-    for index in indices {
+    while cursor != limit {
+        let index = cursor as u32;
+        cursor += step;
         let value = get_iter_value(vm, host, this, index)?;
         vm.root_temp(value);
         let key = Value::from_number(f64::from(index));
@@ -254,10 +252,12 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     if header.kind != ObjectKind::Closure {
         return false;
     }
-    let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
-        return false;
-    };
-    let Some(chunk) = data.chunk else {
+    let Some(chunk) = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+    else {
         return false;
     };
     !vm.chunks
@@ -281,7 +281,7 @@ fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
 
 fn ta_callback(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     args: &[Value],
     mode: CbMode,
@@ -397,7 +397,7 @@ fn tag_proto(vm: &mut Vm, proto: ObjectId, name: &str) {
 
 fn install_ta_ctor(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     name: &str,
     kind: Kind,
     func: NativeFnPtr,
@@ -418,15 +418,8 @@ fn install_ta_ctor(
         let mut header = vm.heap.header(ctor_object);
         header.proto = Some(ta_ctor);
         vm.heap.set_header(ctor_object, &header);
-        let proto_atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(
-            vm,
-            ctor_object,
-            proto_atom,
-            Value::from_object(proto),
-            PropertyFlags::NONE,
-        );
     }
+    lock_ctor_prototype(vm, ctor_value, proto);
     set_prop(
         vm,
         host,
@@ -507,17 +500,11 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     if vm.proposals {
         define_getter(vm, ab_proto, "immutable", ab_immutable);
     }
-    view::install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
+    install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
     method(vm, &mut host, ab_value, "resize", ab_resize);
     method(vm, &mut host, ab_value, "transfer", ab_transfer);
     if vm.proposals {
-        view::install_method_with_length(
-            vm,
-            ab_value,
-            "sliceToImmutable",
-            ab_slice_to_immutable,
-            2,
-        );
+        install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
     }
     method(
         vm,
@@ -538,10 +525,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
     tag_ctor(vm, ab_ctor_value, TAG_AB);
     set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
-    if let Some(id) = ab_ctor_value.as_object() {
-        let atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
-    }
+    lock_ctor_prototype(vm, ab_ctor_value, ab_proto);
     install_species_getter(vm, &mut host, ab_ctor_value);
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
@@ -562,10 +546,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     );
     tag_ctor(vm, sab_ctor_value, TAG_SAB);
     set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
-    if let Some(id) = sab_ctor_value.as_object() {
-        let atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
-    }
+    lock_ctor_prototype(vm, sab_ctor_value, sab_proto);
     install_species_getter(vm, &mut host, sab_ctor_value);
 
     let ta_proto = dict_proto(vm, object_proto);
@@ -612,8 +593,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.exit_roots(base);
         return;
     };
-    let proto_atom = crate::atom::Atom::PROTOTYPE;
-    let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
+    lock_ctor_prototype(vm, ta_ctor_value, ta_proto);
     let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
     install_species_getter(vm, &mut host, ta_ctor_value);
@@ -838,6 +818,37 @@ mod tests {
              out = [error instanceof TypeError, dv.getUint8(0)].join(','); } out",
             "true,0",
         );
+    }
+
+    #[test]
+    fn builtin_functions_are_not_constructors() {
+        let source = r#"
+            var targets = [
+              ArrayBuffer.prototype,
+              SharedArrayBuffer.prototype,
+              DataView.prototype,
+              Object.getPrototypeOf(Int8Array.prototype),
+              Atomics,
+            ];
+            var bad = [];
+            for (var target of targets) {
+              for (var key of Reflect.ownKeys(target)) {
+                if (key === "constructor") continue;
+                var desc = Object.getOwnPropertyDescriptor(target, key);
+                for (var fn of [desc.value, desc.get, desc.set]) {
+                  if (typeof fn !== "function") continue;
+                  try {
+                    Reflect.construct(Object, [], fn);
+                    bad.push(String(key));
+                  } catch (e) {
+                    if (!(e instanceof TypeError)) bad.push(String(key));
+                  }
+                }
+              }
+            }
+            bad.join(",");
+        "#;
+        check(source, "");
     }
 }
 

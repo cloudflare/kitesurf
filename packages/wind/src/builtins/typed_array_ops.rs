@@ -10,9 +10,7 @@ use core::cmp::Ordering;
 
 use memchr::memchr;
 
-use data_view::to_uint8_clamp;
-
-pub use data_view::{f16_to_f64, f64_to_f16};
+use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
 
 use crate::builtins::number_ops::to_int32;
 use crate::error::{ErrorKind, JsError};
@@ -72,12 +70,8 @@ impl TypedArrayKind {
 
     /// Returns the element size in bytes.
     pub const fn elem_size(self) -> u32 {
-        match self {
-            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
-            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
-            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
-        }
+        const SIZES: [u32; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 2, 8, 8];
+        SIZES[self as usize]
     }
 
     /// Returns `true` for BigInt64 and BigUint64 views.
@@ -104,11 +98,11 @@ impl TypedElement {
     }
 }
 
-pub(super) fn type_error(message: &'static str) -> JsError {
+pub(super) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 
-pub(super) fn range_error(message: &'static str) -> JsError {
+pub(super) fn range_error(message: &str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 

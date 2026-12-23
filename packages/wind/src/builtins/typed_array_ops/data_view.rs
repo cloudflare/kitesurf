@@ -15,7 +15,7 @@ const ALLOC_FAILED: &str = "ArrayBuffer allocation failed";
 const MAX_LENGTH: &str = "new ArrayBuffer length exceeds maxByteLength";
 
 /// Converts binary16 bits to an exact `f64`, preserving signed zero.
-pub fn f16_to_f64(bits: u16) -> f64 {
+pub(super) fn f16_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let exponent = (bits >> 10) & 0x1F;
     let mantissa = bits & 0x3FF;
@@ -29,7 +29,7 @@ pub fn f16_to_f64(bits: u16) -> f64 {
 }
 
 /// Rounds an `f64` to binary16 bits with round-to-nearest-even.
-pub fn f64_to_f16(value: f64) -> u16 {
+pub(super) fn f64_to_f16(value: f64) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exponent = ((bits >> 52) & 0x7FF) as i32;
@@ -125,14 +125,21 @@ fn write_ordered(bytes: &mut [u8], raw: u64, little_endian: bool) {
     }
 }
 
-fn check_offset(offset: u32, size: usize, length: usize) -> Res<usize> {
+fn data_view_span(
+    buffer: &Buf,
+    view: &View,
+    offset: u32,
+    kind: TypedArrayKind,
+) -> Res<(usize, usize)> {
+    let (start, length) = checked_data_view(buffer, view)?;
+    let size = kind.elem_size() as usize;
     let end = (offset as usize)
         .checked_add(size)
         .ok_or_else(|| range_error(OFFSET_OOB))?;
     if end > length {
         return Err(range_error(OFFSET_OOB));
     }
-    Ok(offset as usize)
+    Ok((start + offset as usize, size))
 }
 
 /// Decodes a DataView scalar from bytes in the requested byte order.
@@ -165,11 +172,12 @@ pub fn get_value(
     little_endian: bool,
 ) -> Res<TypedElement> {
     reject_clamped(kind)?;
-    let (start, length) = checked_data_view(buffer, view)?;
-    let size = kind.elem_size() as usize;
-    let offset = check_offset(offset, size, length)?;
-    let bytes = &buffer.bytes[start + offset..start + offset + size];
-    Ok(element_from_bits(kind, read_ordered(bytes, little_endian)))
+    let (start, size) = data_view_span(buffer, view, offset, kind)?;
+    Ok(get_value_bytes(
+        kind,
+        &buffer.bytes[start..start + size],
+        little_endian,
+    ))
 }
 
 /// Writes a DataView scalar using the requested byte order.
@@ -182,13 +190,9 @@ pub fn set_value(
     value: TypedElement,
 ) -> Res<()> {
     reject_clamped(kind)?;
-    let (start, length) = checked_data_view(buffer, view)?;
-    let size = kind.elem_size() as usize;
-    let offset = check_offset(offset, size, length)?;
-    let raw = element_to_bits(kind, value)?;
-    let bytes = &mut buffer.bytes[start + offset..start + offset + size];
-    write_ordered(bytes, raw, little_endian);
-    Ok(())
+    let (start, size) = data_view_span(buffer, view, offset, kind)?;
+    let bytes = &mut buffer.bytes[start..start + size];
+    set_value_bytes(kind, value, bytes, little_endian)
 }
 
 fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {

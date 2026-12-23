@@ -17,11 +17,13 @@ use super::view::{
     re, te,
 };
 
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
+
 const OUT_OF_BOUNDS: &str = "TypedArray view is out of bounds";
 
 pub(super) fn copy_bytes(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     buffer: ObjectId,
     start: usize,
     len: usize,
@@ -47,7 +49,7 @@ pub(super) fn copy_bytes(
 
 pub(super) fn store_bytes(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     buffer: ObjectId,
     start: usize,
     bytes: &[u8],
@@ -71,7 +73,7 @@ pub(super) fn store_bytes(
 /// Copies the elements of a view, converted to `kind`, as the bytes of a view of that kind.
 pub(super) fn copy_view_as(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     source: &ResolvedView,
     kind: Kind,
 ) -> R<Vec<u8>> {
@@ -97,7 +99,7 @@ pub(super) fn copy_view_as(
 
 pub(super) fn load_element(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     view: &ResolvedView,
     index: u32,
 ) -> R<TypedElement> {
@@ -109,7 +111,7 @@ pub(super) fn load_element(
 
 pub(super) fn store_element(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     view: &ResolvedView,
     index: u32,
     element: TypedElement,

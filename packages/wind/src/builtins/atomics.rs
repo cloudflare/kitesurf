@@ -6,12 +6,12 @@
 
 use num_bigint::BigInt;
 
-use super::object::{define_data, is_callable};
+use super::object::{define_data, is_callable, set_function_meta};
 use super::convert::to_primitive;
 use super::symbol::SYMBOL_TO_STRING_TAG;
 use super::typed_array::view;
 use super::typed_array_ops::{
-    OOB, TypedArrayKind, TypedElement, element_from_bits, number_bits, read_le, write_le,
+    OOB, TypedArrayKind, element_from_bits, number_bits, range_error, read_le, type_error, write_le,
 };
 use super::{
     FALSE, Host, R, TRUE, arg, bigint_ops, err, fresh_object, number_ops, set_prop, sval, to_bool,
@@ -25,10 +25,6 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-/// Flag bit marking a SharedArrayBuffer, mirroring `typed_array/view.rs`.
-const AB_SHARED_FLAG: u16 = 1 << 9;
-/// Flag bit marking an immutable ArrayBuffer, mirroring `typed_array/view.rs`.
-const AB_IMMUTABLE_FLAG: u16 = 1 << 13;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 /// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
@@ -67,9 +63,6 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
   };
 })"#;
 
-struct BuiltinHost;
-impl HostHooks<Vm> for BuiltinHost {}
-
 #[derive(Clone, Copy)]
 struct Target {
     kind: TypedArrayKind,
@@ -77,14 +70,6 @@ struct Target {
     offset: usize,
     length: u32,
     shared: bool,
-}
-
-fn type_error(message: &str) -> crate::error::JsError {
-    err(ErrorKind::TypeError, message)
-}
-
-fn range_error(message: &str) -> crate::error::JsError {
-    err(ErrorKind::RangeError, message)
 }
 
 fn validate_target(
@@ -95,70 +80,44 @@ fn validate_target(
     write: bool,
 ) -> R<Target> {
     let not_view = || type_error("Atomics requires an integer TypedArray");
-    let id = value
-        .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
-        .ok_or_else(not_view)?;
-    let header = vm.heap.header(id);
-    let view = *vm
-        .heap
-        .typed_arrays
-        .get_raw(header.payload as u32)
-        .ok_or_else(not_view)?;
-    let kind = TypedArrayKind::from_code(view.kind).ok_or_else(not_view)?;
-    if wait && !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+    let parts = view::resolve_ta(vm, value).map_err(|_| not_view())?;
+    if wait && !matches!(parts.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
         return Err(type_error(
             "Atomics wait requires Int32Array or BigInt64Array",
         ));
     }
-    if !wait && !view::atomic_integer_kind(kind) {
+    if !wait && !view::atomic_integer_kind(parts.kind) {
         return Err(not_view());
     }
-    let buffer = view.buffer.ok_or_else(not_view)?;
+    let buffer = parts.buf;
     if vm.heap.kind_of(buffer) != ObjectKind::ArrayBuffer {
         return Err(type_error("Atomics requires an ArrayBuffer-backed view"));
     }
     view::sync_external_buffer(vm, host, buffer);
-    let view = *vm
-        .heap
-        .typed_arrays
-        .get_raw(header.payload as u32)
-        .ok_or_else(not_view)?;
-    let buffer_header = vm.heap.header(buffer);
-    let data = vm
-        .heap
-        .array_buffers
-        .get_raw(buffer_header.payload as u32)
-        .ok_or_else(not_view)?;
+    let parts = view::resolve_ta(vm, value).map_err(|_| not_view())?;
+    let data = view::buffer_ref(vm, buffer).map_err(|_| not_view())?;
     if data.detached {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
-    let size = kind.elem_size() as usize;
-    let span = (view.length as usize)
+    let size = parts.kind.elem_size() as usize;
+    let span = (parts.view.length as usize)
         .checked_mul(size)
         .ok_or_else(not_view)?;
-    let start = view.byte_offset as usize;
+    let start = parts.view.byte_offset as usize;
     let end = start.checked_add(span).ok_or_else(not_view)?;
     if end > view::buffer_byte_len(vm, buffer) {
         return Err(type_error(OOB));
     }
-    if write && buffer_header.flags & AB_IMMUTABLE_FLAG != 0 {
+    if write && view::buffer_is_immutable(vm, buffer) {
         return Err(type_error("immutable ArrayBuffer"));
     }
     Ok(Target {
-        kind,
+        kind: parts.kind,
         buffer,
         offset: start,
-        length: view.length,
-        shared: buffer_header.flags & AB_SHARED_FLAG != 0,
+        length: parts.view.length,
+        shared: view::buffer_is_shared(vm, buffer),
     })
-}
-
-fn require_shared(target: &Target) -> R<()> {
-    if target.shared {
-        return Ok(());
-    }
-    Err(type_error("Atomics wait requires a SharedArrayBuffer"))
 }
 
 fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R<usize> {
@@ -192,12 +151,7 @@ fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64
     if let Some(result) = view::external_atomic_read(vm, host, target.buffer, start, size) {
         return result;
     }
-    let header = vm.heap.header(target.buffer);
-    let data = vm
-        .heap
-        .array_buffers
-        .get_raw(header.payload as u32)
-        .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
+    let data = view::buffer_ref(vm, target.buffer)?;
     if data.detached {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
@@ -214,12 +168,7 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
     if let Some(result) = view::external_atomic_write(vm, host, target.buffer, start, size, raw) {
         return result;
     }
-    let header = vm.heap.header(target.buffer);
-    let mut data = vm
-        .heap
-        .array_buffers
-        .get_raw_mut(header.payload as u32)
-        .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
+    let mut data = view::buffer_mut(vm, target.buffer)?;
     if data.detached {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
@@ -232,19 +181,7 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
 }
 
 fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
-    let big = match element_from_bits(kind, raw) {
-        TypedElement::Number(number) => return Ok(Value::from_number(number)),
-        TypedElement::BigInt(value) => BigInt::from(value),
-        TypedElement::BigUint(value) => BigInt::from(value),
-    };
-    let id = vm.heap.alloc_bigint(big);
-    Ok(Value::from_bigint(id))
-}
-
-fn low_bits(big: &BigInt) -> u64 {
-    bigint_ops::as_uint_n(64, big)
-        .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
-        .unwrap_or(0)
+    view::element_to_value(vm, kind, element_from_bits(kind, raw))
 }
 
 fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
@@ -275,7 +212,7 @@ fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
         .heap
         .bigint(id)
         .ok_or_else(|| type_error("invalid BigInt value"))?;
-    Ok(low_bits(big))
+    Ok(view::bigint_low_bits(big))
 }
 
 fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -> R<u64> {
@@ -310,24 +247,14 @@ fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
     result & mask
 }
 
-fn atomics_load(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let raw = read_raw(vm, host, &target, index)?;
     element_value(vm, target.kind, raw)
 }
 
-fn atomics_store(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
@@ -377,12 +304,7 @@ atomics_modify! {
     atomics_exchange => Exchange,
 }
 
-fn atomics_compare_exchange(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_compare_exchange(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
@@ -394,12 +316,7 @@ fn atomics_compare_exchange(
     element_value(vm, target.kind, old)
 }
 
-fn atomics_is_lock_free(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_is_lock_free(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let number = to_num(vm, host, arg(args, 0))?;
     let size = number_ops::to_integer_or_infinity(number);
     let locked = matches!(size, 1.0 | 2.0 | 4.0 | 8.0);
@@ -415,7 +332,9 @@ struct WaitParams {
 
 fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     let target = validate_target(vm, host, arg(args, 0), true, false)?;
-    require_shared(&target)?;
+    if !target.shared {
+        return Err(type_error("Atomics wait requires a SharedArrayBuffer"));
+    }
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
     let timeout_number = to_num(vm, host, arg(args, 3))?;
@@ -433,12 +352,7 @@ fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     })
 }
 
-fn call_wait_helper(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    method: &str,
-    args: &[Value],
-) -> R<Value> {
+fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         for &value in args {
             vm.root_temp(value);
@@ -473,12 +387,7 @@ fn call_wait_helper(
     })
 }
 
-fn atomics_wait(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
     vm.can_block
@@ -486,12 +395,7 @@ fn atomics_wait(
         .ok_or_else(|| type_error("Atomics.wait cannot be called in this context"))
 }
 
-fn wait_async_result(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    is_async: bool,
-    value: Value,
-) -> R<Value> {
+fn wait_async_result(vm: &mut Vm, host: Host<'_>, is_async: bool, value: Value) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
         let id = fresh_object(
@@ -515,19 +419,11 @@ fn wait_async_result(
     })
 }
 
-fn atomics_wait_async(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let wait = prepare_wait(vm, host, args)?;
-    if !wait.equal {
-        let value = sval(vm, "not-equal");
-        return wait_async_result(vm, host, false, value);
-    }
-    if wait.timeout == 0.0 {
-        let value = sval(vm, "timed-out");
+    if !wait.equal || wait.timeout == 0.0 {
+        let outcome = if wait.equal { "timed-out" } else { "not-equal" };
+        let value = sval(vm, outcome);
         return wait_async_result(vm, host, false, value);
     }
     let buffer = Value::from_object(wait.target.buffer);
@@ -537,23 +433,16 @@ fn atomics_wait_async(
     wait_async_result(vm, host, true, promise)
 }
 
-fn notify_count(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
-    if value.is_undefined() {
-        return Ok(f64::INFINITY);
-    }
-    let number = to_num(vm, host, value)?;
-    Ok(number_ops::to_integer_or_infinity(number).max(0.0))
-}
-
-fn atomics_notify(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = validate_target(vm, host, arg(args, 0), true, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
-    let count = notify_count(vm, host, arg(args, 2))?;
+    let count_arg = arg(args, 2);
+    let count = if count_arg.is_undefined() {
+        f64::INFINITY
+    } else {
+        let number = to_num(vm, host, count_arg)?;
+        number_ops::to_integer_or_infinity(number).max(0.0)
+    };
     if !target.shared {
         return Ok(Value::from_i32(0));
     }
@@ -563,12 +452,7 @@ fn atomics_notify(
     call_wait_helper(vm, host, "notify", &[buffer, index, count])
 }
 
-fn atomics_pause(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn atomics_pause(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let count = arg(args, 0);
     if count.is_undefined() {
         return Ok(Value::UNDEFINED);
@@ -581,36 +465,20 @@ fn atomics_pause(
     Ok(Value::UNDEFINED)
 }
 
-fn set_function_metadata(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    func: Value,
-    name: &str,
-    length: u32,
-) {
-    super::set_prop(vm, host, func, "length", Value::from_i32(length as i32));
-    let name_value = sval(vm, name);
-    vm.root_temp(name_value);
-    super::set_prop(vm, host, func, "name", name_value);
-}
-
-fn add_method(
-    vm: &mut Vm,
-    host: &mut BuiltinHost,
-    target: Value,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) {
+fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) {
+    let Some(id) = target.as_object() else {
+        return;
+    };
     let atom = vm.atoms.intern(name);
     let native = vm.register_native(atom, func);
-    super::set_prop(vm, host, target, name, native);
-    set_function_metadata(vm, host, native, name, length);
+    let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let _ = define_data(vm, id, atom, native, flags);
+    set_function_meta(vm, native, name, length);
+    view::mark_non_constructible(vm, native);
 }
 
 /// Installs the global `Atomics` object and its static methods.
 pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
-    let mut host = BuiltinHost;
     let atomics_atom = vm.atoms.intern("Atomics");
     let existing = vm.global_binding(atomics_atom).map(|binding| binding.value);
     let object_proto = vm.intrinsics.object_proto;
@@ -648,7 +516,7 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
             ("xor", atomics_xor, 3),
         ];
         for (name, func, length) in methods {
-            add_method(vm, &mut host, value, name, func, length);
+            add_method(vm, value, name, func, length);
         }
         let microtask_atom = vm.atoms.intern("queueMicrotask");
         let microtask = vm
