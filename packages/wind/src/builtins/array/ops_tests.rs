@@ -402,3 +402,111 @@ fn sort_and_to_sorted_read_length_once_in_v8_order() {
         assert_eq!(eval(&source), *expected, "{expr}");
     }
 }
+
+#[test]
+fn dense_array_search_handles_all_needle_kinds_and_holes() {
+    let rows: &[(&str, &str)] = &[
+        (
+            r#"(() => {
+  const a = [10, 20, 30, 40, 50, 60, 70, 80, 90, 20, 100];
+  return [
+    a.indexOf(20), a.indexOf(20, 2), a.indexOf(20.0), a.indexOf(20.5),
+    a.indexOf(NaN), a.indexOf(Infinity), a.indexOf(2147483648), a.indexOf("20"),
+    a.includes(100), a.includes(NaN), a.includes(20, 10),
+    a.lastIndexOf(20), a.lastIndexOf(20, 8), a.lastIndexOf(20, undefined),
+    a.lastIndexOf(10, undefined), a.lastIndexOf(10, -0), a.lastIndexOf(20, NaN),
+    a.lastIndexOf(10, -100),
+    [0, 1, 2, 3, 4].indexOf(-0), [0, 1, 2, 3, 4].includes(-0), [0, 1, 2, 3, 4].lastIndexOf(-0),
+    [].indexOf(1), [].includes(undefined), [].lastIndexOf(1),
+  ].join("|");
+})()"#,
+            "1|9|1|-1|-1|-1|-1|-1|true|false|false|9|1|-1|0|0|-1|-1|0|true|0|-1|false|-1",
+        ),
+        (
+            r#"(() => {
+  const a = [1.5, -0.0, NaN, 2.5, Infinity, -Infinity, 1.5, 0.0, NaN, 3.5];
+  return [
+    a.indexOf(NaN), a.lastIndexOf(NaN), a.includes(NaN), a.includes(NaN, 3),
+    a.includes(NaN, 9), a.indexOf(0), a.lastIndexOf(0), a.indexOf(-0),
+    a.indexOf(Infinity), a.lastIndexOf(-Infinity), a.indexOf(1.5, 1),
+    a.lastIndexOf(1.5, 5), a.indexOf("1.5"),
+  ].join("|");
+})()"#,
+            "-1|-1|true|true|false|1|7|1|4|5|6|0|-1",
+        ),
+        (
+            r#"(() => {
+  const o1 = {}, o2 = {}, o3 = {};
+  const s1 = Symbol("a"), s2 = Symbol("a");
+  const rope = ("hel" + "lo").slice(0);
+  const sliceA = "xxayy".slice(2, 3);
+  const sliceEmpty = "abc".slice(1, 1);
+  const utf16 = "\u0394" + "x";
+  const big1 = 1n, bigLarge = (1n << 80n) + 7n;
+  const mixed = [
+    o1, true, false, null, undefined, s1, -0.0, 1.5, NaN,
+    "hello", "a", "", utf16, big1, bigLarge, o2, 42, o1,
+  ];
+  function probe() {
+    return [
+      mixed.indexOf(o1), mixed.lastIndexOf(o1), mixed.indexOf(o3), mixed.includes(o2),
+      mixed.indexOf(true), mixed.indexOf(false), mixed.indexOf(null), mixed.indexOf(undefined),
+      mixed.indexOf(s1), mixed.indexOf(s2),
+      mixed.indexOf(0), mixed.includes(-0), mixed.lastIndexOf(0),
+      mixed.indexOf(42), mixed.indexOf(42.0), mixed.indexOf(1.5),
+      mixed.indexOf(NaN), mixed.lastIndexOf(NaN), mixed.includes(NaN),
+      mixed.indexOf(rope), mixed.lastIndexOf("hel" + "lo"),
+      mixed.indexOf(sliceA), mixed.indexOf(sliceEmpty),
+      mixed.indexOf("\u0394x"), mixed.includes("\u0394" + "x"),
+      mixed.indexOf(1n), mixed.indexOf(2n - 1n), mixed.indexOf(1),
+      mixed.indexOf((1n << 80n) + 7n), mixed.lastIndexOf((1n << 80n) + 7n),
+    ].join("|");
+  }
+  const first = probe(), second = probe();
+  return (first === second) + "|" + first;
+})()"#,
+            "true|0|17|-1|true|1|2|3|4|5|-1|6|true|6|16|16|7|-1|-1|true|9|9|10|11|12|true|13|13|-1|14|14",
+        ),
+        (
+            r#"(() => {
+  const h = [1, , 3, , 5];
+  const clean = [
+    h.indexOf(undefined), h.lastIndexOf(undefined), h.includes(undefined),
+    h.indexOf(3), h.lastIndexOf(1), h.includes(5),
+    [, ,].includes(undefined), [, ,].indexOf(undefined), [, ,].lastIndexOf(undefined),
+  ].join(",");
+  const log = [], proto = {};
+  Object.defineProperty(proto, 0, { get() { log.push("g0"); return "hit"; } });
+  const h2 = [, 2];
+  Object.setPrototypeOf(h2, proto);
+  const getters = [
+    Array.prototype.indexOf.call(h2, "hit"),
+    Array.prototype.indexOf.call(h2, NaN),
+    Array.prototype.lastIndexOf.call(h2, 2),
+    Array.prototype.lastIndexOf.call(h2, "hit"),
+    Array.prototype.lastIndexOf.call(h2, NaN),
+    Array.prototype.includes.call(h2, undefined),
+    Array.prototype.includes.call(h2, "hit"),
+    log.join(","),
+  ].join(",");
+  return clean + "|" + getters;
+})()"#,
+            "-1,-1,true,2,0,true,true,-1,-1|0,-1,1,0,-1,false,true,g0,g0,g0,g0,g0,g0",
+        ),
+        (
+            r#"(() => {
+  const a = [1, , 3];
+  const before = [a.indexOf(99), a.includes(undefined), a.lastIndexOf(99)].join(",");
+  Array.prototype[1] = 99;
+  const during = [a.indexOf(99), a.includes(undefined), a.lastIndexOf(99), a.indexOf(3)].join(",");
+  delete Array.prototype[1];
+  const after = [a.indexOf(99), a.includes(undefined), a.lastIndexOf(99)].join(",");
+  return before + "|" + during + "|" + after;
+})()"#,
+            "-1,true,-1|1,false,1,2|-1,true,-1",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
