@@ -1572,7 +1572,16 @@ function mintDynamicFrameId(): string {
 }
 
 const pendingDocumentLoads = new WeakMap<object, object>();
+const pendingInitialSrcNav = new WeakMap<object, { urlOverride?: string; post?: IframePost }>();
 const SRCDOC_URL = "about:srcdoc";
+
+function takePendingInitialSrcNav(
+  iframeEl: object,
+): { urlOverride?: string; post?: IframePost } | undefined {
+  const pending = pendingInitialSrcNav.get(iframeEl);
+  if (pending !== undefined) pendingInitialSrcNav.delete(iframeEl);
+  return pending;
+}
 
 function isAboutBlankUrl(url: string): boolean {
   try {
@@ -1637,6 +1646,7 @@ function facadeMustBeCrossOrigin(sandbox: SandboxRestrictions, url: string): boo
   } catch {
     return false;
   }
+  if (origin === "null") return true;
   let page = "";
   try {
     page = new URL(state.pageUrl).origin;
@@ -1711,6 +1721,7 @@ function queueSrcdocLoad(
 
 function handleDynamicIframeInsert(iframeEl: any) {
   if (!iframeEl) return;
+  pendingInitialSrcNav.delete(iframeEl);
   if (iframeEl.__ks_iframeContentWindow) {
     handleIframeSrcChange(iframeEl);
     return;
@@ -1813,7 +1824,15 @@ function handleDynamicIframeInsert(iframeEl: any) {
 
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
   if (!iframeEl) return;
-  if (!iframeEl.__ks_iframeContentWindow) return;
+  if (!iframeEl.__ks_iframeContentWindow) {
+    // A parser-inserted iframe may have its src mutated by inline script before
+    // installIframeContent attaches its facade; replay once installed.
+    if (iframeEl.isConnected) {
+      pendingInitialSrcNav.set(iframeEl, { urlOverride, post });
+    }
+    return;
+  }
+  pendingInitialSrcNav.delete(iframeEl);
   pendingDocumentLoads.delete(iframeEl);
   const win = ksGlobal.window ?? globalThis;
   const DOMParserConstructor = ksGlobal.DOMParser;
@@ -5630,7 +5649,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       installCrossOriginFacade(iframeElement, typeof url === "string" ? url : "");
       (iframeElement as any).__ks_iframeFrameId = frameId;
       unregisterIframe(frameId);
-      fireIframeLoad(iframeElement);
+      const pending = takePendingInitialSrcNav(iframeElement);
+      if (pending) {
+        handleIframeSrcChange(iframeElement, pending.urlOverride, pending.post);
+      } else {
+        fireIframeLoad(iframeElement);
+      }
       return { ok: true };
     }
     let hasSrcOrSrcdoc = false;
@@ -5646,6 +5670,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     ) {
       (iframeElement as any).__ks_iframeFrameId = frameId;
       registerSameOriginIframe(frameId, iframeElement);
+      const pending = takePendingInitialSrcNav(iframeElement);
+      if (pending) {
+        handleIframeSrcChange(iframeElement, pending.urlOverride, pending.post);
+      }
       return { ok: true };
     }
     let contentDoc: FrameDocument | null = null;
@@ -5739,7 +5767,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     (iframeElement as any).__ks_iframeContentWindow = contentWindow;
     (iframeElement as any).__ks_iframeFrameId = frameId;
     registerSameOriginIframe(frameId, iframeElement);
-    fireIframeLoad(iframeElement);
+    const pending = takePendingInitialSrcNav(iframeElement);
+    if (pending) {
+      handleIframeSrcChange(iframeElement, pending.urlOverride, pending.post);
+    } else {
+      fireIframeLoad(iframeElement);
+    }
     return { ok: true };
   }
 
