@@ -557,7 +557,7 @@ pub(in crate::sweep) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
-    reads: FxHashMap<BoxId, Reads>,
+    reads: Vec<u8>,
     pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     pub(in crate::sweep) table_columns: FxHashMap<BoxId, crate::fc::table::Columns>,
@@ -1076,15 +1076,14 @@ impl<'a> Sweep<'a, '_> {
     }
 
     fn reads(&mut self, id: BoxId, space: &ConstraintSpace) -> Reads {
-        if let Some(&reads) = self.work.reads.get(&id) {
-            return reads;
-        }
+        let mut memo = std::mem::take(&mut self.work.reads);
         let ctx = self.context();
+        let free = ctx.reads_free_height(space);
         let reads = Reads {
-            own: ctx.reads_own_height(id, space),
-            outer: ctx.reads_free_height(space) || ctx.reads_outer_height(id),
+            own: free || ctx.reads_own_height_memo(id, &mut memo),
+            outer: free || ctx.reads_outer_height_memo(id, &mut memo),
         };
-        self.work.reads.insert(id, reads);
+        self.work.reads = memo;
         reads
     }
 
@@ -1145,7 +1144,7 @@ impl<'a> Sweep<'a, '_> {
                         reads_height: matches!(
                             child.node.kind,
                             BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid
-                        ) || self.context().reads_own_height(child.id, space),
+                        ) || self.reads(child.id, space).own,
                     };
                 }
                 Err(reason) => reason,
