@@ -472,6 +472,16 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             };
             layout(&input, &mut sizes, &mut scratch, &mut out)
         };
+        if let Err(reason) = result {
+            let index = REFUSALS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
+            counts[index] += 1;
+            if let Some(name) = &table.case {
+                cases.push((name.clone(), format!("refused:{}", REFUSALS[index].1)));
+            }
+            continue;
+        }
+        // Only a table the kernel handles is asked for its intrinsic size: one it refuses may
+        // still differ there, and the caller falls back to the old engine anyway.
         if table.case.is_some() {
             let mut intrinsic_scratch = TableScratch::default();
             let own = {
@@ -499,8 +509,13 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
                     intrinsic_diff += 1;
                     if differences.len() < MAX_LISTED {
                         differences.push(format!(
-                            "intrinsic of table {}: ({}, {}) instead of ({}, {})",
+                            "intrinsic of table {} ({:?}): ({}, {}) instead of ({}, {})",
                             table.table.raw(),
+                            table.node.map(|n| doc
+                                .text_content(n)
+                                .chars()
+                                .take(30)
+                                .collect::<String>()),
                             own.0 - bp,
                             own.1 - bp,
                             old.min_content,
@@ -509,14 +524,6 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
                     }
                 }
             }
-        }
-        if let Err(reason) = result {
-            let index = REFUSALS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
-            counts[index] += 1;
-            if let Some(name) = &table.case {
-                cases.push((name.clone(), format!("refused:{}", REFUSALS[index].1)));
-            }
-            continue;
         }
         handled += 1;
         items += table.cells.len() as u32;
