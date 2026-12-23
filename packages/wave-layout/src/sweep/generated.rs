@@ -6,6 +6,8 @@
 //! `enter` and `leave` in document order and evaluates counters and quotes into a buffer that
 //! the caller owns.
 
+use std::rc::Rc;
+
 use rustc_hash::FxHashMap;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
@@ -159,9 +161,11 @@ pub(crate) struct Walker<'a> {
     quote_depth: u32,
     styles: Vec<BoxStyle>,
     /// The extracted style of each distinct pseudo computed style, by its address.
-    pseudo_styles: FxHashMap<usize, BoxStyle>,
+    pseudo_styles: FxHashMap<usize, Rc<BoxStyle>>,
     /// The text style of a pseudo computed style, by its address and whether it is anonymous.
     text_style_ids: FxHashMap<(usize, bool), u32>,
+    /// The last primary style bits seen by the walker, by computed style address.
+    primary_bits: [(usize, u8); 64],
     frames: Vec<SummaryFrame>,
     reads_counter: bool,
     /// Whether `leave` builds the counter and quote summary of the subtree.
@@ -181,6 +185,7 @@ impl<'a> Walker<'a> {
             styles: Vec::new(),
             pseudo_styles: FxHashMap::default(),
             text_style_ids: FxHashMap::default(),
+            primary_bits: [(0, 0); 64],
             frames: Vec::new(),
             reads_counter: false,
             summaries: true,
@@ -188,13 +193,13 @@ impl<'a> Walker<'a> {
     }
 
     /// The style of a pseudo element, extracted once per computed style.
-    fn style_of(&mut self, computed: &style::properties::ComputedValues) -> BoxStyle {
+    fn style_of(&mut self, computed: &style::properties::ComputedValues) -> Rc<BoxStyle> {
         let address = computed as *const style::properties::ComputedValues as usize;
         match self.pseudo_styles.get(&address) {
-            Some(style) => style.clone(),
+            Some(style) => Rc::clone(style),
             None => {
-                let style = extract_box_style(computed);
-                self.pseudo_styles.insert(address, style.clone());
+                let style = Rc::new(extract_box_style(computed));
+                self.pseudo_styles.insert(address, Rc::clone(&style));
                 style
             }
         }
@@ -249,7 +254,7 @@ impl<'a> Walker<'a> {
             self.counters.enter_element(node, &[], false, false);
             return 0;
         };
-        let (mut flags, display, has_ops) = {
+        let (mut flags, bits) = {
             let data = el.stylo_data.borrow();
             let pseudos = &data.styles.pseudos;
             let mut flags = 0;
@@ -262,26 +267,44 @@ impl<'a> Walker<'a> {
                 }
             }
             match data.styles.get_primary() {
-                None => (flags, None, false),
+                None => (flags, None),
                 Some(cv) => {
-                    let display = *cv.get_box().get_display();
-                    let c = cv.get_counters();
-                    let has_ops = !c.counter_reset.is_empty()
-                        || !c.counter_increment.is_empty()
-                        || !c.counter_set.is_empty();
-                    (flags, Some(display), has_ops)
+                    let address = &**cv as *const style::properties::ComputedValues as usize;
+                    let slot = (address.wrapping_mul(0x9E37_79B9) >> 2) & 63;
+                    let cached = self.primary_bits[slot];
+                    let bits = if cached.0 == address {
+                        cached.1
+                    } else {
+                        let display = *cv.get_box().get_display();
+                        let c = cv.get_counters();
+                        let has_ops = !c.counter_reset.is_empty()
+                            || !c.counter_increment.is_empty()
+                            || !c.counter_set.is_empty();
+                        let mut bits = u8::from(has_ops);
+                        if matches!(display, StyloDisplay::None) {
+                            bits |= 2;
+                        } else if display.is_list_item() {
+                            bits |= 4;
+                        } else if matches!(display, StyloDisplay::Contents) {
+                            bits |= 8;
+                        }
+                        self.primary_bits[slot] = (address, bits);
+                        bits
+                    };
+                    (flags, Some(bits))
                 }
             }
         };
-        let Some(display) = display else {
+        let Some(bits) = bits else {
             self.counters.enter_element(node, &[], false, false);
             return flags;
         };
-        if matches!(display, StyloDisplay::None) {
+        if bits & 2 != 0 {
             return HAS_NONE;
         }
-        let is_list_item = display.is_list_item();
-        let is_contents = matches!(display, StyloDisplay::Contents);
+        let has_ops = bits & 1 != 0;
+        let is_list_item = bits & 4 != 0;
+        let is_contents = bits & 8 != 0;
         let name: &str = &el.local_name;
         let is_implicit_list = matches!(name, "ol" | "ul" | "menu" | "dir");
         if !has_ops && !is_implicit_list && !is_list_item && !is_contents && flags == 0 {
@@ -765,12 +788,21 @@ impl<'a> GeneratedText<'a> {
     }
 
     /// The style of a pseudo element, extracted once per computed style.
-    pub(super) fn style_of(&mut self, computed: &style::properties::ComputedValues) -> BoxStyle {
+    pub(super) fn style_of(
+        &mut self,
+        computed: &style::properties::ComputedValues,
+    ) -> Rc<BoxStyle> {
         self.walker.style_of(computed)
     }
 
     /// The text piece of `node`'s `::before` or `::after`, walking up to it if needed.
     pub(crate) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
+        if let Some(entry) = self.entries.get(&node.raw()) {
+            let piece = if before { entry.before } else { entry.after };
+            if before || piece.is_some() {
+                return piece;
+            }
+        }
         self.advance_to(node, before);
         let entry = self.entries.get(&node.raw())?;
         if before {
