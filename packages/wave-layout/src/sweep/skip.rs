@@ -88,8 +88,14 @@ impl Sweep<'_, '_> {
             through: None,
         };
         frame.collapsed_top = Strut::of(block.margin_top);
-        self.settle(index, None);
-        self.finish(index, ending, hides, block.flags & RECORD_FLOATS_IN != 0);
+        let cleared_through = self.settle_ending(index, ending);
+        self.finish(
+            index,
+            ending,
+            hides,
+            block.flags & RECORD_FLOATS_IN != 0,
+            cleared_through,
+        );
         Some(())
     }
 

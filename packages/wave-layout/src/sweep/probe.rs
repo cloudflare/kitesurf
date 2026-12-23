@@ -170,6 +170,7 @@ impl SweepProbe {
             backup: &engine.round_backup,
         };
         let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
+        let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         if counted {
             self.records.count_work();

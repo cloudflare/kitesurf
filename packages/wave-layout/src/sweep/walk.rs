@@ -1284,11 +1284,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .then(|| style.contain_intrinsic_block(style.writing_mode));
         let hides_baselines = style.hides_baselines();
         let ending = self.state.frames[index].ending(self.doc, floats_end, contain);
-        let mut cleared_through = false;
+        let cleared_through = self.settle_ending(index, ending);
+        self.finish(index, ending, hides_baselines, floats_in, cleared_through);
+    }
+
+    /// Give an open block its place before it ends; a cleared through block needs its strut.
+    pub(in crate::sweep) fn settle_ending(&mut self, index: usize, ending: Ending) -> bool {
         if let Some((_, before_end)) = ending.through {
             if index > 0 && self.clears_through(index, before_end) {
                 self.settle_with(index, None, Some(before_end));
-                cleared_through = true;
+                return true;
             }
         } else if index > 0 {
             self.settle(index, None);
@@ -1296,7 +1301,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if index == 0 {
             self.settle(0, None);
         }
-        self.finish(index, ending, hides_baselines, floats_in);
+        false
     }
 
     pub(super) fn finish(
@@ -1305,6 +1310,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         ending: Ending,
         hides_baselines: bool,
         floats_in: bool,
+        cleared_through: bool,
     ) {
         let Some(frame) = self.state.frames.pop() else {
             return;
