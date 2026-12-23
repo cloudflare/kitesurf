@@ -58,6 +58,7 @@ let topLevelDone = false;
 let idleCheckScheduled = false;
 let activeFetches = 0;
 let activeStreams = 0;
+let activeFileReads = 0;
 const activeTimers = new Set<unknown>();
 const activeBroadcastChannels = new Set<object>();
 
@@ -79,6 +80,7 @@ function scheduleIdleCloseCheck(): void {
     activeTimers.size > 0 ||
     activeFetches > 0 ||
     activeStreams > 0 ||
+    activeFileReads > 0 ||
     activeBroadcastChannels.size > 0
   ) {
     return;
@@ -93,6 +95,7 @@ function scheduleIdleCloseCheck(): void {
       activeTimers.size === 0 &&
       activeFetches === 0 &&
       activeStreams === 0 &&
+      activeFileReads === 0 &&
       activeBroadcastChannels.size === 0
     ) {
       workerClose();
@@ -497,6 +500,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   defineValue("ErrorEvent", ErrorEventClass);
   defineValue("MessageEvent", MessageEventClass);
   defineValue("BroadcastChannel", WorkerBroadcastChannel);
+  if (!("FileReader" in scope)) defineValue("FileReader", WorkerFileReader);
   // workerd has no ImageData. MapLibre's worker serializer tests
   // `x instanceof ImageData` without a typeof guard, so every reply failed.
   if (!("ImageData" in scope)) defineValue("ImageData", ImageDataClass);
@@ -1041,6 +1045,294 @@ export function deliverBroadcastToScope(name: string, origin: string, data: unkn
     }, 0);
   }
 }
+
+type FileReaderEventType = "loadstart" | "progress" | "load" | "abort" | "error" | "loadend";
+
+class WorkerFileReader extends EventTarget {
+  static readonly EMPTY = 0;
+  static readonly LOADING = 1;
+  static readonly DONE = 2;
+
+  readyState = 0;
+  result: string | ArrayBuffer | null = null;
+  error: unknown = null;
+
+  private _gen = 0;
+  private _inFlight = false;
+  private _listeners: BroadcastListenerEntry[] = [];
+  private _handlers = new Map<FileReaderEventType, Listener | null>();
+
+  get EMPTY(): number {
+    return 0;
+  }
+  get LOADING(): number {
+    return 1;
+  }
+  get DONE(): number {
+    return 2;
+  }
+
+  private _getHandler(type: FileReaderEventType): Listener | null {
+    return this._handlers.get(type) ?? null;
+  }
+
+  private _setHandler(type: FileReaderEventType, handler: unknown): void {
+    const current = this._getHandler(type);
+    const next = isListener(handler) ? handler : null;
+    const index = this._listeners.findIndex((entry) => entry.handler && entry.type === type);
+    if (next === null) {
+      if (index >= 0) this._listeners.splice(index, 1);
+    } else if (current !== null && index >= 0) {
+      const existing = this._listeners[index];
+      if (existing) {
+        existing.fn = next;
+        existing.src = next;
+      }
+    } else {
+      this._listeners.push({ type, src: next, fn: next, once: false, handler: true });
+    }
+    this._handlers.set(type, next);
+  }
+
+  get onloadstart(): Listener | null {
+    return this._getHandler("loadstart");
+  }
+  set onloadstart(handler: unknown) {
+    this._setHandler("loadstart", handler);
+  }
+  get onprogress(): Listener | null {
+    return this._getHandler("progress");
+  }
+  set onprogress(handler: unknown) {
+    this._setHandler("progress", handler);
+  }
+  get onload(): Listener | null {
+    return this._getHandler("load");
+  }
+  set onload(handler: unknown) {
+    this._setHandler("load", handler);
+  }
+  get onabort(): Listener | null {
+    return this._getHandler("abort");
+  }
+  set onabort(handler: unknown) {
+    this._setHandler("abort", handler);
+  }
+  get onerror(): Listener | null {
+    return this._getHandler("error");
+  }
+  set onerror(handler: unknown) {
+    this._setHandler("error", handler);
+  }
+  get onloadend(): Listener | null {
+    return this._getHandler("loadend");
+  }
+  set onloadend(handler: unknown) {
+    this._setHandler("loadend", handler);
+  }
+
+  addEventListener(type: string, listener: unknown, options?: unknown): void {
+    let fn: Listener | null = null;
+    if (isListener(listener)) {
+      fn = listener;
+    } else if (hasHandleEvent(listener)) {
+      fn = function (event: unknown) {
+        return listener.handleEvent(event);
+      };
+    }
+    if (!fn) return;
+    const opts: { once?: unknown; signal?: unknown } =
+      options && typeof options === "object" ? (options as { once?: unknown; signal?: unknown }) : {};
+    const signal = opts.signal instanceof AbortSignal ? opts.signal : undefined;
+    if (signal?.aborted) return;
+    const key = String(type);
+    if (this._listeners.some((entry) => !entry.handler && entry.type === key && entry.src === listener)) {
+      return;
+    }
+    this._listeners.push({ type: key, src: listener, fn, once: !!opts.once, handler: false });
+    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), { once: true });
+  }
+
+  removeEventListener(type: string, listener: unknown): void {
+    const key = String(type);
+    const index = this._listeners.findIndex(
+      (entry) => !entry.handler && entry.type === key && entry.src === listener,
+    );
+    if (index >= 0) this._listeners.splice(index, 1);
+  }
+
+  dispatchEvent(event: Event): boolean {
+    markWorkerEventTrusted(event, false);
+    return this._dispatch(event);
+  }
+
+  private _dispatch(event: Event): boolean {
+    for (const prop of ["target", "currentTarget", "srcElement"] as const) {
+      try {
+        Object.defineProperty(event, prop, {
+          value: this,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {}
+    }
+    const type = event.type;
+    for (const entry of this._listeners.slice()) {
+      if (entry.type !== type) continue;
+      if (entry.once) this.removeEventListener(type, entry.src);
+      try {
+        entry.fn.call(this, event);
+      } catch (error) {
+        reportException(error);
+      }
+    }
+    return !event.defaultPrevented;
+  }
+
+  private _fire(
+    type: FileReaderEventType,
+    progress?: { lengthComputable: boolean; loaded: number; total: number },
+  ): void {
+    if (closing) return;
+    const event = new NativeEvent(type);
+    if (progress) {
+      for (const [k, v] of Object.entries(progress)) {
+        try {
+          Object.defineProperty(event, k, { value: v, configurable: true, enumerable: true });
+        } catch {}
+      }
+    }
+    markWorkerEventTrusted(event, true);
+    this._dispatch(event);
+  }
+
+  private _finishRead(): void {
+    if (!this._inFlight) return;
+    this._inFlight = false;
+    activeFileReads = Math.max(0, activeFileReads - 1);
+    scheduleIdleCloseCheck();
+  }
+
+  private _read(
+    blob: unknown,
+    readType: "text" | "arrayBuffer" | "dataURL" | "binaryString",
+    encoding?: string,
+  ): void {
+    if (this.readyState === 1) {
+      throw new DOMException(
+        "Failed to execute read on 'FileReader': The object is already busy reading Blobs.",
+        "InvalidStateError",
+      );
+    }
+    if (!(blob instanceof Blob)) {
+      throw new TypeError("Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.");
+    }
+    const gen = ++this._gen;
+    this.readyState = 1;
+    this.result = null;
+    this.error = null;
+    if (!this._inFlight) {
+      this._inFlight = true;
+      activeFileReads += 1;
+    }
+    const later = (task: () => void): void => {
+      nativeSetTimeout(() => {
+        if (closing || this._gen !== gen) return;
+        task();
+      }, 0);
+    };
+    queueMicrotask(() => {
+      if (closing || this._gen !== gen) return;
+      this._fire("loadstart");
+    });
+    void blob
+      .arrayBuffer()
+      .then((buffer: ArrayBuffer) => {
+        if (closing || this._gen !== gen) return;
+        const bytes = new Uint8Array(buffer);
+        let value: string | ArrayBuffer;
+        if (readType === "arrayBuffer") {
+          value = buffer;
+        } else if (readType === "text") {
+          try {
+            value = new TextDecoder(encoding || "utf-8").decode(bytes);
+          } catch {
+            value = "";
+          }
+        } else {
+          let binary = "";
+          for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            if (b !== undefined) binary += String.fromCharCode(b);
+          }
+          if (readType === "binaryString") {
+            value = binary;
+          } else {
+            const mediaType = blob.type || "application/octet-stream";
+            value = `data:${mediaType};base64,${btoa(binary)}`;
+          }
+        }
+        later(() => {
+          this.result = value;
+          this.readyState = 2;
+          this._fire("progress", {
+            lengthComputable: true,
+            loaded: bytes.length,
+            total: bytes.length,
+          });
+          this._fire("load");
+          this._fire("loadend");
+          this._finishRead();
+        });
+      })
+      .catch((error: unknown) => {
+        if (closing || this._gen !== gen) return;
+        later(() => {
+          this.error = error;
+          this.readyState = 2;
+          this._fire("error");
+          this._fire("loadend");
+          this._finishRead();
+        });
+      });
+  }
+
+  readAsText(blob: unknown, encoding?: string): void {
+    this._read(blob, "text", encoding);
+  }
+
+  readAsArrayBuffer(blob: unknown): void {
+    this._read(blob, "arrayBuffer");
+  }
+
+  readAsDataURL(blob: unknown): void {
+    this._read(blob, "dataURL");
+  }
+
+  readAsBinaryString(blob: unknown): void {
+    this._read(blob, "binaryString");
+  }
+
+  abort(): void {
+    if (this.readyState === 0) {
+      this.result = null;
+      return;
+    }
+    if (this.readyState === 2) return;
+    this._gen += 1;
+    this.readyState = 2;
+    this.result = null;
+    this._fire("abort");
+    this._fire("loadend");
+    this._finishRead();
+  }
+}
+
+Object.defineProperty(WorkerFileReader, "name", { value: "FileReader" });
+Object.defineProperty(WorkerFileReader.prototype, Symbol.toStringTag, {
+  value: "FileReader",
+  configurable: true,
+});
 
 export function deliverToScope(data: unknown): void {
   if (closing) return;
