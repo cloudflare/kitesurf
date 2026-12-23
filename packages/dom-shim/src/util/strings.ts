@@ -178,8 +178,41 @@ export function escapeHtmlAttr(s: unknown): string {
   return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
+// CSSOM "serialize an identifier".
+// https://drafts.csswg.org/cssom/#serialize-an-identifier
 export function cssEscape(s: unknown): string {
-  return String(s).replace(/[^a-zA-Z0-9_-]/g, (ch) => "\\" + ch);
+  const str = String(s);
+  const length = str.length;
+  let result = "";
+  const firstCodeUnit = length > 0 ? str.charCodeAt(0) : -1;
+
+  for (let i = 0; i < length; i++) {
+    const codeUnit = str.charCodeAt(i);
+    if (codeUnit === 0x0000) {
+      result += "\uFFFD";
+    } else if (
+      (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+      codeUnit === 0x007f ||
+      (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+    ) {
+      result += "\\" + codeUnit.toString(16) + " ";
+    } else if (i === 0 && length === 1 && codeUnit === 0x002d) {
+      result += "\\" + str.charAt(i);
+    } else if (
+      codeUnit >= 0x0080 ||
+      codeUnit === 0x002d ||
+      codeUnit === 0x005f ||
+      (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+      (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+    ) {
+      result += str.charAt(i);
+    } else {
+      result += "\\" + str.charAt(i);
+    }
+  }
+  return result;
 }
 
 // CSSOM "serialize a string", quotes included. Escaping per code point keeps astral characters

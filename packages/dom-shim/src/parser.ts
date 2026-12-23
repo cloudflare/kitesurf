@@ -31,7 +31,7 @@ import {
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
-import { camelToDash } from "./util/strings.js";
+import { camelToDash, cssEscape } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
 import { inlineStyleOf } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
@@ -501,7 +501,7 @@ class ParsedElement {
     return this.querySelectorAll(name);
   }
   getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll("." + String(name).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
+    return this.querySelectorAll("." + cssEscape(name));
   }
   matches(selector: string): boolean {
     if (arguments.length === 0) {
@@ -842,7 +842,7 @@ class ParsedFragment {
     return arr;
   }
   getElementById(id: unknown): ParsedElement | null {
-    const ids = this.querySelectorAll("#" + String(id).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
+    const ids = this.querySelectorAll("#" + cssEscape(id));
     return ids.length > 0 ? ids[0] : null;
   }
   addEventListener(): void {}
@@ -1194,16 +1194,14 @@ class ParsedDocument {
   }
   getElementById(id: unknown): ParsedElement | null {
     if (typeof id !== "string" || id === "") return null;
-    const escaped = id.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-    return this.querySelector("#" + escaped);
+    return this.querySelector("#" + cssEscape(id));
   }
   getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement | null> {
     return this.querySelectorAll(name);
   }
   getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
     if (typeof name !== "string" || name === "") return [];
-    const escaped = name.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-    return this.querySelectorAll("." + escaped);
+    return this.querySelectorAll("." + cssEscape(name));
   }
   createElement(tagName: unknown): ParsedElement {
     if (!this._mutable) {

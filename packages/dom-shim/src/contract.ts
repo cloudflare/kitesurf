@@ -21,6 +21,7 @@ export {
   cancelModelContextTool,
   setModelContextTaskScheduler,
   setControlValueAsUser,
+  cssEscape,
   decodeHtmlBytes,
   xmlDocumentFromHandle,
   parseUrlForNode,

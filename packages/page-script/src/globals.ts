@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { cssEscape, isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
@@ -2643,8 +2643,16 @@ export function installGlobals(
       return result;
     };
     ksGlobal.CSS = {
-      escape(identifier: any) {
-        return String(identifier).replace(/[^a-zA-Z0-9_-]/g, (character) => "\\" + character);
+      escape(identifier: unknown): string {
+        if (arguments.length === 0) {
+          throw new TypeError(
+            "Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.",
+          );
+        }
+        if (typeof identifier === "symbol") {
+          throw new TypeError("Cannot convert a Symbol value to a string");
+        }
+        return cssEscape(identifier);
       },
       supports(propertyOrCondition: any, value?: any) {
         if (typeof propertyOrCondition === "string" && typeof value === "string") {

@@ -900,6 +900,7 @@ export {
   setModelContextTaskScheduler,
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
+export { cssEscape } from "./util/strings.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
 export { xmlDocumentFromHandle } from "./parser.js";
 export { parseUrlForNode } from "./text-encoding.js";
