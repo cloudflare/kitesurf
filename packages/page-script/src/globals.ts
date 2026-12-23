@@ -52,7 +52,7 @@ import { getInternalState } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
-import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
+import { installBlobMimeTypeSerialization } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
@@ -5852,84 +5852,4 @@ function defineEventHandlerAttributes(
       },
     });
   }
-}
-
-function installBlobMimeTypeSerialization(): void {
-  const blobConstructor = ksGlobal.Blob;
-  if (typeof blobConstructor !== "function") return;
-
-  for (const constructor of [blobConstructor, ksGlobal.File]) {
-    if (typeof constructor !== "function") continue;
-    const prototype = constructor.prototype;
-    const descriptor = Object.getOwnPropertyDescriptor(prototype, "type");
-    const getType = descriptor?.get;
-    if (getType && descriptor?.configurable) {
-      Object.defineProperty(prototype, "type", {
-        ...descriptor,
-        get(this: object) {
-          const mimeType = getBlobMimeType(this);
-          if (mimeType !== undefined) return mimeType;
-          return normalizeBlobType(String(getType.call(this)));
-        },
-      });
-    }
-  }
-
-  const wrapConstructor = (name: "Blob" | "File", optionsIndex: number) => {
-    const nativeConstructor = ksGlobal[name];
-    if (typeof nativeConstructor !== "function") return;
-
-    const constructor = new Proxy(nativeConstructor, {
-      construct(target, args, newTarget) {
-        const constructorArgs = args.slice();
-        let mimeType = "";
-        const options = args[optionsIndex];
-        if (
-          options !== null &&
-          options !== undefined &&
-          (typeof options === "object" || typeof options === "function")
-        ) {
-          const dictionary = options;
-          let typeWasRead = false;
-          constructorArgs[optionsIndex] = new Proxy(Object.create(null), {
-            get(_target, property) {
-              if (property === "type") {
-                if (!typeWasRead) {
-                  const inputType = Reflect.get(dictionary, property, dictionary);
-                  if (typeof inputType === "symbol") {
-                    throw new TypeError("Cannot convert a Symbol value to a string");
-                  }
-                  mimeType = normalizeBlobType(inputType === undefined ? "" : String(inputType));
-                  typeWasRead = true;
-                }
-                return mimeType;
-              }
-              return Reflect.get(dictionary, property, dictionary);
-            },
-          });
-        }
-
-        const instance = Reflect.construct(target, constructorArgs, newTarget);
-        setBlobMimeType(instance, mimeType);
-        return instance;
-      },
-    });
-
-    try {
-      Object.defineProperty(nativeConstructor.prototype, "constructor", {
-        value: constructor,
-        configurable: true,
-        writable: true,
-      });
-    } catch (error) {
-      console.warn("[kitesurf-blob] failed to set prototype constructor", {
-        interfaceName: name,
-        error,
-      });
-    }
-    ksGlobalByKey[name] = constructor;
-  };
-
-  wrapConstructor("Blob", 1);
-  wrapConstructor("File", 2);
 }

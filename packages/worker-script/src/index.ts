@@ -18,6 +18,7 @@ import type {
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 import { installEventSource } from "@kitesurf/page-script/event-source";
 import { installFetchShim } from "@kitesurf/page-script/fetch-shim";
+import { installBlobMimeTypeSerialization } from "@kitesurf/page-script/mime-type";
 import {
   cancelSessionResponseBodies,
   clearSessionOutbound,
@@ -126,6 +127,7 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
         state.connectionId = params.connectionId;
         state.mainFrameId = params.frameId;
         state.cookieKey = params.cookieKey;
+        installBlobMimeTypeSerialization();
         installFetchShim();
         // Capture the shim so trustedFetch can carry attribution (the EventSource resource type).
         captureTrustedFetch();

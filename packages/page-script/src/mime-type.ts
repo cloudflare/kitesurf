@@ -223,3 +223,98 @@ export function extractMimeType(header: string | null | undefined): string {
   }
   return mimeType === null ? "" : serializeParsedMimeType(mimeType);
 }
+
+const patchedBlobPrototypes = new WeakSet<object>();
+const wrappedBlobConstructors = new WeakSet<object>();
+
+// Patches Blob/File .type getters for Body.blob() MIME labels and normalizes constructor
+// type options per the File API printable-ASCII lowercase algorithm.
+export function installBlobMimeTypeSerialization(): void {
+  const blobConstructor: unknown = Reflect.get(globalThis, "Blob");
+  if (typeof blobConstructor !== "function") return;
+
+  for (const ctor of [blobConstructor, Reflect.get(globalThis, "File")]) {
+    if (typeof ctor !== "function") continue;
+    const prototype: unknown = Reflect.get(ctor, "prototype");
+    if (typeof prototype !== "object" || prototype === null) continue;
+    if (patchedBlobPrototypes.has(prototype)) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, "type");
+    const getType = descriptor?.get;
+    if (typeof getType === "function" && descriptor?.configurable) {
+      patchedBlobPrototypes.add(prototype);
+      Object.defineProperty(prototype, "type", {
+        ...descriptor,
+        get(this: object) {
+          const mimeType = getBlobMimeType(this);
+          if (mimeType !== undefined) return mimeType;
+          return normalizeBlobType(String(Reflect.apply(getType, this, [])));
+        },
+      });
+    }
+  }
+
+  const wrapConstructor = (name: "Blob" | "File", optionsIndex: number) => {
+    const nativeConstructor: unknown = Reflect.get(globalThis, name);
+    if (typeof nativeConstructor !== "function") return;
+    if (wrappedBlobConstructors.has(nativeConstructor)) return;
+
+    const constructor = new Proxy(nativeConstructor, {
+      construct(target, args: unknown[], newTarget) {
+        const constructorArgs = args.slice();
+        let mimeType = "";
+        const options = args[optionsIndex];
+        if (
+          options !== null &&
+          options !== undefined &&
+          (typeof options === "object" || typeof options === "function")
+        ) {
+          const dictionary = options;
+          let typeWasRead = false;
+          constructorArgs[optionsIndex] = new Proxy(Object.create(null) as object, {
+            get(_target, property) {
+              if (property === "type") {
+                if (!typeWasRead) {
+                  const inputType: unknown = Reflect.get(dictionary, property, dictionary);
+                  if (typeof inputType === "symbol") {
+                    throw new TypeError("Cannot convert a Symbol value to a string");
+                  }
+                  mimeType = normalizeBlobType(inputType === undefined ? "" : String(inputType));
+                  typeWasRead = true;
+                }
+                return mimeType;
+              }
+              return Reflect.get(dictionary, property, dictionary);
+            },
+          });
+        }
+
+        const instance: unknown = Reflect.construct(target, constructorArgs, newTarget);
+        if (typeof instance === "object" && instance !== null) {
+          setBlobMimeType(instance, mimeType);
+        }
+        return instance as object;
+      },
+    });
+    wrappedBlobConstructors.add(constructor);
+
+    const nativePrototype: unknown = Reflect.get(nativeConstructor, "prototype");
+    if (typeof nativePrototype === "object" && nativePrototype !== null) {
+      try {
+        Object.defineProperty(nativePrototype, "constructor", {
+          value: constructor,
+          configurable: true,
+          writable: true,
+        });
+      } catch (error) {
+        console.warn("[kitesurf-blob] failed to set prototype constructor", {
+          interfaceName: name,
+          error,
+        });
+      }
+    }
+    Reflect.set(globalThis, name, constructor);
+  };
+
+  wrapConstructor("Blob", 1);
+  wrapConstructor("File", 2);
+}
