@@ -3730,7 +3730,8 @@ function scheduleLoadCompleteEmit(
                     sandbox: f.sandbox,
                     doctype: childFrameDoctypes.get(f) ?? null,
                   });
-                  removed = installed?.ok === false;
+                  // The page only knows its own iframes, not the ones of a document in a frame.
+                  removed = installed?.ok === false && f.parentFrameId === target.frameId;
                 } catch (err) {
                   console.warn(
                     "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",

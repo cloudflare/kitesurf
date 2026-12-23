@@ -606,6 +606,10 @@ function wrapStartupElements(ids: readonly number[]): ShimElement[] {
   return out;
 }
 
+// Messages to the engine that it has not taken yet.
+const upstreamSends = new Set<Promise<void>>();
+const UNLOAD_SENDS_MAX_MS = 1_000;
+
 // A parser-inserted <link rel=preload as=style> fetches at parse time, and its
 // onload handler is how pages swap rel to stylesheet. Start the fetch here and
 // fire the event the element would get.
@@ -5315,8 +5319,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     };
     if (upstream) {
       registerUpstreamSender((message) => {
-        const upstreamPromise = upstream(withNavigationCookies(message));
-        if (upstreamPromise && upstreamPromise.catch) upstreamPromise.catch(() => {});
+        const sent = Promise.resolve(upstream(withNavigationCookies(message)));
+        const settled = sent.then(
+          () => {},
+          () => {},
+        );
+        upstreamSends.add(settled);
+        void settled.then(() => upstreamSends.delete(settled));
       });
     }
     installWasmTerminatedHandler();
@@ -5347,6 +5356,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
+    // What the page stores while it goes away has to arrive before the next document reads it.
+    const deadline = new Promise((resolve) => setTimeout(resolve, UNLOAD_SENDS_MAX_MS));
+    await Promise.race([Promise.all(upstreamSends), deadline]);
     const history = ksInternals.historyEntries?.();
     if (state.dom) {
       try {

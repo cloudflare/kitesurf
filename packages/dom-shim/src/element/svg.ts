@@ -11,7 +11,7 @@ import { scrollOffset } from "../layout/scroll.js";
 import type { WrapperInfo } from "../node-base.js";
 import { readGeometry } from "../state.js";
 import type { Element } from "./element.js";
-import { HTMLElement, checkInternalConstruct } from "./html-element.js";
+import { HTMLElement, checkInternalConstruct, notHtml } from "./html-element.js";
 import { DOMRect, makeDomRect } from "./rect.js";
 import {
   SVGAnimatedLength,
@@ -59,8 +59,8 @@ function lengthOf(element: Element, name: string, text: string): number {
   return measure(element, (dom, id) => dom.svgLength(id, name, text)) ?? 0;
 }
 
-// It extends HTMLElement for the members that both have in the standard, such as `tabIndex`, so
-// that `instanceof HTMLElement` holds for an SVG element too, which it should not.
+// It extends HTMLElement for the members that both have in the standard, such as `tabIndex`. It is
+// no HTML element, which `instanceof` knows from `notHtml`.
 class SVGElement extends HTMLElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
@@ -206,6 +206,12 @@ function viewBoxOf(element: Element): { baseVal: object; animVal: object } {
   return { baseVal: rect, animVal: rect };
 }
 
+notHtml.add(SVGElement.prototype);
+
+function requireSvgRoot(receiver: unknown): void {
+  if (!(receiver instanceof SVGSVGElement)) throw new TypeError("Illegal invocation");
+}
+
 // TODO: animate SVG. The timing API exists so callers do not throw, but nothing
 // animates and the clock stays at zero.
 class SVGSVGElement extends SVGGraphicsElement {
@@ -226,15 +232,23 @@ class SVGSVGElement extends SVGGraphicsElement {
     transform.setMatrix(matrix);
     return transform;
   }
-  pauseAnimations(): void {}
-  unpauseAnimations(): void {}
+  pauseAnimations(): void {
+    requireSvgRoot(this);
+  }
+  unpauseAnimations(): void {
+    requireSvgRoot(this);
+  }
   animationsPaused(): boolean {
+    requireSvgRoot(this);
     return false;
   }
   getCurrentTime(): number {
+    requireSvgRoot(this);
     return 0;
   }
-  setCurrentTime(_seconds?: number): void {}
+  setCurrentTime(_seconds?: number): void {
+    requireSvgRoot(this);
+  }
 }
 
 type SvgElementClass = new (nodeId: number, info: WrapperInfo, token?: symbol) => SVGElement;
